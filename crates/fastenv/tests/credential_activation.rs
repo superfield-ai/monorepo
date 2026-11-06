@@ -80,11 +80,40 @@ fn act_cfg(signer: &FixtureSigner) -> ActivationConfig {
     }
 }
 
+/// PlainHold that does not claim the release environment: a launcher installed before it.
+struct NoReleaseEnv(PlainHold);
+
+impl fastenv::launcher::barrier::HoldLauncher for NoReleaseEnv {
+    fn name(&self) -> String {
+        "plain-hold-no-release-env".into()
+    }
+    fn sentinel(&self, tag: &str) -> (String, PathBuf) {
+        self.0.sentinel(tag)
+    }
+    fn prepare(
+        &self,
+        argv: &[String],
+        barrier: std::os::fd::OwnedFd,
+    ) -> std::io::Result<fastenv::launcher::barrier::Held> {
+        self.0.prepare(argv, barrier)
+    }
+}
+
 fn open_at(
     root: &std::path::Path,
     signer: &Arc<FixtureSigner>,
     with_activation: bool,
     tweak: impl FnOnce(&mut wire_server::Config),
+) -> Arc<wire_server::Server> {
+    open_with(root, signer, with_activation, tweak, true)
+}
+
+fn open_with(
+    root: &std::path::Path,
+    signer: &Arc<FixtureSigner>,
+    with_activation: bool,
+    tweak: impl FnOnce(&mut wire_server::Config),
+    release_env: bool,
 ) -> Arc<wire_server::Server> {
     let host = fixture::Host::new(&root.join("host")).unwrap();
     let job = root.join("job");
@@ -100,14 +129,23 @@ fn open_at(
         cfg.activation = Some(act_cfg(signer));
     }
     tweak(&mut cfg);
-    let launcher = Arc::new(PlainHold {
+    let plain = PlainHold {
         dir: job,
         defeat: None,
-    });
+    };
+    let launcher: Arc<dyn fastenv::launcher::barrier::HoldLauncher> = if release_env {
+        Arc::new(plain)
+    } else {
+        Arc::new(NoReleaseEnv(plain))
+    };
     wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap()
 }
 
 fn rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Rig {
+    rig_with(tag, tweak, true)
+}
+
+fn rig_with(tag: &str, tweak: impl FnOnce(&mut wire_server::Config), release_env: bool) -> Rig {
     let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
     std::fs::create_dir_all(&base).unwrap();
     let root = tempfile::Builder::new()
@@ -115,7 +153,7 @@ fn rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Rig {
         .tempdir_in(&base)
         .unwrap();
     let signer = Arc::new(FixtureSigner::generate());
-    let server = open_at(root.path(), &signer, true, tweak);
+    let server = open_with(root.path(), &signer, true, tweak, release_env);
     let job = root.path().join("job");
     Rig {
         root,
@@ -234,6 +272,11 @@ impl Rig {
 
     fn used(&self, service: &str) -> bool {
         self.job.join(format!("used-{service}")).exists()
+    }
+
+    /// What the env probe saw, without waiting.
+    fn seen_now(&self, service: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.job.join(format!("env-{service}"))).ok()
     }
 
     fn wait_used(&self, service: &str) -> bool {
@@ -814,4 +857,216 @@ fn defeat_run_memory_only_consumption_accepts_a_replay_after_a_restart() {
             .verify(&receipt, &want, now_secs()),
         Ok(())
     );
+}
+
+// ---- the lower-security environment opt-in (`ccsd-env-delivery-opt-in`) ------------------------
+//
+// Owner decision, 6 November 2026: "ideally we always use brokers. CCSD users have the option of having an
+// environment variable be set up in the container, but that is a lower security option." CCSD decides the
+// variable under a policy rule that names the opt-in (proven in `ccsd/crates/core/src/env_release_tests.rs`,
+// with its defeat run). This half proves that the runtime sets it only in the one incarnation it is bound
+// to, only at the barrier release after the receipt is consumed, and never records its value.
+
+const VAR: &str = "DATABASE_PASSWORD";
+const SECRET: &[u8] = b"SYNTHETIC-DB-PASSWORD-env-9a3f10-do-not-leak";
+
+impl Rig {
+    /// A credentialed service whose entrypoint records what it sees in `$DATABASE_PASSWORD` the moment
+    /// it runs, prepared and held at its barrier.
+    fn prepared_probe(&self, service: &str, n: u64) -> (IncarnationId, PreparedRecord) {
+        let mut spec = self.spec(service, "ccsd-proxy");
+        spec.command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "printf '%s' \"${{{VAR}-<none>}}\" > {dir}/env-{service}.tmp; \
+                 mv {dir}/env-{service}.tmp {dir}/env-{service}; exec sleep 300",
+                dir = self.job.display()
+            ),
+        ];
+        let c = self.call(
+            service,
+            n,
+            None,
+            None,
+            json!({"op": "create", "spec": spec}),
+        );
+        assert_eq!(c["ok"], json!(true), "{c}");
+        self.bind(service, SLOT, RESOURCE).unwrap();
+        let r = self.prepare(service, n + 1);
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let inc = IncarnationId::parse(inc_of(&r).as_str()).unwrap();
+        let rec = self.server.prepared_activation(&inc).unwrap();
+        (inc, rec)
+    }
+
+    /// What the probe saw, once it ran.
+    fn seen(&self, service: &str) -> Option<Vec<u8>> {
+        let p = self.job.join(format!("env-{service}"));
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if let Ok(b) = std::fs::read(&p) {
+                return Some(b);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// The held process's own environment, read from the host.
+    fn held_environ(&self, inc: &IncarnationId) -> Vec<u8> {
+        let pid = self
+            .server
+            .journal()
+            .incarnation(inc)
+            .unwrap()
+            .identity
+            .unwrap()
+            .pid;
+        std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default()
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(files_under(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn env_for(rec: &PreparedRecord) -> activation::ReleaseEnv {
+    let mut e = activation::ReleaseEnv::new(rec.incarnation_id, rec.nonce);
+    e.push(VAR, SECRET).unwrap();
+    e
+}
+
+#[test]
+fn an_opted_in_workload_sees_its_ccsd_variable_only_after_activation() {
+    let r = rig("env-in", |_| {});
+    let (inc, rec) = r.prepared_probe("db-app", 10);
+    // Held, and handed the variable: nothing has it yet, not even the held process.
+    r.server
+        .present_receipt_with_env(&inc, r.signer.sign(body_for(&rec)), env_for(&rec))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(r.seen_now("db-app").is_none(), "code ran before activation");
+    assert!(
+        !contains(&r.held_environ(&inc), SECRET),
+        "the held process had the value before its release"
+    );
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(true), "{a}");
+    assert_eq!(r.seen("db-app").as_deref(), Some(SECRET));
+    // The activate result records the names and the lower-security exposure, never the value.
+    let rec_env = &a["result"]["result"]["release_env"];
+    assert_eq!(rec_env["names"], json!([VAR]), "{a}");
+    assert_eq!(rec_env["security"], json!("lower"), "{a}");
+    assert!(rec_env["exposure"]
+        .as_str()
+        .is_some_and(|x| x.contains("lower security")));
+    assert!(!contains(a.to_string().as_bytes(), SECRET));
+    // No file the daemon wrote holds the value.
+    for f in files_under(&r.root.path().join("state")) {
+        assert!(
+            !contains(&std::fs::read(&f).unwrap_or_default(), SECRET),
+            "{} holds the value",
+            f.display()
+        );
+    }
+}
+
+#[test]
+fn a_workload_without_the_opt_in_sees_no_variable() {
+    let r = rig("env-out", |_| {});
+    let (inc, rec) = r.prepared_probe("db-app", 10);
+    // CCSD issued a receipt and no environment: the policy did not name the opt-in.
+    r.server
+        .present_receipt(&inc, r.signer.sign(body_for(&rec)))
+        .unwrap();
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(true), "{a}");
+    assert_eq!(r.seen("db-app").as_deref(), Some(&b"<none>"[..]));
+    assert!(a["result"]["result"].get("release_env").is_none(), "{a}");
+}
+
+#[test]
+fn only_the_bound_incarnation_receives_the_variable() {
+    let r = rig("env-only", |_| {});
+    let (inc_a, rec_a) = r.prepared_probe("db-a", 10);
+    let (inc_b, rec_b) = r.prepared_probe("db-b", 30);
+    // A's environment presented for B is refused by name, with B's own receipt or A's.
+    let e = r
+        .server
+        .present_receipt_with_env(&inc_b, r.signer.sign(body_for(&rec_b)), env_for(&rec_a))
+        .unwrap_err();
+    assert!(e.reason.contains("release-env-wrong-incarnation"), "{e:?}");
+    let e = r
+        .server
+        .present_receipt_with_env(&inc_b, r.signer.sign(body_for(&rec_a)), env_for(&rec_b))
+        .unwrap_err();
+    assert!(e.reason.contains("release-env-wrong-incarnation"), "{e:?}");
+    // A gets it. B, activated with its own receipt and no environment, does not.
+    r.server
+        .present_receipt_with_env(&inc_a, r.signer.sign(body_for(&rec_a)), env_for(&rec_a))
+        .unwrap();
+    r.server
+        .present_receipt(&inc_b, r.signer.sign(body_for(&rec_b)))
+        .unwrap();
+    assert_eq!(r.activate("db-a", 50, inc_a.as_str())["ok"], json!(true));
+    assert_eq!(r.activate("db-b", 51, inc_b.as_str())["ok"], json!(true));
+    assert_eq!(r.seen("db-a").as_deref(), Some(SECRET));
+    assert_eq!(r.seen("db-b").as_deref(), Some(&b"<none>"[..]));
+}
+
+#[test]
+fn a_launcher_that_cannot_set_the_variable_at_release_is_refused_before_activation() {
+    let r = rig_with("env-nolaunch", |_| {}, false);
+    let (inc, rec) = r.prepared_probe("db-app", 10);
+    let e = r
+        .server
+        .present_receipt_with_env(&inc, r.signer.sign(body_for(&rec)), env_for(&rec))
+        .unwrap_err();
+    assert!(e.reason.contains("release-env-unsupported"), "{e:?}");
+    // Nothing was held for it, so nothing activates with a variable silently dropped.
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert!(reason(&a).contains("activation-receipt-required"), "{a}");
+    assert!(r.seen_now("db-app").is_none());
+}
+
+#[test]
+fn a_release_environment_refuses_names_the_loader_owns_and_never_prints_a_value() {
+    let mut e = activation::ReleaseEnv::new([1; 16], [2; 16]);
+    for bad in ["LD_PRELOAD", "PATH", "HOME", "lower", "1X", "", "A=B"] {
+        assert_eq!(
+            e.push(bad, b"x"),
+            Err(activation::EnvFault::BadName),
+            "{bad}"
+        );
+    }
+    assert_eq!(e.push(VAR, b"a\0b"), Err(activation::EnvFault::ValueHasNul));
+    e.push(VAR, SECRET).unwrap();
+    assert_eq!(
+        e.push(VAR, b"again"),
+        Err(activation::EnvFault::DuplicateName)
+    );
+    let big = vec![b'x'; fastenv::ns::RELEASE_ENV_MAX];
+    assert_eq!(e.push("BIG", &big), Err(activation::EnvFault::TooLarge));
+    assert_eq!(e.names(), &[VAR.to_owned()]);
+    assert!(!format!("{e:?}").contains("SYNTHETIC"));
+    assert!(fastenv::ns::release_env_well_formed(b"A=1\0B_2=\0"));
+    for bad in [&b""[..], b"A=1", b"=1\0", b"A\0", b"A-B=1\0"] {
+        assert!(!fastenv::ns::release_env_well_formed(bad), "{bad:?}");
+    }
 }
