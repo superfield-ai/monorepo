@@ -29,11 +29,17 @@
 //! `ScramSha256` until that value is dropped right after the exchange, and it
 //! does not zeroize them. The `BrokerSecret` itself is zeroized on drop.
 //!
+//! Two authorities decide connections. [`WireCore`] is the production one:
+//! the `ccsd-pg-broker` process (`src/bin/ccsd-pg-broker.rs`), running as the
+//! configured broker UID, asks core over core's socket with wire types 61 to
+//! 64. Core takes the broker's identity from the socket's kernel peer UID and
+//! refuses any peer that is not the configured broker UID, so only that
+//! process ever receives the password. [`InProcessCore`] calls a [`Runtime`]
+//! in the same process, for the library tests.
+//!
 //! Not implemented here: TLS to the upstream (so the upstream must be a
-//! loopback address, refused otherwise), `CancelRequest` forwarding (the
-//! broker closes such a connection), and a broker process with its own UID
-//! and a wire client to core. [`InProcessCore`] is the in-process authority
-//! the tests use.
+//! loopback address, refused otherwise), and `CancelRequest` forwarding (the
+//! broker closes such a connection).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -52,7 +58,7 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::time::{timeout_at, Instant};
 
 use crate::runtime::{
-    db_connect_hash, DbConnect, DbGrant, Liveness, ProxyAuthorization, Refusal, Runtime,
+    db_connect_hash, BrokerSecret, DbConnect, DbGrant, Liveness, ProxyAuthorization, Runtime,
     STREAM_REAUTH_SECS,
 };
 
@@ -86,11 +92,30 @@ pub const PASSTHROUGH_PARAMS: &[&str] = &[
     "timezone",
 ];
 
-/// Who decides each connection. In production this is core over its socket;
-/// [`InProcessCore`] calls a [`Runtime`] directly.
+/// Why an authority gave no grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Declined {
+    /// Core refused, with this refusal code ([`crate::runtime::Refusal::code`]).
+    Refused(u16),
+    /// Core could not be reached, or its reply was not the expected one.
+    Unavailable,
+}
+
+impl Declined {
+    /// The code the workload's error message names. `0` is an unreachable core.
+    pub fn code(&self) -> u16 {
+        match self {
+            Declined::Refused(c) => *c,
+            Declined::Unavailable => 0,
+        }
+    }
+}
+
+/// Who decides each connection. In production this is core over its socket
+/// ([`WireCore`]); [`InProcessCore`] calls a [`Runtime`] directly.
 pub trait Authority: Send + Sync + 'static {
-    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Refusal>;
-    fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Refusal>;
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined>;
+    fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Declined>;
     fn end(&self, connection_hash: [u8; 32]);
 }
 
@@ -106,23 +131,169 @@ pub struct InProcessCore {
 }
 
 impl Authority for InProcessCore {
-    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Refusal> {
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
         self.rt
             .authorize_db_connection(self.broker_uid, self.session_id, c, (self.live)())
+            .map_err(|r| Declined::Refused(r.code()))
     }
 
-    fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Refusal> {
-        self.rt.reauthorize_proxy_stream(
-            self.broker_uid,
-            self.session_id,
-            connection_hash,
-            (self.live)(),
-        )
+    fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
+        self.rt
+            .reauthorize_db_connection(
+                self.broker_uid,
+                self.session_id,
+                connection_hash,
+                (self.live)(),
+            )
+            .map_err(|r| Declined::Refused(r.code()))
     }
 
     fn end(&self, connection_hash: [u8; 32]) {
         self.rt
-            .end_proxy_request(self.broker_uid, self.session_id, connection_hash);
+            .end_db_connection(self.broker_uid, self.session_id, connection_hash);
+    }
+}
+
+/// The broker's authority when core is another process: one request frame
+/// per call over core's Unix socket (wire types 61 to 64). Core identifies
+/// this process by its kernel UID, so nothing here claims to be a broker.
+/// Liveness is this process's observation: the configured incarnation, seen
+/// now by the system clock.
+#[derive(Debug, Clone)]
+pub struct WireCore {
+    /// Core's socket.
+    pub socket: PathBuf,
+    pub session_id: [u8; 16],
+    pub incarnation_id: [u8; 16],
+    /// Bounds the connect, the write and the reply of one call.
+    pub timeout: Duration,
+}
+
+impl WireCore {
+    fn live_now(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// Sends one request and reads its reply. The reply's encoded bytes are
+    /// zeroized once decoded, because a grant carries the password.
+    fn call(&self, message: ccsd_protocol::Message) -> Result<ccsd_protocol::Message, Declined> {
+        use std::io::{Read, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(&self.socket)
+            .map_err(|_| Declined::Unavailable)?;
+        s.set_read_timeout(Some(self.timeout))
+            .and_then(|_| s.set_write_timeout(Some(self.timeout)))
+            .map_err(|_| Declined::Unavailable)?;
+        let mut request_id = [0u8; 16];
+        getrandom::fill(&mut request_id).map_err(|_| Declined::Unavailable)?;
+        let frame = ccsd_protocol::Frame {
+            request_id,
+            message,
+        };
+        s.write_all(&frame.encode())
+            .map_err(|_| Declined::Unavailable)?;
+        let mut prefix = [0u8; ccsd_protocol::LENGTH_PREFIX_LEN];
+        s.read_exact(&mut prefix)
+            .map_err(|_| Declined::Unavailable)?;
+        let len = ccsd_protocol::check_length(prefix).map_err(|_| Declined::Unavailable)?;
+        let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
+        s.read_exact(&mut payload)
+            .map_err(|_| Declined::Unavailable)?;
+        let reply =
+            ccsd_protocol::Frame::decode_payload(&payload).map_err(|_| Declined::Unavailable)?;
+        if reply.request_id != request_id {
+            return Err(Declined::Unavailable);
+        }
+        Ok(reply.message)
+    }
+}
+
+impl Authority for WireCore {
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        use ccsd_protocol::Message;
+        let hash = db_connect_hash(&c);
+        let reply = self.call(Message::AuthorizeDbConnection {
+            session_id: self.session_id,
+            path: c.path.to_string(),
+            destination: c.destination.to_string(),
+            database: c.database.to_string(),
+            role: c.role.to_string(),
+            scopes: c.scopes.iter().cloned().collect(),
+            client_uid: c.client_uid,
+            connection_id: c.connection_id,
+            incarnation_id: self.incarnation_id,
+            observed_at: self.live_now(),
+        })?;
+        match reply {
+            Message::DbConnectionAuthorized {
+                session_id,
+                connection_hash,
+                authorized_at,
+                expires_at,
+                policy_epoch,
+                version,
+                secret,
+            } if session_id == self.session_id && connection_hash == hash => {
+                let value = zeroize::Zeroizing::new(secret.expose().to_vec());
+                drop(secret);
+                Ok(DbGrant {
+                    auth: ProxyAuthorization {
+                        session_id,
+                        request_hash: connection_hash,
+                        authorized_at,
+                        expires_at,
+                        policy_epoch,
+                    },
+                    secret: BrokerSecret::new(
+                        session_id,
+                        c.path.to_string(),
+                        version,
+                        expires_at,
+                        value,
+                    ),
+                })
+            }
+            Message::RuntimeRefused { code, .. } => Err(Declined::Refused(code)),
+            _ => Err(Declined::Unavailable),
+        }
+    }
+
+    fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
+        use ccsd_protocol::Message;
+        let reply = self.call(Message::ReauthorizeDbConnection {
+            session_id: self.session_id,
+            connection_hash,
+            incarnation_id: self.incarnation_id,
+            observed_at: self.live_now(),
+        })?;
+        match reply {
+            Message::ProxyRequestAuthorized {
+                session_id,
+                request_hash,
+                authorized_at,
+                expires_at,
+                policy_epoch,
+            } if session_id == self.session_id && request_hash == connection_hash => {
+                Ok(ProxyAuthorization {
+                    session_id,
+                    request_hash,
+                    authorized_at,
+                    expires_at,
+                    policy_epoch,
+                })
+            }
+            Message::RuntimeRefused { code, .. } => Err(Declined::Refused(code)),
+            _ => Err(Declined::Unavailable),
+        }
+    }
+
+    fn end(&self, connection_hash: [u8; 32]) {
+        let _ = self.call(ccsd_protocol::Message::EndDbConnection {
+            session_id: self.session_id,
+            connection_hash,
+        });
     }
 }
 

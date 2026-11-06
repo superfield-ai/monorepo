@@ -20,7 +20,8 @@
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
 //! `ReauthorizeProxyStream`, `EndProxyRequest`, `ReleaseToBroker`,
-//! `SecretStore` and `SecretRelease`) are
+//! `SecretStore`, `SecretRelease` and the database broker messages
+//! `AuthorizeDbConnection`, `ReauthorizeDbConnection` and `EndDbConnection`) are
 //! dispatched to a [`Runtime`] only when one was attached with
 //! [`Daemon::with_runtime`]. Without one each gets
 //! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches no runtime. This
@@ -30,6 +31,13 @@
 //! policy (ADR 0012). Its refusal reason names `unknown secret` or
 //! `unauthorized peer`. No log line holds a frame body, so no secret value
 //! reaches the log. [`Daemon::with_log_sink`] lets a test capture every line.
+//!
+//! The database broker messages serve the `ccsd-pg-broker` process (ADR 0013).
+//! The broker UID passed to the runtime is the connection's kernel peer UID.
+//! The runtime refuses, with `RuntimeRefused` and no password, any peer that
+//! is not a configured broker UID of a Postgres provider. Only a granted
+//! `DbConnectionAuthorized` carries a password, and every reply frame's
+//! encoded bytes are zeroized after the write.
 //!
 //! Not implemented yet: per-peer connection and concurrency limits.
 
@@ -682,6 +690,102 @@ async fn serve_connection(
                     })
                     .map_err(DaemonOutcomeError::Release)
             }
+            Message::AuthorizeDbConnection {
+                session_id,
+                path,
+                destination,
+                database,
+                role,
+                scopes,
+                client_uid,
+                connection_id,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let c = crate::runtime::DbConnect {
+                    path: &path,
+                    destination: &destination,
+                    database: &database,
+                    role: &role,
+                    scopes: scopes.into_iter().collect(),
+                    client_uid,
+                    connection_id,
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                // The broker is the kernel's answer for this connection.
+                // Nothing in the frame names it.
+                rt.authorize_db_connection(peer.uid, session_id, c, live)
+                    .map(|grant| Message::DbConnectionAuthorized {
+                        session_id: grant.auth.session_id,
+                        connection_hash: grant.auth.request_hash,
+                        authorized_at: grant.auth.authorized_at,
+                        expires_at: grant.auth.expires_at,
+                        policy_epoch: grant.auth.policy_epoch,
+                        version: grant.secret.version,
+                        secret: ccsd_protocol::SecretBytes::new(grant.secret.expose().to_vec()),
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ReauthorizeDbConnection {
+                session_id,
+                connection_hash,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                rt.reauthorize_db_connection(peer.uid, session_id, connection_hash, live)
+                    .map(|auth| Message::ProxyRequestAuthorized {
+                        session_id: auth.session_id,
+                        request_hash: auth.request_hash,
+                        authorized_at: auth.authorized_at,
+                        expires_at: auth.expires_at,
+                        policy_epoch: auth.policy_epoch,
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::EndDbConnection {
+                session_id,
+                connection_hash,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.end_db_connection(peer.uid, session_id, connection_hash);
+                Ok(Message::ControlOk)
+            }
             Message::Pong(_)
             | Message::KeyInfo { .. }
             | Message::Signature(_)
@@ -695,6 +799,7 @@ async fn serve_connection(
             | Message::ProxyRequestAuthorized { .. }
             | Message::BrokerRelease { .. }
             | Message::SecretReleased { .. }
+            | Message::DbConnectionAuthorized { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {
                 log(format_args!(
@@ -800,7 +905,8 @@ async fn read_frame(
 }
 
 async fn write_frame(stream: &mut UnixStream, config: &Config, frame: &Frame) -> io::Result<()> {
-    let bytes = frame.encode();
+    // A reply may carry a secret: zeroize its encoding once written.
+    let bytes = zeroize::Zeroizing::new(frame.encode());
     match tokio::time::timeout(config.frame_deadline, stream.write_all(&bytes)).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(

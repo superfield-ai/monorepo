@@ -53,6 +53,9 @@
 //! | 56, 57  | `ReleaseToBroker`, `BrokerRelease` | client → daemon, daemon → client |
 //! | 58      | `SecretStore` (answered by `VaultVersion`) | client → daemon |
 //! | 59, 60  | `SecretRelease`, `SecretReleased` | client → daemon, daemon → client |
+//! | 61, 62  | `AuthorizeDbConnection`, `DbConnectionAuthorized` | broker → daemon, daemon → broker |
+//! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
+//! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -66,6 +69,23 @@
 //! `[path, version, secret]`. A refusal is `RuntimeRefused` whose reason names
 //! `unknown secret` or `unauthorized peer`. Both secret fields are
 //! [`SecretBytes`], whose `Debug` output never shows the value.
+//!
+//! Database broker messages, added 6 November 2026 for the Postgres
+//! static-key broker process (`ccsd/docs/adr/0013-postgres-static-key-broker.md`).
+//! They are new type numbers in version 1: no existing type changed meaning,
+//! so the version stays 1. A `ccsd-pg-broker` process asks core once per
+//! workload connection. `AuthorizeDbConnection` body is `[session_id, path,
+//! destination, database, role, scopes, client_uid, connection_id,
+//! incarnation_id, observed_at]`, where `client_uid` is the workload's kernel
+//! UID the broker read from its own endpoint. `DbConnectionAuthorized` body is
+//! `[session_id, connection_hash, authorized_at, expires_at, policy_epoch,
+//! version, secret]`: the role password for this one upstream handshake.
+//! Core decides the broker from the connection's kernel peer UID, never from
+//! a field: a peer that is not the configured broker UID of a Postgres
+//! provider gets `RuntimeRefused` and no password. `ReauthorizeDbConnection`
+//! body is `[session_id, connection_hash, incarnation_id, observed_at]`.
+//! `EndDbConnection` body is `[session_id, connection_hash]`. The secret field
+//! is [`SecretBytes`].
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -177,6 +197,10 @@ pub mod message_type {
     pub const SECRET_STORE: u64 = 58;
     pub const SECRET_RELEASE: u64 = 59;
     pub const SECRET_RELEASED: u64 = 60;
+    pub const AUTHORIZE_DB_CONNECTION: u64 = 61;
+    pub const DB_CONNECTION_AUTHORIZED: u64 = 62;
+    pub const REAUTHORIZE_DB_CONNECTION: u64 = 63;
+    pub const END_DB_CONNECTION: u64 = 64;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -433,6 +457,47 @@ pub enum Message {
         version: u64,
         secret: SecretBytes,
     },
+    /// A Postgres broker asks core to authorize one workload connection
+    /// (ADR 0013); answered by `DbConnectionAuthorized`. The broker is the
+    /// connection's kernel peer UID, not a field of this body.
+    AuthorizeDbConnection {
+        session_id: [u8; 16],
+        path: String,
+        /// The upstream `host:port`. Policy must name it.
+        destination: String,
+        database: String,
+        role: String,
+        scopes: Vec<String>,
+        /// The workload's kernel UID, read by the broker from its endpoint.
+        client_uid: u32,
+        connection_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    /// A granted database connection and the role password for its one
+    /// upstream handshake.
+    DbConnectionAuthorized {
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+        authorized_at: u64,
+        expires_at: u64,
+        policy_epoch: u64,
+        version: u64,
+        secret: SecretBytes,
+    },
+    /// Reauthorizes an open database connection before its window ends;
+    /// answered by `ProxyRequestAuthorized`.
+    ReauthorizeDbConnection {
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    /// Tells core a database connection ended; answered by `ControlOk`.
+    EndDbConnection {
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+    },
     /// The runtime refused a control request; carries its refusal code and reason.
     RuntimeRefused { code: u16, reason: String },
     /// A protocol-level error.
@@ -478,6 +543,10 @@ impl Message {
             Self::SecretStore { .. } => message_type::SECRET_STORE,
             Self::SecretRelease { .. } => message_type::SECRET_RELEASE,
             Self::SecretReleased { .. } => message_type::SECRET_RELEASED,
+            Self::AuthorizeDbConnection { .. } => message_type::AUTHORIZE_DB_CONNECTION,
+            Self::DbConnectionAuthorized { .. } => message_type::DB_CONNECTION_AUTHORIZED,
+            Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
+            Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
@@ -817,6 +886,64 @@ impl Frame {
                 Value::Text(path.clone()),
                 Value::Integer((*version).into()),
                 Value::Bytes(secret.expose().to_vec()),
+            ]),
+            Message::AuthorizeDbConnection {
+                session_id,
+                path,
+                destination,
+                database,
+                role,
+                scopes,
+                client_uid,
+                connection_id,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(path.clone()),
+                Value::Text(destination.clone()),
+                Value::Text(database.clone()),
+                Value::Text(role.clone()),
+                Value::Array(scopes.iter().cloned().map(Value::Text).collect()),
+                Value::Integer((*client_uid as u64).into()),
+                Value::Bytes(connection_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::DbConnectionAuthorized {
+                session_id,
+                connection_hash,
+                authorized_at,
+                expires_at,
+                policy_epoch,
+                version,
+                secret,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(connection_hash.to_vec()),
+                Value::Integer((*authorized_at).into()),
+                Value::Integer((*expires_at).into()),
+                Value::Integer((*policy_epoch).into()),
+                Value::Integer((*version).into()),
+                Value::Bytes(secret.expose().to_vec()),
+            ]),
+            Message::ReauthorizeDbConnection {
+                session_id,
+                connection_hash,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(connection_hash.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::EndDbConnection {
+                session_id,
+                connection_hash,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(connection_hash.to_vec()),
             ]),
             Message::RuntimeRefused { code, reason } => Value::Array(vec![
                 Value::Integer((*code as u64).into()),
@@ -1246,6 +1373,62 @@ impl Frame {
                     path: text_val(path_v)?,
                     version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
                     secret: SecretBytes::new(bytes_val(sec_v)?),
+                }
+            }
+            message_type::AUTHORIZE_DB_CONNECTION => {
+                let [sid_v, path_v, dest_v, db_v, role_v, sc_v, uid_v, cid_v, inc_v, obs_v] =
+                    array_n(body)?;
+                let Value::Array(sc_arr) = sc_v else {
+                    return Err(DecodeError::Shape("scopes is not an array"));
+                };
+                let mut scopes = Vec::with_capacity(sc_arr.len());
+                for s in sc_arr {
+                    scopes.push(text_val(s)?);
+                }
+                Message::AuthorizeDbConnection {
+                    session_id: fixed(sid_v)?,
+                    path: text_val(path_v)?,
+                    destination: text_val(dest_v)?,
+                    database: text_val(db_v)?,
+                    role: text_val(role_v)?,
+                    scopes,
+                    client_uid: u32_val(&uid_v)?,
+                    connection_id: fixed(cid_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::DB_CONNECTION_AUTHORIZED => {
+                let [sid_v, hash_v, auth_v, exp_v, ep_v, ver_v, sec_v] = array_n(body)?;
+                Message::DbConnectionAuthorized {
+                    session_id: fixed(sid_v)?,
+                    connection_hash: fixed(hash_v)?,
+                    authorized_at: as_u64(&auth_v)
+                        .ok_or(DecodeError::Shape("authorized_at is not a uint"))?,
+                    expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expires_at is not a uint"))?,
+                    policy_epoch: as_u64(&ep_v)
+                        .ok_or(DecodeError::Shape("policy_epoch is not a uint"))?,
+                    version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
+                    secret: SecretBytes::new(bytes_val(sec_v)?),
+                }
+            }
+            message_type::REAUTHORIZE_DB_CONNECTION => {
+                let [sid_v, hash_v, inc_v, obs_v] = array_n(body)?;
+                Message::ReauthorizeDbConnection {
+                    session_id: fixed(sid_v)?,
+                    connection_hash: fixed(hash_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::END_DB_CONNECTION => {
+                let [sid_v, hash_v] = pair(body)?;
+                Message::EndDbConnection {
+                    session_id: fixed(sid_v)?,
+                    connection_hash: fixed(hash_v)?,
                 }
             }
             message_type::RUNTIME_REFUSED => {
@@ -1882,6 +2065,103 @@ mod tests {
         ));
         assert!(matches!(
             Frame::decode_payload(&bad_secret),
+            Err(DecodeError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn db_broker_messages_round_trip_keep_their_numbers_and_never_debug_the_password() {
+        const PW: &[u8] = b"SYNTHETIC-DB-PASSWORD-broker-9a2f";
+        let messages = vec![
+            Message::AuthorizeDbConnection {
+                session_id: [1; 16],
+                path: "/app/db".into(),
+                destination: "127.0.0.1:6000".into(),
+                database: "appdb".into(),
+                role: "app".into(),
+                scopes: vec!["connect".into()],
+                client_uid: 1000,
+                connection_id: [4; 16],
+                incarnation_id: [2; 16],
+                observed_at: 100,
+            },
+            Message::DbConnectionAuthorized {
+                session_id: [1; 16],
+                connection_hash: [7; 32],
+                authorized_at: 100,
+                expires_at: 105,
+                policy_epoch: 1,
+                version: 1,
+                secret: SecretBytes::new(PW.to_vec()),
+            },
+            Message::ReauthorizeDbConnection {
+                session_id: [1; 16],
+                connection_hash: [7; 32],
+                incarnation_id: [2; 16],
+                observed_at: 104,
+            },
+            Message::EndDbConnection {
+                session_id: [1; 16],
+                connection_hash: [7; 32],
+            },
+        ];
+        // Appended numbers: no existing type was renumbered.
+        let types = [61, 62, 63, 64];
+        for (message, ty) in messages.into_iter().zip(types) {
+            assert_eq!(message.message_type(), ty);
+            assert!(!format!("{message:?}").contains("SYNTHETIC"));
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert!(!format!("{frame:?}").contains("SYNTHETIC"));
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        assert_eq!(message_type::SECRET_RELEASED, 60);
+        assert_eq!(VERSION, 1);
+        // The broker is never a field: an authorization that names one more
+        // value, such as a claimed broker UID, is malformed.
+        let mut fields = vec![
+            Value::Bytes(vec![1; 16]),
+            Value::Text("/app/db".into()),
+            Value::Text("127.0.0.1:6000".into()),
+            Value::Text("appdb".into()),
+            Value::Text("app".into()),
+            Value::Array(vec![]),
+            Value::Integer(1000.into()),
+            Value::Bytes(vec![4; 16]),
+            Value::Bytes(vec![2; 16]),
+            Value::Integer(100.into()),
+        ];
+        fields.push(Value::Integer(3000.into()));
+        let extra = payload(&frame_value(
+            1,
+            message_type::AUTHORIZE_DB_CONNECTION,
+            Value::Array(fields),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&extra),
+            Err(DecodeError::Shape(_))
+        ));
+        // A client UID that does not fit 32 bits is malformed.
+        let wide = payload(&frame_value(
+            1,
+            message_type::AUTHORIZE_DB_CONNECTION,
+            Value::Array(vec![
+                Value::Bytes(vec![1; 16]),
+                Value::Text("/app/db".into()),
+                Value::Text("127.0.0.1:6000".into()),
+                Value::Text("appdb".into()),
+                Value::Text("app".into()),
+                Value::Array(vec![]),
+                Value::Integer((u64::from(u32::MAX) + 1).into()),
+                Value::Bytes(vec![4; 16]),
+                Value::Bytes(vec![2; 16]),
+                Value::Integer(100.into()),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&wide),
             Err(DecodeError::Shape(_))
         ));
     }
