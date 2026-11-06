@@ -93,11 +93,12 @@ fn platform(dir: &Dir, host: &str, port: u16, password: &str, db: &str) -> Comma
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir.0.join("data"))
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
-        .env("PLATFORM_DB_HOST", host)
-        .env("PLATFORM_DB_PORT", port.to_string())
-        .env("PLATFORM_DB_USER", USER)
-        .env("PLATFORM_DB_PASSWORD", password)
-        .env("PLATFORM_DB_NAME", db)
+        .env("MELT_DB_HOST", host)
+        .env("MELT_DB_PORT", port.to_string())
+        .env("MELT_DB_USER", USER)
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+        .env("MELT_DB_PASSWORD", password)
+        .env("MELT_DB_NAME", db)
         .env(
             "PLATFORM_DB_TIMEOUT_SECS",
             melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),

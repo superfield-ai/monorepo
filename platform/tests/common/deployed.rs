@@ -32,8 +32,23 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// melt-cli's real CCSD for tests: core behind its daemon socket and the real Postgres broker, in this test process
+/// (feature melt-deploy-db-password-via-lease). Shared by path, so Platform's harness copies none of it.
+#[path = "../../../melt/crates/melt-cli/tests/support_ccsd/mod.rs"]
+pub mod support_ccsd;
 
 pub const CGROUP: &str = "/sys/fs/cgroup/melt-deploy-test";
+
+/// The number in every broker endpoint's socket name, `.s.PGSQL.<n>`. No TCP port is opened, and never 5432.
+pub const BROKER_SOCKET: u16 = 6561;
+/// The database every Platform workload of a run reaches.
+pub const APP_DB: &str = "superfield_app";
+/// The role the Platform edge connects as.
+pub const APP_ROLE: &str = "app_rw";
 pub const TOKEN: &str = "0123456789abcdef0123456789abcdef-deploy";
 
 pub fn target_dir() -> PathBuf {
@@ -352,6 +367,8 @@ pub struct Host {
     pub spec_file: PathBuf,
     /// The edge's certificate, when the run serves TLS.
     pub tls: Option<Tls>,
+    /// CCSD holding every role password and one broker per database workload, once [`init_host`] ran.
+    pub ccsd: OnceLock<Brokers>,
 }
 
 /// The throwaway authority of one run, and the server certificate it signs for the loopback address.
@@ -443,6 +460,7 @@ impl Host {
             edge_port: edge_lease.port,
             edge_lease,
             tls: None,
+            ccsd: OnceLock::new(),
         };
         if tls {
             h.tls = Some(throwaway_tls(&h.scratch));
@@ -550,12 +568,22 @@ impl Host {
         )
     }
 
-    /// The database settings of a Platform process: the settings are plain, the password is a file.
-    pub fn db_env(&self, user: &str, password_file: &str) -> String {
+    /// The `database` block of the Platform workload `name`: it connects as `role` through its own CCSD Postgres
+    /// broker, and `melt deploy` sets melt-pg's `MELT_DB_*` from it and mounts that endpoint alone. No password is a
+    /// file, a mount, or an environment variable (melt's `docs/design/deploy.md`, "Database passwords").
+    pub fn database(&self, name: &str, role: &str) -> String {
+        let endpoint = self.brokers().endpoint(name, role, APP_DB);
         format!(
-            "      PLATFORM_DB_HOST: 127.0.0.1\n      PLATFORM_DB_PORT: '{}'\n      PLATFORM_DB_USER: {user}\n      PLATFORM_DB_NAME: superfield_app\n      PLATFORM_DB_PASSWORD_FILE: {password_file}\n",
-            self.pg.port
+            "    database: {{role: {role}, name: {APP_DB}, endpoint: {}, socket: {BROKER_SOCKET}}}\n",
+            endpoint.display()
         )
+    }
+
+    /// The run's CCSD and brokers. [`init_host`] starts them.
+    pub fn brokers(&self) -> &Brokers {
+        self.ccsd
+            .get()
+            .expect("init_host starts CCSD before a database workload is named")
     }
 
     /// One Platform workload. The tier lets it reach the TCP ports it declares: the database's.
@@ -583,62 +611,38 @@ impl Host {
         )
     }
 
-    pub fn seed_job(&self, digest: &Digest, admin: &Path) -> String {
+    /// The seed job: the schema, as the admin role, through its own broker.
+    pub fn seed_job(&self, digest: &Digest) -> String {
         self.platform_entry(
             "seed",
             digest,
             &format!(
                 // Let melt deploy use its job completion deadline. The seed command's own Postgres client
                 // deadline is the load-sensitive guard; this test must not add a shorter wall-clock limit.
-                "    args: [seed]\n    env:\n{}    secrets: {{admin-password: {}}}\n",
-                self.db_env(PG_USER, "/run/secrets/admin-password"),
-                admin.display()
+                "    args: [seed]\n{}",
+                self.database("seed", PG_USER)
             ),
         )
     }
 
-    pub fn edge(
-        &self,
-        digest: &Digest,
-        app_password: &Path,
-        token: &Path,
-        extra_env: &str,
-    ) -> String {
-        self.edge_named(
-            "platform",
-            self.edge_port,
-            digest,
-            app_password,
-            token,
-            extra_env,
-            &[],
-        )
+    pub fn edge(&self, digest: &Digest, token: &Path, extra_env: &str) -> String {
+        self.edge_named("platform", self.edge_port, digest, token, extra_env, &[])
     }
 
     /// One Platform edge named `name`, listening on `port`, with its data volume. `extra_env` lines go into its
     /// environment and `extra_secrets` (name, host file) become `/run/secrets/<name>`. The database, token, and
-    /// TLS settings are the same for every edge of this run. Two edges of one run may share the database.
-    #[allow(clippy::too_many_arguments)]
+    /// TLS settings are the same for every edge of this run. Two edges of one run may share the database, each
+    /// through its own broker endpoint.
     pub fn edge_named(
         &self,
         name: &str,
         port: u16,
         digest: &Digest,
-        app_password: &Path,
         token: &Path,
         extra_env: &str,
         extra_secrets: &[(&str, &Path)],
     ) -> String {
-        self.edge_with_ports(
-            name,
-            port,
-            digest,
-            app_password,
-            token,
-            extra_env,
-            extra_secrets,
-            &[],
-        )
+        self.edge_with_ports(name, port, digest, token, extra_env, extra_secrets, &[])
     }
 
     /// As [`Host::edge_named`], and the edge may also connect to `extra_ports`, such as a local model provider.
@@ -648,7 +652,6 @@ impl Host {
         name: &str,
         port: u16,
         digest: &Digest,
-        app_password: &Path,
         token: &Path,
         extra_env: &str,
         extra_secrets: &[(&str, &Path)],
@@ -675,26 +678,24 @@ impl Host {
             name,
             digest,
             &format!(
-                "    env:\n      PLATFORM_BIND: 127.0.0.1:{port}\n      PLATFORM_DATA_DIR: /data\n      PLATFORM_TOKEN_FILE: /run/secrets/token\n{}{tls_env}{extra_env}    secrets: {{token: {}, db-password: {}{secrets}}}\n    volumes: {{data: /data}}\n    health: {health}\n    stop_grace_secs: 5\n",
-                self.db_env("app_rw", "/run/secrets/db-password"),
+                "    env:\n      PLATFORM_BIND: 127.0.0.1:{port}\n      PLATFORM_DATA_DIR: /data\n      PLATFORM_TOKEN_FILE: /run/secrets/token\n{tls_env}{extra_env}    secrets: {{token: {}{secrets}}}\n{}    volumes: {{data: /data}}\n    health: {health}\n    stop_grace_secs: 5\n",
                 token.display(),
-                app_password.display(),
+                self.database(name, APP_ROLE),
             ),
             extra_ports,
         )
     }
 
-    /// The `prices load` job: it loads the price file `prices` into the database as the admin role, the way the
-    /// seed job runs. The file is a secret, so the job reads it at `/run/secrets/prices`.
-    pub fn prices_job(&self, digest: &Digest, admin: &Path, prices: &Path) -> String {
+    /// The `prices load` job: it loads the price file `prices` into the database as the admin role through its own
+    /// broker, the way the seed job runs. The file is a secret, so the job reads it at `/run/secrets/prices`.
+    pub fn prices_job(&self, digest: &Digest, prices: &Path) -> String {
         self.platform_entry(
             "prices",
             digest,
             &format!(
-                "    args: [prices, load, /run/secrets/prices]\n    env:\n{}    secrets: {{admin-password: {}, prices: {}}}\n",
-                self.db_env(PG_USER, "/run/secrets/admin-password"),
-                admin.display(),
-                prices.display()
+                "    args: [prices, load, /run/secrets/prices]\n    secrets: {{prices: {}}}\n{}",
+                prices.display(),
+                self.database("prices", PG_USER)
             ),
         )
     }
@@ -1091,31 +1092,27 @@ pub fn clone_and_read(
     assert_eq!(fs::read_to_string(copy.join("README.md")).unwrap(), text);
 }
 
-/// The files a host's first release reads: the admin password for the seed job, the bootstrap token, and the
-/// application role's password.
+/// The file a host's first release reads: the bootstrap token. No database password is a file.
 pub struct Secrets {
-    pub admin: PathBuf,
     pub token: PathBuf,
-    pub app_password: PathBuf,
 }
 
-/// `melt init-host` on the run's Postgres: it makes the application roles and stores their passwords in CCSD, never
-/// in a file (feature melt-deploy-db-password-via-lease).
-///
-/// Platform still reads its database password from a file, `PLATFORM_DB_PASSWORD_FILE`. That contradicts the owner
-/// decision of 6 November 2026 that a password always comes from a credential manager, and moving Platform to the CCSD
-/// Postgres broker is Platform's own change. Until it lands, this harness stands in for the operator: it gives
-/// `app_rw` a password of its own and writes Platform's file, so Platform's deploy test keeps running.
+/// `melt init-host` on the run's Postgres: it makes the application roles and stores every role password, the
+/// admin's included, in CCSD, never in a file (feature melt-deploy-db-password-via-lease). CCSD is melt-cli's test
+/// core, whose policy lets this UID's brokers read `/melt/db/app_rw` and the admin's entry, so each database
+/// workload reaches Postgres through its own broker ([`Host::database`]).
 pub fn init_host(h: &Host) -> Secrets {
-    let admin = h.secret("admin-password", &h.pg.password);
     let token = h.secret("platform-token", TOKEN);
     let secrets = h.scratch.join("init-host");
-    let ccsd = crate::common::ccsd::Ccsd::start_with_store();
-    // SAFETY: getuid takes no arguments.
-    let uid = unsafe { libc::getuid() }.to_string();
+    let upstream = format!("{}:{}", h.pg.host, h.pg.port).parse().unwrap();
+    let admin_path = format!("/melt/db/{PG_USER}");
+    let app_path = format!("/melt/db/{APP_ROLE}");
+    let ccsd = support_ccsd::TestCcsd::start(upstream, &[&app_path, &admin_path]);
     let init = h.melt(
         &[
             "init-host",
+            "--host",
+            h.pg.host,
             "--port",
             &h.pg.port.to_string(),
             "--out",
@@ -1123,25 +1120,216 @@ pub fn init_host(h: &Host) -> Secrets {
             "--ccsd-socket",
             ccsd.socket.to_str().unwrap(),
             "--owner-uid",
-            &uid,
+            &support_ccsd::me().to_string(),
             "--generate",
         ],
         &format!("{}\n", h.pg.password),
     );
     assert_eq!(init.code, 0, "{}", init.text);
-    assert!(init.text.contains("/melt/db/app_rw"), "{}", init.text);
+    assert!(init.text.contains(&app_path), "{}", init.text);
     assert!(
         !secrets.join("db").exists(),
         "init-host wrote a password file"
     );
-    drop(ccsd);
-    let password = uuid::Uuid::new_v4().simple().to_string();
-    h.pg.psql(&format!("alter role app_rw password '{password}'"))
-        .expect("set the interim app_rw password");
-    let app_password = h.secret("app-rw-password", &password);
-    Secrets {
-        admin,
-        token,
-        app_password,
+    let phrase = init.text.lines().last().unwrap().trim().to_string();
+    let app_password = role_password(&phrase, APP_ROLE);
+    // The recomputed password is the real one: it logs in, directly, as the role. So a scan for it is a scan for
+    // the password the broker holds.
+    melt_pg::Connection::connect(&ConnectOptions {
+        user: APP_ROLE.into(),
+        password: Redacted::new(app_password.clone()),
+        ..h.db_options(APP_DB)
+    })
+    .unwrap_or_else(|e| panic!("{APP_ROLE} with the derived password: {e}"));
+    let brokers = Brokers::new(ccsd, vec![h.pg.password.clone(), app_password], secrets);
+    assert!(h.ccsd.set(brokers).is_ok(), "init_host ran twice");
+    Secrets { token }
+}
+
+/// `melt init-host`'s password for `role` at epoch 1, recomputed from the phrase it printed: HKDF-SHA256 with salt
+/// `melt-init-host-v1` and info `epoch:1:db-role:<role>`, base64url (melt-cli's `tests/deploy_db_broker.rs` does the
+/// same with the `hkdf` crate; this uses `ring`, which Platform already links).
+pub fn role_password(phrase: &str, role: &str) -> String {
+    use base64::Engine as _;
+    let entropy = melt_auth::mnemonic::parse(phrase).unwrap();
+    let prk =
+        ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"melt-init-host-v1").extract(&entropy[..]);
+    let info = format!("epoch:1:db-role:{role}");
+    let info = [info.as_bytes()];
+    let okm = prk.expand(&info, ring::hkdf::HKDF_SHA256).unwrap();
+    let mut out = [0u8; 32];
+    okm.fill(&mut out).unwrap();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out)
+}
+
+/// Every bound broker session of a run, `(session, incarnation, last bound or renewed)`, which the renewer keeps
+/// alive.
+type Sessions = Arc<Mutex<Vec<([u8; 16], [u8; 16], std::time::Instant)>>>;
+
+/// One broker endpoint: its directory, and the CCSD session it serves under.
+struct Endpoint {
+    dir: support_ccsd::Dir,
+    session: [u8; 16],
+    incarnation: [u8; 16],
+}
+
+/// CCSD core, every role password it holds, and one broker per database workload of the run.
+///
+/// The harness stands in for what CCSD does not do yet (melt's `docs/design/deploy.md`, "What the operator still
+/// does by hand"): it binds a session for each workload, starts its broker, and renews each session before its
+/// 60-second window ends, as CCSD's lifecycle watcher would. One UID is administrator, broker and workload, the
+/// development host's limit.
+pub struct Brokers {
+    ccsd: support_ccsd::TestCcsd,
+    /// The admin's password and the application role's, for the no-secret scan.
+    pub passwords: Vec<String>,
+    /// What `melt init-host` wrote: the key file, and never a password.
+    pub init_out: PathBuf,
+    endpoints: Mutex<BTreeMap<String, Endpoint>>,
+    sessions: Sessions,
+    stop: Arc<AtomicBool>,
+    renewer: Option<std::thread::JoinHandle<()>>,
+    /// The runtime every broker and its relays run on.
+    relays: tokio::runtime::Runtime,
+}
+
+impl Brokers {
+    fn new(ccsd: support_ccsd::TestCcsd, passwords: Vec<String>, init_out: PathBuf) -> Brokers {
+        let sessions: Sessions = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let renewer = {
+            let (rt, sessions, stop) = (
+                Arc::clone(&ccsd.rt),
+                Arc::clone(&sessions),
+                Arc::clone(&stop),
+            );
+            std::thread::spawn(move || {
+                // Core refuses a renewal sooner than 20 s after the last one, and the window is 60 s. Each session is
+                // renewed 22 s after its last bind or renewal, and tried again every second until core takes it.
+                let due = std::time::Duration::from_secs(22);
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    for (session, incarnation, last) in sessions.lock().unwrap().iter_mut() {
+                        if last.elapsed() < due {
+                            continue;
+                        }
+                        let seen = ccsd_core::runtime::Presence {
+                            incarnation_id: *incarnation,
+                            service_id: [1; 16],
+                            digest: [8; 32],
+                            observed_at: support_ccsd::now(),
+                        };
+                        match rt.renew_session(support_ccsd::me(), *session, seen) {
+                            Ok(_) => *last = std::time::Instant::now(),
+                            Err(e) => eprintln!("renewing a broker session failed: {e:?}"),
+                        }
+                    }
+                }
+            })
+        };
+        Brokers {
+            ccsd,
+            passwords,
+            init_out,
+            endpoints: Mutex::default(),
+            sessions,
+            stop,
+            renewer: Some(renewer),
+            relays: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap(),
+        }
+    }
+
+    /// The endpoint directory of workload `name`, serving `role` on `database`. The first call binds its session and
+    /// starts its broker. Each workload has its own: `melt deploy` refuses two workloads on one endpoint.
+    pub fn endpoint(&self, name: &str, role: &str, database: &str) -> PathBuf {
+        let mut endpoints = self.endpoints.lock().unwrap();
+        if let Some(e) = endpoints.get(name) {
+            return e.dir.0.clone();
+        }
+        let path = format!("/melt/db/{role}");
+        let mut incarnation = [0u8; 16];
+        getrandom::fill(&mut incarnation).unwrap();
+        let session = self.ccsd.session(&path, incarnation);
+        let dir = support_ccsd::Dir::new(&name.chars().take(8).collect::<String>());
+        // The broker runs on this harness's own runtime, not on the one CCSD core's daemon answers on: core makes
+        // every grant and reauthorization durable before it answers, and while it waits on the disk the relays of
+        // Platform's open connections must keep moving. Otherwise as `support_ccsd::TestCcsd::broker`.
+        let authority = Arc::new(ccsd_core::pg_broker::WireCore {
+            socket: self.ccsd.socket.clone(),
+            session_id: session,
+            incarnation_id: incarnation,
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let _g = self.relays.enter();
+        let broker = ccsd_core::pg_broker::PgBroker::bind(
+            ccsd_core::pg_broker::PgBrokerConfig {
+                socket_dir: dir.0.clone(),
+                socket_number: BROKER_SOCKET,
+                upstream: self.ccsd.upstream,
+                upstream_tls: None,
+                path: path.clone(),
+                database: database.into(),
+                role: role.into(),
+                scopes: std::collections::BTreeSet::from([support_ccsd::SCOPE.to_string()]),
+                handshake_timeout: std::time::Duration::from_secs(30),
+            },
+            authority,
+        )
+        .unwrap();
+        self.relays.spawn(broker.run());
+        self.sessions
+            .lock()
+            .unwrap()
+            .push((session, incarnation, std::time::Instant::now()));
+        let out = dir.0.clone();
+        endpoints.insert(
+            name.to_string(),
+            Endpoint {
+                dir,
+                session,
+                incarnation,
+            },
+        );
+        out
+    }
+
+    /// Every file under `dirs`, CCSD's store, what init-host wrote, and every broker endpoint that holds one of the
+    /// role passwords.
+    pub fn files_with_a_password(&self, dirs: &[&Path]) -> Vec<PathBuf> {
+        let endpoints = self.endpoints.lock().unwrap();
+        let mut all: Vec<&Path> = dirs.to_vec();
+        all.push(&self.ccsd.store.0);
+        all.push(&self.init_out);
+        all.extend(endpoints.values().map(|e| e.dir.0.as_path()));
+        let mut out = Vec::new();
+        for pw in &self.passwords {
+            for d in &all {
+                out.extend(support_ccsd::files_holding(d, pw.as_bytes()));
+            }
+        }
+        out
+    }
+
+    /// The role passwords `bytes` holds, by index into `passwords`.
+    pub fn leaks(&self, bytes: &[u8]) -> Vec<usize> {
+        self.passwords
+            .iter()
+            .enumerate()
+            .filter(|(_, pw)| bytes.windows(pw.len()).any(|w| w == pw.as_bytes()))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+impl Drop for Brokers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.renewer.take() {
+            let _ = t.join();
+        }
     }
 }

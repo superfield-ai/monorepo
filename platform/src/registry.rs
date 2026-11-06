@@ -3,7 +3,6 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection, PgError};
 
 use crate::pairing::State;
@@ -84,34 +83,70 @@ impl Timeouts {
     }
 }
 
-/// Connection settings from `PLATFORM_DB_*` for API and worker sessions ([`Timeouts::REQUEST`]).
+/// The retired `PLATFORM_DB_*` settings. A password never comes from a file, and Platform reads its database
+/// settings through `melt-pg` (`MELT_DB_*`, melt's `docs/design/pg.md`). Each is refused by name, so a stale deploy
+/// setting is seen and never silently ignored.
+pub const RETIRED_DB_KEYS: [&str; 6] = [
+    "PLATFORM_DB_HOST",
+    "PLATFORM_DB_PORT",
+    "PLATFORM_DB_USER",
+    "PLATFORM_DB_PASSWORD",
+    "PLATFORM_DB_PASSWORD_FILE",
+    "PLATFORM_DB_NAME",
+];
+
+/// Connection settings from `MELT_DB_*` for API and worker sessions ([`Timeouts::REQUEST`]).
 pub fn options_from_env() -> Option<ConnectOptions> {
     options_from_env_with(Timeouts::REQUEST)
 }
 
-/// Connection settings from `PLATFORM_DB_*`. All five must be present, or the registry is off. The password may
-/// come from `PLATFORM_DB_PASSWORD_FILE`. A file that cannot be read turns the registry off here, so the API
-/// checks it at startup (`secret_env`) and refuses to run instead. `defaults` gives the timeouts unless
-/// `PLATFORM_DB_TIMEOUT_SECS` is set.
+/// Connection settings from `MELT_DB_*`, or `None` when they are absent or refused. The API checks them at startup
+/// ([`check_db_env`]) and refuses to run on a refusal, so `None` here means the registry is off. `defaults` gives the
+/// timeouts unless `PLATFORM_DB_TIMEOUT_SECS` is set.
 pub fn options_from_env_with(defaults: Timeouts) -> Option<ConnectOptions> {
+    db_options_from_env_with(defaults).ok().flatten()
+}
+
+/// [`options_from_env_with`] with the refusal kept, for a command that must say why it cannot connect.
+pub fn db_options_from_env_with(defaults: Timeouts) -> Result<Option<ConnectOptions>, String> {
     options_from(|k| std::env::var(k).ok(), defaults)
 }
 
-/// [`options_from_env_with`] with the variables read through `get`, so tests never touch the process environment.
+/// Refuse to start on database settings that would turn the registry off without a word: a retired
+/// `PLATFORM_DB_*` key, `MELT_DB_PASSWORD_FILE`, a password beside the broker, or a partial setting.
+pub fn check_db_env() -> Result<(), String> {
+    db_options_from_env_with(Timeouts::REQUEST).map(|_| ())
+}
+
+/// The database settings, read through `get` so tests never touch the process environment.
+///
+/// Platform reads them through `melt-pg` (`ConnectOptions::from_config`), so its rules are melt-pg's: a password
+/// always comes from CCSD (owner decisions of 6 November 2026). By default `MELT_DB_HOST` and `MELT_DB_PORT` name
+/// the CCSD Postgres broker's socket, and Platform holds no password. `MELT_DB_CREDENTIALS=ccsd-env-lower-security`
+/// is the named lower-security opt-in, where CCSD set `MELT_DB_PASSWORD`. `MELT_DB_PASSWORD_FILE` is refused. With
+/// no `MELT_DB_*` key set the registry is off: `Ok(None)`.
 fn options_from(
     get: impl Fn(&str) -> Option<String>,
     defaults: Timeouts,
-) -> Option<ConnectOptions> {
+) -> Result<Option<ConnectOptions>, String> {
+    if let Some(key) = RETIRED_DB_KEYS.iter().find(|k| get(k).is_some()) {
+        return Err(format!(
+            "{key} is retired: Platform reads MELT_DB_* through melt-pg, and a database password comes only from \
+             CCSD, through its Postgres broker by default"
+        ));
+    }
+    let pairs: Vec<(String, String)> = melt_pg::CONFIG_KEYS
+        .iter()
+        .filter_map(|k| get(k).map(|v| (k.to_string(), v)))
+        .collect();
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let mut opts = ConnectOptions::from_config(&melt_core::Config::from_pairs(pairs))?;
     let t = defaults.overridden_by(get("PLATFORM_DB_TIMEOUT_SECS").as_deref());
-    Some(ConnectOptions {
-        host: get("PLATFORM_DB_HOST")?,
-        port: get("PLATFORM_DB_PORT")?.parse().ok()?,
-        user: get("PLATFORM_DB_USER")?,
-        password: Redacted::new(secret_from("PLATFORM_DB_PASSWORD", &get).ok()??),
-        database: get("PLATFORM_DB_NAME")?,
-        timeout: Some(t.client),
-        statement_timeout: Some(t.statement),
-    })
+    opts.timeout = Some(t.client);
+    opts.statement_timeout = Some(t.statement);
+    Ok(Some(opts))
 }
 
 pub struct Registry {
@@ -1183,6 +1218,87 @@ mod secret_env_tests {
 }
 
 #[cfg(test)]
+mod db_settings_tests {
+    //! Platform's database settings come through melt-pg, and a password never comes from a file.
+    use super::{options_from, Timeouts, RETIRED_DB_KEYS};
+    use std::collections::BTreeMap;
+
+    fn vars<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: BTreeMap<&str, &str> = set.iter().copied().collect();
+        move |k| map.get(k).map(|v| v.to_string())
+    }
+
+    const BROKER: [(&str, &str); 4] = [
+        ("MELT_DB_HOST", "/run/ccsd/pg/platform"),
+        ("MELT_DB_PORT", "6552"),
+        ("MELT_DB_USER", "app_rw"),
+        ("MELT_DB_NAME", "superfield_app"),
+    ];
+
+    #[test]
+    fn the_broker_is_the_default_and_platform_holds_no_password() {
+        let o = options_from(vars(&BROKER), Timeouts::REQUEST)
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.host, "/run/ccsd/pg/platform");
+        assert_eq!(o.port, 6552);
+        assert_eq!(o.user, "app_rw");
+        assert_eq!(o.database, "superfield_app");
+        assert_eq!(o.password.expose(), "");
+        assert_eq!(o.timeout, Some(Timeouts::REQUEST.client));
+        assert_eq!(o.statement_timeout, Some(Timeouts::REQUEST.statement));
+        // No setting at all: the registry is off.
+        assert!(options_from(vars(&[]), Timeouts::REQUEST)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_password_file_a_password_beside_the_broker_and_every_retired_key_are_refused_by_name() {
+        let mut with_file = BROKER.to_vec();
+        with_file.push(("MELT_DB_PASSWORD_FILE", "/run/secrets/db-password"));
+        let e = options_from(vars(&with_file), Timeouts::REQUEST).unwrap_err();
+        assert!(e.contains("MELT_DB_PASSWORD_FILE is refused"), "{e}");
+        let mut with_password = BROKER.to_vec();
+        with_password.push(("MELT_DB_PASSWORD", "hunter2"));
+        let e = options_from(vars(&with_password), Timeouts::REQUEST).unwrap_err();
+        assert!(e.contains("MELT_DB_PASSWORD is refused"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+        // A TCP host with no opt-in reaches Postgres with no credential manager: refused.
+        let mut tcp = BROKER.to_vec();
+        tcp[0] = ("MELT_DB_HOST", "127.0.0.1");
+        assert!(options_from(vars(&tcp), Timeouts::REQUEST).is_err());
+        for key in RETIRED_DB_KEYS {
+            let mut stale = BROKER.to_vec();
+            stale.push((key, "/run/secrets/db-password"));
+            let e = options_from(vars(&stale), Timeouts::REQUEST).unwrap_err();
+            assert!(e.starts_with(&format!("{key} is retired")), "{e}");
+            // Alone, too: a stale setting never quietly turns the registry off.
+            let e = options_from(vars(&[(key, "x")]), Timeouts::REQUEST).unwrap_err();
+            assert!(e.starts_with(&format!("{key} is retired")), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_lower_security_opt_in_carries_the_password_ccsd_set() {
+        let set = [
+            ("MELT_DB_CREDENTIALS", melt_pg::CredentialMode::ENVIRONMENT),
+            ("MELT_DB_HOST", "127.0.0.1"),
+            ("MELT_DB_PORT", "6553"),
+            ("MELT_DB_USER", "app_rw"),
+            ("MELT_DB_PASSWORD", "set-by-ccsd"),
+            ("MELT_DB_NAME", "superfield_app"),
+            ("PLATFORM_DB_TIMEOUT_SECS", "9"),
+        ];
+        let o = options_from(vars(&set), Timeouts::REQUEST)
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.password.expose(), "set-by-ccsd");
+        assert_eq!(o.timeout, Some(std::time::Duration::from_secs(9)));
+    }
+}
+
+#[cfg(test)]
 mod timeout_tests {
     //! The session timeouts, through `options_from` and the registry's own connection, against a real Postgres.
     use super::*;
@@ -1230,18 +1346,20 @@ mod timeout_tests {
         );
     }
 
-    /// `PLATFORM_DB_*` for `pg`'s database `db`, as the deployment would set them.
+    /// The settings for `pg`'s database `db`: the named lower-security opt-in, the password CCSD would set. The test
+    /// stands in for CCSD.
     fn env_for<'a>(
         pg: &'a TestPg,
         db: &'a str,
         secs: &'a str,
     ) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| match k {
-            "PLATFORM_DB_HOST" => Some(pg.host.to_string()),
-            "PLATFORM_DB_PORT" => Some(pg.port.to_string()),
-            "PLATFORM_DB_USER" => Some(USER.to_string()),
-            "PLATFORM_DB_PASSWORD" => Some(pg.password.clone()),
-            "PLATFORM_DB_NAME" => Some(db.to_string()),
+            "MELT_DB_CREDENTIALS" => Some(melt_pg::CredentialMode::ENVIRONMENT.to_string()),
+            "MELT_DB_HOST" => Some(pg.host.to_string()),
+            "MELT_DB_PORT" => Some(pg.port.to_string()),
+            "MELT_DB_USER" => Some(USER.to_string()),
+            "MELT_DB_PASSWORD" => Some(pg.password.clone()),
+            "MELT_DB_NAME" => Some(db.to_string()),
             "PLATFORM_DB_TIMEOUT_SECS" => Some(secs.to_string()),
             _ => None,
         }
@@ -1252,14 +1370,18 @@ mod timeout_tests {
         let pg = melt_runtime::testpg::start();
         pg.psql("create database timeouts").unwrap();
         let mut c = Connection::connect(
-            &options_from(env_for(&pg, "timeouts", "60"), Timeouts::SEED).unwrap(),
+            &options_from(env_for(&pg, "timeouts", "60"), Timeouts::SEED)
+                .unwrap()
+                .unwrap(),
         )
         .unwrap();
         crate::seed::apply(&mut c).unwrap();
         drop(c);
 
         // The platform's path: 9 s for the client, so 6 s for the server.
-        let opts = options_from(env_for(&pg, "timeouts", "9"), Timeouts::REQUEST).unwrap();
+        let opts = options_from(env_for(&pg, "timeouts", "9"), Timeouts::REQUEST)
+            .unwrap()
+            .unwrap();
         assert_eq!(opts.timeout, Some(Duration::from_secs(9)));
         assert_eq!(opts.statement_timeout, Some(Duration::from_secs(6)));
         let registry = Registry::open(opts).unwrap();
@@ -1286,7 +1408,9 @@ mod timeout_tests {
         assert_eq!(one.rows[0][0].as_deref(), Some("1"));
 
         // The defeat: the client gives up at 2 s, below the server's 20 s. The failure is the bare EAGAIN.
-        let mut defeat = options_from(env_for(&pg, "timeouts", "2"), Timeouts::REQUEST).unwrap();
+        let mut defeat = options_from(env_for(&pg, "timeouts", "2"), Timeouts::REQUEST)
+            .unwrap()
+            .unwrap();
         defeat.statement_timeout = Some(Duration::from_secs(20));
         let registry = Registry::open(defeat).unwrap();
         let e = registry

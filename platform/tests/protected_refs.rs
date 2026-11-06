@@ -76,13 +76,7 @@ fn platform(dir: &Dir) -> Command {
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for key in [
-        "PLATFORM_DB_HOST",
-        "PLATFORM_DB_PORT",
-        "PLATFORM_DB_USER",
-        "PLATFORM_DB_PASSWORD",
-        "PLATFORM_DB_NAME",
-    ] {
+    for key in melt_pg::CONFIG_KEYS {
         cmd.env_remove(key);
     }
     cmd
@@ -114,11 +108,12 @@ fn start_with_database(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let with_db = || {
         let mut cmd = platform(&dir);
-        cmd.env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
+        cmd.env("MELT_DB_HOST", pg.host)
+            .env("MELT_DB_PORT", pg.port.to_string())
+            .env("MELT_DB_USER", USER)
+            .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+            .env("MELT_DB_PASSWORD", &pg.password)
+            .env("MELT_DB_NAME", db)
             .env(
                 "PLATFORM_DB_TIMEOUT_SECS",
                 melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),

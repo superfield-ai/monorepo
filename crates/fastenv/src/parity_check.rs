@@ -137,6 +137,12 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "service::serve — the service seam Platform calls: fork, exec, diff, and du over a unix socket (docs/service-seam.md)",
         },
         CommandParityEntry {
+            command: "watchdog",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "wire_serve::open_watchdog_on_host — the domain watchdog of the version 1 server serve --wire-config opens, as its own process (docs/service-seam.md, Starting the domain watchdog)",
+        },
+        CommandParityEntry {
             command: "doctor",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
@@ -265,8 +271,10 @@ mod tests {
             table.iter().filter(|e| !e.deprecated).collect();
 
         // Commands that intentionally route through HostControlPlane rather than GuestRuntime.
-        let host_control_commands: HashSet<&str> =
-            ["doctor", "probe", "serve"].iter().copied().collect();
+        let host_control_commands: HashSet<&str> = ["doctor", "probe", "serve", "watchdog"]
+            .iter()
+            .copied()
+            .collect();
 
         // Commands that route through the deployment-tier supervisor seam rather
         // than the workspace GuestRuntime. Scout stub for issue #663.
@@ -511,6 +519,8 @@ mod tests {
             "probe",
             // The service seam Platform calls (docs/service-seam.md).
             "serve",
+            // The domain watchdog of the version 1 server (docs/service-seam.md).
+            "watchdog",
             // Deployment-tier entrypoint (scout stub, issue #663). Non-deprecated
             // and routed through the DeploymentTier boundary; supervision is a
             // no-op until issue #662.

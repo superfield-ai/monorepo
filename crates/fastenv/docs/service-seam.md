@@ -310,7 +310,7 @@ no container ran for them.
 | Events (`journal.rs`)                                              | Implemented: journal-derived, cursors, replay after restart, explicit `gap`, and the scope each event belongs to (`events_scoped`). Retention is a count budget, not 24 hours                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Restart recovery (`recovery.rs`)                                   | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Corruption and competing roots                                     | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Domain watchdog (`watchdog.rs`)                                    | Implemented as a library and as a separate process: one locked, epoch-fenced watchdog per domain, fsynced deadline/cgroup enrollment pinned to the journal's process identity, acknowledgment before activation, enforcement through a re-checked pidfd, admission closed and jobs terminated when it is lost, and `unavailable`/`unknown` where a deadline cannot be established. No operator command starts it. See "The independent domain watchdog, as implemented"                                                                                                                                                                                |
+| Domain watchdog (`watchdog.rs`)                                    | Implemented as a library and as a separate process: one locked, epoch-fenced watchdog per domain, fsynced deadline/cgroup enrollment pinned to the journal's process identity, acknowledgment before activation, enforcement through a re-checked pidfd, admission closed and jobs terminated when it is lost, and `unavailable`/`unknown` where a deadline cannot be established. `fastenv watchdog` starts it for a real server and a throwaway server starts its own. See "The independent domain watchdog, as implemented" and "Starting the domain watchdog"                                                                                      |
 | Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `unknown` for a lost reply, a mismatched reply, no resend          | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Bounded, cancellable streams with an explicit gap                  | Implemented as `Stream` and `StreamSender`, and served over the socket by `fastenv-wire-event-log-streams`: one connection per stream, durable cursors, explicit retention gaps, authority rechecked for the stream's life, and a slow reader bounded and charged. See "The wire event and log streams, as implemented"                                                                                                                                                                                                                                                                                                                                |
@@ -1183,6 +1183,8 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   snapshot, and absent is never zero. Writes outside a writable volume, such as the job's `/tmp` tmpfs, are not observed. No
   event is sent on crossing the bound: the reading is in the snapshot only. The catalog case writes four times its
   bound into a writable volume and asserts the report (`tests/native_limits.rs`, grant tier).
+- The domain watchdog. The server starts and holds its own as a separate process, so a timed job is admitted
+  ("Starting the domain watchdog").
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
@@ -2403,15 +2405,77 @@ Not implemented by this feature, and not claimed:
 
 - Renewal. Deadlines are absolute from enrollment. There is no lease the daemon
   refreshes, so "misses renewal" in chapter 3 is not a kill condition here.
-- An operator command. Nothing starts the watchdog but the tests above, the same
-  as `service::serve_v1` for the daemon it supervises. `fastenv serve` still
-  serves version 0 only.
+- An operator command. Added by `fastenv-throwaway-starts-domain-watchdog`: see
+  "Starting the domain watchdog" below.
 - CPU-time and disk deadlines. Only `limits.wall_clock_secs` is supervised;
   `cpu` and `disk` stay the cgroup's and the quota's.
 - Grant-tier proof. The run uses the cgroup fixture, so it proves no profile and
   no containment. `deadline-survives-daemon-death` therefore stays an open
   conformance row (see the gap table above): no `Native` provider serves
   version 1 through the conformance harness.
+
+### Starting the domain watchdog
+
+Feature `fastenv-throwaway-starts-domain-watchdog`. Code:
+`crates/fastenv/src/throwaway.rs` (the watchdog entry and
+`ThrowawayServer::start_watchdog`, `stop_watchdog`, `watchdog_pid`),
+`crates/fastenv/src/wire_serve.rs` (`watchdog_dir`, `open_watchdog_on_host`),
+`crates/fastenv/src/main.rs` (`fastenv watchdog`) and
+`Supervisor::run_while` in `crates/fastenv/src/watchdog.rs`.
+
+Before this feature nothing but `tests/runtime_watchdog.rs` started a domain
+watchdog. Every timed job on a throwaway server or on `fastenv serve` was
+therefore refused `watchdog-unavailable`, such as the seed job of `melt deploy`
+in `melt-native-typical-real-run-on-host`. `admit_deadline`,
+`enroll_deadline` and `require_deadline_ack` are unchanged: a timed job is still
+admitted only under a live watchdog that acknowledged its deadline.
+
+- **A real server.** `fastenv watchdog --wire-config FILE` takes the domain of
+  the server `fastenv serve --wire-config FILE` opens. It reads the same
+  operator file and uses only its state directory: the watchdog directory is
+  `<state_dir>/state/watchdog` (`wire_serve::watchdog_dir`, the directory the
+  server's `Config::dir` enrolls under). It probes the same delegated cgroup
+  root (`fastenv-wire`), refuses host root, and runs in the foreground as its
+  own process under the same ordinary uid as `serve` (RL-1). A second one on the
+  same domain is refused on the lock. It is started beside `serve`, not by it,
+  so a `serve` that dies does not take it along and the deadline still holds.
+  It is not restarted by fastenv: while it is down, timed-job admission is
+  closed and `Server::open` reconciles as "Loss of the watchdog" above says.
+  Which service manager restarts `serve` and `watchdog` is the host's, and
+  fastenv installs neither.
+- **A throwaway server.** `ThrowawayServer::start` starts the watchdog as its
+  own process after the server opens, and refuses by name (`watchdog`) when it
+  does not come to hold the domain inside 20 seconds. The process is the same
+  executable, run again through `/proc/self/exe` with
+  `FASTENV_THROWAWAY_WATCHDOG_DIR` set. A function in `.init_array` reads that
+  variable before `main`, runs `watchdog::Supervisor`, and exits, so a consumer
+  test binary such as `melt-cli`'s needs no fastenv binary to find, and the
+  supervisor runs before any thread exists. Its probe is the server's
+  `LinuxProbe` on the server's private cgroup root. A restart keeps the
+  watchdog, because a restart is a daemon death. `stop_watchdog` is a watchdog
+  death: `SIGKILL` to the exact pid it started, then a wait. `start_watchdog`
+  starts the next generation at the next epoch. The drop stops it. The watchdog
+  also stops itself once the process that started it is no longer its parent,
+  so it never outlives that process. That matches "A job ends with its server":
+  every job of a throwaway server already ends with its process.
+- **What the throwaway watchdog does not claim.** It runs in the cgroup of the
+  test process, not in a control-plane reserve, and it is grant evidence from an
+  unprotected developer host, advisory.
+
+Evidence is `crates/fastenv/tests/throwaway_watchdog.rs`, at grant tier with
+`FASTENV_THROWAWAY_NS`. Each test prints `not run:` with the throwaway refusal's
+name where the host allows no throwaway server.
+
+| Case                                                                                       | What it asserts                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `a_timed_job_is_admitted_and_ended_at_its_deadline_then_refused_once_the_watchdog_is_gone` | The watchdog is its own live process and the server reads it live. A real job with a 2 s wall clock is admitted and acknowledged, runs, and is ended by the watchdog as `Enforced { pinned: true }`. The watchdog is SIGKILLed and the next timed job is `watchdog-unavailable` with `deadline`              |
+| `losing_the_watchdog_under_a_running_timed_job_never_reads_as_a_met_deadline`              | The watchdog dies under a running timed job: the job keeps running, its deadline reads `Unavailable`, another timed job is refused. The server restarts: the job ends with it, the deadline is released or terminated and never supervised or enforced. The next watchdog takes a new epoch and admits again |
+| `defeat_a_timed_job_is_admitted_with_no_live_watchdog`                                     | Defeat run: `Defeat::NoIndependentDeadline` drops the admission check, and with the watchdog ended the timed job is admitted, which is what the first case's refusal assertion fails on                                                                                                                      |
+
+`wire_serve`'s unit test `the_watchdog_directory_is_the_one_the_server_enrolls_under`
+pins the one directory both processes use. `fastenv watchdog` itself has not run
+against a `fastenv serve` here: it shares `open_watchdog_on_host` with nothing
+else, and the throwaway path proves the supervisor and its probe.
 
 ### The log pipeline, as implemented
 
@@ -3495,7 +3559,7 @@ Feature `ctl-native-agent-turn-run`. Code: `crates/fastenv/src/wire_server.rs` (
 - **No receipt.** The server serves `attest` only for CCSD's lifecycle watcher, about credentialed prepared incarnations ("attest and the receipt frame, as implemented"). It issues no exit receipt for ctl's runner. ctl's runner reports a reply only for an exit bound to a receipt that verifies under an enrolled provider key. Against this server every turn is `Unknown`, never a reply. No operator command enrolls a provider key either. Resolved for the unkeyed case by `ctl-native-wire-limits-and-unattested-runner` (owner decision, 31 October 2026): with no provider key enrolled and no `attest` served, ctl accepts the observed exit as advisory evidence and labels it so. A served receipt is still checked, and with a key enrolled a missing receipt stays `Unknown`.
 - **No natural exit (fixed by `fastenv-agent-job-mounts-and-exit`, below).** The server recorded an exit only through `stop`, so a job that exited by itself stayed `running` in `snapshot` with no `exit`.
 - **ctl's job spec is refused.** `native_wire.rs` sent `limits.cpus: null`, which the real server refuses at `prepare` as `limits.cpus: unbounded-limit`. Fixed by `ctl-native-wire-limits-and-unattested-runner`: ctl sends every limit bounded, and `ctl_job_spec_with_bounded_limits_is_accepted_at_prepare` (`crates/fastenv/tests/wire_agent_job.rs`) drives ctl's pinned spec through create, prepare and activate on the real in-process server. Defeat run `defeat_run_ctl_spec_with_null_cpus_is_refused_at_prepare_by_name`.
-- **A timed job needs a live domain watchdog.** ctl sends `limits.wall_clock_secs` above zero, which the real server refuses at `prepare` as `limits.wall_clock_secs: watchdog-unavailable` unless an operator-run domain watchdog holds the domain. The rig of `wire_agent_job.rs` runs none, so its ctl-spec tests send 0 there. Found by `ctl-native-wire-limits-and-unattested-runner`, not fixed: the watchdog is operator provisioning, and nothing here starts one.
+- **A timed job needs a live domain watchdog.** ctl sends `limits.wall_clock_secs` above zero, which the real server refuses at `prepare` as `limits.wall_clock_secs: watchdog-unavailable` unless a domain watchdog holds the domain. The rig of `wire_agent_job.rs` runs none, so its ctl-spec tests send 0 there. Found by `ctl-native-wire-limits-and-unattested-runner`. `fastenv-throwaway-starts-domain-watchdog` added `fastenv watchdog` for a real server and a watchdog every throwaway server holds ("Starting the domain watchdog"). The in-process rig still runs none.
 - **No agent volume is mounted into a job (fixed by `fastenv-agent-job-mounts-and-exit`, below).** `plan_mounts` bound only the operator's `Config::volumes`, and a name under `ctl-agent-` was `unknown-volume`. The agent volumes of the volume frames were created and removed but never reached a job.
 - **The login cannot be delivered (resolved by `native-agent-volume-login-and-readback`, see "The login home and the read-back" above).** The volume frames refused `.credentials.json` as `path-secret` in every volume. Admitting that one file in a login volume is a decision about a secret-bearing frame.
 - **No write-back (resolved by `agent_volume_read`).** No frame read a volume. Edits the agent makes in the worktree copy cannot return to the real worktree.

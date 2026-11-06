@@ -3,10 +3,14 @@
 //! and no root. The proof is the whole loop an operator runs:
 //!
 //! 1. Postgres runs from melt-runtime's `testpg`: the digest-pinned image, as a plain process of this user.
-//! 2. `melt init-host` creates the application roles and derives their passwords as files.
-//! 3. `melt deploy` seeds the schema in a job, then starts Platform with its token and the application role's
-//!    password mounted read-only. No secret is in any environment. The tier has no mount namespace, so Platform
-//!    finds its mounts through `MELT_MOUNT_<TARGET>` (`melt_core::mount`) and the spec names in-container paths.
+//! 2. `melt init-host` creates the application roles and stores every role password, the admin's included, in CCSD.
+//!    No password is a file. The harness binds a CCSD session for each database workload and starts its Postgres
+//!    broker, standing in for what CCSD does not do yet (`common/deployed.rs`, `Brokers`).
+//! 3. `melt deploy` seeds the schema in a job, as the admin role through its own broker, then starts Platform with
+//!    its token mounted read-only and a `database` block: melt-pg's `MELT_DB_*` name the edge's own broker endpoint,
+//!    and Platform holds no database password. No secret is in any environment, and no file holds a database
+//!    password. The tier has no mount namespace, so Platform finds its mounts through `MELT_MOUNT_<TARGET>`
+//!    (`melt_core::mount`) and the spec names in-container paths.
 //! 4. A real `git` client creates, pushes, and clones through the deployed edge, and the registry row is in the
 //!    deployed database.
 //! 5. The same release again changes nothing.
@@ -30,6 +34,10 @@
 //!   outlive it, and the next process's `prepare_runs`, which `Host` calls before it starts, stops and removes them.
 //!
 //! Every process is found by its run directory on its command line, so nothing else on the host is touched.
+//!
+//! `defeat_run_mounting_the_password_file_again_fails_the_no_secret_scan` puts the interim `app_rw` password file
+//! back, mounted into the edge as the harness did before Platform moved to the broker, and the same no-secret scan
+//! finds it. The scan is not blind.
 
 mod common;
 #[path = "common/deployed.rs"]
@@ -55,20 +63,12 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
 
     // 1. Postgres, from melt-runtime's testpg: a plain process of this user from the digest-pinned image.
 
-    // 2. init-host makes the roles and the password files.
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    // 2. init-host makes the roles and stores every password in CCSD. Each database workload gets its own broker.
+    let Secrets { token } = init_host(&h);
     // 3. The release: a seed job, then the edge, on the unprivileged tier, which says so.
     let image1 = write_image(&h.layout, &platform_image("1")).digest;
     let release = |name: &str, digest: &Digest, env: &str| {
-        h.spec(
-            name,
-            &h.seed_job(digest, &admin),
-            &[h.edge(digest, &app_password, &token, env)],
-        )
+        h.spec(name, &h.seed_job(digest), &[h.edge(digest, &token, env)])
     };
     let r1 = release("platform-1", &image1, "");
     let run = h.deploy(&r1);
@@ -99,10 +99,36 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         environ.contains("PLATFORM_TOKEN_FILE=/run/secrets/token"),
         "{environ}"
     );
-    let app_text = fs::read_to_string(&app_password).unwrap();
+    // The edge reaches Postgres through its own CCSD broker, named by melt-pg's settings, and holds no password:
+    // not in its environment, not in a file the deploy, init-host or CCSD wrote.
+    let brokers = h.brokers();
+    let endpoint = brokers.endpoint("platform", APP_ROLE, APP_DB);
     assert!(
-        !environ.contains(app_text.trim()),
-        "the database password is in the environment"
+        environ.contains("MELT_DB_CREDENTIALS=ccsd-broker"),
+        "{environ}"
+    );
+    assert!(
+        environ.contains(&format!("MELT_DB_HOST={}", endpoint.display())),
+        "{environ}"
+    );
+    assert!(
+        environ.contains(&format!("MELT_DB_USER={APP_ROLE}")),
+        "{environ}"
+    );
+    assert!(!environ.contains("MELT_DB_PASSWORD"), "{environ}");
+    assert!(!environ.contains("PLATFORM_DB_"), "{environ}");
+    assert_eq!(
+        brokers.leaks(environ.as_bytes()),
+        Vec::<usize>::new(),
+        "a database password is in the environment"
+    );
+    assert_eq!(
+        brokers.files_with_a_password(&[&h.dir]),
+        Vec::<PathBuf>::new()
+    );
+    assert!(
+        !h.root.join("secrets/platform/db-password").exists(),
+        "a database password file is mounted"
     );
     let status = fs::read_to_string(format!("/proc/{edge_pid}/status")).unwrap();
     // SAFETY: geteuid takes no arguments.
@@ -199,6 +225,44 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
     h.stop(&good);
 }
 
+/// Defeat run: put the interim password file back, written to the run's scratch and mounted into the edge the way
+/// the harness did before Platform moved to the broker. The deploy still works, because Platform never reads it, and
+/// the same no-secret scan that passes above finds the file. The scan is not blind.
+#[test]
+fn defeat_run_mounting_the_password_file_again_fails_the_no_secret_scan() {
+    let h = Host::new();
+    let Secrets { token } = init_host(&h);
+    let brokers = h.brokers();
+    // The password is the application role's, index 1: the admin's is 0.
+    let file = h.secret("app-rw-password", &brokers.passwords[1]);
+    let image = write_image(&h.layout, &platform_image("1")).digest;
+    let spec = h.spec(
+        "platform-defeat",
+        &h.seed_job(&image),
+        &[h.edge_named(
+            "platform",
+            h.edge_port,
+            &image,
+            &token,
+            "",
+            &[("db-password", &file)],
+        )],
+    );
+    let run = h.deploy(&spec);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.service(&spec, "platform").0, "healthy");
+    let found = brokers.files_with_a_password(&[&h.dir]);
+    assert!(
+        found.contains(&file),
+        "the scan missed the password file in the scratch: {found:?}"
+    );
+    assert!(
+        found.iter().any(|f| f.starts_with(h.root.join("secrets"))),
+        "the scan missed the deploy's mounted copy of the password: {found:?}"
+    );
+    h.stop(&spec);
+}
+
 /// Names the test a child process deploys for.
 const REAP_CHILD: &str = "PLATFORM_DEPLOY_REAP_CHILD";
 /// How long the watchdog gets after the test process is gone: it looks once a second, then kills.
@@ -213,16 +277,12 @@ fn deployed_child_role(name: &str) -> bool {
         return false;
     }
     let h = Host::new();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = write_image(&h.layout, &platform_image("1")).digest;
     let spec = h.spec(
         "platform-1",
-        &h.seed_job(&image, &admin),
-        &[h.edge(&image, &app_password, &token, "")],
+        &h.seed_job(&image),
+        &[h.edge(&image, &token, "")],
     );
     let run = h.deploy(&spec);
     assert_eq!(run.code, 0, "{}", run.text);

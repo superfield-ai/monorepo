@@ -88,11 +88,12 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
             // No model provider is configured, so Dave's operations must be absent from the catalog and refused by
             // the route.
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
+            .env("MELT_DB_HOST", pg.host)
+            .env("MELT_DB_PORT", pg.port.to_string())
+            .env("MELT_DB_USER", USER)
+            .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+            .env("MELT_DB_PASSWORD", &pg.password)
+            .env("MELT_DB_NAME", db)
             .env(
                 "PLATFORM_DB_TIMEOUT_SECS",
                 melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),

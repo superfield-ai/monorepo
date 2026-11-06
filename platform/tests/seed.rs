@@ -29,11 +29,12 @@ fn conn(pg: &TestPg, db: &str) -> Connection {
 fn platform(pg: &TestPg, db: &str, arg: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
     cmd.args(arg)
-        .env("PLATFORM_DB_HOST", pg.host)
-        .env("PLATFORM_DB_PORT", pg.port.to_string())
-        .env("PLATFORM_DB_USER", USER)
-        .env("PLATFORM_DB_PASSWORD", &pg.password)
-        .env("PLATFORM_DB_NAME", db)
+        .env("MELT_DB_HOST", pg.host)
+        .env("MELT_DB_PORT", pg.port.to_string())
+        .env("MELT_DB_USER", USER)
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+        .env("MELT_DB_PASSWORD", &pg.password)
+        .env("MELT_DB_NAME", db)
         .env(
             "PLATFORM_DB_TIMEOUT_SECS",
             melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
@@ -456,7 +457,7 @@ fn seeded_for_app(pg: &TestPg, db: &str) -> Connection {
         .unwrap();
     for _ in 0..2 {
         let out = platform(pg, db, Some("seed"))
-            .env("PLATFORM_DB_USER", "seed_admin")
+            .env("MELT_DB_USER", "seed_admin")
             .output()
             .expect("seed runs");
         assert!(

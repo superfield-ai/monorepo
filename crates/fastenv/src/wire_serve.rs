@@ -358,9 +358,56 @@ pub fn open_on_host(cfg: &OperatorConfig) -> Result<(Arc<Server>, Vec<String>), 
     Ok((server, notes))
 }
 
+/// The domain watchdog's directory for the server `cfg` opens: `<state_dir>/state/watchdog`, the one the
+/// server's `Config::dir` enrolls deadlines under. The server and its watchdog agree on it only through
+/// this function.
+pub fn watchdog_dir(cfg: &OperatorConfig) -> PathBuf {
+    cfg.state_dir.join("state").join(crate::watchdog::DIR)
+}
+
+/// Take the domain of the server `fastenv serve --wire-config` opens, as its one watchdog, on this host:
+/// the same state directory, the same delegated cgroup root (`fastenv-wire`) and the same uid. Refused
+/// as host root, on a host with no delegation, and while another watchdog holds the domain. The caller
+/// runs it (`Supervisor::run`); `fastenv watchdog` is that caller.
+pub fn open_watchdog_on_host(
+    cfg: &OperatorConfig,
+) -> Result<crate::watchdog::Supervisor, OpenRefusal> {
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return refuse("the domain watchdog never runs as host root: it runs as the daemon's uid");
+    }
+    cfg.check()?;
+    let placement = delegated_placement()?;
+    let boot = crate::launcher::barrier::host_boot_id()
+        .map_err(|e| OpenRefusal(format!("boot id: {e}")))?;
+    let probe = Box::new(crate::recovery::LinuxProbe::new(
+        Path::new("/sys/fs/cgroup"),
+        &placement.reported,
+    ));
+    crate::watchdog::Supervisor::open(
+        &watchdog_dir(cfg),
+        &boot,
+        probe,
+        Arc::new(crate::journal::SystemClock),
+        crate::watchdog::Settings::default(),
+    )
+    .map_err(|e| OpenRefusal(format!("watchdog: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watchdog_directory_is_the_one_the_server_enrolls_under() {
+        let cfg = OperatorConfig::parse(&base()).unwrap();
+        let placement = CgroupPlacement {
+            root: PathBuf::from("/sys/fs/cgroup/x"),
+            reported: "/x".into(),
+        };
+        let c = server_config(&cfg, "boot", &placement).unwrap();
+        assert_eq!(watchdog_dir(&cfg), c.dir.join(crate::watchdog::DIR));
+    }
 
     fn base() -> String {
         r#"{"state_dir":"/var/lib/fastenv"}"#.to_owned()

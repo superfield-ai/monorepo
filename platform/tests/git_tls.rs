@@ -143,7 +143,7 @@ impl Api {
                 .env("PLATFORM_TLS_CERT", &pki.cert)
                 .env("PLATFORM_TLS_KEY", &pki.key)
                 .env_remove("PLATFORM_PUBLIC_ORIGIN")
-                .env_remove("PLATFORM_DB_HOST")
+                .env_remove("MELT_DB_HOST")
                 .stderr(Stdio::null()),
             "0.0.0.0:0",
         );
@@ -403,7 +403,7 @@ fn a_network_bind_without_tls_refuses_to_start() {
             .env("PLATFORM_BIND", bind)
             .env_remove("PLATFORM_TLS_CERT")
             .env_remove("PLATFORM_TLS_KEY")
-            .env_remove("PLATFORM_DB_HOST")
+            .env_remove("MELT_DB_HOST")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
