@@ -94,6 +94,13 @@ pub struct Integrations {
     /// `network.ingress`, and every readiness endpoint. Absent: a spec that names one is refused.
     #[serde(default)]
     pub relay: Option<Vec<crate::relay::Declared>>,
+    /// A recorded `Native` run (`conformance::native::NativeRun`, as `NativeRun::write_to` writes it).
+    /// The server advertises that run's profile only when the run passes the profile-evidence gate
+    /// (`native_foundation::proven_profile`) against this server's own launcher, checked again at each
+    /// open. A run that does not pass refuses the server by name: no profile is advertised from it.
+    /// Absent: the server advertises `native-worker` only.
+    #[serde(default)]
+    pub profile_evidence: Option<PathBuf>,
 }
 
 impl Integrations {
@@ -127,6 +134,12 @@ pub struct Hooks {
     pub max_events: Option<usize>,
     /// A wrapper around the launcher, for a harness that observes each launch.
     pub wrap_launcher: Option<WrapLauncher>,
+    /// A profile the server offers as a candidate under trial: it is advertised so the catalog runner
+    /// runs the profile's positive cases against this server, and the run that results is the only
+    /// thing that can make a later server advertise it (`Integrations::profile_evidence`). A trial is
+    /// never evidence by itself, and `native_foundation::accept_profiles` refuses a server advertising
+    /// a profile with no passing run.
+    pub trial_profile: Option<String>,
     /// A protection the wire server turns off, for a defeat run. Debug builds only.
     #[cfg(debug_assertions)]
     pub defeat: Option<crate::wire_server::Defeat>,
@@ -138,6 +151,7 @@ impl fmt::Debug for Hooks {
             .field("journal_fault", &self.journal_fault.is_some())
             .field("max_events", &self.max_events)
             .field("wrap_launcher", &self.wrap_launcher.is_some())
+            .field("trial_profile", &self.trial_profile)
             .finish_non_exhaustive()
     }
 }
@@ -177,6 +191,8 @@ pub enum Refusal {
     Enroll(String),
     /// The server could not be stopped and opened again on its root.
     Restart(String),
+    /// The recorded run named as profile evidence does not pass the profile-evidence gate.
+    ProfileEvidence(String),
 }
 
 impl Refusal {
@@ -195,6 +211,7 @@ impl Refusal {
             Refusal::Open(_) => "server-open",
             Refusal::Enroll(_) => "enroll",
             Refusal::Restart(_) => "restart",
+            Refusal::ProfileEvidence(_) => "profile-evidence",
         }
     }
 }
@@ -237,7 +254,8 @@ impl fmt::Display for Refusal {
             Refusal::Config(why)
             | Refusal::Open(why)
             | Refusal::Enroll(why)
-            | Refusal::Restart(why) => f.write_str(why),
+            | Refusal::Restart(why)
+            | Refusal::ProfileEvidence(why) => f.write_str(why),
         }
     }
 }
@@ -549,6 +567,23 @@ impl ThrowawayServer {
             relay: opts.integrations.relay.clone(),
         };
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
+        let proven = match &opts.integrations.profile_evidence {
+            None => None,
+            Some(path) => Some(
+                crate::native_foundation::proven_profile_from(path, Some(launcher)).map_err(
+                    |e| {
+                        Refusal::ProfileEvidence(format!(
+                            "{}: {}",
+                            path.display(),
+                            e.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ))
+                    },
+                )?,
+            ),
+        };
         let ns: Arc<dyn HoldLauncher> = Arc::new(crate::wire_serve::launcher_for(&cfg));
         let ns = match &hooks.wrap_launcher {
             Some(wrap) => wrap(ns),
@@ -561,6 +596,11 @@ impl ThrowawayServer {
         let server =
             crate::wire_serve::open_server_tuned(&cfg, boot_id, placement, ns, probe, |c| {
                 c.journal_fault = hooks.journal_fault.clone();
+                for p in proven.iter().chain(hooks.trial_profile.iter()) {
+                    if !c.profiles.contains(p) {
+                        c.profiles.push(p.clone());
+                    }
+                }
                 if let Some(n) = hooks.max_events {
                     c.max_events = n;
                 }

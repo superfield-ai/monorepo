@@ -412,6 +412,13 @@ pub const MOUNT_POINTS: [&str; 3] = ["proc", "dev", "tmp"];
 /// depends on the host's binaries and is never committed. A program that is not an absolute path to a
 /// file on this host is an error.
 pub fn job_root_layer(programs: &[&str]) -> io::Result<Vec<u8>> {
+    job_root_layer_with(programs, &[])
+}
+
+/// [`job_root_layer`], with each of `mount_dirs` (a name under the root, such as `data`) also made an
+/// empty directory, so the launcher can bind a volume onto it in a pinned tree. A file in `programs`
+/// that is not a dynamic executable (a script, a Python module) is held as is, with no shared object.
+pub fn job_root_layer_with(programs: &[&str], mount_dirs: &[&str]) -> io::Result<Vec<u8>> {
     let mut files: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for p in programs {
         let at = Path::new(p);
@@ -430,6 +437,7 @@ pub fn job_root_layer(programs: &[&str]) -> io::Result<Vec<u8>> {
     }
     let mut dirs: BTreeSet<PathBuf> = MOUNT_POINTS
         .iter()
+        .chain(mount_dirs.iter())
         .map(|m| Path::new("/").join(m))
         .collect();
     for at in files.keys() {
@@ -468,6 +476,45 @@ pub fn job_root_layer(programs: &[&str]) -> io::Result<Vec<u8>> {
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     e.write_all(&tar)?;
     e.finish()
+}
+
+/// The source files of every Python module `python` loads, started as a job starts it (an empty
+/// environment, `-I -S`), to import `modules`: what a job root needs beside the interpreter to run a
+/// program that imports only those. Read from the host's own interpreter, so nothing is guessed. A
+/// builtin or frozen module has no file and needs none.
+pub fn python_module_files(python: &str, modules: &[&str]) -> io::Result<Vec<String>> {
+    let script = format!(
+        "import sys\nimport {}\nfor m in list(sys.modules.values()):\n f=getattr(m,'__file__',None)\n if f: print(f)\n",
+        modules.join(",")
+    );
+    let out = Command::new(python)
+        .args(["-I", "-S", "-c", &script])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "{python} could not import {}: {}",
+            modules.join(","),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let mut files: BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with('/'))
+        .map(str::to_owned)
+        .collect();
+    // The interpreter finds its prefix by the landmark `os.py` beside the modules.
+    if let Some(dir) = files
+        .iter()
+        .find_map(|f| f.strip_suffix("/codecs.py").map(str::to_owned))
+    {
+        let os = format!("{dir}/os.py");
+        if Path::new(&os).is_file() {
+            files.insert(os);
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 fn rel(p: &Path, dir: bool) -> String {

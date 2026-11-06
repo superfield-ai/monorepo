@@ -50,7 +50,8 @@ use sha2::{Digest, Sha256};
 use super::cases_identity::REPOSITORY;
 use super::cases_identity::{IdentityControl, PrincipalClient};
 use super::registry_stand_in::{
-    job_root_layer, RegistryStandIn, POLICY_REVISION as STAND_IN_POLICY_REVISION,
+    job_root_layer_with, python_module_files, RegistryStandIn,
+    POLICY_REVISION as STAND_IN_POLICY_REVISION,
 };
 use super::{
     EvidenceTier, FaultControl, Harness, HostInfo, IngressControl, NetworkControl, ProviderKind,
@@ -491,6 +492,53 @@ pub const NATIVE_SERVICE: [&str; 3] = ["/bin/sh", "-c", "exec sleep 300"];
 /// [`NATIVE_SERVICE`] and [`NATIVE_EXEC`] run. A job with an admitted image sees only the image's tree.
 pub const REGISTRY_IMAGE_PROGRAMS: [&str; 3] = ["/bin/sh", "/bin/sleep", "/bin/true"];
 
+/// What the catalog's other case bodies run in a job, beside [`REGISTRY_IMAGE_PROGRAMS`]: the
+/// networking case's `/bin/bash` client, and the limits and inventory cases' shell tools. A harness
+/// with a registry and another integration serves a layer that holds them.
+pub const CATALOG_TOOLS: [&str; 6] = [
+    "/bin/bash",
+    "/usr/bin/head",
+    "/usr/bin/tr",
+    "/usr/bin/date",
+    "/usr/bin/setsid",
+    "/usr/bin/sync",
+];
+
+/// The interpreter the readiness case's job server runs ([`IngressControl::server_argv`]).
+pub const JOB_PYTHON: &str = "/usr/bin/python3";
+
+/// The modules that job server imports.
+pub const JOB_SERVER_IMPORTS: [&str; 2] = ["socket", "sys"];
+
+/// What one harness serves, on one server ([`NativeHarness::start_integrated`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Integrated {
+    /// [`FaultControl`] against the real server.
+    pub faults: bool,
+    /// A local authorized registry the server's image admission asks.
+    pub registry: bool,
+    /// A relay table entry to a far end on host loopback, and [`NetworkControl`].
+    pub relay_peer: bool,
+    /// A relay ingress and health endpoint for a job server, and [`IngressControl`].
+    pub ingress: bool,
+    /// A profile the server offers as a candidate under trial.
+    pub trial: Option<String>,
+}
+
+impl Integrated {
+    /// Every integration the `native-service` catalog's cases need, with `native-service` under
+    /// trial. Operator volumes are the server's own (`throwaway::Integrations::volumes`).
+    pub fn native_service() -> Integrated {
+        Integrated {
+            faults: true,
+            registry: true,
+            relay_peer: true,
+            ingress: true,
+            trial: Some("native-service".to_owned()),
+        }
+    }
+}
+
 /// The exec a native workload with no service argv runs in its running service.
 pub const NATIVE_EXEC: [&str; 1] = ["/bin/true"];
 
@@ -522,6 +570,8 @@ pub struct NativeHarness {
     images_configured: bool,
     host: HostInfo,
     faults: Option<NativeFaults>,
+    /// The profile the server offers as a candidate under trial, at start and at every restart.
+    trial: Option<String>,
     server: ThrowawayServer,
     /// The local authorized registry the server's image admission asks, when
     /// [`NativeHarness::start_with_registry`] started one. It outlives the server.
@@ -867,52 +917,34 @@ impl NativeHarness {
     /// host controller and connect the version 1 wire client to the server's socket. No fault is
     /// injected: a case that needs one is `not covered`.
     pub fn start(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
-        Self::build(opts, None)
+        Self::start_integrated(opts, Integrated::default())
     }
 
     /// The same, serving [`FaultControl`] against the real server (this module's header says how).
     pub fn start_with_faults(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
-        Self::build(opts, Some(NativeFaults::new()))
+        Self::start_integrated(
+            opts,
+            Integrated {
+                faults: true,
+                ..Integrated::default()
+            },
+        )
     }
 
     /// The same, with a local authorized registry stand-in ([`RegistryStandIn`]) the server's image
     /// admission asks. The stand-in serves one layer built from this host's own `/bin/sh`, `sleep` and
     /// `true` and their shared objects, under the identity cases' repository, and that pinned digest is
-    /// the harness's [`IdentityControl::authorized_image`]. The options' `integrations.images` and
-    /// `authorized_image` are replaced by the stand-in's. Nothing is fetched: the socket and blobs are
-    /// under `opts.server.parent`.
+    /// the harness's [`IdentityControl::authorized_image`] and the workload's image. The options'
+    /// `integrations.images` and `authorized_image` are replaced by the stand-in's. Nothing is fetched:
+    /// the socket and blobs are under `opts.server.parent`.
     pub fn start_with_registry(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
-        let refuse = |what: String| NativeRefusal::Server(throwaway::Refusal::Config(what));
-        let tag = crate::journal::fresh_uuid().map_err(|e| refuse(format!("uuid: {e}")))?;
-        let dir = opts.server.parent.join(format!("reg-{}", &tag[..8]));
-        std::fs::create_dir_all(&dir).map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
-        let mut registry =
-            RegistryStandIn::start(&dir).map_err(|e| refuse(format!("registry stand-in: {e}")))?;
-        // The socket, the blobs and the layer cache go with the harness.
-        registry.remove_on_drop(dir.clone());
-        let layer = job_root_layer(&REGISTRY_IMAGE_PROGRAMS)
-            .map_err(|e| refuse(format!("the job root layer: {e}")))?;
-        let digest = registry
-            .serve(REPOSITORY, &layer)
-            .map_err(|e| refuse(format!("registry stand-in: {e}")))?;
-        let mut opts = opts.clone();
-        opts.server.integrations.images = Some(ImagesConfig {
-            cache_dir: dir.join("cache"),
-            registry_socket: registry.socket().to_path_buf(),
-            policy_revision: STAND_IN_POLICY_REVISION,
-            // Each principal is enrolled when the harness enrolls it at the gate.
-            principals: BTreeMap::new(),
-            max_bytes: 256 << 20,
-            max_files: 10_000,
-            max_secs: 60,
-        });
-        opts.authorized_image = Some(ImageRef {
-            repository: REPOSITORY.to_owned(),
-            digest,
-        });
-        let mut h = Self::build(&opts, None)?;
-        h.registry = Some(registry);
-        Ok(h)
+        Self::start_integrated(
+            opts,
+            Integrated {
+                registry: true,
+                ..Integrated::default()
+            },
+        )
     }
 
     /// The registry stand-in, when the harness started one.
@@ -925,20 +957,13 @@ impl NativeHarness {
     /// whatever table `opts` names, then serves [`NetworkControl`] so the networking case completes
     /// a declared path. The job needs `/bin/bash` in its root, so `opts` names the `host_binds`.
     pub fn start_with_relay_peer(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
-        let peer = RelayPeer::start().map_err(|e| {
-            NativeRefusal::Server(throwaway::Refusal::Config(format!(
-                "the relay peer could not listen on host loopback: {e}"
-            )))
-        })?;
-        let mut opts = opts.clone();
-        opts.server
-            .integrations
-            .relay
-            .get_or_insert_with(Vec::new)
-            .push(peer_declaration(peer.port));
-        let mut h = Self::build(&opts, None)?;
-        h.peer = Some(peer);
-        Ok(h)
+        Self::start_integrated(
+            opts,
+            Integrated {
+                relay_peer: true,
+                ..Integrated::default()
+            },
+        )
     }
 
     /// The same as [`NativeHarness::start`], with the server's relay table declaring an ingress and
@@ -948,30 +973,141 @@ impl NativeHarness {
     /// probes a real job. The job needs `/usr/bin/python3` in its root, so `opts` names the
     /// `host_binds`.
     pub fn start_with_ingress(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
-        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .map_err(|e| {
-                NativeRefusal::Server(throwaway::Refusal::Config(format!(
-                    "no host loopback port is free for the declared ingress: {e}"
-                )))
-            })?;
+        Self::start_integrated(
+            opts,
+            Integrated {
+                ingress: true,
+                ..Integrated::default()
+            },
+        )
+    }
+
+    /// One harness with every integration `with` names, on one server (feature
+    /// `fastenv-native-service-profile-proven`). Each integration is the one its own starter above
+    /// adds. With more than one, they share the server:
+    ///
+    /// - `registry` with any other integration serves a layer that also holds what those cases' jobs
+    ///   run ([`CATALOG_TOOLS`], and with `ingress` the host's `python3` and the modules its job server
+    ///   imports), and an empty `/data` when `opts` names operator volumes. A server with its own image
+    ///   admission runs only a digest its registry serves, so the workload's image is that digest, and
+    ///   the harness's own principal is enrolled in the registry for the image's repository.
+    /// - `trial`, when set, is offered by the server as a candidate under trial
+    ///   ([`throwaway::Hooks::trial_profile`]), at start and at every restart, so the catalog runner
+    ///   runs that profile's positive cases here. The method says so. A trial is not evidence: only the
+    ///   recorded run is, through `native_foundation::proven_profile`.
+    pub fn start_integrated(
+        opts: &NativeOptions,
+        with: Integrated,
+    ) -> Result<NativeHarness, NativeRefusal> {
+        let refuse = |what: String| NativeRefusal::Server(throwaway::Refusal::Config(what));
         let mut opts = opts.clone();
-        opts.server
-            .integrations
-            .relay
-            .get_or_insert_with(Vec::new)
-            .extend(ingress_declarations(port));
-        let mut h = Self::build(&opts, None)?;
-        h.ingress_port = Some(port);
+        let mut registry = None;
+        if with.registry {
+            let tag = crate::journal::fresh_uuid().map_err(|e| refuse(format!("uuid: {e}")))?;
+            let dir = opts.server.parent.join(format!("reg-{}", &tag[..8]));
+            std::fs::create_dir_all(&dir).map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
+            let mut reg = RegistryStandIn::start(&dir)
+                .map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+            // The socket, the blobs and the layer cache go with the harness.
+            reg.remove_on_drop(dir.clone());
+            let mut programs: Vec<String> = REGISTRY_IMAGE_PROGRAMS
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect();
+            if with.faults || with.relay_peer || with.ingress {
+                programs.extend(CATALOG_TOOLS.iter().map(|p| (*p).to_owned()));
+            }
+            if with.ingress {
+                programs.push(JOB_PYTHON.to_owned());
+                programs.extend(
+                    python_module_files(JOB_PYTHON, &JOB_SERVER_IMPORTS)
+                        .map_err(|e| refuse(format!("the job server's python modules: {e}")))?,
+                );
+            }
+            let mount_dirs: Vec<&str> = if opts.server.integrations.volumes.is_some() {
+                vec!["data"]
+            } else {
+                vec![]
+            };
+            let refs: Vec<&str> = programs.iter().map(String::as_str).collect();
+            let layer = job_root_layer_with(&refs, &mount_dirs)
+                .map_err(|e| refuse(format!("the job root layer: {e}")))?;
+            let digest = reg
+                .serve(REPOSITORY, &layer)
+                .map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+            opts.server.integrations.images = Some(ImagesConfig {
+                cache_dir: dir.join("cache"),
+                registry_socket: reg.socket().to_path_buf(),
+                policy_revision: STAND_IN_POLICY_REVISION,
+                // The harness's own principal pulls the workload image. Each other principal is
+                // enrolled when the harness enrolls it at the gate.
+                principals: [(PRINCIPAL.to_owned(), vec![REPOSITORY.to_owned()])].into(),
+                max_bytes: 256 << 20,
+                max_files: 10_000,
+                max_secs: 60,
+            });
+            let image = ImageRef {
+                repository: REPOSITORY.to_owned(),
+                digest,
+            };
+            opts.workload.image = image.clone();
+            opts.authorized_image = Some(image);
+            registry = Some(reg);
+        }
+        let peer = if with.relay_peer {
+            let peer = RelayPeer::start().map_err(|e| {
+                refuse(format!(
+                    "the relay peer could not listen on host loopback: {e}"
+                ))
+            })?;
+            opts.server
+                .integrations
+                .relay
+                .get_or_insert_with(Vec::new)
+                .push(peer_declaration(peer.port));
+            Some(peer)
+        } else {
+            None
+        };
+        let ingress_port = if with.ingress {
+            let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .map_err(|e| {
+                    refuse(format!(
+                        "no host loopback port is free for the declared ingress: {e}"
+                    ))
+                })?;
+            opts.server
+                .integrations
+                .relay
+                .get_or_insert_with(Vec::new)
+                .extend(ingress_declarations(port));
+            Some(port)
+        } else {
+            None
+        };
+        let faults = with.faults.then(NativeFaults::new);
+        let mut h = Self::build(&opts, faults, with.trial.clone())?;
+        h.registry = registry;
+        h.peer = peer;
+        h.ingress_port = ingress_port;
         Ok(h)
+    }
+
+    /// The hooks the server opens with now: the fault plan's, and the profile under trial.
+    fn hooks_of(faults: Option<&NativeFaults>, trial: &Option<String>) -> Hooks {
+        let mut hooks = faults.map(NativeFaults::hooks).unwrap_or_default();
+        hooks.trial_profile = trial.clone();
+        hooks
     }
 
     fn build(
         opts: &NativeOptions,
         faults: Option<NativeFaults>,
+        trial: Option<String>,
     ) -> Result<NativeHarness, NativeRefusal> {
-        let hooks = faults.as_ref().map(NativeFaults::hooks).unwrap_or_default();
+        let hooks = Self::hooks_of(faults.as_ref(), &trial);
         let server =
             ThrowawayServer::start_with(&opts.server, &hooks).map_err(NativeRefusal::Server)?;
         let evidence = GrantEvidence::observe(server.launcher())?;
@@ -990,6 +1126,7 @@ impl NativeHarness {
             images_configured: opts.server.integrations.images.is_some(),
             host: HostInfo::observe(),
             faults,
+            trial,
             server,
             registry: None,
             peer: None,
@@ -1076,6 +1213,12 @@ impl Harness for NativeHarness {
         if let Some(port) = self.ingress_port {
             m.push(format!("ingress: the harness declares the relay ingress {INGRESS_ENDPOINT} on host loopback port {port} and the health endpoint {HEALTH_ENDPOINT} scoping {HEALTH_PATH}, both to job port {SERVE_JOB_PORT}; the job serves that port with the host's python3, and the case reaches it from the host through the ingress itself"));
         }
+        if let Some(r) = &self.registry {
+            m.push(format!("images: the server's own image admission asks the local registry stand-in on {}; the workload's image is the one digest it serves", r.socket().display()));
+        }
+        if let Some(p) = &self.trial {
+            m.push(format!("trial: the server offers {p} as a candidate under trial so its positive cases run here; the trial is not evidence, and only this recorded run, passed by native_foundation::proven_profile, can make a server advertise {p}"));
+        }
         if self.operator_volumes().is_some() {
             m.push("volumes: the harness provisions each volume as the operator and reads the server's own fence record; a contending writer is presented to the server's volume store with its journal as the liveness proof".to_owned());
         }
@@ -1115,7 +1258,7 @@ impl IngressControl for NativeHarness {
     }
     fn server_argv(&self, token: &str) -> Vec<String> {
         vec![
-            "/usr/bin/python3".into(),
+            JOB_PYTHON.into(),
             "-I".into(),
             "-S".into(),
             "-c".into(),
@@ -1537,7 +1680,10 @@ impl FaultControl for NativeHarness {
         let mut client = self.wire.write().unwrap_or_else(|p| p.into_inner());
         // The client's connection closes first, as a client of a dead daemon sees.
         *client = None;
-        let view = self.server.restart(&f.hooks()).map_err(|e| e.to_string())?;
+        let view = self
+            .server
+            .restart(&Self::hooks_of(Some(f), &self.trial))
+            .map_err(|e| e.to_string())?;
         *client = Some(connect(&self.server, &self.mint).map_err(|e| e.to_string())?);
         Ok(view.interrupted)
     }
