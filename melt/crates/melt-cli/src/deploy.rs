@@ -1098,10 +1098,7 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     let database = sf.string("database")?;
     let password_secret = sf.string("password_secret")?;
     let keep_backups = sf.number("keep_backups")?.unwrap_or(DEFAULT_KEEP_BACKUPS);
-    let brokers = sf
-        .get("brokers")
-        .map(parse_snapshot_brokers)
-        .transpose()?;
+    let brokers = sf.get("brokers").map(parse_snapshot_brokers).transpose()?;
     sf.done()?;
     let any_native = volume.is_some()
         || volume_dir.is_some()
@@ -1183,7 +1180,9 @@ fn parse_snapshot_brokers(v: &Value) -> Result<SnapshotBrokers, String> {
     f.done()?;
     let need = |b: Option<BrokerEndpoint>, k: &str, db: &str| {
         b.ok_or_else(|| {
-            format!("snapshot: brokers needs {k}, the admin role's CCSD broker on the database {db}")
+            format!(
+                "snapshot: brokers needs {k}, the admin role's CCSD broker on the database {db}"
+            )
         })
     };
     let b = SnapshotBrokers {
@@ -1227,11 +1226,10 @@ fn parse_health_broker(what: &str, v: &Value) -> Result<(PathBuf, u16), String> 
 fn parse_broker_endpoint(what: &str, v: &Value) -> Result<BrokerEndpoint, String> {
     let mut f = Fields::new(&what.replace(':', ""), v)?;
     let endpoint = PathBuf::from(f.required("endpoint")?);
-    let socket = f
-        .number("socket")?
-        .filter(|n| (1..=65535).contains(n))
-        .ok_or_else(|| format!("{what} needs a socket number from 1 to 65535"))?
-        as u16;
+    let socket =
+        f.number("socket")?
+            .filter(|n| (1..=65535).contains(n))
+            .ok_or_else(|| format!("{what} needs a socket number from 1 to 65535"))? as u16;
     f.done()?;
     if !endpoint.is_absolute() {
         return Err(format!(
@@ -4342,7 +4340,10 @@ mod tests {
         assert_ne!(spec.services[0].network, Network::Host);
         // The scratch broker is optional: only a backup's check needs it.
         let no_scratch = brokers.replace(
-            &format!(", scratch: {{endpoint: {}, socket: 6573}}", ep("v").display()),
+            &format!(
+                ", scratch: {{endpoint: {}, socket: 6573}}",
+                ep("v").display()
+            ),
             "",
         );
         let s = Spec::parse(&text(&format!(", {no_scratch}"), &broker_health)).unwrap();
@@ -4364,7 +4365,9 @@ mod tests {
             &broker_health,
         );
         assert!(
-            e.contains("brokers needs staging, the admin role's CCSD broker on the database melt_restore"),
+            e.contains(
+                "brokers needs staging, the admin role's CCSD broker on the database melt_restore"
+            ),
             "{e}"
         );
         // Two databases never share one broker: not two of the section, not one of it with the health check's.
@@ -4391,7 +4394,10 @@ mod tests {
             "{e}"
         );
         let e = refused(
-            &format!(", {}", brokers.replace(&ep("m").display().to_string(), "rel")),
+            &format!(
+                ", {}",
+                brokers.replace(&ep("m").display().to_string(), "rel")
+            ),
             &broker_health,
         );
         assert!(
@@ -4414,7 +4420,8 @@ mod tests {
             .collect();
         assert_eq!(snap.len(), 3, "{refusals:?}");
         assert!(
-            snap[0].starts_with("snapshot: brokers maintenance: no CCSD Postgres broker listens at"),
+            snap[0]
+                .starts_with("snapshot: brokers maintenance: no CCSD Postgres broker listens at"),
             "{}",
             snap[0]
         );

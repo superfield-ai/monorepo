@@ -66,7 +66,9 @@ struct Host {
 
 fn runs_dir() -> PathBuf {
     let home = std::env::var_os("HOME").expect("HOME");
-    PathBuf::from(home).join("tmp").join("melt-deploy-snap-broker")
+    PathBuf::from(home)
+        .join("tmp")
+        .join("melt-deploy-snap-broker")
 }
 
 fn stop_run(dir: &Path) {
@@ -364,7 +366,8 @@ fn a_snapshot_and_its_restore_go_through_ccsd_brokers_with_no_password_or_pgpass
     assert_eq!(h.no_secret_scan(), Vec::<PathBuf>::new());
 
     // Rows written after the deploy, then a migration that changes the schema and fails.
-    h.sql("insert into kept values ('row a'), ('row b')").unwrap();
+    h.sql("insert into kept values ('row a'), ('row b')")
+        .unwrap();
     let before = h.state();
     let (code, out) = h.deploy(SEED_FAILING, "2");
     assert_eq!(code, 1, "{out}");
@@ -383,7 +386,10 @@ fn a_snapshot_and_its_restore_go_through_ccsd_brokers_with_no_password_or_pgpass
     assert!(!h.dir.join("runtime/secrets").exists(), "no secret copied");
     assert_eq!(h.no_secret_scan(), Vec::<PathBuf>::new());
     for text in [&out, &rout] {
-        assert!(!text.contains(&h.password), "the run's output holds the password");
+        assert!(
+            !text.contains(&h.password),
+            "the run's output holds the password"
+        );
     }
 }
 

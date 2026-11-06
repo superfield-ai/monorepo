@@ -293,11 +293,16 @@ impl Db<'_> {
         else {
             return Vec::new();
         };
-        let mut dirs: Vec<PathBuf> = [Some(main), Some(maintenance), Some(staging), scratch.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|b| b.endpoint.clone())
-            .collect();
+        let mut dirs: Vec<PathBuf> = [
+            Some(main),
+            Some(maintenance),
+            Some(staging),
+            scratch.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|b| b.endpoint.clone())
+        .collect();
         dirs.sort();
         dirs.dedup();
         dirs
@@ -945,11 +950,21 @@ mod tests {
         let tool = db.tool(Path::new("/srv/snap/x"), "pg_dump", vec![]);
         assert_eq!(tool.network, Network::Private);
         assert!(tool.tcp_ports.is_empty());
-        assert!(tool.env.iter().all(|(k, _)| k != "PGPASSFILE"), "{:?}", tool.env);
+        assert!(
+            tool.env.iter().all(|(k, _)| k != "PGPASSFILE"),
+            "{:?}",
+            tool.env
+        );
         let mounts: Vec<(String, String, bool)> = tool
             .mounts
             .iter()
-            .map(|m| (m.source.display().to_string(), m.target.clone(), m.read_only))
+            .map(|m| {
+                (
+                    m.source.display().to_string(),
+                    m.target.clone(),
+                    m.read_only,
+                )
+            })
             .collect();
         assert_eq!(
             mounts,
