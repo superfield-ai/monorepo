@@ -37,6 +37,7 @@ pub mod fixture;
 pub mod acceptance;
 pub mod foundation;
 pub mod native;
+pub mod registry_stand_in;
 pub mod release;
 
 use std::cell::Cell;

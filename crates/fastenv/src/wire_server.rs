@@ -304,6 +304,14 @@ pub trait ImageAdmission: Send + Sync {
         let _ = (holder, verify);
         Ok(None)
     }
+    /// Enroll `principal` as a host controller that may pull from `repositories`: the operator's
+    /// registry enrollment (`wire_serve::ImagesConfig::principals`), made while the server runs, for a
+    /// harness that enrolls its principals at the gate after the server opened. It grants no digest: the
+    /// digests still come from each verified token. An admission with no registry enrollment refuses.
+    fn enroll_controller(&self, principal: &str, repositories: &[&str]) -> Result<(), String> {
+        let _ = (principal, repositories);
+        Err("registry-enrollment-unsupported".to_owned())
+    }
 }
 
 /// Builds the sink one incarnation's telemetry is exported through, from the resolved destination.
