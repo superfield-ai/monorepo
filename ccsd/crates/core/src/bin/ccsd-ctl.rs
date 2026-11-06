@@ -76,7 +76,6 @@ use ccsd_core::policy::{
 use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
@@ -86,10 +85,8 @@ const USAGE: &str = "usage:
 
 /// How long one exchange with core may take.
 const CORE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Domain of the service ID derived from a workload name.
-const SERVICE_DOMAIN: &[u8] = b"ccsd-operator-workload-v1\0";
 /// Longest workload name.
-const MAX_NAME_LEN: usize = 128;
+const MAX_NAME_LEN: usize = ccsd_core::broker_supervisor::MAX_WORKLOAD_NAME_LEN;
 
 // ---- the policy authoring file ----------------------------------------------
 
@@ -264,10 +261,7 @@ struct BindArgs {
 }
 
 fn valid_name(n: &str) -> bool {
-    !n.is_empty()
-        && n.len() <= MAX_NAME_LEN
-        && n.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    ccsd_core::broker_supervisor::valid_workload_name(n)
 }
 
 fn digest(v: &str) -> Result<[u8; 32], String> {
@@ -359,14 +353,10 @@ fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String
 }
 
 /// The service ID of a named workload: the same name always gives the same ID.
+/// The service ID the supervised broker of the same workload name waits for
+/// (`ccsd --pg-workload`).
 fn service_id(workload: &str) -> [u8; 16] {
-    let mut h = Sha256::new();
-    h.update(SERVICE_DOMAIN);
-    h.update(workload.as_bytes());
-    let d = h.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d[..16]);
-    out
+    ccsd_core::broker_supervisor::workload_service_id(workload)
 }
 
 fn random16() -> Result<[u8; 16], Failure> {
