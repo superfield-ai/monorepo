@@ -660,6 +660,8 @@ mod tests {
             "probe",
             // The service seam Platform calls (docs/service-seam.md).
             "serve",
+            // The domain watchdog of the version 1 server (docs/service-seam.md).
+            "watchdog",
         ];
         for name in &expected {
             assert!(
