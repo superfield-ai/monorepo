@@ -110,6 +110,18 @@ enum Commands {
         #[arg(long, requires = "wire_socket")]
         wire_config: Option<PathBuf>,
     },
+    /// Run the domain watchdog of the version 1 server `serve --wire-config FILE` opens.
+    ///
+    /// Its own process, as the same ordinary uid as `serve`, in the foreground until it is ended.
+    /// A timed job (limits.wall_clock_secs) is admitted only while it runs, and it ends every timed
+    /// job at its deadline whether or not `serve` is alive. A second watchdog on the same state
+    /// directory is refused. See "Starting the domain watchdog" in
+    /// crates/fastenv/docs/service-seam.md.
+    Watchdog {
+        /// The same operator JSON file `serve --wire-config` reads. Only its state directory is used.
+        #[arg(long)]
+        wire_config: PathBuf,
+    },
     /// Check the fastenv host grant and the layers a job gets.
     ///
     /// Installs the Landlock ruleset and the seccomp filter a job gets, then
@@ -407,6 +419,18 @@ fn main() -> Result<()> {
                 });
             }
             fastenv::service::serve(listener, cli.root.clone())?;
+        }
+        Commands::Watchdog { wire_config } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let dog = fastenv::wire_serve::open_watchdog_on_host(&operator)?;
+            eprintln!(
+                "fastenv: domain watchdog holds {} at epoch {}",
+                dog.dir().display(),
+                dog.epoch()
+            );
+            dog.run();
         }
         Commands::Probe => {
             std::process::exit(grant::run_probe_command());

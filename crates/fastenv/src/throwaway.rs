@@ -26,6 +26,17 @@
 //! launcher whose `probe` cannot make a user and mount namespace here (the host grant is the operator's
 //! one-time step and is not made here).
 //!
+//! The domain watchdog. A timed job (`limits.wall_clock_secs`) is admitted only while a live domain
+//! watchdog holds the server's domain ("The independent domain watchdog, as implemented"). The throwaway
+//! server starts that watchdog as its own process, after the server opens, and holds it until it is
+//! dropped. The process is this same executable, run again with [`WATCHDOG_DIR_ENV`] set: a hook placed
+//! in `.init_array` runs [`crate::watchdog::Supervisor`] before `main` and exits, so a consumer's test
+//! binary needs no binary of fastenv's to find. A restart keeps the watchdog, because it is a daemon
+//! death and the deadline outlives the daemon. [`ThrowawayServer::stop_watchdog`] is a watchdog death:
+//! timed-job admission closes and deadlines already admitted read `Unavailable`.
+//! [`ThrowawayServer::start_watchdog`] starts the next generation. The watchdog ends itself when the
+//! process that started it is gone, so it never outlives the server's own process.
+//!
 //! Authority. The server enrolls nobody by itself. [`ThrowawayServer::enroll_self`] enrolls this process
 //! as a host controller, and [`ThrowawayServer::spawn_enrolled`] starts a command held behind `/bin/sh`
 //! until its process is enrolled and its token written, so the command's own pid is the pinned peer.
@@ -63,6 +74,81 @@ pub const REQUIRED: [&str; 3] = ["barrier", "relay", "pinned-root"];
 
 /// The longest socket path a `sockaddr_un` holds, less the terminating NUL.
 const MAX_SOCKET_PATH: usize = 107;
+
+/// Set only on the throwaway server's own watchdog process: the domain directory it takes. A process
+/// that starts with it set is that watchdog and nothing else: it never reaches `main`.
+pub const WATCHDOG_DIR_ENV: &str = "FASTENV_THROWAWAY_WATCHDOG_DIR";
+/// The server's cgroup root as a member reports it in `/proc/<pid>/cgroup` (`CgroupPlacement::reported`).
+const WATCHDOG_CGROUP_ENV: &str = "FASTENV_THROWAWAY_WATCHDOG_CGROUP";
+/// The pid of the process that started the watchdog. The watchdog runs while that is its parent.
+const WATCHDOG_PARENT_ENV: &str = "FASTENV_THROWAWAY_WATCHDOG_PARENT";
+
+/// How long a start waits for the new watchdog to hold the domain and be read as live.
+const WATCHDOG_START_WAIT: Duration = Duration::from_secs(20);
+
+// The watchdog entry. It runs before `main` in every executable that links this crate, and does nothing
+// unless `WATCHDOG_DIR_ENV` is set, which only `ThrowawayServer::start_watchdog` sets, on the one child
+// it starts. Before `main` there is one thread, so the supervisor runs with no fork-safety concern.
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".init_array"]
+static WATCHDOG_ENTRY: extern "C" fn() = watchdog_entry;
+
+extern "C" fn watchdog_entry() {
+    let Some(dir) = std::env::var_os(WATCHDOG_DIR_ENV) else {
+        return;
+    };
+    // This process is a watchdog whatever happens next: it never falls through to the program's main.
+    std::process::exit(watchdog_main(PathBuf::from(dir)));
+}
+
+/// The throwaway server's watchdog process. Takes the domain at `dir` and supervises it while the
+/// process that started it is its parent. Exits 0 when that process is gone, 3 on a refusal.
+fn watchdog_main(dir: PathBuf) -> i32 {
+    let fail = |what: String| {
+        eprintln!("throwaway watchdog: {what}");
+        3
+    };
+    let Ok(reported) = std::env::var(WATCHDOG_CGROUP_ENV) else {
+        return fail(format!("{WATCHDOG_CGROUP_ENV} is not set"));
+    };
+    let Some(parent) = std::env::var(WATCHDOG_PARENT_ENV)
+        .ok()
+        .and_then(|p| p.parse::<libc::pid_t>().ok())
+    else {
+        return fail(format!("{WATCHDOG_PARENT_ENV} is not a pid"));
+    };
+    // SAFETY: getuid and getppid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return fail("the watchdog never runs as host root".into());
+    }
+    let parent_alive = || unsafe { libc::getppid() } == parent;
+    if !parent_alive() {
+        return fail(format!("the process {parent} that started it is gone"));
+    }
+    let boot = match crate::launcher::barrier::host_boot_id() {
+        Ok(b) => b,
+        Err(e) => return fail(format!("boot id: {e}")),
+    };
+    let probe = crate::recovery::LinuxProbe::new(Path::new("/sys/fs/cgroup"), &reported);
+    let dog = match crate::watchdog::Supervisor::open(
+        &dir,
+        &boot,
+        Box::new(probe),
+        Arc::new(crate::journal::SystemClock),
+        crate::watchdog::Settings::default(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return fail(format!("{}: {e}", dir.display())),
+    };
+    eprintln!(
+        "throwaway watchdog: holds {} at epoch {}",
+        dog.dir().display(),
+        dog.epoch()
+    );
+    dog.run_while(parent_alive);
+    0
+}
 
 /// Where fastenv-ns comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +279,8 @@ pub enum Refusal {
     Restart(String),
     /// The recorded run named as profile evidence does not pass the profile-evidence gate.
     ProfileEvidence(String),
+    /// The domain watchdog did not start, or did not come to hold the domain.
+    Watchdog(String),
 }
 
 impl Refusal {
@@ -212,6 +300,7 @@ impl Refusal {
             Refusal::Enroll(_) => "enroll",
             Refusal::Restart(_) => "restart",
             Refusal::ProfileEvidence(_) => "profile-evidence",
+            Refusal::Watchdog(_) => "watchdog",
         }
     }
 }
@@ -255,7 +344,8 @@ impl fmt::Display for Refusal {
             | Refusal::Open(why)
             | Refusal::Enroll(why)
             | Refusal::Restart(why)
-            | Refusal::ProfileEvidence(why) => f.write_str(why),
+            | Refusal::ProfileEvidence(why)
+            | Refusal::Watchdog(why) => f.write_str(why),
         }
     }
 }
@@ -314,6 +404,8 @@ pub struct ThrowawayServer {
     placement: CgroupPlacement,
     opts: Options,
     live: Mutex<Option<Live>>,
+    /// The domain watchdog this server started and holds, as its own process.
+    watchdog: Mutex<Option<Child>>,
 }
 
 impl fmt::Debug for ThrowawayServer {
@@ -530,15 +622,22 @@ impl ThrowawayServer {
                 }
             };
         match Self::open(opts, &root, &socket, &launcher, &boot_id, &placement, hooks) {
-            Ok(live) => Ok(ThrowawayServer {
-                root,
-                socket,
-                launcher,
-                boot_id,
-                placement,
-                opts: opts.clone(),
-                live: Mutex::new(Some(live)),
-            }),
+            Ok(live) => {
+                let me = ThrowawayServer {
+                    root,
+                    socket,
+                    launcher,
+                    boot_id,
+                    placement,
+                    opts: opts.clone(),
+                    live: Mutex::new(Some(live)),
+                    watchdog: Mutex::new(None),
+                };
+                // A server that cannot hold a watchdog is torn down by its drop and refused: it would
+                // refuse every timed job.
+                me.start_watchdog()?;
+                Ok(me)
+            }
             Err(e) => {
                 teardown_cgroup(&placement.root);
                 let _ = std::fs::remove_dir_all(&root);
@@ -661,6 +760,94 @@ impl ThrowawayServer {
         let view = next.server.recovery().clone();
         *live = Some(next);
         Ok(view)
+    }
+
+    /// The domain directory the server enrolls deadlines under and its watchdog holds.
+    pub fn watchdog_dir(&self) -> PathBuf {
+        self.root.join("state").join("state").join(crate::watchdog::DIR)
+    }
+
+    /// Start the domain watchdog as its own process, unless one this server started is running, and wait
+    /// until the server reads it live. Returns the epoch the server reads. The start is refused by name
+    /// when the process exits, or the server does not read a live watchdog inside a bounded wait; the
+    /// process is then stopped.
+    pub fn start_watchdog(&self) -> Result<u64, Refusal> {
+        let mut held = self.watchdog.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(child) = held.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let epoch = self.server().deadlines().supervision().live_epoch();
+                return epoch.ok_or_else(|| {
+                    Refusal::Watchdog(format!(
+                        "the watchdog {} runs but the server reads it as not live",
+                        child.id()
+                    ))
+                });
+            }
+            let _ = child.wait();
+            *held = None;
+        }
+        let log_path = self.root.join("watchdog.log");
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)
+            .map_err(|e| Refusal::Watchdog(format!("{}: {e}", log_path.display())))?;
+        // `/proc/self/exe` is resolved by the child, so it names this same executable even if its path
+        // was replaced since it started.
+        let mut child = Command::new("/proc/self/exe")
+            .env(WATCHDOG_DIR_ENV, self.watchdog_dir())
+            .env(WATCHDOG_CGROUP_ENV, &self.placement.reported)
+            .env(WATCHDOG_PARENT_ENV, std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .map_err(|e| Refusal::Watchdog(format!("spawn the watchdog: {e}")))?;
+        let pid = child.id();
+        let deadline = Instant::now() + WATCHDOG_START_WAIT;
+        loop {
+            match self.server().deadlines().supervision() {
+                crate::watchdog::Supervision::Live { epoch, pid: live } if live == pid => {
+                    *held = Some(child);
+                    return Ok(epoch);
+                }
+                _ => {}
+            }
+            let exited = child.try_wait().ok().flatten();
+            if exited.is_some() || Instant::now() >= deadline {
+                let _ = child.kill();
+                let status = child.wait();
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                return Err(Refusal::Watchdog(format!(
+                    "the watchdog {pid} did not hold {} ({}): {}",
+                    self.watchdog_dir().display(),
+                    match status {
+                        Ok(s) => format!("{s}"),
+                        Err(e) => format!("wait: {e}"),
+                    },
+                    log.trim()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// End the domain watchdog this server started, as a watchdog death: `SIGKILL` to its exact pid, and
+    /// wait for it. Timed-job admission then closes. Returns the pid it ended, or `None` when none ran.
+    pub fn stop_watchdog(&self) -> Option<u32> {
+        let mut held = self.watchdog.lock().unwrap_or_else(|p| p.into_inner());
+        let mut child = held.take()?;
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        Some(pid)
+    }
+
+    /// The pid of the domain watchdog this server started, while it holds one.
+    pub fn watchdog_pid(&self) -> Option<u32> {
+        let held = self.watchdog.lock().unwrap_or_else(|p| p.into_inner());
+        held.as_ref().map(Child::id)
     }
 
     /// The version 1 socket a client connects to.
@@ -872,6 +1059,7 @@ impl Drop for ThrowawayServer {
         if let Some(live) = live {
             live.halt();
         }
+        self.stop_watchdog();
         teardown_cgroup(&self.placement.root);
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_dir_all(&self.root);
@@ -916,6 +1104,8 @@ mod tests {
             Refusal::Open(String::new()),
             Refusal::Enroll(String::new()),
             Refusal::Restart(String::new()),
+            Refusal::ProfileEvidence(String::new()),
+            Refusal::Watchdog(String::new()),
         ];
         let names: std::collections::BTreeSet<_> = all.iter().map(Refusal::name).collect();
         assert_eq!(names.len(), all.len());
