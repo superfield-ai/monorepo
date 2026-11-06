@@ -8,11 +8,11 @@ Until those features exist, an application may explicitly select today's `melt-c
 
 ## Delivery modes and trust
 
-| Mode         | Workload receives                                                         | Required guarantee                                                                                     |
-| ------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `none`       | No credential handles or files                                            | No implied credential access                                                                           |
-| `file`       | Authorized derivative/static bytes in a read-only mount, never a password | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                 |
-| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint                    | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required |
+| Mode         | Workload receives                                                           | Required guarantee                                                                                                                                 |
+| ------------ | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`       | No credential handles or files                                              | No implied credential access                                                                                                                       |
+| `file`       | Authorized derivative/static bytes in a read-only mount, never a password   | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                                                             |
+| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint                      | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required                                             |
 | `ccsd-env`   | A named static secret as an environment variable, set by CCSD at activation | Lower security. Explicit per-rule policy opt-in and exposure record; only the bound incarnation receives it; never set before the barrier releases |
 
 A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.

@@ -911,7 +911,7 @@ pub mod conformance {
                         const LINE: &[u8] = b"prepared\n";
                         libc::write(STATUS_FD, LINE.as_ptr().cast(), LINE.len());
                     } else {
-                        match ns::hold_at_barrier_env(STATUS_FD, &mut *env_buf) {
+                        match ns::hold_at_barrier_env(STATUS_FD, &mut env_buf) {
                             Ok(n) => env_len = n,
                             Err((step, e)) => {
                                 let mut buf = [0u8; 32];
@@ -922,7 +922,7 @@ pub mod conformance {
                         }
                     }
                     libc::fcntl(STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
-                    ns::exec_with_release_env(&ptrs, &mut *env_buf, env_len);
+                    ns::exec_with_release_env(&ptrs, &mut env_buf, env_len);
                     libc::_exit(127);
                 }
             }
