@@ -314,7 +314,11 @@ fn check_operator(server: &Server, stream: &UnixStream) -> Result<(), Refusal> {
 /// Bind the operator socket at `path`: its directory is made mode 0700 and the socket mode 0600.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        match std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+        {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
