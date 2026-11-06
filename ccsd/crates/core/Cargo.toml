@@ -50,3 +50,6 @@ test-plaintext-upstream = []
 ccsd-core = { path = ".", features = ["test-plaintext-upstream"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
+# The Postgres broker's tests get a real Postgres from melt testpg, never a
+# host Postgres (scripts/product-deps.toml, tests only).
+melt-runtime = { path = "../../../melt/crates/melt-runtime" }

@@ -43,4 +43,7 @@ core = ["fastenv", "nexum", "sharp", "melt"]
 # nexum links melt for tests only: its `testpg` feature (src/testdb.rs) gets every database test its
 # Postgres from melt-runtime's testpg. It links no core crate.
 nexum = ["melt"]
+# ccsd links melt for tests only: the Postgres static-key broker's tests (ccsd/crates/core/src/pg_broker_tests.rs) get
+# their Postgres from melt-runtime's testpg. No ccsd library or binary links melt.
+ccsd = ["melt"]
 # sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).
