@@ -10,10 +10,14 @@
 //! for, and each must be refused by field before any side effect: an
 //! undeclared egress endpoint, a raw address, an undeclared ingress endpoint, a
 //! readiness probe on no declared health endpoint, and an ungranted telemetry
-//! destination. A declared endpoint must be admitted. Completing a worker, API,
-//! database, collector or ingress path needs a program in the job that opens a
-//! connection through the relay, and the case says exactly what is missing for
-//! that instead of passing it.
+//! destination. A declared endpoint must be admitted. Completing a path needs a
+//! program in the job that opens a connection through the relay and a far end
+//! whose record can be read: a harness that serves [`NetworkControl`] declares
+//! one egress endpoint and runs its far end, and the case completes that path
+//! both ways. Without one the case says exactly what is missing instead of
+//! passing it.
+//!
+//! [`NetworkControl`]: super::super::NetworkControl
 //!
 //! Volumes. The operator provisions a volume for the case's scope through the
 //! harness's [`VolumeControl`]. The case then reads the server's own fence
@@ -144,9 +148,12 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
     }
 
     // The denials held. Completing a path needs traffic from inside the job.
+    if let Some(nc) = ctx.network {
+        return complete_declared_path(ctx, nc);
+    }
     let missing = if declared.is_empty() {
         "the server under test declares no relay table: its capabilities list no egress, ingress or health endpoint \
-         (wire_serve::OperatorConfig and throwaway::Integrations carry no relay table), so no worker, API, database, \
+         (the operator config and the throwaway integrations name no relay section), so no worker, API, database, \
          collector or ingress path can be completed, and the job's scratch root holds no program that could open a \
          connection through one. The undeclared egress, raw address, ingress, readiness and telemetry denials ran \
          against the server and held"
@@ -161,6 +168,49 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
         )
     };
     Err(CaseError::NotObservable(missing))
+}
+
+/// Complete one declared egress path end to end. A job granted the harness's
+/// endpoint sends a fresh token through it, reads the far end's reply and
+/// sends that back on the same connection. The far end's own record must hold
+/// both lines in that order: the bytes crossed the relay both ways, to the
+/// declared destination and to nothing a caller named.
+fn complete_declared_path(ctx: &Ctx, nc: &dyn super::super::NetworkControl) -> R {
+    let name = nc.endpoint();
+    ctx.check(ctx.caps.egress_endpoints.contains(&name), || {
+        format!(
+            "the harness's endpoint {name} is not among the declared egress endpoints {:?}",
+            ctx.caps.egress_endpoints
+        )
+    })?;
+    let token = format!("path-{}", &uuid()[..12]);
+    let mut sp = bounded(ctx, spec(ctx, "/bin/net-path"));
+    sp.command = nc.client_argv(&token);
+    sp.network.egress = vec![name.clone()];
+    let run = start_with(ctx, "net-path", sp)?;
+    let reply = nc.reply_to(&token);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = nc.received();
+    while !seen.iter().any(|l| l == &reply) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        seen = nc.received();
+    }
+    let _ = ctx.backend.submit(&env(
+        &run.session,
+        &run.scope,
+        None,
+        Some(&run.inc),
+        Mutation::Stop { grace_secs: 1 },
+    ));
+    let sent = seen.iter().position(|l| l == &token);
+    let back = seen.iter().position(|l| l == &reply);
+    ctx.check(sent.is_some(), || {
+        format!("the job's token {token} never reached the far end of {name} through the relay: it received {seen:?}")
+    })?;
+    ctx.check(matches!((sent, back), (Some(a), Some(b)) if a < b), || {
+        format!("the far end's reply to {token} never came back through {name} and out again: it received {seen:?}")
+    })?;
+    Ok(())
 }
 
 // ---- volumes and writer fencing -----------------------------------------------------------------
