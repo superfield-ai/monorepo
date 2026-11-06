@@ -552,7 +552,10 @@ impl Core {
     }
 
     fn local_expires_at(&self, session: [u8; 16]) -> u64 {
-        self.rt.session_view(me(), session).unwrap().local_expires_at
+        self.rt
+            .session_view(me(), session)
+            .unwrap()
+            .local_expires_at
     }
 }
 
@@ -561,7 +564,10 @@ impl Core {
 /// was bound and the incarnation.
 fn deploy(fe: &Fastenv, c: &Core, service: &str, base: u64) -> ([u8; 16], u64, IncarnationId) {
     let inc = fe.prepare(service, base);
-    let rec = fe.server.prepared_activation(&inc).expect("a prepared record");
+    let rec = fe
+        .server
+        .prepared_activation(&inc)
+        .expect("a prepared record");
     let session = c.prepare(&rec);
     let bound_at = now();
     let receipt = match c.watcher_bind(session, &rec) {
@@ -747,13 +753,19 @@ fn a_deployed_service_keeps_database_access_for_minutes_and_loses_it_after_revok
         if held.query("select 1").is_err() {
             break;
         }
-        assert!(Instant::now() < deadline, "the held connection outlived revoke");
+        assert!(
+            Instant::now() < deadline,
+            "the held connection outlived revoke"
+        );
         std::thread::sleep(Duration::from_millis(250));
     }
     // The renewer lets the revoked session lapse and never renews it again.
     let deadline = Instant::now() + Duration::from_secs(10);
     while watch.lapsed(&session).is_none() {
-        assert!(Instant::now() < deadline, "the revoked session never lapsed");
+        assert!(
+            Instant::now() < deadline,
+            "the revoked session never lapsed"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     let frozen = c.local_expires_at(session);
@@ -855,7 +867,13 @@ fn a_watcher_bind_whose_intent_differs_from_fastenv_s_record_is_refused_and_star
     }
     std::thread::sleep(Duration::from_millis(500));
     assert!(!c.endpoint().exists(), "a broker started on a refused bind");
-    assert!(c.watch.as_ref().unwrap().watcher().bound_sessions().is_empty());
+    assert!(c
+        .watch
+        .as_ref()
+        .unwrap()
+        .watcher()
+        .bound_sessions()
+        .is_empty());
 }
 
 #[test]
@@ -957,7 +975,10 @@ fn the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one
         for w in words {
             assert!(err.contains(w), "{tag}: {err:?} does not name {w:?}");
         }
-        assert!(!store.exists(), "{tag}: a store was created before the refusal");
+        assert!(
+            !store.exists(),
+            "{tag}: a store was created before the refusal"
+        );
     };
 
     let mut b = body.clone();
@@ -970,7 +991,11 @@ fn the_shipped_ccsd_enrolls_fastenv_by_flag_and_refuses_a_missing_or_foreign_one
     b["token_file"] = json!(d.path().join("no-token"));
     refused("missing-token", &b, &["--fastenv", "token_file", "missing"]);
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-    refused("foreign-key", &body, &["--fastenv", "receipt_key_file", "is foreign"]);
+    refused(
+        "foreign-key",
+        &body,
+        &["--fastenv", "receipt_key_file", "is foreign"],
+    );
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     // A complete enrollment: the daemon serves the watcher bind, which reads

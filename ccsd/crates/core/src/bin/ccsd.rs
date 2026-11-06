@@ -74,8 +74,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ccsd_core::broker_supervisor::{launch_path, valid_workload_name, Supervisor, WorkloadBroker};
 use ccsd_core::binding::BindingIntent;
+use ccsd_core::broker_supervisor::{launch_path, valid_workload_name, Supervisor, WorkloadBroker};
 use ccsd_core::daemon::{BoundSession, Config, Daemon, DEFAULT_FRAME_DEADLINE};
 use ccsd_core::fastenv_watch;
 use ccsd_core::runtime::{

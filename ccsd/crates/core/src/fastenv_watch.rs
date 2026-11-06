@@ -53,8 +53,8 @@
 //! so a refused token shows as `SourceUnavailable` at the first bind and as a
 //! stale watcher that renews nothing. Recorded in `ccsd/docs/architecture.md`.
 
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -141,8 +141,8 @@ fn private_file(name: &str, path: &Path, max: u64) -> Result<zeroize::Zeroizing<
     if m.len() > max {
         return Err(format!("{name} {shown} is longer than {max} bytes"));
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("{name} {shown} cannot be read: {e}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("{name} {shown} cannot be read: {e}"))?;
     Ok(zeroize::Zeroizing::new(text))
 }
 
@@ -169,7 +169,10 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
     let text = std::fs::read_to_string(file).map_err(|e| bad(e.to_string()))?;
     let f: EnrollmentFile = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
     if !valid_name(&f.domain) {
-        return Err(bad(format!("domain {:?} is empty or not printable", f.domain)));
+        return Err(bad(format!(
+            "domain {:?} is empty or not printable",
+            f.domain
+        )));
     }
     if !valid_name(&f.audience) {
         return Err(bad(format!(
@@ -282,7 +285,11 @@ impl FastenvWatch {
     /// Binds the session `intent` names through [`Watcher::bind`]: the
     /// watcher reads the prepared record from fastenv itself. The intent is
     /// never evidence.
-    pub fn bind(&self, rt: &Runtime, intent: &BindingIntent) -> Result<ActivationReceipt, BindFault> {
+    pub fn bind(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+    ) -> Result<ActivationReceipt, BindFault> {
         self.watcher.bind(rt, intent)
     }
 
