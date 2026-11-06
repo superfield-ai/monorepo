@@ -199,6 +199,38 @@ impl TestCcsd {
         session
     }
 
+    /// Renews `session` every 21 seconds from a thread, as the daemon's fastenv watcher renews a bound session in
+    /// production, until the returned guard drops. A session lives 60 seconds at most, and a deploy with its health
+    /// checks can take longer on a loaded host.
+    pub fn keep_alive(&self, session: [u8; 16], incarnation: [u8; 16]) -> KeepAlive {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rt, flag) = (Arc::clone(&self.rt), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            let mut last = std::time::Instant::now();
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                if last.elapsed() < Duration::from_secs(21) {
+                    continue;
+                }
+                let seen = ccsd_core::runtime::Presence {
+                    incarnation_id: incarnation,
+                    service_id: [1; 16],
+                    digest: [8; 32],
+                    observed_at: now(),
+                };
+                if let Err(e) = rt.renew_session(me(), session, seen) {
+                    eprintln!("session renewal refused: {e:?}");
+                }
+                last = std::time::Instant::now();
+            }
+        });
+        KeepAlive {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
     /// Serves `<endpoint>/.s.PGSQL.<number>` with the real broker for `role` on `database`, reading `path`, under
     /// `session`. Every connection is authorized by core over its socket.
     pub fn broker(
@@ -241,6 +273,21 @@ impl TestCcsd {
                 .map(|i| (i.owner_uid, i.tier, i.provider.clone()))
                 .collect(),
             Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Stops a [`TestCcsd::keep_alive`] renewer when dropped.
+pub struct KeepAlive {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }

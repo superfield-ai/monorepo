@@ -27,7 +27,7 @@ use base64::Engine;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::{testreap, TIER_CAP};
-use support_ccsd::{files_holding, me, Dir, TestCcsd, PROVIDER};
+use support_ccsd::{files_holding, me, Dir, KeepAlive, TestCcsd, PROVIDER};
 
 const BIN: &str = "/usr/lib/postgresql/16/bin";
 const DATA: &str = "/var/lib/postgresql/data";
@@ -40,6 +40,8 @@ struct Host {
     dir: PathBuf,
     ccsd: TestCcsd,
     endpoint: Dir,
+    /// Renews the broker's session for as long as the host lives.
+    _renew: KeepAlive,
     port: u16,
     password: String,
 }
@@ -106,10 +108,12 @@ impl Host {
             (session, incarnation),
             (ADMIN_PATH, "postgres", "postgres"),
         );
+        let renew = ccsd.keep_alive(session, incarnation);
         Host {
             dir,
             ccsd,
             endpoint,
+            _renew: renew,
             port,
             password,
         }
@@ -125,6 +129,8 @@ impl Host {
 
     /// The spec: an `initdb` job given by `initdb` (its lines after the image), and the `postgres` service whose
     /// `pg` health check logs in through the admin role's broker.
+    /// The broker in this test process is a debug build, and its SCRAM login upstream can take seconds on a loaded
+    /// host, so one probe may take up to 20.
     fn spec(&self, initdb: &str) -> String {
         let image = melt_runtime::testpg::IMAGE;
         let layout = self.layout();
@@ -145,7 +151,7 @@ impl Host {
              \x20   volumes: {{data: {DATA}}}\n\
              \x20   limits: {{memory_mb: 1024, pids: 256}}\n\
              \x20   stop_grace_secs: 30\n\
-             \x20   health: {{kind: pg, port: {port}, user: postgres, database: postgres, broker: {{endpoint: {ep}, socket: {SOCKET}}}, deadline_secs: 120}}\n",
+             \x20   health: {{kind: pg, port: {port}, user: postgres, database: postgres, broker: {{endpoint: {ep}, socket: {SOCKET}}}, timeout_ms: 20000, deadline_secs: 120}}\n",
             root = self.dir.join("runtime").display(),
             ep = self.endpoint.0.display(),
         )
