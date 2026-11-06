@@ -671,13 +671,16 @@ fn defeat_run_without_the_column_write_the_worker_span_has_no_parent() {
     assert_eq!(span.parent_span_id, None);
 }
 
+/// Each app op call: the `traceparent` it was handed and the id of the child it enqueued.
+type FanOutCalls = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+
 const TRACE_FAN_OUT: &str = "app.trace_fan_out";
 const OTHER_AGENT: &str = "reviewer";
 
 /// Register an app op that records the `traceparent` it is handed and enqueues one child task for another agent
 /// type with `enqueue_in`, in a transaction on the app's own connection, passing that `traceparent` on. Returns the
 /// recorded calls and the child ids.
-fn register_trace_fan_out(env: &Env) -> Arc<std::sync::Mutex<Vec<(Option<String>, String)>>> {
+fn register_trace_fan_out(env: &Env) -> FanOutCalls {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = Arc::clone(&seen);
     let queue = env.queue();
