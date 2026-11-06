@@ -55,8 +55,9 @@ PINNED = {
 }
 REPOSITORY = {"postgres": "registry.local/melt-real/postgres", "app": "registry.local/melt-real/app"}
 POLICY_REVISION = 1
-# The principals the test enrolls each `melt deploy` as (native_typical_real.rs, `deploy`).
-DEPLOY_PRINCIPALS = ["melt-deploy-1", "melt-deploy-2", "melt-deploy-3"]
+# The one principal the test enrolls every `melt deploy` as (native_typical_real.rs, `DEPLOY_PRINCIPAL`). The
+# deployer reuses its persisted session, and the server refuses a session another principal opened.
+DEPLOY_PRINCIPAL = "melt-deploy"
 SECRETS = ["db_admin_password", "db_password", "session_key"]
 # Job-side ports. The postgres job listens on 6543 and the api on 8080 (the fixture's health checks). An
 # egress listener inside a job must not be another endpoint's job port, so the seed reaches postgres on 5432.
@@ -280,7 +281,7 @@ def reset_volumes(out):
         "volumes": {
             "pgdata": {
                 "id": "pgdata",
-                "owner": DEPLOY_PRINCIPALS[0],
+                "owner": DEPLOY_PRINCIPAL,
                 "scope": "typical/postgres",
                 "byte_budget": 2 << 30,
                 "inode_budget": 100000,
@@ -422,7 +423,7 @@ def write_integrations(out, pg_in, api_in, queue_tcp):
             "cache_dir": os.path.join(out, "cache"),
             "registry_socket": os.path.join(out, "registry.sock"),
             "policy_revision": POLICY_REVISION,
-            "principals": {p: repos for p in DEPLOY_PRINCIPALS},
+            "principals": {DEPLOY_PRINCIPAL: repos},
             "max_bytes": 4 << 30,
             "max_files": 200000,
             "max_secs": 600,

@@ -345,7 +345,13 @@ struct Deployed {
     stdout: String,
 }
 
-/// One `melt deploy`, enrolled with the helper. `melt deploy` returns after the reconcile, even with a scaled
+/// The host controller every `melt deploy` of the run is enrolled as. One operator deploys, redeploys and rolls
+/// back as one principal. The deployer persists its session across runs (`State::session`,
+/// `melt-runtime/src/native.rs`), and the server refuses a session another principal opened (`session-foreign`,
+/// `crates/fastenv/src/journal.rs`), so a fresh principal per deploy would refuse the second deploy.
+const DEPLOY_PRINCIPAL: &str = "melt-deploy";
+
+/// One `melt deploy`, enrolled with the helper as [`DEPLOY_PRINCIPAL`]. `melt deploy` returns after the reconcile, even with a scaled
 /// service (`melt deploy scheduler` runs its loop). The stopper (`melt deploy stop`) stays as a guard, within the
 /// deadline.
 fn deploy(
@@ -353,12 +359,11 @@ fn deploy(
     spec: &Path,
     grant: &Grant,
     token: &Path,
-    n: usize,
 ) -> Result<Deployed, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
     cmd.arg("deploy").arg(spec);
     let mut child = server
-        .spawn_enrolled(&cmd, &format!("melt-deploy-{n}"), grant, token)
+        .spawn_enrolled(&cmd, DEPLOY_PRINCIPAL, grant, token)
         .map_err(|e| e.to_string())?;
     let mut out = child.stdout.take().expect("piped");
     let mut err = child.stderr.take().expect("piped");
@@ -539,7 +544,7 @@ fn run() -> (Run, Option<String>) {
     }
     r.ran.push(STEPS[3].into());
     // 5. The deploy, through the real binary.
-    let first = match deploy(&server, &spec, &grant, &token_file, 1) {
+    let first = match deploy(&server, &spec, &grant, &token_file) {
         Ok(d) if d.code == Some(0) => d,
         Ok(d) => {
             r.skip_from(4, &format!("melt deploy exited {:?}: {}", d.code, d.stdout));
@@ -564,13 +569,13 @@ fn run() -> (Run, Option<String>) {
         )),
     }
     // 7. Idempotence. The host allowed the deploy, so a change here is a failure, not a skip.
-    let second = deploy(&server, &spec, &grant, &token_file, 2).expect("the second deploy runs");
+    let second = deploy(&server, &spec, &grant, &token_file).expect("the second deploy runs");
     if let Err(e) = check_idempotent(second.code, &second.stdout) {
         panic!("{}: {e}", STEPS[6]);
     }
     r.ran.push(STEPS[6].into());
     // 8. The broken health gate rolls back.
-    let third = deploy(&server, &broken, &grant, &token_file, 3).expect("the broken deploy runs");
+    let third = deploy(&server, &broken, &grant, &token_file).expect("the broken deploy runs");
     if let Err(e) = check_rolled_back(third.code, &third.stdout) {
         panic!("{}: {e}", STEPS[7]);
     }
