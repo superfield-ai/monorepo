@@ -29,8 +29,9 @@
 //!
 //! Honest scope: proven against a real in-process fastenv server with a
 //! fixture cgroup host (`fastenv_source_tests.rs`). Advisory, development
-//! host. The `ccsd` daemon does not start this client yet: no operator command
-//! enrolls the socket and token.
+//! host. The `ccsd` daemon starts this client when `--fastenv FILE` enrolls
+//! the socket, token and receipt key (`crate::fastenv_watch`, feature
+//! `ccsd-daemon-renews-from-fastenv`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
