@@ -62,6 +62,7 @@ SECRETS = ["db_admin_password", "db_password", "session_key"]
 # egress listener inside a job must not be another endpoint's job port, so the seed reaches postgres on 5432.
 PG_JOB_PORT, API_JOB_PORT, PG_EGRESS_PORT, QUEUE_EGRESS_PORT = 6543, 8080, 5432, 7443
 BUFFER = 64 << 10
+SLOTS = 8
 
 PG_START = """#!/bin/sh
 # Start Postgres on the pgdata volume as the job's own uid. initdb runs once, on an empty volume.
@@ -370,7 +371,9 @@ def write_spec(out, fixture, digests, secret_dir, pki):
 
 
 def endpoint(name, cls, to, listen=None, paths=None):
-    d = {"name": name, "class": cls, "to": to, "slots": 64, "max_buffer_bytes": BUFFER}
+    # A job's relay holds at most 64 slots across every endpoint it is granted, readiness endpoints
+    # included (`relay::MAX_SLOTS_PER_GRANT`). The api holds four endpoints, so 8 each fits.
+    d = {"name": name, "class": cls, "to": to, "slots": SLOTS, "max_buffer_bytes": BUFFER}
     if listen is not None:
         d["listen_port"] = listen
     if paths:
