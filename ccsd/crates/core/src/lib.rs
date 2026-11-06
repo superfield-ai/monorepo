@@ -2,7 +2,9 @@
 //! and multisig verification.
 //!
 //! This is the privileged process. It owns the unsealed key material and has
-//! no network listener and no JSON parser for untrusted input.
+//! no network listener and no JSON parser for untrusted input. The one JSON
+//! reader is the `ccsd-ctl` binary's policy authoring file, the operator's
+//! own input, read in the operator's process and never in the daemon.
 //!
 //! Implemented so far: the local Unix socket daemon in [`daemon`], the
 //! in-memory key operations in [`keys`], and the runtime policy, journal,
