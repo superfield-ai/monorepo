@@ -9,9 +9,22 @@ use melt_quic::{
 };
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
+
+/// Resident memory is counted per process, and the harness runs these tests as threads of one process, so
+/// another test's buffers count against the bounded-memory test. That test holds this gate alone while it
+/// measures, and every other test shares it.
+static RESIDENT: RwLock<()> = RwLock::new(());
+
+fn shares_resident_memory() -> RwLockReadGuard<'static, ()> {
+    RESIDENT.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn measures_resident_memory_alone() -> RwLockWriteGuard<'static, ()> {
+    RESIDENT.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Dir(std::path::PathBuf);
 impl Drop for Dir {
@@ -193,6 +206,7 @@ async fn start(
 
 #[tokio::test]
 async fn round_trip_carries_trace_and_proves_peer_identity() {
+    let _resident = shares_resident_memory();
     let pki = pki();
     let (addr, stop, task) = start(&pki).await;
     let client = Client::new(&pki.identity(), &pki.trust()).unwrap();
@@ -228,6 +242,7 @@ async fn round_trip_carries_trace_and_proves_peer_identity() {
 
 #[tokio::test]
 async fn large_request_bodies_stream() {
+    let _resident = shares_resident_memory();
     let pki = pki();
     let (addr, stop, task) = start(&pki).await;
     let client = Client::new(&pki.identity(), &pki.trust()).unwrap();
@@ -252,6 +267,7 @@ async fn large_request_bodies_stream() {
 
 #[tokio::test]
 async fn a_peer_with_a_certificate_from_another_authority_is_refused() {
+    let _resident = shares_resident_memory();
     let server_pki = pki();
     let stranger = pki();
     let (addr, stop, task) = start(&server_pki).await;
@@ -275,6 +291,7 @@ async fn a_peer_with_a_certificate_from_another_authority_is_refused() {
 
 #[tokio::test]
 async fn a_server_with_an_untrusted_certificate_is_refused_by_the_client() {
+    let _resident = shares_resident_memory();
     let server_pki = pki();
     let other = pki();
     let (addr, stop, task) = start(&server_pki).await;
@@ -290,12 +307,14 @@ async fn a_server_with_an_untrusted_certificate_is_refused_by_the_client() {
 
 #[test]
 fn bad_pem_is_a_config_error() {
+    let _resident = shares_resident_memory();
     assert!(Identity::from_pem(b"", b"").is_err());
     assert!(Trust::from_ca_pem(b"nothing here").is_err());
 }
 
 #[test]
 fn blocking_client_and_server_verify_fingerprint_and_reconnect_after_peer_close() {
+    let _resident = shares_resident_memory();
     let pki = pki();
     let id = pki.identity();
     let expected_fp = id.fingerprint();
@@ -403,6 +422,7 @@ impl RssPeak {
 
 #[test]
 fn streamed_body_over_default_cap_reaches_handler_in_bounded_memory() {
+    let _resident = measures_resident_memory_alone();
     const LEN: u64 = 24 * 1024 * 1024;
     assert!(LEN as usize > DEFAULT_MAX_BODY);
     let pki = pki();
@@ -498,6 +518,7 @@ fn streamed_body_over_default_cap_reaches_handler_in_bounded_memory() {
 
 #[test]
 fn a_streamed_call_the_server_refuses_early_still_gets_its_reply() {
+    let _resident = shares_resident_memory();
     let pki = pki();
     let id = pki.identity();
     let read = Arc::new(AtomicU64::new(0));
