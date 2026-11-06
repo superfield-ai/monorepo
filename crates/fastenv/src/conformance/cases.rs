@@ -9,12 +9,20 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::cases_identity::{authorization_principals, grant_isolation, image_admission_native};
 use super::{CaseError, CaseKind, CaseSpec, Ctx, Gap, CORE_PROFILE};
 use crate::backend::*;
 use crate::journal::{fresh_uuid, Fault, Point};
 use crate::recovery::observe_proc;
 
 type R = Result<(), CaseError>;
+
+#[path = "cases_limits.rs"]
+mod cases_limits;
+#[path = "cases_network.rs"]
+mod network;
+#[path = "cases_readiness.rs"]
+mod readiness;
 
 const EVERY: &[&str] = &[
     CORE_PROFILE,
@@ -37,6 +45,17 @@ const NATIVE_AND_CI: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
+    "ci-isolated",
+];
+/// The profiles that require a proven hard storage quota. `native-service` is not one: its canon asks
+/// for persistent volume fencing only (05-providers.md, native-service row), and `quota.rs` refuses only
+/// the hostile writers (`native-agent-proxy`, `ci-isolated`) without hard bounds. `native-worker` and
+/// `native-nested` keep the requirement they had before the split, until their own features settle it.
+/// See "Storage row split, reconciled 5 November 2026" in service-seam.md.
+const HARD_QUOTA: &[&str] = &[
+    "native-worker",
+    "native-agent-proxy",
     "native-nested",
     "ci-isolated",
 ];
@@ -91,35 +110,40 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("activation-barrier-holds-application-code", "Activation", CaseKind::Positive, NOT_LOCAL, true, activation_barrier),
     run!("host-process-identity-is-pinned", "Identity", CaseKind::Positive, EVERY, false, host_process_identity),
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
-    // Required behavior with no code to test. Never a pass.
     // Plan: fastenv-defeat-run-i5
-    // Status: this row is the feature's run; its evidence contract is
-    //         `conformance::acceptance::I5_DEFEAT_RUN`. The I-5 payload denials, the architecture
-    //         branch, the ordinary-syscall case and the dropped-restriction defeat run are executed
-    //         at fixture tier by `ns::i5_run`, and the grant-tier run is `tests/grant_host.rs`. No
-    //         Native provider and no protected grant run exists, so the row stays not covered: a
-    //         fixture run proves the filter's behavior, never the grant tier.
-    gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-seam-services",
-        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); the fixture-tier I-5 run (ns::i5_run) executes the same cases and is advisory component evidence, and a fixture, Docker or local launcher run is never grant proof"),
-    gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
-        "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
+    // Status: the I-5 payload denials, the architecture branch, the ordinary-syscall case and the
+    //         dropped-restriction defeat run are executed at fixture tier by `ns::i5_run`, and the
+    //         grant-tier run is `tests/grant_host.rs`; their evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`, unchanged.
+    // Plan: fastenv-native-service-case-bodies-identity
+    // Status: this row's body (`cases_identity.rs`) runs two grants' real jobs on one server and checks
+    //         neither reads or changes the other's state and the jobs share no private namespace. It
+    //         runs against the Native provider at grant tier; a harness with no second principal
+    //         reports it not covered. The authorization row is the same feature's.
+    run!("grant-isolation", "Identity", CaseKind::Positive, NATIVE_AND_CI, true, grant_isolation),
+    run!("authorization-enrolled-principals", "Authorization", CaseKind::Positive, NATIVE_AND_CI, true, authorization_principals),
     run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, &["local-app"], true, image_admission),
-    // Plan: fastenv-native-foundation-conformance
-    // Status: the Docker backend admits images by an exact repository and digest allow-list and this
-    //         case runs for `local-app`. No native or CI backend is wired to an authorized registry
-    //         cache, so the case stays open for them. Reassigned from the merged
-    //         `fastenv-registry-authorized-cache` to the open integrator `fastenv-seam-services`.
-    gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-seam-services",
-        "the native server admits and pins images (native_foundation::LiveImageAdmission, tests/native_seam_services.rs) but no Native provider run on a protected grant host executes this case, and no CI backend is wired to an authorized registry cache"),
-    gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-seam-services",
-        "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
+    // Plan: fastenv-native-service-case-bodies-identity
+    // Status: the body (`cases_identity.rs`) checks the gate's pinned-digest admission against the
+    //         Native provider at grant tier. The server's own authorization needs an authorized
+    //         registry descriptor socket; a server with none reports the case not covered by name.
+    //         No CI backend is wired to an authorized registry cache.
+    run!("image-admission-at-native-and-ci-backends", "Image admission", CaseKind::Positive, NATIVE_AND_CI, true, image_admission_native),
+    // Plan: fastenv-native-service-case-bodies-network-and-volumes. Body in cases_network.rs.
+    run!("networking-declared-paths-and-denials", "Networking", CaseKind::Positive, NATIVE_AND_CI, true, network::declared_paths_and_denials),
     // Plan: fastenv-native-foundation-conformance
     // Status: reassigned from the merged `fastenv-runtime-storage-quota` to the open integrator
     //         `fastenv-seam-services`. Every gap owner is held to `foundation::ACTIVE_OWNERS` by a test.
-    gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
-        "the native server attaches and fences operator volumes (tests/native_seam_services.rs) but the job is not given the mount, no hard quota is proven, and no Native provider run on a protected grant host executes this case"),
-    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
-        "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
+    // Plan: fastenv-native-service-profile-proven
+    // Status: the former `storage-volumes-fencing-and-hard-quota` row, split on 5 November 2026.
+    //         Fencing is required by every native profile and `ci-isolated`. Hard quota is not
+    //         required by `native-service`. Hard quota stays not covered.
+    // Plan: fastenv-native-service-case-bodies-network-and-volumes. Body in cases_network.rs.
+    run!("storage-volumes-and-writer-fencing", "Storage", CaseKind::Positive, NATIVE_AND_CI, true, network::volumes_and_writer_fencing),
+    gap!("storage-hard-quota", "Storage", HARD_QUOTA, "fastenv-seam-services",
+        "no hard storage quota is proven for a job's persistent volumes, and no Native provider run on a protected grant host executes this case"),
+    // Plan: fastenv-native-service-case-bodies-limits-and-inventories. Body and its not-covered reason: cases_limits.rs.
+    run!("limits-oom-cpu-pids-and-observed-disk", "Limits", CaseKind::Positive, NATIVE_AND_CI, true, cases_limits::limits),
     // Plan: fastenv-runtime-watchdog
     // Status: the independent domain watchdog is implemented (`watchdog.rs`) and the behaviour this row
     //         describes is executed against real processes by `tests/runtime_watchdog.rs`. That run drives
@@ -140,8 +164,8 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
-    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", NATIVE_AND_CI, "fastenv-seam-services",
-        "the fixture owns no process, mount or credential, so the four reconciled inventories are checked only by recovery.rs against a fake and a pidfd probe (tests/runtime_journal.rs)"),
+    // Plan: fastenv-native-service-case-bodies-limits-and-inventories. Body and its not-covered reason: cases_limits.rs.
+    run!("recovery-process-mount-pin-and-credential-inventories", "Recovery", CaseKind::Positive, NATIVE_AND_CI, true, cases_limits::inventories),
     // Lowers the fixture's event retention, so it runs last.
     run!("events-retention-gap-is-explicit", "Events/logs", CaseKind::Positive, EVERY, true, events_gap),
 ];
@@ -207,7 +231,12 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
         command,
         env,
         network: NetworkSpec::default(),
-        limits: Limits::default(),
+        // The workload's limits. A provider that declares no disk bound refuses
+        // `limits.disk_bytes` by name, so the default never asks it of one.
+        limits: Limits {
+            disk_bytes: ctx.workload.limits.disk_bytes.filter(|_| c.disk.is_some()),
+            ..ctx.workload.limits.clone()
+        },
         tier: c.tiers.first().cloned().unwrap_or_else(|| "grant".into()),
         profile,
         credentials: Credentials {
@@ -309,6 +338,76 @@ fn start_with(ctx: &Ctx, prefix: &str, service: ServiceSpec) -> Result<Running, 
         scope,
         inc,
     })
+}
+
+/// The guarantee a provider that declares no adoption ([`super::FaultControl::adoption`] is `Err`)
+/// gives for a job that was running when its server died, checked in place of the adoption steps.
+/// Owner decision of 6 November 2026, "A job ends with its server" in `docs/service-seam.md`. After
+/// the restarts the server names the same incarnation (never a relaunch), reads it ended with a
+/// reason, refuses a new exec on it by `incarnation` and runs nothing, and its events since `base`
+/// record its end exactly once, with no lifecycle move after the end.
+fn ended_with_its_server(
+    ctx: &Ctx,
+    f: &dyn super::FaultControl,
+    r: &Running,
+    base: Cursor,
+    label: &str,
+) -> R {
+    let v = view(ctx, &r.scope)?;
+    ctx.check(v.incarnation.as_ref() == Some(&r.inc), || {
+        format!(
+            "{label}: after its server died the service names {:?}, not the incarnation {} that ended with it: the job was relaunched",
+            v.incarnation, r.inc
+        )
+    })?;
+    ctx.check(
+        matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed),
+        || {
+            format!(
+                "{label}: the incarnation that died with its server reads {:?}, not ended",
+                v.lifecycle
+            )
+        },
+    )?;
+    ctx.check(
+        v.note.as_deref().is_some_and(|n| !n.trim().is_empty()),
+        || format!("{label}: the ended incarnation gives no reason: {v:?}"),
+    )?;
+    // Nothing more runs on it.
+    let more = env(&r.session, &r.scope, None, Some(&r.inc), exec_of(ctx));
+    let x = refused(ctx, &more)?;
+    ctx.check(x.field == "incarnation", || {
+        format!(
+            "{label}: an exec on the ended incarnation was refused on {:?}",
+            x.field
+        )
+    })?;
+    ctx.check(f.effects(&more.request) == 0, || {
+        format!("{label}: an exec on the ended incarnation ran")
+    })?;
+    // The events record the end once, and nothing moves the incarnation after it.
+    let (events, gap) = drain(ctx.backend.events(&r.scope, base)?);
+    ctx.check(gap.is_none(), || {
+        format!("{label}: an unexpected gap {gap:?}")
+    })?;
+    let moves: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "lifecycle" && e.incarnation.as_ref() == Some(&r.inc))
+        .filter_map(|e| e.data.get("to").and_then(Value::as_str))
+        .collect();
+    let ends = moves
+        .iter()
+        .filter(|m| matches!(**m, "exited" | "failed"))
+        .count();
+    ctx.check(ends == 1, || {
+        format!("{label}: the events record the end {ends} times: {moves:?}")
+    })?;
+    ctx.check(
+        moves
+            .last()
+            .is_some_and(|m| matches!(*m, "exited" | "failed")),
+        || format!("{label}: the incarnation moved after its end: {moves:?}"),
+    )
 }
 
 fn not_a_refusal(r: &Result<Operation, BackendError>) -> bool {
@@ -554,6 +653,7 @@ fn lost_reply(ctx: &Ctx) -> R {
 fn uncertain_exec(ctx: &Ctx) -> R {
     ctx.require_exec()?;
     let f = ctx.faults()?;
+    let base = ctx.backend.snapshot(&new_scope("head"))?.cursor;
     let r = start(ctx, "unk")?;
     let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     // The effect runs and the daemon dies before the result is durable.
@@ -580,9 +680,31 @@ fn uncertain_exec(ctx: &Ctx) -> R {
         })?;
         f.restart().map_err(CaseError::Fail)?;
     }
-    // A new effect needs a new request ID, and it runs once.
+    // A provider that adopts no job: the incarnation ended with the server the exec died with, and a
+    // new request ID runs nothing on it.
+    if f.adoption().is_err() {
+        ended_with_its_server(ctx, f, &r, base, "the uncertain exec's incarnation")?;
+        return ctx.check(f.effects(&e.request) == 1, || {
+            "the interrupted exec ran again after its incarnation ended".into()
+        });
+    }
+    // A new effect needs a new request ID, and it runs once. It runs on the same incarnation, which
+    // a provider that declares adoption kept running across the restarts.
     let fresh = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
-    submit(ctx, &fresh)?;
+    match ctx.backend.submit(&fresh) {
+        Err(BackendError::Refused(x)) => {
+            return Err(CaseError::Fail(format!(
+                "the provider declares adoption, yet a new exec on the incarnation was refused after the restarts: {} ({})",
+                x.field, x.reason
+            )))
+        }
+        other => {
+            let op = other?;
+            ctx.check(op.is_succeeded(), || {
+                format!("exec did not succeed: {:?}", op.state)
+            })?;
+        }
+    }
     ctx.check(
         f.effects(&fresh.request) == 1 && f.effects(&e.request) == 1,
         || "a new request ID did not run once beside the unknown one".into(),
@@ -602,8 +724,13 @@ fn death_boundaries(ctx: &Ctx) -> R {
         ("result", Point::AfterWrite, Fault::Crash),
         ("result", Point::AfterSync, Fault::Crash),
     ];
+    // A provider that adopts no job ends each incarnation with the server that died at the boundary:
+    // a retry that must run the exec anew is refused on `incarnation` and runs nothing, and every
+    // boundary's incarnation reads ended once, never relaunched.
+    let ends_with_server = f.adoption().is_err();
     for (kind, point, fault) in points {
         let label = format!("{kind}/{point:?}/{fault:?}");
+        let base = ctx.backend.snapshot(&new_scope("head"))?.cursor;
         let r = start(ctx, "die")?;
         let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
         f.die_at(kind, point, fault);
@@ -612,7 +739,28 @@ fn death_boundaries(ctx: &Ctx) -> R {
             format!("{label}: the request was refused: {died:?}")
         })?;
         f.restart().map_err(CaseError::Fail)?;
-        let after = ctx.backend.submit(&e)?;
+        let after = match ctx.backend.submit(&e) {
+            Err(BackendError::Refused(x)) if x.field == "incarnation" && ends_with_server => {
+                ctx.check(f.effects(&e.request) == 0, || {
+                    format!("{label}: the retry was refused, yet the effect ran")
+                })?;
+                // The refusal stays what it is across another death, and still runs nothing.
+                f.restart().map_err(CaseError::Fail)?;
+                let later = refused(ctx, &e)?;
+                ctx.check(later.field == "incarnation", || {
+                    format!(
+                        "{label}: after a second death the retry was refused on {:?}",
+                        later.field
+                    )
+                })?;
+                ctx.check(f.effects(&e.request) == 0, || {
+                    format!("{label}: a later retry ran the effect")
+                })?;
+                ended_with_its_server(ctx, f, &r, base, &label)?;
+                continue;
+            }
+            other => other?,
+        };
         let runs = f.effects(&e.request);
         ctx.check(runs <= 1, || {
             format!("{label}: the effect ran {runs} times")
@@ -637,6 +785,9 @@ fn death_boundaries(ctx: &Ctx) -> R {
         ctx.check(v.incarnation.as_ref() == Some(&r.inc), || {
             format!("{label}: the incarnation changed to {:?}", v.incarnation)
         })?;
+        if ends_with_server {
+            ended_with_its_server(ctx, f, &r, base, &label)?;
+        }
     }
     Ok(())
 }
@@ -1176,6 +1327,57 @@ fn events_replay(ctx: &Ctx) -> R {
     )?;
     f.restart().map_err(CaseError::Fail)?;
     let (again, gap) = drain(ctx.backend.events(&r.scope, base)?);
+    // A provider that adopts no job across a restart records the end of the running incarnation that
+    // died with its server, once, after the events that were already there. Those still replay
+    // unchanged, and the replay is the same after a second restart.
+    if f.adoption().is_err() {
+        ctx.check(gap.is_none(), || {
+            format!("an unexpected gap {gap:?} after a restart")
+        })?;
+        ctx.check(
+            again.len() > first.len() && again[..first.len()] == first[..],
+            || {
+                format!(
+                    "a restart changed the replay of the {} events before it ({} after it)",
+                    first.len(),
+                    again.len()
+                )
+            },
+        )?;
+        let added = &again[first.len()..];
+        let names: Vec<String> = added
+            .iter()
+            .map(|e| format!("{}@{}", e.kind, e.cursor.0))
+            .collect();
+        ctx.check(
+            added.iter().all(|e| {
+                e.kind == "lifecycle"
+                    && e.cursor.0 > first.last().unwrap().cursor.0
+                    && e.incarnation.as_ref() == Some(&r.inc)
+            }),
+            || format!("the restart added events {names:?} that are not the running incarnation's lifecycle, after the head"),
+        )?;
+        ended_with_its_server(ctx, f, &r, base, "the replayed service")?;
+        let (settled, _) = drain(ctx.backend.events(&r.scope, base)?);
+        f.restart().map_err(CaseError::Fail)?;
+        let (later, gap) = drain(ctx.backend.events(&r.scope, base)?);
+        ctx.check(gap.is_none() && later == settled, || {
+            format!(
+                "a second restart changed the replay ({} then {} events)",
+                settled.len(),
+                later.len()
+            )
+        })?;
+        let last = later.last().unwrap().cursor;
+        let (rest, gap) = drain(ctx.backend.events(&r.scope, last)?);
+        ctx.check(rest.is_empty() && gap.is_none(), || {
+            format!("resuming at the head returned {} events", rest.len())
+        })?;
+        let ahead = ctx.backend.events(&r.scope, Cursor(u64::MAX / 2));
+        return ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
+            "a cursor ahead of the head was accepted".into()
+        });
+    }
     ctx.check(gap.is_none() && again == first, || {
         format!(
             "a restart changed the replay ({} then {} events)",
@@ -1257,6 +1459,11 @@ fn image_admission(ctx: &Ctx) -> R {
 }
 
 fn readiness_and_ingress(ctx: &Ctx) -> R {
+    // Plan: fastenv-native-readiness-ingress-body. A provider that exposes a job only through the relay
+    // runs the Native body (cases_readiness.rs); every other provider runs the Docker body below, unchanged.
+    if ctx.caps.network_admission == NetworkAdmission::Relay {
+        return readiness::through_the_relay(ctx);
+    }
     ctx.require_exec()?;
     let mut s = spec(ctx, "/bin/sleep");
     s.network.ingress = vec!["127.0.0.1:19090:9090".into()];

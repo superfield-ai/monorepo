@@ -37,6 +37,7 @@ pub mod keys;
 pub mod latch;
 pub mod log_source;
 pub mod monitor;
+pub mod pg_broker;
 pub mod policy;
 pub mod provider;
 pub mod proxy;

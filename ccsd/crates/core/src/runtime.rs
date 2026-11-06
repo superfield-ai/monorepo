@@ -58,16 +58,24 @@ use crate::vault::{Vault, VaultFault};
 
 #[path = "custody.rs"]
 mod custody;
+#[path = "db_ops.rs"]
+mod db_ops;
+#[path = "env_release.rs"]
+mod env_release;
 #[path = "monitor_ops.rs"]
 mod monitor_ops;
 #[path = "provider_ops.rs"]
 mod provider_ops;
 #[path = "proxy_ops.rs"]
 mod proxy_ops;
+#[path = "static_secret.rs"]
+mod static_secret;
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
 };
+pub use db_ops::{db_connect_hash, DbConnect, DbGrant};
+pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
     MAX_INCIDENTS,
@@ -79,6 +87,9 @@ pub use provider_ops::{
 pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
+};
+pub use static_secret::{
+    release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
 };
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
@@ -127,6 +138,10 @@ pub struct Config {
     /// The adapter declaration (ADR 0009) per provider identity. A broker
     /// whose provider has none, or an invalid one, authorizes nothing.
     pub adapters: BTreeMap<String, ccsd_protocol::request::AdapterSpec>,
+    /// Provider identities served by a Postgres static-key broker
+    /// ([`crate::pg_broker`]). Such a provider has no HTTP adapter, and an
+    /// HTTP broker never authorizes for it.
+    pub pg_providers: BTreeSet<String>,
     /// UIDs of monitor workers that may report source health (ADR 0006).
     pub monitors: BTreeSet<u32>,
     /// Sources that must be healthy for any proxy authorization (ADR 0006
@@ -153,6 +168,17 @@ pub struct Config {
     /// or denied session is accepted again.
     #[cfg(test)]
     pub(crate) defeat_renewal: bool,
+    /// Test-only: release a static secret without the typed policy check.
+    #[cfg(test)]
+    pub(crate) defeat_release_policy: bool,
+    /// Test-only: set a static secret as a workload environment variable
+    /// without the typed policy check and its explicit opt-in.
+    #[cfg(test)]
+    pub(crate) defeat_env_policy: bool,
+    /// Test-only: authorize a Postgres connection without the session,
+    /// denial, binding, liveness, client and policy checks.
+    #[cfg(test)]
+    pub(crate) defeat_db_authorization: bool,
 }
 
 impl Config {
@@ -166,6 +192,7 @@ impl Config {
             kek_dir: dir.join("kek"),
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
+            pg_providers: BTreeSet::new(),
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             clock: system_clock(),
@@ -181,6 +208,12 @@ impl Config {
             defeat_proxy_session: false,
             #[cfg(test)]
             defeat_renewal: false,
+            #[cfg(test)]
+            defeat_release_policy: false,
+            #[cfg(test)]
+            defeat_env_policy: false,
+            #[cfg(test)]
+            defeat_db_authorization: false,
         }
     }
 
@@ -1681,7 +1714,8 @@ pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
                     AuditRecord::decode(&sa.bytes).is_ok_and(|r| {
                         r.detail == *request_hash
                             && (r.action == AuditAction::ProxyUse as u8
-                                || r.action == AuditAction::ProxyReauth as u8)
+                                || r.action == AuditAction::ProxyReauth as u8
+                                || r.action == AuditAction::DbConnect as u8)
                     })
                 });
                 if !bound {

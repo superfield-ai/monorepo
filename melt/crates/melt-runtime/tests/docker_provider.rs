@@ -34,6 +34,9 @@ fn workload() -> Workload {
         },
         service: vec!["/bin/sleep".into(), "3600".into()],
         exec: vec!["/bin/true".into()],
+        // The Docker cases run unlimited services, as before the default workload
+        // declared the native server's required limits.
+        limits: Limits::default(),
     }
 }
 

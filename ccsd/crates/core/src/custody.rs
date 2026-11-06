@@ -66,6 +66,22 @@ pub struct BrokerSecret {
 }
 
 impl BrokerSecret {
+    pub(super) fn new(
+        session_id: [u8; 16],
+        path: String,
+        version: u64,
+        expires_at: u64,
+        value: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self {
+            session_id,
+            path,
+            version,
+            expires_at,
+            value,
+        }
+    }
+
     pub fn expose(&self) -> &[u8] {
         &self.value
     }
@@ -215,7 +231,7 @@ impl Inner {
         Ok(())
     }
 
-    fn require_admin(&self, uid: u32) -> Result<(), Refusal> {
+    pub(super) fn require_admin(&self, uid: u32) -> Result<(), Refusal> {
         if self.cfg.admins.contains(&uid) {
             Ok(())
         } else {
@@ -223,7 +239,7 @@ impl Inner {
         }
     }
 
-    fn denied_store_wide(&self) -> bool {
+    pub(super) fn denied_store_wide(&self) -> bool {
         self.is_denied(&Scope::Store)
     }
 
@@ -238,13 +254,28 @@ impl Inner {
         outcome: u16,
         now: u64,
     ) -> Result<(), Refusal> {
+        self.commit_vault_detail(next, kind, action, uid, outcome, now, [0; 32])
+    }
+
+    /// As [`Self::commit_vault`], with a digest the signed audit record binds.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_vault_detail(
+        &mut self,
+        next: Vault,
+        kind: u8,
+        action: AuditAction,
+        uid: u32,
+        outcome: u16,
+        now: u64,
+        detail: [u8; 32],
+    ) -> Result<(), Refusal> {
         let seal = self.seal.as_ref().ok_or(vf(VaultFault::NotInitialized))?;
         let (bytes, hash) = next.encode(seal).map_err(vf)?;
         let newp = self.cfg.dir.join(VAULT_NEW_FILE);
         let path = self.cfg.dir.join(VAULT_FILE);
         vault::write_new(&newp, &bytes).map_err(vf)?;
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let meta = Meta::new(uid, action, [0; 16], epoch, outcome);
+        let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
         let committed = self.commit(
             Event::VaultCommit {
                 time: now,
@@ -317,6 +348,11 @@ impl Runtime {
     ) -> Result<u64, Refusal> {
         let mut g = self.guard()?;
         g.require_admin(uid)?;
+        // Releasable static secrets enter only through `store_static_secret`,
+        // which fixes their tier and audits them as such (ADR 0012).
+        if provider == super::static_secret::STATIC_RELEASE_PROVIDER {
+            return Err(vf(VaultFault::BadName));
+        }
         g.require_normal()?;
         if g.denied_store_wide() {
             return Err(Refusal::Denied);
@@ -434,6 +470,10 @@ impl Runtime {
             return g.refuse(broker_uid, action, session_id, vf(VaultFault::NoSuchSecret));
         };
         debug_assert_eq!(e_owner, owner);
+        // A static secret stored for direct release is never a broker's root.
+        if e_provider == super::static_secret::STATIC_RELEASE_PROVIDER {
+            return g.refuse(broker_uid, action, session_id, vf(VaultFault::NoSuchSecret));
+        }
         if e_provider != provider {
             return g.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
         }

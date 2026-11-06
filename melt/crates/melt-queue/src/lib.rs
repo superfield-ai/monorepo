@@ -22,6 +22,7 @@ pub mod api;
 pub mod payload;
 pub mod registry;
 pub mod schedules;
+pub mod telemetry;
 pub mod views;
 
 use melt_core::{ActorKind, AuditEntry, AuditResult};
@@ -71,9 +72,14 @@ pub const QUEUE_DDL: &[&str] = &[
     "CREATE OR REPLACE TRIGGER task_queue_notify_trg AFTER INSERT OR UPDATE OF status ON task_queue FOR EACH ROW EXECUTE FUNCTION task_queue_notify()",
     registry::REGISTRY_DDL,
     registry::REGISTRY_INDEX_DDL,
-    // The person a scheduled task acts for (TQ-P-006). Null for a task enqueued directly. Added, not created,
+    // The person a task acts for (TQ-P-006): a schedule's, an enqueuer's, or a parent task's. Null when no person
+    // caused the task. Added, not created,
     // so a database that already holds task_queue gains it on the next apply.
     "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS created_by TEXT",
+    // The W3C `traceparent` of the span that enqueued the task: a request span, the schedule sweep's span, or a
+    // parent task's. The worker starts its task span as that span's child, so one trace runs from the request or
+    // schedule through the queue to the worker. Null when the enqueuer had no span or sent a malformed one.
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS traceparent TEXT",
     schedules::SCHEDULE_DDL,
     schedules::SCHEDULE_INDEX_DDL,
 ];
@@ -216,6 +222,19 @@ fn valid_idempotency_key(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 256
 }
 
+/// `created_by` names the person a task acts for (TQ-P-006): 1 to 256 characters, not blank, no control characters.
+/// One rule for a schedule row, a task enqueued directly and a task inherited from its parent.
+pub(crate) fn valid_created_by(s: &str) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control)
+}
+
+/// A `traceparent` the queue will store or hand out: a well-formed W3C version 00 value, rewritten in its
+/// canonical form. Anything else is `None`, so a malformed value is dropped and never trusted. The task is still
+/// enqueued, and its worker starts a new trace.
+pub fn valid_traceparent(s: &str) -> Option<String> {
+    melt_quic::TraceContext::parse(s).map(|t| t.traceparent())
+}
+
 fn require_uuid(s: &str) -> Result<(), QueueError> {
     let bytes = s.as_bytes();
     if bytes.len() == 36
@@ -263,6 +282,13 @@ pub struct NewTask<'a> {
     /// Lower runs first. Default 100.
     pub priority: u16,
     pub max_attempts: u8,
+    /// The person this task acts for (TQ-P-006), from the caller's authenticated user session or, for a task a
+    /// claimed task causes, from the parent task row ([`Queue::enqueue_for_task`], [`api::AppOpCall::created_by`]).
+    /// None for a task no person caused. Never a platform, root or scheduler identity. A blank value is refused.
+    pub created_by: Option<&'a str>,
+    /// The W3C `traceparent` of the enqueuer's current span, such as the API request span. The worker's task span
+    /// becomes its child. A malformed value is dropped, not refused: the task is enqueued without one.
+    pub traceparent: Option<&'a str>,
 }
 
 impl<'a> NewTask<'a> {
@@ -279,7 +305,21 @@ impl<'a> NewTask<'a> {
             idempotency_key,
             priority: 100,
             max_attempts: 5,
+            created_by: None,
+            traceparent: None,
         }
+    }
+
+    /// Set [`NewTask::created_by`].
+    pub fn with_created_by(mut self, created_by: Option<&'a str>) -> NewTask<'a> {
+        self.created_by = created_by;
+        self
+    }
+
+    /// Set [`NewTask::traceparent`].
+    pub fn with_traceparent(mut self, traceparent: Option<&'a str>) -> NewTask<'a> {
+        self.traceparent = traceparent;
+        self
     }
 }
 
@@ -305,6 +345,12 @@ pub struct Claimed {
     pub attempt: u32,
     pub max_attempts: u32,
     pub token: String,
+    /// The person the task acts for (TQ-P-006): the schedule's or the enqueuer's `created_by`. None when no person
+    /// caused it. An app passes it on to a task this one enqueues with [`Queue::enqueue_for_task`].
+    pub created_by: Option<String>,
+    /// The W3C `traceparent` of the span that enqueued the task, in canonical form. The worker starts its task
+    /// span as its child. None when the enqueuer gave none or the stored value is malformed.
+    pub traceparent: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -332,9 +378,19 @@ impl TryFrom<&str> for SweepOutcome {
     }
 }
 
+/// Defeat hooks of the enqueue insert. Both false on every real path.
+#[derive(Debug, Default, Clone, Copy)]
+struct EnqueueDefeats {
+    /// [`Queue::defeat_enqueue_created_by_for_test`]: the insert leaves the `created_by` column out.
+    created_by: bool,
+    /// [`Queue::defeat_enqueue_traceparent_for_test`]: the insert leaves the `traceparent` column out.
+    traceparent: bool,
+}
+
 /// The one enqueue implementation. `run` executes a statement on whichever connection or transaction the caller holds.
 fn enqueue_with(
     t: &NewTask<'_>,
+    defeats: EnqueueDefeats,
     mut run: impl FnMut(&str, &[Option<&str>]) -> Result<Rows, PgError>,
 ) -> Result<Enqueued, QueueError> {
     if !valid_agent_type(t.agent_type) {
@@ -357,12 +413,48 @@ fn enqueue_with(
             "priority must be 0 to 1000 and max attempts 1 to 20".into(),
         ));
     }
+    if let Some(by) = t.created_by {
+        if !valid_created_by(by) {
+            return Err(QueueError::Invalid(
+                "created_by must be 1 to 256 characters, not blank".into(),
+            ));
+        }
+    }
     validate_payload(t.payload)?;
     let payload = t.payload.to_string();
     let (priority, max) = (t.priority.to_string(), t.max_attempts.to_string());
+    // An insert names no optional column it does not set, so a caller on a database not yet upgraded by `apply`
+    // enqueues as before.
+    let created_by = t.created_by.filter(|_| !defeats.created_by);
+    // A malformed traceparent is dropped here, never stored.
+    let traceparent = t
+        .traceparent
+        .and_then(valid_traceparent)
+        .filter(|_| !defeats.traceparent);
+    let mut columns =
+        String::from("agent_type, job_type, payload, idempotency_key, priority, max_attempts");
+    let mut values = String::from("$1, $2, $3::jsonb, $4, $5::smallint, $6::int");
+    let mut params: Vec<Option<&str>> = vec![
+        Some(t.agent_type),
+        Some(t.job_type),
+        Some(&payload),
+        Some(t.idempotency_key),
+        Some(&priority),
+        Some(&max),
+    ];
+    for (column, value) in [
+        ("created_by", created_by),
+        ("traceparent", traceparent.as_deref()),
+    ] {
+        if value.is_some() {
+            params.push(value);
+            columns.push_str(&format!(", {column}"));
+            values.push_str(&format!(", ${}", params.len()));
+        }
+    }
     let r = run(
-        "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (agent_type, idempotency_key) do nothing returning id::text",
-        &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max)],
+        &format!("insert into task_queue ({columns}) values ({values}) on conflict (agent_type, idempotency_key) do nothing returning id::text"),
+        &params,
     )?;
     if let Some(id) = r.rows.first().and_then(|row| row[0].clone()) {
         return Ok(Enqueued { id, created: true });
@@ -383,6 +475,7 @@ pub struct Queue {
     pool: Pool,
     wait: Duration,
     sweep_hooks: schedules::SweepHooks,
+    defeats: EnqueueDefeats,
 }
 
 impl Queue {
@@ -392,14 +485,31 @@ impl Queue {
             pool,
             wait: Duration::from_secs(5),
             sweep_hooks: schedules::SweepHooks::default(),
+            defeats: EnqueueDefeats::default(),
         }
+    }
+
+    /// Defeat testing only: every enqueue leaves `created_by` out of its insert, so a test that expects the
+    /// column written must fail.
+    pub fn defeat_enqueue_created_by_for_test(&mut self) {
+        self.defeats.created_by = true;
+    }
+
+    /// Defeat testing only: every enqueue and every schedule fire leaves `traceparent` out of its insert, so a
+    /// test that expects the worker's span to join the enqueuer's trace must fail.
+    pub fn defeat_enqueue_traceparent_for_test(&mut self) {
+        self.defeats.traceparent = true;
+    }
+
+    pub(crate) fn defeat_traceparent(&self) -> bool {
+        self.defeats.traceparent
     }
 
     /// Enqueue on a pooled connection of its own, committed alone. An app that writes rows the task depends on
     /// uses [`Queue::enqueue_in`] instead, so the rows and the task commit or roll back together.
     pub fn enqueue(&self, t: &NewTask<'_>) -> Result<Enqueued, QueueError> {
         let mut c = self.pool.get(self.wait)?;
-        enqueue_with(t, |sql, params| c.query(sql, params))
+        enqueue_with(t, self.defeats, |sql, params| c.query(sql, params))
     }
 
     /// Enqueue on the caller's open transaction. Validation, idempotency-key handling and the notify
@@ -411,7 +521,65 @@ impl Queue {
         tx: &mut Transaction<'_>,
         t: &NewTask<'_>,
     ) -> Result<Enqueued, QueueError> {
-        enqueue_with(t, |sql, params| tx.query(sql, params))
+        enqueue_with(t, self.defeats, |sql, params| tx.query(sql, params))
+    }
+
+    /// Enqueue a task that the claimed task `parent_id` causes, such as a per-item download a poll task fans out.
+    /// The child carries the parent's `created_by`, read from the parent task row under the parent's live claim
+    /// (`parent_token`), never from the caller (TQ-P-006). A `t.created_by` set by the caller is refused. A wrong
+    /// token, an expired claim or a task not in flight is refused with [`QueueError::InvalidTransition`] and
+    /// nothing is written. A parent with no `created_by` gives a child with none.
+    ///
+    /// The child's `traceparent` is the caller's [`NewTask::traceparent`] when it is well formed, such as the span
+    /// of the request the parent's worker made. Otherwise it is the parent row's, so the child stays in the trace
+    /// that enqueued its parent.
+    pub fn enqueue_for_task(
+        &self,
+        parent_id: &str,
+        parent_token: &str,
+        t: &NewTask<'_>,
+    ) -> Result<Enqueued, QueueError> {
+        require_uuid(parent_id)?;
+        require_uuid(parent_token)?;
+        if t.created_by.is_some() {
+            return Err(QueueError::Invalid(
+                "created_by of a child task is taken from its parent task, not the caller".into(),
+            ));
+        }
+        let mut c = self.pool.get(self.wait)?;
+        c.batch_execute("begin")?;
+        let result = (|| {
+            let parent = c.query(
+                "select created_by, traceparent from task_queue where id = $1::uuid and claim_token = $2::uuid
+                   and status in ('claimed', 'running', 'submitting') and claim_expires_at > now() for share",
+                &[Some(parent_id), Some(parent_token)],
+            )?;
+            let Some(row) = parent.rows.first() else {
+                return Err(QueueError::InvalidTransition(
+                    "wrong parent token, expired claim, or the parent task is not in flight",
+                ));
+            };
+            let created_by = row[0].clone();
+            let traceparent = t
+                .traceparent
+                .and_then(valid_traceparent)
+                .or_else(|| row[1].as_deref().and_then(valid_traceparent));
+            let child = t
+                .clone()
+                .with_created_by(created_by.as_deref())
+                .with_traceparent(traceparent.as_deref());
+            enqueue_with(&child, self.defeats, |sql, params| c.query(sql, params))
+        })();
+        match result {
+            Ok(e) => {
+                c.batch_execute("commit")?;
+                Ok(e)
+            }
+            Err(e) => {
+                let _ = c.batch_execute("rollback");
+                Err(e)
+            }
+        }
     }
 
     /// Take the next runnable task of `agent_type`, or None. Exactly one caller gets each task.
@@ -483,7 +651,7 @@ impl Queue {
                      order by priority asc, created_at asc
                      for update skip locked limit 1)
                    and status = 'pending'
-                 returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text, idempotency_key",
+                 returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text, idempotency_key, created_by, traceparent",
                 &[Some(agent_type), Some(worker_id), Some(&secs)],
             )
             .map_err(QueueError::from)
@@ -519,6 +687,9 @@ impl Queue {
                 .map_err(|_| QueueError::Invalid("bad max attempts".into()))?,
             token: col(5)?,
             idempotency_key: col(6)?,
+            created_by: row[7].clone(),
+            // Checked again on the way out: a value written around this crate is dropped, never handed on.
+            traceparent: row[8].as_deref().and_then(valid_traceparent),
         }))
     }
 
@@ -685,18 +856,35 @@ impl Queue {
         worker_id: &str,
         incarnation: &str,
     ) -> Result<bool, QueueError> {
+        Ok(self
+            .live_claim_created_by(task_id, token, agent_type, worker_id, incarnation)?
+            .is_some())
+    }
+
+    /// The proof of [`Queue::payload_claim_live`], in the same one query, that also returns the claimed task's
+    /// `created_by` from its row: `None` when the claim is not live, `Some(None)` for a live task no person caused.
+    /// An app op hands it to the app as [`api::AppOpCall::created_by`], so a child task inherits the person from the
+    /// proven parent row and never from a request body.
+    pub fn live_claim_created_by(
+        &self,
+        task_id: &str,
+        token: &str,
+        agent_type: &str,
+        worker_id: &str,
+        incarnation: &str,
+    ) -> Result<Option<Option<String>>, QueueError> {
         if require_uuid(task_id).is_err() || require_uuid(token).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
         let r = self.pool.get(self.wait)?.query(
-            "select 1 from task_queue t
+            "select t.created_by from task_queue t
              where t.id = $1::uuid and t.claim_token = $2::uuid and t.agent_type = $3 and t.claimed_by = $4
                and t.status in ('claimed', 'running', 'submitting') and t.claim_expires_at > now()
                and ($5 = '' or exists (select 1 from worker_registry r
                                        where r.worker_id = $4 and r.incarnation = $5 and r.agent_type = $3))",
             &[Some(task_id), Some(token), Some(agent_type), Some(worker_id), Some(incarnation)],
         )?;
-        Ok(!r.rows.is_empty())
+        Ok(r.rows.first().map(|row| row[0].clone()))
     }
 
     /// Dead tasks per agent type and job type, for the `task_queue_dead_total` alert (TQ-C-003).
@@ -725,6 +913,15 @@ mod tests {
         assert!(valid_idempotency_key(&"é".repeat(256)));
         assert!(!valid_idempotency_key(&"é".repeat(257)));
         assert!(!valid_idempotency_key(""));
+    }
+
+    #[test]
+    fn created_by_is_one_to_256_characters_and_not_blank() {
+        assert!(valid_created_by("user-1"));
+        assert!(valid_created_by(&"é".repeat(256)));
+        for bad in ["", " ", "\t\n", &"é".repeat(257), "a\u{0}b"] {
+            assert!(!valid_created_by(bad), "{bad:?}");
+        }
     }
 
     #[test]

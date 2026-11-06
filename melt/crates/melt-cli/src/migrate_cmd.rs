@@ -10,48 +10,28 @@
 //! from arguments: `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_PASSWORD`, `MELT_DB_NAME`. Seed with
 //! the admin role. `MELT_DB_PASSWORD_FILE` names a file that holds the password instead. It is the `_FILE` form a
 //! `melt deploy` job uses, since a deploy spec refuses a password in `env` (`docs/design/deploy.md`). It wins when
-//! both are set. Data moves are code (`melt_data::moves`), so the application runs them from its own job, and
+//! both are set. `melt_pg::ConnectOptions::from_config` reads these keys, so an application command reads them the
+//! same way. Data moves are code (`melt_data::moves`), so the application runs them from its own job, and
 //! `status` shows how far they have got.
 
-use melt_core::Redacted;
+use melt_core::Config;
 use melt_data::moves;
 use melt_data::seed::{self, SeedError};
-use melt_pg::{ConnectOptions, Connection};
+use melt_pg::{ConnectOptions, Connection, CONFIG_KEYS};
 use std::time::Duration;
 
 const DEFAULT_FILE: &str = "db/seed.json";
 
+/// The connection settings, through `melt_pg::ConnectOptions::from_config`, so an application command that opens the
+/// same database reads the same keys with the same rules.
 fn settings(
     env: &dyn Fn(&str) -> Option<String>,
     read: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<ConnectOptions, String> {
-    let get = |k: &str| env(k).ok_or_else(|| format!("{k} is not set"));
-    // The same order as the fields below, so a missing setting is named in a stable order.
-    let host = get("MELT_DB_HOST")?;
-    let port = get("MELT_DB_PORT")?
-        .parse()
-        .map_err(|_| "MELT_DB_PORT is not a port number".to_string())?;
-    let user = get("MELT_DB_USER")?;
-    let password = match env("MELT_DB_PASSWORD_FILE") {
-        // The first line of the file, as `initdb --pwfile` reads it, so a trailing newline is not part of it.
-        Some(path) => read(&path)
-            .map_err(|e| format!("MELT_DB_PASSWORD_FILE: {e}"))?
-            .lines()
-            .next()
-            .filter(|l| !l.is_empty())
-            .ok_or_else(|| format!("MELT_DB_PASSWORD_FILE: {path} holds no password"))?
-            .to_string(),
-        None => get("MELT_DB_PASSWORD").map_err(|e| format!("{e} (or MELT_DB_PASSWORD_FILE)"))?,
-    };
-    Ok(ConnectOptions {
-        host,
-        port,
-        user,
-        password: Redacted::new(password),
-        database: get("MELT_DB_NAME")?,
-        timeout: Some(Duration::from_secs(30)),
-        statement_timeout: None,
-    })
+    let config = Config::from_pairs(CONFIG_KEYS.iter().filter_map(|k| env(k).map(|v| (*k, v))));
+    let mut opts = ConnectOptions::from_config_with(&config, read)?;
+    opts.timeout = Some(Duration::from_secs(30));
+    Ok(opts)
 }
 
 fn seed_file(args: &[String]) -> Result<&str, String> {

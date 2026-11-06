@@ -44,7 +44,7 @@
 //
 // Rules this file keeps:
 //   - Only implemented operations are advertised. `capabilities` reports the
-//     five mutations below, plus the nesting operations of `nest_wire` when
+//     seven mutations below, plus the nesting operations of `nest_wire` when
 //     the daemon is configured with a nesting service (`Config::nest`) and
 //     nothing else. `Capabilities::admit` refuses every other operation by name
 //     before any side effect, and a nesting frame to a daemon without the
@@ -68,8 +68,27 @@
 // acknowledge, is refused by field (`limits.wall_clock_secs`) naming the
 // `deadline` capability, and the job is left behind its barrier for cleanup.
 //
-// Not implemented here, and not advertised: `pull`, `replace`, `signal`,
-// `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
+// `replace` is a compare-and-swap on the service's current generation. It
+// stores the new immutable spec, then allocates the next generation in the
+// journal under the same lock that compares it, and touches no incarnation:
+// a running incarnation keeps its own generation's spec until the caller
+// stops it, by its exact incarnation, through its pidfd. The new generation
+// runs only through a fresh `prepare` and `activate`.
+//
+// `exec` runs a command in a running incarnation's containment, once per
+// request ID. The journal records its intent before anything is launched, so a
+// repeated request ID is answered from the record and never runs the command
+// again, a changed body under the same ID is refused, and a daemon that dies
+// between the launch and the durable result leaves the request `unknown` at
+// restart, never re-run. The command is a fresh launch through the same
+// launcher, root, volumes, environment and files as the incarnation, held at
+// its own barrier, placed in the incarnation's own cgroup before it may run,
+// then released and waited for. It does not join the running process's PID or
+// network namespace, and it has no relay. See "exec, as implemented" in
+// `service-seam.md`.
+//
+// Not implemented here, and not advertised: `pull`, `signal`,
+// `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
 // `attest` over the wire (`bind_resource` and the receipt are in-process seams: `activation.rs`). Image admission, operator volumes and telemetry are served when
 // the operator configures them (`Config::images`, `Config::volumes`,
 // `Config::telemetry`) and are refused or absent otherwise. The pinned image
@@ -98,9 +117,9 @@ use serde_json::{json, Value};
 use crate::activation::{self, Activation};
 use crate::backend::Scope;
 use crate::backend::{
-    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
-    IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec, Snapshot,
-    PROTOCOL_VERSION,
+    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, DiskUsage, Envelope, ExitView,
+    Generation, IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec,
+    Snapshot, PROTOCOL_VERSION,
 };
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
@@ -125,7 +144,9 @@ use crate::wire_streams::{self, EventFeed, LogFeed, LogSource, StreamKind, Strea
 
 /// The mutations this server implements. Nothing else is advertised, and
 /// `Capabilities::admit` refuses anything absent from this list by name.
-pub const SERVED_MUTATIONS: [&str; 5] = ["create", "prepare", "activate", "stop", "remove"];
+pub const SERVED_MUTATIONS: [&str; 7] = [
+    "create", "prepare", "activate", "replace", "stop", "exec", "remove",
+];
 
 /// The only credential mode this server serves. `file` needs a materialised
 /// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
@@ -247,6 +268,16 @@ pub enum Defeat {
     /// Accept a spec's `env` and `files` whatever the launcher delivers, and launch the job without
     /// them: the accept-and-drop this feature removed (`fastenv-server-delivers-job-env-and-files`).
     AcceptAndDropDelivery,
+    /// Drop `replace`'s compare-and-swap (`journal::Defeat::DisableGenerationCompare`): a replace
+    /// that names a stale `expected_generation` allocates the next generation anyway, the way a
+    /// last-writer-wins update does. A caller that read generation 1 then overwrites the spec a
+    /// later replace made.
+    NoGenerationCompare,
+    /// Start each job's launcher from the thread serving the connection that sent `prepare`, instead
+    /// of from the server's own launch thread (`fastenv-job-outlives-preparing-connection`). fastenv-ns
+    /// sets a parent-death signal, and Linux sends it when the thread that forked it ends, so the job
+    /// then dies when that one connection closes.
+    LaunchOnConnectionThread,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -272,6 +303,14 @@ pub trait ImageAdmission: Send + Sync {
     fn job_root(&self, holder: &str, verify: bool) -> Result<Option<PathBuf>, String> {
         let _ = (holder, verify);
         Ok(None)
+    }
+    /// Enroll `principal` as a host controller that may pull from `repositories`: the operator's
+    /// registry enrollment (`wire_serve::ImagesConfig::principals`), made while the server runs, for a
+    /// harness that enrolls its principals at the gate after the server opened. It grants no digest: the
+    /// digests still come from each verified token. An admission with no registry enrollment refuses.
+    fn enroll_controller(&self, principal: &str, repositories: &[&str]) -> Result<(), String> {
+        let _ = (principal, repositories);
+        Err("registry-enrollment-unsupported".to_owned())
     }
 }
 
@@ -402,6 +441,9 @@ pub struct Config {
     pub crash_at: Option<CrashPoint>,
     /// Which operation `crash_at` fires for. `None` is every operation.
     pub crash_op: Option<String>,
+    /// A test hook: the journal's fault hook (`journal::FaultHook`), a crash or torn write at one
+    /// record kind and point. `None` in every served configuration.
+    pub journal_fault: Option<crate::journal::FaultHook>,
     #[cfg(debug_assertions)]
     pub defeat: Defeat,
 }
@@ -491,6 +533,7 @@ impl Config {
             agent_volumes: false,
             crash_at: None,
             crash_op: None,
+            journal_fault: None,
             #[cfg(debug_assertions)]
             defeat: Defeat::None,
         }
@@ -507,6 +550,16 @@ struct VolumeGrant {
     volume: String,
     access: Access,
     token: crate::quota::volume::WriteToken,
+}
+
+/// The writable volumes one incarnation was granted and its declared `limits.disk_bytes`, for the
+/// observed disk use the snapshot reports (feature `fastenv-observed-disk-in-snapshot`). Once the
+/// incarnation's volumes detach the last observation is frozen in `last`, so a later writer of the
+/// same volume never moves it.
+struct DiskWatch {
+    volumes: Vec<String>,
+    limit_bytes: Option<u64>,
+    last: Option<DiskUsage>,
 }
 
 struct Job {
@@ -562,18 +615,92 @@ pub struct Server {
     /// `activate` proves each is still current before the entrypoint is released. In memory: an
     /// incarnation prepared by an earlier daemon has no barrier here either.
     volume_grants: Mutex<BTreeMap<String, Vec<VolumeGrant>>>,
+    /// The writable volumes each incarnation holds or held, until it is removed. In memory: an
+    /// incarnation prepared by an earlier daemon reports no disk use, which is "not observed".
+    disk_watch: Mutex<BTreeMap<String, DiskWatch>>,
     /// What `recovery::reconcile` decided when this daemon opened.
     recovery: RecoveryView,
     /// The pidfd of every incarnation this daemon adopted at restart. Holding
     /// them open means a PID the journal names cannot be reused under the
     /// daemon's feet, so nothing it later signals is another process.
     adopted: Mutex<Vec<Adopted>>,
+    /// The one thread every job's launcher process is started from. It lives exactly as long as this
+    /// server, so a job's parent-death signal is tied to the server and never to the connection that
+    /// prepared it (`fastenv-job-outlives-preparing-connection`).
+    launch: LaunchThread,
+}
+
+/// A launch order: one call into the launcher, run on the launch thread.
+type LaunchOrder = Box<dyn FnOnce() + Send>;
+
+/// The thread a server starts every job's launcher from.
+///
+/// fastenv-ns sets `PR_SET_PDEATHSIG`, and Linux sends that signal when the *thread* that forked the
+/// process ends, not when the process does. A launcher started from the thread serving one connection
+/// therefore dies when that connection closes, and a client that reconnects kills its own jobs. Every
+/// launch runs here instead. The thread ends only when the server is dropped, which is what a daemon
+/// death is in this process: each job then dies with its server, as before, and the next server's
+/// recovery reports it (`recovery::reconcile`). A server process that dies takes this thread with it.
+struct LaunchThread {
+    orders: Mutex<Option<std::sync::mpsc::Sender<LaunchOrder>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl LaunchThread {
+    fn start() -> io::Result<LaunchThread> {
+        let (tx, rx) = std::sync::mpsc::channel::<LaunchOrder>();
+        let thread = std::thread::Builder::new()
+            .name("fastenv-launch".to_owned())
+            .spawn(move || {
+                // A panicking launch must not end this thread: every job it started would die.
+                while let Ok(order) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(order));
+                }
+            })?;
+        Ok(LaunchThread {
+            orders: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// Run `f` on the launch thread and return what it returned.
+    fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let order: LaunchOrder = Box::new(move || {
+            let _ = tx.send(f());
+        });
+        self.orders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the launch thread has stopped"))?
+            .send(order)
+            .map_err(|_| io::Error::other("the launch thread has stopped"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("the launch ended without an answer"))
+    }
+}
+
+impl Drop for LaunchThread {
+    fn drop(&mut self) {
+        self.orders.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(t) = thread {
+            // Never join from the launch thread itself.
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+    }
 }
 
 /// What a restart decided, by incarnation. The pidfds themselves stay inside
 /// the server; this is the part a caller or a test can read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryView {
+    /// Requests whose intent was durable and whose result was not when this daemon opened. Each
+    /// now reads `unknown`, and none is run again.
+    pub interrupted: Vec<crate::backend::RequestId>,
     pub adopted: Vec<IncarnationId>,
     pub killed_unactivated: Vec<IncarnationId>,
     pub exited_unobserved: Vec<IncarnationId>,
@@ -709,6 +836,7 @@ impl Server {
     ) -> Result<Arc<Server>, OpenError> {
         let mut opts = Options::new(&cfg.boot_id, &cfg.reported_cgroup_root);
         opts.max_events = cfg.max_events;
+        opts.fault = cfg.journal_fault.clone();
         #[cfg(debug_assertions)]
         {
             opts.defeat = match cfg.defeat {
@@ -716,6 +844,7 @@ impl Server {
                 Defeat::NoIncarnationVerification => {
                     crate::journal::Defeat::DisableIncarnationChecks
                 }
+                Defeat::NoGenerationCompare => crate::journal::Defeat::DisableGenerationCompare,
                 Defeat::None
                 | Defeat::CountRunningReplicasOnly
                 | Defeat::NoEpochFence
@@ -730,10 +859,11 @@ impl Server {
                 | Defeat::NoMountVerification
                 | Defeat::AcceptAndDropDelivery
                 | Defeat::NoNaturalExit
+                | Defeat::LaunchOnConnectionThread
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
-        let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
+        let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
         let journal = Arc::new(journal);
 
         // Reconcile the host before anything is served. A restart turns every
@@ -741,6 +871,7 @@ impl Server {
         // each process the journal names is now.
         let report = recovery::reconcile(&journal, probe.as_ref())?;
         let mut view = RecoveryView::of(&report);
+        view.interrupted = replay.interrupted;
 
         let ledger = Arc::new(Ledger::open(&cfg.dir.join("admission"), cfg.domain)?);
         if ledger.usage(&cfg.grant_node).is_none() {
@@ -974,6 +1105,7 @@ impl Server {
         let log_source = logs
             .as_ref()
             .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
+        let launch = LaunchThread::start().map_err(OpenError::Io)?;
         Ok(Arc::new_cyclic(|me| Server {
             me: me.clone(),
             journal,
@@ -993,8 +1125,10 @@ impl Server {
             jobs: Mutex::new(BTreeMap::new()),
             telemetry: Mutex::new(BTreeMap::new()),
             volume_grants: Mutex::new(BTreeMap::new()),
+            disk_watch: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
+            launch,
         }))
     }
 
@@ -1505,6 +1639,10 @@ impl Server {
                 .services
                 .into_iter()
                 .filter(|v| v.scope == scope)
+                .map(|mut v| {
+                    v.disk = v.incarnation.as_ref().and_then(|i| self.observed_disk(i));
+                    v
+                })
                 .collect(),
         };
         json!({"ok": true, "result": snap})
@@ -1755,6 +1893,13 @@ impl Server {
                 }
             }
         }
+        // An exec's argv and limits are checked by field before any side effect. A limit
+        // this server does not enforce on an exec is refused, never accepted and dropped.
+        if let Mutation::Exec { command, limits } = &env.body {
+            if let Err(r) = admit_exec(command, limits) {
+                return refusal_reply(&r);
+            }
+        }
         // A session is durable, and `begin` refuses an unopened one. Opening is
         // idempotent for the principal that owns it, so a caller that lost its
         // reply and reconnected keeps its retry window.
@@ -1777,10 +1922,13 @@ impl Server {
         };
         self.crash_if(CrashPoint::AfterIntent, env.body.op());
         let done = match &env.body {
-            Mutation::Create { spec } => self.do_create(&ticket, env, spec),
+            Mutation::Create { spec } | Mutation::Replace { spec } => {
+                self.do_generation(&ticket, env, spec)
+            }
             Mutation::Prepare => self.do_prepare(&ticket, env, admitted),
             Mutation::Activate => self.do_activate(&ticket, env),
             Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
+            Mutation::Exec { command, .. } => self.do_exec(&ticket, env, command),
             Mutation::Remove => self.do_remove(&ticket, env),
             // `Capabilities::admit` refused every other operation above.
             other => Err(StepError::Refused(Refusal::new(
@@ -1835,7 +1983,12 @@ impl Server {
         }
     }
 
-    fn do_create(
+    /// `create` and `replace`: store an immutable spec and allocate the
+    /// generation that names it. `replace` is a compare-and-swap: the journal
+    /// compares `expected_generation` with the current one when it records
+    /// intent and again, under its lock, when it allocates. No incarnation is
+    /// touched: the running one keeps its generation until it is stopped.
+    fn do_generation(
         &self,
         ticket: &Ticket,
         env: &Envelope,
@@ -1847,17 +2000,19 @@ impl Server {
         self.ledger
             .admit_profile(&spec.profile, self.cfg.storage)
             .map_err(|e| StepError::Refused(e.refusal()))?;
-        let generation = self
-            .journal
-            .allocate_generation(ticket, spec)
-            .map_err(journal_step_error)?;
-        // The spec is immutable once its generation is allocated: it is written
-        // once, under the generation's key, and never rewritten.
-        self.write_spec(&ticket.principal, env, generation, spec)
+        // The spec is stored before its generation exists, under its own
+        // digest, so a daemon that dies once the generation is durable never
+        // leaves a generation with no spec. A daemon that dies before the
+        // allocation leaves an unreferenced file and no generation.
+        self.write_spec(&ticket.principal, env, spec)
             .map_err(|e| StepError::Failed {
                 reason: format!("the generation spec cannot be stored: {e}"),
                 lifecycle: None,
             })?;
+        let generation = self
+            .journal
+            .allocate_generation(ticket, spec)
+            .map_err(journal_step_error)?;
         Ok(Step {
             result: json!({"generation": generation.get()}),
             lifecycle: None,
@@ -2336,16 +2491,21 @@ impl Server {
             .iter()
             .find(|h| h.port == port)?
             .clone();
-        let want = path.or_else(|| h.paths.first().cloned())?;
-        match relay.wait_ready(
-            &h.name,
-            &want,
-            Duration::from_millis(self.cfg.readiness_wait_ms),
-        ) {
+        // A `tcp` probe is a TCP connect to the job port and asks for no
+        // path, so it never borrows one of the endpoint's scoped paths and
+        // runs on an endpoint that scopes none. An `http` probe asks for its
+        // own path, which the relay refuses unless the endpoint scopes it
+        // (`fastenv-daemon-tcp-probe-is-tcp`).
+        let within = Duration::from_millis(self.cfg.readiness_wait_ms);
+        let measured = match &path {
+            None => relay.wait_ready_tcp(&h.name, within),
+            Some(want) => relay.wait_ready(&h.name, want, within),
+        };
+        match measured {
             Ok(r) => Some(r),
             Err(refusal) => Some(Readiness {
                 endpoint: h.name,
-                path: want,
+                path: path.unwrap_or_default(),
                 status: 0,
                 ready: false,
                 status_line: refusal.to_string(),
@@ -2412,22 +2572,28 @@ impl Server {
         };
         #[cfg(not(debug_assertions))]
         let delivery = job_delivery(inc, spec);
-        let held: Held = self
-            .launcher
-            .prepare_delivered(
-                &spec.command,
-                read,
-                job_ends,
-                &agent_spec,
-                mounts,
-                &delivery,
-            )
-            .map_err(|e| {
-                if let Some(r) = relay.take() {
-                    r.close();
-                }
-                no_job(format!("the launcher did not hold the job: {e}"))
-            })?;
+        let launcher = Arc::clone(&self.launcher);
+        let argv = spec.command.clone();
+        let job_mounts = mounts.clone();
+        let start = move || {
+            launcher.prepare_delivered(&argv, read, job_ends, &agent_spec, &job_mounts, &delivery)
+        };
+        // The launcher is started from the server's launch thread, never from the thread serving
+        // this connection, so the job outlives the connection that prepared it.
+        #[cfg(debug_assertions)]
+        let started = if self.cfg.defeat == Defeat::LaunchOnConnectionThread {
+            start()
+        } else {
+            self.launch.run(start).and_then(|r| r)
+        };
+        #[cfg(not(debug_assertions))]
+        let started = self.launch.run(start).and_then(|r| r);
+        let held: Held = started.map_err(|e| {
+            if let Some(r) = relay.take() {
+                r.close();
+            }
+            no_job(format!("the launcher did not hold the job: {e}"))
+        })?;
         let Held {
             pid,
             status,
@@ -2645,6 +2811,25 @@ impl Server {
         // The receipt is consumed durably before the release and never after. A crash between the
         // two leaves a consumed receipt and a closed barrier: no code ran and the nonce cannot be
         // used again.
+        // The release environment leaves the activation authority here, whatever happens next: a
+        // refused or failed activation drops it, and its bytes are wiped.
+        let release_env = self
+            .activation
+            .as_ref()
+            .and_then(|a| a.take_env(inc.as_str()));
+        if let Some(e) = &release_env {
+            // Bound to the incarnation and nonce this receipt was verified for, and to nothing else.
+            let bound = gate.as_ref().is_some_and(|g| {
+                g.want.incarnation_id == e.incarnation_id && g.want.nonce == e.nonce
+            });
+            if !bound {
+                return Err(StepError::Refused(Refusal::new(
+                    "activation.release_env",
+                    "release-env-wrong-incarnation",
+                    Some("activation-receipt"),
+                )));
+            }
+        }
         let mut late: Option<ReceiptGate> = None;
         match gate {
             Some(g) if g.verify_after_release => late = Some(g),
@@ -2663,8 +2848,21 @@ impl Server {
         // The release is the only external effect of `activate`. A crash after
         // it and before the result leaves the operation `unknown`, which is
         // what the contract says for an effect that cannot be re-run.
-        barrier.release(&grant).map_err(StepError::Refused)?;
+        match &release_env {
+            Some(e) => barrier.release_with_env(&grant, e.block()),
+            None => barrier.release(&grant),
+        }
+        .map_err(StepError::Refused)?;
         drop(jobs);
+        // The record of a CCSD-set variable: names and the lower-security exposure, never a value.
+        let env_record = release_env.map(|e| {
+            json!({
+                "names": e.names(),
+                "mode": "ccsd-env",
+                "security": "lower",
+                "exposure": activation::RELEASE_ENV_EXPOSURE,
+            })
+        });
         // Only the defeated server reaches here with a receipt unchecked: the job has already run.
         if let Some(g) = late {
             let now = std::time::SystemTime::now()
@@ -2692,6 +2890,9 @@ impl Server {
             t.lifecycle(runtime_telemetry::Lifecycle::Started);
         }
         let mut result = json!({"incarnation": inc.to_string(), "pid": want.pid});
+        if let Some(r) = env_record {
+            result["release_env"] = r;
+        }
         if let Some(r) = ready {
             result["ready"] = json!(r.ready);
             result["readiness"] = serde_json::to_value(&r).unwrap_or(Value::Null);
@@ -2753,9 +2954,16 @@ impl Server {
         if lifecycle != Lifecycle::Running {
             return;
         }
+        // The kernel's limit counters are read before the cgroup is touched, so a group OOM kill, CPU
+        // throttling or a refused fork is reported with the exit and never left for the client to guess
+        // from an exit code (`limits-oom-cpu-pids-and-observed-disk`).
+        let note = run_cgroup::limit_note(&run_cgroup::events_between(
+            &run_cgroup::LimitCounters::default(),
+            &run_cgroup::read_counters(&self.cfg.cgroup_root.join(cgroup_name(inc))),
+        ));
         if self
             .journal
-            .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), None)
+            .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
             .is_err()
         {
             // Another path moved the incarnation first. It records the exit.
@@ -2926,6 +3134,167 @@ impl Server {
         }
     }
 
+    /// `exec`: run `command` once in the named running incarnation's containment and report its
+    /// exit. `begin` already proved the incarnation is this principal's, in this scope, and
+    /// `running`, and made the intent durable, so a repeat of this request ID never reaches here.
+    ///
+    /// The command is launched through the incarnation's own launcher, with its generation's
+    /// root, volumes, environment and files, held at a barrier of its own. It is placed in the
+    /// incarnation's cgroup, so its limits bind it and `stop` ends it, and only then released.
+    /// Before the release nothing has run, so every failure there is `failed`. After the release
+    /// the command may have run, so an exit that cannot be observed is `unknown`.
+    fn do_exec(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        command: &[String],
+    ) -> Result<Step, StepError> {
+        let inc = ticket
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        let view = self.journal.incarnation(&inc).ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
+        })?;
+        let identity = view.identity.clone().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "identity-not-durable", None))
+        })?;
+        let not_run = |reason: String| StepError::Failed {
+            reason,
+            lifecycle: None,
+        };
+        // The incarnation's own process must be the journalled one, now. A PID that is gone or
+        // that is another process is not this incarnation, and nothing is run on its behalf.
+        match self.probe.observe(identity.pid) {
+            Ok(Some(o)) if o.start_time == identity.start_time && o.cgroup == identity.cgroup => {}
+            Ok(Some(_)) => {
+                return Err(StepError::Refused(Refusal::new(
+                    "incarnation",
+                    "identity-mismatch",
+                    None,
+                )))
+            }
+            Ok(None) => return Err(not_run("the incarnation's process is gone".to_owned())),
+            Err(e) => {
+                return Err(not_run(format!(
+                    "the incarnation's process cannot be observed: {e}"
+                )))
+            }
+        }
+        let spec = self
+            .read_spec(&ticket.principal, env, view.generation)
+            .map_err(|e| not_run(format!("the generation spec cannot be read: {e}")))?;
+        let mounts = self
+            .plan_mounts(&ticket.principal, &inc, &spec)
+            .map_err(StepError::Refused)?;
+        let delivery = job_delivery(&inc, &spec);
+        let name = cgroup_name(&inc);
+        let cgroup = self.cfg.cgroup_root.join(&name);
+
+        // The exec's own barrier: the daemon holds the only write end.
+        let mut fds = [0i32; 2];
+        // SAFETY: fds is a valid two-int buffer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(not_run(format!(
+                "the exec barrier pipe: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: pipe2 returned two new descriptors nobody else owns.
+        let (read, release) = unsafe {
+            use std::os::fd::FromRawFd;
+            (
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let launcher = Arc::clone(&self.launcher);
+        let argv = command.to_vec();
+        let start = move || {
+            launcher.prepare_delivered(
+                &argv,
+                read,
+                Vec::new(),
+                &relay::AgentSpec::default(),
+                &mounts,
+                &delivery,
+            )
+        };
+        // From the server's launch thread, as every job is, so the command outlives the
+        // connection that asked for it exactly as long as the incarnation does.
+        let held: Held = self
+            .launch
+            .run(start)
+            .and_then(|r| r)
+            .map_err(|e| not_run(format!("the launcher did not hold the exec: {e}")))?;
+        let Held {
+            pid,
+            status,
+            wait,
+            output,
+            relay_agent,
+        } = held;
+        // A failure before the release closes the barrier: the held command exits without
+        // running, and is reaped.
+        let abandon =
+            |release: std::fs::File, wait: Box<dyn FnOnce() -> i32 + Send>, why: String| {
+                drop(release);
+                kill_relay_agent(relay_agent);
+                wait();
+                not_run(why)
+            };
+        // Appended, with whitespace on both sides: the kernel strips it, and a fixture tree, whose
+        // `cgroup.procs` is an ordinary file, keeps the service's own PID beside the exec's.
+        let placed = std::fs::OpenOptions::new()
+            .append(true)
+            .open(cgroup.join("cgroup.procs"))
+            .and_then(|mut f| f.write_all(format!("\n{pid}\n").as_bytes()));
+        if let Err(e) = placed {
+            return Err(abandon(
+                release,
+                wait,
+                format!("the exec cannot be placed in {name}: {e}"),
+            ));
+        }
+        match self.probe.observe(pid) {
+            Ok(Some(o)) if o.cgroup.ends_with(&name) => {}
+            other => {
+                return Err(abandon(
+                    release,
+                    wait,
+                    format!("the held exec is not in {name}: {other:?}"),
+                ))
+            }
+        }
+        let mut release = release;
+        if let Err(e) = release.write_all(&[crate::ns::BARRIER_RELEASE]) {
+            // The held command closed its end before it read the release byte, so it never ran.
+            return Err(abandon(
+                release,
+                wait,
+                format!("the exec barrier closed before its release: {e}"),
+            ));
+        }
+        drop(release);
+        if let Some(mut out) = output {
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut io::sink());
+            });
+        }
+        let code = wait();
+        drop(status);
+        kill_relay_agent(relay_agent);
+        if code < 0 {
+            return Err(StepError::Unknown(
+                "the exec was released and its exit was not observed".to_owned(),
+            ));
+        }
+        Ok(Step {
+            result: json!({"incarnation": inc.to_string(), "exit": code}),
+            lifecycle: None,
+        })
+    }
+
     fn do_remove(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
         let inc = ticket
             .incarnation
@@ -2943,6 +3312,10 @@ impl Server {
         // `begin` refused anything but an exited or failed incarnation, so the journal can prove
         // the writer terminated. The data stays: removing a service detaches and never deletes.
         self.detach_volumes(&inc, &JournalLiveness(&self.journal));
+        self.disk_watch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
         self.release_held(&inc);
         // The spool goes with the incarnation: its files are removed and both
         // its reservations released. Cleanup takes no work budget.
@@ -3124,8 +3497,70 @@ impl Server {
                     access,
                     token,
                 });
+            if access == Access::ExclusiveWrite {
+                self.disk_watch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(inc.to_string())
+                    .or_insert_with(|| DiskWatch {
+                        volumes: Vec::new(),
+                        limit_bytes: spec.limits.disk_bytes,
+                        last: None,
+                    })
+                    .volumes
+                    .push(m.name.clone());
+            }
         }
         Ok(())
+    }
+
+    // ---- observed disk use ------------------------------------------------------
+
+    /// Walk the writable volumes of `inc` now. `None` when the incarnation holds no writable
+    /// volume, or a walk fails: not observed, never zero. The bound reported is the one this
+    /// server declares, so a server that declares `observed` never reports a hard bound.
+    fn observe_disk(&self, w: &DiskWatch, final_reading: bool) -> Option<DiskUsage> {
+        let vols = self.cfg.volumes.as_ref()?;
+        let bound = self.caps.disk?;
+        let (mut bytes, mut inodes, mut budget_over) = (0u64, 0u64, false);
+        for id in &w.volumes {
+            let u = vols.observe_usage(id).ok()?;
+            bytes = bytes.saturating_add(u.bytes);
+            inodes = inodes.saturating_add(u.inodes);
+            budget_over |= u.over_bytes || u.over_inodes;
+        }
+        Some(DiskUsage {
+            bound,
+            bytes,
+            inodes,
+            limit_bytes: w.limit_bytes,
+            over: budget_over || w.limit_bytes.is_some_and(|l| bytes > l),
+            final_reading,
+        })
+    }
+
+    /// The observed disk use of `inc` for the snapshot: the frozen last reading of an incarnation
+    /// whose volumes detached, else a walk now.
+    fn observed_disk(&self, inc: &IncarnationId) -> Option<DiskUsage> {
+        let watch = self.disk_watch.lock().unwrap_or_else(|p| p.into_inner());
+        let w = watch.get(inc.as_str())?;
+        match &w.last {
+            Some(last) => Some(last.clone()),
+            None => self.observe_disk(w, false),
+        }
+    }
+
+    /// Freeze the last reading of `inc`, before its volumes detach and another writer may follow.
+    fn freeze_disk(&self, inc: &IncarnationId) {
+        let mut watch = self.disk_watch.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(w) = watch.get(inc.as_str()) {
+            if w.last.is_none() {
+                let last = self.observe_disk(w, true);
+                if let Some(w) = watch.get_mut(inc.as_str()) {
+                    w.last = last;
+                }
+            }
+        }
     }
 
     /// Prove every grant `prepare` took is still the current one. A writer is current only while
@@ -3283,6 +3718,7 @@ impl Server {
         let Some(vols) = &self.cfg.volumes else {
             return;
         };
+        self.freeze_disk(inc);
         self.volume_grants
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3560,6 +3996,59 @@ impl Server {
         Ok(())
     }
 
+    /// Hand the daemon a receipt and a release environment for the next `activate` of this
+    /// incarnation: the lower-security environment opt-in of runtime chapter 7 (owner decision,
+    /// 6 November 2026, `ccsd-env-delivery-opt-in`). CCSD decided the variables under its policy,
+    /// which must name the opt-in per rule. This daemon only carries them to the one incarnation they
+    /// are bound to: the environment must name the incarnation and nonce of this daemon's prepared
+    /// record, and so must the receipt. A launcher that cannot hand variables over at the release is
+    /// refused here, before anything is held. Nothing is verified or consumed here, and nothing is
+    /// set: `activate` verifies and consumes the receipt, then sets the variables in the same write
+    /// that releases the barrier, and never before.
+    pub fn present_receipt_with_env(
+        &self,
+        inc: &IncarnationId,
+        receipt: activation::ActivationReceipt,
+        env: activation::ReleaseEnv,
+    ) -> Result<(), Refusal> {
+        let refuse = |reason: &str| {
+            Refusal::new("activation.release_env", reason, Some("activation-receipt"))
+        };
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no CCSD receipt issuer is enrolled",
+                Some("activation-receipt"),
+            )
+        })?;
+        let rec = a.prepared(inc.as_str()).ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no-prepared-record",
+                Some("activation-receipt"),
+            )
+        })?;
+        if !self.launcher.delivers_release_env() {
+            return Err(refuse(&format!(
+                "release-env-unsupported: launcher {} cannot set variables at the release",
+                self.launcher.name()
+            )));
+        }
+        if env.is_empty() {
+            return Err(refuse("release-env-empty"));
+        }
+        if env.incarnation_id != rec.incarnation_id
+            || env.nonce != rec.nonce
+            || receipt.body.incarnation_id != rec.incarnation_id
+            || receipt.body.nonce != rec.nonce
+        {
+            return Err(refuse("release-env-wrong-incarnation"));
+        }
+        a.present(inc.as_str(), receipt);
+        a.present_env(inc.as_str(), env);
+        Ok(())
+    }
+
     /// Abandon every credentialed job still held at its barrier after the operator's prepare
     /// bound. Its process is killed through its cgroup, its charges are returned, and the
     /// incarnation fails. A consumed receipt stays consumed. Returns what it abandoned.
@@ -3659,7 +4148,10 @@ impl Server {
 
     // ---- the immutable generation spec --------------------------------------
 
-    fn spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
+    /// Where a daemon before `fastenv-native-server-replace` stored a
+    /// generation's spec: keyed by the generation, written after allocation.
+    /// Read only, so a journal those daemons wrote keeps its specs.
+    fn legacy_spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(principal.as_bytes());
@@ -3675,15 +4167,32 @@ impl Server {
             .join(format!("{}.json", hex::encode(h.finalize())))
     }
 
-    fn write_spec(
-        &self,
-        principal: &str,
-        env: &Envelope,
-        g: Generation,
-        spec: &ServiceSpec,
-    ) -> io::Result<()> {
-        let path = self.spec_path(principal, env, g);
-        let tmp = path.with_extension("tmp");
+    /// Where a spec is stored: keyed by the scope and the spec's own digest, so
+    /// it can be written before its generation is allocated and is the same
+    /// bytes whatever generation comes to name it.
+    fn spec_path(&self, principal: &str, env: &Envelope, digest: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"spec-by-digest");
+        h.update([0]);
+        h.update(principal.as_bytes());
+        h.update([0]);
+        h.update(env.scope.deployment_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(env.scope.service_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(digest.as_bytes());
+        self.cfg
+            .dir
+            .join("specs")
+            .join(format!("{}.json", hex::encode(h.finalize())))
+    }
+
+    fn write_spec(&self, principal: &str, env: &Envelope, spec: &ServiceSpec) -> io::Result<()> {
+        let path = self.spec_path(principal, env, &crate::journal::spec_digest(spec));
+        // Two requests may store the same spec at once: each writes its own
+        // temporary file, and the rename leaves the same bytes either way.
+        let tmp = path.with_extension(format!("{}.tmp", env.request));
         let bytes = serde_json::to_vec(spec).map_err(io::Error::other)?;
         {
             let mut f = std::fs::File::create(&tmp)?;
@@ -3698,7 +4207,15 @@ impl Server {
     }
 
     fn read_spec(&self, principal: &str, env: &Envelope, g: Generation) -> io::Result<ServiceSpec> {
-        let bytes = std::fs::read(self.spec_path(principal, env, g))?;
+        let bytes = match self.journal.spec_digest_of(principal, &env.scope, g) {
+            Some(d) => match std::fs::read(self.spec_path(principal, env, &d)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::read(self.legacy_spec_path(principal, env, g))?
+                }
+                other => other?,
+            },
+            None => std::fs::read(self.legacy_spec_path(principal, env, g))?,
+        };
         let spec: ServiceSpec = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         // The spec that comes back must be the one the generation was
         // allocated for, or the journal and the store disagree and nothing runs.
@@ -3739,6 +4256,35 @@ fn job_delivery(inc: &IncarnationId, spec: &ServiceSpec) -> JobDelivery {
             })
             .collect(),
     }
+}
+
+/// Refuse, by field and before any side effect, an exec this server cannot run as asked: an empty
+/// argv, an argument with a NUL byte, or any limit. An exec runs inside its incarnation's cgroup and
+/// is bound by the incarnation's own limits; a limit of its own would not be enforced, so it is
+/// refused naming `exec-limits` rather than accepted and dropped.
+fn admit_exec(command: &[String], limits: &crate::backend::Limits) -> Result<(), Refusal> {
+    if command.first().is_none_or(String::is_empty) || command.iter().any(|a| a.contains('\0')) {
+        return Err(Refusal::new(
+            "command",
+            "an exec needs an argv that names a program and holds no NUL byte",
+            None,
+        ));
+    }
+    if command.len() > 256 || command.iter().map(String::len).sum::<usize>() > 64 * 1024 {
+        return Err(Refusal::new(
+            "command",
+            "an exec argv is at most 256 arguments and 64 KiB",
+            None,
+        ));
+    }
+    if *limits != crate::backend::Limits::default() {
+        return Err(Refusal::new(
+            "limits",
+            "an exec is bound by its incarnation's limits; a limit of its own is not enforced, so it is not accepted",
+            Some("exec-limits"),
+        ));
+    }
+    Ok(())
 }
 
 /// The mode a delivered file has when the spec names none: readable by the job's own user only.

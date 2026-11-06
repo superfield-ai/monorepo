@@ -5,7 +5,8 @@ implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
 end of this document, is served for a bounded set of operations:
 `fastenv-wire-lifecycle-server` implements `capabilities`, `create`, `prepare`,
-`activate`, `status`, `operation`, `stop` and `remove` as a server
+`activate`, `status`, `operation`, `stop` and `remove` as a server, and
+`fastenv-native-server-replace` adds `replace`
 (`crates/fastenv/src/wire_server.rs`, `service::serve_v1`), behind the socket
 grant, on the durable journal, the admission ledger, a real cgroup and the
 prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
@@ -13,8 +14,8 @@ prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
 own (`crates/fastenv/src/wire_streams.rs`), scoped by the authenticated
 principal and the journal's record of what it owns. Everything else in the
 contract is still designed and not
-served. See "The version 1 lifecycle server, as implemented" and "The wire
-event and log streams, as implemented". Its
+served. See "The version 1 lifecycle server, as implemented", "`replace`, as
+implemented" and "The wire event and log streams, as implemented". Its
 `Backend` interface and client are implemented by `fastenv-backend-trait`. Its
 durable journal and restart recovery are implemented as libraries by
 `fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
@@ -531,8 +532,9 @@ Not implemented by this feature, and not claimed:
   version 1 server (`wire_server`) do.
 - Revocation does not terminate a running `exec` or a running descendant. It
   closes the connection and refuses what follows. The "recorded policy for
-  running descendants" has no code: the version 1 server serves no `exec`, so
-  there is no running descendant of a request for it to end.
+  running descendants" has no code. The version 1 server serves `exec` now
+  ("`exec`, as implemented"): a revoked token's running `exec` runs on inside its
+  incarnation's cgroup until it exits or the incarnation is stopped.
 - `service::serve_gated` serves no version 1 operation: a gated line that passes
   its gate and is not a version 0 request is `bad_request`. The version 1
   operations are served by `wire_server`, which carries the same gate; the
@@ -627,23 +629,22 @@ operating system process is killed. The real-process cases remain in
 Requirements with no code to test are listed in the catalog with their reason
 and owner, and every profile that requires one is `incomplete` at best:
 
-| Case                                               | Profiles                        | Owner                               |
-| -------------------------------------------------- | ------------------------------- | ----------------------------------- |
-| Grant isolation                                    | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Authorization of enrolled principals at a provider | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Image admission at the backend                     | all five                        | `fastenv-seam-services`             |
-| Networking paths and denials                       | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Volumes, writer fencing and hard quota             | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Group OOM, CPU, pids and observed disk             | all five                        | `fastenv-seam-services`             |
-| Deadline survives daemon death                     | `native-worker`, `ci-isolated`  | `fastenv-seam-services`             |
-| CCSD activation and proxy-only mode                | `native-agent-proxy`            | `fastenv-credential-activation`     |
-| Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-seam-services`             |
-| Controller fencing, reservations and drain         | `native-worker`                 | `melt-scheduler`                    |
-| Readiness and ingress                              | `native-service`, `local-app`   | `melt-runtime-fastenv-provider`     |
-| Recursive containment and non-escalation           | `native-nested`                 | `ctl-nested-containers-via-fastenv` |
-| Docker-specific signals (runs, see below)          | `local-app`                     | `fastenv-docker-backend`            |
-| Untrusted CI job confinement                       | `ci-isolated`                   | `ctl-ci-fastenv-backend`            |
-| Process, mount, pin and credential inventories     | all five                        | `fastenv-seam-services`             |
+| Case                                               | Profiles                                                 | Owner                               |
+| -------------------------------------------------- | -------------------------------------------------------- | ----------------------------------- |
+| Grant isolation                                    | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
+| Authorization of enrolled principals at a provider | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
+| Image admission at the backend                     | all five                                                 | `fastenv-seam-services`             |
+| Hard storage quota                                 | every native profile but `native-service`, `ci-isolated` | `fastenv-seam-services`             |
+| Group OOM, CPU, pids and observed disk             | all five                                                 | `fastenv-seam-services`             |
+| Deadline survives daemon death                     | `native-worker`, `ci-isolated`                           | `fastenv-seam-services`             |
+| CCSD activation and proxy-only mode                | `native-agent-proxy`                                     | `fastenv-credential-activation`     |
+| Log monitoring and redaction order                 | `native-agent-proxy`                                     | `fastenv-seam-services`             |
+| Controller fencing, reservations and drain         | `native-worker`                                          | `melt-scheduler`                    |
+| Readiness and ingress                              | `native-service`, `local-app`                            | `melt-runtime-fastenv-provider`     |
+| Recursive containment and non-escalation           | `native-nested`                                          | `ctl-nested-containers-via-fastenv` |
+| Docker-specific signals (runs, see below)          | `local-app`                                              | `fastenv-docker-backend`            |
+| Untrusted CI job confinement                       | `ci-isolated`                                            | `ctl-ci-fastenv-backend`            |
+| Process, mount, pin and credential inventories     | all five                                                 | `fastenv-seam-services`             |
 
 Current results. `contract-v1-core` is `supported` for the journal fixture on an
 unprivileged developer host, with fixture evidence. `LocalProvider` lists no
@@ -652,6 +653,23 @@ A fixture that lists `native-worker` is `incomplete`, never `supported`. No
 provider of `Native` kind exists. The `Docker` backend lists `local-app` and its
 report for that profile is `incomplete`, never `supported`, because four required
 cases have no code (see "Docker backend, as implemented"). Every run is advisory.
+
+`native-service` at grant tier, 6 November 2026 (feature `fastenv-native-service-profile-proven`). The
+`Native` provider ran every case the catalog requires for `native-service` in one recorded run, at tier
+`grant`, on an unprotected developer host (kernel 6.8.0-147-generic, x86_64), with the installed
+`/usr/local/libexec/fastenv/fastenv-ns` (features `barrier`, `relay`, `pinned-root`). The verdict is
+`supported`: 23 of 23 required cases executed (four refusals verified, nineteen positive cases asserted),
+563 assertions, nothing skipped, not covered, unknown or failed (`tests/native_service_profile.rs`). The
+evidence is advisory developer-host evidence, never protected-runner proof: the subject is not
+`protected`, and the report claims no grant proof. One harness served every integration the cases need on
+one server (`NativeHarness::start_integrated`): fault control, the local registry stand-in, a relay peer,
+a relay ingress and health endpoint, operator volumes, and other principals in processes of their own. The
+four rows the earlier run of the same day could not pass now pass on that run:
+`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
+`limits-oom-cpu-pids-and-observed-disk` and `readiness-health-and-ingress`. The throwaway server started
+with that recorded run as its profile evidence advertises `native-service` beside `native-worker`
+("The native-service profile gate, as implemented"). A run recorded on this host is checked again each
+time a server opens with it, so it holds only on the boot and the launcher it names.
 
 `Grant isolation` is the row `fastenv-defeat-run-i5` owns, and it stays a gap.
 The I-5 and 5a payload denials, the architecture branch, the ordinary-syscall
@@ -678,15 +696,153 @@ both with a reason. The test `every_test_that_can_skip_is_declared` fails if a
 test that can skip is not declared. The CI lane has both prerequisites, so no
 skip is expected there.
 
+Storage row split, reconciled 5 November 2026 (feature `fastenv-native-service-profile-proven`). The
+catalog used to bundle volumes, writer fencing and hard quota into one row,
+`storage-volumes-fencing-and-hard-quota`, required by every native profile and
+`ci-isolated`. That made `native-service` require a hard quota. Canon does not:
+the `native-service` row of
+[05-providers.md](../../../docs/technical/runtime-architecture/05-providers.md)
+asks for persistent volume fencing, and `quota::check_hostile_writer_admission`
+(`crates/fastenv/src/quota.rs`) refuses only the hostile writers,
+`native-agent-proxy` and `ci-isolated`, without proven hard bounds (see "Hard
+disk bound and storage quota status" below). The row is now two.
+`storage-volumes-and-writer-fencing` is required by every native profile and
+`ci-isolated`. `storage-hard-quota` is required by every native profile except
+`native-service`, and by `ci-isolated`. `native-worker` and `native-nested`
+keep the hard quota they required before the split, until their own features
+settle it. `storage-hard-quota` stays `not covered`. The fencing row has a body
+now (see "Network and volume case bodies, as implemented" below), and a harness
+with no volume control still leaves it `not covered`. The split proves nothing by itself.
+`crates/fastenv/tests/storage_row_split.rs` holds the catalog to the split,
+ties it to `quota::is_hostile_writer_profile`, and runs the defeat runs that
+undo it. The foundation contract moved to version 2 because its volume case is
+now the fencing row.
+
+### Network and volume case bodies, as implemented
+
+Feature `fastenv-native-service-case-bodies-network-and-volumes`
+(`crates/fastenv/src/conformance/cases_network.rs`). Both rows are required by
+the native profiles and `ci-isolated`, and need the profile advertised. The
+throwaway server advertises only `native-worker` unless it is named a passing recorded run
+("The native-service profile gate, as implemented"), so a `native-service` run on any other server
+reports both `refused, unsupported: profile:native-service`, never passed.
+
+`storage-volumes-and-writer-fencing`. Volumes are operator configuration, so the
+harness provisions one through `conformance::VolumeControl` and reads the
+server's own fence record. The `Native` provider implements it over
+`wire_server::Config::volumes` when the server has the volumes integration. The
+case prepares a writer and checks the fence generation moved by one with that
+incarnation as the only writer. It then checks that a contending writer from the
+same scope is refused `writer-attached` while the first is live, that a second
+prepare and a writer from another scope (`foreign`) attach nothing, that a stop
+detaches the writer without moving the fence, and that the next writer is
+admitted, advances the fence and activates. A harness with no volume control
+leaves the case `not covered`. Result on this developer host at grant tier:
+`asserted` for `native-worker` (`crates/fastenv/tests/native_volumes.rs`). The
+defeat run removes the fence from the server's store (`VolumeDefeat::NoFencing`),
+admits a second writer and the case fails.
+
+`networking-declared-paths-and-denials`. The case asks the server for an
+undeclared egress endpoint, a raw peer address, an undeclared ingress endpoint,
+a readiness probe on no declared health endpoint and an ungranted collector.
+Each must be refused by field and leave no service behind. Every declared
+endpoint must be admitted. Completing a path needs traffic from inside the job
+and a far end whose record can be read, so it runs only against a harness that
+serves `NetworkControl`. `NativeHarness::start_with_relay_peer` (feature
+`fastenv-relay-table-in-config`) runs a far end on host loopback, declares it in
+the server's relay table as the `database`-class endpoint `conformance-peer`
+(job loopback port 15601), and binds the host's `/usr`, `/bin` and libraries so
+the job has `/bin/bash`. The case runs a job granted that endpoint: it sends a
+fresh token through the relay with bash's own `/dev/tcp` client, reads the far
+end's reply and sends it back. The far end's record must hold the token and then
+the reply. Result on this developer host at grant tier: `asserted` for
+`native-worker` (`crates/fastenv/tests/native_network.rs`). Without
+`NetworkControl` the case reports `not covered` with the reason, and with no
+relay table the reason names it. Two defeat runs: the same server with the table
+dropped reports `not covered` again, and a client that drops each spec's network
+in front of the real server admits an undeclared path, so the case fails.
+
+### Readiness and ingress body for Native, as implemented
+
+Feature `fastenv-native-readiness-ingress-body`
+(`crates/fastenv/src/conformance/cases_readiness.rs`). The row
+`readiness-health-and-ingress` has two bodies. A provider that admits exposure
+through the relay (`NetworkAdmission::Relay`, the `Native` server) runs this
+one. Every other provider runs the Docker body in `cases.rs`, unchanged: a raw
+`127.0.0.1:19090:9090` publish and an exec probe, which `admit_exposure` refuses
+under the relay.
+
+The case first asks for an undeclared ingress name, the raw Docker publish, an
+exec probe, a probe on a port no health endpoint declares, and an `http` probe
+of a path the endpoint does not scope. Each must be refused by field and leave
+no service behind. The positive path needs a job server and a declared ingress
+to reach it, so it runs only against a harness that serves `IngressControl`.
+`NativeHarness::start_with_ingress` declares the ingress `conformance-web` on a
+host loopback port free at start and the health endpoint `conformance-health`
+scoping `/healthz`, both to job port 15602, and binds the host's `/usr`, `/bin`
+and libraries so the job runs the host's `python3` as its server. One job names
+the ingress and an `http` probe of `/healthz`: `activate` must report it ready
+with a 2xx at that path, and the case must read the job's fresh token through
+the ingress from the host. A second job names no ingress and a `tcp` probe of
+the same port: `activate` must report it ready from a plain connect, with no
+path and status 0, and the ingress must not reach it.
+
+A server with no recorded `native-service` run advertises only `native-worker`, so a `native-service` run there still
+reports the row `refused, unsupported: profile:native-service`. The body is
+observed with `conformance::run_case_body`, which runs one row's body without
+the profile gate and is never a `Report` or a profile claim. Result on this
+developer host at grant tier: `asserted`
+(`crates/fastenv/tests/native_readiness.rs`). Defeat runs: a job that never
+listens is reported not ready by `activate` and the case fails, a client that
+drops undeclared ingress names in front of the real server admits one and the
+case fails, and a server with no ingress declared reports `not covered` with the
+denials that held.
+
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
 sibling services are explicitly distinct and never count as native nesting acceptance.
 Mechanism feasibility is left to the bounded prototype without weakening RL-1
 through RL-9 or payload I-5.
 
+### The native-service profile gate, as implemented
+
+Feature `fastenv-native-service-profile-proven` (`crates/fastenv/src/native_foundation.rs`,
+`throwaway.rs`, `conformance/native.rs`). A server advertises `native-service` only on a recorded `Native`
+run of that profile that passed. Nothing else makes it advertise the profile.
+
+- The run. `NativeHarness::start_integrated` with `Integrated::native_service()` starts one server with
+  every integration the profile's cases need. With the registry and any other integration, the stand-in
+  serves one layer that holds what every case's jobs run: `/bin/sh`, `sleep`, `true`, the networking
+  case's `/bin/bash`, the limits cases' shell tools (`CATALOG_TOOLS`), the host's `python3` and the
+  modules its job server imports, and an empty `/data` for the volumes. A server with its own image
+  admission runs only a digest its registry serves, so the workload's image and the identity cases' jobs
+  use that digest. The server offers `native-service` as a candidate under trial
+  (`throwaway::Hooks::trial_profile`), at start and at every restart, so the catalog runner runs the
+  profile's positive cases there. The method line says so. A trial is not evidence.
+- The gate. `native_foundation::proven_profile(run, launcher)` passes a run only when the profile is one a
+  run can prove (`PROVABLE_PROFILES`, `native-service` only), `Report::validate` finds no overclaim, the
+  verdict is `supported`, every case the catalog requires is present and executed, the fastenv-ns receipt
+  re-verifies on this boot (`conformance::native::admit`), and the receipt names the launcher the server
+  uses. Every other reason is returned by name.
+- The server. `throwaway::Integrations::profile_evidence` names a recorded run (`NativeRun::write_to`).
+  The server checks it with the gate each time it opens and advertises the run's profile only when it
+  passes. A run that does not pass refuses the server by name (`profile-evidence`), so it advertises
+  nothing from it. `fastenv-throwaway --integrations` and a consumer's JSON integrations file take the
+  same field.
+- The consumer check. `native_foundation::accept_profiles(advertised, runs, launcher)` refuses each
+  advertised profile other than `native-worker` that has no passing run in `runs` (`no-run`), and every
+  profile a run cannot prove (`not-provable`). The foundation's own refusal of a server that advertises a
+  downstream profile (`accept`) is unchanged: a foundation pass never publishes one.
+
+Defeat runs (`tests/native_service_profile.rs`). The recorded run with one required case removed is
+refused for that case, and a server named it as evidence does not start. A server offering
+`native-service` with no run is refused `no-run`. A hand-built run with a fixture's results and a forged
+receipt is refused for its verdict and its receipt. A run of `native-agent-proxy`, `native-nested` or
+`ci-isolated` is refused `not-provable`. An absent evidence file refuses the server.
+
 ### Native foundation evidence contract
 
-`conformance::foundation::NATIVE_FOUNDATION` (version 1, `FOUNDATION_CONTRACT_VERSION`) names the fifteen
+`conformance::foundation::NATIVE_FOUNDATION` (version 2, `FOUNDATION_CONTRACT_VERSION`) names the fifteen
 cases a native foundation pass needs. They cover seven mechanisms: authority, image, lifecycle, resource,
 network, volume and recovery. Each case has an open owning feature, held to `ACTIVE_OWNERS`. A merged feature
 cannot own a case, so the table above names `fastenv-seam-services` for every foundation gap.
@@ -800,13 +956,60 @@ never claims, and every refusal of `FoundationContract::refusals` for the record
 an accepted state. The defeat runs omit one integration at a time and forge profile completeness, and
 each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
 
-The six catalog rows moved to this feature (`grant-isolation`,
-`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
-`storage-volumes-fencing-and-hard-quota`, `deadline-survives-daemon-death`,
-`logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a Native provider run on a protected
-grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
+The catalog rows moved to this feature (`networking-declared-paths-and-denials`,
+`storage-volumes-and-writer-fencing`, `storage-hard-quota` (one row until the split of 5 November 2026),
+`deadline-survives-daemon-death`,
+`logs-monitoring-and-redaction-order`) are not passed. Each needs a Native provider run on a protected
+grant host, and none exists. `networking-declared-paths-and-denials` and `storage-volumes-and-writer-fencing`
+have bodies now ("Network and volume case bodies, as implemented"). The rest stay `not covered`.
+`grant-isolation` and `image-admission-at-native-and-ci-backends` moved again, with
+`authorization-enrolled-principals`, to `fastenv-native-service-case-bodies-identity`; see "The identity
+cases, as implemented". `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
+
+### The identity cases, as implemented
+
+Feature `fastenv-native-service-case-bodies-identity` (`crates/fastenv/src/conformance/cases_identity.rs`)
+gives bodies to the catalog rows `grant-isolation`, `authorization-enrolled-principals` and
+`image-admission-at-native-and-ci-backends`. The gate pins each request line to the process that sent it,
+so each other principal is a process of its own: `fastenv-line-client`, started through
+`ThrowawayServer::spawn_enrolled` and enrolled as a host controller with the grant the case chooses
+(`Harness::identity`). A harness with no such control, such as the journal fixture, reports the three cases
+`not covered`.
+
+- `grant-isolation`: two principals, each granted its own service, each run a real job. Neither reads the
+  other's service, events or logs, neither stops the other's incarnation or creates in its service, and
+  the two jobs share no namespace the launcher made private (the user and mount namespaces are never the
+  host's). The I-5 payload denials stay `tests/grant_host.rs` and `acceptance::I5_DEFEAT_RUN`.
+- `authorization-enrolled-principals`: an enrolled caller succeeds within its scope. A missing, forged or
+  copied token, an unenrolled principal, a wider child grant, an expired grant, a foreign incarnation and
+  an event stream outside the scope are each denied by name.
+- `image-admission-at-native-and-ci-backends`: the gate admits only the pinned digest the grant names. Four
+  unpinned forms, an ungranted digest and a digest another grant has warmed are refused. The server's own
+  admission needs an authorized registry descriptor socket. A throwaway server has none unless one is
+  configured, so a harness started with `NativeHarness::start` reports the case `not covered` and names
+  that socket. No CI backend is wired to an authorized registry cache.
+
+  `NativeHarness::start_with_registry` (feature `fastenv-throwaway-authorized-registry`) configures one.
+  It starts `conformance::registry_stand_in::RegistryStandIn` on a Unix socket under the throwaway parent,
+  serves one layer built from the host's own `/bin/sh`, `sleep` and `true` and their shared objects
+  (`job_root_layer`, uid 0, mtime 0, so the digest depends on the host's binaries and is never committed),
+  and sets `throwaway::Integrations::images` to it. The stand-in answers the descriptor transport in the
+  order ctl documents, checks the caller against `SO_PEERCRED` and the bytes against the digest, and
+  honours no defeat flag. It is not ctl's code. Nothing reaches the network. The harness enrolls each
+  principal it enrolls at the gate in the registry too, for the image's repository only, through
+  `ImageAdmission::enroll_controller`: the digests still come from the principal's verified token. The
+  case's positive control is then the served digest, since a server with its own admission runs only a
+  digest its registry serves. `crates/fastenv/tests/native_images.rs` runs the case at grant tier, and its
+  defeat run rewrites each unpinned image to the served digest and fails the case.
+
+The positive cases need the profile advertised: a server with no recorded `native-service` run advertises `native-worker` only, so they run
+there and report `refused, unsupported` for `native-service`. `crates/fastenv/tests/native_conformance.rs`
+runs them at grant tier with `FASTENV_THROWAWAY_NS`, and three defeat runs remove one mechanism each (an
+unenrolled principal stays admitted, every grant holds every earlier one, an unpinned image is rewritten to
+the granted digest); each fails its case. Evidence tier: grant evidence from an unprotected developer host,
+advisory.
 
 ### The job's root and volume mounts, as implemented
 
@@ -888,7 +1091,7 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
 (`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
 flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
-`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and the two integrations:
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and three integrations:
 
 - `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
   `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
@@ -896,6 +1099,11 @@ flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfi
   repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
+- `relay`: the bounded TCP relay table, a list of `relay::Declared` entries (feature
+  `fastenv-relay-table-in-config`). It is loaded whole with `relay::Declarations::load` when the file is read, so a
+  bad table is refused at load with the relay's own refusal name (`operator config: relay: ...`), and an unknown
+  field in an entry is refused too. The server then advertises the table's egress, ingress and health endpoints.
+  Absent, a job has loopback and nothing else, and a spec that names an endpoint is refused by field.
 
 A section the operator did not write is an integration the server refuses as unsupported. `host_binds` has no
 write flag. The daemon refuses to run as host root and refuses to open without a delegated cgroup v2 subtree.
@@ -955,8 +1163,26 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
-- Integrations are `throwaway::Integrations`: `images`, `volumes` and `worker_max`, as in the operator file. An absent
-  one is refused by the server as unsupported, as under `fastenv serve`.
+- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes`, `worker_max` and `relay`,
+  as in the operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
+  image a job's scratch root is empty, so a test that runs `/bin/sh` workloads names `host_binds` such as `/usr`,
+  `/bin` and `/lib` (`tests/native_limits.rs`).
+- A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters
+  moved: `limits: oom-killed kills=N group=true; cpu-throttled periods=N usec=N; pids-refused times=N`
+  (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
+  snapshot's `note` and the lifecycle event's `data.note`. The catalog case `limits-oom-cpu-pids-and-observed-disk`
+  (`conformance/cases_limits.rs`) reads it.
+- Observed disk (feature `fastenv-observed-disk-in-snapshot`). Each `ServiceView` in a snapshot carries `disk`, the
+  incarnation's observed disk use: `bound`, `bytes`, `inodes`, `limit_bytes`, `over` and `final_reading`. The server
+  walks the incarnation's exclusive-write volumes with `quota::volume::Volumes::observe_usage` at snapshot time, and
+  freezes the last reading (`final_reading: true`) when they detach, so a later writer never moves it. `over` is
+  bytes above the declared `limits.disk_bytes`, or a volume above its own byte or inode budget. `bound` is the bound
+  the server declares, so a server that declares `observed` never reports a hard bound: the write past the limit is
+  not refused, only reported. The field is absent from the encoding when nothing was observed (no writable volume,
+  a walk that failed, or an incarnation prepared by an earlier daemon), so a client built before it reads the same
+  snapshot, and absent is never zero. Writes outside a writable volume, such as the job's `/tmp` tmpfs, are not observed. No
+  event is sent on crossing the bound: the reading is in the snapshot only. The catalog case writes four times its
+  bound into a writable volume and asserts the report (`tests/native_limits.rs`, grant tier).
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
@@ -1512,7 +1738,7 @@ same cases through the launcher at the grant path in a real job. They need
 `fastenv-ns` installed by root with its AppArmor profile on the protected runner
 grant profile, they are listed by name in `ci/not-run-in-ci.tsv`, and they print
 `not run: <test>: <reason>` otherwise. No grant host has run them, so I-5 has no
-grant-tier proof, the `grant-isolation` conformance row stays a gap, and this
+grant-tier proof, and this
 run is advisory. The full record, with the kernel, host, profile, commit and
 per-case assertions, is "What the I-5 defeat run recorded" in
 [redesign-architecture.md](redesign-architecture.md).
@@ -1528,8 +1754,11 @@ Evidence is `crates/fastenv/tests/wire_lifecycle.rs` (14 tests, every lane) and
 
 What is served. A connection negotiates a major version before any operation
 and the server then answers `capabilities`, `create`, `prepare`, `activate`,
-`status` (the `snapshot` query), `operation`, `stop` and `remove`.
-`Capabilities` reports exactly those five mutations, the one tier `grant`, the
+`status` (the `snapshot` query), `operation`, `stop` and `remove`, since
+`fastenv-native-server-replace` also `replace`, and since
+`fastenv-native-server-exec` also `exec`.
+`Capabilities` reports exactly those seven mutations (`create`, `prepare`,
+`activate`, `replace`, `stop`, `exec`, `remove`; five when this feature landed), the one tier `grant`, the
 one credential mode `none`, `durable_operations: true`, `generations: true` and
 the 1 MiB frame bound. It reported `events: false` and `logs: false` when this
 feature landed; `fastenv-wire-event-log-streams` serves both, so `events` is
@@ -1542,7 +1771,10 @@ What each operation does:
 
 - `create` admits the profile against the host's proven storage bound,
   allocates the next immutable generation by compare-and-swap, and writes the
-  spec once under that generation's key, fsynced. A second `create` of the same
+  spec once, fsynced. Since `fastenv-native-server-replace` the spec is written
+  before the allocation, under its scope and its own digest, and the generation
+  names that digest; a spec an earlier daemon wrote under the generation's key
+  is still read. A second `create` of the same
   service is `already-exists`.
 - `prepare` allocates a fresh incarnation, reserves memory, CPU, pids, disk and
   one container slot atomically up the grant chain, makes the cgroup
@@ -1640,7 +1872,9 @@ Defeat runs, both in `tests/wire_lifecycle.rs`:
 Not implemented by this feature, and not claimed:
 
 - `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
-  `bind_resource` and `attest` have no wire server. `Capabilities` does not list
+  `bind_resource` and `attest` had no wire server when this feature landed.
+  `replace` has one now, in "`replace`, as implemented", and so does `exec`,
+  in "`exec`, as implemented". The others still have none. `Capabilities` does not list
   them (`bind_resource` and the receipt are in-process seams: see "Credential activation, as implemented"), and each is refused by field. The controller and replica operations
   had no server either when this feature landed; they have one now, in
   "The controller and replica reservations, as implemented", and so do `events`
@@ -1673,6 +1907,240 @@ Not implemented by this feature, and not claimed:
   v2 subtree. It is listed by name in `ci/not-run-in-ci.tsv` and prints
   `not run: <test>: <reason>` otherwise. No profile is supported because of this
   feature.
+
+### A job's lifetime is the server's, not a connection's
+
+Feature `fastenv-job-outlives-preparing-connection`. Code: `LaunchThread` in
+`crates/fastenv/src/wire_server.rs`. fastenv-ns sets `PR_SET_PDEATHSIG`, and
+Linux sends that signal when the thread that forked the process ends, not when
+the process ends. The server used to start fastenv-ns from the thread serving
+the connection that sent `prepare`, so closing that one connection killed the
+job. A client that reconnects, as Melt and flowd do ("Melt and flowd reconnect
+to that configured service" in
+[03-architecture.md](../../../docs/technical/runtime-architecture/03-architecture.md)),
+would have killed its own running jobs.
+
+Every launch now runs on one thread the server owns for its whole life. A
+connection that closes ends nothing it prepared or activated. The launch thread
+ends only when the server is dropped, which in a throwaway server is what a
+restart does, and when the server process dies. The job then dies with its
+server, as it did before this feature, and the owner decided on 6 November 2026
+that it stays so (see "A job ends with its server"). The timed-job deadline is
+the domain watchdog's, not this thread's. `stop` and `remove` still end every process of the incarnation they
+name.
+
+Evidence is `crates/fastenv/tests/wire_connection_lifetime.rs`, grant evidence
+from an unprotected developer host, advisory. Each test prints `not run:` with
+the throwaway refusal's name where the host allows no throwaway server.
+
+| Case                                                                         | What it asserts                                                                                                                                                                                                     |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_job_outlives_the_connection_that_prepared_it_and_ends_at_its_stop`        | One connection creates, prepares and activates a real job and closes; the job is alive, and a second connection sees it `running`, stops it (the process is gone, the cgroup empty) and removes it (no cgroup left) |
+| `a_job_still_ends_when_its_server_dies`                                      | A restart of the server ends a job the old server started, after the connection that started it had already closed                                                                                                  |
+| `defeat_a_job_launched_from_the_connection_thread_dies_with_that_connection` | `wire_server::Defeat::LaunchOnConnectionThread` starts fastenv-ns from the connection's thread again: the job dies when that connection closes                                                                      |
+
+The identity line client (`crates/fastenv/src/bin/fastenv-line-client.rs`) no
+longer keeps a connection open per job: every line it sends goes on a fresh
+connection.
+
+### A job ends with its server
+
+Owner decision, 6 November 2026. The owner was asked: "Should a native job keep
+running when its fastenv server dies, so the next server takes it over?" The
+owner answered "no". On the Native provider every job ends with its server. A
+restarted server reports each such incarnation as ended, with a reason. It never
+adopts it and never relaunches it.
+
+How this fits canon. Chapter 3 says "Long-lived services may survive daemon
+death for adoption, while job policy can require termination". Chapter 4 says
+"Processes that were already activated may be adopted". Both allow adoption and
+neither requires it. This decision takes the termination branch for the Native
+provider. The server's own recovery still adopts a process it can prove running
+(`recovery::reconcile`). A Native job never gives it one: fastenv-ns sets
+`PR_SET_PDEATHSIG`, and the server's launch thread ends with the server. The next
+server finds the process gone and moves the incarnation to `exited` with the note
+`the process is gone`. fastenv-ns is unchanged.
+
+What a provider declares. `FaultControl::adoption` has no default. Every
+provider says whether it adopts. `Ok` declares adoption, and the cases run every
+step on the same incarnation after a restart. `Err(why)` declares that every
+job ends with its server, and the cases check that guarantee in place of the
+adoption steps. The journal fixture and the Docker provider declare adoption.
+The Native provider declares none (`conformance::native::NO_ADOPTION`).
+
+The guarantee, checked by `ended_with_its_server` in
+`crates/fastenv/src/conformance/cases.rs` after the case's restarts: the service
+still names the same incarnation (no relaunch), that incarnation reads `exited`
+or `failed` with a non-empty note, a new exec on it is refused on `incarnation`
+and runs nothing, and its events record exactly one end with no lifecycle move
+after it.
+
+### The faults-using cases at grant tier
+
+Features `fastenv-native-fault-cases-at-grant-tier` and
+`fastenv-native-jobs-end-with-server`. Code:
+`crates/fastenv/src/conformance/mod.rs` (`FaultControl::adoption`),
+`conformance/native.rs` (`NO_ADOPTION`), `conformance/cases.rs`
+(`ended_with_its_server`) and `conformance/cases_limits.rs`. Evidence is
+`crates/fastenv/tests/native_faults.rs`, the main run in
+`tests/native_conformance.rs` and the exec catalog run in `tests/wire_exec.rs`,
+grant evidence from an unprotected developer host, advisory.
+
+The main Native run starts its harness with `NativeHarness::start_with_faults`,
+so every case that calls `ctx.faults()` reaches its body. Every one of them
+passes against the Native provider: the duplicate, the changed body, the lost
+reply, scope and incarnation targeting, the activation barrier, the explicit
+retention gap, and the four restart cases below.
+
+The four restart cases keep every assertion that does not need adoption. For a
+provider that declares no adoption, the step that needed the same incarnation
+running after a restart is replaced by the guarantee in "A job ends with its
+server". A provider that declares adoption still faces the adoption steps.
+
+| Case                                                    | What runs for a provider that declares no adoption                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. In place of a new exec on the same incarnation: the incarnation ended with its server, a new exec on it is refused and runs nothing, and the interrupted exec still ran once. A provider that declares adoption fails if the new exec is refused |
+| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and stays refused across a second death. At every boundary the incarnation ended with its server                                                                 |
+| `events-replay-across-restart`                          | The events before the restart replay unchanged after it. The restart adds only lifecycle events of the incarnation, after the head, with exactly one end. A second restart changes nothing. Resuming at the head is empty and a cursor ahead of the head is refused                                                                  |
+| `recovery-process-mount-pin-and-credential-inventories` | After a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The running job's cgroup is empty, its pidfd pin reads gone, the incarnation ended with its server, and remove then leaves no host mount and an empty cgroup                       |
+
+Defeat runs, in `tests/native_faults.rs`. A fault control whose restart does
+nothing fails the death-boundary check over a real `prepare`, and fails the
+catalog's `recovery-death-at-every-durable-boundary` case (the server left dead
+answers the retry with a refusal). A server that relaunches each dead job of the
+case after a restart fails the same case. A provider that declares adoption and
+does not adopt fails `retry-uncertain-exec-is-never-rerun`. A provider that
+declares no adoption and leaves a process in the ended incarnation's cgroup
+fails `recovery-process-mount-pin-and-credential-inventories`.
+
+### `replace`, as implemented
+
+Feature `fastenv-native-server-replace`. Code: `crates/fastenv/src/wire_server.rs`
+(`SERVED_MUTATIONS`, `do_generation`, `write_spec`, `read_spec`) and
+`crates/fastenv/src/journal.rs` (`validate_target`, `allocate_generation`).
+Evidence is `crates/fastenv/tests/wire_replace.rs`, developer-host (advisory)
+evidence with the same cgroup fixture as `wire_lifecycle.rs`.
+
+`replace` is served and advertised: `SERVED_MUTATIONS` lists it, so
+`capabilities` reports it and `Capabilities::admit` admits it. It is a
+compare-and-swap on the service's current generation. The journal compares the
+request's `expected_generation` with the current generation when it records
+intent, and again under its lock when it allocates. A stale, absent or future
+`expected_generation` is refused by field (`expected_generation`,
+`stale-generation`) before intent, so nothing is journalled, stored or
+allocated. A service with no generation is `unknown-scope`.
+
+What it does. It admits the profile against the host's storage bound, stores
+the new spec fsynced under its scope and digest, then allocates the next
+generation, whose journal record names that digest. The spec is immutable: a
+generation's digest is written once and never rewritten, and `read_spec`
+refuses a stored spec whose digest is not the generation's.
+
+What it does not do. It touches no incarnation, as chapter 4 says ("never
+mutate a running incarnation") and the catalog case
+`lifecycle-generations-and-incarnations` asserts. The running incarnation keeps
+its own generation's spec and stays the one `status` names. The old incarnation
+ends only through `stop`, which names it exactly and signals it through its
+pidfd. The new generation runs only through a fresh `prepare` at the new
+generation and an `activate`. A `prepare` that names the old generation is
+`stale-generation`.
+
+Restart. The spec is durable before the generation, so no restart leaves a
+generation without its spec. A daemon that dies after intent leaves the
+operation `unknown` and the generation unchanged. A daemon that dies after the
+allocation and before the result leaves the operation `unknown`, the new
+generation durable and preparable, and the running incarnation adopted. The
+same request ID is answered `unknown` and allocates nothing. A spec stored by a
+request that died before allocating is an unreferenced file.
+
+| Case                                                                                   | What it asserts                                                                                                                                                                                                    |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `replace_advances_the_generation_and_the_old_incarnation_is_stopped_through_its_pidfd` | `replace` advertised; generation 2 allocated once per request ID; the generation 1 process untouched; a generation 1 `prepare` refused; generation 2 runs its own spec; `stop` of the old incarnation ends only it |
+| `a_stale_generation_is_refused_by_name_and_nothing_changes`                            | Stale, absent and future `expected_generation` refused as `stale-generation`; no operation, no stored spec, no generation; generation 2 still runs its own spec                                                    |
+| `a_daemon_that_dies_between_allocate_and_activate_leaves_a_consistent_journal`         | Death after allocation: `unknown`, generation 2 durable with its spec, the old process adopted and running, the retry allocates nothing, generation 2 prepares and activates                                       |
+| `a_daemon_that_dies_before_replace_allocates_leaves_the_generation_unchanged`          | Death after intent: `unknown`, generation 1 unchanged, a new request ID allocates generation 2                                                                                                                     |
+
+Defeat run: `defeat_run_without_the_generation_compare_a_stale_replace_overwrites_the_spec`.
+`wire_server::Defeat::NoGenerationCompare` sets
+`journal::Defeat::DisableGenerationCompare`, which skips the compare at intent
+and at allocation for `replace` only. A replace that still expects generation 1
+then allocates generation 3. Undefeated it is refused and generation 2 stays.
+
+Not claimed. Grant-tier proof of the catalog case against the Native provider
+is `the_default_workload_passes_the_lifecycle_case_at_grant_tier_where_the_host_allows`,
+which lives with the workload limits it needs on branch
+`fastenv-native-worker-lifecycle-case-memory-limit`.
+
+### `exec`, as implemented
+
+Feature `fastenv-native-server-exec`. Code: `crates/fastenv/src/wire_server.rs`
+(`SERVED_MUTATIONS`, `admit_exec`, `do_exec`), with the version 1 request view
+in `socket_grant` (`View::v1`). Evidence is `crates/fastenv/tests/wire_exec.rs`:
+developer-host (advisory) evidence with the same cgroup fixture as
+`wire_lifecycle.rs`, and grant-tier tests through the installed fastenv-ns on a
+throwaway server, never protected-tier proof.
+
+`exec` is served and advertised: `SERVED_MUTATIONS` lists it, so
+`capabilities` reports it and `Capabilities::admit` admits it. It names the
+exact incarnation it targets, and the journal admits it only for a `running`
+incarnation of this principal in this scope. Before any intent is journalled,
+the server refuses by field an argv that names no program or holds a NUL byte
+(`command`), and any exec limit (`limits`, missing capability `exec-limits`):
+an exec is bound by its incarnation's limits, and a limit of its own would not
+be enforced, so it is refused rather than accepted and dropped.
+
+What it does. The journal records intent first. The server then checks that the
+incarnation's journalled process is the one the host reports, by start time and
+cgroup. It launches the command through the incarnation's own launcher with its
+generation's root, volumes, environment and files, held at a barrier of its
+own, places the held process in the incarnation's cgroup `inc-<incarnation>`,
+checks the placement, and only then releases it and waits for it. The result is
+`{"incarnation", "exit"}`, the command's own exit code. The incarnation's
+limits bind the command, and `stop` ends a command that is still running,
+because `stop` kills the whole cgroup.
+
+What it does not do. The command is a fresh launch in the same containment. It
+does not join the running process's PID, mount or network namespace, and it has
+no relay: the installed fastenv-ns has no join mode, and this feature adds no
+launcher privilege. It runs only while the incarnation's journalled process is
+alive. A command is never run on a host path the spec did not grant.
+
+Idempotency and uncertainty. The request ID is the idempotency key. A repeat of
+it is answered from the journal and launches nothing. A changed body under the
+same ID is refused by field (`request`). A reply lost on the way back is
+answered from the journal on the retry. A failure before the release ran
+nothing, so it is `failed`. Once the release is written the command may have
+run: an exit that cannot be observed is `unknown`, and a daemon that dies
+between the launch and the durable result leaves the request `unknown` at
+restart. An `unknown` exec is never run again: every retry of its request ID
+answers `unknown`. A new effect needs a new request ID.
+
+The gate. `exec` is also a version 0 fork operation, whose rule is that the
+caller owns the named fork. That rule now applies only to version 0 lines. A
+version 1 `exec` is scoped like every other version 1 mutation.
+
+| Case                                                                           | What it asserts                                                                                                                                                                |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `exec_is_advertised_runs_once_and_reports_the_commands_exit`                   | `exec` advertised; the command runs once and its exit code is the result; an empty argv, a NUL byte, an exec limit and a stopped incarnation refused by field, running nothing |
+| `an_exec_runs_in_the_incarnations_cgroup_and_stop_ends_it`                     | The running command's PID is a member of `inc-<incarnation>`; `stop` ends it and the exec is answered                                                                          |
+| `a_retried_exec_with_the_same_request_id_returns_the_first_result`             | The same request ID returns the stored result, and `operation` agrees; the command ran once                                                                                    |
+| `a_lost_exec_reply_is_answered_from_the_journal_and_never_runs_again`          | The caller hangs up before the reply; the retry is answered from the journal; the command ran once                                                                             |
+| `a_changed_exec_body_under_the_same_request_id_is_refused`                     | Refused by field `request`; the changed command never ran                                                                                                                      |
+| `a_restart_mid_exec_reports_unknown_and_never_runs_the_command_again`          | The daemon dies after the command ran and before its result is durable; across two restarts the retry is `unknown` and the command ran once                                    |
+| `grant_tier_exec_runs_once_and_a_retry_or_a_lost_reply_never_runs_it_again`    | Through fastenv-ns: one launch per exec, the exit code reported, a retry and a lost reply launch nothing, a changed body refused                                               |
+| `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again`   | Through fastenv-ns: the journal dies before the result; the request is listed as interrupted and answers `unknown` across restarts with one launch                             |
+| `grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server` | The catalog's duplicate, changed-body, lost-reply, uncertain-exec and death-boundary cases pass against the native server                                                      |
+
+The catalog cases `retry-uncertain-exec-is-never-rerun` and
+`recovery-death-at-every-durable-boundary` pass against the native server. Their
+`unknown` and no-second-run checks hold. Their later steps check that the
+incarnation ended with the server that died, by the owner decision in "A job
+ends with its server", in "The faults-using cases at grant tier".
+
+Defeat run: `defeat_run_without_durable_request_verification_a_retried_exec_runs_twice`.
+`wire_server::Defeat::NoDurableRequest` stops presenting the caller's request
+ID to the journal. The same exec request sent twice then runs its command
+twice. Undefeated, the retry is answered from the record and it runs once.
 
 ### The controller and replica reservations, as implemented
 
@@ -2375,9 +2843,18 @@ the daemon connects out to the declared host service. `ingress` is inbound: the
 daemon listens on `127.0.0.1:<declared port>` on the host and the agent
 connects to the declared port inside the job. `health` is the daemon's alone:
 nothing listens for a caller, a spec cannot name one (`health-not-declared`),
-and `Relay::probe` speaks one `GET` for a path the declaration scopes. A path
-outside that set is `health-path-not-scoped`, so a health endpoint is not a way
-into the job. The class fixes the direction, so a declaration cannot name
+and the daemon runs one probe per readiness kind. For `http`, `Relay::probe`
+speaks one `GET` for a path the declaration scopes. A path outside that set is
+`health-path-not-scoped`, so a health endpoint is not a way into the job. For
+`tcp`, `Relay::probe_tcp` is a TCP connect to the endpoint's job port and
+nothing more (`fastenv-daemon-tcp-probe-is-tcp`): its open frame carries no
+path, the agent connects inside the job and answers the open, the daemon reads
+that answer as the whole probe, and it shuts the pair down without sending a
+byte. A health endpoint may scope no path at all. It then serves only `tcp`,
+and an `http` probe on it is `health-path-not-scoped`. The open frame and the
+agent are unchanged, since the agent already connected on any health open
+whatever its path. So the relay wire protocol keeps its version, and an agent
+built before this change serves a `tcp` probe as is. The class fixes the direction, so a declaration cannot name
 `database` and point inward (`class-flow-mismatch`).
 
 A job-side port is one service. An ingress and the readiness of the same
@@ -2419,7 +2896,20 @@ declared endpoint is refused naming `health:<port>`, an unscoped path is
 refused naming
 `health:health-path-not-scoped`, and `readiness.kind: exec` is refused outright
 naming `readiness:exec`, because running a command inside the job has no server
-here. `activate` probes the scoped path through the relay and reports `ready`
+here. Only an `http` probe names a path, so only an `http` probe needs one
+scoped: a `tcp` probe is admitted by the declared endpoint on its port alone,
+even one that scopes no path, and an `http` probe is refused unless its path,
+the empty one included, is one the endpoint scopes
+(`fastenv-tcp-probe-needs-no-path-scope`). The daemon and
+`melt_runtime::native_job_fixture` admit through the same `Capabilities::admit`,
+so they agree. The daemon then runs what the probe names and nothing else
+(`fastenv-daemon-tcp-probe-is-tcp`). A `tcp` probe is a TCP connect to the job
+port through the endpoint on that port, with no HTTP request, and never
+borrows one of the endpoint's scoped paths. Its `readiness` record has an empty
+`path`, `status` 0 and a `status_line` that starts `tcp:`. It is ready as soon
+as the job accepts, so a port that never speaks HTTP, such as Postgres, is
+ready. An `http` probe is one `GET` of its own path, which must be scoped, and
+is ready on a 2xx. `activate` runs the probe through the relay and reports `ready`
 and the `readiness` record it measured. A spec with no readiness probe reports
 neither: a readiness that was not measured is never reported as ready, and a
 probe that did not answer is reported as not ready with the reason it gave.
@@ -2451,27 +2941,29 @@ discarded to keep up. Each frame is length-prefixed and bounded
 (`MAX_FRAME_BYTES`), so a length past the bound is refused rather than
 allocated.
 
-**Unsupported is refused, never worked around.** TCP only: a declaration naming
-`udp`, `quic`, `unix` or anything else is `protocol-unsupported` at load, with
-no fallback — the datagram capability is `fastenv-network-datagrams`, and the
-protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
+**Unsupported is refused, never worked around.** TCP only, except the one
+`datagram` class: a stream declaration naming `udp`, `quic`, `unix` or anything
+else is `protocol-unsupported` at load, with no fallback. `udp` and `quic` are
+carried only by a declared `datagram` endpoint ("The datagram class, as
+implemented"), and the protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
 a literal address or a plain DNS name — a URL, a wildcard, a path, a
 `host:port` string, an empty or a hyphen-edged label — is `host-unsupported`.
 A loopback port a declaration cannot bind is `listen-not-loopback`, and the
 relay binds `127.0.0.1` and nothing else, in two places.
 
-| Case                                                                                | What it asserts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `a_worker_reaches_its_queue_api_database_and_collector_and_serves_declared_ingress` | Four separate peer processes and a worker job driven through `create`, `prepare` and `activate` over the real socket: the capability report names the three egress endpoints, the one ingress and the one readiness endpoint with its scoped path; the worker completes an exchange with each service and each service's own fsynced record proves it; `activate` reports `ready` with status 200 from `/healthz`; a host loopback connection to the declared ingress is answered by the job; the worker holds `relay-descriptors 0`; the ledger holds one `relay` reservation of 24 connections and both buffers of each pair while it is live and none after `stop`; the host's interfaces and routing table are byte-identical before and after; a granted-but-undeclared endpoint is refused by field and capability in both directions; an endpoint the grant does not name is denied by the gate first, in both directions; an unscoped readiness path and an exec probe are each refused by name; the canary records nothing |
-| `a_daemon_that_dies_takes_the_jobs_network_with_it`                                 | The declared ingress carries while the daemon lives; the daemon is SIGKILLed with no shutdown; the ingress listener and the relay agent are both gone, so neither the host's ingress port nor the job's own loopback port carries another byte                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused`      | A pinned name carries work; the operator's edit of the same name is a different endpoint id, and the live endpoint's remaining pair still goes where its own declaration said; a name that comes to mean one pinned and one other address is refused whole as `dns-not-declared` with nothing connected and no substitution of the pinned half; a name resolving to nothing is `dns-unresolved`; the canary records nothing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `revocation_closes_a_pair_in_flight_and_refuses_the_next_open`                      | A revocation while a pair is carrying bytes closes it both ways, the job's end reaches EOF, and no byte written after it reaches the destination; the next open on an unspent pair is refused as `relay-revoked`; a grant whose window has passed refuses an open as `relay-expired` with nobody acting                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pair`    | A real agent process carries work over its in-job loopback listener; killed, its listener is gone, the job's own connect fails and the daemon counts the slots as `agent-gone` rather than inventing a pair; closing the daemon's half ends the live pair and the unspent one alike                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `an_unsupported_host_or_protocol_is_refused_with_no_fallback`                       | `udp`, `quic`, `unix`, `http` and `dns` are each `protocol-unsupported` at load, with the `relay:protocol-unsupported` capability named; six host forms that are not a literal address or a plain DNS name are `host-unsupported`; an ingress port that cannot be bound is `listen-not-loopback`; a declared destination nothing accepts is `destination-unreachable` on the pair; a scoped health path answers 200 and an unscoped one and an undeclared endpoint are refused by name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none`                  | The ledger's own usage shows one connection per pair, both buffers of each, and one pid for the agent; closing gives all of it back; a grant node too narrow refuses as `relay-budget` and charges nothing; a table past the whole-grant pair bound is `too-many-slots`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `the_pairs_are_the_bound_and_no_descriptor_is_ever_sent`                            | Both of an endpoint's pairs carry work and are then spent, there is no third, and a `MSG_PEEK` with a control buffer on every slot finds zero `SCM_RIGHTS` messages                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `grant_host_relay_carries_a_job_in_its_own_network_namespace`                       | The grant-tier run: a job in its own loopback-only namespace, with the agent forked by its PID 1, writes a row to a host database through a setup-time pair and gets the reply, and a connect to an undeclared host service from inside the namespace is refused. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Unit suite (`relay.rs`)                                                             | Every protocol but TCP and every class-direction mismatch refused by name; the endpoint id as the incarnation and the whole declaration, so a changed destination is a different endpoint; a table refusing a duplicate name and a reused loopback port while allowing one number on each side; setup making one pair per slot with no host destination in the agent's table, and refusing an undeclared name, a health name from a spec and a past expiry; an open frame's destination fields parsed only to be refused; a DNS answer refused whole when it moves; revocation and expiry closing the gate; a slot spent once; a frame bounded; the pump carrying both ways within its bound; loopback-only addresses                                                                                                                                                                                                                                                                                                               |
+| Case                                                                                | What it asserts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_worker_reaches_its_queue_api_database_and_collector_and_serves_declared_ingress` | Four separate peer processes and a worker job driven through `create`, `prepare` and `activate` over the real socket: the capability report names the three egress endpoints, the one ingress and the one readiness endpoint with its scoped path; the worker completes an exchange with each service and each service's own fsynced record proves it; `activate` reports `ready` with status 200 from `/healthz`; a host loopback connection to the declared ingress is answered by the job; the worker holds `relay-descriptors 0`; the ledger holds one `relay` reservation of 24 connections and both buffers of each pair while it is live and none after `stop`; the host's interfaces and routing table are byte-identical before and after; a granted-but-undeclared endpoint is refused by field and capability in both directions; an endpoint the grant does not name is denied by the gate first, in both directions; an unscoped readiness path and an exec probe are each refused by name; the canary records nothing                                    |
+| `a_daemon_that_dies_takes_the_jobs_network_with_it`                                 | The declared ingress carries while the daemon lives; the daemon is SIGKILLed with no shutdown; the ingress listener and the relay agent are both gone, so neither the host's ingress port nor the job's own loopback port carries another byte                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused`      | A pinned name carries work; the operator's edit of the same name is a different endpoint id, and the live endpoint's remaining pair still goes where its own declaration said; a name that comes to mean one pinned and one other address is refused whole as `dns-not-declared` with nothing connected and no substitution of the pinned half; a name resolving to nothing is `dns-unresolved`; the canary records nothing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `revocation_closes_a_pair_in_flight_and_refuses_the_next_open`                      | A revocation while a pair is carrying bytes closes it both ways, the job's end reaches EOF, and no byte written after it reaches the destination; the next open on an unspent pair is refused as `relay-revoked`; a grant whose window has passed refuses an open as `relay-expired` with nobody acting                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pair`    | A real agent process carries work over its in-job loopback listener; killed, its listener is gone, the job's own connect fails and the daemon counts the slots as `agent-gone` rather than inventing a pair; closing the daemon's half ends the live pair and the unspent one alike                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `an_unsupported_host_or_protocol_is_refused_with_no_fallback`                       | `udp`, `quic`, `unix`, `http` and `dns` are each `protocol-unsupported` at load, with the `relay:protocol-unsupported` capability named; six host forms that are not a literal address or a plain DNS name are `host-unsupported`; an ingress port that cannot be bound is `listen-not-loopback`; a declared destination nothing accepts is `destination-unreachable` on the pair; a scoped health path answers 200 and an unscoped one and an undeclared endpoint are refused by name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none`                  | The ledger's own usage shows one connection per pair, both buffers of each, and one pid for the agent; closing gives all of it back; a grant node too narrow refuses as `relay-budget` and charges nothing; a table past the whole-grant pair bound is `too-many-slots`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `the_pairs_are_the_bound_and_no_descriptor_is_ever_sent`                            | Both of an endpoint's pairs carry work and are then spent, there is no third, and a `MSG_PEEK` with a control buffer on every slot finds zero `SCM_RIGHTS` messages                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `grant_host_relay_carries_a_job_in_its_own_network_namespace`                       | The grant-tier run: a job in its own loopback-only namespace, with the agent forked by its PID 1, writes a row to a host database through a setup-time pair and gets the reply, and a connect to an undeclared host service from inside the namespace is refused. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `the_daemon_runs_a_tcp_probe_as_a_connect_on_an_endpoint_with_no_path`              | A daemon whose relay table's health endpoint scopes no path reports it with an empty path list; an `http` probe on it is refused `health-path-not-scoped`; `activate` of a `tcp` probe reports `ready` with an empty `path`, `status` 0 and a `tcp:` status line                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Unit suite (`relay.rs`)                                                             | Every protocol but TCP and every class-direction mismatch refused by name; the endpoint id as the incarnation and the whole declaration, so a changed destination is a different endpoint; a table refusing a duplicate name and a reused loopback port while allowing one number on each side; setup making one pair per slot with no host destination in the agent's table, and refusing an undeclared name, a health name from a spec and a past expiry; an open frame's destination fields parsed only to be refused; a DNS answer refused whole when it moves; revocation and expiry closing the gate; a slot spent once; a frame bounded; the pump carrying both ways within its bound; loopback-only addresses; a health endpoint with no path admitted at load; a `tcp` probe of a TCP-only port ready with no byte sent and the job seeing its client close, and of a closed port `destination-unreachable`; an `http` probe refused by name on an endpoint with no path, ready on its scoped path and refused on another (`fastenv-daemon-tcp-probe-is-tcp`) |
 
 Defeat runs, in `tests/network_relay.rs`. All four use one unauthorized
 endpoint canary: a declared-to-nobody loopback service, as its own process,
@@ -2485,14 +2977,20 @@ one of them.
 | The slot-to-endpoint binding (`relay::Defeat::NoEndpointBinding`, `wire_server::Defeat::RelayNoEndpointBinding`)     | A slot no longer carries one endpoint, so one granted pair addresses every endpoint the daemon declares, which is the state a daemon serving many incarnations is always in. The canary is reached through the database endpoint's own slot; undefeated the same frame is `endpoint-mismatch`                                                                                                                                  |
 | The per-open authority check (`relay::Defeat::NoExpiryCheck`, `wire_server::Defeat::RelayNoExpiryCheck`)             | The relay authorizes once at setup: revocation becomes a flag nothing consults and closes nothing. A pair opens on a revoked grant and carries a row to the database; undefeated the open is refused as `relay-revoked`                                                                                                                                                                                                        |
 
+Defeat run, in the `relay.rs` unit suite: `defeat_run_a_tcp_probe_asked_for_http_never_finds_a_tcp_only_port_ready` turns on
+`relay::Defeat::TcpProbeAsHttp`, which serves a `tcp` probe as an HTTP `GET /`
+the way the daemon did before `fastenv-daemon-tcp-probe-is-tcp`. The same
+TCP-only port the undefeated probe finds ready is never ready, and the job is
+sent a `GET` it never asked for.
+
 Not implemented by this feature, and not claimed:
 
-- Any protocol but TCP. UDP, QUIC and a unix destination are refused by name at
-  declaration load. The datagram capability is `fastenv-network-datagrams` and
-  the per-workload protocol inventory is
-  `fastenv-network-protocol-compat`. The inventory and the probes of the second
-  are in "Protocol compatibility, as implemented" below. The datagram extension
-  has no code, and a TCP reachability result is never recorded as one.
+- Any protocol but TCP on a stream class. UDP, QUIC and a unix destination are
+  refused by name at declaration load on every class but `datagram`, which
+  `fastenv-relay-quic-datagram-path` added ("The datagram class, as
+  implemented"). The per-workload protocol inventory is
+  `fastenv-network-protocol-compat`, in "Protocol compatibility, as implemented"
+  below. A TCP reachability result is never recorded as a datagram result.
 - Name resolution inside the job. A job resolves nothing: it connects to a
   loopback port the operator declared, and the daemon resolves the destination.
   There is no DNS relay and no resolver endpoint class.
@@ -2583,7 +3081,9 @@ Platform change owes. A TCP result is never promoted: `judge` refuses a TCP
 connect for a QUIC or UDP need as `tcp-reachability-is-not-a-datagram-exchange`.
 
 **Follow-on acceptance requirements** for a datagram path that must cross the
-relay (`fastenv-network-datagrams`, not implemented, `DATAGRAM_FOLLOW_ONS`):
+relay (`fastenv-network-datagrams`, `DATAGRAM_FOLLOW_ONS`). The owner decided on
+5 November 2026 to build that path, and the relay's `datagram` class implements
+each requirement ("The datagram class, as implemented"):
 
 - A named datagram endpoint class the operator declares, one flow per granted
   endpoint and peer, never a caller-chosen address.
@@ -2602,9 +3102,13 @@ reply. The TCP connect to the same port succeeds, and that TCP result offered fo
 the QUIC need is refused by `judge`. A judge that accepted reachability would
 pass it, so the run fails on that judge.
 
-**Owner decisions left open.** None is decided here. Whether the supported
-topology (edge and worker co-located) is the long-term answer or the datagram
-extension is built is open and stays with the owner.
+**Owner decision, 5 November 2026.** The datagram extension is built. Co-location
+stays a supported topology for Platform's edge and worker, and a scaled native
+worker in its own job reaches the API server's QUIC queue API across the relay's
+`datagram` class (`fastenv-relay-quic-datagram-path`). Melt keeps QUIC as its
+internal transport (`melt/docs/decisions.md`, 2026-10-01). The
+`platform-edge-to-worker` row above is unchanged: it records Platform's own
+topology, and `probe_relay` still finds `quic` refused on a stream class.
 
 **Vendor-CLI endpoints, settled 1 November 2026.** The owner decided that fastenv
 development continues until it can replace the Docker agent sandbox
@@ -2802,6 +3306,97 @@ honours the frame's host, and the other host is reached. No relay agent was fork
 no `fastenv serve` ran (this host has no AppArmor grant for `fastenv-ns`), and no
 byte reached an outside host.
 
+### The datagram class, as implemented
+
+Feature `fastenv-relay-quic-datagram-path`, from the owner decision of
+5 November 2026 ("Datagram disposition, as recorded"). Code:
+`crates/fastenv/src/relay_datagram.rs`, a child of `relay.rs` (`Class::Datagram`,
+`Target::Datagram`, `Relay::serve_datagram_slot`, the agent's `agent_flow`,
+`job_datagram`, `Defeat::NoFlowBudget`), and `Evidence::RelayedDatagram` in
+`protocol_compat.rs`. `fastenv-ns features` prints `relay-datagram` for a
+launcher whose agent serves the class.
+
+**What an operator declares.** One endpoint of class `datagram` per peer:
+
+```json
+{
+  "name": "queue-quic",
+  "class": "datagram",
+  "protocol": "quic",
+  "listen_port": 17443,
+  "to": {
+    "kind": "datagram",
+    "addr": "10.0.0.5",
+    "port": 7443,
+    "max_packet_bytes": 1500,
+    "max_packets": 1000000,
+    "idle_timeout_ms": 60000
+  },
+  "slots": 1,
+  "max_buffer_bytes": 65536
+}
+```
+
+How each `DATAGRAM_FOLLOW_ONS` requirement is met:
+
+| Requirement                                                                                        | As implemented                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A named class the operator declares, one flow per endpoint and peer, never a caller-chosen address | The class takes `udp` or `quic` and the `datagram` target, and nothing else does. The target is one literal peer address; an unspecified, broadcast or multicast address is `host-unsupported`. `slots` is 1, else `datagram-one-flow`. The open frame is the relay's own, so a frame naming a `host`, `port` or `addr` is `caller-destination-refused`. The daemon's UDP socket is `connect`ed to the declared peer, so it sends nowhere else and the kernel drops a datagram from any other source  |
+| Bounded packet size, packet count and idle timeout, charged                                        | `max_packet_bytes`, `max_packets` and `idle_timeout_ms` are bounded at load (`datagram-limit-out-of-range`) and enforced per flow (`flow-packet-too-large`, `flow-packets-exhausted`, `flow-idle`). The flow's pair, one `max_buffer_bytes` buffer each way and the agent's pid are reserved from the ledger at setup like any pair, so a grant too narrow gets `relay-budget` and nothing. The packet bound is at most the buffer, so one packet in flight each way is what is charged               |
+| Flow and endpoint ids immutable and bound at setup                                                 | The flow is the endpoint's one setup-time socketpair. Its endpoint id is the digest of the incarnation and the whole declaration, peer and bounds included, so a changed peer is a different id. An open naming another endpoint's id is `endpoint-mismatch`. The agent's table holds ids, ports and the packet bound, never the peer                                                                                                                                                                 |
+| Revocation and expiry end every live flow, the next packet refused by name                         | The flow loop reads the grant every 20 ms and again before each packet leaves the host. On revocation, close or expiry it closes the peer socket, writes an end frame naming `flow-revoked` or `flow-expired`, and answers every later packet with an end frame naming `relay-revoked` or `relay-expired`. Nothing after the revocation reaches the peer. `revoke` leaves a datagram pair open for that answer; `close` shuts it                                                                      |
+| No descriptor past the agent; no general UDP socket, route or resolver                             | No descriptor is sent on a pair (no `SCM_RIGHTS`, as for every class). The agent binds the declared loopback UDP port inside the job and takes the first local sender as the flow's one job-side peer; any other sender is dropped. The daemon opens one UDP socket per flow, connected to the declared peer, on loopback when the peer is loopback. The class resolves nothing: the peer is a literal address. No route, interface or resolver is made                                               |
+| A real QUIC handshake, mutual TLS, traced, with a TCP-only defeat run                              | `melt/crates/melt-quic/tests/relay_datagram.rs`: a melt-quic `BlockingClient` calls a `BlockingServer` that requires client certificates, through the agent's port. The server sees the client's fingerprint and the trace id the client sent; the relay counts packets both ways; `judge` accepts the `RelayedDatagram` evidence for the QUIC need. The TCP relay offered for the same need completes no handshake, and its reachability is refused as `tcp-reachability-is-not-a-datagram-exchange` |
+
+**On the pair.** After the open, each packet is one frame: a kind byte, a
+two-byte length and the payload. Kind 0 is a packet and kind 1 is the end of the
+flow with a `Refusal`. A packet keeps its edges and is never split or merged.
+
+**Evidence.**
+
+| Case                                                                                                 | What it asserts                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `network_datagrams.rs`: `a_datagram_endpoint_is_one_declared_peer_and_never_a_caller_chosen_address` | Every shape but the declared one is refused at load by name; an undeclared name is refused at setup; a frame naming the canary is refused and the canary hears nothing; the declared flow echoes; a packet the canary sends to the daemon's flow socket never reaches the job                                                                          |
+| `a_flow_is_bounded_in_size_count_and_idle_time_and_charged_to_the_ledger`                            | An oversized packet is dropped and counted; four packets cross a flow bounded at four and it ends by name; an idle flow ends by name; the ledger holds one connection, both buffers and one pid and gives them back; a narrow grant gets `relay-budget`; the bounds are bounded at load                                                                |
+| `flow_and_endpoint_ids_are_immutable_and_bound_at_setup`                                             | Another endpoint's id on a slot is `endpoint-mismatch`; a moved peer and another incarnation are different ids; the agent's table names no peer                                                                                                                                                                                                        |
+| `revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_name`                   | Revocation and expiry each end a live flow by name, the next packet is answered `relay-revoked` or `relay-expired`, and the peer hears nothing after; an unspent flow on a revoked grant is refused at open                                                                                                                                            |
+| `no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolver_is_opened`           | No control message on any pair; the real forked agent carries a client's packets both ways and drops a second sender; it holds the pair and one UDP socket on the declared port; the daemon's socket is connected to the peer; the resolver is asked nothing                                                                                           |
+| `melt-quic` `a_mutual_tls_quic_call_crosses_the_datagram_class_traced`                               | The QUIC call above, two calls on one flow, then revocation ends the flow and no later packet crosses                                                                                                                                                                                                                                                  |
+| `melt-quic` `grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`     | The grant-tier run: the client is exec'd by fastenv-ns inside a job with a loopback-only namespace, completes the call through the class, cannot reach the server by its address, and has no resolver. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`). Passed on this developer host at grant tier, 5 November 2026 |
+| `protocol_compat.rs` unit `a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways`        | Relayed evidence passes a QUIC need only with a completed handshake and packets both ways, and never for another protocol                                                                                                                                                                                                                              |
+
+Defeat runs:
+
+| Mechanism removed                                            | Fixture and result                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The destination binding (`relay::Defeat::CallerDestination`) | `defeat_run_without_destination_binding_a_caller_chosen_peer_reaches_the_canary`: the job names the canary in its open frame and the planted secret reaches it; undefeated the frame is `caller-destination-refused` and the canary hears nothing                                                       |
+| The flow budget (`relay::Defeat::NoFlowBudget`)              | `defeat_run_without_a_flow_budget_the_budget_check_fails`: the same budget check that passes undefeated reports an oversized packet at the peer, six packets across a flow bounded at four, and an idle flow that never ends                                                                            |
+| The datagram path itself, with TCP offered for the QUIC need | `melt-quic` `defeat_run_a_tcp_only_relay_for_the_quic_need_is_refused`: `quic` on a `queue` endpoint is `protocol-unsupported`; over the TCP relay no handshake completes and the server sees nothing; the TCP connect succeeds and `judge` refuses it as `tcp-reachability-is-not-a-datagram-exchange` |
+
+**Result at grant tier, 5 November 2026** (`fastenv-relay-datagram-grant-run`).
+The operator reinstalled fastenv-ns at the grant path with
+`scripts/fastenv-host-grant.sh`, and `fastenv-ns features` prints
+`barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram` with
+the probe `ok`. With `FASTENV_HOST_GRANT=1` on this developer host,
+`grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`
+ran and passed: the client exec'd inside the job's loopback-only namespace
+completed the mutual-TLS call through the class and could not reach the server
+by its address. The TCP-only defeat run passed at the same tier, its
+reachability refused by `judge`. All four cases of `relay_datagram.rs` passed in
+one run.
+
+**Not run, and not claimed.** Everything but the grant-tier case runs in the
+host's network namespace, so it proves the path, the bounds and the refusals and
+no containment. The grant-tier run above is developer-host evidence:
+`scripts/verify-runner-grant-profile.sh` reports this host `BLOCKED` as a
+protected runner, so the case stays in `ci/not-run-in-ci.tsv`. Until a
+protected grant runner runs it, containment of a datagram flow is not claimed.
+Packet loss, reordering and amplification were not exercised beyond what QUIC's
+own retries did on loopback. A `datagram` endpoint by DNS name is not
+implemented: the peer is a literal address. Melt's deploy plan does not yet
+declare a `datagram` endpoint for a scaled worker
+(`melt-deploy-scaled-worker-credentials`).
+
 ### The native agent host frames, as implemented
 
 Feature `ctl-native-agent-host-wire`. Code: `crates/fastenv/src/agent_wire.rs`, the dispatch in `wire_server.rs` (`agent_query`, `ServerAgentSource`, `Config::agent`), the gate entries in `socket_grant.rs`. The client is `ctl/crates/sandbox/src/native_agent_wire.rs`. Evidence: `crates/fastenv/tests/wire_agent.rs` (real server, real socket, no job) and the unit tests in `agent_wire.rs` (a scripted source and real cgroup files). Evidence is advisory.
@@ -2913,11 +3508,15 @@ exist for the same reason. The scout's
 `defeat_run_tcp_reachability_is_refused_as_a_quic_result` is the only defeat
 evidence and it covers the judge, not a datagram path.
 
-**Owner decision, still open.** Whether co-location is the long-term answer or a
-relay-crossing datagram extension is built stays with the owner, as the scout
-recorded. If the owner decides to build it, this feature's follow-on
-requirements (`DATAGRAM_FOLLOW_ONS`) are its acceptance criteria. Until then the
-supported topology is co-location and nothing else is claimed.
+**Owner decision, 5 November 2026.** fastenv builds a relay-crossing datagram
+path, so a scaled native worker in its own job reaches the API server's QUIC
+queue API. Melt keeps QUIC as its internal transport (`melt/docs/decisions.md`,
+2026-10-01). Co-location stays supported and is no longer the only topology.
+This feature's follow-on requirements (`DATAGRAM_FOLLOW_ONS`) were the acceptance
+criteria of `fastenv-relay-quic-datagram-path`, which implements them as the
+relay's `datagram` class ("The datagram class, as implemented"). What this
+section says stays refused and not run describes the record as it stood before
+that feature; the datagram class section is current.
 
 ### Credential activation, as implemented
 
@@ -2926,17 +3525,19 @@ wiring in `crates/fastenv/src/wire_server.rs`. Tests: `crates/fastenv/tests/cred
 the fastenv half of steps 3, 4 and 6 of the activation protocol (`docs/technical/runtime-architecture/07-credentials-ccsd.md`).
 It is a gate and a record. It issues nothing, fetches no secret and sends nothing to CCSD.
 
-| Piece                                | Behavior                                                                                                                                                                                                                                                                        |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Config::activation`                 | The operator's enrollment: one receipt issuer id, key epoch, audience, domain and P-256 public key, the current policy epoch, the declared slots, the registered resources and the preparation bound. With none set, `ccsd-proxy` is refused as before and nothing changes      |
-| `Server::bind_resource`              | Attaches a registered resource to a declared slot of a created generation. Unknown slot, unregistered resource, a slot already bound and a frozen generation are each refused by name. Durable before it returns                                                                |
-| `prepare` of a `ccsd-proxy` job      | Refused `slot-unbound` unless every declared slot is bound. Freezes the generation's attachments before any launch. After the job is held it records a fresh nonce, the spec digest and the identities a receipt must name, on disk, before the incarnation is `Prepared`       |
-| `Server::prepared_activation`        | The record CCSD's own lifecycle watcher reads. The seam a later `attest` serves                                                                                                                                                                                                 |
-| `Server::present_receipt`            | Hands the daemon the receipt for the next `activate`. Verifies and consumes nothing                                                                                                                                                                                             |
-| `activate` of a `ccsd-proxy` job     | No receipt: `activation-receipt-required`. Otherwise the receipt is verified in full, the lifecycle moves to `Activating`, the receipt is consumed durably (fsynced), and only then is the barrier released. A refusal leaves the job `Prepared` and held, and consumes nothing |
-| `Server::reap_abandoned`             | Kills every credentialed job still `Prepared` past the preparation bound, returns its charges, fails the incarnation and drops its record. A restart already kills an unactivated prepared process (`recovery`)                                                                 |
-| `Server::unresolved_activations`     | Lists consumed receipts whose incarnation is `Prepared`, `Activating` or `Uncertain`. They are retained for the operator. This daemon never retries them                                                                                                                        |
-| `credentials.mode` `none` and `file` | Never wait on a receipt (`activation::requires_receipt`). `none` is credential free and gets no nonce. `file` is refused by the native server as before, because the version 1 launcher mounts no secret file. An unknown mode is gated, never skipped                          |
+| Piece                                 | Behavior                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Config::activation`                  | The operator's enrollment: one receipt issuer id, key epoch, audience, domain and P-256 public key, the current policy epoch, the declared slots, the registered resources and the preparation bound. With none set, `ccsd-proxy` is refused as before and nothing changes                                                                                                                                            |
+| `Server::bind_resource`               | Attaches a registered resource to a declared slot of a created generation. Unknown slot, unregistered resource, a slot already bound and a frozen generation are each refused by name. Durable before it returns                                                                                                                                                                                                      |
+| `prepare` of a `ccsd-proxy` job       | Refused `slot-unbound` unless every declared slot is bound. Freezes the generation's attachments before any launch. After the job is held it records a fresh nonce, the spec digest and the identities a receipt must name, on disk, before the incarnation is `Prepared`                                                                                                                                             |
+| `Server::prepared_activation`         | The record CCSD's own lifecycle watcher reads. The seam a later `attest` serves                                                                                                                                                                                                                                                                                                                                       |
+| `Server::present_receipt`             | Hands the daemon the receipt for the next `activate`. Verifies and consumes nothing                                                                                                                                                                                                                                                                                                                                   |
+| `activate` of a `ccsd-proxy` job      | No receipt: `activation-receipt-required`. Otherwise the receipt is verified in full, the lifecycle moves to `Activating`, the receipt is consumed durably (fsynced), and only then is the barrier released. A refusal leaves the job `Prepared` and held, and consumes nothing                                                                                                                                       |
+| `Server::present_receipt_with_env`    | The lower-security environment opt-in (`ccsd-env-delivery-opt-in`). Hands the daemon a receipt and an `activation::ReleaseEnv`: CCSD-set variables bound to one incarnation id and nonce. Refused `release-env-wrong-incarnation` unless both name this daemon's prepared record, and `release-env-unsupported` unless the launcher reads a release environment. Sets nothing                                         |
+| `activate` with a release environment | The environment is taken from the authority, bound again to the verified receipt's incarnation and nonce, and written in the same pipe write that releases the barrier (`ns::BARRIER_RELEASE_ENV`), after the receipt is consumed. The held process never has it before. The result carries `release_env`: the names, `security: lower` and the exposure record, never a value. Held in memory only and wiped on drop |
+| `Server::reap_abandoned`              | Kills every credentialed job still `Prepared` past the preparation bound, returns its charges, fails the incarnation and drops its record. A restart already kills an unactivated prepared process (`recovery`)                                                                                                                                                                                                       |
+| `Server::unresolved_activations`      | Lists consumed receipts whose incarnation is `Prepared`, `Activating` or `Uncertain`. They are retained for the operator. This daemon never retries them                                                                                                                                                                                                                                                              |
+| `credentials.mode` `none` and `file`  | Never wait on a receipt (`activation::requires_receipt`). `none` is credential free and gets no nonce. `file` is refused by the native server as before, because the version 1 launcher mounts no secret file. An unknown mode is gated, never skipped                                                                                                                                                                |
 
 Receipt checks, each a named refusal on field `activation.receipt` and capability `activation-receipt`:
 `unknown-issuer` (issuer id or key epoch), `bad-signature` (ES256 over `ccsd-activation-receipt-v1`, any
@@ -2960,6 +3561,14 @@ an unauthorized access.
   `a_consumed_receipt_whose_activation_outcome_is_unknown_is_retained_for_reconciliation`,
   `an_abandoned_prepared_job_is_killed_and_its_charges_returned`,
   `a_daemon_that_dies_while_the_job_is_prepared_leaves_no_early_use_and_no_second_incarnation`.
+- The environment opt-in: `an_opted_in_workload_sees_its_ccsd_variable_only_after_activation` (the held
+  process's `/proc` environ lacks it before the release, the entrypoint sees it after, no state file and no
+  result holds the value), `a_workload_without_the_opt_in_sees_no_variable`,
+  `only_the_bound_incarnation_receives_the_variable`,
+  `a_launcher_that_cannot_set_the_variable_at_release_is_refused_before_activation` and
+  `a_release_environment_refuses_names_the_loader_owns_and_never_prints_a_value`. The policy half and its
+  defeat run are CCSD's (`ccsd/crates/core/src/env_release_tests.rs`). `NsHold` claims the release
+  environment only when the installed fastenv-ns prints `release-env`; no grant-tier run of it exists yet.
 - Defeat runs. `Defeat::ReleaseBeforeReceipt` releases the barrier before the receipt is verified: the
   immediate-use fixture records the access even though the activation is then refused, and the undefeated
   server records none. `activation::Defeat::MemoryOnlyConsumption` keeps consumption in memory, as
@@ -3052,7 +3661,7 @@ Tests (all fixture tier and advisory except the last):
 | `network.ingress`                       | `relay`: a name the provider has not declared. Exposing a job is never automatic                                                                                                                                                             | `network.ingress`        | `ingress:<name>`                     |
 | `readiness`                             | `relay`: `kind: exec` always: running a command inside the job has no server                                                                                                                                                                 | `readiness`              | `readiness:exec`                     |
 | `readiness`                             | `relay`: no readiness endpoint is declared for the port                                                                                                                                                                                      | `readiness`              | `health:<port>`                      |
-| `readiness`                             | `relay`: the path is not one the declared endpoint scopes                                                                                                                                                                                    | `readiness`              | `health:health-path-not-scoped`      |
+| `readiness`                             | `relay`: an `http` probe path the endpoint does not scope                                                                                                                                                                                    | `readiness`              | `health:health-path-not-scoped`      |
 | `limits.disk_bytes`                     | The provider declares neither `hard` nor `observed`                                                                                                                                                                                          | `limits.disk_bytes`      | `disk`                               |
 | `image.digest`                          | Not `sha256:` and 64 hex characters                                                                                                                                                                                                          | `image.digest`           | none                                 |
 | `image` (native server)                 | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                                                                                                                                   | `image`                  | `image-admission`                    |
@@ -3146,43 +3755,50 @@ starts with the name below, and each names the capability `relay:<name>`. A
 refusal is the whole answer: there is no second path to try and no weaker
 destination substituted.
 
-| Reason                       | Refused when                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol-unsupported`       | A declaration names any protocol but `tcp`. UDP and QUIC stay refused by name: `fastenv-network-datagrams` recorded no extension (see "Datagram disposition, as recorded"); a unix destination has no relay                                                                                                                      |
-| `host-unsupported`           | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
-| `class-flow-mismatch`        | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
-| `name-invalid`               | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
-| `too-many-endpoints`         | A table or a grant names more than 16 endpoints                                                                                                                                                                                                                                                                                  |
-| `too-many-slots`             | An endpoint, or a grant's whole set, names more than 64 setup-time pairs                                                                                                                                                                                                                                                         |
-| `buffer-out-of-range`        | `max_buffer_bytes` is outside 4 KiB to 1 MiB                                                                                                                                                                                                                                                                                     |
-| `dns-not-pinned`             | A DNS destination names no allowed address, which would make the resolver the authority                                                                                                                                                                                                                                          |
-| `endpoint-not-declared`      | A spec names an endpoint the operator's table does not hold, or the daemon has no table at all                                                                                                                                                                                                                                   |
-| `health-not-declared`        | A spec names a health endpoint, which only the daemon reaches, or a probe names an endpoint this incarnation has none of                                                                                                                                                                                                         |
-| `relay-expired`              | The grant is opened with an expiry in the past, or an open arrives past it                                                                                                                                                                                                                                                       |
-| `relay-revoked`              | An open arrives after the grant was revoked. Pairs already carrying bytes were closed by the revocation itself                                                                                                                                                                                                                   |
-| `relay-closed`               | An open arrives after the relay was closed by `stop` or `remove`                                                                                                                                                                                                                                                                 |
-| `caller-destination-refused` | An open frame names a `host`, `port` or `addr`. The destination is the operator's declaration for the endpoint the slot is bound to                                                                                                                                                                                              |
-| `endpoint-mismatch`          | An open frame names an endpoint id that is not the one this slot was bound to at setup, on either half                                                                                                                                                                                                                           |
-| `endpoint-not-granted`       | An in-process `RelayAuthority` call names another relay grant, or an endpoint id no endpoint of this grant holds                                                                                                                                                                                                                 |
-| `slots-exhausted`            | Every setup-time pair of the endpoint is spent. The bound is the pairs made at setup and nothing grows it                                                                                                                                                                                                                        |
-| `dns-not-declared`           | A declared name resolves to any address the operator did not pin. The answer is refused whole                                                                                                                                                                                                                                    |
-| `dns-unresolved`             | A declared name does not resolve, or resolves to nothing                                                                                                                                                                                                                                                                         |
-| `destination-unreachable`    | The declared destination did not accept, or nothing in the job accepts on the declared job port, or a readiness path answered nothing                                                                                                                                                                                            |
-| `health-path-not-scoped`     | A health endpoint scopes no path, scopes one that is not an absolute path without a query, or a probe asks for a path outside the scoped set                                                                                                                                                                                     |
-| `listen-not-loopback`        | A declared ingress port cannot be bound on `127.0.0.1`. The relay binds no other address                                                                                                                                                                                                                                         |
-| `relay-budget`               | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
-| `agent-gone`                 | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
-| `connect-host-not-settled`   | A `vendor_connect` declaration names no host, or a host that is not one of the nine settled hosts exactly. Refused at load, so no declaration widens the class                                                                                                                                                                   |
-| `connect-limit-out-of-range` | A `vendor_connect` declaration's `max_tunnel_bytes` is outside 1 byte to 4 GiB, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                                                                                           |
-| `connect-method-refused`     | A request on a `vendor_connect` slot is not `CONNECT`, such as a plain `GET`. It is answered 403 and sent nowhere                                                                                                                                                                                                                |
-| `connect-request-malformed`  | A request head is not HTTP/1.x, is incomplete, is longer than 4 KiB, or names a target that is not `host:port`                                                                                                                                                                                                                   |
-| `connect-ip-literal-refused` | A CONNECT names an IPv4 or IPv6 literal. A CONNECT names a declared host                                                                                                                                                                                                                                                         |
-| `connect-port-refused`       | A CONNECT names any port but 443                                                                                                                                                                                                                                                                                                 |
-| `connect-host-not-declared`  | A CONNECT names a host the endpoint does not declare. A caller-chosen host is never admitted, and no declared host is substituted                                                                                                                                                                                                |
-| `outside-wildcard-refused`   | An `outside` endpoint or a Melt egress entry names a wildcard host                                                                                                                                                                                                                                                               |
-| `outside-ip-literal-refused` | An `outside` endpoint or a Melt egress entry names a bare IP, or a host whose last label is numeric                                                                                                                                                                                                                              |
-| `outside-entry-malformed`    | An `outside` endpoint or a Melt egress entry is not `host:port` with a DNS name of two or more labels and a port from 1 to 65535                                                                                                                                                                                                 |
-| `outside-answer-refused`     | An `outside` name resolves to an unspecified, multicast or broadcast address. The answer is refused whole                                                                                                                                                                                                                        |
+| Reason                        | Refused when                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protocol-unsupported`        | A stream declaration names any protocol but `tcp`, or a `datagram` declaration names any but `udp` or `quic`. UDP and QUIC cross the relay only on a declared `datagram` endpoint ("The datagram class, as implemented"); a unix destination has no relay                                                                        |
+| `host-unsupported`            | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
+| `class-flow-mismatch`         | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
+| `name-invalid`                | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
+| `too-many-endpoints`          | A table or a grant names more than 16 endpoints                                                                                                                                                                                                                                                                                  |
+| `too-many-slots`              | An endpoint, or a grant's whole set, names more than 64 setup-time pairs                                                                                                                                                                                                                                                         |
+| `buffer-out-of-range`         | `max_buffer_bytes` is outside 4 KiB to 1 MiB                                                                                                                                                                                                                                                                                     |
+| `dns-not-pinned`              | A DNS destination names no allowed address, which would make the resolver the authority                                                                                                                                                                                                                                          |
+| `endpoint-not-declared`       | A spec names an endpoint the operator's table does not hold, or the daemon has no table at all                                                                                                                                                                                                                                   |
+| `health-not-declared`         | A spec names a health endpoint, which only the daemon reaches, or a probe names an endpoint this incarnation has none of                                                                                                                                                                                                         |
+| `relay-expired`               | The grant is opened with an expiry in the past, or an open arrives past it                                                                                                                                                                                                                                                       |
+| `relay-revoked`               | An open arrives after the grant was revoked. Pairs already carrying bytes were closed by the revocation itself                                                                                                                                                                                                                   |
+| `relay-closed`                | An open arrives after the relay was closed by `stop` or `remove`                                                                                                                                                                                                                                                                 |
+| `caller-destination-refused`  | An open frame names a `host`, `port` or `addr`. The destination is the operator's declaration for the endpoint the slot is bound to                                                                                                                                                                                              |
+| `endpoint-mismatch`           | An open frame names an endpoint id that is not the one this slot was bound to at setup, on either half                                                                                                                                                                                                                           |
+| `endpoint-not-granted`        | An in-process `RelayAuthority` call names another relay grant, or an endpoint id no endpoint of this grant holds                                                                                                                                                                                                                 |
+| `slots-exhausted`             | Every setup-time pair of the endpoint is spent. The bound is the pairs made at setup and nothing grows it                                                                                                                                                                                                                        |
+| `dns-not-declared`            | A declared name resolves to any address the operator did not pin. The answer is refused whole                                                                                                                                                                                                                                    |
+| `dns-unresolved`              | A declared name does not resolve, or resolves to nothing                                                                                                                                                                                                                                                                         |
+| `destination-unreachable`     | The declared destination did not accept, or nothing in the job accepts on the declared job port, or a readiness path answered nothing                                                                                                                                                                                            |
+| `health-path-not-scoped`      | A health endpoint scopes a path that is not an absolute path without a query, or an `http` probe asks for a path outside the scoped set (an endpoint that scopes none refuses every `http` probe)                                                                                                                                |
+| `listen-not-loopback`         | A declared ingress port cannot be bound on `127.0.0.1`. The relay binds no other address                                                                                                                                                                                                                                         |
+| `relay-budget`                | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
+| `agent-gone`                  | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
+| `connect-host-not-settled`    | A `vendor_connect` declaration names no host, or a host that is not one of the nine settled hosts exactly. Refused at load, so no declaration widens the class                                                                                                                                                                   |
+| `connect-limit-out-of-range`  | A `vendor_connect` declaration's `max_tunnel_bytes` is outside 1 byte to 4 GiB, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                                                                                           |
+| `connect-method-refused`      | A request on a `vendor_connect` slot is not `CONNECT`, such as a plain `GET`. It is answered 403 and sent nowhere                                                                                                                                                                                                                |
+| `connect-request-malformed`   | A request head is not HTTP/1.x, is incomplete, is longer than 4 KiB, or names a target that is not `host:port`                                                                                                                                                                                                                   |
+| `connect-ip-literal-refused`  | A CONNECT names an IPv4 or IPv6 literal. A CONNECT names a declared host                                                                                                                                                                                                                                                         |
+| `connect-port-refused`        | A CONNECT names any port but 443                                                                                                                                                                                                                                                                                                 |
+| `connect-host-not-declared`   | A CONNECT names a host the endpoint does not declare. A caller-chosen host is never admitted, and no declared host is substituted                                                                                                                                                                                                |
+| `outside-wildcard-refused`    | An `outside` endpoint or a Melt egress entry names a wildcard host                                                                                                                                                                                                                                                               |
+| `outside-ip-literal-refused`  | An `outside` endpoint or a Melt egress entry names a bare IP, or a host whose last label is numeric                                                                                                                                                                                                                              |
+| `outside-entry-malformed`     | An `outside` endpoint or a Melt egress entry is not `host:port` with a DNS name of two or more labels and a port from 1 to 65535                                                                                                                                                                                                 |
+| `outside-answer-refused`      | An `outside` name resolves to an unspecified, multicast or broadcast address. The answer is refused whole                                                                                                                                                                                                                        |
+| `datagram-one-flow`           | A `datagram` declaration names more than one slot. One endpoint is one flow to one peer                                                                                                                                                                                                                                          |
+| `datagram-limit-out-of-range` | A `datagram` declaration's `max_packet_bytes` is outside 1200 to 65507 or above `max_buffer_bytes`, its `max_packets` is outside 1 to 2^24, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                               |
+| `flow-packet-too-large`       | A packet either way is larger than the flow's `max_packet_bytes`. It is dropped whole and counted in `Stats::packets_dropped`; the flow goes on                                                                                                                                                                                  |
+| `flow-packets-exhausted`      | A flow has carried `max_packets` packets both ways together. The flow ends with an end frame naming it, and every later packet is answered by name and never sent                                                                                                                                                                |
+| `flow-idle`                   | A flow carried nothing either way for `idle_timeout_ms`. It ends as above                                                                                                                                                                                                                                                        |
+| `flow-revoked`                | The grant was revoked or the relay closed while the flow was live. The peer socket closes, the job is sent an end frame naming it, and the next packet is answered `relay-revoked`                                                                                                                                               |
+| `flow-expired`                | The grant's expiry passed while the flow was live. As above, and the next packet is answered `relay-expired`                                                                                                                                                                                                                     |
 
 ### Runtime telemetry, as implemented
 
@@ -3399,6 +4015,7 @@ from `ActivationGrant::authorize` and `Barrier::release`, and leave the barrier 
 | Service id in a receipt                   | **Implementer default, not an owner decision.** fastenv labels a service and CCSD names it with 16 bytes. The id is the first 16 bytes of SHA-256 over `fastenv-service-id-v1\0` and the label. CCSD must derive it the same way, which no test checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `file` credentials mode                   | **Unchanged, unsupported.** The native server refuses `credentials:file` because no secret file is mounted. It never waits on CCSD, and enrolling CCSD does not change it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ctl agent runtime migration               | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| A Native job across a server death        | Decided 6 November 2026: a Native job ends with its server and the next server never adopts it. See "A job ends with its server"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 This contract reflects the confirmed canonical owner requirements. Mechanism
 feasibility is prototyped under bounded tasks without weakening security invariants.

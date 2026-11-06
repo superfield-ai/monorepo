@@ -19,6 +19,7 @@ fn task(id: &str) -> Task {
         attempt: 1,
         max_attempts: 3,
         token: format!("token-{id}"),
+        traceparent: None,
     }
 }
 

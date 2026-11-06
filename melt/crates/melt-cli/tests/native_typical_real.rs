@@ -18,7 +18,9 @@
 //! `tests/fixtures/native/typical-app.yaml` with real images and secrets) whose `fastenv.socket` is
 //! `@FASTENV_SOCKET@` and whose `fastenv.token_file` is `@FASTENV_TOKEN@`; the test fills both with the helper's.
 //! `MELT_NATIVE_REAL_INTEGRATIONS`: a JSON `fastenv::throwaway::Integrations` naming the image registry socket and
-//! volume registry, without which every image is refused as unsupported. `MELT_NATIVE_REAL_GRANT` (optional): a
+//! volume registry, without which every image is refused as unsupported. Its `profile_evidence` names the recorded
+//! `native-service` run (`crates/fastenv/tests/native_service_profile.rs`), without which the server advertises only
+//! `native-worker` and preflight stops the typical profile. `MELT_NATIVE_REAL_GRANT` (optional): a
 //! JSON `socket_grant::Grant` for the deploy token, else one is derived from the spec.
 //!
 //! The queue API. A scaled service keeps `melt deploy` in the foreground with a scheduler that reads the queue over
@@ -343,8 +345,9 @@ struct Deployed {
     stdout: String,
 }
 
-/// One `melt deploy`, enrolled with the helper. A scaled service keeps `melt deploy` in the foreground, so a
-/// stopper asks it to stop (`melt deploy stop`) until it exits, within the deadline.
+/// One `melt deploy`, enrolled with the helper. `melt deploy` returns after the reconcile, even with a scaled
+/// service (`melt deploy scheduler` runs its loop). The stopper (`melt deploy stop`) stays as a guard, within the
+/// deadline.
 fn deploy(
     server: &ThrowawayServer,
     spec: &Path,

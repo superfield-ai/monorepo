@@ -66,6 +66,16 @@ pub enum Action {
     MonitorAck = 21,
     /// A recorded loss in a raw log source.
     MonitorGap = 22,
+    /// An administrator stored a static secret version (ADR 0012). `detail`
+    /// is the digest of the secret's name, never its value.
+    SecretStore = 23,
+    /// A static secret released to the consuming peer, or the refusal
+    /// (ADR 0012). `detail` is the digest of the secret's name.
+    SecretRelease = 24,
+    /// One Postgres connection authorized for its static-key broker, or the
+    /// refusal. `detail` is the hash of the connection descriptor: secret
+    /// path, destination, database, role, client UID and connection id.
+    DbConnect = 25,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
@@ -73,6 +83,10 @@ pub const OUTCOME_ALLOWED: u16 = 0;
 /// Allowed as an explicit development reset: freshness unproven or the old
 /// writer unfenced (ADR 0005, ADR 0010). Never produced in a hardened profile.
 pub const OUTCOME_ALLOWED_DEVELOPMENT_RESET: u16 = 1;
+/// Allowed on a weak path (`weak_path=true`, architecture section 4 and
+/// ADR 0008): the plaintext of a static secret went to the consuming peer,
+/// which holds a copy local revocation cannot recall (ADR 0012).
+pub const OUTCOME_ALLOWED_WEAK_PATH: u16 = 2;
 pub const OUTCOME_DENIED_BASE: u16 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

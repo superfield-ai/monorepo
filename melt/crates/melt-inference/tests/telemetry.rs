@@ -150,3 +150,24 @@ async fn batch_submit_batch_settle_and_a_citations_call_each_emit_one_row() {
     assert!(settles[0].attributes["superfield.inference.released_micros"].is_u64());
     double.stop();
 }
+
+/// The sink scrubs every row (`anomaly::scrub::scrub_row`). The token counts on the call span survive it, because they
+/// sit under the GenAI keys the scrubber exempts for integers only (melt/docs/design/telemetry.md, "Token counts").
+#[tokio::test]
+async fn the_call_span_keeps_its_token_counts_through_the_sink_scrubber() {
+    use anomaly::model::Row;
+    use anomaly::scrub::scrub_row;
+    use melt_inference::span::{INPUT_TOKENS, OUTPUT_TOKENS};
+    let double = Double::start().await;
+    let (c, captured) = client(&double, BIG_CAP);
+    c.call(InferenceRequest::new("model-a", "q", 10))
+        .await
+        .unwrap();
+    let rows = conforming(&captured);
+    let Row::Span(scrubbed) = scrub_row(&Row::Span(rows[0].clone())) else {
+        panic!("a span stays a span");
+    };
+    assert_eq!(scrubbed.attributes[INPUT_TOKENS], 10);
+    assert_eq!(scrubbed.attributes[OUTPUT_TOKENS], 5);
+    double.stop();
+}

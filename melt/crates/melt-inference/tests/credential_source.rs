@@ -102,7 +102,7 @@ fn a_group_or_world_readable_file_is_refused() {
 async fn the_client_sends_the_unsealed_key_and_a_refused_source_sends_nothing() {
     let double = Double::start().await;
     let (d, src) = sealed("client");
-    let (c, _) = client_with(&double, ReferenceProvider, src, BIG_CAP);
+    let (c, _) = client_with(&double, ReferenceProvider::new(), src, BIG_CAP);
     c.call(InferenceRequest::new("model-a", "q", 10))
         .await
         .unwrap();

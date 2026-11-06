@@ -63,6 +63,7 @@ impl Api for QueueApi {
                 attempt: c.attempt,
                 max_attempts: c.max_attempts,
                 token: c.token,
+                traceparent: c.traceparent,
             }))
     }
     fn start(&self, id: &str, token: &str) -> Result<(), ApiError> {
@@ -123,6 +124,7 @@ impl Api for QueueApi {
                 attempt: c.attempt,
                 max_attempts: c.max_attempts,
                 token: c.token,
+                traceparent: c.traceparent,
             }))
     }
     fn report_activity(&self, r: &ActivityReport) -> Result<ActivityAck, ApiError> {

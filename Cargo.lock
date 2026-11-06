@@ -850,16 +850,20 @@ version = "0.1.0"
 name = "ccsd-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "ccsd-core",
  "ccsd-peercred",
  "ccsd-protocol",
  "ccsd-scanner",
  "chacha20poly1305",
  "ciborium",
+ "fallible-iterator",
  "getrandom 0.4.3",
  "httparse",
  "libc",
+ "melt-runtime",
  "p256 0.14.0",
+ "postgres-protocol",
  "rcgen",
  "rustls",
  "rustls-pemfile 2.2.0",
@@ -4784,6 +4788,7 @@ dependencies = [
  "base64 0.23.1",
  "fastenv",
  "flate2",
+ "getrandom 0.4.3",
  "hkdf 0.13.0",
  "libc",
  "melt-auth",
@@ -4798,6 +4803,7 @@ dependencies = [
  "melt-telemetry",
  "melt-test",
  "melt-worker",
+ "rcgen",
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.0",
@@ -4971,6 +4977,7 @@ dependencies = [
 name = "melt-queue"
 version = "0.1.0"
 dependencies = [
+ "anomaly",
  "melt-core",
  "melt-cred",
  "melt-data",
@@ -4985,7 +4992,10 @@ dependencies = [
 name = "melt-quic"
 version = "0.1.0"
 dependencies = [
+ "fastenv",
+ "libc",
  "quinn",
+ "rcgen",
  "rustls",
  "sha2 0.11.0",
  "tokio",
@@ -5103,6 +5113,7 @@ dependencies = [
  "melt-queue",
  "melt-quic",
  "melt-runtime",
+ "melt-telemetry",
  "serde_json",
  "sha2 0.11.0",
 ]

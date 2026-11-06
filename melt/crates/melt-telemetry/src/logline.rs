@@ -65,9 +65,20 @@ impl LogLine {
     #[track_caller]
     pub fn error(event: &str, function: &str, exception_type: &str, message: &str) -> LogLine {
         let mut line = LogLine::new(Severity::Error, event);
-        for (k, v) in conv::exception(function, exception_type, message) {
-            line.fields.push((k, v));
+        let mut exception = conv::exception(function, exception_type, message);
+        // In this order, whatever order the map keeps; a key anomaly adds later follows them.
+        for k in [
+            conv::EXCEPTION_TYPE,
+            conv::EXCEPTION_MESSAGE,
+            conv::CODE_FILE_PATH,
+            conv::CODE_LINE_NUMBER,
+            conv::CODE_FUNCTION_NAME,
+        ] {
+            if let Some(v) = exception.remove(k) {
+                line.fields.push((k.to_string(), v));
+            }
         }
+        line.fields.extend(exception);
         line
     }
 
@@ -114,27 +125,92 @@ impl LogLine {
         }
     }
 
-    /// The line as one line of JSON: `event` first, then `severity`, the trace ids, the resource attributes, and
-    /// the fields in the order given.
+    /// The line as one line of JSON: `event` first, then `severity`, the trace ids, the resource attributes in the
+    /// order [`RESOURCE_ORDER`] names, and the fields in the order given.
+    ///
+    /// The order is written out here, key by key. It never comes from `serde_json::Map`, whose order depends on
+    /// the `preserve_order` feature that Cargo unifies across a whole build. Melt does not enable that feature: it
+    /// would change JSON key order in every crate a consumer builds with Melt (`scripts/check-melt-preserve-order.sh`).
     pub fn build(&self, resource: &Resource) -> String {
         let row = self.to_row(resource);
-        let mut map = Map::new();
-        map.insert(conv::EVENT.into(), json!(self.event));
-        map.insert("severity".into(), json!(row.severity_text));
+        let mut line = Ordered::default();
+        line.put(conv::EVENT, json!(self.event));
+        line.put("severity", json!(row.severity_text));
         if let (Some(t), Some(s)) = (&row.trace_id, &row.span_id) {
-            map.insert("trace_id".into(), json!(t));
-            map.insert("span_id".into(), json!(s));
+            line.put("trace_id", json!(t));
+            line.put("span_id", json!(s));
         }
-        for part in [&row.resource, &row.attributes] {
-            if let Some(o) = part.as_object() {
-                for (k, v) in o {
-                    if k != conv::EVENT {
-                        map.insert(k.clone(), v.clone());
-                    }
+        if let Some(o) = row.resource.as_object() {
+            for k in RESOURCE_ORDER {
+                if let Some(v) = o.get(k) {
+                    line.put(k, v.clone());
+                }
+            }
+            // A key anomaly adds later is kept, after the known ones.
+            for (k, v) in o {
+                if !RESOURCE_ORDER.contains(&k.as_str()) {
+                    line.put(k, v.clone());
                 }
             }
         }
-        Value::Object(map).to_string()
+        // The fields in the order given, each with the value the row settled on, then the rest of the row's
+        // attributes (the error dimensions).
+        if let Some(o) = row.attributes.as_object() {
+            for (k, _) in &self.fields {
+                if let Some(v) = o.get(k).filter(|_| k != conv::EVENT) {
+                    line.put(k, v.clone());
+                }
+            }
+            for (k, v) in o {
+                if k != conv::EVENT && !self.fields.iter().any(|(f, _)| f == k) {
+                    line.put(k, v.clone());
+                }
+            }
+        }
+        line.to_json()
+    }
+}
+
+/// The resource attributes of a log line, in the order they are printed.
+pub const RESOURCE_ORDER: [&str; 11] = [
+    conv::SERVICE_NAME,
+    conv::SERVICE_VERSION,
+    conv::SERVICE_INSTANCE_ID,
+    conv::VCS_REF_HEAD_REVISION,
+    conv::DEPLOYMENT_ID,
+    conv::TENANT_ID,
+    conv::PROJECT,
+    conv::HOST_NAME,
+    conv::CONTAINER_ID,
+    conv::CONTAINER_NAME,
+    conv::MELT_TIER,
+];
+
+/// A JSON object whose keys keep the order they were first put in. A key put twice keeps its first place and
+/// takes the later value, as an insertion-ordered map would.
+#[derive(Default)]
+struct Ordered(Vec<(String, Value)>);
+
+impl Ordered {
+    fn put(&mut self, key: &str, value: Value) {
+        match self.0.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value,
+            None => self.0.push((key.to_string(), value)),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        for (i, (k, v)) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&Value::String(k.clone()).to_string());
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push('}');
+        out
     }
 }
 
@@ -168,6 +244,73 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with(r#""spans":3,"logs":4}"#), "{text}");
+    }
+
+    /// The keys of a printed line, in the order they were printed. Each key is a top-level `"key":`; no value in
+    /// these lines is a string followed by a colon.
+    fn keys_of(text: &str) -> Vec<String> {
+        let v: Value = serde_json::from_str(text).unwrap();
+        let mut keys: Vec<(usize, String)> = v
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| {
+                let needle = format!("{}:", Value::String(k.clone()));
+                (
+                    text.find(&needle)
+                        .unwrap_or_else(|| panic!("{needle} in {text}")),
+                    k.clone(),
+                )
+            })
+            .collect();
+        keys.sort();
+        keys.into_iter().map(|(_, k)| k).collect()
+    }
+
+    #[test]
+    fn the_key_order_is_explicit_and_not_alphabetical() {
+        let ctx = TraceContext::fresh().unwrap();
+        let line = LogLine::error(
+            "zz.failed",
+            anomaly::code_function!(),
+            "melt_pg::Error",
+            "boom",
+        )
+        .trace(Some(&ctx))
+        .field("zeta", json!(1))
+        .field("alpha", json!(2))
+        .field("zeta", json!(3))
+        .end_user("bob");
+        let text = line.build(&resource());
+        let keys = keys_of(&text);
+        let mut want: Vec<String> = ["event", "severity", "trace_id", "span_id"]
+            .iter()
+            .chain(RESOURCE_ORDER.iter())
+            .chain(
+                [
+                    "exception.type",
+                    "exception.message",
+                    "code.file.path",
+                    "code.line.number",
+                    "code.function.name",
+                    "zeta",
+                    "alpha",
+                    "enduser.pseudo.id",
+                ]
+                .iter(),
+            )
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(keys, want, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["zeta"], 3,
+            "a repeated field keeps its first place and its last value"
+        );
+        // The same line from a map would be sorted (or insertion-ordered under preserve_order); this one is neither
+        // when the two differ.
+        want.sort();
+        assert_ne!(keys, want);
     }
 
     #[test]

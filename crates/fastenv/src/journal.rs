@@ -134,6 +134,10 @@ pub enum Defeat {
     DisableDedup,
     /// A mutation may name any incarnation and any generation.
     DisableIncarnationChecks,
+    /// `replace` skips its compare-and-swap: a stale or absent
+    /// `expected_generation` allocates the next generation anyway, both at
+    /// intent and at allocation. Every other check stays on.
+    DisableGenerationCompare,
 }
 
 pub struct Options {
@@ -1507,8 +1511,12 @@ impl Journal {
             ("create", Some(_)) => return Err(JournalError::AlreadyExists),
             ("replace", None) => return Err(JournalError::UnknownScope),
             ("replace", Some(c)) => {
+                #[cfg(debug_assertions)]
+                let compare = g.opts.defeat != Defeat::DisableGenerationCompare;
+                #[cfg(not(debug_assertions))]
+                let compare = true;
                 // Compare and swap, under the lock, at the moment of allocation.
-                if ticket.expected_generation.map(Generation::get) != Some(c) {
+                if compare && ticket.expected_generation.map(Generation::get) != Some(c) {
                     return Err(JournalError::StaleGeneration { current: c });
                 }
                 c + 1
@@ -1969,6 +1977,7 @@ impl Journal {
                 health: HealthState::Unobserved,
                 exit: latest.and_then(|(_, i)| i.exit),
                 note: latest.and_then(|(_, i)| i.note.clone()),
+                disk: None,
             });
         }
         Snapshot {
@@ -2341,7 +2350,12 @@ impl Inner {
             }
             Mutation::Replace { .. } | Mutation::Prepare => {
                 let svc = svc.ok_or(JournalError::UnknownScope)?;
-                if exp != Some(svc.current) {
+                #[cfg(debug_assertions)]
+                let compare = !(matches!(env.body, Mutation::Replace { .. })
+                    && self.opts.defeat == Defeat::DisableGenerationCompare);
+                #[cfg(not(debug_assertions))]
+                let compare = true;
+                if compare && exp != Some(svc.current) {
                     return Err(JournalError::StaleGeneration {
                         current: svc.current,
                     });

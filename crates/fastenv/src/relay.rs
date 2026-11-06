@@ -43,10 +43,19 @@
 //   - **The relay is charged.** The slots, their buffers and the agent process
 //     are reserved from the admission ledger before any pair exists, up the
 //     grant chain, and released when the relay closes.
-//   - **Unsupported is refused, never worked around.** TCP only. UDP, QUIC and
-//     a unix destination are refused by name at declaration load. A listen
-//     address that is not loopback is refused. There is no fallback path: a
-//     refusal is the answer.
+//   - **Unsupported is refused, never worked around.** TCP only, except the one
+//     named datagram class below. UDP or QUIC on any other class, and a unix
+//     destination, are refused by name at declaration load. A listen address
+//     that is not loopback is refused. There is no fallback path: a refusal is
+//     the answer.
+//   - **One named datagram class.** `datagram` carries UDP (and so QUIC) to
+//     exactly one operator-declared peer, as one flow on one setup-time pair.
+//     The agent binds the declared loopback UDP port inside the job; the daemon
+//     opens one UDP socket connected to the declared peer and nothing else.
+//     Each flow is bounded in packet size, packet count and idle time, is
+//     charged to the ledger like any pair, and ends on revocation or expiry
+//     with the next packet refused by name (`relay_datagram.rs`;
+//     service-seam.md, "The datagram class, as implemented").
 //   - **One named CONNECT class.** `vendor_connect` admits HTTPS CONNECT only to
 //     the exact `host:443` entries an operator declares, each one of the
 //     settled Docker agent sandbox allowlist (`VENDOR_CONNECT_HOSTS`). The
@@ -61,8 +70,8 @@
 //     and a bare IP are refused at load (`outside_endpoint`; service-seam.md,
 //     "The outside endpoint class, as implemented").
 //
-// What is not here: a general outbound socket, name resolution inside the job,
-// a datagram flow (`fastenv-network-datagrams`), and the protocol inventory
+// What is not here: a general outbound socket, a general UDP socket, name
+// resolution inside the job, and the protocol inventory
 // (`fastenv-network-protocol-compat`). `network.rs` holds the shared vocabulary
 // those two features extend.
 
@@ -138,6 +147,16 @@ pub const TOO_MANY_ENDPOINTS: &str = "too-many-endpoints";
 pub const BUFFER_OUT_OF_RANGE: &str = "buffer-out-of-range";
 pub const NAME_INVALID: &str = "name-invalid";
 pub const CLASS_FLOW_MISMATCH: &str = "class-flow-mismatch";
+// The datagram class (`fastenv-relay-quic-datagram-path`).
+pub const DATAGRAM_LIMIT_OUT_OF_RANGE: &str = "datagram-limit-out-of-range";
+pub const DATAGRAM_ONE_FLOW: &str = "datagram-one-flow";
+pub const FLOW_PACKET_TOO_LARGE: &str = "flow-packet-too-large";
+pub const FLOW_PACKETS_EXHAUSTED: &str = "flow-packets-exhausted";
+pub const FLOW_IDLE: &str = "flow-idle";
+pub const FLOW_REVOKED: &str = "flow-revoked";
+pub const FLOW_EXPIRED: &str = "flow-expired";
+pub const FLOW_JOB_CLOSED: &str = "flow-job-closed";
+pub const FLOW_FRAME_MALFORMED: &str = "flow-frame-malformed";
 // The vendor CONNECT class (`fastenv-vendor-egress`).
 pub const CONNECT_HOST_NOT_SETTLED: &str = "connect-host-not-settled";
 pub const CONNECT_HOST_NOT_DECLARED: &str = "connect-host-not-declared";
@@ -191,6 +210,17 @@ pub const MAX_TUNNEL_BYTES: u64 = 4 << 30;
 pub const MIN_TUNNEL_IDLE_MS: u64 = 100;
 pub const MAX_TUNNEL_IDLE_MS: u64 = 60 * 60 * 1_000;
 
+/// The bounds of one datagram flow's packet size. The low end is QUIC's own
+/// minimum initial datagram, so a declaration that could never carry a QUIC
+/// handshake is refused at load; the high end is the largest UDP payload.
+pub const MIN_DATAGRAM_BYTES: u32 = 1_200;
+pub const MAX_DATAGRAM_BYTES: u32 = 65_507;
+/// The most packets one flow carries, both ways together, before it ends.
+pub const MAX_FLOW_PACKETS: u64 = 1 << 24;
+/// The bounds of one flow's idle timeout.
+pub const MIN_FLOW_IDLE_MS: u64 = 100;
+pub const MAX_FLOW_IDLE_MS: u64 = 60 * 60 * 1_000;
+
 fn refuse(reason: &str, detail: &str) -> Refusal {
     Refusal::new(
         FIELD,
@@ -231,6 +261,11 @@ pub enum Class {
     /// on connect. Job to host. The endpoint's name is the `host:port`
     /// itself (`melt-native-egress-outside-dns-host`).
     Outside,
+    /// One UDP flow to one declared peer, which carries QUIC. Job to host.
+    /// The agent binds the declared loopback UDP port inside the job; the
+    /// daemon's socket is connected to the declared peer and to nothing else
+    /// (`fastenv-relay-quic-datagram-path`).
+    Datagram,
 }
 
 /// Which way the bytes go.
@@ -254,6 +289,7 @@ impl Class {
             Class::Health => "health",
             Class::VendorConnect => "vendor_connect",
             Class::Outside => "outside",
+            Class::Datagram => "datagram",
         }
     }
 
@@ -263,14 +299,15 @@ impl Class {
             | Class::Database
             | Class::Collector
             | Class::VendorConnect
-            | Class::Outside => Direction::Egress,
+            | Class::Outside
+            | Class::Datagram => Direction::Egress,
             Class::Ingress => Direction::Inbound,
             Class::Health => Direction::Probe,
         }
     }
 
     /// Every class, for a report that must be complete.
-    pub const ALL: [Class; 7] = [
+    pub const ALL: [Class; 8] = [
         Class::Queue,
         Class::Database,
         Class::Collector,
@@ -278,6 +315,7 @@ impl Class {
         Class::Health,
         Class::VendorConnect,
         Class::Outside,
+        Class::Datagram,
     ];
 }
 
@@ -316,6 +354,22 @@ pub enum Target {
     /// address set is pinned, because an outside host's addresses are not
     /// the operator's to know. The host is never a wildcard and never an IP.
     Outside { host: String, port: u16 },
+    /// `datagram` only: the one peer a flow reaches, a literal address the
+    /// operator declares, and the flow's bounds. Nothing a packet carries can
+    /// move it: the daemon's socket is connected to this address.
+    Datagram {
+        addr: IpAddr,
+        port: u16,
+        /// The largest packet carried either way. A larger one is dropped and
+        /// counted as `flow-packet-too-large`, never split or truncated.
+        max_packet_bytes: u32,
+        /// Packets the flow carries, both ways together, before the relay
+        /// ends it as `flow-packets-exhausted`.
+        max_packets: u64,
+        /// How long the flow may carry nothing either way before the relay
+        /// ends it as `flow-idle`.
+        idle_timeout_ms: u64,
+    },
 }
 
 /// One endpoint, as the operator declared it. This is the whole source of a
@@ -327,8 +381,9 @@ pub struct Declared {
     /// or `network.ingress`.
     pub name: String,
     pub class: Class,
-    /// `tcp` only. `udp`, `quic` and `unix` are refused by name at load, with
-    /// no fallback (`fastenv-network-datagrams` owns the datagram capability).
+    /// `tcp`, except a `datagram` endpoint, which is `udp` or `quic`. Any
+    /// other protocol, or a datagram protocol on another class, is refused by
+    /// name at load with no fallback.
     #[serde(default = "tcp")]
     pub protocol: String,
     /// The loopback port this endpoint is reached on: inside the job for an
@@ -341,8 +396,10 @@ pub struct Declared {
     pub slots: u32,
     /// The per-direction relay buffer. Charged twice: once each way.
     pub max_buffer_bytes: u64,
-    /// `health` only: the exact paths a readiness probe may ask for. A path
-    /// outside this set is refused, so a health endpoint is not a way in.
+    /// `health` only: the exact paths an `http` readiness probe may ask for.
+    /// A path outside this set is refused, so a health endpoint is not a way
+    /// in. Empty is a valid scope: the endpoint then serves only a `tcp`
+    /// probe, a connect to the job port that sends no byte.
     #[serde(default)]
     pub health_paths: Vec<String>,
 }
@@ -479,13 +536,26 @@ impl Declared {
         } else if !valid_name(&self.name) {
             return Err(at(NAME_INVALID, "a name is 1 to 64 of [A-Za-z0-9_-]"));
         }
-        if self.protocol != "tcp" {
+        let datagram_protocol = matches!(self.protocol.as_str(), "udp" | "quic");
+        if self.class == Class::Datagram {
+            if !datagram_protocol {
+                return Err(at(
+                    PROTOCOL_UNSUPPORTED,
+                    &format!(
+                        "a datagram endpoint carries udp or quic, not {:?}",
+                        self.protocol
+                    ),
+                ));
+            }
+        } else if self.protocol != "tcp" {
             return Err(at(
                 PROTOCOL_UNSUPPORTED,
                 &format!(
-                    "protocol {:?} has no relay; this relay carries tcp and refuses the rest \
+                    "protocol {:?} has no relay on class {}; this relay carries tcp, and udp \
+                     or quic only on a declared datagram endpoint, and refuses the rest \
                      without a fallback",
-                    self.protocol
+                    self.protocol,
+                    self.class.name()
                 ),
             ));
         }
@@ -516,6 +586,70 @@ impl Declared {
                 ));
             }
             _ => {}
+        }
+        match (self.class, &self.to) {
+            (Class::Datagram, Target::Datagram { .. }) => {}
+            (Class::Datagram, _) | (_, Target::Datagram { .. }) => {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    "the datagram class takes the datagram target, and only it does",
+                ));
+            }
+            _ => {}
+        }
+        if let Target::Datagram {
+            addr,
+            max_packet_bytes,
+            max_packets,
+            idle_timeout_ms,
+            ..
+        } = &self.to
+        {
+            // One flow per granted endpoint and peer: the endpoint is one
+            // peer, so it is one pair.
+            if self.slots != 1 {
+                return Err(at(
+                    DATAGRAM_ONE_FLOW,
+                    &format!(
+                        "a datagram endpoint is one flow to one peer, so slots is 1, not {}",
+                        self.slots
+                    ),
+                ));
+            }
+            if addr.is_unspecified() || addr.is_multicast() {
+                return Err(at(HOST_UNSUPPORTED, &format!("{addr} is not one peer")));
+            }
+            if let IpAddr::V4(v4) = addr {
+                if v4.is_broadcast() {
+                    return Err(at(HOST_UNSUPPORTED, &format!("{addr} is not one peer")));
+                }
+            }
+            if !(MIN_DATAGRAM_BYTES..=MAX_DATAGRAM_BYTES).contains(max_packet_bytes)
+                || u64::from(*max_packet_bytes) > self.max_buffer_bytes
+            {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!(
+                        "max_packet_bytes is {MIN_DATAGRAM_BYTES} to {MAX_DATAGRAM_BYTES} and at \
+                         most max_buffer_bytes, not {max_packet_bytes}"
+                    ),
+                ));
+            }
+            if *max_packets == 0 || *max_packets > MAX_FLOW_PACKETS {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!("max_packets is 1 to {MAX_FLOW_PACKETS}, not {max_packets}"),
+                ));
+            }
+            if !(MIN_FLOW_IDLE_MS..=MAX_FLOW_IDLE_MS).contains(idle_timeout_ms) {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!(
+                        "idle_timeout_ms is {MIN_FLOW_IDLE_MS} to {MAX_FLOW_IDLE_MS}, not \
+                         {idle_timeout_ms}"
+                    ),
+                ));
+            }
         }
         match (self.class, &self.to) {
             (Class::Outside, Target::Outside { .. }) => {}
@@ -575,7 +709,10 @@ impl Declared {
             (Direction::Egress, Target::Connect { .. }) => {}
             (
                 Direction::Egress,
-                Target::Addr { port, .. } | Target::Dns { port, .. } | Target::Outside { port, .. },
+                Target::Addr { port, .. }
+                | Target::Dns { port, .. }
+                | Target::Outside { port, .. }
+                | Target::Datagram { port, .. },
             ) => {
                 if *port == 0 {
                     return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
@@ -598,6 +735,7 @@ impl Declared {
                             Target::JobPort { .. } => "job_port",
                             Target::Connect { .. } => "connect",
                             Target::Outside { .. } => "outside",
+                            Target::Datagram { .. } => "datagram",
                         }
                     ),
                 ))
@@ -637,12 +775,11 @@ impl Declared {
             }
         }
         if self.class == Class::Health {
-            if self.health_paths.is_empty() {
-                return Err(at(
-                    HEALTH_PATH_NOT_SCOPED,
-                    "a health endpoint names the exact paths a probe may ask for",
-                ));
-            }
+            // A health endpoint may scope no path at all: a `tcp` readiness
+            // probe asks for none, because it is a TCP connect to the job
+            // port and nothing more (`fastenv-daemon-tcp-probe-is-tcp`). An
+            // `http` probe on such an endpoint is refused at probe time, since
+            // no path it could ask for is scoped.
             if let Some(bad) = self.health_paths.iter().find(|p| !valid_health_path(p)) {
                 return Err(at(
                     HEALTH_PATH_NOT_SCOPED,
@@ -1534,6 +1671,13 @@ pub enum Defeat {
     /// that names a `host` and `port` is resolved and connected, the way an
     /// open egress relay behaves. Only the per-endpoint host binding is gone.
     OutsideAnyHost,
+    /// Serve a `tcp` readiness probe as an HTTP GET of `/` again, the way the
+    /// daemon did before `fastenv-daemon-tcp-probe-is-tcp`. A job port that
+    /// speaks TCP and never HTTP, such as Postgres, is then never ready.
+    TcpProbeAsHttp,
+    /// Stop bounding a datagram flow: no packet count, no packet size and no
+    /// idle timeout is enforced, the way a relay that only forwards does.
+    NoFlowBudget,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1584,6 +1728,11 @@ pub struct AgentEndpoint {
     pub first_fd: RawFd,
     pub slots: u32,
     pub max_buffer_bytes: u64,
+    /// `datagram` only: the largest packet the agent carries. Absent for
+    /// every stream class, so a stream table's `--relay` argument is the
+    /// bytes it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_packet_bytes: Option<u32>,
 }
 
 /// The `--relay` argument of fastenv-ns.
@@ -1660,6 +1809,13 @@ pub struct Stats {
     pub connected: BTreeSet<String>,
     /// How each vendor CONNECT tunnel ended, with how often.
     pub tunnel_ends: BTreeMap<String, u64>,
+    /// How each datagram flow ended, with how often.
+    pub flow_ends: BTreeMap<String, u64>,
+    /// Datagram packets carried to the declared peer and back to the job.
+    pub packets_to_destination: u64,
+    pub packets_to_job: u64,
+    /// Datagram packets the relay dropped, by reason.
+    pub packets_dropped: BTreeMap<String, u64>,
 }
 
 struct Inner {
@@ -1884,6 +2040,12 @@ impl Setup {
                 first_fd,
                 slots: d.slots,
                 max_buffer_bytes: d.max_buffer_bytes,
+                max_packet_bytes: match &d.to {
+                    Target::Datagram {
+                        max_packet_bytes, ..
+                    } => Some(*max_packet_bytes),
+                    _ => None,
+                },
             });
             states.push(EndpointState {
                 id,
@@ -2165,6 +2327,7 @@ impl Relay {
                 &format!("endpoint {:?} is a CONNECT endpoint", d.name),
             )),
             Target::Outside { host, port } => self.outside_destination(host, *port),
+            Target::Datagram { addr, port, .. } => Ok(SocketAddr::new(*addr, *port)),
             Target::Dns {
                 name,
                 allowed,
@@ -2272,6 +2435,10 @@ impl Relay {
         };
         if self.inner.endpoints[e].declared.class == Class::VendorConnect {
             self.serve_connect_slot(e, s, raw, &open);
+            return;
+        }
+        if self.inner.endpoints[e].declared.class == Class::Datagram {
+            self.serve_datagram_slot(e, s, raw, &open);
             return;
         }
         match self.authorize_egress(e, &open) {
@@ -2615,10 +2782,69 @@ impl Relay {
         self.note_closed(carried);
     }
 
-    /// Probe the job's readiness through a declared health endpoint. The path
-    /// must be one the operator scoped; nothing else is ever asked for, so a
-    /// health endpoint is not a way into the job.
+    /// Probe the job's readiness through a declared health endpoint with an
+    /// HTTP GET. The path must be one the operator scoped; nothing else is
+    /// ever asked for, so a health endpoint is not a way into the job. An
+    /// endpoint that scopes no path refuses every HTTP probe.
     pub fn probe(&self, name: &str, path: &str, timeout: Duration) -> Result<Readiness, Refusal> {
+        let (e, at, raw) = self.open_probe(name, Some(path), timeout)?;
+        self.note_open(&format!("health:{name}{path}"));
+        self.mark_live(e, at, true);
+        let status = http_status_line(raw, path, timeout);
+        self.mark_live(e, at, false);
+        self.note_closed(Carried::default());
+        self.http_readiness(name, path, status)
+    }
+
+    /// Probe the job's readiness through a declared health endpoint with a
+    /// TCP connect to the endpoint's job port and nothing more. The agent
+    /// connects inside the job and answers the open; that answer is the whole
+    /// probe, and no byte is sent to the job. The pair is then shut down, so
+    /// the job sees its client close. A port that speaks TCP and never HTTP,
+    /// such as Postgres, is ready as soon as it accepts.
+    pub fn probe_tcp(&self, name: &str, timeout: Duration) -> Result<Readiness, Refusal> {
+        let (e, at, raw) = self.open_probe(name, None, timeout)?;
+        self.note_open(&format!("health:{name}"));
+        self.mark_live(e, at, true);
+        // The defeat: the old daemon asked a tcp probe for an HTTP answer.
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::TcpProbeAsHttp {
+            let status = http_status_line(raw, "/", timeout);
+            // SAFETY: a shutdown of a descriptor this relay owns for its life.
+            unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+            self.mark_live(e, at, false);
+            self.note_closed(Carried::default());
+            return self.http_readiness(name, "/", status);
+        }
+        // SAFETY: a shutdown of a descriptor this relay owns for its whole
+        // life; the slot is spent, so nothing else reads or writes it.
+        unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+        self.mark_live(e, at, false);
+        self.note_closed(Carried::default());
+        let port = match self.inner.endpoints[e].declared.to {
+            Target::JobPort { port } => port,
+            _ => 0,
+        };
+        Ok(Readiness {
+            endpoint: name.to_owned(),
+            path: String::new(),
+            status: 0,
+            ready: true,
+            status_line: format!("tcp: the job accepted a connection on port {port}"),
+        })
+    }
+
+    /// The part every readiness probe shares: the grant, the declared health
+    /// endpoint, the path scope when an HTTP probe names one, one spent slot,
+    /// and the agent's answer to the open. A `None` path is a `tcp` probe, and
+    /// its open frame carries no path. Returns the endpoint, the slot and the
+    /// daemon's end of it.
+    fn open_probe(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(usize, usize, RawFd), Refusal> {
         self.admit()?;
         let Some(e) = self
             .inner
@@ -2634,16 +2860,18 @@ impl Relay {
             return Err(r);
         };
         let d = self.inner.endpoints[e].declared.clone();
-        if !d.health_paths.iter().any(|p| p == path) {
-            let r = refuse(
-                HEALTH_PATH_NOT_SCOPED,
-                &format!(
-                    "{path:?} is not one of the scoped health paths {:?} of endpoint {name:?}",
-                    d.health_paths
-                ),
-            );
-            self.note_refusal(&r);
-            return Err(r);
+        if let Some(path) = path {
+            if !d.health_paths.iter().any(|p| p == path) {
+                let r = refuse(
+                    HEALTH_PATH_NOT_SCOPED,
+                    &format!(
+                        "{path:?} is not one of the scoped health paths {:?} of endpoint {name:?}",
+                        d.health_paths
+                    ),
+                );
+                self.note_refusal(&r);
+                return Err(r);
+            }
         }
         let slot = (0..self.inner.endpoints[e].slots.len())
             .find_map(|s| self.take(e, s).map(|fd| (s, fd)));
@@ -2659,7 +2887,7 @@ impl Relay {
             return Err(r);
         };
         let mut open = Open::of(&self.inner.endpoints[e].id, 0);
-        open.path = Some(path.to_owned());
+        open.path = path.map(str::to_owned);
         if write_frame(raw, &open).is_err() {
             self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
             let r = refuse(AGENT_GONE, "the relay agent in the job is gone");
@@ -2667,45 +2895,30 @@ impl Relay {
             return Err(r);
         }
         match read_frame::<Reply>(raw, timeout) {
-            Ok(Some(r)) if r.ok => {}
+            Ok(Some(r)) if r.ok => Ok((e, at, raw)),
             Ok(Some(r)) => {
                 let refusal = r.refusal.unwrap_or_else(|| {
                     refuse(DESTINATION_UNREACHABLE, "the job refused the probe")
                 });
                 self.note_refusal(&refusal);
-                return Err(refusal);
+                Err(refusal)
             }
             _ => {
                 self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
                 let r = refuse(AGENT_GONE, "the relay agent in the job answered nothing");
                 self.note_refusal(&r);
-                return Err(r);
+                Err(r)
             }
         }
-        self.note_open(&format!("health:{name}{path}"));
-        self.mark_live(e, at, true);
-        let request = format!(
-            "GET {path} HTTP/1.0\r\nHost: localhost\r\nUser-Agent: fastenv-relay\r\n\
-             Connection: close\r\n\r\n"
-        );
-        let status = (|| -> io::Result<String> {
-            write_all(raw, request.as_bytes())?;
-            let deadline = Instant::now() + timeout;
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while head.len() < 512 {
-                if !read_exact_by(raw, &mut byte, deadline)? {
-                    break;
-                }
-                if byte[0] == b'\n' {
-                    break;
-                }
-                head.push(byte[0]);
-            }
-            Ok(String::from_utf8_lossy(&head).trim().to_owned())
-        })();
-        self.mark_live(e, at, false);
-        self.note_closed(Carried::default());
+    }
+
+    /// The readiness an HTTP status line reports: ready on a 2xx.
+    fn http_readiness(
+        &self,
+        name: &str,
+        path: &str,
+        status: io::Result<String>,
+    ) -> Result<Readiness, Refusal> {
         let status = match status {
             Ok(s) => s,
             Err(e) => {
@@ -2731,17 +2944,32 @@ impl Relay {
         })
     }
 
-    /// Poll a scoped health path until it answers ready or `within` passes.
+    /// Poll a scoped health path with HTTP until it answers ready or `within`
+    /// passes.
     pub fn wait_ready(
         &self,
         name: &str,
         path: &str,
         within: Duration,
     ) -> Result<Readiness, Refusal> {
+        self.wait_until(within, || self.probe(name, path, Duration::from_secs(2)))
+    }
+
+    /// Poll a health endpoint with a TCP connect until the job accepts or
+    /// `within` passes.
+    pub fn wait_ready_tcp(&self, name: &str, within: Duration) -> Result<Readiness, Refusal> {
+        self.wait_until(within, || self.probe_tcp(name, Duration::from_secs(2)))
+    }
+
+    fn wait_until(
+        &self,
+        within: Duration,
+        probe: impl Fn() -> Result<Readiness, Refusal>,
+    ) -> Result<Readiness, Refusal> {
         let deadline = Instant::now() + within;
         let mut last;
         loop {
-            let r = self.probe(name, path, Duration::from_secs(2));
+            let r = probe();
             let done = match &r {
                 Ok(v) => v.ready,
                 // A refusal of the scope, the grant or the declaration is the
@@ -2836,6 +3064,13 @@ impl Relay {
     /// the reason they are refused.
     fn shutdown_pairs(&self, live_only: bool) {
         for e in &self.inner.endpoints {
+            // A live datagram flow is ended by its own loop within one tick
+            // of the revocation, which closes its peer socket and answers the
+            // job by name (`relay_datagram.rs`), so its pair stays readable
+            // for that answer. `close` still shuts every pair.
+            if live_only && e.declared.class == Class::Datagram {
+                continue;
+            }
             for s in &e.slots {
                 if live_only && !s.live.load(Ordering::SeqCst) {
                     continue;
@@ -2863,7 +3098,31 @@ impl Relay {
     }
 }
 
-/// What a readiness probe found at a scoped health path.
+/// Ask `path` for one HTTP/1.0 answer over a probe pair and read its status
+/// line, within `timeout`.
+fn http_status_line(raw: RawFd, path: &str, timeout: Duration) -> io::Result<String> {
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: localhost\r\nUser-Agent: fastenv-relay\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all(raw, request.as_bytes())?;
+    let deadline = Instant::now() + timeout;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 512 {
+        if !read_exact_by(raw, &mut byte, deadline)? {
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// What a readiness probe found: the HTTP status at a scoped path, or, for a
+/// `tcp` probe, an accepted connect with an empty `path` and `status` 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Readiness {
     pub endpoint: String,
@@ -2923,13 +3182,12 @@ impl crate::network::RelayAuthority for Relay {
                 "no endpoint of this grant has that id",
             ));
         };
-        let path = e
-            .declared
-            .health_paths
-            .first()
-            .cloned()
-            .ok_or_else(|| refuse(HEALTH_NOT_DECLARED, "the endpoint scopes no health path"))?;
-        self.probe(&e.declared.name, &path, Duration::from_secs(2))
+        // An endpoint that scopes a path is probed there with HTTP; one that
+        // scopes none serves only a `tcp` probe.
+        match e.declared.health_paths.first().cloned() {
+            Some(path) => self.probe(&e.declared.name, &path, Duration::from_secs(2)),
+            None => self.probe_tcp(&e.declared.name, Duration::from_secs(2)),
+        }
     }
 
     fn revoke(&self, grant_id: &[u8; 32]) -> Result<(), Refusal> {
@@ -2966,6 +3224,16 @@ pub mod agent {
         let mut handles = Vec::new();
         for e in &spec.endpoints {
             match e.class.direction() {
+                Direction::Egress if e.class == Class::Datagram => {
+                    let e = e.clone();
+                    match std::thread::Builder::new()
+                        .name("relay-agent-datagram".to_owned())
+                        .spawn(move || super::datagram::agent_flow(&e))
+                    {
+                        Ok(h) => handles.push(h),
+                        Err(_) => return 1,
+                    }
+                }
                 Direction::Egress => {
                     let e = e.clone();
                     match std::thread::Builder::new()
@@ -3205,6 +3473,12 @@ pub mod job {
     }
 }
 
+// ---- the datagram class --------------------------------------------------------
+
+#[path = "relay_datagram.rs"]
+mod datagram;
+pub use datagram::{job_datagram, FlowFrame};
+
 /// Every loopback address this module is willing to bind or connect to on the
 /// host side, for a reader checking that nothing else is reachable.
 pub fn loopback_only(a: &SocketAddr) -> bool {
@@ -3279,13 +3553,15 @@ mod tests {
             reason_of(&d.check().expect_err("outward ingress")),
             Some(CLASS_FLOW_MISMATCH)
         );
-        // A health endpoint scopes paths, and only a health endpoint does.
+        // A health endpoint scopes paths, and only a health endpoint does. It
+        // may scope none: it then serves only a `tcp` probe, and an `http`
+        // probe on it is refused by name at probe time
+        // (`an_http_probe_needs_a_scoped_path_and_an_endpoint_with_none_refuses_it`).
         let mut d = declared("probe", Class::Health, 0);
         d.health_paths.clear();
-        assert_eq!(
-            reason_of(&d.check().expect_err("no scoped path")),
-            Some(HEALTH_PATH_NOT_SCOPED)
-        );
+        d.check()
+            .expect("a health endpoint with no path serves a tcp probe");
+        assert!(Declarations::load(vec![d]).is_ok());
         let mut d = declared("probe", Class::Health, 0);
         d.health_paths = vec!["/ok?x=1".to_owned()];
         assert_eq!(
@@ -4246,5 +4522,199 @@ mod tests {
             reason_of(&pairs.relay.destination(&d).expect_err("nothing")),
             Some(DNS_UNRESOLVED)
         );
+    }
+
+    // ---- readiness probes, by kind (`fastenv-daemon-tcp-probe-is-tcp`) -----
+
+    /// A relay with one health endpoint on job port `port` scoping `paths`,
+    /// and its agent serving the job's ends on threads of this process.
+    /// Nothing is unshared: the job port is a host loopback listener the test
+    /// holds, so this proves the probe protocol and no containment.
+    fn health_relay(port: u16, paths: &[&str], defeat: Defeat) -> Relay {
+        let mut d = declared("db-health", Class::Health, 0);
+        d.to = Target::JobPort { port };
+        d.slots = 4;
+        d.health_paths = paths.iter().map(|p| p.to_string()).collect();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let Pairs {
+            job_ends,
+            agent: spec,
+            relay,
+        } = Setup {
+            incarnation: "inc-health".to_owned(),
+            declarations: Arc::new(Declarations::load(vec![d]).expect("a valid table")),
+            granted: vec![],
+            health: true,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::new(FixedResolver::new()) as Arc<dyn Resolve>,
+            ledger: None,
+            defeat,
+        }
+        .open()
+        .expect("setup");
+        relay.start().expect("start");
+        // One agent row per job end, so the agent serves exactly the
+        // descriptors this process holds, wherever they were numbered.
+        let rows: Vec<AgentEndpoint> = spec
+            .endpoints
+            .iter()
+            .flat_map(|e| (0..e.slots).map(move |_| e.clone()))
+            .zip(job_ends)
+            .map(|(mut row, fd)| {
+                row.first_fd = fd.into_raw_fd();
+                row.slots = 1;
+                row
+            })
+            .collect();
+        std::thread::spawn(move || agent::run(&AgentSpec { endpoints: rows }));
+        relay
+    }
+
+    /// A job port that speaks TCP and never HTTP, the way Postgres waits for
+    /// its client to speak first. Every connection's received bytes are sent
+    /// on the channel once the client closes.
+    fn tcp_only_listener() -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    s.set_read_timeout(Some(Duration::from_secs(20))).ok();
+                    let mut got = Vec::new();
+                    let _ = io::Read::read_to_end(&mut s, &mut got);
+                    let _ = tx.send(got);
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn a_tcp_probe_is_a_connect_that_sends_nothing_and_needs_no_path() {
+        let (port, seen) = tcp_only_listener();
+        let relay = health_relay(port, &[], Defeat::None);
+        let r = relay
+            .probe_tcp("db-health", Duration::from_secs(5))
+            .expect("a tcp probe of a listening port");
+        assert!(r.ready, "{r:?}");
+        assert_eq!(r.path, "", "a tcp probe asks for no path");
+        assert_eq!(r.status, 0, "a tcp probe has no HTTP status");
+        assert!(r.status_line.contains(&port.to_string()), "{r:?}");
+        // The job saw a connection that carried no byte, and saw it close.
+        let got = seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job saw the probe's connection close");
+        assert!(got.is_empty(), "a tcp probe sent {got:?}");
+        let again = relay
+            .wait_ready_tcp("db-health", Duration::from_secs(10))
+            .expect("waiting on a listening port");
+        assert!(again.ready, "{again:?}");
+        relay.close();
+    }
+
+    #[test]
+    fn a_tcp_probe_of_a_closed_port_is_not_ready() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().unwrap().port()
+        };
+        let relay = health_relay(port, &[], Defeat::None);
+        let r = relay
+            .probe_tcp("db-health", Duration::from_secs(5))
+            .expect_err("nothing accepts on the job port");
+        assert_eq!(reason_of(&r), Some(DESTINATION_UNREACHABLE), "{r}");
+        // Waiting retries an unreachable port, and each retry spends one of
+        // the pairs made at setup, so the wait ends refused either way: never
+        // ready.
+        let waited = relay
+            .wait_ready_tcp("db-health", Duration::from_millis(300))
+            .expect_err("still nothing accepts");
+        assert!(
+            matches!(
+                reason_of(&waited),
+                Some(DESTINATION_UNREACHABLE) | Some(SLOTS_EXHAUSTED)
+            ),
+            "{waited}"
+        );
+        relay.close();
+    }
+
+    #[test]
+    fn an_http_probe_needs_a_scoped_path_and_an_endpoint_with_none_refuses_it() {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let _ = io::BufRead::read_line(
+                        &mut io::BufReader::new(s.try_clone().unwrap()),
+                        &mut line,
+                    );
+                    let body = if line.starts_with("GET /healthz ") {
+                        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                    } else {
+                        "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    let _ = io::Write::write_all(&mut s, body.as_bytes());
+                });
+            }
+        });
+        // An endpoint that scopes no path refuses every HTTP probe by name,
+        // the empty path included, and spends no pair on it.
+        let none = health_relay(port, &[], Defeat::None);
+        for path in ["/healthz", ""] {
+            let r = none
+                .probe("db-health", path, Duration::from_secs(5))
+                .expect_err("no path is scoped");
+            assert_eq!(reason_of(&r), Some(HEALTH_PATH_NOT_SCOPED), "{path:?}: {r}");
+        }
+        assert!(none.has_slot("db-health"));
+        none.close();
+        // An endpoint that scopes `/healthz` runs it as an HTTP GET there, and
+        // refuses any other path.
+        let scoped = health_relay(port, &["/healthz"], Defeat::None);
+        let ok = scoped
+            .wait_ready("db-health", "/healthz", Duration::from_secs(10))
+            .expect("the scoped path");
+        assert!(ok.ready, "{ok:?}");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.path, "/healthz");
+        let r = scoped
+            .probe("db-health", "/admin", Duration::from_secs(5))
+            .expect_err("an unscoped path");
+        assert_eq!(reason_of(&r), Some(HEALTH_PATH_NOT_SCOPED));
+        scoped.close();
+    }
+
+    /// Defeat run: serve a tcp probe as an HTTP GET again, the way the daemon
+    /// did before. The same TCP-only port that
+    /// `a_tcp_probe_is_a_connect_that_sends_nothing_and_needs_no_path` finds
+    /// ready is never ready, and the job is sent an HTTP request it never
+    /// asked for.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn defeat_run_a_tcp_probe_asked_for_http_never_finds_a_tcp_only_port_ready() {
+        let (port, seen) = tcp_only_listener();
+        let relay = health_relay(port, &[], Defeat::TcpProbeAsHttp);
+        let r = relay.probe_tcp("db-health", Duration::from_secs(1));
+        assert!(
+            !matches!(&r, Ok(v) if v.ready),
+            "the defeated probe found a port that never speaks HTTP ready: {r:?}"
+        );
+        let got = seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job saw the probe's connection close");
+        assert!(
+            got.starts_with(b"GET / HTTP/1.0"),
+            "the defeated probe sent {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        relay.close();
     }
 }

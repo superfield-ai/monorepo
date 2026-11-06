@@ -44,7 +44,7 @@ pub use middleware::{Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
 };
-pub use router::Router;
+pub use router::{RouteListing, Router};
 pub use server::{
     Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
     DEFAULT_LINGER_BYTES, DEFAULT_LINGER_TIMEOUT, DEFAULT_MAX_PENDING_HANDSHAKES,
@@ -96,6 +96,22 @@ pub struct Ctx {
     /// `Router::require` need their permission here.
     pub roles: Vec<String>,
     pub params: Vec<(String, String)>,
+}
+
+impl Ctx {
+    /// A context with no caller identity: no claims, no roles and no route parameters. Client callers that
+    /// build a `Ctx` for an outgoing request use this, so they compile with the `auth` feature on or off.
+    pub fn new(request_id: String, trace: TraceContext, peer: Option<SocketAddr>) -> Self {
+        Ctx {
+            request_id,
+            trace,
+            peer,
+            #[cfg(feature = "auth")]
+            claims: None,
+            roles: Vec::new(),
+            params: Vec::new(),
+        }
+    }
 }
 
 pub struct Request {

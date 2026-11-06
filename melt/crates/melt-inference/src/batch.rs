@@ -5,8 +5,8 @@
 //! it releases nothing: the reservation stays held so the cap stays conservative, and
 //! `InferenceClient::outstanding_reservations` lists it.
 //!
-//! A handle serializes to a small [`BatchRecord`]: the provider batch id, the micro-units reserved per item, and the
-//! submit time. The app stores it however it likes and, after a restart, gives it to
+//! A handle serializes to a small [`BatchRecord`]: the provider batch id, the micro-units reserved per item, the
+//! submit time and the distinct models. The app stores it however it likes and, after a restart, gives it to
 //! `InferenceClient::adopt_batch` to re-register the reservation. Melt does not store it: the ledger is memory only.
 
 use std::collections::BTreeMap;
@@ -26,6 +26,10 @@ pub struct BatchRecord {
     pub reserved_micros: BTreeMap<String, u64>,
     /// Seconds since the Unix epoch.
     pub submitted_at: u64,
+    /// The distinct models the items asked for, sorted, so an adopted batch's spans still name
+    /// `gen_ai.request.model`. Empty in a record stored before this field existed.
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 pub struct BatchHandle {
@@ -54,6 +58,11 @@ impl BatchHandle {
 
     pub fn is_empty(&self) -> bool {
         self.record.reserved_micros.is_empty()
+    }
+
+    /// The `gen_ai.request.model` value every span about this batch carries.
+    pub(crate) fn model_attr(&self) -> String {
+        crate::span::batch_model(&self.record.models)
     }
 }
 

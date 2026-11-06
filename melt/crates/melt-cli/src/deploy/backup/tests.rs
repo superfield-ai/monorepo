@@ -33,7 +33,8 @@ fn programs() -> &'static ServerPrograms {
 struct PgTools {
     snaps: PathBuf,
     host: String,
-    password: String,
+    /// The container cluster's login, from [`TestDb::client_env`].
+    client_env: Vec<(&'static str, String)>,
     /// Cut the dump short right after `pg_dump` wrote it: its header and table of contents still read back, and
     /// its data does not restore.
     corrupt: bool,
@@ -50,7 +51,7 @@ impl NativeTools for PgTools {
         let r = run_real_tool(
             &self.snaps,
             &self.host,
-            &self.password,
+            &self.client_env,
             &command,
             what,
             self.corrupt,
@@ -72,7 +73,7 @@ impl NativeTools for PgTools {
 fn run_real_tool(
     snaps: &std::path::Path,
     host: &str,
-    password: &str,
+    client_env: &[(&'static str, String)],
     command: &[String],
     what: &str,
     corrupt: bool,
@@ -91,7 +92,8 @@ fn run_real_tool(
         }
     }
     let mut cmd = Command::new(&command[0]);
-    cmd.args(&args).env("PGPASSWORD", password);
+    // The login comes from the container helper. `host` is the test cluster's container, never a host Postgres.
+    cmd.args(&args).envs(client_env.iter().map(|(k, v)| (k, v)));
     for (k, v) in &programs().env {
         cmd.env(k, v);
     }
@@ -165,7 +167,7 @@ impl Env {
         let bin = programs().bin_dir.display();
         let (port, db, keep) = (self.data.port(), &self.data.name, self.keep);
         format!(
-            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, port: {port}, user: postgres, database: {db}, password_secret: pg_pw, keep_backups: {keep}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, port: {port}, user: postgres, database: {db}, password_secret: pg_pw, keep_backups: {keep}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
         )
     }
 
@@ -173,7 +175,7 @@ impl Env {
         PgTools {
             snaps: self.snaps(),
             host: self.data.host().to_string(),
-            password: self.data.password().to_string(),
+            client_env: self.data.client_env(),
             corrupt,
             seen: Mutex::new(Vec::new()),
         }
@@ -268,6 +270,7 @@ fn fire_and_handle<T: NativeTools + Send + Sync>(
         attempt: c.attempt,
         max_attempts: c.max_attempts,
         token: c.token.clone(),
+        traceparent: c.traceparent.clone(),
     };
     q.start(&c.id, &c.token).unwrap();
     let outcome = handler.handle(&task);
@@ -688,7 +691,7 @@ fn native_provider(
     serve(&env.dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (p, snaps, log) = (provider.clone(), env.snaps(), Arc::clone(&seen));
-    let (host, password) = (env.data.host().to_string(), env.data.password().to_string());
+    let (host, client_env) = (env.data.host().to_string(), env.data.client_env());
     std::thread::spawn(move || {
         let mut ended: HashMap<String, usize> = HashMap::new();
         while !stop.load(Ordering::SeqCst) {
@@ -714,7 +717,7 @@ fn native_provider(
                 let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
                 assert_eq!(spec["network"]["egress"], json!(["db"]));
                 let program = cmd[0].rsplit('/').next().unwrap().to_string();
-                let r = run_real_tool(&snaps, &host, &password, &cmd, &program, false);
+                let r = run_real_tool(&snaps, &host, &client_env, &cmd, &program, false);
                 log.lock().unwrap().push(format!(
                     "{program}: {}",
                     if r.is_ok() { "ok" } else { "failed" }

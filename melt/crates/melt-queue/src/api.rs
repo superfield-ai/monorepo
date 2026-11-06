@@ -23,6 +23,11 @@
 //! counts the bytes against the declared length and hashes them. A lost claim, an overrun, or a length or SHA-256
 //! mismatch at the end resets the stream, so the worker's read fails.
 //!
+//! `worker.telemetry` (`crate::telemetry`) is how a database-free worker exports spans and logs. The handler refuses
+//! a body over the byte bound before it parses it, binds the caller as for every worker op, refuses a batch over the
+//! row bound or the caller's rows per second by name, validates every row, stamps the enrolled identity into each
+//! row's resource, and hands the rows to the app's [`TelemetrySink`].
+//!
 //! App ops ([`WorkerApiHandler::register_app_op`]) let an app serve its own buffered operations to a database-free
 //! worker. Melt binds the caller with the same `authorize_worker_call` as every built-in worker op, refuses an agent
 //! type the op does not allow, and runs the same live-claim proof as both payload directions, all before the app's
@@ -50,6 +55,7 @@ use crate::payload::{
     SinkError, StoredPayload, MAX_HEADER,
 };
 use crate::registry::{ActivityReport, Registration, ReportedState, WorkerState};
+use crate::telemetry::{RateLimiter, TelemetryLimits, TelemetrySink};
 use crate::{listen, valid_agent_type, Queue, QueueError};
 
 pub const OP_REGISTER: &str = "worker.register";
@@ -73,6 +79,13 @@ pub const OP_AUDIT: &str = "worker.audit";
 pub const OP_PAYLOAD: &str = "worker.payload";
 /// The streamed payload read, API server to worker (`crate::payload`). Its reply is streamed, never buffered.
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
+/// Spans and logs from a worker into the app's telemetry sink (`crate::telemetry`). Buffered and bounded.
+pub const OP_TELEMETRY: &str = "worker.telemetry";
+/// Controller calls that bind and unbind a scaled replica's certificate (`melt-deploy-scaled-worker-credentials`).
+/// The scheduler issues each replica incarnation a certificate and enrolls its fingerprint before the replica
+/// starts, and revokes it once that incarnation is stopped. See `docs/design/scheduler.md`, "Replica credentials".
+pub const OP_ENROLL: &str = "worker.enroll";
+pub const OP_REVOKE: &str = "worker.revoke";
 
 /// Every built-in op. An app op may not take one of these names.
 pub const BUILT_IN_OPS: &[&str] = &[
@@ -93,6 +106,9 @@ pub const BUILT_IN_OPS: &[&str] = &[
     OP_AUDIT,
     OP_PAYLOAD,
     OP_PAYLOAD_READ,
+    OP_TELEMETRY,
+    OP_ENROLL,
+    OP_REVOKE,
 ];
 
 /// Name prefixes kept for Melt's own ops, present and future. An app op may not start with one.
@@ -105,6 +121,16 @@ pub struct AppOpCall {
     pub binding: WorkerBinding,
     /// The task whose live claim the caller proved with `task_id` and `token`.
     pub task_id: String,
+    /// The proven task's `created_by`, read from its row in the same query as the claim proof
+    /// ([`Queue::live_claim_created_by`]), never from the request body. A task the handler enqueues on this task's
+    /// behalf passes it on with [`crate::NewTask::with_created_by`], so it names the same person (TQ-P-006).
+    pub created_by: Option<String>,
+    /// The caller's W3C trace context: the body's `traceparent` when it is a well-formed version 00 value, in
+    /// canonical form ([`crate::valid_traceparent`]), and `None` when it is absent or malformed. A malformed value is
+    /// dropped, never passed on. A worker's `QuicWorkerApi::raw_call` sends the span of the task its handler runs, so
+    /// a task the handler enqueues with [`crate::NewTask::with_traceparent`] joins the worker's trace. It is a
+    /// correlation hint the caller chose, never identity: authority comes only from `binding` and the claim proof.
+    pub traceparent: Option<String>,
     /// The whole JSON request body, as the worker sent it.
     pub body: Value,
 }
@@ -212,6 +238,15 @@ pub struct WorkerApiHandler {
     reconnect_snapshots: AtomicU64,
     payload: PayloadState,
     app_ops: RwLock<HashMap<String, AppOp>>,
+    telemetry: TelemetryState,
+}
+
+/// The `worker.telemetry` side of the handler.
+#[derive(Default)]
+struct TelemetryState {
+    sink: RwLock<Option<Arc<dyn TelemetrySink>>>,
+    limits: RwLock<TelemetryLimits>,
+    rate: RateLimiter,
 }
 
 /// The `worker.payload` side of the handler.
@@ -317,7 +352,36 @@ impl WorkerApiHandler {
             reconnect_snapshots: AtomicU64::new(0),
             payload: PayloadState::default(),
             app_ops: RwLock::new(HashMap::new()),
+            telemetry: TelemetryState::default(),
         }
+    }
+
+    /// Install the sink `worker.telemetry` writes into: normally `melt_telemetry::exporter::Exporter` over the
+    /// `episodes` store. Without one `worker.telemetry` is refused with `501 telemetry_unavailable`.
+    pub fn set_telemetry_sink(&self, sink: Arc<dyn TelemetrySink>) {
+        *self
+            .telemetry
+            .sink
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    /// Replace the `worker.telemetry` bounds. Call it before the server serves.
+    pub fn set_telemetry_limits(&self, limits: TelemetryLimits) {
+        *self
+            .telemetry
+            .limits
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = limits;
+    }
+
+    /// The `worker.telemetry` bounds in force.
+    pub fn telemetry_limits(&self) -> TelemetryLimits {
+        *self
+            .telemetry
+            .limits
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Install the app's payload sink. It first discards every uncommitted staged payload, such as one a crash
@@ -400,14 +464,49 @@ impl WorkerApiHandler {
         stop: Arc<AtomicBool>,
         clock: crate::schedules::SweepClock,
     ) -> Result<std::thread::JoinHandle<()>, QueueError> {
+        self.spawn_schedule_sweep_skipping_with_clock(
+            interval,
+            stop,
+            clock,
+            Arc::new(|_: &str| false),
+        )
+    }
+
+    /// [`WorkerApiHandler::spawn_schedule_sweep`] that skips the schedules of disabled people (TQ-P-006). Every
+    /// tick asks `is_disabled` about each due row's `created_by`; a disabled person's row makes no task, stays
+    /// due, and fires once on the first tick after the app reports them enabled again. See
+    /// [`crate::Queue::sweep_schedules_skipping`].
+    pub fn spawn_schedule_sweep_skipping(
+        &self,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+        is_disabled: crate::schedules::DisabledCheck,
+    ) -> Result<std::thread::JoinHandle<()>, QueueError> {
+        self.spawn_schedule_sweep_skipping_with_clock(
+            interval,
+            stop,
+            Arc::new(crate::schedules::wall_clock),
+            is_disabled,
+        )
+    }
+
+    /// [`WorkerApiHandler::spawn_schedule_sweep_skipping`] with the clock as an argument.
+    pub fn spawn_schedule_sweep_skipping_with_clock(
+        &self,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+        clock: crate::schedules::SweepClock,
+        is_disabled: crate::schedules::DisabledCheck,
+    ) -> Result<std::thread::JoinHandle<()>, QueueError> {
         crate::schedules::check_interval(interval)?;
         let queue = Arc::clone(&self.queue);
         Ok(std::thread::spawn(move || {
-            let _ = crate::schedules::run_sweep_loop_with_clock(
+            let _ = crate::schedules::run_sweep_loop_skipping_with_clock(
                 &queue,
                 interval,
                 &stop,
                 &*clock,
+                &*is_disabled,
                 |tick| {
                     if let Err(e) = tick {
                         eprintln!(
@@ -677,6 +776,12 @@ impl WorkerApiHandler {
     }
 
     pub fn handle(&self, peer: Peer, head: RequestHead, body: Vec<u8>) -> (u16, Vec<u8>) {
+        if head.op == OP_TELEMETRY {
+            if let Err(r) = crate::telemetry::check_body_bytes(body.len(), &self.telemetry_limits())
+            {
+                return self.reject(r.status, r.code, &r.message);
+            }
+        }
         let req: Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(_) => {
@@ -709,6 +814,9 @@ impl WorkerApiHandler {
             OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
             OP_FAIL => self.handle_fail(&peer, &scope, &req),
             OP_AUDIT => self.handle_audit(&peer, &scope, &req),
+            OP_TELEMETRY => self.handle_telemetry(&peer, &scope, &req),
+            OP_ENROLL => self.handle_enroll(&peer, &scope, &req),
+            OP_REVOKE => self.handle_revoke(&peer, &scope, &req),
             OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
                 400,
                 json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
@@ -786,12 +894,19 @@ impl WorkerApiHandler {
         }
         let task_id = str_field(&req, "task_id");
         let token = str_field(&req, "token");
-        if let Err(resp) = self.prove_payload_claim(&bound, &task_id, &token) {
-            return resp;
-        }
+        let created_by = match self.prove_claim_created_by(&bound, &task_id, &token) {
+            Ok(by) => by,
+            Err(resp) => return resp,
+        };
+        let traceparent = req
+            .get("traceparent")
+            .and_then(Value::as_str)
+            .and_then(crate::valid_traceparent);
         let (status, body) = handler(&AppOpCall {
             binding: bound,
             task_id,
+            created_by,
+            traceparent,
             body: req,
         });
         json_response(status, body)
@@ -972,6 +1087,7 @@ impl WorkerApiHandler {
                         "attempt": task.attempt,
                         "max_attempts": task.max_attempts,
                         "token": task.token,
+                        "traceparent": task.traceparent,
                     }
                 }),
             ),
@@ -1066,6 +1182,124 @@ impl WorkerApiHandler {
         match self.queue.idle_workers(&scope.agent_type, idle, stale) {
             Ok(ids) => json_response(200, json!({ "workers": ids })),
             Err(e) => map_queue_error(e),
+        }
+    }
+
+    /// The certificate fingerprint a controller names in `worker.enroll` or `worker.revoke`: 64 lowercase hex,
+    /// the shape `melt_quic::Identity::fingerprint` gives.
+    fn named_fingerprint(&self, req: &Value) -> Result<String, (u16, Vec<u8>)> {
+        let fp = str_field(req, "fingerprint");
+        if fp.len() == 64
+            && fp
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(fp)
+        } else {
+            Err(self.reject(
+                400,
+                "invalid_fingerprint",
+                "fingerprint must be 64 lowercase hex characters",
+            ))
+        }
+    }
+
+    /// `worker.enroll`: an enrolled controller of the target's tenant binds a fresh replica certificate to
+    /// `(tenant, agent_type, worker_id, incarnation)`. It is refused for a fingerprint already bound to a
+    /// controller or to another worker binding, and for a worker ID currently bound under another tenant or agent
+    /// type. Repeating the same enrollment is a no-op. A new incarnation under a worker ID supersedes the old one,
+    /// whose certificate is then refused as `stale_incarnation`.
+    fn handle_enroll(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if scope.worker_id.is_empty()
+            || scope.worker_id.len() > 128
+            || scope.incarnation.is_empty()
+            || scope.incarnation.len() > 128
+        {
+            return self.reject(
+                400,
+                "invalid_worker_scope",
+                "worker_id and incarnation are required",
+            );
+        }
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        let fp = match self.named_fingerprint(req) {
+            Ok(fp) => fp,
+            Err(resp) => return resp,
+        };
+        if self
+            .controllers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&fp)
+        {
+            return self.reject(
+                409,
+                "fingerprint_in_use",
+                "the certificate is enrolled as a controller",
+            );
+        }
+        if let Some(bound) = self
+            .workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&fp)
+        {
+            if bound != scope {
+                return self.reject(
+                    409,
+                    "fingerprint_in_use",
+                    "the certificate is enrolled for another worker binding",
+                );
+            }
+        }
+        if let Some(current) = self
+            .workers_by_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&scope.worker_id)
+        {
+            if current.tenant != scope.tenant || current.agent_type != scope.agent_type {
+                return self.reject(
+                    403,
+                    "worker_binding_mismatch",
+                    "the worker id is bound under another tenant or agent type",
+                );
+            }
+        }
+        self.enroll_worker(fp, scope.clone());
+        json_response(200, json!({ "enrolled": true }))
+    }
+
+    /// `worker.revoke`: an enrolled controller of the target's tenant removes a replica certificate's binding.
+    /// The fingerprint must be bound to exactly the named target, so a controller cannot revoke another tenant's
+    /// worker. A fingerprint bound to nothing is answered `revoked: false`, so a retry after a lost reply is safe.
+    fn handle_revoke(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        let fp = match self.named_fingerprint(req) {
+            Ok(fp) => fp,
+            Err(resp) => return resp,
+        };
+        let bound = self
+            .workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&fp)
+            .cloned();
+        match bound {
+            None => json_response(200, json!({ "revoked": false })),
+            Some(b) if &b != scope => self.reject(
+                403,
+                "worker_binding_mismatch",
+                "the certificate is not enrolled for this worker binding",
+            ),
+            Some(_) => {
+                self.revoke_worker_peer(&fp);
+                json_response(200, json!({ "revoked": true }))
+            }
         }
     }
 
@@ -1345,6 +1579,52 @@ impl WorkerApiHandler {
         }
     }
 
+    /// Serve one `worker.telemetry` batch. The body bound was checked in [`Self::handle`] before parsing. Then, in
+    /// order: the caller binding (`401`/`403`), no sink (`501 telemetry_unavailable`), the row bound
+    /// (`413 telemetry_batch_too_large`), a malformed or invalid row (`422 invalid_telemetry_row`), and the caller's
+    /// rows per second (`429 telemetry_rate_limited`). Only a batch that passes all of them reaches the sink, stamped
+    /// with the enrolled identity. The reply counts the rows the sink accepted and the rows it dropped (its queue full).
+    fn handle_telemetry(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, scope, !scope.incarnation.is_empty()) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let Some(sink) = self
+            .telemetry
+            .sink
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return json_response(
+                501,
+                json!({ "error": "telemetry_unavailable", "message": "this API server has no telemetry sink" }),
+            );
+        };
+        let limits = self.telemetry_limits();
+        let mut rows = match crate::telemetry::parse_batch(req, &limits) {
+            Ok(rows) => rows,
+            Err(r) => return self.reject(r.status, r.code, &r.message),
+        };
+        if let Err(r) = self
+            .telemetry
+            .rate
+            .take(&bound, rows.len(), &limits, Instant::now())
+        {
+            return self.reject(r.status, r.code, &r.message);
+        }
+        crate::telemetry::stamp(&mut rows, &bound);
+        let (mut accepted, mut dropped) = (0u64, 0u64);
+        for row in rows {
+            if sink.submit(row) {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        json_response(200, json!({ "accepted": accepted, "dropped": dropped }))
+    }
+
     fn handle_audit(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
         let require_inc = !scope.incarnation.is_empty();
         let bound = match self.authorize_worker_call(peer, scope, require_inc) {
@@ -1592,16 +1872,27 @@ impl WorkerApiHandler {
         task_id: &str,
         token: &str,
     ) -> Result<(), (u16, Vec<u8>)> {
+        self.prove_claim_created_by(bound, task_id, token)
+            .map(|_| ())
+    }
+
+    /// [`Self::prove_payload_claim`], returning the proven task's `created_by` from the same query.
+    fn prove_claim_created_by(
+        &self,
+        bound: &WorkerBinding,
+        task_id: &str,
+        token: &str,
+    ) -> Result<Option<String>, (u16, Vec<u8>)> {
         self.payload.claim_queries.fetch_add(1, Ordering::SeqCst);
-        match self.queue.payload_claim_live(
+        match self.queue.live_claim_created_by(
             task_id,
             token,
             &bound.agent_type,
             &bound.worker_id,
             &bound.incarnation,
         ) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(self.reject(
+            Ok(Some(created_by)) => Ok(created_by),
+            Ok(None) => Err(self.reject(
                 409,
                 "invalid_token",
                 "the claim token is not the live claim of this task",

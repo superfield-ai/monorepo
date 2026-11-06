@@ -6,8 +6,9 @@
 //! The operator writes one JSON file. Each integration is present only when the operator wrote it:
 //! `images` opens the authorized layer cache over the registry descriptor socket, `volumes` opens the
 //! operator's volume registry, `relay` loads the bounded TCP relay table (`relay::Declarations`): every
-//! endpoint a spec may name in `network.egress` or `network.ingress`, and every readiness endpoint. An absent section is an integration the server refuses as unsupported,
-//! never defaulted on. The file never names a secret and never widens the rootless policy: `host_binds`
+//! endpoint a spec may name in `network.egress` or `network.ingress`, and every readiness endpoint. A
+//! bad table is refused at load with the relay's own refusal name. An absent section is an integration
+//! the server refuses as unsupported, never defaulted on. The file never names a secret and never widens the rootless policy: `host_binds`
 //! must be read-only, and the launcher is the one binary the grant covers.
 //!
 //! What opens here is advisory until a grant-host run. Which callers may use the socket is the server's
@@ -300,7 +301,21 @@ pub fn open_server(
     launcher: Arc<dyn HoldLauncher>,
     probe: Box<dyn ProcessProbe + Send + Sync>,
 ) -> Result<Arc<Server>, OpenRefusal> {
-    let config = server_config(cfg, boot_id, placement)?;
+    open_server_tuned(cfg, boot_id, placement, launcher, probe, |_| {})
+}
+
+/// [`open_server`] with `tune` applied to the server configuration before it opens. Only a test
+/// harness tunes one (`throwaway::Hooks`): a served configuration is exactly the operator file's.
+pub fn open_server_tuned(
+    cfg: &OperatorConfig,
+    boot_id: &str,
+    placement: &CgroupPlacement,
+    launcher: Arc<dyn HoldLauncher>,
+    probe: Box<dyn ProcessProbe + Send + Sync>,
+    tune: impl FnOnce(&mut Config),
+) -> Result<Arc<Server>, OpenRefusal> {
+    let mut config = server_config(cfg, boot_id, placement)?;
+    tune(&mut config);
     std::fs::create_dir_all(cfg.workspace()).map_err(|e| OpenRefusal(format!("workspace: {e}")))?;
     std::fs::create_dir_all(cfg.state_dir.join("scratch"))
         .map_err(|e| OpenRefusal(format!("scratch: {e}")))?;
@@ -406,11 +421,65 @@ mod tests {
         .unwrap_err();
         assert!(e.0.contains("above zero"), "{e}");
     }
+
+    /// A relay table whose health endpoint scopes no path loads, and the
+    /// server the operator's config opens reports that endpoint with an empty
+    /// path list: it serves a `tcp` readiness probe only
+    /// (`fastenv-daemon-tcp-probe-is-tcp`).
+    #[test]
+    fn a_relay_table_with_a_health_endpoint_and_no_path_loads_and_is_served() {
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("fe-serve-tcp-")
+            .tempdir_in(&base)
+            .unwrap();
+        let state = tmp.path().join("state");
+        let c = OperatorConfig::parse(
+            &serde_json::json!({ "state_dir": state.display().to_string() }).to_string(),
+        )
+        .unwrap();
+        let host = crate::wire_server::fixture::Host::new(&tmp.path().join("host")).unwrap();
+        let p = CgroupPlacement {
+            root: host.cgroup_root().to_path_buf(),
+            reported: host.reported_root(),
+        };
+        let table = r#"[{
+            "name": "db-health",
+            "class": "health",
+            "protocol": "tcp",
+            "to": { "kind": "job_port", "port": 15433 },
+            "slots": 2,
+            "max_buffer_bytes": 4096,
+            "health_paths": []
+        }]"#;
+        let boot = crate::launcher::barrier::host_boot_id().unwrap();
+        let mut s = server_config(&c, &boot, &p).unwrap();
+        s.relay = Some(Arc::new(
+            crate::relay::Declarations::from_json(table).expect("an empty path list loads"),
+        ));
+        let job = tmp.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let launcher = Arc::new(crate::launcher::barrier::conformance::PlainHold {
+            dir: job,
+            defeat: None,
+        });
+        let server = Server::open(s, launcher, Box::new(host.probe())).expect("open");
+        assert_eq!(
+            server.capabilities().health_endpoints,
+            vec![crate::relay::HealthEndpoint {
+                name: "db-health".to_owned(),
+                port: 15433,
+                paths: vec![],
+            }]
+        );
+    }
+
     #[test]
     fn a_relay_table_is_loaded_whole_and_a_bad_one_is_refused_by_name() {
         let c = OperatorConfig::parse(
             r#"{"state_dir":"/s","relay":[
-                {"name":"db","class":"database","listen_port":5432,
+                {"name":"db","class":"database","listen_port":15433,
                  "to":{"kind":"addr","addr":"127.0.0.1","port":6000},"slots":4,"max_buffer_bytes":65536},
                 {"name":"hc","class":"health","to":{"kind":"job_port","port":8080},"slots":4,
                  "max_buffer_bytes":65536,"health_paths":["/healthz"]}]}"#,
@@ -432,6 +501,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("relay"), "{e}");
+        assert!(e.0.contains(crate::relay::CLASS_FLOW_MISMATCH), "{e}");
+        // An unknown field in an entry is refused too, so a typo never drops a bound.
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","relay":[{"name":"db","class":"database","listen_port":15433,
+                "to":{"kind":"addr","addr":"127.0.0.1","port":6000},"slots":4,"max_buffer_bytes":65536,
+                "max_bufer_bytes":1}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("max_bufer_bytes"), "{e}");
         // With no relay section the server carries no endpoint.
         let none = server_config(&OperatorConfig::parse(&base()).unwrap(), "boot", &p).unwrap();
         assert!(none.relay.is_none());

@@ -65,6 +65,8 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 `Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
 
+`Router::routes()` lists every route the router serves as a `RouteListing`: the method, the path template as written with one leading `/`, and the permission tag or `None`. The order is the order the routes were added, which is also the order the router tries them, so two calls give the same list. The listing is read-only. An app test walks it to check that every route outside a named exemption carries a `require` tag, with no route table kept beside the router. Tests in `src/router.rs` check a mix of tagged and untagged routes and check the listing against the router's own routes one for one. Defeat run, 5 November 2026: with the first route dropped from the listing, both tests fail.
+
 ## Refusal bodies
 
 Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:
@@ -136,7 +138,7 @@ Defeat runs, 4 November 2026: with the step that marks the grant used removed, `
 
 melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
 
-With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`.
+With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 
 ## Client
 

@@ -7,7 +7,7 @@
 //! Exit codes for the CLI: 0 passed or skipped by a valid receipt, 1 failed or rolled back, 2 blocked (the rollback also failed),
 //! 3 refused, 75 parked at a gate.
 
-use crate::catalog::{self, ControlStep};
+use crate::catalog::{self, ControlStep, RunbookKind};
 use crate::cmd::split_command;
 use crate::depends::{artifacts_present, hash_depends};
 use crate::model::{Env, Flow, Kind, Step};
@@ -153,6 +153,49 @@ impl<'a> Engine<'a> {
         record.is_live(now) && record.flow_hash == self.flow_hash()
     }
 
+    /// Whether this step's completion is bound to an approval: a run or check step of an operation. A person approves
+    /// an operation each time, so a completion counts only under the approval it ran under. Every other kind, and a
+    /// receipt, resumes by record alone (design: docs/design/runbooks.md, "Runbook kinds").
+    fn binds_approval(&self, step: &Step) -> bool {
+        RunbookKind::of_runbook(&self.flow.name) == RunbookKind::Operation
+            && matches!(kind_of(step), Some(Kind::Run | Kind::Check))
+    }
+
+    /// The approval in force for a step of an operation: the id on the live attestation of its environment's
+    /// `authorize-operation`. `None` when that gate has no live attestation. An attestation written before approvals
+    /// carried an id stands for itself by its time.
+    fn current_approval(&self, step: &Step, now: u64) -> Result<Option<String>, String> {
+        let Some(env) = step_env(step) else {
+            return Ok(None);
+        };
+        let gate = format!("{}:{}", env.name(), catalog::OPERATION_GATE);
+        let record = self
+            .store
+            .get(
+                RecordKind::Attestation,
+                &self.flow.name,
+                &self.digest,
+                &gate,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(record.filter(|r| self.record_live(r, now)).map(|r| {
+            r.approval
+                .unwrap_or_else(|| format!("legacy:{}", r.created_at))
+        }))
+    }
+
+    /// Whether a step's completion record still counts: live, and in an operation written under the approval in force.
+    fn completion_counts(&self, step: &Step, record: &Record, now: u64) -> Result<bool, String> {
+        if !self.record_live(record, now) {
+            return Ok(false);
+        }
+        if !self.binds_approval(step) {
+            return Ok(true);
+        }
+        let current = self.current_approval(step, now)?;
+        Ok(current.is_some() && record.approval == current)
+    }
+
     fn find(&self, id: &str) -> Option<&'a Step> {
         self.flow.steps.iter().find(|s| s.id == id)
     }
@@ -257,10 +300,15 @@ impl<'a> Engine<'a> {
         } else {
             RecordKind::Completion
         };
-        self.store
+        let record = self
+            .store
             .get(record_kind, &self.flow.name, &self.digest, &step.id)
-            .map(|r| r.is_some_and(|r| self.record_live(&r, now)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        match record {
+            None => Ok(false),
+            Some(r) if record_kind == RecordKind::Attestation => Ok(self.record_live(&r, now)),
+            Some(r) => self.completion_counts(step, &r, now),
+        }
     }
 
     fn preflight(&mut self, step: &'a Step) -> Result<Kind, Outcome> {
@@ -310,7 +358,29 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if let Some(path) = (self.process_env)("PATH") {
+        let path = (self.process_env)("PATH");
+        let mut limits = self.limits.clone();
+        if let Some(minutes) = step.timeout_minutes {
+            limits.timeout = Duration::from_secs(minutes.saturating_mul(60));
+        }
+        if step.on_host() {
+            // The command runs on the target host, over ssh, never here. The host and the identity come from this
+            // node's configuration, never from the runbook. A declared secret was checked above, so the step still
+            // needs a node that holds it, but it stays on this node: ssh would put it on a command line.
+            let ssh = SshTarget::from_config(&self.process_env)?;
+            let forwarded: Vec<(String, String)> = child_env
+                .into_iter()
+                .filter(|(k, _)| !secret_names(step).contains(k))
+                .collect();
+            let args = ssh.args(&forwarded, &words);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut env: Vec<(&str, &str)> = Vec::new();
+            if let Some(p) = path.as_deref() {
+                env.push(("PATH", p));
+            }
+            return spawn::run("ssh", &arg_refs, &env, b"", &limits).map_err(|e| e.to_string());
+        }
+        if let Some(path) = path {
             child_env.push(("PATH".into(), path));
         }
         let env_refs: Vec<(&str, &str)> = child_env
@@ -318,10 +388,6 @@ impl<'a> Engine<'a> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-        let mut limits = self.limits.clone();
-        if let Some(minutes) = step.timeout_minutes {
-            limits.timeout = Duration::from_secs(minutes.saturating_mul(60));
-        }
         spawn::run(&words[0], &args, &env_refs, b"", &limits).map_err(|e| e.to_string())
     }
 
@@ -366,6 +432,7 @@ impl<'a> Engine<'a> {
         &self,
         step: &Step,
         depends_hash: Option<String>,
+        approval: Option<String>,
     ) -> Result<(), StoreError> {
         let now = (self.clock)();
         let expires_at = step
@@ -385,6 +452,7 @@ impl<'a> Engine<'a> {
             node: self.node_name.clone(),
             who: None,
             detail: None,
+            approval,
         })
     }
 
@@ -470,7 +538,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if let Err(e) = self.write_completion(rb, None) {
+                if let Err(e) = self.write_completion(rb, None, None) {
                     return Outcome::Blocked(format!(
                         "rollback succeeded but could not be recorded: {e}"
                     ));
@@ -546,8 +614,31 @@ impl<'a> Engine<'a> {
             Ok(r) => r,
             Err(e) => return Outcome::Refused(e.to_string()),
         };
-        if kind == Kind::Run && existing.is_some_and(|r| self.record_live(&r, (self.clock)())) {
-            return Outcome::SkippedByReceipt;
+        // In an operation the completion is bound to the approval in force, so a resume under the same approval skips a
+        // finished run step, and a later approval runs it again.
+        let approval = if self.binds_approval(step) {
+            match self.current_approval(step, (self.clock)()) {
+                Ok(Some(a)) => Some(a),
+                Ok(None) => {
+                    return Outcome::Refused(format!(
+                        "{} has no live approval, so {} cannot start",
+                        catalog::OPERATION_GATE,
+                        step.id
+                    ))
+                }
+                Err(e) => return Outcome::Refused(e),
+            }
+        } else {
+            None
+        };
+        if kind == Kind::Run {
+            if let Some(r) = existing {
+                match self.completion_counts(step, &r, (self.clock)()) {
+                    Ok(true) => return Outcome::SkippedByReceipt,
+                    Ok(false) => {}
+                    Err(e) => return Outcome::Refused(e),
+                }
+            }
         }
         if kind == Kind::Check {
             if let Err(e) = self.store.remove(
@@ -615,7 +706,7 @@ impl<'a> Engine<'a> {
                             ));
                         }
                     }
-                    if let Err(e) = self.write_completion(step, depends.clone()) {
+                    if let Err(e) = self.write_completion(step, depends.clone(), approval.clone()) {
                         let message = format!(
                             "command succeeded but its completion could not be recorded: {e}"
                         );
@@ -696,7 +787,7 @@ impl<'a> Engine<'a> {
             &step.id,
         ) {
             Ok(Some(r)) if self.record_live(&r, (self.clock)()) => {
-                let _ = self.write_completion(step, None);
+                let _ = self.write_completion(step, None, None);
                 let _ = self.event(
                     "gate",
                     step,
@@ -779,12 +870,25 @@ impl<'a> Engine<'a> {
         if let Err(e) = self.needs_check(step) {
             return Outcome::Refused(e);
         }
+        // Each approval of an operation gets a fresh id, so the run steps it authorizes are bound to it and run again under
+        // the next one. Every other gate carries none and keeps resuming by record.
+        let approval = if RunbookKind::of_runbook(&self.flow.name) == RunbookKind::Operation
+            && catalog_name(&step.id) == Some(catalog::OPERATION_GATE)
+        {
+            match melt_cred::policy::random_password() {
+                Ok(id) => Some(id),
+                Err(e) => return Outcome::Refused(format!("could not make an approval id: {e}")),
+            }
+        } else {
+            None
+        };
         let ev = json!({
             "ts": (self.clock)(), "event": "attest", "runbook": self.flow.name, "digest": self.digest, "step": step.id,
             "env": step_env(step).map(Env::name), "node": self.node_name, "operator": self.operator,
             "detail": format!("{}: {}", by.id, detail), "outcome": "attested", "duration_ms": null,
             "approval_id": approval_id,
             "approver": by.id,
+            "operation_approval": approval,
         });
         if self.sink.emit(&ev).is_err() {
             return Outcome::Refused("the event log could not be written".into());
@@ -802,6 +906,7 @@ impl<'a> Engine<'a> {
             node: self.node_name.clone(),
             who: Some(by.id.clone()),
             detail: Some(detail.to_string()),
+            approval,
         };
         match self.store.put(&rec) {
             Ok(()) => {
@@ -813,6 +918,114 @@ impl<'a> Engine<'a> {
             Err(e) => Outcome::Refused(e.to_string()),
         }
     }
+}
+
+/// The name part of a step id `<env>:<name>`.
+fn catalog_name(id: &str) -> Option<&str> {
+    id.split_once(':').map(|(_, name)| name)
+}
+
+fn secret_names(step: &Step) -> Vec<String> {
+    step.secrets
+        .iter()
+        .map(|s| s.to_uppercase().replace('-', "_"))
+        .collect()
+}
+
+/// The configuration a node reads to reach its environment's host: `MELT_RUNBOOK_SSH_HOST` (`host` or `user@host`)
+/// and `MELT_RUNBOOK_SSH_IDENTITY` (an absolute path to the private key) are required. `MELT_RUNBOOK_SSH_PORT` and
+/// `MELT_RUNBOOK_SSH_KNOWN_HOSTS` (an absolute path, checked strictly) are optional. A runbook cannot set any of them:
+/// validate refuses an unknown `MELT_` key in a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    pub host: String,
+    pub identity: String,
+    pub port: Option<u16>,
+    pub known_hosts: Option<String>,
+}
+
+pub const SSH_HOST: &str = "MELT_RUNBOOK_SSH_HOST";
+pub const SSH_IDENTITY: &str = "MELT_RUNBOOK_SSH_IDENTITY";
+pub const SSH_PORT: &str = "MELT_RUNBOOK_SSH_PORT";
+pub const SSH_KNOWN_HOSTS: &str = "MELT_RUNBOOK_SSH_KNOWN_HOSTS";
+
+impl SshTarget {
+    pub fn from_config(read: &dyn Fn(&str) -> Option<String>) -> Result<SshTarget, String> {
+        let (Some(host), Some(identity)) = (read(SSH_HOST), read(SSH_IDENTITY)) else {
+            return Err(format!(
+                "a host step needs {SSH_HOST} and {SSH_IDENTITY} in this node's configuration"
+            ));
+        };
+        // A leading dash would be read as an ssh option. Whitespace or a control byte is never part of a host name.
+        if host.is_empty()
+            || host.starts_with('-')
+            || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("{SSH_HOST} is not a host name"));
+        }
+        if !identity.starts_with('/') {
+            return Err(format!("{SSH_IDENTITY} must be an absolute path"));
+        }
+        let port = match read(SSH_PORT) {
+            None => None,
+            Some(p) => match p.parse::<u16>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => return Err(format!("{SSH_PORT} must be a port from 1 to 65535")),
+            },
+        };
+        let known_hosts = read(SSH_KNOWN_HOSTS);
+        if known_hosts.as_deref().is_some_and(|k| !k.starts_with('/')) {
+            return Err(format!("{SSH_KNOWN_HOSTS} must be an absolute path"));
+        }
+        Ok(SshTarget {
+            host,
+            identity,
+            port,
+            known_hosts,
+        })
+    }
+
+    /// The arguments to `ssh`: no prompts, only the configured identity, then the host and one remote command. The
+    /// remote command sets the step's variables with `env` and runs the step's words, each quoted for the remote shell
+    /// so it is read back as exactly one word.
+    pub fn args(&self, vars: &[(String, String)], words: &[String]) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-i",
+            &self.identity,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if let Some(port) = self.port {
+            args.extend(["-p".to_string(), port.to_string()]);
+        }
+        if let Some(kh) = &self.known_hosts {
+            args.extend([
+                "-o".to_string(),
+                format!("UserKnownHostsFile={kh}"),
+                "-o".to_string(),
+                "StrictHostKeyChecking=yes".to_string(),
+            ]);
+        }
+        let mut remote: Vec<String> = Vec::new();
+        if !vars.is_empty() {
+            remote.push("env".into());
+            remote.extend(vars.iter().map(|(k, v)| quote(&format!("{k}={v}"))));
+        }
+        remote.extend(words.iter().map(|w| quote(w)));
+        args.extend(["--".to_string(), self.host.clone(), remote.join(" ")]);
+        args
+    }
+}
+
+/// One word for a POSIX shell: inside single quotes nothing is special, and a single quote is closed, escaped, and
+/// reopened.
+fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 /// Where a repo checkout lives. A convenience for building the `roots` map.

@@ -22,8 +22,21 @@
 //! - A handler that needs a stored file, such as a document to evaluate, reads it from the API server with
 //!   [`PayloadOut::read_payload`]: one streamed `worker.payload_read` under the task's live claim. The bytes are
 //!   trustworthy only when the call returns `Ok`.
+//! - Each task runs under one span, `worker.task`, exported through the API server (`worker.telemetry`) when the
+//!   task is done. Its parent is the span that enqueued the task, from [`Task::traceparent`], so the worker joins
+//!   the trace of the request or schedule that caused it. A task with no traceparent, or a malformed one, starts a
+//!   new trace. An export failure never changes the task's outcome (docs/design/telemetry.md, "Workers").
+//! - While a handler runs, its thread's [`current_trace`] is the task's span, so an app op the handler calls with
+//!   [`crate::QuicWorkerApi::raw_call`] carries it and a task the app op enqueues stays in the same trace
+//!   (docs/design/scheduler.md, "App ops"). A trace context is never identity.
+//! - A handler also gets the task span explicitly, with [`PayloadOut::trace`], and a [`crate::TaskTelemetry`] with
+//!   [`PayloadOut::telemetry`]. Both reach threads the handler spawns. Spans it opens there are children of the task
+//!   span, and they and its logs go out in the task's `worker.telemetry` batch (feature
+//!   melt-worker-handler-sees-task-span).
 
 use crate::config::{PayloadRetry, WorkerConfig};
+use crate::telemetry::{unix_nanos, TaskTelemetry, TelemetryBatch, WorkerSpan};
+use melt_quic::TraceContext;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -47,6 +60,9 @@ pub struct Task {
     /// Proof of the claim. Sent back with every report. It fences queue state only. Never send it to a
     /// destination: it changes every claim and carries no order.
     pub token: String,
+    /// The W3C `traceparent` of the span that enqueued the task, from the claim reply. The worker's task span is
+    /// its child. None when the enqueuer gave none. A malformed value is never trusted: see [`Task::trace_parent`].
+    pub traceparent: Option<String>,
 }
 
 impl Task {
@@ -55,6 +71,12 @@ impl Task {
     /// This does not stop the old handler from running. It only lets the destination refuse its write.
     pub fn fence(&self) -> u64 {
         u64::from(self.attempt)
+    }
+
+    /// The enqueuer's span, parsed from [`Task::traceparent`]. None when there is none or it is malformed, and the
+    /// task span then starts a new trace.
+    pub fn trace_parent(&self) -> Option<TraceContext> {
+        self.traceparent.as_deref().and_then(TraceContext::parse)
     }
 }
 
@@ -255,15 +277,27 @@ pub trait Api: Send + Sync {
     ) -> Result<PayloadRead, ApiError> {
         Err(ApiError::Unsupported("payload read".into()))
     }
+
+    /// Export one batch of spans and logs to the API server (`worker.telemetry`), which stamps this worker's
+    /// enrolled identity into each row and writes them to the app's telemetry store. Never resent here: a resend
+    /// after a lost reply could store the rows twice. Over the bound is `Rejected`
+    /// (`telemetry_batch_too_large`), and over the rate is `Transient` (`telemetry_rate_limited`).
+    fn export_telemetry(
+        &self,
+        _batch: &crate::telemetry::TelemetryBatch,
+    ) -> Result<crate::telemetry::TelemetryReceipt, ApiError> {
+        Err(ApiError::Unsupported("telemetry export".into()))
+    }
 }
 
-/// A running handler's way to hand a large result to the API server. It holds the task's claim token, so the
-/// handler never sees it.
+/// A running handler's view of its task run: a way to hand a large result to the API server, the task span, and
+/// the task's telemetry batch. It holds the task's claim token, so the handler never sees it.
 pub struct PayloadOut<'a> {
     api: &'a dyn Api,
     task: &'a Task,
     cancel: &'a Cancel,
     retry: PayloadRetry,
+    telemetry: TaskTelemetry,
 }
 
 impl<'a> PayloadOut<'a> {
@@ -273,12 +307,34 @@ impl<'a> PayloadOut<'a> {
         cancel: &'a Cancel,
         retry: PayloadRetry,
     ) -> PayloadOut<'a> {
+        // Outside the worker's run there is no task batch: the trace is the thread's current one, or a new root,
+        // and nothing exports what the buffer collects unless the caller sets one with `with_telemetry`.
+        let trace = current_trace().unwrap_or_else(TraceContext::new_root);
         PayloadOut {
             api,
             task,
             cancel,
             retry,
+            telemetry: TaskTelemetry::new(trace),
         }
+    }
+
+    /// The same view with `telemetry` as the task's batch. The worker sets the one it exports.
+    pub fn with_telemetry(mut self, telemetry: TaskTelemetry) -> PayloadOut<'a> {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// The task span's context: the `worker.task` span this handler runs under. Unlike [`current_trace`] it can be
+    /// handed to any thread. Use it as the parent of a call made for the task, such as a model call.
+    pub fn trace(&self) -> &TraceContext {
+        self.telemetry.trace()
+    }
+
+    /// The task's telemetry batch. Spans opened on it are children of the task span. They and its logs are sent
+    /// with the task span when the task is done. Clone it to use it from another thread.
+    pub fn telemetry(&self) -> &TaskTelemetry {
+        &self.telemetry
     }
 
     /// Stream everything `reader` holds to the API server as this task's payload `meta.name`. The reader is read
@@ -430,8 +486,9 @@ pub trait Handler: Send + Sync {
         self.handle(task)
     }
 
-    /// Run with a cancellation context and a way to hand large results to the API server. The default ignores
-    /// `out`, so existing handlers keep working.
+    /// Run with a cancellation context and a way to hand large results to the API server. `out` also carries the
+    /// task span ([`PayloadOut::trace`]) and the task's telemetry batch ([`PayloadOut::telemetry`]). The default
+    /// ignores `out`, so existing handlers keep working. A handler that wants the task span overrides this method.
     fn handle_with_output(&self, task: &Task, cancel: &Cancel, _out: &PayloadOut<'_>) -> Outcome {
         self.handle_cancellable(task, cancel)
     }
@@ -564,6 +621,7 @@ pub struct Worker<A: Api + 'static, H: Handler + 'static> {
     api: Arc<A>,
     handler: Arc<H>,
     payload_retry: PayloadRetry,
+    defeat_handler_trace: bool,
 }
 
 impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
@@ -573,7 +631,15 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
             api,
             handler,
             payload_retry: PayloadRetry::default(),
+            defeat_handler_trace: false,
         }
+    }
+
+    /// Defeat runs only: hand the handler the enqueuer's context instead of the task span, as a handler had before
+    /// feature melt-worker-handler-sees-task-span, so a test can show its parent assertion fails without the change.
+    pub fn defeat_handler_trace_for_test(mut self) -> Worker<A, H> {
+        self.defeat_handler_trace = true;
+        self
     }
 
     /// How handlers' `put_payload` retries a transient failure (default [`PayloadRetry::default`]).
@@ -710,11 +776,12 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         active.clone(),
                         self.payload_retry,
                     );
+                    let defeat = self.defeat_handler_trace;
                     std::thread::spawn(move || {
                         // Dropped last: the claim stays in the activity report until the permit is back.
                         let _permit = permit;
                         let _tracked = Tracked(active, task.id.clone());
-                        let result = process(&*api, &*handler, &cfg, retry, &task, &held);
+                        let result = process(&*api, &*handler, &cfg, retry, &task, &held, defeat);
                         let mut r = report.lock().unwrap_or_else(|p| p.into_inner());
                         if held.cancel.is_requested() {
                             r.cancelled += 1;
@@ -1020,6 +1087,53 @@ enum Processed {
     Abandoned,
 }
 
+impl Processed {
+    /// The `melt.task.outcome` attribute of the task span.
+    fn label(&self) -> &'static str {
+        match self {
+            Processed::Completed => "completed",
+            Processed::Retried => "retried",
+            Processed::Dead => "dead",
+            Processed::Panicked(_) => "panicked",
+            Processed::LostClaim => "lost_claim",
+            Processed::Abandoned => "abandoned",
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_TRACE: std::cell::RefCell<Option<TraceContext>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The span of the task this thread is running a handler for, or `None` outside a handler. It is set on the
+/// handler's own thread only: a thread the handler spawns does not inherit it.
+pub fn current_trace() -> Option<TraceContext> {
+    CURRENT_TRACE.with(|c| c.borrow().clone())
+}
+
+/// Sets [`current_trace`] for its lifetime and puts the previous value back when dropped.
+struct TraceScope(Option<TraceContext>);
+
+impl TraceScope {
+    fn enter(trace: TraceContext) -> TraceScope {
+        TraceScope(CURRENT_TRACE.with(|c| c.borrow_mut().replace(trace)))
+    }
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CURRENT_TRACE.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// The span name of one task run. Its job type is an attribute, so the name stays low in cardinality.
+pub const TASK_SPAN_NAME: &str = "worker.task";
+
+/// Run one task under its span, then export the span through the API server. The span is a child of the
+/// enqueuer's span when the task carries a well-formed traceparent, and a new trace otherwise. The handler's own
+/// spans and logs go in the same batch, after the task span. `defeat` hands the handler the enqueuer's context
+/// instead of the task span (defeat runs only).
 fn process<A: Api, H: Handler>(
     api: &A,
     handler: &H,
@@ -1027,6 +1141,77 @@ fn process<A: Api, H: Handler>(
     retry: PayloadRetry,
     task: &Task,
     held: &Held,
+    defeat: bool,
+) -> Processed {
+    let parent = task.trace_parent();
+    let span = parent
+        .as_ref()
+        .map(TraceContext::child)
+        .unwrap_or_else(TraceContext::new_root);
+    let handed = match (&parent, defeat) {
+        (Some(p), true) => p.clone(),
+        _ => span.clone(),
+    };
+    let telemetry = TaskTelemetry::new(handed);
+    let start = unix_nanos();
+    let result = {
+        let _scope = TraceScope::enter(span.clone());
+        run_task(api, handler, cfg, retry, task, held, &telemetry)
+    };
+    let end = unix_nanos().max(start);
+    let ok = matches!(result, Processed::Completed);
+    let added = telemetry.close();
+    let mut attributes = serde_json::json!({
+        "melt.task.id": task.id,
+        "melt.task.job_type": task.job_type,
+        "melt.task.attempt": task.attempt,
+        "melt.task.outcome": result.label(),
+    });
+    if added.dropped > 0 {
+        attributes["melt.task.telemetry_dropped"] = added.dropped.into();
+    }
+    let task_span = WorkerSpan {
+        trace_id: span.trace_id,
+        span_id: span.span_id,
+        parent_span_id: parent.map(|p| p.span_id),
+        name: TASK_SPAN_NAME.into(),
+        // Consumer: the task came off a queue.
+        kind: 5,
+        start_unix_nano: start,
+        end_unix_nano: end,
+        status_code: if ok { 1 } else { 2 },
+        status_message: (!ok).then(|| result.label().to_string()),
+        attributes,
+        resource: serde_json::json!({ "service.name": "melt-worker" }),
+        events: Value::Array(Vec::new()),
+    };
+    let mut spans = Vec::with_capacity(1 + added.batch.spans.len());
+    spans.push(task_span.clone());
+    spans.extend(added.batch.spans);
+    let batch = TelemetryBatch {
+        spans,
+        logs: added.batch.logs,
+    };
+    // Telemetry is best effort: an API server with no sink, a refusal or a lost connection drops the span and
+    // leaves the task's outcome as it is. When a batch with handler rows is refused, the task span is sent once on
+    // its own, so the handler's rows never cost the trace its task span.
+    if api.export_telemetry(&batch).is_err() && batch.rows() > 1 {
+        let _ = api.export_telemetry(&TelemetryBatch {
+            spans: vec![task_span],
+            logs: Vec::new(),
+        });
+    }
+    result
+}
+
+fn run_task<A: Api, H: Handler>(
+    api: &A,
+    handler: &H,
+    cfg: &WorkerConfig,
+    retry: PayloadRetry,
+    task: &Task,
+    held: &Held,
+    telemetry: &TaskTelemetry,
 ) -> Processed {
     let cancel = &held.cancel;
     if api.start(&task.id, &task.token).is_err() {
@@ -1055,7 +1240,7 @@ fn process<A: Api, H: Handler>(
                 }
             }
         });
-        let out = PayloadOut::new(api, task, cancel, retry);
+        let out = PayloadOut::new(api, task, cancel, retry).with_telemetry(telemetry.clone());
         let r = catch_unwind(AssertUnwindSafe(|| {
             handler.handle_with_output(task, cancel, &out)
         }));
@@ -1226,6 +1411,7 @@ mod tests {
             attempt: 1,
             max_attempts: 2,
             token: "token".into(),
+            traceparent: None,
         };
         let handler = |_: &Task| {
             std::thread::sleep(Duration::from_millis(2300));
@@ -1238,7 +1424,8 @@ mod tests {
                 &cfg,
                 PayloadRetry::default(),
                 &task,
-                &Held::default()
+                &Held::default(),
+                false
             ),
             Processed::Completed
         ));

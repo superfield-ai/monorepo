@@ -56,5 +56,5 @@ pub use pdf::{extract_text as extract_pdf_text, PdfError, PdfLimits};
 pub use provider::{Auth, BatchStatus, Capabilities, Decoded, ItemOutcome, Provider, WireRequest};
 pub use reference::ReferenceProvider;
 pub use request::{InferenceRequest, RequestMode, RequestSpec};
-pub use span::{LogSink, SpanSink};
+pub use span::{parent_from_traceparent, LogSink, SpanSink};
 pub use stop::StopReason;

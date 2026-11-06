@@ -420,6 +420,71 @@ fn exposure_env(change: &dyn Fn(&mut ServiceSpec)) -> Envelope {
     env
 }
 
+/// A relay provider whose one health endpoint, `postgres` on 5432, scopes no
+/// path at all.
+fn caps_with_unscoped_health() -> Capabilities {
+    let mut c = caps();
+    c.health_endpoints = vec![fastenv::relay::HealthEndpoint {
+        name: "postgres".into(),
+        port: 5432,
+        paths: vec![],
+    }];
+    c
+}
+
+/// A TCP probe names no path, so it is admitted against a declared health
+/// endpoint that scopes none (`fastenv-tcp-probe-needs-no-path-scope`).
+#[test]
+fn a_tcp_probe_is_admitted_against_a_health_endpoint_with_no_path_scope() {
+    let c = caps_with_unscoped_health();
+    let tcp = exposure_env(&|s| s.readiness = Some(ReadinessProbe::Tcp { port: 5432 }));
+    assert_eq!(c.admit(&tcp), Ok(()));
+    // The port is still the admission: a TCP probe on an undeclared port is
+    // refused whatever the endpoint scopes.
+    let r = c
+        .admit(&exposure_env(&|s| {
+            s.readiness = Some(ReadinessProbe::Tcp { port: 5433 })
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (r.field.as_str(), r.missing_capability.as_deref()),
+        ("readiness", Some("health:5433"))
+    );
+}
+
+/// An HTTP probe asks for a path, so it still needs that path scoped, even the
+/// empty one, on an endpoint that scopes none and on one that scopes others.
+#[test]
+fn an_http_probe_still_needs_its_path_scoped() {
+    for path in ["", "/"] {
+        let r = caps_with_unscoped_health()
+            .admit(&exposure_env(&|s| {
+                s.readiness = Some(ReadinessProbe::Http {
+                    port: 5432,
+                    path: path.into(),
+                })
+            }))
+            .unwrap_err();
+        assert_eq!(
+            (r.field.as_str(), r.missing_capability.as_deref()),
+            ("readiness", Some("health:health-path-not-scoped")),
+            "{path:?}"
+        );
+    }
+    let r = caps()
+        .admit(&exposure_env(&|s| {
+            s.readiness = Some(ReadinessProbe::Http {
+                port: 8080,
+                path: "/metrics".into(),
+            })
+        }))
+        .unwrap_err();
+    assert_eq!(
+        r.missing_capability.as_deref(),
+        Some("health:health-path-not-scoped")
+    );
+}
+
 /// `network.ingress` and `readiness` are admitted in the vocabulary the
 /// provider declared, and in no other. The three models are kept apart: an
 /// absent declaration never becomes a silent allow, and a provider that owns

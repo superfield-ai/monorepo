@@ -128,6 +128,10 @@ pub struct NativeFields {
     /// it ran to exit 0. The native replacement for `skip_if_exists`, which reads a host path
     /// (`docs/design/deploy.md`, "Native replacements").
     pub run_once: bool,
+    /// `limits.disk_mb`: the workload's writable disk bound in MiB, sent as `limits.disk_bytes`. The native
+    /// provider admits no workload without one, so a native workload that omits it is refused at plan time
+    /// (`docs/design/deploy.md`, "Native resource bounds"). The legacy launcher bounds no disk and refuses it.
+    pub disk_mb: Option<u64>,
 }
 
 impl NativeFields {
@@ -140,6 +144,7 @@ impl NativeFields {
             || self.scale.is_some()
             || self.drain_grace_secs.is_some()
             || self.run_once
+            || self.disk_mb.is_some()
     }
 }
 
@@ -167,6 +172,11 @@ pub struct QueueApiConn {
     pub ca_file: PathBuf,
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
+    /// The certificate authority the API server trusts for client certificates, and its key. The scheduler signs
+    /// one certificate per replica incarnation with it (feature `melt-deploy-scaled-worker-credentials`,
+    /// `docs/design/deploy.md`, "Replica credentials"). The key stays with the scheduler. No replica sees it.
+    pub worker_ca_file: PathBuf,
+    pub worker_ca_key_file: PathBuf,
 }
 
 /// Where the native provider's service listens, and who this client is.
@@ -524,13 +534,20 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
     }
     let read_only_root = f.flag("read_only_root")?.unwrap_or(true);
-    let (mut memory_mb, mut pids, mut cpu_millis) = (None, None, None);
+    let (mut memory_mb, mut pids, mut cpu_millis, mut disk_mb) = (None, None, None, None);
     if let Some(l) = f.get("limits") {
         let mut lf = Fields::new(&format!("{what} limits"), l)?;
         memory_mb = lf.number("memory_mb")?;
         pids = lf.number("pids")?;
         cpu_millis = lf.number("cpu_millis")?;
+        disk_mb = lf.number("disk_mb")?;
         lf.done()?;
+    }
+    // A zero bound is no bound: the native provider refuses it as unbounded, and a zero cpu quota starves.
+    for (key, v) in [("cpu_millis", cpu_millis), ("disk_mb", disk_mb)] {
+        if v == Some(0) {
+            return Err(format!("{what}: limits.{key} must be at least 1"));
+        }
     }
     let health = match f.get("health") {
         None => None,
@@ -615,6 +632,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     }
     let mut native = NativeFields {
         profile: f.string("profile")?,
+        disk_mb,
         ..NativeFields::default()
     };
     if let Some(c) = f.get("credentials") {
@@ -773,13 +791,21 @@ fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
         ca_file: PathBuf::from(qf.required("ca_file")?),
         cert_file: PathBuf::from(qf.required("cert_file")?),
         key_file: PathBuf::from(qf.required("key_file")?),
+        worker_ca_file: PathBuf::from(qf.required("worker_ca_file")?),
+        worker_ca_key_file: PathBuf::from(qf.required("worker_ca_key_file")?),
     };
     qf.done()?;
-    if ![&c.ca_file, &c.cert_file, &c.key_file]
-        .iter()
-        .all(|p| p.is_absolute())
+    if ![
+        &c.ca_file,
+        &c.cert_file,
+        &c.key_file,
+        &c.worker_ca_file,
+        &c.worker_ca_key_file,
+    ]
+    .iter()
+    .all(|p| p.is_absolute())
     {
-        return Err("queue_api: ca_file, cert_file and key_file must be absolute paths".into());
+        return Err("queue_api: ca_file, cert_file, key_file, worker_ca_file and worker_ca_key_file must be absolute paths".into());
     }
     Ok(c)
 }
@@ -1049,6 +1075,17 @@ impl Spec {
                     return Err(format!("service {}: drain_grace needs provider: fastenv and tier: grant. The legacy launcher has no worker scaling", w.name));
                 }
             }
+            // Name the disk bound itself: the legacy launcher bounds no disk, so it would be silently ignored.
+            if let Some(w) = jobs
+                .iter()
+                .chain(&services)
+                .find(|w| w.native.disk_mb.is_some())
+            {
+                return Err(format!(
+                    "{}: limits.disk_mb needs provider: fastenv. The legacy launcher bounds no disk",
+                    w.name
+                ));
+            }
             if let Some(w) = services.iter().find(|w| w.native.is_set()) {
                 return Err(format!(
                     "service {}: profile, credentials, egress, ingress and rollback need provider: fastenv",
@@ -1080,7 +1117,7 @@ impl Spec {
         }
         let scaled = services.iter().any(|w| w.native.scale.is_some());
         if scaled && queue_api.is_none() {
-            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file), where the scheduler reads the queue".into());
+            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file, worker_ca_file, worker_ca_key_file), where the scheduler reads the queue".into());
         }
         if !scaled && queue_api.is_some() {
             return Err("deploy spec: a queue_api section needs a service with scale".into());
@@ -1586,44 +1623,67 @@ impl Workload {
     }
 
     /// A hash of everything that decides how the service runs. The secrets count by content.
+    /// The SHA-256 of the service's deploy-relevant fields as one JSON object. The keys are written in the order
+    /// below, key by key: the recorded fingerprints were taken in that order, and `serde_json::Map` keeps an order
+    /// only when some crate in the build turns on `preserve_order`, which no Melt crate does
+    /// (`scripts/check-melt-preserve-order.sh`).
     fn fingerprint(&self, secret_hashes: &BTreeMap<String, String>) -> String {
         let probe = self.health.as_ref().map(|h| {
-            json!({
-                "probe": match &h.probe {
-                    Probe::Http { port, path } => json!({"http": [port, path]}),
-                    Probe::Tcp { port } => json!({"tcp": port}),
-                    Probe::Postgres { port, user, database, password_file, .. } => json!({"pg": [port, user, database, password_file]}),
-                },
-                "timeout_ms": h.timeout_ms,
-                "interval_ms": h.interval_ms,
-                "deadline_secs": h.deadline_secs,
-            })
+            ordered_object(&[
+                (
+                    "probe",
+                    match &h.probe {
+                        Probe::Http { port, path } => json!({"http": [port, path]}),
+                        Probe::Tcp { port } => json!({"tcp": port}),
+                        Probe::Postgres {
+                            port,
+                            user,
+                            database,
+                            password_file,
+                            ..
+                        } => json!({"pg": [port, user, database, password_file]}),
+                    }
+                    .to_string(),
+                ),
+                ("timeout_ms", json!(h.timeout_ms).to_string()),
+                ("interval_ms", json!(h.interval_ms).to_string()),
+                ("deadline_secs", json!(h.deadline_secs).to_string()),
+            ])
         });
-        let mut doc = json!({
-            "image": self.digest().to_string(),
-            "args": self.args,
-            "env": self.env,
-            "user": self.user,
-            "network": format!("{:?}", self.network),
-            "read_only_root": self.read_only_root,
-            "memory_mb": self.memory_mb,
-            "pids": self.pids,
-            "cpu_millis": self.cpu_millis,
-            "health": probe,
-            "stop_grace_secs": self.stop_grace_secs,
-            "volumes": self.volumes,
-            "secrets": secret_hashes,
-        });
+        let mut doc = vec![
+            ("image", json!(self.digest().to_string()).to_string()),
+            ("args", json!(self.args).to_string()),
+            ("env", json!(self.env).to_string()),
+            ("user", json!(self.user).to_string()),
+            ("network", json!(format!("{:?}", self.network)).to_string()),
+            ("read_only_root", json!(self.read_only_root).to_string()),
+            ("memory_mb", json!(self.memory_mb).to_string()),
+            ("pids", json!(self.pids).to_string()),
+            ("cpu_millis", json!(self.cpu_millis).to_string()),
+            ("health", probe.unwrap_or_else(|| "null".into())),
+            ("stop_grace_secs", json!(self.stop_grace_secs).to_string()),
+            ("volumes", json!(self.volumes).to_string()),
+            ("secrets", json!(secret_hashes).to_string()),
+        ];
         // Added after the first releases were recorded, so a spec that does not use it keeps its fingerprint.
         if let Some(e) = &self.entrypoint {
-            doc["entrypoint"] = json!(e);
+            doc.push(("entrypoint", json!(e).to_string()));
         }
         // The same rule: a service with no peers keeps the fingerprint it had before peers existed.
         if !self.peers.is_empty() {
-            doc["peers"] = json!(self.peers);
+            doc.push(("peers", json!(self.peers).to_string()));
         }
-        hex(&Sha256::digest(doc.to_string().as_bytes()))
+        hex(&Sha256::digest(ordered_object(&doc).as_bytes()))
     }
+}
+
+/// A JSON object of already-encoded values, with its keys in the order given.
+fn ordered_object(pairs: &[(&str, String)]) -> String {
+    let body: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}:{v}", serde_json::Value::String((*k).to_string())))
+        .collect();
+    format!("{{{}}}", body.join(","))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -2271,13 +2331,13 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
         [sub, file]
             if matches!(
                 sub.as_str(),
-                "plan" | "status" | "stop" | "backup" | "backup-worker"
+                "plan" | "status" | "stop" | "backup" | "backup-worker" | "scheduler"
             ) =>
         {
             (sub.as_str(), file, None)
@@ -2304,6 +2364,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         }
         "backup-worker" => {
             let r = crate::native_deploy::backup_worker(&spec)?;
+            Ok((r.code, join(r.lines)))
+        }
+        "scheduler" => {
+            let r = crate::scheduler_wiring::scheduler(&spec)?;
             Ok((r.code, join(r.lines)))
         }
         _ => {
@@ -2930,7 +2994,7 @@ mod tests {
 
     // ---- worker scaling: `scale` and `drain_grace` (feature melt-deploy-worker-scaling) ------------------------
 
-    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key, worker_ca_file: /srv/wca.pem, worker_ca_key_file: /srv/wca.key}\n";
 
     fn scaled_text(top: &str, service_extra: &str) -> String {
         format!(

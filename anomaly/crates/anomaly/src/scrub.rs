@@ -3,7 +3,9 @@
 //! Telemetry must never persist personal data. Two layers run on every attribute, body, and event:
 //! keys whose name looks sensitive have their value replaced, and string values are searched for
 //! patterns that look like an email address, a US social security number, a payment card number,
-//! or a bearer token. Scrubbing is conservative: it prefers to over-redact.
+//! or a bearer token. Scrubbing is conservative: it prefers to over-redact. The one narrow exemption from the key
+//! rule is a non-negative integer token count under an OpenTelemetry GenAI key (`gen_ai.usage.*_tokens`,
+//! `gen_ai.request.max_tokens`); a string under the same key is still redacted. See `genai_token_count`.
 //! The adversarial suite in `tests/pii_adversarial.rs` holds the hostile forms: encoded addresses, JSON inside text,
 //! names with values in error text, credential shapes, and card numbers stored as numbers.
 
@@ -63,6 +65,39 @@ fn sensitive_key(k: &str) -> bool {
     }
     let n = normalized_key(k);
     EXACT_KEYS.contains(&n.as_str()) || SENSITIVE_KEYS.iter().any(|s| n.contains(s))
+}
+
+/// True only for a token count under an OpenTelemetry GenAI key: the exact lowercase key
+/// `gen_ai.request.max_tokens`, or `gen_ai.usage.<name>_tokens` where `<name>` is lowercase letters, digits, `_` and
+/// `.` and holds no other sensitive word, and only when the value is a non-negative JSON integer. `token` is a
+/// sensitive word, so these keys would otherwise lose every count. A string, a float, a negative number, an object or
+/// an array under the same key is still redacted, so a bearer token stored there never survives. The integer still
+/// passes through [`scrub_value`], so a count that looks like a payment card is redacted too. Every other key keeps
+/// the substring rule.
+fn genai_token_count(k: &str, v: &Value) -> bool {
+    if !v.is_u64() {
+        return false;
+    }
+    if k == "gen_ai.request.max_tokens" {
+        return true;
+    }
+    let Some(name) = k
+        .strip_prefix("gen_ai.usage.")
+        .and_then(|rest| rest.strip_suffix("_tokens"))
+    else {
+        return false;
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.'))
+    {
+        return false;
+    }
+    let n = normalized_key(name);
+    !n.is_empty()
+        && !EXACT_KEYS.contains(&n.as_str())
+        && !SENSITIVE_KEYS.iter().any(|s| n.contains(s))
 }
 
 fn is_email_char(c: char) -> bool {
@@ -531,7 +566,7 @@ pub fn scrub_value(v: &Value) -> Value {
                 }
                 out.insert(
                     key,
-                    if sensitive_key(k) {
+                    if sensitive_key(k) && !genai_token_count(k, val) {
                         Value::String(REDACTED.into())
                     } else {
                         scrub_value(val)
@@ -662,6 +697,80 @@ mod tests {
             scrub_value(&json!({"server.address": "ada@example.com"}))["server.address"],
             REDACTED
         );
+    }
+
+    #[test]
+    fn numeric_genai_token_counts_survive_the_key_rule() {
+        let value = json!({
+            "gen_ai.usage.input_tokens": 10,
+            "gen_ai.usage.output_tokens": 5,
+            "gen_ai.usage.cache_read.input_tokens": 3,
+            "gen_ai.usage.cache_creation.input_tokens": 0,
+            "gen_ai.request.max_tokens": 4096,
+        });
+        assert_eq!(scrub_value(&value), value);
+    }
+
+    #[test]
+    fn a_string_bearer_token_under_a_genai_token_key_is_redacted() {
+        for key in [
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.request.max_tokens",
+        ] {
+            let value = json!({ key: "Bearer sk_live_123456789012abcdef" });
+            assert_eq!(scrub_value(&value)[key], REDACTED, "{key}");
+            for hostile in [
+                json!("12"),
+                json!(-1),
+                json!(1.5),
+                json!([7]),
+                json!({"n": 7}),
+            ] {
+                assert_eq!(
+                    scrub_value(&json!({ key: hostile.clone() }))[key],
+                    REDACTED,
+                    "{key}: {hostile}"
+                );
+            }
+        }
+        // A count that is a valid card number still goes, as any number would.
+        assert_eq!(
+            scrub_value(&json!({"gen_ai.usage.input_tokens": 4111111111111111u64}))
+                ["gen_ai.usage.input_tokens"],
+            REDACTED
+        );
+    }
+
+    #[test]
+    fn every_other_token_key_stays_redacted_even_with_a_number() {
+        for key in [
+            "access_token",
+            "auth_token",
+            "api_token",
+            "refresh_tokens",
+            "max_tokens",
+            "input_tokens",
+            "usage.input_tokens",
+            "GEN_AI.USAGE.INPUT_TOKENS",
+            "gen-ai.usage.input-tokens",
+            "gen_ai.usage.input_token",
+            "gen_ai.usage._tokens",
+            "gen_ai.usage.auth_tokens",
+            "gen_ai.usage.secret.input_tokens",
+            "gen_ai.usage.password_tokens",
+            "gen_ai.usage.pin_tokens",
+            "gen_ai.usage.Input_tokens",
+            "gen_ai.usage.input_tokens.raw",
+            "x.gen_ai.usage.input_tokens",
+            "gen_ai.request.max_tokens_secret",
+            "gen_ai.response.max_tokens",
+        ] {
+            let value = json!({ key: 10, "password": 1234 });
+            let s = scrub_value(&value);
+            assert_eq!(s[key], REDACTED, "{key}");
+            assert_eq!(s["password"], REDACTED);
+        }
     }
 
     #[test]

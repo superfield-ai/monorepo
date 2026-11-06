@@ -2,6 +2,8 @@
 
 `melt-inference` is a provider-neutral client for model APIs. A Melt app uses it to send single calls and batches, to keep spend under a cap, and to check that quoted evidence is really in the source. It is built on `melt-http`, which supplies request ids, trace propagation, bearer tokens and deadlines. The vendor decision is in `docs/decisions.md`, 2026-11-04.
 
+`melt-inference` is database-free. It links `melt-http` with default features off, so its tree has no `melt-auth`, `melt-data`, `melt-pg` or Postgres client, with any feature it offers. A database-free worker can link it. Cargo unifies features, so a default-features link here would pull `melt-auth` into every worker that links `melt-inference`, and that worker could not undo it. The client builds each request's `Ctx` with `melt_http::Ctx::new`, which compiles with `auth` on or off. `scripts/check-melt-inference-deps.sh` fails if a database crate returns.
+
 ## Shape
 
 ```text
@@ -10,7 +12,7 @@ InferenceClient
   Provider               a codec: request -> bytes, bytes -> decoded response
   CredentialSource       where the key comes from
   Ledger                 the in-process spend ledger (reserve, settle, release)
-  ClientConfig           base URL, cap, rates, retry policy, span and log sinks
+  ClientConfig           base URL, cap, rates, retry policy, span and log sinks, optional parent trace
 ```
 
 Modules, each under `crates/melt-inference/src/`:
@@ -60,7 +62,11 @@ A provider declares base64 documents by giving its limits in `Capabilities::base
 - Pages. The page objects of every PDF in the request against `max_pages`. Over it returns `DocumentTooManyPages` with the count and the limit.
 - Data that is not standard base64 returns `InvalidRequest`.
 
-Both adapters use `MESSAGES_DOCUMENT_LIMITS`, the Messages API's published PDF limits: 128 MB per request on the first-party API, and 600 pages per request, 100 when the request's context window is under 1M tokens. Both limits cover the whole request. Melt takes 128,000,000 bytes and 100 pages, the page limit that holds for every model. Source: [PDF support, "Check PDF requirements"](https://platform.claude.com/docs/en/build-with-claude/pdf-support), read 4 November 2026. A page is a `/Type /Page` object. A PDF that keeps its page objects in compressed object streams counts low, and the provider's own check then refuses it with `Rejected`.
+Both adapters default to `MESSAGES_DOCUMENT_LIMITS`, the Messages API's published PDF limits: 128 MB per request on the first-party API, and 600 pages per request, 100 when the request's context window is under 1M tokens. Both limits cover the whole request. Melt takes 128,000,000 bytes and 100 pages, the page limit that holds for every model. Source: [PDF support, "Check PDF requirements"](https://platform.claude.com/docs/en/build-with-claude/pdf-support), read 4 November 2026. A page is a `/Type /Page` object. A PDF that keeps its page objects in compressed object streams counts low, and the provider's own check then refuses it with `Rejected`.
+
+The limits are set per adapter at construction, and `capabilities()` reports the configured ones. `ReferenceProvider::new()` and `RigProvider::anthropic(model)` take the default. `.with_document_limits(DocumentLimits { max_request_bytes, max_pages })` sets others. A rig-core adapter is built for one model, so its limits are that model's: a model whose requests run with a 1M-token context window can take `max_pages: 600`. Melt does not know which models have that window. The app that builds the adapter sets it.
+
+`InferenceClient::check(&request)` is public. It is the exact check `call` and `submit_batch` run before anything is reserved, loaded or sent: the request's shape, the mode, and the documents against the configured limits. It touches no ledger, key or network, so an app can pre-screen a request, or each batch item, without repeating the counting rule. `submit_batch` checks every item before it reserves. One item that fails refuses the whole batch with `BatchItem { index, custom_id, error }`. `index` is the item's position in the submitted list, `custom_id` its key, and `error` the check's own error. Its `kind()` is the inner error's kind.
 
 ## Stop reasons and model refusals
 
@@ -98,6 +104,12 @@ No error carries a response body, a prompt, document text or the key. A JSON par
 
 Each operation emits exactly one span row: `melt.inference.call` (with the mode as an attribute, so a citations call is one of these), `melt.inference.batch.submit`, `.batch.poll`, `.batch.cancel`, `.batch.settle` and `.batch.adopt`. Attributes are names, counts and micro-units: `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, and `superfield.inference.reserved_micros`, `settled_micros`, `released_micros`, `attempts`, `items`, `over_cap`. No prompt, document text, quote, response text or header is ever an attribute. A failed operation adds the exception attributes and the error dimensions, and emits one ERROR log row. Every row passes `anomaly::conventions::check_span` or `check_log` in `tests/telemetry.rs`.
 
+Every batch span names `gen_ai.request.model`: submit, poll, cancel, settle and adopt. Its value is the batch's distinct models, sorted and joined by commas. The models travel in the batch record (`BatchRecord::models`), so an adopted batch's spans name them too. A record stored before that field existed adopts with the value `unknown`.
+
+A span joins the caller's trace when the client has a parent `melt_http::TraceContext`. `ClientConfig::parent` sets one for every operation of a client. `InferenceClient::with_parent(parent)` returns the same client in that trace for one unit of work, such as one queue task. It shares the ledger, cap, provider, credentials and HTTP client, so the spend cap still holds across every view. With a parent, each span takes the parent's trace id and sampled flag, its `parent_span_id` is the parent's span id, and the outgoing request's `traceparent` carries the parent's trace as a child of that span. `parent_from_traceparent` turns a stored W3C version 00 `traceparent`, such as a task's, into a parent. It returns `None` for anything malformed, and the client then starts a new trace. With no parent, behaviour is unchanged: each operation starts its own trace with no parent span. `tests/trace_join.rs` holds both.
+
+Defeat run, 6 November 2026: with `InferenceClient::open` passing `None` in place of the configured parent, `a_call_with_a_parent_joins_the_parents_trace` fails at the trace id.
+
 ## Accounting
 
 Rates are micro-units per million tokens for input, output, cache reads and cache writes. A cost sums every term first, then divides by a million and rounds up once. An estimate is the input estimate at the input rate plus the request's maximum output tokens at the output rate. The input estimate is the caller's, or one token per three bytes of every text the request carries, which over-reserves for English text.
@@ -128,7 +140,7 @@ The request has one `mode` field, so citations and a structured output cannot bo
 4. Overrun. When an item's actual cost passes its reservation, the actual cost is recorded as spent and the result carries an `OverCap` flag. It is never hidden and never clipped. Later submissions are refused only by the normal cap rule.
 5. Cancel and drop. Cancel releases after the provider confirms the batch ended, and settles the items that already ran. A dropped handle keeps its hold so the cap stays conservative, and `outstanding_reservations()` lists it by batch id with its reserved amount.
 
-The ledger and its reservations are in process memory only. A batch can run at the provider for up to a day. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. To close that gap inside this scope, a `BatchHandle` serializes to a small record (the provider batch id, the micro-units reserved per item, and the submit time). The app stores it however it likes and calls `InferenceClient::adopt_batch` after a restart. Adoption re-registers the reservation and refuses with `CapRefused` when it would pass the cap. The app, not Melt, owns that durability. Open question for the owner: should Melt own a durable reservation store for batches, which would reopen the out-of-scope durable ledger and need a migration, or should batch submission be refused unless the app supplies a persistence callback?
+The ledger and its reservations are in process memory only. A batch can run at the provider for up to a day. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. To close that gap inside this scope, a `BatchHandle` serializes to a small record (the provider batch id, the micro-units reserved per item, the submit time, and the distinct models the items asked for). The app stores it however it likes and calls `InferenceClient::adopt_batch` after a restart. Adoption re-registers the reservation and refuses with `CapRefused` when it would pass the cap. The app, not Melt, owns that durability. Open question for the owner: should Melt own a durable reservation store for batches, which would reopen the out-of-scope durable ledger and need a migration, or should batch submission be refused unless the app supplies a persistence callback?
 
 ## Testing against the model-service double
 

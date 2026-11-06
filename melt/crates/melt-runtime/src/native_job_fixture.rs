@@ -272,7 +272,9 @@ fn caps_of(g: &Inner) -> Capabilities {
         },
         ingress_endpoints: g.ingress.clone(),
         health_endpoints: g.health_endpoints.clone(),
-        disk: None,
+        // Like the real version 1 server, which always declares a hard or an observed disk bound
+        // (`fastenv::wire_server`), so a spec's `limits.disk_bytes` is admitted.
+        disk: Some(fastenv::backend::DiskBound::Observed),
         durable_operations: true,
         generations: true,
         events: false,
@@ -547,6 +549,7 @@ impl Backend for FixtureProvider {
                 health: i.health,
                 exit: i.exit,
                 note: None,
+                disk: None,
             });
         }
         Ok(Snapshot {

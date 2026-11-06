@@ -526,6 +526,7 @@ impl Backend for ProcBackend {
                     health: HealthState::Unobserved,
                     exit: None,
                     note: None,
+                    disk: None,
                 });
             }
         }
@@ -725,6 +726,8 @@ fn run_controller() {
         backend,
         client,
         Arc::new(fastenv::journal::SystemClock),
+        // This harness issues and enrolls each incarnation's certificate itself (see the module header).
+        None,
     )
     .expect("the scheduler is wired");
     if std::env::var("MELT_RR_DEFEAT").as_deref() == Ok("first-view") {

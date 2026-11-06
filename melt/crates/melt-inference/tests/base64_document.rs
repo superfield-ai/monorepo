@@ -83,17 +83,17 @@ impl Provider for Limited {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             base64_documents: self.documents,
-            ..ReferenceProvider.capabilities()
+            ..ReferenceProvider::new().capabilities()
         }
     }
     fn auth(&self) -> Auth {
-        ReferenceProvider.auth()
+        ReferenceProvider::new().auth()
     }
     fn encode_call(&self, req: &InferenceRequest) -> Result<WireRequest, InferenceError> {
-        ReferenceProvider.encode_call(req)
+        ReferenceProvider::new().encode_call(req)
     }
     fn decode_call(&self, req: &InferenceRequest, body: &[u8]) -> Result<Decoded, InferenceError> {
-        ReferenceProvider.decode_call(req, body)
+        ReferenceProvider::new().decode_call(req, body)
     }
 }
 

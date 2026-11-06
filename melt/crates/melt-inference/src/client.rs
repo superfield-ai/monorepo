@@ -50,6 +50,7 @@ impl Default for RetryPolicy {
     }
 }
 
+#[derive(Clone)]
 pub struct ClientConfig {
     /// The provider's base URL, such as `https://api.example.com`. Paths are joined to it.
     pub base_url: String,
@@ -65,6 +66,11 @@ pub struct ClientConfig {
     pub resource: Resource,
     pub on_span: Option<SpanSink>,
     pub on_log: Option<LogSink>,
+    /// The caller's trace context. When set, every span this client emits is a child of it, in its trace, and every
+    /// outgoing request's `traceparent` carries that trace. `None` starts a new trace per operation. A worker sets it
+    /// per task with `InferenceClient::with_parent`, and `span::parent_from_traceparent` reads a stored
+    /// `traceparent`.
+    pub parent: Option<TraceContext>,
 }
 
 impl ClientConfig {
@@ -85,6 +91,7 @@ impl ClientConfig {
             resource,
             on_span: None,
             on_log: None,
+            parent: None,
         }
     }
 }
@@ -185,6 +192,30 @@ impl InferenceClient {
         }
     }
 
+    /// The same client in `parent`'s trace: every span it emits is a child of `parent`, and every request it sends
+    /// carries `parent`'s trace in its `traceparent`. It shares this client's ledger, cap, provider, credentials and
+    /// HTTP client, so a worker makes one per task and the spend cap still holds across them.
+    pub fn with_parent(&self, parent: TraceContext) -> InferenceClient {
+        let mut config = self.config.clone();
+        config.parent = Some(parent);
+        InferenceClient {
+            http: self.http.clone(),
+            provider: self.provider.clone(),
+            credentials: self.credentials.clone(),
+            ledger: self.ledger.clone(),
+            config,
+        }
+    }
+
+    fn open(&self, name: &'static str, operation: &str) -> OpenSpan {
+        OpenSpan::start(
+            name,
+            operation,
+            self.provider.name(),
+            self.config.parent.as_ref(),
+        )
+    }
+
     pub fn ledger(&self) -> LedgerSnapshot {
         self.ledger.snapshot()
     }
@@ -205,9 +236,11 @@ impl InferenceClient {
         }
     }
 
-    /// The checks that run before anything is reserved: the request is well formed and the provider declares its
-    /// mode.
-    fn check(&self, req: &InferenceRequest) -> Result<(), InferenceError> {
+    /// The checks `call` and `submit_batch` run on every request before anything is reserved, loaded or sent: the
+    /// request is well formed, the provider declares its mode, and its base64 documents fit the provider's configured
+    /// limits (`Capabilities::base64_documents`). It is this exact check, so an app can pre-screen one request, or
+    /// each batch item, without repeating the counting rule. It touches no ledger, key or network.
+    pub fn check(&self, req: &InferenceRequest) -> Result<(), InferenceError> {
         req.validate()?;
         let caps = self.provider.capabilities();
         let supported = match req.mode {
@@ -232,19 +265,16 @@ impl InferenceClient {
     }
 
     fn ctx(open: &OpenSpan) -> Ctx {
-        Ctx {
-            request_id: format!("inference-{}", open.span_id),
-            trace: TraceContext {
+        Ctx::new(
+            format!("inference-{}", open.span_id),
+            TraceContext {
                 trace_id: open.trace_id.clone(),
                 span_id: open.span_id.clone(),
-                parent_span_id: None,
-                sampled: true,
+                parent_span_id: open.parent_span_id.clone(),
+                sampled: open.sampled,
             },
-            peer: None,
-            claims: None,
-            roles: Vec::new(),
-            params: Vec::new(),
-        }
+            None,
+        )
     }
 
     /// Send one request through melt-http with the retry budget. Returns the 2xx body.
@@ -356,7 +386,7 @@ impl InferenceClient {
 
     /// One call. See the module docs for the order of steps.
     pub async fn call(&self, req: InferenceRequest) -> Result<Completion, InferenceError> {
-        let mut open = OpenSpan::start("melt.inference.call", "call", self.provider.name());
+        let mut open = self.open("melt.inference.call", "call");
         open.set(span::MODEL, req.model.clone());
         open.set(span::MODE, req.mode.name());
         let result = self.call_inner(&req, &mut open).await;
@@ -370,7 +400,7 @@ impl InferenceClient {
         match spec.build() {
             Ok(req) => self.call(req).await,
             Err(e) => {
-                let open = OpenSpan::start("melt.inference.call", "call", self.provider.name());
+                let open = self.open("melt.inference.call", "call");
                 self.emit(open, Some(&e));
                 Err(e)
             }
@@ -471,12 +501,12 @@ impl InferenceClient {
         &self,
         items: Vec<(String, InferenceRequest)>,
     ) -> Result<BatchHandle, InferenceError> {
-        let mut open = OpenSpan::start(
-            "melt.inference.batch.submit",
-            "batch.submit",
-            self.provider.name(),
-        );
+        let mut open = self.open("melt.inference.batch.submit", "batch.submit");
         open.set(span::ITEMS, items.len() as u64);
+        open.set(
+            span::MODEL,
+            span::batch_model(items.iter().map(|(_, r)| &r.model)),
+        );
         let result = self.submit_inner(items, &mut open).await;
         self.emit(open, result.as_ref().err());
         result
@@ -500,13 +530,17 @@ impl InferenceClient {
         }
         let mut seen = BTreeSet::new();
         let mut estimates = Vec::with_capacity(items.len());
-        for (id, req) in &items {
+        for (index, (id, req)) in items.iter().enumerate() {
             if !seen.insert(id.as_str()) {
                 return Err(InferenceError::InvalidRequest(format!(
                     "item id {id:?} repeats"
                 )));
             }
-            self.check(req)?;
+            self.check(req).map_err(|error| InferenceError::BatchItem {
+                index,
+                custom_id: id.clone(),
+                error: Box::new(error),
+            })?;
             estimates.push((id.clone(), self.estimate(req)));
         }
         let wire = self.provider.encode_batch(&items)?;
@@ -543,6 +577,12 @@ impl InferenceClient {
                 batch_id: status.id,
                 reserved_micros: reserved,
                 submitted_at: now_secs(),
+                models: items
+                    .iter()
+                    .map(|(_, r)| r.model.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
             },
             requests: items.into_iter().collect(),
         })
@@ -558,11 +598,8 @@ impl InferenceClient {
 
     /// The batch's state as the provider reports it.
     pub async fn poll_batch(&self, handle: &BatchHandle) -> Result<BatchStatus, InferenceError> {
-        let open = OpenSpan::start(
-            "melt.inference.batch.poll",
-            "batch.poll",
-            self.provider.name(),
-        );
+        let mut open = self.open("melt.inference.batch.poll", "batch.poll");
+        open.set(span::MODEL, handle.model_attr());
         let ctx = Self::ctx(&open);
         let wire = self.batch_wire(format!(
             "{}/{}",
@@ -605,11 +642,8 @@ impl InferenceClient {
     /// Cancel a batch. Once the provider confirms the batch ended, items that already ran are settled at their
     /// usage and the rest of the reservation is released.
     pub async fn cancel_batch(&self, handle: BatchHandle) -> Result<BatchResults, InferenceError> {
-        let open = OpenSpan::start(
-            "melt.inference.batch.cancel",
-            "batch.cancel",
-            self.provider.name(),
-        );
+        let mut open = self.open("melt.inference.batch.cancel", "batch.cancel");
+        open.set(span::MODEL, handle.model_attr());
         let ctx = Self::ctx(&open);
         let wire = self.batch_wire(format!(
             "{}/{}/cancel",
@@ -634,11 +668,8 @@ impl InferenceClient {
         handle: BatchHandle,
         operation: &str,
     ) -> Result<BatchResults, InferenceError> {
-        let mut open = OpenSpan::start(
-            "melt.inference.batch.settle",
-            operation,
-            self.provider.name(),
-        );
+        let mut open = self.open("melt.inference.batch.settle", operation);
+        open.set(span::MODEL, handle.model_attr());
         open.set(span::ITEMS, handle.len() as u64);
         open.set(span::RESERVED_MICROS, handle.reserved_micros());
         let result = self.settle_inner(&handle, &mut open).await;
@@ -752,11 +783,8 @@ impl InferenceClient {
     /// Re-register a batch's reservation from a stored record, as after a restart. Refused with `CapRefused` when
     /// the reservation, with what this process already reserved and spent, would pass the cap.
     pub fn adopt_batch(&self, record: BatchRecord) -> Result<BatchHandle, InferenceError> {
-        let mut open = OpenSpan::start(
-            "melt.inference.batch.adopt",
-            "batch.adopt",
-            self.provider.name(),
-        );
+        let mut open = self.open("melt.inference.batch.adopt", "batch.adopt");
+        open.set(span::MODEL, span::batch_model(&record.models));
         open.set(span::ITEMS, record.reserved_micros.len() as u64);
         open.set(
             span::RESERVED_MICROS,

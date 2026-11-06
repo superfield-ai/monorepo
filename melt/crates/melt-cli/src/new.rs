@@ -266,7 +266,7 @@ fn ci_dockerfile(image: Option<&str>) -> String {
 
 /// The melt release tag that `melt new` pins by default: the newest `melt/v*` tag, which must sit on the monorepo trunk
 /// and have a section in `melt/CHANGELOG.md`. Move it to each new melt release tag (`docs/design/new.md`, Pinning).
-pub const DEFAULT_MELT_TAG: &str = "melt/v2026.11.05";
+pub const DEFAULT_MELT_TAG: &str = "melt/v2026.11.06";
 
 /// How a melt dependency line is pinned. Both forms are exact: a branch is never accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]

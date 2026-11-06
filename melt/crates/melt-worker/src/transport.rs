@@ -17,6 +17,7 @@ use melt_quic::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::telemetry::{TelemetryBatch, TelemetryReceipt, MAX_BATCH_BYTES, MAX_BATCH_ROWS};
 use crate::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle,
     PayloadMeta, PayloadRead, PayloadReceipt, Task, Wake, WorkerIdentity,
@@ -41,6 +42,11 @@ pub const OP_AUDIT: &str = "worker.audit";
 pub const OP_PAYLOAD: &str = "worker.payload";
 /// The streamed payload read. Request: small JSON. Reply: `header_len:u32 | header JSON | payload bytes`.
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
+/// Spans and logs to the API server's telemetry sink (melt-queue `telemetry`).
+pub const OP_TELEMETRY: &str = "worker.telemetry";
+/// Controller calls that bind and unbind a scaled replica's certificate fingerprint (melt-queue `api.rs`).
+pub const OP_ENROLL: &str = "worker.enroll";
+pub const OP_REVOKE: &str = "worker.revoke";
 /// Largest reply header frame of `worker.payload_read` (melt-queue `payload::MAX_HEADER`).
 const MAX_READ_HEADER: usize = 4096;
 
@@ -86,6 +92,8 @@ pub struct QuicWorkerApi {
     reconnect_recovery_enabled: AtomicBool,
     wake_slice_ms: AtomicU64,
     claims: Mutex<ClaimRequests>,
+    /// [`QuicWorkerApi::defeat_raw_call_trace_for_test`]: `raw_call` sends a new root trace, as it did before.
+    defeat_raw_call_trace: AtomicBool,
 }
 
 /// Numbers registered claims. A claim the API may have applied without the reply arriving keeps its number, and the
@@ -115,6 +123,7 @@ impl QuicWorkerApi {
             reconnect_recovery_enabled: AtomicBool::new(true),
             wake_slice_ms: AtomicU64::new(250),
             claims: Mutex::default(),
+            defeat_raw_call_trace: AtomicBool::new(false),
         })
     }
 
@@ -125,6 +134,12 @@ impl QuicWorkerApi {
     pub fn set_wake_slice(&self, d: Duration) {
         let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(20);
         self.wake_slice_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Defeat runs only: make `raw_call` send a new root trace and no body `traceparent`, as it did before feature
+    /// melt-queue-app-op-trace-context, so a test can show its trace assertion fails without the change.
+    pub fn defeat_raw_call_trace_for_test(&self) {
+        self.defeat_raw_call_trace.store(true, Ordering::SeqCst);
     }
 
     /// Enable or disable reconnect snapshot and claim recovery (default `true`; `false` for defeat tests).
@@ -139,9 +154,24 @@ impl QuicWorkerApi {
         self.wake.disconnect();
     }
 
-    /// Perform an explicit call with a custom scope (used by tests verifying spoofing refusal).
+    /// Perform an explicit call, such as an app op, with the body as given (tests also use it to verify spoofing
+    /// refusal). It sends the caller's [`crate::current_trace`], the span of the task whose handler is running on
+    /// this thread: in the stream header, and as the body's `traceparent` when the body is a JSON object that names
+    /// none. Outside a handler it sends a new root trace and adds no field. The API server hands a well-formed
+    /// `traceparent` to the app op as the queue API's `AppOpCall::traceparent` and drops a malformed one. It is
+    /// never identity: the caller's certificate binding stays the only authority.
     pub fn raw_call(&self, op: &str, body: &Value) -> Result<(u16, Value), ApiError> {
-        let trace = TraceContext::new_root();
+        let current = if self.defeat_raw_call_trace.load(Ordering::SeqCst) {
+            None
+        } else {
+            crate::current_trace()
+        };
+        let mut body = body.clone();
+        if let (Some(t), Some(map)) = (&current, body.as_object_mut()) {
+            map.entry("traceparent")
+                .or_insert_with(|| Value::String(t.traceparent()));
+        }
+        let trace = current.unwrap_or_else(TraceContext::new_root);
         let bytes = body.to_string().into_bytes();
         let reply = self
             .rpc
@@ -307,6 +337,47 @@ impl Api for QuicWorkerApi {
             }),
         )?;
         Ok(())
+    }
+
+    fn export_telemetry(&self, batch: &TelemetryBatch) -> Result<TelemetryReceipt, ApiError> {
+        if batch.rows() > MAX_BATCH_ROWS {
+            return Err(ApiError::Rejected(format!(
+                "telemetry_batch_too_large: {} rows, over the bound of {MAX_BATCH_ROWS}",
+                batch.rows()
+            )));
+        }
+        let (spans, logs) = batch.to_json();
+        let body = json!({
+            "tenant": self.scope.tenant,
+            "agent_type": self.scope.agent_type,
+            "worker_id": self.scope.worker_id,
+            "incarnation": self.scope.incarnation,
+            "spans": spans,
+            "logs": logs,
+        })
+        .to_string()
+        .into_bytes();
+        if body.len() > MAX_BATCH_BYTES {
+            return Err(ApiError::Rejected(format!(
+                "telemetry_batch_too_large: {} bytes, over the bound of {MAX_BATCH_BYTES}",
+                body.len()
+            )));
+        }
+        let reply = self
+            .rpc
+            .call(OP_TELEMETRY, &TraceContext::new_root(), &body)
+            .map_err(|e| ApiError::Transient(format!("telemetry export: {e}")))?;
+        if reply.status == 429 {
+            let ApiError::Rejected(msg) = map_status_error(reply.status, &reply.body) else {
+                unreachable!("a 429 maps to Rejected");
+            };
+            return Err(ApiError::Transient(msg));
+        }
+        let v = json_reply(reply)?;
+        Ok(TelemetryReceipt {
+            accepted: v.get("accepted").and_then(Value::as_u64).unwrap_or(0),
+            dropped: v.get("dropped").and_then(Value::as_u64).unwrap_or(0),
+        })
     }
 
     fn register(
@@ -608,7 +679,8 @@ impl Api for QuicWorkerApi {
     }
 }
 
-/// Scheduler controller client for `worker.drain` and `worker.finish` over mutual-TLS QUIC.
+/// Scheduler controller client for `worker.drain`, `worker.finish`, `worker.enroll`, `worker.revoke` and the
+/// `scheduler.*` reads over mutual-TLS QUIC.
 pub struct QuicControllerClient {
     tenant: String,
     rpc: BlockingClient,
@@ -672,6 +744,29 @@ impl QuicControllerClient {
         )?;
         let abandoned = string_array(&v, "abandoned");
         Ok(FinishDrainReply { abandoned })
+    }
+
+    /// Bind a replica certificate's fingerprint to the exact worker scope, before that incarnation starts. Both
+    /// calls are idempotent, so the transport may resend them.
+    pub fn enroll_worker(&self, scope: &WorkerScope, fingerprint: &str) -> Result<(), ApiError> {
+        self.call_json(OP_ENROLL, Self::fingerprint_body(scope, fingerprint))
+            .map(|_| ())
+    }
+
+    /// Remove the binding of a replica certificate. `Ok(false)` when the server held no binding for it.
+    pub fn revoke_worker(&self, scope: &WorkerScope, fingerprint: &str) -> Result<bool, ApiError> {
+        let v = self.call_json(OP_REVOKE, Self::fingerprint_body(scope, fingerprint))?;
+        Ok(v.get("revoked").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    fn fingerprint_body(scope: &WorkerScope, fingerprint: &str) -> Value {
+        json!({
+            "tenant": scope.tenant,
+            "agent_type": scope.agent_type,
+            "worker_id": scope.worker_id,
+            "incarnation": scope.incarnation,
+            "fingerprint": fingerprint,
+        })
     }
 
     /// Tasks of the type that can be claimed now.
@@ -778,6 +873,12 @@ fn parse_claimed_task(v: &Value) -> Result<Option<Task>, ApiError> {
         attempt: u32_col("attempt")?,
         max_attempts: u32_col("max_attempts")?,
         token: str_col("token")?,
+        // Kept only when well formed: a malformed value is dropped and the task span starts a new trace.
+        traceparent: t
+            .get("traceparent")
+            .and_then(Value::as_str)
+            .and_then(TraceContext::parse)
+            .map(|c| c.traceparent()),
     }))
 }
 

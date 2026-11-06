@@ -242,6 +242,7 @@ impl Backend for LocalProvider {
                 // The launcher keeps no exit for a stopped service, so none is invented.
                 exit: None,
                 note: st.note,
+                disk: None,
             });
         }
         Ok(Snapshot {

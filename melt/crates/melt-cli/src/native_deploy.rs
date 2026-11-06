@@ -7,7 +7,8 @@
 //!
 //! A service that sets `scale` is not one provider service. The scheduler loop keeps `min` to `max` replicas of it,
 //! each started from the service's mapped spec (`docs/design/deploy.md`, "Worker scaling"). It is left out of the
-//! `Deployer`'s desired state and handed to `scheduler_wiring::run_scaled` instead.
+//! `Deployer`'s desired state and handed to `scheduler_wiring::run_scaled` instead, which the scheduler process
+//! `melt deploy scheduler` runs. `melt deploy` itself returns once the unscaled services are reconciled.
 //!
 //! Three legacy steps have a native form here (`docs/design/deploy.md`, "Native replacements"). A `snapshot:`
 //! section takes the labeled database snapshot before the first guarded job that runs, with the legacy code in
@@ -17,14 +18,15 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
-    Backend, Credentials, DeploymentId, FileMount, HealthState, ImageRef as WireImage, Lifecycle,
-    Limits, NetworkSpec, ReadinessProbe, Scope, ServiceId, ServiceSpec as WireSpec, UnixTransport,
-    VolumeMount, WireBackend, PROTOCOL_VERSION,
+    Backend, Credentials, DeploymentId, Envelope, FileMount, HealthState, ImageRef as WireImage,
+    IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadinessProbe, RequestId, Scope,
+    ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport, VolumeMount, WireBackend,
+    PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
@@ -39,9 +41,7 @@ use sha2::{Digest, Sha256};
 use crate::deploy::plan::{refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
 use crate::deploy::{Report, Spec, Step, Workload};
-use crate::scheduler_wiring::{
-    ProductionDeps, RecordingBackend, ScaleDeps, SeenIncarnations, WireConfig,
-};
+use crate::scheduler_wiring::{ScaleDeps, WireConfig};
 
 /// The principal the scheduler loop of `melt deploy` acts as in its reservation authority.
 pub const SCHEDULER_PRINCIPAL: &str = "melt-deploy-scheduler";
@@ -223,9 +223,34 @@ fn map_as(
         let kind = if section == "jobs" { "job" } else { "service" };
         refuse("profile", &format!("a native {kind} names its profile"));
     }
+    // A fastenv server admits no workload without a disk and a cpu bound (`unbounded-limit` at prepare). Refuse
+    // here, at plan time, by the spec field to set (`docs/design/deploy.md`, "Native resource bounds").
+    if w.native.disk_mb.is_none() {
+        refuse(
+            "limits.disk_mb",
+            "a native workload declares its disk bound in MiB; the provider admits no workload without one",
+        );
+    }
+    if w.cpu_millis.is_none() {
+        refuse(
+            "limits.cpu_millis",
+            "a native workload declares its cpu bound in thousandths of a cpu; the provider admits no workload without one",
+        );
+    }
     let image = melt_runtime::ImageRef::parse(&w.image).ok();
     let (Some(image), true) = (image, no.is_empty()) else {
         return Err(no);
+    };
+    let (cpus, disk_bytes) = (
+        w.cpu_millis.map(|m| m as f64 / 1000.0),
+        w.native.disk_mb.map(|m| m.saturating_mul(MIB)),
+    );
+    // DEFEAT HOOK (test build only): drop the disk and cpu mapping, so the limits assertions must fail.
+    #[cfg(test)]
+    let (cpus, disk_bytes) = if tests::DROP_BOUNDS.with(|d| d.get()) {
+        (None, None)
+    } else {
+        (cpus, disk_bytes)
     };
     let repository = match (image.registry(), image.repository()) {
         // An imported layout is pulled from the node registry, under the image's own repository path.
@@ -255,9 +280,9 @@ fn map_as(
         },
         limits: Limits {
             memory_bytes: w.memory_mb.map(|m| m.saturating_mul(MIB)),
-            cpus: w.cpu_millis.map(|m| m as f64 / 1000.0),
+            cpus,
             pids: w.pids,
-            disk_bytes: None,
+            disk_bytes,
             wall_clock_secs: None,
         },
         tier: tier.to_owned(),
@@ -476,6 +501,27 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
             refusals.push(format!("services.{}.scale: {e}", w.name));
             continue;
         }
+        // A scaled replica holds no long-lived secret file. Its queue API credential reaches it through its own
+        // melt-cred lease socket (`replica_credentials`), so a file secret and the certificate file variables
+        // of the file model are refused by name.
+        if !w.secrets.is_empty() {
+            refusals.push(format!(
+                "services.{}.secrets: a scaled replica holds no secret file; its queue API credential comes through its melt-cred lease socket ({})",
+                w.name,
+                crate::replica_credentials::ENV_CRED_SOCKET
+            ));
+            continue;
+        }
+        if let Some(k) = crate::replica_credentials::OWNED_ENV
+            .iter()
+            .find(|k| w.env.contains_key(**k))
+        {
+            refusals.push(format!(
+                "services.{}.env.{k}: the replica's credential owns it (a lease socket, never a secret file)",
+                w.name
+            ));
+            continue;
+        }
         match map_workload(w, tier, node_of(spec)) {
             Ok(template) => out.push(WireConfig {
                 selection: selection.clone(),
@@ -520,7 +566,7 @@ pub fn run_scaled(
     crate::scheduler_wiring::run_scaled(configs, deps, stop, observe)
 }
 
-fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
+pub(crate) fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
     let c = spec
         .fastenv
         .as_ref()
@@ -567,6 +613,82 @@ pub enum NativeDefeat {
     SkipSnapshot,
     /// Run a `run_once` job whatever the deployment record says.
     IgnoreRunOnce,
+    /// Run the scheduler loop of the scaled services in the deploy's foreground, so the deploy never returns
+    /// while the loop runs.
+    SchedulerInForeground,
+    /// Leave the scaled services out of the provider preflight, as the plan and the deploy once did.
+    SkipScaledPreflight,
+}
+
+/// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
+/// preflight admits an unscaled service: the create the scheduler loop sends for each replica, then its prepare
+/// and activate. Each refusal names the service and the field (`services.<name>.network.egress`). Read only.
+fn preflight_scaled(backend: &dyn Backend, configs: &[WireConfig]) -> Result<Vec<String>, String> {
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let caps = backend
+        .capabilities()
+        .map_err(|e| format!("capabilities: {e}"))?;
+    let session = SessionId::parse("00000000-0000-4000-8000-000000000001").expect("uuid");
+    let request = RequestId::parse("00000000-0000-4000-8000-000000000002").expect("uuid");
+    let placeholder = IncarnationId::parse("00000000-0000-4000-8000-000000000000").expect("uuid");
+    let mut refusals = Vec::new();
+    for c in configs {
+        let scope = match (
+            DeploymentId::parse(&c.deployment),
+            ServiceId::parse(&c.service),
+        ) {
+            (Ok(deployment_id), Ok(service_id)) => Scope {
+                deployment_id,
+                service_id,
+            },
+            (Err(e), _) => {
+                refusals.push(format!("fastenv.deployment: {e}"));
+                continue;
+            }
+            (_, Err(e)) => {
+                refusals.push(format!(
+                    "services.{}.name: not a service label: {e}",
+                    c.service
+                ));
+                continue;
+            }
+        };
+        let mk = |incarnation: Option<IncarnationId>, body: Mutation| Envelope {
+            protocol: PROTOCOL_VERSION,
+            session: session.clone(),
+            request: request.clone(),
+            scope: scope.clone(),
+            expected_generation: None,
+            incarnation,
+            body,
+        };
+        for env in [
+            mk(
+                None,
+                Mutation::Create {
+                    spec: c.template.clone(),
+                },
+            ),
+            mk(None, Mutation::Prepare),
+            mk(Some(placeholder.clone()), Mutation::Activate),
+        ] {
+            if let Err(r) = caps.admit(&env) {
+                refusals.push(
+                    fastenv::backend::Refusal {
+                        field: format!("services.{}.{}", c.service, r.field),
+                        reason: r.reason,
+                        missing_capability: r.missing_capability,
+                    }
+                    .to_string(),
+                );
+                // One refusal per service and field is enough: the later envelopes repeat the same check.
+                break;
+            }
+        }
+    }
+    Ok(refusals)
 }
 
 /// Drop every `run_once` job the deployment record shows ran to exit 0, from the jobs and the run order, and
@@ -630,6 +752,10 @@ struct ProviderTools<'a> {
     db: String,
     volume: String,
     memory_bytes: u64,
+    /// The database service's own bounds. A tool job runs from its image and profile, within its limits.
+    cpus: Option<f64>,
+    pids: Option<u64>,
+    disk_bytes: Option<u64>,
 }
 
 impl<'a> ProviderTools<'a> {
@@ -656,6 +782,9 @@ impl<'a> ProviderTools<'a> {
             db: w.name.clone(),
             volume: n.volume.clone(),
             memory_bytes: mapped.limits.memory_bytes.unwrap_or(256 * MIB),
+            cpus: mapped.limits.cpus,
+            pids: mapped.limits.pids,
+            disk_bytes: mapped.limits.disk_bytes,
         })
     }
 
@@ -694,8 +823,9 @@ impl NativeTools for ProviderTools<'_> {
             credentials_mode: "none".into(),
             egress: vec![self.db.clone()],
             memory_bytes: self.memory_bytes,
-            cpus: None,
-            pids: None,
+            cpus: self.cpus,
+            pids: self.pids,
+            disk_bytes: self.disk_bytes,
             wall_clock_secs: snap.timeout_secs,
             source_mount: None,
             output_mount: Some(SourceMount {
@@ -814,11 +944,22 @@ fn worker_api(
         let path = get(k)?;
         fs::read(&path).map_err(|e| format!("{k}: cannot read {path}: {e}"))
     };
-    let identity =
-        melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
-            .map_err(|e| format!("worker certificate: {e}"))?;
-    let trust = melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)
-        .map_err(|e| format!("worker trust: {e}"))?;
+    // A scaled replica reads its identity from its melt-cred lease socket and holds no certificate file
+    // (`replica_credentials`). Any other worker reads the file model's paths.
+    let (identity, trust) = match c.require(crate::replica_credentials::ENV_CRED_SOCKET) {
+        Ok(socket) => {
+            let scope = c
+                .require(crate::replica_credentials::ENV_CRED_SCOPE)
+                .unwrap_or(crate::replica_credentials::CRED_SCOPE);
+            crate::replica_credentials::identity_from_lease(std::path::Path::new(socket), scope)?
+        }
+        Err(_) => (
+            melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
+                .map_err(|e| format!("worker certificate: {e}"))?,
+            melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)
+                .map_err(|e| format!("worker trust: {e}"))?,
+        ),
+    };
     let server_name = c
         .require("MELT_WORKER_API_NAME")
         .unwrap_or("localhost")
@@ -916,15 +1057,23 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
         }
     };
     let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
-    if scaled {
-        // Refuse a bad scale block before any deploy step changes anything.
-        if let Err(rs) = wire_configs(spec) {
+    // Refuse a bad scale block before any deploy step changes anything.
+    let configs = match wire_configs(spec) {
+        Ok(c) => c,
+        Err(rs) => {
             let mut lines: Vec<String> = rs.into_iter().map(|r| format!("refused: {r}")).collect();
             lines.push("nothing was changed".into());
             return Ok(Report { code: 2, lines });
         }
-    }
+    };
     let backend = connect(spec)?;
+    // Every scaled service's template is admitted against the provider's capabilities before any mutation, as
+    // the deployer admits an unscaled service: a replica the scheduler loop starts later is refused now, by name.
+    let mut scaled_refusals = if defeat == NativeDefeat::SkipScaledPreflight {
+        Vec::new()
+    } else {
+        preflight_scaled(&backend, &configs)?
+    };
     let path = State::path_for(&spec.root, &want.deployment);
     let state = State::load(&path)?;
     let mut lines = if defeat == NativeDefeat::IgnoreRunOnce {
@@ -944,11 +1093,16 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
         match Deployer::new(&backend, path, options(spec)).preflight(&want, state.as_ref()) {
             Ok(_) => {}
             Err(DeployError::Refused(rs)) => {
-                return Ok(refused(rs.iter().map(|r| r.to_string()).collect()))
+                let mut all: Vec<String> = rs.iter().map(|r| r.to_string()).collect();
+                all.append(&mut scaled_refusals);
+                return Ok(refused(all));
             }
             Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
             Err(e) => return Err(e.to_string()),
         }
+    }
+    if !scaled_refusals.is_empty() {
+        return Ok(refused(scaled_refusals));
     }
     match import_layouts(spec) {
         Ok(mut l) => lines.append(&mut l),
@@ -971,52 +1125,19 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     if !scaled || report.code != 0 {
         return Ok(report);
     }
-    // The scaled services: one scheduler loop each, in the foreground, until `melt deploy stop`.
-    let stop_file = stop_request(spec);
-    let _ = fs::remove_file(&stop_file);
-    let seen_path = stop_file.with_file_name("incarnations.json");
-    if let Some(dir) = seen_path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // The scaled services. Their replicas are the scheduler loop's, and the loop is its own long-lived process,
+    // `melt deploy scheduler <spec.yaml>`, so the deploy returns here with the reconcile result as its exit code
+    // (`docs/design/deploy.md`, "Worker scaling").
+    if defeat == NativeDefeat::SchedulerInForeground {
+        let r = crate::scheduler_wiring::scheduler(spec)?;
+        report.lines.extend(r.lines);
+        return Ok(report);
     }
-    let deps = ProductionDeps {
-        backend: Arc::new(RecordingBackend {
-            inner: Arc::new(backend),
-            seen: Arc::new(SeenIncarnations::open(&seen_path)?),
-        }),
-        queue_api: spec
-            .queue_api
-            .clone()
-            .ok_or("a scaled service needs queue_api: checked when the spec was parsed")?,
-    };
-    let stop = AtomicBool::new(false);
-    let lines = std::thread::scope(|s| {
-        s.spawn(|| {
-            while !stop.load(Ordering::SeqCst) {
-                if stop_file.exists() {
-                    stop.store(true, Ordering::SeqCst);
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        });
-        let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
-            for l in crate::scheduler_wiring::event_lines(svc, r) {
-                println!("{l}");
-            }
-            for o in f {
-                println!("{svc}: orphan {o:?}");
-            }
-        };
-        let out = run_scaled(spec, &deps, &stop, &observe, |_| {});
-        stop.store(true, Ordering::SeqCst);
-        out
-    });
-    let _ = fs::remove_file(&stop_file);
-    match lines {
-        Ok(l) => report.lines.extend(l),
-        Err(e) => {
-            report.lines.push(format!("error: {e}"));
-            report.code = 1;
-        }
+    for w in spec.services.iter().filter(|w| w.native.scale.is_some()) {
+        report.lines.push(format!(
+            "{}: scaled, its replicas are kept by the scheduler process `melt deploy scheduler <spec.yaml>`",
+            w.name
+        ));
     }
     Ok(report)
 }
@@ -1026,20 +1147,30 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
 /// workload. It sends no mutation and writes no file (`crate::deploy::plan`). `reach` is the defeat run's switch:
 /// `Apply` runs the deploy's reconcile instead of its preflight.
 pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
+    plan_with(spec, reach, NativeDefeat::None)
+}
+
+/// [`plan`] with a defeat run's fault. Only `SkipScaledPreflight` changes what a plan does.
+#[doc(hidden)]
+pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Report, String> {
     let mut want = match desired(spec) {
         Ok(d) => d,
         Err(rs) => return Ok(refused(rs)),
     };
-    let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
-    if scaled {
-        if let Err(rs) = wire_configs(spec) {
-            return Ok(refused(rs));
-        }
-    }
+    let configs = match wire_configs(spec) {
+        Ok(c) => c,
+        Err(rs) => return Ok(refused(rs)),
+    };
     let backend = connect(spec)?;
     if reach == Reach::Apply {
         return reconcile(spec, &backend, &want);
     }
+    // The scaled services are admitted against the provider's capabilities as the deploy admits them.
+    let mut scaled_refusals = if defeat == NativeDefeat::SkipScaledPreflight {
+        Vec::new()
+    } else {
+        preflight_scaled(&backend, &configs)?
+    };
     let path = State::path_for(&spec.root, &want.deployment);
     let state = State::load(&path)?;
     let skipped = skip_run_once(spec, &mut want, state.as_ref());
@@ -1050,11 +1181,16 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
     let (services, jobs) = match preflight {
         Ok(p) => p,
         Err(DeployError::Refused(rs)) => {
-            return Ok(refused(rs.iter().map(|r| r.to_string()).collect()))
+            let mut all: Vec<String> = rs.iter().map(|r| r.to_string()).collect();
+            all.append(&mut scaled_refusals);
+            return Ok(refused(all));
         }
         Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
         Err(e) => return Err(e.to_string()),
     };
+    if !scaled_refusals.is_empty() {
+        return Ok(refused(scaled_refusals));
+    }
     // Jobs run only when some service changes, as `Deployer::reconcile` decides.
     let any_change = services.iter().any(|p| p.action != Action::Adopt);
     let mut lines = vec![format!(
@@ -1106,7 +1242,7 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
     for w in &spec.services {
         if let Some(s) = &w.native.scale {
             lines.push(format!(
-                "{}: create (scaled: melt deploy runs its scheduler loop, min {}, max {})",
+                "{}: create (scaled: the melt deploy scheduler process runs its loop, min {}, max {})",
                 w.name, s.min, s.max
             ));
         }
@@ -1268,12 +1404,27 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    thread_local! {
+        /// Drop the disk and cpu mapping in `map_as` on this thread. Defeat runs only.
+        pub(super) static DROP_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 
+    /// The disk and cpu bounds a native workload must declare (`docs/design/deploy.md`, "Native resource bounds").
+    const BOUNDS: &str = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+
+    /// A one-service spec. A native one declares the bounds; a legacy one cannot.
     fn text(top: &str, svc: &str) -> String {
+        let bounds = if top.contains("provider: fastenv") {
+            BOUNDS
+        } else {
+            ""
+        };
         format!(
-            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n{svc}"
+            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n{bounds}{svc}"
         )
     }
 
@@ -1326,7 +1477,7 @@ mod tests {
         );
         // A job lists one the same way, and only the workload that lists it gets it.
         let job = Spec::parse(&format!(
-            "{}jobs:\n  - name: seed\n    image: registry.example/seed:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-worker\n    egress: ['models.example.net:8443']\n",
+            "{}jobs:\n  - name: seed\n    image: registry.example/seed:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-worker\n    egress: ['models.example.net:8443']\n{BOUNDS}",
             text(NATIVE_TOP, "    profile: native-service\n")
         ))
         .unwrap();
@@ -1601,6 +1752,130 @@ mod tests {
         assert!(e.contains("retries"), "{e}");
     }
 
+    // ---- native resource bounds (feature melt-native-spec-disk-and-cpu-bounds) ----------------------------------
+
+    /// Each workload's `(memory_bytes, cpus, pids, disk_bytes)` as `limits` holds them.
+    fn bounds_of(l: &Limits) -> (Option<u64>, Option<f64>, Option<u64>, Option<u64>) {
+        (l.memory_bytes, l.cpus, l.pids, l.disk_bytes)
+    }
+
+    #[test]
+    fn a_native_disk_and_cpu_bound_parse_and_map_for_every_workload_kind() {
+        let (s, dir) = typical_with(|t| t);
+        let d = desired(&s).expect("the typical profile declares every bound");
+        let got: Vec<(&str, _)> = d
+            .jobs
+            .iter()
+            .map(|j| (j.name.as_str(), bounds_of(&j.spec.limits)))
+            .chain(
+                d.services
+                    .iter()
+                    .map(|x| (x.name.as_str(), bounds_of(&x.spec.limits))),
+            )
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "seed",
+                    (Some(256 * MIB), Some(0.5), Some(64), Some(256 * MIB))
+                ),
+                (
+                    "postgres",
+                    (Some(512 * MIB), Some(1.0), Some(128), Some(2048 * MIB))
+                ),
+                (
+                    "api",
+                    (Some(256 * MIB), Some(1.0), Some(64), Some(256 * MIB))
+                ),
+            ]
+        );
+        // The scaled worker's template, which every replica starts from, carries its bounds too.
+        let w = wire_configs(&s).unwrap();
+        assert_eq!(
+            bounds_of(&w[0].template.limits),
+            (Some(256 * MIB), Some(1.0), Some(64), Some(512 * MIB))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_zero_or_legacy_disk_bound_and_a_zero_cpu_bound_are_refused_when_the_spec_loads() {
+        for (limits, want) in [
+            (
+                "{cpu_millis: 500, disk_mb: 0}",
+                "limits.disk_mb must be at least 1",
+            ),
+            (
+                "{cpu_millis: 0, disk_mb: 256}",
+                "limits.cpu_millis must be at least 1",
+            ),
+            (
+                "{cpu_millis: 500, disk_mb: -1}",
+                "disk_mb must be a whole number",
+            ),
+            ("{cpu_millis: 500, disk_gb: 1}", "unknown field disk_gb"),
+        ] {
+            // `text` declares `BOUNDS` for a native spec, so the limits under test replace them.
+            let spec = text(NATIVE_TOP, "    profile: native-service\n")
+                .replace(BOUNDS, &format!("    limits: {limits}\n"));
+            let e = Spec::parse(&spec).unwrap_err();
+            assert!(e.contains(want), "{limits}: {e}");
+        }
+        // The legacy launcher bounds no disk, so the field is refused by name, never ignored.
+        let e = Spec::parse(&text("", "    limits: {disk_mb: 256}\n")).unwrap_err();
+        assert!(
+            e.contains("web: limits.disk_mb needs provider: fastenv"),
+            "{e}"
+        );
+        let legacy_job = format!(
+            "jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    limits: {{disk_mb: 64}}\n"
+        );
+        let e = Spec::parse(&text(&legacy_job, "")).unwrap_err();
+        assert!(
+            e.contains("seed: limits.disk_mb needs provider: fastenv"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_native_workload_without_a_disk_or_cpu_bound_is_refused_at_plan_time_by_name() {
+        let (s, dir) = typical_with(|t| {
+            t.replace(
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}\n",
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000}\n",
+            )
+            .replace(
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 500, disk_mb: 256}\n",
+                "    limits: {memory_mb: 256, pids: 64, disk_mb: 256}\n",
+            )
+            .replace(
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 512}\n",
+                "",
+            )
+        });
+        // The spec loads: the fields are optional until the native plan maps the workload.
+        let r = desired(&s).unwrap_err();
+        for want in ["services.api.limits.disk_mb", "jobs.seed.limits.cpu_millis"] {
+            assert!(r.iter().any(|x| x.starts_with(want)), "{want}: {r:?}");
+        }
+        assert!(
+            !r.iter().any(|x| x.starts_with("services.postgres.")),
+            "postgres declares both: {r:?}"
+        );
+        // A scaled worker with no bound is refused when it is wired, before any replica is prepared.
+        let Err(e) = wire_configs(&s) else {
+            panic!("a worker with no bound was wired")
+        };
+        let e = e.join("; ");
+        assert!(
+            e.contains("services.worker.limits.disk_mb")
+                && e.contains("services.worker.limits.cpu_millis"),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_native_field_on_a_legacy_job_is_refused_not_ignored() {
         // A native field on a legacy job is refused, never ignored.
@@ -1630,11 +1905,18 @@ mod tests {
 
     // ---- worker scaling (feature melt-deploy-worker-scaling) ---------------------------------------------------
 
-    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key, worker_ca_file: /srv/wca.pem, worker_ca_key_file: /srv/wca.key}\n";
 
+    /// A native spec with a plain service and one worker. The worker declares `BOUNDS` unless `svc_extra` names
+    /// its own limits.
     fn scaled(svc_extra: &str) -> Spec {
+        let render_bounds = if svc_extra.contains("limits:") {
+            ""
+        } else {
+            BOUNDS
+        };
         Spec::parse(&format!(
-            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{svc_extra}"
+            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n{BOUNDS}  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{render_bounds}{svc_extra}"
         ))
         .unwrap()
     }
@@ -1642,7 +1924,7 @@ mod tests {
     #[test]
     fn spec_scale_maps_to_the_wire_and_scale_config_field_by_field() {
         let s = scaled(
-            "    limits: {memory_mb: 256, pids: 48}\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
+            "    limits: {memory_mb: 256, pids: 48, cpu_millis: 750, disk_mb: 300}\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
         );
         let cfgs = wire_configs(&s).unwrap();
         assert_eq!(cfgs.len(), 1, "only the scaled service is wired");
@@ -1679,6 +1961,9 @@ mod tests {
         assert_eq!(c.template.command, vec!["/worker"]);
         assert_eq!(c.template.network.egress, vec!["queue-api"]);
         assert_eq!(c.template.tier, "grant");
+        // Every replica is started with the worker's own disk and cpu bounds.
+        assert_eq!(c.template.limits.disk_bytes, Some(300 * MIB));
+        assert_eq!(c.template.limits.cpus, Some(0.75));
 
         // Defaults: agent type is the service name, the scheduler's own defaults for the rest.
         let s = scaled("    scale: {max: 2}\n");
@@ -1787,7 +2072,7 @@ mod tests {
         fn text(&self, api_extra: &str) -> String {
             let d = self.dir.display();
             format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n{api_extra}"
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n{BOUNDS}    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n{api_extra}"
             )
         }
     }
@@ -1919,6 +2204,113 @@ mod tests {
         assert!(s.provider.effects().is_empty());
     }
 
+    /// The plan spec text with a scaled worker after `api`, whose egress names `egress`.
+    fn with_scaled_worker_text(s: &Served, egress: &str) -> String {
+        let worker = format!(
+            "  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [{egress}]\n{BOUNDS}    scale: {{max: 2}}\n"
+        );
+        s.text(&worker)
+            .replacen("runtime:\n", &format!("{QUEUE_API}runtime:\n"), 1)
+    }
+
+    fn with_scaled_worker(s: &Served, egress: &str) -> Spec {
+        Spec::parse(&with_scaled_worker_text(s, egress)).unwrap()
+    }
+
+    #[test]
+    fn a_scaled_worker_naming_an_undeclared_egress_endpoint_is_refused_by_plan_and_deploy() {
+        let s = Served::new("scaled-egress");
+        // Declared egress: the plan admits the worker and lists it as scaled.
+        let ok = plan(&with_scaled_worker(&s, "queue-api"), Reach::ReadOnly).unwrap();
+        assert_eq!(ok.code, 0, "{:?}", ok.lines);
+        assert!(
+            ok.lines
+                .iter()
+                .any(|l| l.starts_with("render: create (scaled")),
+            "{:?}",
+            ok.lines
+        );
+        // An endpoint only the scaled worker names, which the provider does not declare.
+        let bad = with_scaled_worker(&s, "queue-api, vendor-api");
+        let r = plan(&bad, Reach::ReadOnly).unwrap();
+        assert_ne!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines.iter().any(|l| l.starts_with("refused: ")
+                && l.contains("services.render.network.egress")
+                && l.contains("vendor-api")),
+            "the worker and the endpoint are not named: {:?}",
+            r.lines
+        );
+        assert!(
+            !r.lines.iter().any(|l| l.contains("create (scaled")),
+            "{:?}",
+            r.lines
+        );
+        assert_eq!(r.lines.last().unwrap(), "nothing was changed");
+        // The deploy refuses the same spec before any mutation.
+        let before = tree_digest(&s.root());
+        let d = deploy(&bad).unwrap();
+        assert_ne!(d.code, 0, "{:?}", d.lines);
+        assert!(
+            d.lines.iter().any(|l| l.starts_with("refused: ")
+                && l.contains("services.render.network.egress")
+                && l.contains("vendor-api")),
+            "{:?}",
+            d.lines
+        );
+        assert!(
+            s.provider.effects().is_empty(),
+            "the deploy mutated: {:?}",
+            s.provider.effects()
+        );
+        assert_eq!(
+            tree_digest(&s.root()),
+            before,
+            "the deploy wrote the runtime root"
+        );
+        // An unproven profile and credential mode on the worker are refused by name too.
+        let unproven = Spec::parse(
+            &with_scaled_worker_text(&s, "queue-api")
+                .replace("profile: native-worker", "profile: native-unproven"),
+        )
+        .unwrap();
+        let r = plan(&unproven, Reach::ReadOnly).unwrap();
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("services.render.profile")),
+            "{:?}",
+            r.lines
+        );
+        s.provider.set_credential_modes(&[]);
+        let r = plan(&with_scaled_worker(&s, "queue-api"), Reach::ReadOnly).unwrap();
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("services.render.credentials.mode")),
+            "{:?}",
+            r.lines
+        );
+    }
+
+    #[test]
+    fn defeat_a_plan_that_skips_scaled_services_in_preflight_admits_the_undeclared_endpoint() {
+        // The defeat run of the test above: with the scaled services left out of the preflight, the plan exits 0
+        // and prints create (scaled) for a worker the provider would refuse.
+        let s = Served::new("scaled-defeat");
+        let bad = with_scaled_worker(&s, "queue-api, vendor-api");
+        let r = plan_with(&bad, Reach::ReadOnly, NativeDefeat::SkipScaledPreflight).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.starts_with("render: create (scaled")),
+            "{:?}",
+            r.lines
+        );
+        assert!(!r.lines.iter().any(|l| l.contains("vendor-api")));
+    }
+
     #[test]
     fn a_native_plan_leaves_the_runtime_root_byte_identical() {
         let s = Served::new("root");
@@ -1974,6 +2366,8 @@ mod tests {
     struct Native {
         dir: PathBuf,
         provider: FixtureProvider,
+        /// The `limits` of every snapshot tool job the provider received, recorded by the operator thread.
+        tool_limits: Arc<Mutex<Vec<serde_json::Value>>>,
     }
 
     impl Native {
@@ -1989,7 +2383,11 @@ mod tests {
             provider.set_egress(&["db"]);
             provider.set_volume_root(&dir.join("vols"));
             serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
-            Native { dir, provider }
+            Native {
+                dir,
+                provider,
+                tool_limits: Arc::default(),
+            }
         }
 
         fn snaps(&self) -> PathBuf {
@@ -2000,7 +2398,7 @@ mod tests {
         fn spec(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> Spec {
             let d = self.dir.display();
             Spec::parse(&format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n{BOUNDS}    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
             ))
             .unwrap()
         }
@@ -2037,6 +2435,7 @@ mod tests {
     fn operator(n: &Native, migrate_code: Arc<AtomicI32>, stop: Arc<AtomicBool>) -> Seen {
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let (provider, snaps, log) = (n.provider.clone(), n.snaps(), seen.clone());
+        let tool_limits = n.tool_limits.clone();
         std::thread::spawn(move || {
             // A job is ended only once it is activated: a prepared job that ended could not be activated.
             let mut ended: HashMap<String, usize> = HashMap::new();
@@ -2061,6 +2460,7 @@ mod tests {
                         continue;
                     }
                     let spec = provider.spec_json("db-snapshot").unwrap();
+                    tool_limits.lock().unwrap().push(spec["limits"].clone());
                     let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
                     let host = |p: &str| snaps.join(p.strip_prefix("/run/snapshot/").unwrap());
                     let after = |flag: &str| {
@@ -2181,6 +2581,61 @@ mod tests {
             "the restore test would still pass without the snapshot call: {:?}",
             r.lines
         );
+    }
+
+    /// Whether the provider received the declared disk and cpu bounds (`BOUNDS`) for the database, the job, the
+    /// api and every snapshot tool job, as `limits.disk_bytes` and `limits.cpus`.
+    fn bounds_sent(n: &Native) -> Result<(), String> {
+        let want = (serde_json::json!(256 * MIB), serde_json::json!(0.5));
+        let mut got: Vec<(String, serde_json::Value)> = ["db", "migrate", "api"]
+            .iter()
+            .map(|svc| {
+                let spec = n
+                    .provider
+                    .spec_json(svc)
+                    .ok_or_else(|| format!("the provider received no spec for {svc}"))?;
+                Ok((svc.to_string(), spec["limits"].clone()))
+            })
+            .collect::<Result<_, String>>()?;
+        let tools = n.tool_limits.lock().unwrap().clone();
+        if tools.is_empty() {
+            return Err("no snapshot tool job ran".into());
+        }
+        got.extend(tools.into_iter().map(|l| ("db-snapshot".to_string(), l)));
+        for (svc, l) in got {
+            if (l["disk_bytes"].clone(), l["cpus"].clone()) != want {
+                return Err(format!("{svc} was sent limits {l}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deploy the snapshot spec once, the migration exiting 0, so every workload and tool job is prepared.
+    fn deploy_snapshot_spec(n: &Native) {
+        let stop = Arc::new(AtomicBool::new(false));
+        operator(n, Arc::new(AtomicI32::new(0)), stop.clone());
+        let r = deploy(&n.snapshot_spec()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+    }
+
+    #[test]
+    fn a_native_deploy_sends_the_disk_and_cpu_bounds_of_every_workload_and_tool_job() {
+        let n = Native::new("bounds");
+        deploy_snapshot_spec(&n);
+        bounds_sent(&n).unwrap();
+    }
+
+    /// The defeat run: a mapping that drops the disk and cpu bounds still deploys against the fixture, which
+    /// enforces no admission, and the limits assertion of the test above fails.
+    #[test]
+    fn defeat_run_dropping_the_bound_mapping_fails_the_limits_assertion() {
+        let n = Native::new("boundsdefeat");
+        tests::DROP_BOUNDS.with(|d| d.set(true));
+        deploy_snapshot_spec(&n);
+        tests::DROP_BOUNDS.with(|d| d.set(false));
+        let e = bounds_sent(&n).expect_err("the limits assertion passed without the mapping");
+        assert!(e.contains("disk_bytes\":null"), "{e}");
     }
 
     #[test]

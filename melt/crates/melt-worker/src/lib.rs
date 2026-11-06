@@ -6,15 +6,19 @@
 
 pub mod config;
 pub mod spawn;
+pub mod telemetry;
 pub mod transport;
 pub mod worker;
 
 pub use config::{PayloadRetry, WorkerConfig};
+pub use telemetry::{
+    HandlerSpan, TaskTelemetry, TelemetryBatch, TelemetryReceipt, WorkerLog, WorkerSpan,
+};
 pub use transport::{
     DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerRow, WorkerScope,
 };
 pub use worker::{
-    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
-    Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadRead, PayloadReceipt, Shutdown, Task, Wake,
-    Worker, WorkerIdentity,
+    current_trace, ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel,
+    FailureDisposition, Handler, Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadRead,
+    PayloadReceipt, Shutdown, Task, Wake, Worker, WorkerIdentity, TASK_SPAN_NAME,
 };

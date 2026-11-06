@@ -599,6 +599,31 @@ pub struct ServiceView {
     pub health: HealthState,
     pub exit: Option<ExitView>,
     pub note: Option<String>,
+    /// The incarnation's observed disk use, when the provider observes it (feature
+    /// `fastenv-observed-disk-in-snapshot`). Absent from the encoding when `None`, so a client
+    /// built before the field reads the same snapshot. `None` means not observed, never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskUsage>,
+}
+
+/// What a provider observed of one incarnation's disk use: the bytes and inodes its writable
+/// volumes hold, walked after the fact (`quota::volume::Volumes::observe_usage`). With `bound`
+/// `Observed` it is a report, never a bound: a write past `limit_bytes` was not refused, and
+/// `over` says it happened. A provider that declares `Observed` never reports `Hard` here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUsage {
+    /// The provider's declared disk bound, as in `Capabilities::disk`.
+    pub bound: DiskBound,
+    /// Allocated bytes, not apparent size: a sparse file is not free.
+    pub bytes: u64,
+    pub inodes: u64,
+    /// The incarnation's declared `limits.disk_bytes`.
+    pub limit_bytes: Option<u64>,
+    /// `bytes` is above `limit_bytes`, or a volume is above its own byte or inode budget.
+    pub over: bool,
+    /// `true` once the incarnation ended and its volumes detached: the figures are the last
+    /// observation, frozen, and later writers of the same volume never move them.
+    pub final_reading: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -936,9 +961,13 @@ impl Capabilities {
                 Some(&format!("health:{port}")),
             ));
         };
-        // A TCP probe is served as the first scoped path of the endpoint, so
-        // there is no readiness that is not a scoped request.
-        let want = path.unwrap_or_else(|| h.paths.first().map(String::as_str).unwrap_or(""));
+        // A TCP probe names no path, so it needs no path scoped: the declared
+        // endpoint on its port is the whole admission. An HTTP probe asks for
+        // a path, and only a path the endpoint scopes is admitted
+        // (`fastenv-tcp-probe-needs-no-path-scope`).
+        let Some(want) = path else {
+            return Ok(());
+        };
         if !h.paths.iter().any(|p| p == want) {
             return Err(Refusal::new(
                 "readiness",

@@ -1195,6 +1195,10 @@ fn mount_ids(v: Option<&Value>) -> Result<Vec<String>, Refusal> {
 /// A request line a caller sent, after its token is removed.
 struct View {
     op: String,
+    /// A version 1 line (`body.op` or `query`). Its `exec` is the lifecycle
+    /// mutation on an exact incarnation inside a scope, never the version 0
+    /// fork `exec`, so the fork ownership rule does not apply to it.
+    v1: bool,
     scope: Option<(String, String)>,
     /// The incarnation a `logs` request names. Its scope is the journal's
     /// record, never this field's neighbour `scope`.
@@ -1335,6 +1339,7 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
     }
     Ok(View {
         op,
+        v1: true,
         scope: scope_of(top)?,
         incarnation: top
             .get("incarnation")
@@ -1402,7 +1407,7 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
     }
     if v.scope.is_none()
         && resolved.is_none()
-        && !FORK_OPS.contains(&v.op.as_str())
+        && !(FORK_OPS.contains(&v.op.as_str()) && !v.v1)
         && !SCOPELESS.contains(&v.op.as_str())
     {
         return Err(refuse("scope", SCOPE_REQUIRED));
@@ -1508,6 +1513,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     };
     Ok(View {
         op,
+        v1: false,
         scope,
         incarnation: top
             .get("incarnation")
@@ -1528,6 +1534,29 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
             .map(str::to_owned),
         resources,
     })
+}
+
+/// The narrowest grant under which the gate admits `line`, or the gate's own refusal of the line's
+/// shape. For a host controller that issues itself a token per request (the native conformance
+/// provider, `conformance::native`), so a case sees what the backend decides and never a refusal
+/// caused only by the harness's own token. A `logs` line names an incarnation, whose scope is the
+/// journal's record, so it is covered only by a scope the caller already holds.
+pub fn grant_covering(line: &Value) -> Result<Grant, Refusal> {
+    let v = view_of(line)?;
+    let mut g = Grant::default();
+    g.ops.insert(v.op);
+    if let Some((d, s)) = v.scope {
+        g.deployments.insert(d);
+        g.services.insert(s);
+    }
+    g.images.extend(v.images);
+    g.endpoints.extend(v.endpoints);
+    g.endpoints.extend(v.ingress);
+    g.mounts.extend(v.mounts);
+    g.tiers.extend(v.tier);
+    g.profiles.extend(v.profile);
+    g.ceilings.extend(v.resources);
+    Ok(g)
 }
 
 /// A claim on a fork name, taken only when the operation succeeds.
@@ -1744,7 +1773,7 @@ impl Conn {
         // A version 0 fork operation: a name is not authority. The caller must
         // own the fork, and a fork nobody here created belongs to nobody.
         let mut claim = None;
-        if FORK_OPS.contains(&v.op.as_str()) {
+        if FORK_OPS.contains(&v.op.as_str()) && !v.v1 {
             let name = v
                 .fork
                 .clone()

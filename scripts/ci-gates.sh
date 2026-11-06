@@ -252,6 +252,10 @@ check python3 scripts/check-cargo-audit.py
 # aws-lc, or HTTP client in its tree, an exact pin, and a deps.md line per new crate.
 check bash scripts/check-melt-auth-deps.sh
 check bash tests/melt-auth-deps-selftest.sh
+# No Melt library crate turns on serde_json/preserve_order, which Cargo would turn on for every crate in a
+# consumer's build. The selftest's defeat run turns it back on and needs the check to fail.
+check bash scripts/check-melt-preserve-order.sh
+check bash tests/melt-preserve-order-selftest.sh
 
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
@@ -449,6 +453,11 @@ check melt_check
 # bought adapter on and off (melt/docs/decisions.md, 2026-11-04). Offline: cargo tree and cargo metadata only.
 check bash scripts/check-melt-inference-deps.sh
 check bash tests/melt-inference-deps-selftest.sh
+# A worker's export path links no database crate and no telemetry store: `cargo tree -p melt-worker` names no
+# melt-auth, melt-data, melt-pg, postgres-protocol, melt-telemetry or melt-queue (WORKER-P-001, TQ-X-006;
+# melt/docs/design/telemetry.md, "Workers"). Offline: cargo tree only.
+check bash scripts/check-melt-worker-deps.sh
+check bash tests/melt-worker-deps-selftest.sh
 
 step "blueprint gates"
 # Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms

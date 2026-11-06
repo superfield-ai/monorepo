@@ -591,7 +591,7 @@ fn caller_pid() -> String {
 
 // ---- the advertised contract ------------------------------------------------
 
-/// The server advertises the five mutations it implements, the one tier and the
+/// The server advertises the seven mutations it implements, the one tier and the
 /// one credential mode, and nothing else. An unimplemented operation is refused
 /// by name with the capability it lacks.
 #[test]
@@ -606,7 +606,7 @@ fn the_server_advertises_only_what_it_implements() {
     assert_eq!(caps.credential_modes, vec!["none"]);
     assert_eq!(
         caps.operations,
-        vec!["create", "prepare", "activate", "stop", "remove"]
+        vec!["create", "prepare", "activate", "replace", "stop", "exec", "remove"]
     );
     assert!(caps.durable_operations, "the journal is durable");
     assert!(caps.generations, "generations are allocated and compared");

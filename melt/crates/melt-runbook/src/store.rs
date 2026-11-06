@@ -50,6 +50,10 @@ pub struct Record {
     /// For an attestation: who decided, and what they wrote.
     pub who: Option<String>,
     pub detail: Option<String>,
+    /// An operation binds its records to one approval (design: docs/design/runbooks.md, "Runbook kinds"). On the
+    /// attestation of `authorize-operation`: a fresh random id each time a person approves. On a run or check step's
+    /// completion: the id of the approval it ran under, so a later approval runs the step again. `None` elsewhere.
+    pub approval: Option<String>,
 }
 
 #[derive(Debug)]
@@ -158,6 +162,7 @@ pub(crate) fn seal(kms: &Kms, r: &Record) -> Result<String, StoreError> {
     let body = json!({
         "kind": r.kind.name(), "runbook": r.runbook, "digest": r.digest, "step": r.step, "flow_hash": r.flow_hash, "depends_hash": r.depends_hash,
         "created_at": r.created_at, "expires_at": r.expires_at, "node": r.node, "who": r.who, "detail": r.detail,
+        "approval": r.approval,
     })
     .to_string();
     kms.encrypt(
@@ -204,6 +209,7 @@ pub(crate) fn open(
         node: s("node").unwrap_or_default(),
         who: s("who"),
         detail: s("detail"),
+        approval: s("approval"),
     })
 }
 
