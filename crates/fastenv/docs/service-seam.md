@@ -898,8 +898,21 @@ so each other principal is a process of its own: `fastenv-line-client`, started 
 - `image-admission-at-native-and-ci-backends`: the gate admits only the pinned digest the grant names. Four
   unpinned forms, an ungranted digest and a digest another grant has warmed are refused. The server's own
   admission needs an authorized registry descriptor socket. A throwaway server has none unless one is
-  configured, so on a developer host the case is `not covered` and names that socket. No CI backend is
-  wired to an authorized registry cache.
+  configured, so a harness started with `NativeHarness::start` reports the case `not covered` and names
+  that socket. No CI backend is wired to an authorized registry cache.
+
+  `NativeHarness::start_with_registry` (feature `fastenv-throwaway-authorized-registry`) configures one.
+  It starts `conformance::registry_stand_in::RegistryStandIn` on a Unix socket under the throwaway parent,
+  serves one layer built from the host's own `/bin/sh`, `sleep` and `true` and their shared objects
+  (`job_root_layer`, uid 0, mtime 0, so the digest depends on the host's binaries and is never committed),
+  and sets `throwaway::Integrations::images` to it. The stand-in answers the descriptor transport in the
+  order ctl documents, checks the caller against `SO_PEERCRED` and the bytes against the digest, and
+  honours no defeat flag. It is not ctl's code. Nothing reaches the network. The harness enrolls each
+  principal it enrolls at the gate in the registry too, for the image's repository only, through
+  `ImageAdmission::enroll_controller`: the digests still come from the principal's verified token. The
+  case's positive control is then the served digest, since a server with its own admission runs only a
+  digest its registry serves. `crates/fastenv/tests/native_images.rs` runs the case at grant tier, and its
+  defeat run rewrites each unpinned image to the served digest and fails the case.
 
 The positive cases need the profile advertised: the server advertises `native-worker` only, so they run
 there and report `refused, unsupported` for `native-service`. `crates/fastenv/tests/native_conformance.rs`

@@ -42,7 +42,7 @@ use std::sync::Mutex;
 use crate::backend::ImageRef;
 use crate::layer_cache::{ExpansionLimits, LayerCache, PinnedLayer};
 use crate::registry_source::{
-    DescriptorTransport, LiveRegistrySource, Preparation, RegistryAuthority,
+    DescriptorTransport, LiveRegistrySource, Preparation, RegistryAuthority, RegistryEnrollment,
 };
 use crate::socket_grant::AdmittedAuthority;
 use crate::wire_server::{ImageAdmission, Server, SERVED_CONTROLLER_OPERATIONS, SERVED_MUTATIONS};
@@ -373,6 +373,12 @@ impl<T: DescriptorTransport + Send + Sync> ImageAdmission for LiveImageAdmission
             self.cache.recheck(p).map_err(|e| e.name().to_owned())?;
         }
         Ok(Some(p.tree().to_path_buf()))
+    }
+
+    fn enroll_controller(&self, principal: &str, repositories: &[&str]) -> Result<(), String> {
+        self.authority
+            .enroll(RegistryEnrollment::controller(principal, repositories))
+            .map_err(|e| e.name().to_owned())
     }
 
     fn release(&self, holder: &str) {

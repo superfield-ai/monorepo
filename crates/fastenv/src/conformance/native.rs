@@ -47,7 +47,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::cases_identity::REPOSITORY;
 use super::cases_identity::{IdentityControl, PrincipalClient};
+use super::registry_stand_in::{
+    job_root_layer, RegistryStandIn, POLICY_REVISION as STAND_IN_POLICY_REVISION,
+};
 use super::{
     EvidenceTier, FaultControl, Harness, HostInfo, NetworkControl, ProviderKind, Report, Subject,
     VolumeControl, Workload,
@@ -64,6 +68,7 @@ use crate::quota::admission::DiskGuarantee;
 use crate::quota::volume::{Access, JournalLiveness, NewVolume, Retain, Volumes};
 use crate::socket_grant::{grant_covering, Grant};
 use crate::throwaway::{self, Hooks, ThrowawayServer};
+use crate::wire_serve::ImagesConfig;
 use crate::wire_server::Server;
 
 /// The provider name a native subject carries.
@@ -482,6 +487,10 @@ pub struct NativeOptions {
 /// (`throwaway::Integrations::host_binds`), so the harness's server binds the host's `/usr` and `/bin`.
 pub const NATIVE_SERVICE: [&str; 3] = ["/bin/sh", "-c", "exec sleep 300"];
 
+/// The programs the registry stand-in's image holds, at these paths, with their shared objects: what
+/// [`NATIVE_SERVICE`] and [`NATIVE_EXEC`] run. A job with an admitted image sees only the image's tree.
+pub const REGISTRY_IMAGE_PROGRAMS: [&str; 3] = ["/bin/sh", "/bin/sleep", "/bin/true"];
+
 /// The exec a native workload with no service argv runs in its running service.
 pub const NATIVE_EXEC: [&str; 1] = ["/bin/true"];
 
@@ -514,6 +523,9 @@ pub struct NativeHarness {
     host: HostInfo,
     faults: Option<NativeFaults>,
     server: ThrowawayServer,
+    /// The local authorized registry the server's image admission asks, when
+    /// [`NativeHarness::start_with_registry`] started one. It outlives the server.
+    registry: Option<RegistryStandIn>,
     /// The far end of the declared egress endpoint, when the harness configured the relay table.
     peer: Option<RelayPeer>,
 }
@@ -794,6 +806,51 @@ impl NativeHarness {
         Self::build(opts, Some(NativeFaults::new()))
     }
 
+    /// The same, with a local authorized registry stand-in ([`RegistryStandIn`]) the server's image
+    /// admission asks. The stand-in serves one layer built from this host's own `/bin/sh`, `sleep` and
+    /// `true` and their shared objects, under the identity cases' repository, and that pinned digest is
+    /// the harness's [`IdentityControl::authorized_image`]. The options' `integrations.images` and
+    /// `authorized_image` are replaced by the stand-in's. Nothing is fetched: the socket and blobs are
+    /// under `opts.server.parent`.
+    pub fn start_with_registry(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
+        let refuse = |what: String| NativeRefusal::Server(throwaway::Refusal::Config(what));
+        let tag = crate::journal::fresh_uuid().map_err(|e| refuse(format!("uuid: {e}")))?;
+        let dir = opts.server.parent.join(format!("reg-{}", &tag[..8]));
+        std::fs::create_dir_all(&dir).map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
+        let mut registry =
+            RegistryStandIn::start(&dir).map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+        // The socket, the blobs and the layer cache go with the harness.
+        registry.remove_on_drop(dir.clone());
+        let layer = job_root_layer(&REGISTRY_IMAGE_PROGRAMS)
+            .map_err(|e| refuse(format!("the job root layer: {e}")))?;
+        let digest = registry
+            .serve(REPOSITORY, &layer)
+            .map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+        let mut opts = opts.clone();
+        opts.server.integrations.images = Some(ImagesConfig {
+            cache_dir: dir.join("cache"),
+            registry_socket: registry.socket().to_path_buf(),
+            policy_revision: STAND_IN_POLICY_REVISION,
+            // Each principal is enrolled when the harness enrolls it at the gate.
+            principals: BTreeMap::new(),
+            max_bytes: 256 << 20,
+            max_files: 10_000,
+            max_secs: 60,
+        });
+        opts.authorized_image = Some(ImageRef {
+            repository: REPOSITORY.to_owned(),
+            digest,
+        });
+        let mut h = Self::build(&opts, None)?;
+        h.registry = Some(registry);
+        Ok(h)
+    }
+
+    /// The registry stand-in, when the harness started one.
+    pub fn registry(&self) -> Option<&RegistryStandIn> {
+        self.registry.as_ref()
+    }
+
     /// The same as [`NativeHarness::start`], with the server's relay table configured: the harness
     /// runs a far end on host loopback and adds [`PEER_ENDPOINT`] for it ([`peer_declaration`]) to
     /// whatever table `opts` names, then serves [`NetworkControl`] so the networking case completes
@@ -839,6 +896,7 @@ impl NativeHarness {
             host: HostInfo::observe(),
             faults,
             server,
+            registry: None,
             peer: None,
         })
     }
@@ -1067,6 +1125,16 @@ impl IdentityControl for NativeHarness {
         let client = self.client.as_ref().ok_or(
             "no fastenv-line-client binary was named (NativeOptions::client), so no other principal can send from a process of its own",
         )?;
+        // The operator enrolls the principal in the registry as it enrolls it at the gate: the
+        // repository of the authorized image only. The digests still come from the principal's token.
+        if let (Some(img), Some(images)) = (
+            &self.authorized_image,
+            &self.server.server().config().images,
+        ) {
+            images
+                .enroll_controller(principal, &[img.repository.as_str()])
+                .map_err(|e| format!("registry enrollment of {principal}: {e}"))?;
+        }
         let dir = self.server.root().join(format!("principal-{principal}"));
         std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let fifo = dir.join("requests");

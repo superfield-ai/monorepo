@@ -37,6 +37,7 @@ pub mod fixture;
 pub mod acceptance;
 pub mod foundation;
 pub mod native;
+pub mod registry_stand_in;
 pub mod release;
 
 use std::cell::Cell;
@@ -987,6 +988,16 @@ impl<'a> Ctx<'a> {
 
 /// Run the cases `profile` requires against `h`.
 pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
+    run_selected(h, profile, |_| true)
+}
+
+/// Run only the cases named in `ids` among those `profile` requires. The report holds those cases only,
+/// so it is never a profile run: [`Report::validate`] refuses one with a required case removed.
+pub fn run_cases(h: &dyn Harness, profile: &str, ids: &[&str]) -> Report {
+    run_selected(h, profile, |id| ids.contains(&id))
+}
+
+fn run_selected(h: &dyn Harness, profile: &str, pick: impl Fn(&str) -> bool) -> Report {
     let subject = h.subject();
     let caps = h.backend().capabilities();
     let advertised = caps
@@ -1009,7 +1020,10 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         n: Cell::new(0),
     };
     let mut results = Vec::new();
-    for spec in CATALOG.iter().filter(|c| c.profiles.contains(&profile)) {
+    for spec in CATALOG
+        .iter()
+        .filter(|c| c.profiles.contains(&profile) && pick(c.id))
+    {
         ctx.n.set(0);
         let outcome = match (&caps, spec.run) {
             (_, None) => {
