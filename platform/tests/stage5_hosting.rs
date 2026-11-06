@@ -59,16 +59,12 @@ fn wait_gone(pid: &str) {
 fn a_deployment_survives_a_restart_with_its_data() {
     let h = Host::new();
     let work = h.dir.join("work");
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = write_image(&h.layout, &platform_image("1")).digest;
     let release = h.spec(
         "platform-1",
-        &h.seed_job(&image, &admin),
-        &[h.edge(&image, &app_password, &token, "")],
+        &h.seed_job(&image),
+        &[h.edge(&image, &token, "")],
     );
     let run = h.deploy(&release);
     assert_eq!(run.code, 0, "{}", run.text);
@@ -132,17 +128,9 @@ fn a_deployment_survives_a_restart_with_its_data() {
 fn a_failed_release_rolls_back_to_the_previous_release_and_not_the_first() {
     let h = Host::new();
     let work = h.dir.join("work");
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let release = |name: &str, digest: &Digest, env: &str| {
-        h.spec(
-            name,
-            &h.seed_job(digest, &admin),
-            &[h.edge(digest, &app_password, &token, env)],
-        )
+        h.spec(name, &h.seed_job(digest), &[h.edge(digest, &token, env)])
     };
     let image1 = write_image(&h.layout, &platform_image("1")).digest;
     let image2 = write_image(&h.layout, &platform_image("2")).digest;

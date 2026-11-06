@@ -125,8 +125,8 @@ async fn main() -> BoxResult<()> {
 
 /// The pre-rollout step. It applies the schema seed and exits. It never runs at API startup.
 fn run_seed() -> BoxResult<()> {
-    let opts = registry::options_from_env_with(registry::Timeouts::SEED)
-        .ok_or("PLATFORM_DB_* settings are required")?;
+    let opts = registry::db_options_from_env_with(registry::Timeouts::SEED)?
+        .ok_or("MELT_DB_* settings are required")?;
     let mut conn = melt_pg::Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
     seed::apply(&mut conn).map_err(|e| format!("seed failed: {e}"))?;
     println!("platform schema seeded at version {}", seed::SCHEMA_VERSION);
@@ -245,25 +245,20 @@ async fn run_worker() -> BoxResult<()> {
         match registry::options_from_env() {
             Some(opts) => {
                 // A second read of the same settings: ConnectOptions is not Clone.
-                let pool = melt_pg::Pool::new(
-                    registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                    4,
-                );
+                let pool =
+                    melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 4);
                 let registry = tokio::task::spawn_blocking(move || registry::Registry::open(opts))
                     .await?
                     .map_err(|e| format!("worker refuses to start: {e}"))?;
                 // Usage events wait on melt-queue; this loop records them into the ledger, once each.
                 let ledger = Arc::new(billing::Ledger::new(melt_pg::Pool::new(
-                    registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                    registry::options_from_env().ok_or("MELT_DB_* changed")?,
                     2,
                 )));
                 // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
                 // Every Git push and fetch is recorded there too (`git_audit`).
                 let audit = Arc::new(melt_data::audit::AuditLog::new(
-                    melt_pg::Pool::new(
-                        registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                        4,
-                    ),
+                    melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 4),
                     Arc::new(
                         melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
                             .map_err(|e| format!("audit key: {e:?}"))?,
@@ -275,10 +270,7 @@ async fn run_worker() -> BoxResult<()> {
                 std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
                 // Each enrolled tenant's telemetry is expired under its retention policy, audited (`telemetry.rs`).
                 telemetry::spawn_sweep(
-                    melt_pg::Pool::new(
-                        registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                        2,
-                    ),
+                    melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 2),
                     audit.clone(),
                     telemetry::sweep_interval()
                         .map_err(|e| format!("worker refuses to start: {e}"))?,
@@ -288,7 +280,7 @@ async fn run_worker() -> BoxResult<()> {
                 if let Some(d) = &deploys {
                     d.set_enroller(Arc::new(telemetry::DeployEnroller {
                         pool: melt_pg::Pool::new(
-                            registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                            registry::options_from_env().ok_or("MELT_DB_* changed")?,
                             2,
                         ),
                         audit: audit.clone(),
@@ -308,7 +300,7 @@ async fn run_worker() -> BoxResult<()> {
                         dispatch::spawn_loop(
                             d.clone(),
                             melt_pg::Pool::new(
-                                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                                registry::options_from_env().ok_or("MELT_DB_* changed")?,
                                 2,
                             ),
                             dispatch_every,
@@ -349,8 +341,9 @@ async fn run_worker() -> BoxResult<()> {
 }
 
 async fn run_api() -> BoxResult<()> {
-    // An unreadable password file would turn the registry off without a word, so refuse to start instead.
-    registry::secret_env("PLATFORM_DB_PASSWORD")?;
+    // Refused database settings would turn the registry off without a word, so refuse to start instead: a retired
+    // `PLATFORM_DB_*` key, `MELT_DB_PASSWORD_FILE`, or a partial setting (`registry::check_db_env`).
+    registry::check_db_env()?;
     let token = registry::secret_env("PLATFORM_TOKEN")?
         .ok_or("PLATFORM_TOKEN or PLATFORM_TOKEN_FILE is required")?;
     if token.len() < 32 {
@@ -417,14 +410,9 @@ async fn run_api() -> BoxResult<()> {
     // The worker gets its own environment: the data directory and nothing else. No token.
     let mut worker_cmd = Command::new(std::env::current_exe()?);
     worker_cmd.arg("worker").env_clear();
-    // The worker owns the registry, so it gets the database settings. It never gets the token.
+    // The worker owns the registry, so it gets the database settings, melt-pg's `MELT_DB_*` (chained below). It
+    // never gets the token.
     for key in [
-        "PLATFORM_DB_HOST",
-        "PLATFORM_DB_PORT",
-        "PLATFORM_DB_USER",
-        "PLATFORM_DB_PASSWORD",
-        "PLATFORM_DB_PASSWORD_FILE",
-        "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
         "PLATFORM_QUEUE_SWEEP_SECS",
         // Dave's model provider. The worker calls it, so the worker reads the key file.
@@ -469,6 +457,7 @@ async fn run_api() -> BoxResult<()> {
         telemetry::SWEEP_ENV,
     ]
     .into_iter()
+    .chain(melt_pg::CONFIG_KEYS)
     .chain(quota::WORKER_ENV)
     // The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
     .chain(ci_runs::WORKER_ENV.iter().copied())

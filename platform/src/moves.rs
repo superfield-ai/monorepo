@@ -262,7 +262,7 @@ pub fn run_scoped(admin: &ConnectOptions, throttle: Duration) -> Result<Vec<Prog
 
 /// `superfield-platform moves run|status`.
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let opts = crate::registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
+    let opts = crate::registry::options_from_env().ok_or("MELT_DB_* settings are required")?;
     match args {
         [cmd] if cmd == "run" => {
             for p in run_scoped(&opts, Duration::from_millis(50))? {
