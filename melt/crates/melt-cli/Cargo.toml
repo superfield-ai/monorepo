@@ -31,8 +31,8 @@ base64 = "0.23.1"
 hkdf = "0.13.0"
 melt-auth = { version = "0.1.0", path = "../melt-auth" }
 melt-data = { version = "0.1.0", path = "../melt-data" }
-# `melt migrate` resolves a seed's `include` of "melt-queue" to `QUEUE_DDL`. melt-worker links it already.
-melt-queue = { version = "0.1.0", path = "../melt-queue" }
+# `melt migrate` resolves a seed's `include` through the table apps link too (`melt_seed_includes`).
+melt-seed-includes = { version = "0.1.0", path = "../melt-seed-includes" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
 sha2 = "0.11.0"
 zeroize = "1.9.0"
@@ -58,6 +58,9 @@ getrandom = "0.4.3"
 
 
 [dev-dependencies]
+# The tests that run the real queue registry (`scheduler_real_recovery`, `tests/migrate.rs`). `melt migrate` reaches
+# `QUEUE_DDL` through `melt-seed-includes`, so the binary needs no direct link.
+melt-queue = { version = "0.1.0", path = "../melt-queue" }
 # The deploy tests build OCI image layouts the way melt-runtime's launcher tests do.
 libc = "0.2"
 # Tests only (feature melt-deploy-db-password-via-lease): `melt init-host` stores role passwords in a real CCSD core

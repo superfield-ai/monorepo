@@ -89,7 +89,7 @@ Well-known utilities near cryptography are bought under step 5, never rewritten:
 
 
 Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first rule. It is mostly macros. Diesel, SeaORM, and other ORMs are refused under step 6. Each brings a schema model. `tokio-postgres` and `postgres` do not fit `melt-pg`'s blocking text API. They ask for binary results for every column. Their `&str` parameter binds only to text types. They run each connection as a background task. `postgres` also builds a tokio runtime for each connection. Every caller of `melt-pg` would have to change.
-`melt-core`, `melt-flow`, and `examples/agent-graph` have no external dependency.
+`melt-core`, `melt-flow`, `melt-seed-includes`, and `examples/agent-graph` have no external dependency.
 
 ## Through studio
 

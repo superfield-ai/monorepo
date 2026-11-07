@@ -4787,6 +4787,7 @@ dependencies = [
  "melt-quic",
  "melt-runbook",
  "melt-runtime",
+ "melt-seed-includes",
  "melt-telemetry",
  "melt-test",
  "melt-worker",
@@ -5032,6 +5033,15 @@ dependencies = [
  "sha2 0.11.0",
  "tar",
  "ureq",
+]
+
+[[package]]
+name = "melt-seed-includes"
+version = "0.1.0"
+dependencies = [
+ "melt-auth",
+ "melt-data",
+ "melt-queue",
 ]
 
 [[package]]
