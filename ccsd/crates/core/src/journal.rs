@@ -4,7 +4,12 @@
 //! where `payload` is canonical CBOR `[event, audit-or-null]` and
 //! `hash = SHA-256(previous hash || len || payload)`. The state event and its
 //! signed audit record are one payload, so they commit or fail together. An
-//! append is acknowledged only after fsync. The file is held under an
+//! append is acknowledged only after fsync. A record can also be written
+//! first ([`Journal::write`]) and made durable later by [`Durability::wait`],
+//! which callers run without the runtime's state lock: every caller waiting
+//! at once shares one fsync (group commit). An fsync that fails poisons the
+//! [`Durability`] for good, so no later fsync can report bytes durable that
+//! the failed one lost. The file is held under an
 //! exclusive advisory lock for the life of the [`Journal`]: a second opener on
 //! the same host is refused. That excludes a second local writer only. It is
 //! not fencing of a partitioned host (ADR 0010 item 2, not implemented).
@@ -40,7 +45,7 @@ pub enum JournalError {
     Corrupt(&'static str),
     /// Over the replay bound.
     TooLarge,
-    /// An earlier failed append left the file in an unknown state.
+    /// An earlier failed append or fsync left the file in an unknown state.
     Broken,
 }
 
@@ -845,6 +850,7 @@ pub fn replay_readonly(
 
 pub struct Journal {
     file: LockedFile,
+    durability: std::sync::Arc<Durability>,
     len: u64,
     records: u64,
     prev: [u8; 32],
@@ -857,6 +863,145 @@ pub struct Journal {
     /// disk's fsync does.
     #[cfg(test)]
     pub(crate) append_delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// How much of the journal file is durable, shared outside the runtime's
+/// state lock so that a caller waits for its fsync without holding that lock.
+///
+/// [`Journal::write`] writes a record under the state lock and advances
+/// `written`. [`Durability::wait`] returns once every byte up to a given end is
+/// fsynced. One caller at a time runs the fsync, of everything written when it
+/// starts, and every caller whose end that covers returns with it: a group
+/// commit. Under a slow disk the broker calls therefore wait for one shared
+/// fsync each, not for one fsync per call ahead of them in the lock's queue
+/// (found 7 November 2026, feature
+/// `ccsd-broker-connections-still-drop-under-host-load`).
+///
+/// A failed fsync poisons it for good. Linux may drop the dirty pages a failed
+/// fsync could not write and report the next fsync as a success, so a retry
+/// cannot prove the bytes durable. Every later wait and append fails, and the
+/// runtime stops.
+pub struct Durability {
+    /// A duplicate descriptor of the journal file, fsynced without the lock.
+    file: File,
+    /// The end of the last record written, durable or not.
+    written: std::sync::atomic::AtomicU64,
+    synced: std::sync::Mutex<Synced>,
+    done: std::sync::Condvar,
+    /// Test-only: milliseconds each fsync takes before it runs, as a slow
+    /// disk's does.
+    #[cfg(test)]
+    pub(crate) sync_delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Test-only: fail every fsync.
+    #[cfg(test)]
+    pub(crate) fail_syncs: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Default)]
+struct Synced {
+    /// Every byte before this offset is durable.
+    durable: u64,
+    /// A caller is running the fsync now.
+    syncing: bool,
+    /// An fsync failed. Nothing is durable from here on.
+    failed: bool,
+}
+
+impl Durability {
+    fn new(file: &File, len: u64) -> io::Result<Durability> {
+        Ok(Durability {
+            file: file.try_clone()?,
+            written: std::sync::atomic::AtomicU64::new(len),
+            synced: std::sync::Mutex::new(Synced {
+                durable: len,
+                ..Synced::default()
+            }),
+            done: std::sync::Condvar::new(),
+            #[cfg(test)]
+            sync_delay_ms: Default::default(),
+            #[cfg(test)]
+            fail_syncs: Default::default(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Synced> {
+        self.synced.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The end of the last record written.
+    pub fn written(&self) -> u64 {
+        self.written.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The end of the bytes known durable.
+    pub fn durable(&self) -> u64 {
+        self.lock().durable
+    }
+
+    /// Whether every byte written is durable.
+    pub fn all_durable(&self) -> bool {
+        let s = self.lock();
+        !s.failed && s.durable >= self.written()
+    }
+
+    /// Whether an fsync failed.
+    pub fn failed(&self) -> bool {
+        self.lock().failed
+    }
+
+    fn poison(&self) {
+        self.lock().failed = true;
+        self.done.notify_all();
+    }
+
+    /// Returns once every byte before `end` is fsynced, running the fsync
+    /// itself when no other caller is. `Broken` once any fsync has failed.
+    pub fn wait(&self, end: u64) -> Result<(), JournalError> {
+        let mut s = self.lock();
+        loop {
+            if s.failed {
+                return Err(JournalError::Broken);
+            }
+            if s.durable >= end {
+                return Ok(());
+            }
+            if !s.syncing {
+                break;
+            }
+            s = self.done.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+        s.syncing = true;
+        drop(s);
+        // Everything written before the fsync starts is covered by it.
+        let target = self.written();
+        let r = self.sync_data();
+        let mut s = self.lock();
+        s.syncing = false;
+        match r {
+            Ok(()) => s.durable = s.durable.max(target),
+            Err(_) => s.failed = true,
+        }
+        self.done.notify_all();
+        if s.failed {
+            return Err(JournalError::Broken);
+        }
+        debug_assert!(s.durable >= end, "the fsync covered {end}");
+        Ok(())
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering;
+            std::thread::sleep(std::time::Duration::from_millis(
+                self.sync_delay_ms.load(Ordering::SeqCst),
+            ));
+            if self.fail_syncs.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected journal fsync failure"));
+            }
+        }
+        self.file.sync_data()
+    }
 }
 
 /// The journal file under its exclusive lock, released explicitly on drop.
@@ -915,12 +1060,20 @@ impl Journal {
         let file = LockedFile::lock(file)?;
         file.sync_all()?;
         sync_dir(path)?;
-        Ok(Self::new(file, 0, 0, [0; 32], 0))
+        Self::new(file, 0, 0, [0; 32], 0)
     }
 
-    fn new(file: LockedFile, len: u64, records: u64, prev: [u8; 32], torn_tail: u64) -> Journal {
-        Journal {
+    fn new(
+        file: LockedFile,
+        len: u64,
+        records: u64,
+        prev: [u8; 32],
+        torn_tail: u64,
+    ) -> Result<Journal, JournalError> {
+        let durability = std::sync::Arc::new(Durability::new(&file, len)?);
+        Ok(Journal {
             file,
+            durability,
             len,
             records,
             prev,
@@ -930,7 +1083,7 @@ impl Journal {
             fail_appends: Default::default(),
             #[cfg(test)]
             append_delay_ms: Default::default(),
-        }
+        })
     }
 
     /// Opens, locks and replays. `apply` sees every good record in order.
@@ -956,17 +1109,46 @@ impl Journal {
             off = at;
         }
         let (records, prev) = (scan.records, scan.prev);
-        Ok(Self::new(file, off as u64, records, prev, torn_tail))
+        Self::new(file, off as u64, records, prev, torn_tail)
     }
 
-    /// Appends one record and fsyncs. On failure nothing is acknowledged and
-    /// the file is cut back to its previous length.
+    /// The durability of this journal's records, to wait on without the
+    /// runtime's state lock.
+    pub fn durability(&self) -> std::sync::Arc<Durability> {
+        std::sync::Arc::clone(&self.durability)
+    }
+
+    /// The end of the last record written, durable or not.
+    pub fn written(&self) -> u64 {
+        self.len
+    }
+
+    /// Appends one record and fsyncs. On failure nothing is acknowledged. A
+    /// failed write is cut back from the file. A failed fsync poisons the
+    /// journal ([`Durability`]).
     pub fn append(
         &mut self,
         event: &Event,
         audit: Option<&SignedAudit>,
     ) -> Result<(), JournalError> {
-        if self.broken {
+        let end = self.write(event, audit)?;
+        let r = self.durability.wait(end);
+        if r.is_err() {
+            self.broken = true;
+        }
+        r
+    }
+
+    /// Writes one record without fsync and returns its end. It is not
+    /// acknowledged until [`Durability::wait`] for that end returns. On
+    /// failure nothing is written: the file is cut back to its previous length.
+    pub fn write(
+        &mut self,
+        event: &Event,
+        audit: Option<&SignedAudit>,
+    ) -> Result<u64, JournalError> {
+        if self.broken || self.durability.failed() {
+            self.broken = true;
             return Err(JournalError::Broken);
         }
         #[cfg(test)]
@@ -992,11 +1174,9 @@ impl Journal {
         if self.records + 1 > MAX_RECORDS || self.len + rec.len() as u64 > MAX_BYTES {
             return Err(JournalError::TooLarge);
         }
-        let result = self
-            .file
-            .write_all_at(&rec, self.len)
-            .and_then(|()| self.file.sync_data());
-        if let Err(e) = result {
+        if let Err(e) = self.file.write_all_at(&rec, self.len) {
+            // A failed cut back, or its fsync, leaves the file unknown. An
+            // fsync error also poisons every later fsync (see `Durability`).
             if self
                 .file
                 .set_len(self.len)
@@ -1004,13 +1184,17 @@ impl Journal {
                 .is_err()
             {
                 self.broken = true;
+                self.durability.poison();
             }
             return Err(JournalError::Io(e));
         }
         self.len += rec.len() as u64;
         self.records += 1;
         self.prev = hash;
-        Ok(())
+        self.durability
+            .written
+            .store(self.len, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.len)
     }
 }
 

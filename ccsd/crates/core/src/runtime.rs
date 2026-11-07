@@ -9,8 +9,17 @@
 //!
 //! Rules this module enforces, all fail closed:
 //!
-//! * No state change is visible before its journal record (state event plus
-//!   signed audit) is fsynced. A failed append changes nothing.
+//! * No state change is acknowledged before its journal record (state event
+//!   plus signed audit) is fsynced. A failed write changes nothing. The broker
+//!   calls (a database connection's authorization and reauthorization, a proxy
+//!   stream's reauthorization, a session renewal) write their record under the
+//!   state lock and wait for its fsync after they let the lock go, so their
+//!   fsyncs are shared and never serialize the lock (group commit,
+//!   [`journal::Durability`]). Such a call answers only after every record it
+//!   wrote or saw is durable. Every other call makes what it sees durable
+//!   before it reads, and fsyncs its own record under the lock. A failed fsync
+//!   stops the runtime (`Stopped`): the records it applied are not durable, so
+//!   nothing more is granted and the restart is unclean.
 //! * A denial begins as an in-memory `emergency_stop`, takes effect at once,
 //!   and is acknowledged durable only after the latch slot is fsynced. If the
 //!   latch cannot be written the runtime enters `Stopped`, refuses every grant,
@@ -50,7 +59,7 @@ use crate::audit::{
     self, genesis_hash, Action as AuditAction, AuditRecord, AuditSigner, SignedAudit,
     OUTCOME_ALLOWED, OUTCOME_DENIED_BASE,
 };
-use crate::journal::{self, CloseReason, Event, Journal, JournalError, SessionRecord};
+use crate::journal::{self, CloseReason, Durability, Event, Journal, JournalError, SessionRecord};
 use crate::latch::{Latch, LatchRecord, Scope};
 use crate::policy::{self, Denial, Mode, Policy, PolicyError};
 use crate::seal::SoftwareSeal;
@@ -206,6 +215,13 @@ pub struct Config {
     /// daemon runs broker calls on its async workers (`crate::daemon`).
     #[cfg(test)]
     pub(crate) defeat_keep_alive_priority: bool,
+    /// Test-only: the broker calls hold the state lock through their journal
+    /// fsync again, one fsync per call, as before group commit.
+    #[cfg(test)]
+    pub(crate) defeat_group_commit: bool,
+    /// Test-only: a broker call answers without waiting for its fsync.
+    #[cfg(test)]
+    pub(crate) defeat_durable_ack: bool,
     /// Test-only: let any peer act as the broker of a configured Postgres
     /// provider, so a non-broker UID gets a password. The defeat run of the
     /// broker process test (`tests/pg_broker_process.rs`) sets it. It exists
@@ -263,6 +279,10 @@ impl Config {
             defeat_db_authorization: false,
             #[cfg(test)]
             defeat_keep_alive_priority: false,
+            #[cfg(test)]
+            defeat_group_commit: false,
+            #[cfg(test)]
+            defeat_durable_ack: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
             defeat_db_broker_uid: false,
             #[cfg(any(test, feature = "test-defeat-operator-admin"))]
@@ -284,7 +304,8 @@ pub enum State {
     Normal,
     /// Awaiting a responder's confirmation. No authority is issued.
     ReconcileRequired,
-    /// The latch could not be written. No authority is issued.
+    /// The latch could not be written, or a journal fsync failed. No
+    /// authority is issued.
     Stopped,
 }
 
@@ -528,6 +549,9 @@ struct AuditState {
 struct Inner {
     cfg: Config,
     journal: Journal,
+    /// Set while a broker call holds the lock ([`Runtime::deferred`]): its
+    /// records are written, and made durable after the lock is let go.
+    defer_sync: bool,
     latch: Option<Latch>,
     state: State,
     incarnation: u64,
@@ -561,6 +585,8 @@ struct Inner {
 pub struct Runtime {
     inner: Mutex<Inner>,
     keep_alive: KeepAliveGate,
+    /// The journal's durability, waited on without the state lock.
+    durable: Arc<Durability>,
 }
 
 /// The calls that keep access already granted alive (a reauthorization of an
@@ -575,6 +601,13 @@ pub struct Runtime {
 /// connection whose session was valid (found 7 November 2026, feature
 /// `ccsd-broker-long-held-connection-drops`). With this gate a keep-alive call
 /// waits for at most the call that holds the lock. No bound is widened.
+///
+/// The gate alone moved the starvation to new access: each call still held
+/// the lock through its fsync, so on a loaded host a new connection waited
+/// past [`NEW_ACCESS_WAIT_SECS`]. The broker calls now fsync after they let
+/// the lock go, in a shared group commit ([`Runtime::deferred`]), so the lock
+/// is held for a write and the checks only (feature
+/// `ccsd-broker-connections-still-drop-under-host-load`).
 struct KeepAliveGate {
     waiting: Mutex<usize>,
     idle: Condvar,
@@ -869,9 +902,11 @@ impl Runtime {
             .map_err(journal_refusal)?;
         Ok(Runtime {
             keep_alive: KeepAliveGate::new(&cfg),
+            durable: journal.durability(),
             inner: Mutex::new(Inner {
                 cfg,
                 journal,
+                defer_sync: false,
                 latch: Some(latch),
                 state: State::Normal,
                 incarnation,
@@ -971,6 +1006,7 @@ impl Runtime {
         let mut inner = Inner {
             cfg,
             journal,
+            defer_sync: false,
             latch,
             state: if reconcile {
                 State::ReconcileRequired
@@ -1025,14 +1061,60 @@ impl Runtime {
         Ok((
             Runtime {
                 keep_alive: KeepAliveGate::new(&inner.cfg),
+                durable: inner.journal.durability(),
                 inner: Mutex::new(inner),
             },
             report,
         ))
     }
 
+    /// The state lock, with every record written so far durable, so the
+    /// caller sees no state that is not. A failed fsync stops the runtime.
     fn guard(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
+        let mut g = self.lock_state()?;
+        g.settle();
+        Ok(g)
+    }
+
+    /// The state lock alone. Only [`Runtime::deferred`] and calls that change
+    /// and answer nothing durable take it without [`Runtime::guard`].
+    fn lock_state(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
         self.inner.lock().map_err(|_| Refusal::Unavailable)
+    }
+
+    /// Runs a broker call: `f` under the state lock with its journal records
+    /// written but not fsynced, then, with the lock let go, a wait until every
+    /// record written by then is durable, the records `f` saw among them. Its
+    /// answer, a grant or a refusal, is returned only after that. Callers that
+    /// wait at the same time share one fsync. A failed fsync stops the
+    /// runtime and the call is `Unavailable`.
+    fn deferred<T>(
+        &self,
+        g: MutexGuard<'_, Inner>,
+        f: impl FnOnce(&mut Inner) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let mut g = g;
+        #[cfg(test)]
+        if g.cfg.defeat_group_commit {
+            g.settle();
+            return f(&mut g);
+        }
+        g.defer_sync = true;
+        let out = f(&mut g);
+        g.defer_sync = false;
+        let end = g.journal.written();
+        #[cfg(test)]
+        if g.cfg.defeat_durable_ack {
+            return out;
+        }
+        drop(g);
+        if self.durable.wait(end).is_err() {
+            if let Ok(mut g) = self.lock_state() {
+                g.settle();
+            }
+            return Err(Refusal::Unavailable);
+        }
+        out
     }
 
     /// Marks a keep-alive call as waiting, until the turn drops. See
@@ -1056,7 +1138,7 @@ impl Runtime {
     fn guard_after_keep_alive(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
         #[cfg(test)]
         if self.keep_alive.off {
-            return self.guard();
+            return self.lock_state();
         }
         let gate = &self.keep_alive;
         let until =
@@ -1076,7 +1158,7 @@ impl Runtime {
                         .0;
                 }
             }
-            let g = self.guard()?;
+            let g = self.lock_state()?;
             if gate.waiting() == 0 {
                 return Ok(g);
             }
@@ -1088,6 +1170,33 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn journal_append_delay(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.inner.lock().unwrap().journal.append_delay_ms)
+    }
+
+    /// Test-only: the delay each journal fsync waits, as a slow disk's.
+    #[cfg(test)]
+    pub(crate) fn journal_sync_delay(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.durable.sync_delay_ms)
+    }
+
+    /// Test-only: makes every journal fsync fail.
+    #[cfg(test)]
+    pub(crate) fn journal_fail_syncs(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.durable.fail_syncs)
+    }
+
+    /// Test-only: a crash that loses every journal byte not fsynced, as a
+    /// power loss may. The runtime is dropped without the clean-shutdown
+    /// marker and the journal is cut back to its durable end.
+    #[cfg(test)]
+    pub(crate) fn crash_losing_unsynced(self) {
+        let durable = self.durable.durable();
+        let path = self.inner.lock().unwrap().cfg.journal_path();
+        drop(self);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(durable))
+            .unwrap();
     }
 
     /// Whether this runtime runs with keep-alive priority turned off, the
@@ -1313,7 +1422,19 @@ impl Runtime {
         seen: Presence,
     ) -> Result<Renewal, Refusal> {
         let _turn = self.keep_alive_turn();
-        let mut g = self.guard()?;
+        let g = self.lock_state()?;
+        self.deferred(g, |g| g.renew_session(uid, id, seen))
+    }
+}
+
+impl Inner {
+    fn renew_session(
+        &mut self,
+        uid: u32,
+        id: [u8; 16],
+        seen: Presence,
+    ) -> Result<Renewal, Refusal> {
+        let g = self;
         #[cfg(test)]
         let weak = g.cfg.defeat_renewal;
         #[cfg(not(test))]
@@ -1370,7 +1491,9 @@ impl Runtime {
             expires_at: new_expiry,
         })
     }
+}
 
+impl Runtime {
     /// Journals the expiry of every session past its deadline, so expiry is
     /// persisted and not only derived from the clock. Reads the clock no
     /// earlier than the journal, so a clock set back expires nothing less.
@@ -1605,6 +1728,20 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
 }
 
 impl Inner {
+    /// Makes every record written so far durable. After a failed fsync the
+    /// state holds records that may not be, so the runtime stops: nothing is
+    /// granted, and the clean-shutdown marker is refused, so the restart
+    /// reconciles (ADR 0010).
+    fn settle(&mut self) {
+        let durable = self.journal.durability();
+        if durable.all_durable() {
+            return;
+        }
+        if durable.wait(self.journal.written()).is_err() {
+            self.state = State::Stopped;
+        }
+    }
+
     fn require_normal(&self) -> Result<(), Refusal> {
         if self.state == State::Normal {
             Ok(())
@@ -1771,9 +1908,15 @@ impl Inner {
                 Some(self.audit.signer.sign(&rec))
             }
         };
-        self.journal
-            .append(&event, signed.as_ref())
-            .map_err(journal_refusal)?;
+        let wrote = if self.defer_sync {
+            self.journal.write(&event, signed.as_ref()).map(|_| ())
+        } else {
+            self.journal.append(&event, signed.as_ref())
+        };
+        if let Err(e) = wrote {
+            self.settle();
+            return Err(journal_refusal(e));
+        }
         if let Some(s) = &signed {
             self.audit.seq += 1;
             self.audit.head = s.hash();

@@ -185,3 +185,158 @@ fn a_connection_held_150_s_while_other_clients_connect_keeps_working() {
     assert_eq!(failed, None, "the held connection dropped");
     assert!(done.load(Ordering::SeqCst) > 0, "no other client connected");
 }
+
+/// Clients that connect, ask and disconnect in a loop beside the held connection under host disk load.
+const DISK_LOAD_CLIENTS: usize = 8;
+/// One direct-IO write of the disk loader, and the file it cycles over.
+const DISK_LOAD_BLOCK: usize = 1 << 20;
+const DISK_LOAD_FILE: u64 = 256 << 20;
+
+/// A writer that keeps the disk under core's journal busy with direct IO (`O_DIRECT | O_DSYNC`, so no write sits in
+/// the page cache) until it drops, then removes its file. It is the host load of a workspace test run: other suites'
+/// Postgres instances writing to the same disk.
+struct DiskLoad {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    writer: Option<std::thread::JoinHandle<u64>>,
+    path: std::path::PathBuf,
+}
+
+impl DiskLoad {
+    fn start(dir: &std::path::Path) -> DiskLoad {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path = dir.join("disk-load");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_DIRECT | libc::O_DSYNC)
+            .open(&path)
+            .expect("open the direct-IO load file");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let writer = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                // Direct IO needs a buffer aligned to the logical block size. 4096 covers every disk here.
+                let layout = std::alloc::Layout::from_size_align(DISK_LOAD_BLOCK, 4096).unwrap();
+                // SAFETY: the layout has a non-zero size. The buffer is zeroed, freed below, and never aliased.
+                let buf = unsafe { std::alloc::alloc_zeroed(layout) };
+                assert!(!buf.is_null());
+                // SAFETY: `buf` is a live allocation of `DISK_LOAD_BLOCK` bytes.
+                let block = unsafe { std::slice::from_raw_parts(buf, DISK_LOAD_BLOCK) };
+                let (mut off, mut written) = (0u64, 0u64);
+                while !stop.load(Ordering::SeqCst) {
+                    if file.write_all_at(block, off).is_ok() {
+                        written += 1;
+                    }
+                    off = (off + DISK_LOAD_BLOCK as u64) % DISK_LOAD_FILE;
+                }
+                // SAFETY: allocated above with the same layout, and `block` is not used past here.
+                unsafe { std::alloc::dealloc(buf, layout) };
+                written
+            })
+        };
+        DiskLoad {
+            stop,
+            writer: Some(writer),
+            path,
+        }
+    }
+
+    /// Stops the writer and returns how many blocks it wrote.
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.writer.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for DiskLoad {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A connection held 90 seconds and polled every 5 seconds, a new connection opened every 5 seconds, while
+/// [`DISK_LOAD_CLIENTS`] other clients connect in a loop and a direct-IO writer loads the disk under core's journal.
+/// Then the session is revoked and the held connection is closed within three reauthorization windows.
+///
+/// At ff342fe3 a consumer's test like this one failed on a loaded host: a new connection was refused as
+/// `Unavailable` (refusal 99) after waiting 10 s for core's state lock, and a held connection was cut. Every broker
+/// call held that lock through a journal fsync of 1 to 2 seconds, so the calls ran one fsync at a time (feature
+/// `ccsd-broker-connections-still-drop-under-host-load`). Core now journals under the lock and makes the record
+/// durable after it lets the lock go, and every call waiting for durability shares one fsync (ccsd ADR 0013,
+/// step 5). Its defeat run is ccsd-core's `defeat_run_fsync_under_the_lock_new_connections_are_refused_under_load`.
+#[test]
+fn a_held_connection_and_a_new_one_every_5_s_survive_8_clients_and_a_direct_io_writer() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    let db = Arc::new(BrokeredPg::start("loaded_app", "loaded_appdb"));
+    let mut held = connect(&db).expect("connect through the broker");
+    let load = DiskLoad::start(db.store());
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicU64::new(0));
+    let others: Vec<_> = (0..DISK_LOAD_CLIENTS)
+        .map(|_| {
+            let (db, stop, done) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(mut o) = connect(&db) {
+                        if whoami(&mut o).is_ok() {
+                            done.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    let begun = std::time::Instant::now();
+    let mut failed = Vec::new();
+    let mut opened = 0;
+    while begun.elapsed() < Duration::from_secs(90) {
+        std::thread::sleep(Duration::from_secs(5));
+        if let Err(e) = whoami(&mut held) {
+            failed.push(format!("held at {:?}: {e}", begun.elapsed()));
+            break;
+        }
+        match connect(&db).and_then(|mut c| whoami(&mut c)) {
+            Ok(_) => opened += 1,
+            Err(e) => failed.push(format!("new at {:?}: {e}", begun.elapsed())),
+        }
+    }
+    let revoked = std::time::Instant::now();
+    let closed = if failed.is_empty() {
+        db.revoke();
+        loop {
+            if whoami(&mut held).is_err() {
+                break Some(revoked.elapsed());
+            }
+            if revoked.elapsed() > Duration::from_secs(3 * 5) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    } else {
+        None
+    };
+    stop.store(true, Ordering::SeqCst);
+    for o in others {
+        o.join().unwrap();
+    }
+    let blocks = load.finish();
+    assert_eq!(
+        failed,
+        Vec::<String>::new(),
+        "a connection failed under load"
+    );
+    assert!(opened > 0, "no new connection was made");
+    assert!(done.load(Ordering::SeqCst) > 0, "no other client connected");
+    assert!(blocks > 0, "the direct-IO writer wrote nothing");
+    let closed = closed.expect("the held connection outlived the revoke by three windows");
+    assert!(
+        closed <= Duration::from_secs(15),
+        "closed {closed:?} after the revoke"
+    );
+}
