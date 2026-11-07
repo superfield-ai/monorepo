@@ -68,6 +68,12 @@ x509-parser = { version = "0.18", default-features = false }
 # The fastenv wire client (src/fastenv_source.rs) reads fastenv's hex fields with the codec
 # the workspace already pins ("Buy versus build", step 5). ccsd does not link fastenv's library.
 hex = { workspace = true }
+# The administrator's hash release (src/password_hash.rs, ADR 0012, "The
+# administrator's hash release") derives an Argon2id PHC string with the bought
+# `argon2` crate, the version and features `melt-auth` already links for the
+# same PHC strings ("Buy versus build", steps 1 and 5). `password-hash` adds
+# the PHC encoding and no further crate.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 
 [features]
 # Test-only. Adds the plaintext upstream override to `ProxyConfig`. Only this

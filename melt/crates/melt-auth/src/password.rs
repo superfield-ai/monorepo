@@ -4,9 +4,13 @@
 //! Owner decision, 7 November 2026, verbatim: "Yes, replace passkeys-first: passwords become the primary credential
 //! for every Melt app, and passkeys become optional." The flow (`docs/decisions.md`, 2026-11-07):
 //!
-//! - At startup the system has one administrator. [`Passwords::bootstrap_admin`] creates it once, with a first
-//!   password CCSD releases over its socket (ccsd ADR 0012). The password never comes from a file, an argument, or an
-//!   environment variable: the call takes a [`CcsdClient`] and nothing else that could carry it.
+//! - At startup the system has one administrator. [`Passwords::bootstrap_admin`] creates it once, with the Argon2id
+//!   PHC string CCSD derives from the first password the operator stored there (ccsd ADR 0012, "The administrator's
+//!   hash release"). The plaintext never leaves CCSD, so it never reaches this process, a file, an argument, or an
+//!   environment variable: the call takes a [`CcsdClient`] and nothing else that could carry it. A PHC string that
+//!   is not Argon2id at or above the cost floor is refused by name. The socket release of the plaintext, the
+//!   development-only Tier 0 weak path (ccsd ADR 0008), is not used here (`docs/decisions.md`, 2026-11-07, the
+//!   first administrator's hash release).
 //! - The administrator creates each subject with a one-time password ([`Passwords::create_user`], or
 //!   [`Passwords::create_user_in`] on the app's own transaction). Nothing else creates a subject: there is no self
 //!   sign-up. An administrator makes another subject an administrator with [`Passwords::grant_admin`] and takes it
@@ -376,10 +380,34 @@ struct Stored {
     admin: bool,
 }
 
+/// Why [`Passwords::bootstrap_admin`] refuses a PHC string CCSD released. It names the rule, never the string.
+pub const RELEASED_HASH_REFUSED: &str =
+    "the administrator hash from CCSD is not an Argon2id PHC string at or above the cost floor";
+
+/// Whether `phc`, as CCSD released it, is one [`Passwords::bootstrap_admin`] may store: a well-formed Argon2id version
+/// 19 PHC string with a salt and a hash, at or above the cost floor ([`KdfParams::FLOOR`]). A stored hash below the
+/// floor would never verify, so it is refused before it is stored.
+pub fn released_hash_admissible(phc: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(phc) else {
+        return false;
+    };
+    if parsed.algorithm != argon2::ARGON2ID_IDENT
+        || parsed.version != Some(Version::V0x13 as u32)
+        || parsed.salt.is_none()
+        || parsed.hash.is_none_or(|h| h.len() < 16)
+    {
+        return false;
+    }
+    let Ok(params) = Params::try_from(&parsed) else {
+        return false;
+    };
+    cost_ok(params.m_cost(), params.t_cost(), params.p_cost())
+}
+
 /// What [`Passwords::bootstrap_admin`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bootstrap {
-    /// The first administrator was created, with a must-rotate password from CCSD.
+    /// The first administrator was created, with a must-rotate credential: the Argon2id hash CCSD released.
     Created,
     /// A bootstrap administrator exists already. CCSD was not asked.
     AlreadyDone,
@@ -587,9 +615,14 @@ impl Passwords {
         }
     }
 
-    /// Create the first administrator, `subject`, once. Its first password is the static secret `path` that CCSD
-    /// releases to this process over `ccsd` (ADR 0012). It is flagged must-rotate. When a bootstrap administrator
-    /// exists already, CCSD is not asked and nothing changes. The creation is audited without the password.
+    /// Create the first administrator, `subject`, once. Its credential is the Argon2id PHC string CCSD derives from
+    /// the password entry `path` and releases to this process over `ccsd` (wire type 73, ccsd ADR 0012, "The
+    /// administrator's hash release"). This process never receives the password. The string is stored as it came,
+    /// after [`released_hash_admissible`] accepts it, and flagged must-rotate. When a bootstrap administrator exists
+    /// already, CCSD is not asked and nothing changes. The creation is audited without the hash.
+    ///
+    /// The policy's length and breach checks need the plaintext, so they do not run on the first password. It is the
+    /// operator's, it is must-rotate, and the rotation checks the next one.
     pub fn bootstrap_admin(
         &self,
         subject: &str,
@@ -606,14 +639,13 @@ impl Passwords {
         if !done.rows.is_empty() {
             return Ok(Bootstrap::AlreadyDone);
         }
-        let (secret, version) = ccsd.secret_release(path).map_err(PasswordError::Ccsd)?;
-        let text = std::str::from_utf8(&secret).map_err(|_| {
-            PasswordError::Config("the released administrator password is not UTF-8")
-        })?;
-        self.policy
-            .check(subject, text)
-            .map_err(PasswordError::Weak)?;
-        let phc = hash(self.policy.cost, text.as_bytes())?;
+        let (phc, version) = ccsd
+            .password_hash_release(path)
+            .map_err(PasswordError::Ccsd)?;
+        if !released_hash_admissible(&phc) {
+            return Err(PasswordError::Config(RELEASED_HASH_REFUSED));
+        }
+        let phc: &str = &phc;
         let now = (self.clock)().to_string();
         let created_by = format!("ccsd:{path}");
         let mut db = self.pool.get(self.wait)?;
@@ -621,7 +653,7 @@ impl Passwords {
             let r = tx.query(
                 "insert into password_credentials (subject, phc, must_rotate, admin, bootstrap, created_by, created_at) \
                  values ($1, $2, true, true, true, $3, $4::bigint) on conflict do nothing",
-                &[Some(subject), Some(&phc), Some(&created_by), Some(&now)],
+                &[Some(subject), Some(phc), Some(&created_by), Some(&now)],
             )?;
             if r.affected() != Some(1) {
                 return Ok(Bootstrap::AlreadyDone);
@@ -631,7 +663,7 @@ impl Passwords {
                 subject,
                 subject,
                 AuditResult::Allowed,
-                format!("first administrator, password from ccsd {path} version {version}"),
+                format!("first administrator, Argon2id hash from ccsd {path} version {version}"),
             )
             .map_err(PasswordError::AuditUnavailable)?;
             Ok(Bootstrap::Created)
@@ -1038,6 +1070,80 @@ mod tests {
         .to_string();
         assert!(!verify(&argon2i, b"pw"));
         assert!(!verify("pw", b"pw"), "a plaintext column never verifies");
+    }
+
+    #[test]
+    fn a_released_hash_is_admissible_only_as_argon2id_v19_at_or_above_the_floor() {
+        let at = |alg: Algorithm, version: Version, m: u32, t: u32| {
+            Argon2::new(alg, version, Params::new(m, t, 1, None).unwrap())
+                .hash_password(b"pw", &SaltString::encode_b64(&[1u8; 16]).unwrap())
+                .unwrap()
+                .to_string()
+        };
+        let floor = KdfParams::FLOOR;
+        let ok = at(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            floor.memory_kib,
+            floor.passes,
+        );
+        assert!(released_hash_admissible(&ok));
+        assert!(released_hash_admissible(
+            &hash(KdfParams::DEFAULT, b"pw").unwrap()
+        ));
+        for (what, phc) in [
+            (
+                "memory",
+                at(
+                    Algorithm::Argon2id,
+                    Version::V0x13,
+                    floor.memory_kib - 1,
+                    floor.passes,
+                ),
+            ),
+            (
+                "passes",
+                at(
+                    Algorithm::Argon2id,
+                    Version::V0x13,
+                    floor.memory_kib,
+                    floor.passes - 1,
+                ),
+            ),
+            (
+                "Argon2i",
+                at(
+                    Algorithm::Argon2i,
+                    Version::V0x13,
+                    floor.memory_kib,
+                    floor.passes,
+                ),
+            ),
+            (
+                "Argon2d",
+                at(
+                    Algorithm::Argon2d,
+                    Version::V0x13,
+                    floor.memory_kib,
+                    floor.passes,
+                ),
+            ),
+            (
+                "version 16",
+                at(
+                    Algorithm::Argon2id,
+                    Version::V0x10,
+                    floor.memory_kib,
+                    floor.passes,
+                ),
+            ),
+            ("a password", "pw".to_string()),
+            ("no hash", ok.rsplit_once('$').unwrap().0.to_string()),
+        ] {
+            assert!(!released_hash_admissible(&phc), "{what}: {phc}");
+        }
+        // The refusal names the rule, never the string.
+        assert!(!RELEASED_HASH_REFUSED.contains('$'));
     }
 
     #[test]

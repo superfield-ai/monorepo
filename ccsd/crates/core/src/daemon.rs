@@ -20,7 +20,8 @@
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
 //! `ReauthorizeProxyStream`, `EndProxyRequest`, `ReleaseToBroker`,
-//! `SecretStore`, `SecretRelease`, `ScramVerifierRelease` and the database
+//! `SecretStore`, `SecretRelease`, `ScramVerifierRelease`,
+//! `PasswordHashRelease` and the database
 //! broker messages `AuthorizeDbConnection`, `ReauthorizeDbConnection` and
 //! `EndDbConnection`, and the administrator's `OperatorSessionBind`) are
 //! dispatched to a [`Runtime`] only when one was attached with
@@ -29,9 +30,10 @@
 //! started with `--store` (`src/bin/ccsd.rs`), and none without. This wire is
 //! a prototype (27 October 2026) and is not a supported deployment.
 //!
-//! `SecretRelease` and `ScramVerifierRelease` are decided from the
-//! connection's kernel peer UID and typed policy (ADR 0012, ADR 0013 "The
-//! server's own bootstrap"). Its refusal reason names `unknown secret` or
+//! `SecretRelease`, `ScramVerifierRelease` and `PasswordHashRelease` are
+//! decided from the connection's kernel peer UID and typed policy (ADR 0012,
+//! ADR 0013 "The server's own bootstrap", ADR 0012 "The administrator's hash
+//! release"). Its refusal reason names `unknown secret` or
 //! `unauthorized peer`. No log line holds a frame body, so no secret value
 //! reaches the log. [`Daemon::with_log_sink`] lets a test capture every line.
 //!
@@ -1003,6 +1005,27 @@ async fn serve_connection(
                     })
                     .map_err(DaemonOutcomeError::Release)
             }
+            Message::PasswordHashRelease { path } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // The peer is the kernel's answer for this connection. Nothing
+                // in the frame names it. Only the Argon2id hash leaves core.
+                rt.release_password_hash(peer.uid, &path)
+                    .map(|released| Message::PasswordHashReleased {
+                        path: released.path.clone(),
+                        version: released.version,
+                        phc: ccsd_protocol::SecretBytes::new(released.expose().as_bytes().to_vec()),
+                    })
+                    .map_err(DaemonOutcomeError::Release)
+            }
             Message::AuthorizeDbConnection {
                 session_id,
                 path,
@@ -1115,6 +1138,7 @@ async fn serve_connection(
             | Message::BrokerRelease { .. }
             | Message::SecretReleased { .. }
             | Message::ScramVerifierReleased { .. }
+            | Message::PasswordHashReleased { .. }
             | Message::DbConnectionAuthorized { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {

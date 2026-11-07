@@ -338,3 +338,39 @@ fn the_password_never_reaches_a_file_audit_text_log_or_env() {
         assert!(!contains(&bytes, &PW[..16]), "{f:?}");
     }
 }
+
+// ---- development only (ADR 0008, ADR 0012 "Tier and exposure") ------------
+
+#[test]
+fn a_socket_release_outside_a_development_profile_is_refused_by_name() {
+    // `Team` cannot be applied without quorum today, so the mode is set in the
+    // applied policy directly: the check must hold for every mode that is not
+    // `Development`, whatever path set it.
+    let e = env();
+    let rt = e.stocked(e.cfg(), app_may_release());
+    rt.inner.lock().unwrap().policy.as_mut().unwrap().mode = policy::Mode::Team;
+    let r = rt.release_static_secret(APP, ROLE).unwrap_err();
+    assert_eq!(r, Refusal::DevelopmentOnly);
+    let reason = release_refusal_reason(&r);
+    assert_eq!(reason, "DevelopmentOnly");
+    assert!(!contains(reason.as_bytes(), PW));
+    // The refusal is audited by the name digest, never as a release.
+    let last = audit_records(&e)
+        .into_iter()
+        .rfind(|r| r.action == AuditAction::SecretRelease as u8)
+        .unwrap();
+    assert_eq!(last.detail, secret_name_digest(ROLE));
+    assert_ne!(last.outcome, OUTCOME_ALLOWED_WEAK_PATH);
+    assert_eq!(last.outcome, refusal_code(&Refusal::DevelopmentOnly));
+}
+
+#[test]
+fn defeat_run_without_the_policy_check_a_team_profile_gets_the_plaintext() {
+    let e = env();
+    let mut cfg = e.cfg();
+    cfg.defeat_release_policy = true;
+    let rt = e.stocked(cfg, app_may_release());
+    rt.inner.lock().unwrap().policy.as_mut().unwrap().mode = policy::Mode::Team;
+    // Only the development-only check stood between the peer and the value.
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+}

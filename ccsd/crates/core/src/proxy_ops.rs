@@ -432,8 +432,9 @@ impl Inner {
             );
         };
         debug_assert_eq!(e_owner, owner);
-        // A static secret stored for direct release is never a broker's root.
-        if e_provider == STATIC_RELEASE_PROVIDER {
+        // A static secret stored for direct release, and a password whose only
+        // release is its hash, are never a broker's root.
+        if e_provider == STATIC_RELEASE_PROVIDER || e_provider == super::PASSWORD_HASH_PROVIDER {
             return self.refuse(
                 broker_uid,
                 action,
