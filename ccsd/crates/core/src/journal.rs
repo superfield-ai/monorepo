@@ -853,6 +853,10 @@ pub struct Journal {
     pub torn_tail: u64,
     #[cfg(test)]
     pub(crate) fail_appends: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: milliseconds each append waits before it writes, as a slow
+    /// disk's fsync does.
+    #[cfg(test)]
+    pub(crate) append_delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The journal file under its exclusive lock, released explicitly on drop.
@@ -924,6 +928,8 @@ impl Journal {
             torn_tail,
             #[cfg(test)]
             fail_appends: Default::default(),
+            #[cfg(test)]
+            append_delay_ms: Default::default(),
         }
     }
 
@@ -963,6 +969,11 @@ impl Journal {
         if self.broken {
             return Err(JournalError::Broken);
         }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.append_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ));
         #[cfg(test)]
         if self.fail_appends.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(JournalError::Io(io::Error::other(

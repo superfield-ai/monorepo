@@ -29,6 +29,11 @@
 //! connections within one window. It ends it with
 //! [`Runtime::end_db_connection`].
 //!
+//! A reauthorization goes ahead of new connections' authorizations
+//! (`KeepAliveGate` in the runtime): it must be decided within the 5-second
+//! liveness bound, and each call holding the state lock may wait on a journal
+//! fsync.
+//!
 //! The broker UID is always the caller's kernel peer UID. In the
 //! `ccsd-pg-broker` process the daemon passes the connection's `SO_PEERCRED`
 //! UID (wire types 61 to 64, `crate::daemon`), never a field of the frame.
@@ -99,7 +104,8 @@ impl Runtime {
         c: DbConnect<'_>,
         live: Liveness,
     ) -> Result<DbGrant, Refusal> {
-        let mut g = self.guard()?;
+        // A new connection yields to the reauthorizations of open ones.
+        let mut g = self.guard_after_keep_alive()?;
         let hash = db_connect_hash(&c);
         let action = AuditAction::DbConnect;
         let mut a = g.proxy_gate(
@@ -201,6 +207,9 @@ impl Runtime {
         connection_hash: [u8; 32],
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
+        // Goes ahead of new connections, so a queue of them on a slow disk
+        // cannot age the broker's liveness past its bound.
+        let _turn = self.keep_alive_turn();
         {
             let mut g = self.guard()?;
             let is_db = g

@@ -44,7 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::audit::{
     self, genesis_hash, Action as AuditAction, AuditRecord, AuditSigner, SignedAudit,
@@ -107,6 +107,10 @@ pub const SESSION_MAX_LIFETIME_SECS: u64 = 60;
 pub const RENEW_MIN_INTERVAL_SECS: u64 = 20;
 /// Oldest liveness observation that authorizes anything (chapter 7).
 pub const LIVENESS_MAX_AGE_SECS: u64 = 5;
+/// The longest a new database connection's authorization waits behind
+/// keep-alive calls before it is refused as `Unavailable`: the default core
+/// call timeout of `ccsd-pg-broker` (`--core-timeout-ms`).
+pub const NEW_ACCESS_WAIT_SECS: u64 = 10;
 /// Most sessions held. Prepare fails beyond it.
 pub const MAX_SESSIONS: usize = 65_536;
 
@@ -188,6 +192,11 @@ pub struct Config {
     /// denial, binding, liveness, client and policy checks.
     #[cfg(test)]
     pub(crate) defeat_db_authorization: bool,
+    /// Test-only: give no call priority, so a reauthorization or a renewal
+    /// waits behind every new database connection's authorization, and the
+    /// daemon runs broker calls on its async workers (`crate::daemon`).
+    #[cfg(test)]
+    pub(crate) defeat_keep_alive_priority: bool,
     /// Test-only: let any peer act as the broker of a configured Postgres
     /// provider, so a non-broker UID gets a password. The defeat run of the
     /// broker process test (`tests/pg_broker_process.rs`) sets it. It exists
@@ -241,6 +250,8 @@ impl Config {
             defeat_env_policy: false,
             #[cfg(test)]
             defeat_db_authorization: false,
+            #[cfg(test)]
+            defeat_keep_alive_priority: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
             defeat_db_broker_uid: false,
             #[cfg(any(test, feature = "test-defeat-operator-admin"))]
@@ -537,6 +548,54 @@ struct Inner {
 
 pub struct Runtime {
     inner: Mutex<Inner>,
+    keep_alive: KeepAliveGate,
+}
+
+/// The calls that keep access already granted alive (a reauthorization of an
+/// open connection or stream, a session renewal) waiting for or holding the
+/// state lock. A new database connection's authorization yields to them.
+///
+/// Each of these calls must be decided within the liveness bound of
+/// [`LIVENESS_MAX_AGE_SECS`] after its caller observed liveness, and every
+/// call that holds the lock may wait on a journal fsync. Under a slow disk a
+/// queue of new connections ahead of a reauthorization made it miss that
+/// bound, so core refused it as `StaleLiveness` and the broker cut an open
+/// connection whose session was valid (found 7 November 2026, feature
+/// `ccsd-broker-long-held-connection-drops`). With this gate a keep-alive call
+/// waits for at most the call that holds the lock. No bound is widened.
+struct KeepAliveGate {
+    waiting: Mutex<usize>,
+    idle: Condvar,
+    #[cfg(test)]
+    off: bool,
+}
+
+/// One keep-alive call's place in the [`KeepAliveGate`], released on drop.
+struct KeepAliveTurn<'a>(&'a KeepAliveGate);
+
+impl Drop for KeepAliveTurn<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl KeepAliveGate {
+    fn new(#[allow(unused_variables)] cfg: &Config) -> KeepAliveGate {
+        KeepAliveGate {
+            waiting: Mutex::new(0),
+            idle: Condvar::new(),
+            #[cfg(test)]
+            off: cfg.defeat_keep_alive_priority,
+        }
+    }
+
+    fn waiting(&self) -> usize {
+        *self.waiting.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 impl std::fmt::Debug for Runtime {
@@ -797,6 +856,7 @@ impl Runtime {
             )
             .map_err(journal_refusal)?;
         Ok(Runtime {
+            keep_alive: KeepAliveGate::new(&cfg),
             inner: Mutex::new(Inner {
                 cfg,
                 journal,
@@ -952,6 +1012,7 @@ impl Runtime {
         };
         Ok((
             Runtime {
+                keep_alive: KeepAliveGate::new(&inner.cfg),
                 inner: Mutex::new(inner),
             },
             report,
@@ -960,6 +1021,68 @@ impl Runtime {
 
     fn guard(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
         self.inner.lock().map_err(|_| Refusal::Unavailable)
+    }
+
+    /// Marks a keep-alive call as waiting, until the turn drops. See
+    /// [`KeepAliveGate`].
+    fn keep_alive_turn(&self) -> KeepAliveTurn<'_> {
+        *self
+            .keep_alive
+            .waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) += 1;
+        KeepAliveTurn(&self.keep_alive)
+    }
+
+    /// The state lock for a call that grants new access. It never goes ahead
+    /// of a keep-alive call: it waits while one waits, and when it gets the
+    /// lock while one has queued meanwhile, it lets the lock go again. After
+    /// [`NEW_ACCESS_WAIT_SECS`] of that it is refused as `Unavailable`, as the
+    /// broker's own call to core has timed out by then. Barging in after a
+    /// deadline instead let a burst of new connections age a reauthorization
+    /// past its liveness bound.
+    fn guard_after_keep_alive(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
+        #[cfg(test)]
+        if self.keep_alive.off {
+            return self.guard();
+        }
+        let gate = &self.keep_alive;
+        let until =
+            std::time::Instant::now() + std::time::Duration::from_secs(NEW_ACCESS_WAIT_SECS);
+        loop {
+            {
+                let mut n = gate.waiting.lock().unwrap_or_else(|p| p.into_inner());
+                while *n > 0 {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(Refusal::Unavailable);
+                    }
+                    n = gate
+                        .idle
+                        .wait_timeout(n, left)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0;
+                }
+            }
+            let g = self.guard()?;
+            if gate.waiting() == 0 {
+                return Ok(g);
+            }
+            drop(g);
+        }
+    }
+
+    /// Test-only: the delay each journal append waits, as a slow disk's.
+    #[cfg(test)]
+    pub(crate) fn journal_append_delay(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.inner.lock().unwrap().journal.append_delay_ms)
+    }
+
+    /// Whether this runtime runs with keep-alive priority turned off, the
+    /// defeat run of [`KeepAliveGate`].
+    #[cfg(test)]
+    pub(crate) fn keep_alive_priority_off(&self) -> bool {
+        self.keep_alive.off
     }
 
     pub fn state(&self) -> Result<State, Refusal> {
@@ -1177,6 +1300,7 @@ impl Runtime {
         id: [u8; 16],
         seen: Presence,
     ) -> Result<Renewal, Refusal> {
+        let _turn = self.keep_alive_turn();
         let mut g = self.guard()?;
         #[cfg(test)]
         let weak = g.cfg.defeat_renewal;
@@ -1443,7 +1567,7 @@ impl Meta {
     }
 }
 
-fn refusal_code(r: &Refusal) -> u16 {
+pub(crate) fn refusal_code(r: &Refusal) -> u16 {
     OUTCOME_DENIED_BASE
         + match r {
             Refusal::Policy(d) => 10 + *d as u16,

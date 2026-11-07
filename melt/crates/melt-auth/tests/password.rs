@@ -1136,3 +1136,236 @@ fn the_password_never_appears_in_the_store_the_audit_or_an_error() {
         assert_absent("the errors and debug output", &errors, secret);
     }
 }
+
+// ---- more administrators, and creating a subject in the app's transaction ----
+
+/// Create `subject` with a one-time password, sign it in, rotate, and return its full-session claims.
+fn created_and_rotated(
+    pw: &Passwords,
+    sessions: &Sessions,
+    admin: &Claims,
+    subject: &str,
+) -> Claims {
+    let one_time = password::generate_one_time().unwrap();
+    pw.create_user(admin, subject, &one_time).unwrap();
+    rotate_from(pw, sessions, subject, &one_time)
+}
+
+fn rotate_from(
+    pw: &Passwords,
+    sessions: &Sessions,
+    subject: &str,
+    current: &Redacted<String>,
+) -> Claims {
+    let signed = pw.sign_in(sessions, subject, current, IP, &[]).unwrap();
+    assert!(signed.restricted);
+    let restricted = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    let full = pw
+        .rotate(sessions, &restricted, current, &red(&generate(24)), IP, &[])
+        .unwrap();
+    sessions.authenticate(&full.token).unwrap()
+}
+
+#[test]
+fn an_admin_creates_a_second_admin_who_after_rotating_can_create_a_user() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+
+    // The first administrator creates bob and makes him an administrator.
+    let bob_first = password::generate_one_time().unwrap();
+    pw.create_user(&admin, "bob", &bob_first).unwrap();
+    pw.grant_admin(&admin, "bob").unwrap();
+
+    // Until bob rotates, his restricted session cannot create anyone.
+    let signed = pw.sign_in(&sessions, "bob", &bob_first, IP, &[]).unwrap();
+    assert!(signed.restricted);
+    let restricted_bob = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    assert_eq!(
+        refusal(pw.create_user(&restricted_bob, "carol", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+
+    // After rotating, bob creates carol, and carol signs in with her one-time password.
+    let bob = rotate_from(&pw, &sessions, "bob", &bob_first);
+    let carol_first = password::generate_one_time().unwrap();
+    pw.create_user(&bob, "carol", &carol_first).unwrap();
+    assert!(
+        pw.sign_in(&sessions, "carol", &carol_first, IP, &[])
+            .unwrap()
+            .restricted
+    );
+
+    // With bob able to act, the first administrator may be demoted, and then bob is the last one.
+    pw.revoke_admin(&bob, ADMIN).unwrap();
+    assert_eq!(
+        refusal(pw.create_user(&admin, "dave", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+    assert_eq!(refusal(pw.refuse_if_last_admin("bob")), Refusal::LastAdmin);
+    pw.refuse_if_last_admin(ADMIN).unwrap();
+    pw.refuse_if_last_admin("carol").unwrap();
+    // Granting a subject that has no credential is refused by name.
+    assert_eq!(
+        refusal(pw.grant_admin(&bob, "nobody")),
+        Refusal::UnknownSubject
+    );
+
+    let audit = env.audit_actions();
+    for row in [
+        "password.grant_admin:bob:allowed",
+        "password.create:carol:allowed",
+        "password.revoke_admin:admin:allowed",
+        "password.grant_admin:nobody:denied",
+    ] {
+        assert!(audit.iter().any(|a| a == row), "audit has {row}: {audit:?}");
+    }
+}
+
+#[test]
+fn defeat_run_a_non_admin_creating_an_admin_is_refused() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let alice = created_and_rotated(&pw, &sessions, &admin, "alice");
+    let _ = created_and_rotated(&pw, &sessions, &admin, "mallory");
+
+    // A full, rotated session that is not an administrator's may not grant, not even to itself.
+    assert_eq!(
+        refusal(pw.grant_admin(&alice, "mallory")),
+        Refusal::NotAdmin
+    );
+    assert_eq!(refusal(pw.grant_admin(&alice, "alice")), Refusal::NotAdmin);
+    assert_eq!(refusal(pw.revoke_admin(&alice, ADMIN)), Refusal::NotAdmin);
+    assert_eq!(
+        refusal(pw.create_user(&alice, "eve", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+    let audit = env.audit_actions();
+    assert!(audit
+        .iter()
+        .any(|a| a == "password.grant_admin:mallory:denied"));
+    assert!(audit
+        .iter()
+        .any(|a| a == "password.revoke_admin:admin:denied"));
+}
+
+#[test]
+fn defeat_run_demoting_the_last_admin_is_refused() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+
+    // Alone, the administrator cannot demote itself, nor may an app disable it.
+    assert_eq!(refusal(pw.revoke_admin(&admin, ADMIN)), Refusal::LastAdmin);
+    assert_eq!(refusal(pw.refuse_if_last_admin(ADMIN)), Refusal::LastAdmin);
+
+    // A second administrator who has not rotated cannot act, so it does not count.
+    let bob_first = password::generate_one_time().unwrap();
+    pw.create_user(&admin, "bob", &bob_first).unwrap();
+    pw.grant_admin(&admin, "bob").unwrap();
+    assert_eq!(refusal(pw.revoke_admin(&admin, ADMIN)), Refusal::LastAdmin);
+
+    // Once bob rotates, the first administrator may step down, and bob may not.
+    let bob = rotate_from(&pw, &sessions, "bob", &bob_first);
+    pw.revoke_admin(&admin, ADMIN).unwrap();
+    assert_eq!(refusal(pw.revoke_admin(&bob, "bob")), Refusal::LastAdmin);
+    pw.create_user(&bob, "carol", &red(&generate(24))).unwrap();
+    assert!(env
+        .audit_actions()
+        .iter()
+        .any(|a| a == "password.revoke_admin:bob:denied"));
+}
+
+#[test]
+fn create_user_in_commits_or_rolls_back_with_the_callers_transaction() {
+    let env = Env::new();
+    let mut admin_db = env.admin_conn("superfield_app");
+    melt_data::schema::apply_app(&mut admin_db).unwrap();
+    let app_role = melt_pg::escape::quote_ident(&env.pg.name("app_rw")).unwrap();
+    admin_db
+        .batch_execute(&format!(
+            "create table app_users (subject text primary key);
+             grant select, insert on app_users to {app_role};
+             grant select, insert, delete on audit_outbox to {app_role};
+             grant usage on all sequences in schema public to {app_role}"
+        ))
+        .unwrap();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let mut app = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
+    let count = |sql: &str| -> String {
+        env.admin_conn("superfield_app")
+            .query(sql, &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap_or_default()
+    };
+    let creds = "select count(*)::text from password_credentials where subject = 'carol'";
+    let users = "select count(*)::text from app_users where subject = 'carol'";
+    let staged = "select count(*)::text from audit_outbox where resource_id = 'carol'";
+
+    // The app's transaction fails after the credential is written: nothing of carol is left.
+    let one_time = password::generate_one_time().unwrap();
+    let r: Result<(), PasswordError> = app.transaction(|tx| {
+        pw.create_user_in(tx, &admin, "carol", &one_time)?;
+        tx.query("insert into app_users (subject) values ('carol')", &[])?;
+        Err(PasswordError::Internal("the app's own write failed"))
+    });
+    assert!(matches!(r, Err(PasswordError::Internal(_))));
+    assert_eq!(count(creds), "0", "the credential rolled back");
+    assert_eq!(count(users), "0", "the app row rolled back");
+    assert_eq!(count(staged), "0", "the audit entry rolled back");
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, "carol", &one_time, IP, &[])),
+        Refusal::UnknownSubject
+    );
+
+    // The retry is not refused as SubjectExists, and it commits all three together.
+    app.transaction(|tx| {
+        pw.create_user_in(tx, &admin, "carol", &one_time)?;
+        tx.query("insert into app_users (subject) values ('carol')", &[])?;
+        Ok::<_, PasswordError>(())
+    })
+    .unwrap();
+    assert_eq!(count(creds), "1");
+    assert_eq!(count(users), "1");
+    assert_eq!(count(staged), "1");
+    assert!(
+        pw.sign_in(&sessions, "carol", &one_time, IP, &[])
+            .unwrap()
+            .restricted
+    );
+    env.audit().drain_outbox(&mut app).unwrap();
+    assert!(env
+        .audit_actions()
+        .iter()
+        .any(|a| a == "password.create:carol:allowed"));
+
+    // Every existing check holds in the transaction too: a second create is refused, and a non-admin is refused.
+    let r: Result<(), PasswordError> =
+        app.transaction(|tx| pw.create_user_in(tx, &admin, "carol", &one_time));
+    assert_eq!(refusal(r), Refusal::SubjectExists);
+    let carol = rotate_from(&pw, &sessions, "carol", &one_time);
+    let r: Result<(), PasswordError> =
+        app.transaction(|tx| pw.create_user_in(tx, &carol, "dave", &red(&generate(24))));
+    assert_eq!(refusal(r), Refusal::NotAdmin);
+    let r: Result<(), PasswordError> =
+        app.transaction(|tx| pw.create_user_in(tx, &admin, "dave", &red("short")));
+    assert!(matches!(r, Err(PasswordError::Weak(_))));
+}
