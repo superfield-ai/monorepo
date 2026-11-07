@@ -165,9 +165,15 @@ pub enum DbCredentials {
     /// this workload alone. The workload never holds the password (ccsd ADR 0013).
     Broker { endpoint: PathBuf, socket: u16 },
     /// The opt-in, `ccsd-env-lower-security`: CCSD sets `MELT_DB_PASSWORD` in the workload's environment at
-    /// activation, and the workload connects to Postgres at `host:port` with it (ccsd ADR 0012). Lower security.
-    /// `melt deploy` refuses it today, by name: see [`refuse_database_credentials`].
-    EnvLowerSecurity { host: String, port: u16 },
+    /// activation, and the workload connects to Postgres at `host:port` with it (ccsd ADR 0012). Lower security, and
+    /// development-only (ccsd ADR 0008). Only the native provider delivers it, through the CCSD daemon at
+    /// `ccsd_socket` between the workload's prepare and its activate (`native_deploy::EnvOptIn`). The legacy launcher
+    /// refuses it by name: see [`refuse_database_credentials`].
+    EnvLowerSecurity {
+        host: String,
+        port: u16,
+        ccsd_socket: Option<PathBuf>,
+    },
 }
 
 /// The settings `melt deploy` owns for a workload with a `database` block, so a spec may not set them in `env`.
@@ -206,7 +212,7 @@ impl DatabaseSpec {
     fn env(&self) -> Vec<(&'static str, String)> {
         let (host, port) = match &self.credentials {
             DbCredentials::Broker { endpoint, socket } => (endpoint.display().to_string(), *socket),
-            DbCredentials::EnvLowerSecurity { host, port } => (host.clone(), *port),
+            DbCredentials::EnvLowerSecurity { host, port, .. } => (host.clone(), *port),
         };
         vec![
             ("MELT_DB_CREDENTIALS", self.credentials.mode().to_string()),
@@ -286,7 +292,18 @@ fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
             let host = f.required("host")?;
             let port = port_of(&mut f, "port")?
                 .ok_or_else(|| format!("{what} database: port is required"))?;
-            DbCredentials::EnvLowerSecurity { host, port }
+            // The CCSD daemon `melt deploy` binds the workload's session through. Only the native provider reads it.
+            let ccsd_socket = f.string("ccsd_socket")?.map(PathBuf::from);
+            if ccsd_socket.as_ref().is_some_and(|p| !p.is_absolute()) {
+                return Err(format!(
+                    "{what}: database ccsd_socket must be the absolute path of the CCSD daemon's socket"
+                ));
+            }
+            DbCredentials::EnvLowerSecurity {
+                host,
+                port,
+                ccsd_socket,
+            }
         }
         Some(other) => {
             return Err(format!(
@@ -1584,10 +1601,19 @@ impl Spec {
                     w.name
                 ));
             }
-            if provider.is_some() && w.database.is_some() {
+            // The native provider maps only the lower-security opt-in: CCSD sets its variable at the fastenv
+            // activation (`native_deploy::EnvOptIn`). The broker endpoint mount has no native mapping yet.
+            if provider.is_some()
+                && matches!(
+                    w.database.as_ref().map(|d| &d.credentials),
+                    Some(DbCredentials::Broker { .. })
+                )
+            {
                 return Err(format!(
-                    "{}: database is not mapped on the native provider yet. It runs on the legacy launcher",
-                    w.name
+                    "{}: database is not mapped on the native provider yet with credentials {}. It runs on the legacy launcher. The native provider maps only {}",
+                    w.name,
+                    melt_pg::CredentialMode::BROKER,
+                    melt_pg::CredentialMode::ENVIRONMENT
                 ));
             }
         }
@@ -2682,11 +2708,10 @@ pub(crate) fn refuse_bridge_off_root(spec: &Spec, tier: Tier) -> Result<(), Stri
 
 /// Every workload's `database` checked before any change ("Database passwords" in `docs/design/deploy.md`). The
 /// broker mode needs the CCSD Postgres broker to listen on the workload's endpoint already: melt deploy does not
-/// start one (ccsd ADR 0013, "Not implemented"). The lower-security opt-in is named and refused, because nothing can
-/// deliver it to this launcher today: CCSD sets the variable only at a fastenv activation, through
-/// `WatcherSessionBindEnv` (ccsd wire type 72, which presents type 71 to fastenv), and melt deploy binds no workload
-/// session through CCSD's watcher yet (feature `ccsd-env-release-wire-message`, split). One line per refusal. Reads
-/// only.
+/// start one (ccsd ADR 0013, "Not implemented"). The lower-security opt-in is named and refused, because this
+/// launcher has no activation barrier: CCSD sets the variable only at a fastenv activation, through
+/// `WatcherSessionBindEnv` (ccsd wire type 72, which presents type 71 to fastenv), and only the native provider sends
+/// it (feature `melt-deploy-accepts-env-opt-in`, `native_deploy::EnvOptIn`). One line per refusal. Reads only.
 pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
     use std::os::unix::fs::FileTypeExt;
     let mut out = Vec::new();
@@ -2753,7 +2778,7 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
         let Some(db) = &w.database else { continue };
         match &db.credentials {
             DbCredentials::EnvLowerSecurity { .. } => out.push(format!(
-                "{what}: database credentials {} is named, and melt deploy cannot deliver it today. CCSD sets the variable only at a fastenv activation, through its watcher bind with environment (ccsd wire type 72, ccsd ADR 0012, \"Environment delivery\"), and melt deploy does not bind a workload's session through CCSD's watcher yet: a database block runs on the legacy launcher, which has no activation barrier. Use the default, {}",
+                "{what}: database credentials {} is named, and the legacy launcher cannot deliver it: it has no activation barrier. CCSD sets the variable only at a fastenv activation, through its watcher bind with environment (ccsd wire type 72, ccsd ADR 0012, \"Environment delivery\"). The opt-in is development-only (ccsd ADR 0008) and runs on the native provider (provider: fastenv) against a CCSD whose applied policy is a Development profile. Use the default, {}",
                 melt_pg::CredentialMode::ENVIRONMENT,
                 melt_pg::CredentialMode::BROKER
             )),
@@ -4389,7 +4414,8 @@ mod tests {
             refused[0]
         );
         assert!(
-            refused[0].contains("does not bind a workload's session"),
+            refused[0]
+                .contains("the legacy launcher cannot deliver it: it has no activation barrier"),
             "{}",
             refused[0]
         );

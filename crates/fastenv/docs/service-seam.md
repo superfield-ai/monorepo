@@ -3785,6 +3785,12 @@ the message in `ccsd/crates/protocol/src/lib.rs`. The client is CCSD's (`ccsd/cr
   `decode_receipt` refuses type 71 as `receipt-wrong-message`, so no path drops the variables silently. CCSD's
   daemon sends it for a `WatcherSessionBindEnv` (type 72). Evidence: `ccsd/crates/core/tests/env_release_wire.rs`
   and the `attest_wire.rs` unit tests.
+- Since 7 November 2026 (feature `melt-deploy-accepts-env-opt-in`, decided from canon) `melt deploy` reads `attest`
+  too, through `WireBackend::attest`. A CCSD session is prepared for one prepared incarnation and names its
+  activation nonce (runtime chapter 7, steps 2 and 5), and the only reader of that nonce is `attest`. So the
+  operator adds the op `attest` to the deploy token's grant when a spec opts into `ccsd-env-lower-security`. It is
+  a read: it launches, execs and signals nothing and returns no secret. CCSD's watcher still reads the record
+  from fastenv itself and checks the caller's intent against it, so the caller's copy is never evidence.
 
 Evidence, advisory, development host: `ccsd/crates/core/src/fastenv_source_tests.rs` runs a real server in
 process with the fixture cgroup host, a forked job behind the real barrier and CCSD's own `ReceiptSigner` key
