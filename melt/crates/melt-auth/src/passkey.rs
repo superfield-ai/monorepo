@@ -158,7 +158,8 @@ pub enum Refusal {
     CredentialOfAnotherUser,
     /// The credential id is already registered.
     DuplicateCredential,
-    /// The subject has no passkey, so no assertion can start.
+    /// No credential could be offered. A subject with no passkey gets decoy options instead, so this is not
+    /// answered for one.
     NoCredentials,
     /// Another assertion with this credential won the counter write.
     CounterRace,
@@ -374,7 +375,11 @@ pub struct Passkeys {
     ceremony_secs: u64,
     clock: Clock,
     wait: Duration,
+    decoy_key: zeroize::Zeroizing<[u8; 32]>,
 }
+
+/// Length of a decoy credential id: the WebAuthn minimum, and the length many platform passkeys use.
+const DECOY_ID_LEN: usize = 16;
 
 impl Passkeys {
     /// `pool` connects as the app role to the app database. `audit` writes to the audit database. `guard` is a
@@ -403,6 +408,9 @@ impl Passkeys {
                 "the relying-party id must be the origin's host or a parent domain of it",
             ));
         }
+        let mut decoy_key = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut decoy_key[..])
+            .map_err(|_| PasskeyError::Internal("no randomness".into()))?;
         Ok(Passkeys {
             pool,
             audit,
@@ -412,7 +420,17 @@ impl Passkeys {
             ceremony_secs: MAX_CEREMONY_SECS,
             clock: Arc::new(system_clock),
             wait: Duration::from_secs(5),
+            decoy_key,
         })
+    }
+
+    /// The secret that derives the decoy credential a subject with no passkey is offered ([`Passkeys::begin_assertion`]).
+    /// [`Passkeys::new`] draws a random one, so one process answers one subject with the same decoy every time. An
+    /// app that runs more than one process gives each the same key, such as a secret CCSD releases, so every process
+    /// offers one subject the same decoy. Never log it.
+    pub fn with_decoy_key(mut self, key: [u8; 32]) -> Passkeys {
+        self.decoy_key = zeroize::Zeroizing::new(key);
+        self
     }
 
     /// Shorten the ceremony lifetime. Longer than [`MAX_CEREMONY_SECS`] is clamped. Zero is refused.
@@ -487,6 +505,22 @@ impl Passkeys {
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| PasskeyError::Internal("stored user handle is malformed".into()))?;
         Ok(UserHandle16::decode(bytes).unwrap_or_else(|e| match e {}))
+    }
+
+    /// The decoy credential for `subject`: SHA-256 over the decoy key and the subject, cut to [`DECOY_ID_LEN`] bytes,
+    /// with the `internal` transport a platform passkey reports.
+    fn decoy(&self, subject: &str) -> Result<PublicKeyCredentialDescriptor<Vec<u8>>, PasskeyError> {
+        let mut h = Sha256::new();
+        h.update(b"melt-passkey-decoy-v1\0");
+        h.update(&self.decoy_key[..]);
+        h.update((subject.len() as u64).to_be_bytes());
+        h.update(subject.as_bytes());
+        let id = h.finalize()[..DECOY_ID_LEN].to_vec();
+        let id = CredentialId::<Vec<u8>>::decode(id)
+            .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
+        let transports =
+            AuthTransports::decode(0x4).map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
+        Ok(PublicKeyCredentialDescriptor { id, transports })
     }
 
     /// The subject's credentials, as descriptors for `excludeCredentials` or `allowCredentials`.
@@ -703,12 +737,22 @@ impl Passkeys {
 
     /// Start an assertion for `subject`. `ip` is the caller's address, for the rate limiter. Returns the
     /// `PublicKeyCredentialRequestOptions` JSON to hand to `navigator.credentials.get`.
+    ///
+    /// A subject with no passkey, known or not, gets decoy options (decided 7 November 2026, `docs/decisions.md`):
+    /// one credential of [`DECOY_ID_LEN`] bytes derived from the decoy key and the subject, so the same subject gets
+    /// the same decoy every time, and a ceremony row like any other. No authenticator holds the decoy, so the finish
+    /// is refused like a wrong passkey. The passkey path never reveals whether a username has a passkey, as the
+    /// password path never reveals whether it exists.
     pub fn begin_assertion(&self, subject: &str, ip: &str) -> Result<String, PasskeyError> {
         if let Decision::Denied { retry_after } = self.guard.check(ip, subject, Instant::now()) {
             return Err(PasskeyError::RateLimited(retry_after));
         }
+        let mut descriptors = self.descriptors(subject)?;
+        if descriptors.is_empty() {
+            descriptors.push(self.decoy(subject)?);
+        }
         let mut allowed = AllowedCredentials::new();
-        for d in self.descriptors(subject)? {
+        for d in descriptors {
             allowed.push(d.into());
         }
         let mut options =

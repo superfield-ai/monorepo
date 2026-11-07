@@ -6,7 +6,8 @@
 //! melt migrate status [--file db/seed.json]   print the recorded version and every data move in the journal.
 //! ```
 //!
-//! The seed file is JSON, see `melt_data::seed::parse_seed`. Connection settings come from the environment, never
+//! The seed file is JSON, see `melt_data::seed::parse_seed_with`. Its `include` names the Melt crates whose layer-two
+//! DDL the seed applies before its own statements ([`layer_two`]), so an app copies no DDL text. Connection settings come from the environment, never
 //! from arguments, through `melt_pg::ConnectOptions::from_config`, so an application command reads them the same way
 //! (`docs/design/pg.md`, "Connection settings"). Seed with the admin role. By default `MELT_DB_HOST` and `MELT_DB_PORT`
 //! name the CCSD Postgres broker's socket, and this process holds no password. The lower-security opt-in is
@@ -21,6 +22,23 @@ use melt_pg::{ConnectOptions, Connection, CONFIG_KEYS};
 use std::time::Duration;
 
 const DEFAULT_FILE: &str = "db/seed.json";
+
+/// The layer-two DDL a seed file may `include`, by name. Each is the crate's own constant, so a pin bump brings its
+/// tables with it. The app's seed `version` still moves with every schema change, an included one too.
+pub const INCLUDES: &[(&str, &[&str])] = &[
+    (
+        "melt-auth/authenticator",
+        melt_auth::authenticator::AUTH_DDL,
+    ),
+    ("melt-auth/password", melt_auth::password::PASSWORD_DDL),
+    ("melt-auth/passkey", melt_auth::passkey::PASSKEY_DDL),
+    ("melt-queue", melt_queue::QUEUE_DDL),
+];
+
+/// The statements `include` names `name`, or `None` for a name `melt migrate` does not know.
+pub fn layer_two(name: &str) -> Option<&'static [&'static str]> {
+    INCLUDES.iter().find(|(n, _)| *n == name).map(|(_, ddl)| *ddl)
+}
 
 /// The connection settings, through `melt_pg::ConnectOptions::from_config`, so an application command that opens the
 /// same database reads the same keys with the same rules. It reads no file.
@@ -52,7 +70,7 @@ pub fn cli(
     })?;
     let path = seed_file(rest).map_err(usage)?;
     let text = read(path).map_err(usage)?;
-    let seed = seed::parse_seed(&text).map_err(|e| (2, format!("{path}: {e}")))?;
+    let seed = seed::parse_seed_with(&text, &layer_two).map_err(|e| (2, format!("{path}: {e}")))?;
     let opts = settings(env).map_err(usage)?;
     let mut conn = Connection::connect(&opts).map_err(|e| (1, format!("cannot connect: {e}")))?;
     let fail = |e: SeedError| (1, e.to_string());
@@ -188,6 +206,25 @@ mod tests {
         let e = settings(&plain).unwrap_err();
         assert!(e.starts_with("MELT_DB_PASSWORD is refused unless"), "{e}");
         assert!(!e.contains("hunter2"), "{e}");
+    }
+
+    /// Every name `include` takes resolves to its crate's own DDL, and that DDL passes the seed's rules.
+    #[test]
+    fn every_include_resolves_to_its_crates_ddl_and_validates() {
+        for (name, ddl) in INCLUDES {
+            assert_eq!(layer_two(name), Some(*ddl), "{name}");
+            let text = format!(r#"{{"version": 1, "include": ["{name}"], "statements": []}}"#);
+            let seed = seed::parse_seed_with(&text, &layer_two)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(seed.statements.len(), ddl.len(), "{name}");
+        }
+        assert_eq!(layer_two("melt-auth/nothing"), None);
+        // An unknown include is a usage error, before any connection.
+        let unknown =
+            |_: &str| Ok(r#"{"version":1,"include":["melt-nope"],"statements":[]}"#.to_string());
+        let e = cli(&args(&["seed"]), &no_env, &unknown).unwrap_err();
+        assert_eq!(e.0, 2);
+        assert!(e.1.contains("unknown include"), "{}", e.1);
     }
 
     /// The lower-security opt-in reads the password CCSD set.

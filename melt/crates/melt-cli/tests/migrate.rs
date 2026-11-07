@@ -168,3 +168,68 @@ fn migrate_refuses_a_bad_seed_file_and_missing_settings_without_touching_the_dat
     let _ = std::fs::remove_dir_all(&cwd);
     let _ = std::fs::remove_dir_all(&empty);
 }
+
+/// A seed that names Melt's layer-two DDL in `include` gets those tables from `melt migrate seed`, with no DDL text
+/// copied into the file, and its own statements after them.
+#[test]
+fn migrate_applies_the_layer_two_ddl_a_seed_includes() {
+    let pg = start();
+    pg.psql("create database appdb3").unwrap();
+    let cwd = dir();
+    std::fs::create_dir_all(cwd.join("db")).unwrap();
+    std::fs::write(
+        cwd.join("db/seed.json"),
+        r#"{"version": 1,
+            "include": ["melt-auth/authenticator", "melt-auth/password", "melt-auth/passkey", "melt-queue"],
+            "statements": ["CREATE TABLE IF NOT EXISTS ledger (id BIGINT PRIMARY KEY)"]}"#,
+    )
+    .unwrap();
+    let o = melt(&pg, "appdb3", &["migrate", "seed"], &cwd);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "schema: seeded to version 1\n");
+    let o = melt(&pg, "appdb3", &["migrate", "seed"], &cwd);
+    assert_eq!(out(&o), "schema: up to date at version 1\n", "{}", err(&o));
+
+    let mut admin = melt_pg::Connection::connect(&melt_pg::ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: melt_core::Redacted::new(pg.password.clone()),
+        database: "appdb3".into(),
+        timeout: Some(std::time::Duration::from_secs(30)),
+        statement_timeout: None,
+    })
+    .unwrap();
+    for table in [
+        "revoked_tokens",
+        "password_credentials",
+        "passkey_credentials",
+        "passkey_ceremonies",
+        "task_queue",
+        "ledger",
+    ] {
+        let r = admin
+            .query(
+                "select (to_regclass($1) is not null)::text",
+                &[Some(table)],
+            )
+            .unwrap();
+        assert_eq!(r.rows[0][0].as_deref(), Some("true"), "{table} is missing");
+    }
+
+    // A name melt migrate does not know is refused before any connection.
+    std::fs::write(
+        cwd.join("db/unknown.json"),
+        r#"{"version": 2, "include": ["melt-auth/nothing"], "statements": []}"#,
+    )
+    .unwrap();
+    let o = melt(
+        &pg,
+        "appdb3",
+        &["migrate", "seed", "--file", "db/unknown.json"],
+        &cwd,
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).contains("unknown include"), "{}", err(&o));
+    let _ = std::fs::remove_dir_all(&cwd);
+}
