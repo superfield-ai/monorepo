@@ -506,6 +506,10 @@ impl BrokerEndpoint {
 /// role the `pg` health check names. The databases are fixed, so each broker is configured for its one name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotBrokers {
+    /// The dump's own broker on the snapshot's database, for the tools' principal, when the tools run as another
+    /// UID than the deployer's health check (ccsd ADR 0013, step 13). Required when the database service names a
+    /// `user`. Without it the dump goes through the health check's broker.
+    pub dump: Option<BrokerEndpoint>,
     /// Serves `template1`, where a restore and a backup's check create, drop and rename databases.
     pub maintenance: BrokerEndpoint,
     /// Serves `melt_restore`, the database a restore builds before it swaps it in.
@@ -1306,6 +1310,7 @@ fn parse_snapshot_brokers(v: &Value) -> Result<SnapshotBrokers, String> {
             .map(|b| parse_broker_endpoint(&format!("snapshot: brokers {k}"), b))
             .transpose()
     };
+    let dump = one("dump")?;
     let maintenance = one("maintenance")?;
     let staging = one("staging")?;
     let scratch = one("scratch")?;
@@ -1318,14 +1323,20 @@ fn parse_snapshot_brokers(v: &Value) -> Result<SnapshotBrokers, String> {
         })
     };
     let b = SnapshotBrokers {
+        dump,
         maintenance: need(maintenance, "maintenance", "template1")?,
         staging: need(staging, "staging", "melt_restore")?,
         scratch,
     };
     let mut seen = BTreeSet::new();
-    for e in [Some(&b.maintenance), Some(&b.staging), b.scratch.as_ref()]
-        .into_iter()
-        .flatten()
+    for e in [
+        b.dump.as_ref(),
+        Some(&b.maintenance),
+        Some(&b.staging),
+        b.scratch.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if !seen.insert(e.path()) {
             return Err(format!(
@@ -1838,6 +1849,12 @@ impl Spec {
                     endpoint: endpoint.clone(),
                     socket: *socket,
                 };
+                if b.dump.as_ref().is_some_and(|d| d.path() == main.path()) {
+                    return Err(format!(
+                        "snapshot: brokers dump is {}, the pg health check's broker. A broker admits only its session's principal UID, so the tools' dump broker is never the health check's",
+                        main.path().display()
+                    ));
+                }
                 for e in [Some(&b.maintenance), Some(&b.staging), b.scratch.as_ref()]
                     .into_iter()
                     .flatten()
@@ -1848,6 +1865,14 @@ impl Spec {
                             main.path().display()
                         ));
                     }
+                }
+                // The tools run as the service's user, and the deployer runs the health check: two principals,
+                // and a broker admits one. So the tools get a dump broker of their own (ccsd ADR 0013, step 13).
+                if let (Some(user), None) = (&db.user, &b.dump) {
+                    return Err(format!(
+                        "snapshot: service {} runs as user {user}, so the snapshot's tools do too, and the pg health check's broker admits only the deployer. Name brokers: dump, the CCSD broker on the snapshot's database whose session is bound to that user",
+                        s.service
+                    ));
                 }
             }
             (Some(Probe::PostgresBroker { .. }), None) => {
@@ -2707,6 +2732,7 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
             .and_then(|s| s.brokers.as_ref())
         {
             for (k, e) in [
+                ("dump", b.dump.as_ref()),
                 ("maintenance", Some(&b.maintenance)),
                 ("staging", Some(&b.staging)),
                 ("scratch", b.scratch.as_ref()),
@@ -3963,8 +3989,9 @@ mod tests {
 
     /// The snapshot section through the admin role's brokers on `template1` and `melt_restore` (feature
     /// `melt-snapshot-password-secret-refused-and-grant-run`: the password path these tests used is refused).
+    /// `db` runs as user 999, so the tools' dump broker is their own (ccsd ADR 0013, step 13).
     const SNAP: &str =
-        "snapshot: {service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin, brokers: {maintenance: {endpoint: /run/ccsd/m, socket: 11}, staging: {endpoint: /run/ccsd/s, socket: 12}}}\n";
+        "snapshot: {service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin, brokers: {dump: {endpoint: /run/ccsd/d, socket: 9}, maintenance: {endpoint: /run/ccsd/m, socket: 11}, staging: {endpoint: /run/ccsd/s, socket: 12}}}\n";
 
     /// The section the password path used: no brokers, so the tools would read `password_secret`.
     const SNAP_PW: &str =
@@ -4007,6 +4034,55 @@ mod tests {
             assert!(e.contains("snapshot: password_secret is refused"), "{e}");
             assert!(Spec::parse(&snap_text_pw(net, "")).is_ok(), "{net:?}");
         }
+    }
+
+    /// ccsd ADR 0013, step 13: a broker admits only its session's principal UID. A database service that names a
+    /// `user` runs the snapshot's tools as that user, and the deployer runs the health check, so the tools' dump
+    /// goes through a broker of their own. A missing one, or one that is the health check's, is refused by name,
+    /// and a deploy refuses a dump broker nothing serves before any change.
+    #[test]
+    fn a_service_user_needs_its_own_dump_broker_never_the_health_checks() {
+        let host = "    network: host\n";
+        let s = Spec::parse(&snap_text(host, SNAP)).unwrap();
+        let b = s.snapshot.as_ref().unwrap().brokers.as_ref().unwrap();
+        assert_eq!(
+            b.dump.as_ref().unwrap().path(),
+            PathBuf::from("/run/ccsd/d/.s.PGSQL.9")
+        );
+        let missing = SNAP.replace("dump: {endpoint: /run/ccsd/d, socket: 9}, ", "");
+        let e = Spec::parse(&snap_text(host, &missing)).unwrap_err();
+        assert!(
+            e.contains("snapshot: service db runs as user 999") && e.contains("Name brokers: dump"),
+            "{e}"
+        );
+        // Without a service user the tools run as the deployer, and the health check's broker serves the dump.
+        let no_user = snap_text(host, &missing).replace("    user: \"999\"\n", "");
+        let s = Spec::parse(&no_user).unwrap();
+        assert!(s.snapshot.unwrap().brokers.unwrap().dump.is_none());
+        let shared = SNAP.replace(
+            "dump: {endpoint: /run/ccsd/d, socket: 9}",
+            "dump: {endpoint: /run/ccsd/h, socket: 10}",
+        );
+        let e = Spec::parse(&snap_text(host, &shared)).unwrap_err();
+        assert!(
+            e.contains(
+                "snapshot: brokers dump is /run/ccsd/h/.s.PGSQL.10, the pg health check's broker"
+            ),
+            "{e}"
+        );
+        let twice = SNAP.replace(
+            "dump: {endpoint: /run/ccsd/d, socket: 9}",
+            "dump: {endpoint: /run/ccsd/m, socket: 11}",
+        );
+        let e = Spec::parse(&snap_text(host, &twice)).unwrap_err();
+        assert!(e.contains("twice. A broker serves one database"), "{e}");
+        let refusals = refuse_database_credentials(&Spec::parse(&snap_text(host, SNAP)).unwrap());
+        assert!(
+            refusals.iter().any(|r| r.starts_with(
+                "snapshot: brokers dump: no CCSD Postgres broker listens at /run/ccsd/d/.s.PGSQL.9"
+            )),
+            "{refusals:?}"
+        );
     }
 
     #[test]

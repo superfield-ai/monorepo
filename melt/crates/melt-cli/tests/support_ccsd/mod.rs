@@ -84,6 +84,18 @@ impl TestCcsd {
     /// As [`TestCcsd::start`], and the policy also lets this UID have a SCRAM-SHA-256 verifier of each of
     /// `verifier_paths` (ccsd ADR 0013, step 10: action `Release`, delivery mode `scram-verifier`).
     pub fn start_with(upstream: SocketAddr, paths: &[&str], verifier_paths: &[&str]) -> TestCcsd {
+        TestCcsd::start_for(upstream, &[me()], paths, verifier_paths)
+    }
+
+    /// As [`TestCcsd::start_with`], and the broker rule also admits each of `principals` as a session's principal:
+    /// a workload that runs as another UID than this one (the root tier's service user, ccsd ADR 0013, step 13).
+    /// The verifier rule stays this UID's alone.
+    pub fn start_for(
+        upstream: SocketAddr,
+        principals: &[u32],
+        paths: &[&str],
+        verifier_paths: &[&str],
+    ) -> TestCcsd {
         let store = Dir::new("store");
         let sock_dir = Dir::new("sock");
         let mut cfg = RuntimeConfig::new(&store.0, STORE_ID);
@@ -101,7 +113,7 @@ impl TestCcsd {
                 kind: RuleKind::Allow,
                 selectors: Selectors {
                     actions: BTreeSet::from([Action::Authorize]),
-                    uids: BTreeSet::from([me()]),
+                    uids: principals.iter().copied().chain([me()]).collect(),
                     paths: paths.iter().map(|p| p.to_string()).collect(),
                     tiers: BTreeSet::from([1]),
                 },
@@ -163,6 +175,11 @@ impl TestCcsd {
 
     /// Prepares and binds a session of this UID for `path`, as the workload's principal, for one incarnation.
     pub fn session(&self, path: &str, incarnation: [u8; 16]) -> [u8; 16] {
+        self.session_as(me(), path, incarnation)
+    }
+
+    /// As [`TestCcsd::session`], with `uid` as the session's principal: only that UID's connections are admitted.
+    pub fn session_as(&self, uid: u32, path: &str, incarnation: [u8; 16]) -> [u8; 16] {
         let ids = SessionIds {
             service_id: [1; 16],
             incarnation_id: incarnation,
@@ -172,7 +189,7 @@ impl TestCcsd {
         };
         let request = ccsd_core::policy::Request {
             action: Action::Authorize,
-            uid: me(),
+            uid,
             path: path.into(),
             tier: 1,
             assurance: 0,
@@ -182,10 +199,10 @@ impl TestCcsd {
             destination: Some(self.upstream.to_string()),
             delivery_mode: DeliveryMode::CcsdProxy,
         };
-        let session = self.rt.prepare_session(me(), ids, request).unwrap();
+        let session = self.rt.prepare_session(uid, ids, request).unwrap();
         self.rt
             .bind_session(
-                me(),
+                uid,
                 session,
                 Evidence {
                     incarnation_id: incarnation,
@@ -203,6 +220,11 @@ impl TestCcsd {
     /// production, until the returned guard drops. A session lives 60 seconds at most, and a deploy with its health
     /// checks can take longer on a loaded host.
     pub fn keep_alive(&self, session: [u8; 16], incarnation: [u8; 16]) -> KeepAlive {
+        self.keep_alive_as(me(), session, incarnation)
+    }
+
+    /// As [`TestCcsd::keep_alive`], for a session whose principal is `uid`.
+    pub fn keep_alive_as(&self, uid: u32, session: [u8; 16], incarnation: [u8; 16]) -> KeepAlive {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (rt, flag) = (Arc::clone(&self.rt), Arc::clone(&stop));
         let thread = std::thread::spawn(move || {
@@ -219,7 +241,7 @@ impl TestCcsd {
                     digest: [8; 32],
                     observed_at: now(),
                 };
-                if let Err(e) = rt.renew_session(me(), session, seen) {
+                if let Err(e) = rt.renew_session(uid, session, seen) {
                     eprintln!("session renewal refused: {e:?}");
                 }
                 last = std::time::Instant::now();

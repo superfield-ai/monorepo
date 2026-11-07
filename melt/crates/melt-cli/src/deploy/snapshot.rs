@@ -193,10 +193,12 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
             user: user.clone(),
             database: database.clone(),
             access: Access {
-                main: BrokerEndpoint {
+                // The dump broker when the spec names one (the tools' own principal, ccsd ADR 0013, step 13),
+                // else the health check's.
+                main: b.dump.clone().unwrap_or(BrokerEndpoint {
                     endpoint: endpoint.clone(),
                     socket: *socket,
-                },
+                }),
                 maintenance: b.maintenance.clone(),
                 staging: b.staging.clone(),
                 scratch: b.scratch.clone(),
@@ -893,6 +895,38 @@ mod tests {
         let db = database(&spec).unwrap();
         let e = db.conn(BROKER_SCRATCH).unwrap_err();
         assert!(e.contains("name brokers: scratch"), "{e}");
+    }
+
+    /// ccsd ADR 0013, step 13: with a dump broker the dump goes through it, never the health check's, and the tool
+    /// is not given the health check's endpoint at all.
+    #[test]
+    fn with_a_dump_broker_the_dump_never_reaches_the_health_checks_broker() {
+        let mut spec = brokered(true);
+        spec.snapshot
+            .as_mut()
+            .unwrap()
+            .brokers
+            .as_mut()
+            .unwrap()
+            .dump = Some(BrokerEndpoint {
+            endpoint: PathBuf::from("/run/ccsd/d"),
+            socket: 9,
+        });
+        let db = database(&spec).unwrap();
+        let a = db.conn("app").unwrap();
+        assert_eq!(
+            (a[1].as_str(), a[3].as_str()),
+            ("/run/ccsd/d", "9"),
+            "{a:?}"
+        );
+        let tool = db.tool(Path::new("/srv/snap/x"), "pg_dump", vec![]);
+        let sources: Vec<String> = tool
+            .mounts
+            .iter()
+            .map(|m| m.source.display().to_string())
+            .collect();
+        assert!(sources.contains(&"/run/ccsd/d".to_string()), "{sources:?}");
+        assert!(!sources.contains(&"/run/ccsd/h".to_string()), "{sources:?}");
     }
 
     /// Feature `melt-snapshot-password-secret-refused-and-grant-run`, criterion 1: a legacy snapshot of a database
