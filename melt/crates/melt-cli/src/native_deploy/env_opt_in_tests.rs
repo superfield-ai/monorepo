@@ -31,13 +31,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ccsd_core::binding::BindFault;
 use ccsd_core::binding::ReceiptSigner;
 use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
 use ccsd_core::fastenv_watch::{self, FastenvWatch, RENEW_PERIOD};
 use ccsd_core::policy::{
     Action as PolicyAction, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
-use ccsd_core::runtime::{system_clock, Config as RuntimeConfig, Runtime};
+use ccsd_core::runtime::{system_clock, Config as RuntimeConfig, Refusal, Runtime};
 use fastenv::activation::{ActivationConfig, Enrollment as FastenvEnrollment};
 use fastenv::launcher::barrier::{host_boot_id, HoldLauncher};
 use fastenv::socket_grant::{Enrollment as GrantEnrollment, Grant, Peer};
@@ -69,8 +70,8 @@ const ROLE: &str = "app_rw";
 const ENV_PATH: &str = "/melt/db-env/app_rw";
 const DEPLOYMENT: &str = "dep";
 const SERVICE: &str = "web";
-const WATCHER: &str = "ccsd-watcher";
-const DEPLOYER: &str = "melt-deploy";
+/// The one principal this process is enrolled as.
+const PRINCIPAL: &str = "melt-env-test";
 const AUDIENCE: &str = "fastenv-dom";
 const DOMAIN: &str = "dom";
 const ISSUER: [u8; 16] = [7; 16];
@@ -272,6 +273,8 @@ struct Fastenv {
     /// The host directory the job writes to, `/workspace` inside it.
     job: PathBuf,
     state: PathBuf,
+    /// The deploy's `runtime.root`: its deployment record.
+    melt_root: PathBuf,
 }
 
 fn fastenv(dir: &Path) -> Fastenv {
@@ -338,9 +341,11 @@ fn fastenv(dir: &Path) -> Fastenv {
         cgroup: seen.cgroup,
     };
     let auth = server.authority();
-    // CCSD's lifecycle watcher: the three attest frames and nothing else.
-    auth.enroll(GrantEnrollment::controller(WATCHER, &peer, &boot))
+    // fastenv enrolls one principal per peer process, and the watcher and the deploy share this one. Each still gets
+    // its own token with its own grant.
+    auth.enroll(GrantEnrollment::controller(PRINCIPAL, &peer, &boot))
         .unwrap();
+    // CCSD's lifecycle watcher: the three attest frames and nothing else.
     let watcher = Grant {
         ops: ["attest", "attest_snapshot", "present_receipt"]
             .iter()
@@ -349,7 +354,7 @@ fn fastenv(dir: &Path) -> Fastenv {
         ..Default::default()
     };
     let watcher_token = auth
-        .issue_root(WATCHER, "job-ccsd-watcher", watcher, None, None)
+        .issue_root(PRINCIPAL, "job-ccsd-watcher", watcher, None, None)
         .expect("issue the watcher's token")
         .token
         .expose()
@@ -357,8 +362,6 @@ fn fastenv(dir: &Path) -> Fastenv {
     let watcher_token_file = dir.join("watcher.token");
     private_write(&watcher_token_file, &format!("{watcher_token}\n"));
     // The deploy: the lifecycle ops of its one service, and `attest` to read the nonce it binds the session to.
-    auth.enroll(GrantEnrollment::controller(DEPLOYER, &peer, &boot))
-        .unwrap();
     let set = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
     let deploy = Grant {
         ops: set(&[
@@ -394,7 +397,7 @@ fn fastenv(dir: &Path) -> Fastenv {
         delegate: false,
     };
     let token = auth
-        .issue_root(DEPLOYER, "job-melt-deploy", deploy, None, None)
+        .issue_root(PRINCIPAL, "job-melt-deploy", deploy, None, None)
         .expect("issue the deploy's token")
         .token
         .expose()
@@ -431,6 +434,7 @@ fn fastenv(dir: &Path) -> Fastenv {
         enrollment,
         job,
         state,
+        melt_root: dir.join("melt"),
     }
 }
 
@@ -463,8 +467,8 @@ impl Fastenv {
         out
     }
 
-    /// The check before activation: the entrypoint has not run, and no environment in the held chain the host can
-    /// read holds the value.
+    /// The check before activation: the entrypoint has not run, no environment in the held chain the host can read
+    /// holds the value, and no file fastenv or the deploy wrote holds it.
     fn nothing_has_the_value(&self, inc: &IncarnationId) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(200));
         if self.seen_now().is_some() {
@@ -480,6 +484,16 @@ impl Fastenv {
                 return Err(format!(
                     "held process {pid} had the value before its activation"
                 ));
+            }
+        }
+        for d in [&self.state, &self.melt_root] {
+            for f in files_under(d) {
+                if contains(&std::fs::read(&f).unwrap_or_default(), SECRET) {
+                    return Err(format!(
+                        "{} held the value before its activation",
+                        f.display()
+                    ));
+                }
             }
         }
         Ok(())
@@ -504,10 +518,21 @@ impl Drop for Core {
     }
 }
 
+/// The CCSD policy profile a test runs under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Development,
+    /// Any profile that is not Development. CCSD core refuses `apply_policy` of `Team` with `QuorumRequired` today
+    /// (quorum is not implemented), so no store can hold one. The daemon's watcher bind with environment then
+    /// answers what core answers under `Team`, `BindFault::Runtime(Refusal::DevelopmentOnly)`, which ccsd's own
+    /// `a_policy_not_in_development_mode_never_releases_to_the_environment_and_names_why` proves core gives. The
+    /// daemon, its wire reply and `melt deploy` are real. FIXTURE: that one closure.
+    NotDevelopment,
+}
+
 /// A store whose policy lets this UID prepare a session on [`ENV_PATH`] and names the `Environment` delivery mode
-/// for that static secret, in policy profile `mode`. The daemon serves it with fastenv enrolled from its file, as
-/// `ccsd --fastenv FILE` does.
-fn core(dir: &Path, fe: &Fastenv, mode: Mode) -> Core {
+/// for that static secret. The daemon serves it with fastenv enrolled from its file, as `ccsd --fastenv FILE` does.
+fn core(dir: &Path, fe: &Fastenv, profile: Profile) -> Core {
     let store = dir.join("store");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -533,7 +558,7 @@ fn core(dir: &Path, fe: &Fastenv, mode: Mode) -> Core {
         store_id: STORE,
         policy_epoch: 1,
         roster_epoch: 1,
-        mode,
+        mode: Mode::Development,
         rules: vec![
             // The activation session `melt deploy` prepares for the one prepared incarnation.
             rule(
@@ -577,7 +602,10 @@ fn core(dir: &Path, fe: &Fastenv, mode: Mode) -> Core {
     let daemon = daemon
         .with_watcher(Arc::new(move |rt: &Runtime, i: &_| w1.bind(rt, i)))
         .with_env_watcher(Arc::new(
-            move |rt: &Runtime, i: &_, env: &[(String, String)]| w2.bind_with_env(rt, i, env),
+            move |rt: &Runtime, i: &_, env: &[(String, String)]| match profile {
+                Profile::Development => w2.bind_with_env(rt, i, env),
+                Profile::NotDevelopment => Err(BindFault::Runtime(Refusal::DevelopmentOnly)),
+            },
         ));
     tokio.spawn(daemon.run());
     Core {
@@ -622,6 +650,7 @@ fn deploy_checked(fe: &Fastenv, spec: &Spec) -> (Report, Vec<(String, Result<(),
         enrollment: fe.enrollment.clone(),
         job,
         state: fe.state.clone(),
+        melt_root: fe.melt_root.clone(),
     };
     CHECK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |_: &str, inc: &IncarnationId| {
@@ -655,7 +684,7 @@ fn stop_all(spec: &Spec) {
 fn an_opted_in_workload_in_a_development_profile_sees_its_variable_only_after_activation() {
     let dir = Dir::new("dev");
     let fe = fastenv(&dir.0);
-    let c = core(&dir.0, &fe, Mode::Development);
+    let c = core(&dir.0, &fe, Profile::Development);
     let spec = deploy_spec(&dir.0, &fe, &c);
     let (report, checked) = deploy_checked(&fe, &spec);
     stop_all(&spec);
@@ -683,7 +712,7 @@ fn a_production_profile_is_refused_by_name_and_the_held_job_never_runs() {
     let dir = Dir::new("team");
     let fe = fastenv(&dir.0);
     // `Team` is the first profile that is not Development; every production profile after it is refused the same way.
-    let c = core(&dir.0, &fe, Mode::Team);
+    let c = core(&dir.0, &fe, Profile::NotDevelopment);
     let spec = deploy_spec(&dir.0, &fe, &c);
     let (report, _) = deploy_checked(&fe, &spec);
     stop_all(&spec);
@@ -703,7 +732,7 @@ fn a_production_profile_is_refused_by_name_and_the_held_job_never_runs() {
 fn defeat_run_a_release_sent_before_prepare_fails_the_before_activation_check() {
     let dir = Dir::new("early");
     let fe = fastenv(&dir.0);
-    let c = core(&dir.0, &fe, Mode::Development);
+    let c = core(&dir.0, &fe, Profile::Development);
     let spec = deploy_spec(&dir.0, &fe, &c);
     // The value goes to the workload with its spec, at create, before prepare: the same check must fail.
     RELEASE_BEFORE_PREPARE.with(|d| {
