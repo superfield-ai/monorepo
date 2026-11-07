@@ -1082,6 +1082,14 @@ impl Runtime {
         self.inner.lock().map_err(|_| Refusal::Unavailable)
     }
 
+    /// The state lock for a keep-alive call, ahead of new connections. Its
+    /// turn in the [`KeepAliveGate`] ends once it holds the lock, so its fsync
+    /// wait after the lock holds back no new connection.
+    fn lock_for_keep_alive(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
+        let _turn = self.keep_alive_turn();
+        self.lock_state()
+    }
+
     /// Runs a broker call: `f` under the state lock with its journal records
     /// written but not fsynced, then, with the lock let go, a wait until every
     /// record written by then is durable, the records `f` saw among them. Its
@@ -1421,8 +1429,7 @@ impl Runtime {
         id: [u8; 16],
         seen: Presence,
     ) -> Result<Renewal, Refusal> {
-        let _turn = self.keep_alive_turn();
-        let g = self.lock_state()?;
+        let g = self.lock_for_keep_alive()?;
         self.deferred(g, |g| g.renew_session(uid, id, seen))
     }
 }

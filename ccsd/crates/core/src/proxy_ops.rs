@@ -256,9 +256,8 @@ impl Runtime {
         request_hash: [u8; 32],
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
-        let _turn = self.keep_alive_turn();
         // A broker call: its record is fsynced after the lock is let go.
-        let g = self.lock_state()?;
+        let g = self.lock_for_keep_alive()?;
         self.deferred(g, |g| {
             g.reauthorize_stream(broker_uid, session_id, request_hash, live)
         })

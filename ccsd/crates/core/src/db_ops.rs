@@ -215,8 +215,7 @@ impl Runtime {
         // Goes ahead of new connections, so a queue of them on a slow disk
         // cannot age the broker's liveness past its bound. Its record is
         // fsynced after the lock is let go.
-        let _turn = self.keep_alive_turn();
-        let g = self.lock_state()?;
+        let g = self.lock_for_keep_alive()?;
         self.deferred(g, |g| {
             let is_db = g
                 .proxy_uses
