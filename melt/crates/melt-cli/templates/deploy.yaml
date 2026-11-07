@@ -4,8 +4,8 @@
 # Limits of melt deploy today: every workload is on the host network, every address is 127.0.0.1, and the whole
 # release runs on one host. No secret value is in this file. A secret is a host file, mounted at /run/secrets/<name>.
 # A database password is never a file: it is held by CCSD, and each workload with a `database` block reaches Postgres
-# through its own CCSD broker endpoint, with no password. The one password file left is the Postgres server's own
-# admin password, which initdb and the postgres health check read.
+# through its own CCSD broker endpoint, with no password. The Postgres server's own admin password is in CCSD too:
+# initdb gets only a verifier of it, and the postgres health check logs in through the admin role's broker.
 #
 # Replace each 64-zero digest with the digest `melt image build` prints for that image before the first deploy.
 # The postgres digest is the image melt's own Postgres tests pin.
@@ -16,24 +16,18 @@ runtime:
 jobs:
   - name: initdb
     image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
-    entrypoint: [/usr/lib/postgresql/16/bin/initdb]
+    # initdb gets only a SCRAM-SHA-256 verifier of the admin password, which CCSD computes from its vault entry when
+    # the job runs. The shell drops the variable and pipes the verifier to initdb, which stores it as the password.
+    entrypoint: [/bin/sh, -c]
     args:
       [
-        -D,
-        /var/lib/postgresql/data,
-        -U,
-        postgres,
-        --auth=scram-sha-256,
-        -E,
-        UTF8,
-        --locale=C,
-        --pwfile=/run/secrets/pgpass,
+        'v="$MELT_PG_ADMIN_VERIFIER"; unset MELT_PG_ADMIN_VERIFIER; printf %s "$v" | /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/data -U postgres --auth=scram-sha-256 -E UTF8 --locale=C --pwfile=/dev/stdin',
       ]
+    scram_verifier: { ccsd_socket: /var/lib/ccsd/__NAME__/core.sock, path: /melt/db/postgres }
     network: host
     volumes_of: postgres
     volumes: { data: /var/lib/postgresql/data }
     skip_if_exists: /var/lib/postgresql/data/PG_VERSION
-    secrets: { pgpass: /etc/__NAME__/pgpass }
   - name: seed
     after: postgres
     image: registry.example/__NAME__-migrate:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -65,9 +59,16 @@ services:
       ]
     network: host
     volumes: { data: /var/lib/postgresql/data }
-    secrets: { pgpass: /etc/__NAME__/pgpass }
+    # The health check logs in as the admin role through that role's CCSD Postgres broker, so it reads no password.
     health:
-      { kind: pg, port: 5432, user: postgres, database: postgres, password_secret: pgpass, deadline_secs: 120 }
+      {
+        kind: pg,
+        port: 5432,
+        user: postgres,
+        database: postgres,
+        broker: { endpoint: /var/lib/ccsd/__NAME__/pg/health, socket: 5432 },
+        deadline_secs: 120,
+      }
   - name: server
     after: seed
     image: registry.example/__NAME__-server:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000

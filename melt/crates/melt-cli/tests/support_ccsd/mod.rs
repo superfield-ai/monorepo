@@ -302,18 +302,31 @@ impl TestCcsd {
     }
 
     /// The administrator's import of a password into the vault at `path`: a Tier 1 entry of [`PROVIDER`] owned by this
-    /// UID, as the admin role's password is imported before the first deploy. The vault is made when it is not there.
+    /// UID, as the admin role's password is imported before the first deploy. It runs the code of the shipped
+    /// `ccsd-ctl vault import` (`ccsd_core::operator_import`, feature `ccsd-ctl-imports-admin-password`): the same
+    /// flags, the same one-line read of standard input, and the vault made when there is none.
     pub fn import(&self, path: &str, password: &str) {
-        let connect =
-            || melt_cred::ccsd::CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap();
-        match connect().vault_init() {
-            Ok(()) => {}
-            Err(e) if e.is_vault_exists() => {}
-            Err(e) => panic!("vault init: {e}"),
-        }
-        connect()
-            .vault_import(me(), path, 1, PROVIDER, password.as_bytes())
-            .unwrap();
+        use ccsd_core::operator_import::{import, parse_import_args, read_once};
+        let uid = me().to_string();
+        let args = parse_import_args(
+            [
+                "--path",
+                path,
+                "--owner-uid",
+                &uid,
+                "--tier",
+                "1",
+                "--provider",
+                PROVIDER,
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        let stdin = format!("{password}\n");
+        let value = read_once(&mut stdin.as_bytes()).unwrap();
+        import(&self.socket, &args, value, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("vault import: {e:?}"));
     }
 
     /// One broker of `role` reading `path` per database in `databases`, each on an endpoint of its own under a

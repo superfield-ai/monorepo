@@ -60,6 +60,7 @@
 //! | 66      | `ActivationReceipt` (carried to fastenv; the daemon's answer to type 67, never a request to it) | CCSD → runtime |
 //! | 67      | `WatcherSessionBind` (answered by `ActivationReceipt`) | client → daemon |
 //! | 68, 69  | `ScramVerifierRelease`, `ScramVerifierReleased` | client → daemon, daemon → client |
+//! | 70      | `VaultImportNew` (answered by `VaultVersion`) | administrator → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -133,6 +134,18 @@
 //! [`SecretBytes`]: it is not the password, but it is offline-attackable
 //! material, so its `Debug` output never shows it either. A refusal is
 //! `RuntimeRefused` whose reason names `unknown secret` or `unauthorized peer`.
+//!
+//! The first import of a path, added 7 November 2026 (feature
+//! `ccsd-ctl-imports-admin-password`, decided from canon: the operator's
+//! `ccsd-ctl vault import` refuses a second import of the same path unless
+//! the operator names `--replace`, and core makes that check under its own
+//! lock, so two administrators cannot both create a path). It takes the next
+//! free type number, 70, in version 1. `VaultImportNew` body is `[owner_uid,
+//! path, tier, provider, material]`, the fields of `VaultImport` in the same
+//! order, and it is answered by `VaultVersion` like `VaultImport`. Core
+//! refuses it with `RuntimeRefused` reason `Vault(AlreadyImported)` when the
+//! path holds an active version, and stores nothing. `material` is
+//! [`SecretBytes`], so its `Debug` output never shows the value.
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -253,6 +266,7 @@ pub mod message_type {
     pub const WATCHER_SESSION_BIND: u64 = 67;
     pub const SCRAM_VERIFIER_RELEASE: u64 = 68;
     pub const SCRAM_VERIFIER_RELEASED: u64 = 69;
+    pub const VAULT_IMPORT_NEW: u64 = 70;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -375,6 +389,16 @@ pub enum Message {
         tier: u8,
         provider: String,
         material: Vec<u8>,
+    },
+    /// Imports the first version of a path, as `VaultImport` does, and is
+    /// refused when the path already holds an active version; answered by
+    /// `VaultVersion`. The material never shows in `Debug` output.
+    VaultImportNew {
+        owner_uid: u32,
+        path: String,
+        tier: u8,
+        provider: String,
+        material: SecretBytes,
     },
     /// The version number an imported secret received.
     VaultVersion { version: u64 },
@@ -620,6 +644,7 @@ impl Message {
             Self::VaultInit => message_type::VAULT_INIT,
             Self::ControlOk => message_type::CONTROL_OK,
             Self::VaultImport { .. } => message_type::VAULT_IMPORT,
+            Self::VaultImportNew { .. } => message_type::VAULT_IMPORT_NEW,
             Self::VaultVersion { .. } => message_type::VAULT_VERSION,
             Self::VaultRetire { .. } => message_type::VAULT_RETIRE,
             Self::SessionPrepare { .. } => message_type::SESSION_PREPARE,
@@ -797,6 +822,19 @@ impl Frame {
                 Value::Integer((*tier as u64).into()),
                 Value::Text(provider.clone()),
                 Value::Bytes(material.clone()),
+            ]),
+            Message::VaultImportNew {
+                owner_uid,
+                path,
+                tier,
+                provider,
+                material,
+            } => Value::Array(vec![
+                Value::Integer((*owner_uid as u64).into()),
+                Value::Text(path.clone()),
+                Value::Integer((*tier as u64).into()),
+                Value::Text(provider.clone()),
+                Value::Bytes(material.expose().to_vec()),
             ]),
             Message::VaultVersion { version } => Value::Integer((*version).into()),
             Message::VaultRetire { path, version } => Value::Array(vec![
@@ -1284,6 +1322,16 @@ impl Frame {
                     tier: u8_val(&tier_v)?,
                     provider: text_val(prov_v)?,
                     material: bytes_val(mat_v)?,
+                }
+            }
+            message_type::VAULT_IMPORT_NEW => {
+                let [uid_v, path_v, tier_v, prov_v, mat_v] = array_n(body)?;
+                Message::VaultImportNew {
+                    owner_uid: u32_val(&uid_v)?,
+                    path: text_val(path_v)?,
+                    tier: u8_val(&tier_v)?,
+                    provider: text_val(prov_v)?,
+                    material: SecretBytes::new(bytes_val(mat_v)?),
                 }
             }
             message_type::VAULT_VERSION => {
@@ -2524,6 +2572,73 @@ mod tests {
             Frame::decode_payload(&extra),
             Err(DecodeError::Shape(_))
         ));
+    }
+
+    #[test]
+    fn the_first_import_is_message_70_round_trips_and_never_debugs_the_material() {
+        let message = Message::VaultImportNew {
+            owner_uid: 1000,
+            path: "/melt/db/postgres".into(),
+            tier: 1,
+            provider: "melt-pg".into(),
+            material: SecretBytes::new(b"SYNTHETIC-admin-password".to_vec()),
+        };
+        // 68 and 69 are taken: an appended number, no existing type renumbered.
+        assert_eq!(message.message_type(), 70);
+        assert_eq!(message_type::VAULT_IMPORT_NEW, 70);
+        assert!(!format!("{message:?}").contains("SYNTHETIC"));
+        let frame = Frame {
+            request_id: rid(),
+            message,
+        };
+        assert!(!format!("{frame:?}").contains("SYNTHETIC"));
+        assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        // The body is `VaultImport`'s, field for field: the same array decodes
+        // under either type.
+        let body = || {
+            Value::Array(vec![
+                Value::Integer(7.into()),
+                Value::Text("/p".into()),
+                Value::Integer(1.into()),
+                Value::Text("x".into()),
+                Value::Bytes(b"v".to_vec()),
+            ])
+        };
+        let new = Frame::decode_payload(&payload(&frame_value(
+            1,
+            message_type::VAULT_IMPORT_NEW,
+            body(),
+        )))
+        .unwrap();
+        let old = Frame::decode_payload(&payload(&frame_value(
+            1,
+            message_type::VAULT_IMPORT,
+            body(),
+        )))
+        .unwrap();
+        match (new.message, old.message) {
+            (
+                Message::VaultImportNew {
+                    owner_uid,
+                    path,
+                    tier,
+                    provider,
+                    material,
+                },
+                Message::VaultImport {
+                    owner_uid: o2,
+                    path: p2,
+                    tier: t2,
+                    provider: v2,
+                    material: m2,
+                },
+            ) => {
+                assert_eq!((owner_uid, path, tier, provider), (o2, p2, t2, v2));
+                assert_eq!(material.expose(), m2.as_slice());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(VERSION, 1);
     }
 
     #[test]

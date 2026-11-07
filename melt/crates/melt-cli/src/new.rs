@@ -1376,7 +1376,9 @@ mod tests {
 
     /// Feature melt-deploy-db-password-via-lease: every app workload that opens the database reaches it through its
     /// own CCSD broker endpoint, so no app workload holds a database password in a file, a mount or its environment.
-    /// The one password file left is the Postgres server's own, read by `initdb` and the `pg` health check.
+    /// Feature ccsd-ctl-imports-admin-password: the Postgres server's own admin password is no file either. `initdb`
+    /// gets a verifier of the CCSD entry `/melt/db/postgres`, and the `pg` health check logs in through the admin
+    /// role's broker, so no workload of either spec mounts a password file.
     #[test]
     fn the_deploy_spec_gives_each_database_workload_its_own_broker_endpoint_and_no_password_file() {
         let (root, spec) = generated_spec("deploy-db");
@@ -1407,15 +1409,42 @@ mod tests {
                         w.name
                     );
                 }
-            } else if w.name != "initdb" && w.name != "postgres" {
-                assert!(
-                    w.secrets
-                        .values()
-                        .all(|h| !h.display().to_string().contains("pgpass")),
-                    "{}",
-                    w.name
-                );
             }
+            assert!(
+                w.secrets
+                    .values()
+                    .all(|h| !h.display().to_string().contains("pgpass")),
+                "{}: {:?}",
+                w.name,
+                w.secrets
+            );
+            if let Some(h) = &w.health {
+                assert_eq!(h.password_secret, None, "{}", w.name);
+            }
+        }
+        let db =
+            Spec::parse(&fs::read_to_string(root.join("deploy/database.yaml")).unwrap()).unwrap();
+        for spec in [&spec, &db] {
+            let initdb = &spec.jobs[0];
+            assert_eq!(initdb.name, "initdb");
+            let v = initdb
+                .scram_verifier
+                .as_ref()
+                .expect("initdb takes CCSD's verifier");
+            assert_eq!(v.path, "/melt/db/postgres");
+            assert_eq!(
+                v.ccsd_socket,
+                std::path::Path::new("/var/lib/ccsd/demo/core.sock")
+            );
+            assert!(initdb.secrets.is_empty(), "{:?}", initdb.secrets);
+            let postgres = &spec.services[0];
+            let probe = format!("{:?}", postgres.health.as_ref().unwrap().probe);
+            assert!(
+                probe.starts_with("PostgresBroker")
+                    && probe.contains("/var/lib/ccsd/demo/pg/health"),
+                "{probe}"
+            );
+            assert!(postgres.secrets.is_empty(), "{:?}", postgres.secrets);
         }
         assert_eq!(with_db, [("seed", "postgres"), ("server", "app_rw")]);
         let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
@@ -1426,6 +1455,20 @@ mod tests {
         // The operator steps are commands (feature `ccsd-operator-cli`): the guide applies the policy with
         // `ccsd-ctl`, and binds a session and starts a broker for every workload with a `database` block.
         assert!(guide.contains("core.sock policy apply"), "{guide}");
+        // The admin password reaches CCSD through `ccsd-ctl vault import` (feature `ccsd-ctl-imports-admin-password`),
+        // before the database deploy that asks CCSD for its verifier, and no step writes a password file.
+        let at = |s: &str| {
+            guide
+                .find(s)
+                .unwrap_or_else(|| panic!("no {s:?} in the guide"))
+        };
+        assert!(
+            at("vault import --path /melt/db/postgres") < at("melt deploy deploy/database.yaml")
+        );
+        assert!(at("--workload health") < at("melt deploy deploy/database.yaml"));
+        assert!(at("melt deploy deploy/database.yaml") < at("melt init-host --out"));
+        assert!(!guide.contains("pgpass"), "{guide}");
+        assert!(!guide.contains("Not built yet"), "{guide}");
         for (name, role) in with_db {
             assert!(
                 guide.contains(&format!("session bind --workload {name} ")),

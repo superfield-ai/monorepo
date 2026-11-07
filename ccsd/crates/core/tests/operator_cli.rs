@@ -20,10 +20,35 @@
 //!   skipped. It binds a session for another UID, so the refusal test's
 //!   assertion fails.
 //! - `the_scaffold_guide_policy_compiles`: the policy file in melt's
-//!   `deploy-guide.md` template compiles with `ccsd-ctl policy check`.
+//!   `deploy-guide.md` template compiles with `ccsd-ctl policy check`, and
+//!   the guide imports the admin password with `vault import`, never a file.
+//!
+//! `vault import` (feature `ccsd-ctl-imports-admin-password`):
+//!
+//! - `an_administrator_imports_the_admin_password_once_and_the_verifier_release_succeeds`:
+//!   the value on standard input becomes a Tier 1 `melt-pg` entry owned by
+//!   the named UID, the vault is created on the way, and the owner then gets
+//!   a SCRAM verifier of it. A second import without `--replace` is refused
+//!   by name and changes nothing; with `--replace` it makes version 2. No
+//!   store file, audit record, daemon log line or command output holds the
+//!   value.
+//! - `a_terminal_prompt_reads_the_value_once_with_echo_off`: standard input
+//!   is a terminal, so the command prompts with echo off, and nothing the
+//!   terminal shows holds the value.
+//! - `a_non_administrator_import_is_refused_by_name_and_stores_nothing` and
+//!   `defeat_run_without_the_administrator_check_a_non_administrator_imports`:
+//!   the refusal names the caller and the flag, and with core's administrator
+//!   check skipped the same import lands, so the refusal test can fail.
+//! - `a_value_given_as_an_argument_or_in_the_environment_is_refused_and_never_shown`:
+//!   `--password VALUE`, `--password=VALUE`, `--password-file`, a bare value
+//!   and a value in the environment are each refused, the error never holds
+//!   the value, and nothing is imported.
+//! - `defeat_run_the_no_value_scan_finds_a_planted_value`: the scan the tests
+//!   above use finds the value when it is planted in a store file and in a
+//!   log line, so it is not blind.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -45,6 +70,10 @@ const PATH: &str = "/melt/db/app_rw";
 /// A destination string only. Nothing connects to it, and it is never 5432.
 const DESTINATION: &str = "127.0.0.1:6553";
 const DIGEST: &str = "sha256:0808080808080808080808080808080808080808080808080808080808080808";
+/// The Postgres admin role's vault path and provider, as the scaffold guide
+/// names them.
+const ADMIN_PATH: &str = "/melt/db/postgres";
+const PROVIDER: &str = "melt-pg";
 
 fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -529,7 +558,9 @@ fn the_scaffold_guide_policy_compiles() {
         !body.is_empty(),
         "the guide writes its policy file with a heredoc"
     );
-    let body = body.replace("STORE_ID", &hex(&[9u8; 16]));
+    let body = body
+        .replace("STORE_ID", &hex(&[9u8; 16]))
+        .replace("OPERATOR_UID", "1000");
     let dir = private_dir();
     let file = dir.path().join("policy.json");
     std::fs::write(&file, body).unwrap();
@@ -541,4 +572,489 @@ fn the_scaffold_guide_policy_compiles() {
     assert!(guide.contains("ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock policy apply"));
     assert!(guide.contains("session bind --workload seed"));
     assert!(guide.contains("session bind --workload server"));
+    // The admin password reaches CCSD through the shipped import, with the
+    // flags this binary takes, and is never a host file.
+    assert!(guide.contains(
+        "ccsd-ctl --socket \"$sock\" vault import --path /melt/db/postgres \\\n     --owner-uid \"$(id -u)\" --tier 1 --provider melt-pg"
+    ));
+    assert!(!guide.contains("pgpass"));
+    // The import line parses as `vault import` arguments.
+    let line = "--path /melt/db/postgres --owner-uid 1000 --tier 1 --provider melt-pg";
+    ccsd_core::operator_import::parse_import_args(line.split(' ').map(String::from)).unwrap();
+}
+
+// ---- vault import -----------------------------------------------------------
+
+/// A fresh random password, printable, as an operator would paste one.
+fn password() -> String {
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).unwrap();
+    format!("SYNTH-{}", hex(&raw))
+}
+
+/// The arguments of `vault import` for [`ADMIN_PATH`], owned by `owner`.
+fn import_args(socket: &Path, owner: u32) -> Vec<String> {
+    [
+        "--socket",
+        socket.to_str().unwrap(),
+        "vault",
+        "import",
+        "--path",
+        ADMIN_PATH,
+        "--owner-uid",
+        &owner.to_string(),
+        "--tier",
+        "1",
+        "--provider",
+        PROVIDER,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Runs `ccsd-ctl` with `args`, `stdin` piped in, and `env` as its whole
+/// environment.
+fn ctl_with(args: &[String], stdin: &[u8], env: &[(&str, &str)]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        .args(args)
+        .env_clear()
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run ccsd-ctl");
+    let mut input = child.stdin.take().unwrap();
+    // A refused command may exit before it reads: a broken pipe is fine.
+    let _ = input.write_all(stdin);
+    drop(input);
+    child.wait_with_output().unwrap()
+}
+
+/// Every place the tests look for a value: each store file, each audit
+/// record's bytes, and each text (log lines and command output). Returns
+/// what held it.
+fn holders(store: &Path, texts: &[&str], value: &str) -> Vec<String> {
+    let needle = value.as_bytes();
+    let has = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle);
+    let mut out = Vec::new();
+    let mut stack = vec![store.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if std::fs::read(&p).is_ok_and(|b| has(&b)) {
+                out.push(p.display().to_string());
+            }
+        }
+    }
+    if store.join("journal.log").exists() {
+        ccsd_core::journal::replay_readonly(&store.join("journal.log"), |_, a| {
+            if let Some(sa) = a {
+                if has(&sa.bytes) {
+                    out.push("an audit record".into());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    for (i, t) in texts.iter().enumerate() {
+        if has(t.as_bytes()) {
+            out.push(format!("text {i}"));
+        }
+    }
+    out
+}
+
+/// `the UID's allowed VaultImport records`, by count.
+fn imports_allowed(store: &Path, uid: u32) -> usize {
+    audit(store)
+        .iter()
+        .filter(|r| {
+            r.action == AuditAction::VaultImport as u8
+                && r.outcome == OUTCOME_ALLOWED
+                && r.principal_uid == uid
+        })
+        .count()
+}
+
+/// A policy that lets `uid` have a SCRAM verifier of [`ADMIN_PATH`].
+fn verifier_policy_json(store_id: &[u8; 16], uid: u32) -> String {
+    format!(
+        r#"{{
+  "store_id": "{}",
+  "policy_epoch": 1,
+  "roster_epoch": 1,
+  "rules": [
+    {{
+      "id": "melt-db-bootstrap",
+      "kind": "allow",
+      "actions": ["release"],
+      "uids": [{uid}],
+      "paths": ["{ADMIN_PATH}"],
+      "tiers": [1],
+      "delivery_modes": ["scram-verifier"]
+    }}
+  ]
+}}
+"#,
+        hex(store_id)
+    )
+}
+
+/// A created store and its ccsd: this UID administrator and the Postgres
+/// broker of [`PROVIDER`], so a verifier of a `melt-pg` entry can be released.
+fn started_pg(sock_dir: &Path, store: &Path) -> Ccsd {
+    let me = me().to_string();
+    let args = vec![
+        "--allow-uid".to_string(),
+        me.clone(),
+        "--store".to_string(),
+        store.join("s").display().to_string(),
+        "--create-store".to_string(),
+        "--admin".to_string(),
+        me.clone(),
+        "--pg-broker".to_string(),
+        format!("{me}={PROVIDER}"),
+    ];
+    Ccsd::start(&sock_dir.join("core.sock"), &args)
+}
+
+#[test]
+fn an_administrator_imports_the_admin_password_once_and_the_verifier_release_succeeds() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started_pg(sock_dir.path(), store.path());
+    let id = ccsd.created_store_id();
+    let file = store.path().join("policy.json");
+    std::fs::write(&file, verifier_policy_json(&id, me())).unwrap();
+    assert!(apply(&ccsd.socket, &file).status.success());
+    let pw = password();
+    let args = import_args(&ccsd.socket, me());
+
+    // The first import makes the vault and version 1.
+    let first = ctl_with(&args, format!("{pw}\n").as_bytes(), &[]);
+    let (out1, err1) = text(&first);
+    assert!(first.status.success(), "{out1}{err1}");
+    assert_eq!(
+        out1.trim(),
+        format!(
+            "imported {ADMIN_PATH} version 1 for UID {}, tier 1, provider {PROVIDER}",
+            me()
+        )
+    );
+    assert!(err1.contains("created the vault"), "{err1}");
+
+    // The owner gets a verifier of it, never the password.
+    let verifier = match call(
+        &ccsd.socket,
+        Message::ScramVerifierRelease {
+            path: ADMIN_PATH.into(),
+        },
+    ) {
+        Message::ScramVerifierReleased {
+            path,
+            version,
+            verifier,
+        } => {
+            assert_eq!((path.as_str(), version), (ADMIN_PATH, 1));
+            String::from_utf8(verifier.expose().to_vec()).unwrap()
+        }
+        other => panic!("no verifier after the import: {other:?}"),
+    };
+    assert!(verifier.starts_with("SCRAM-SHA-256$4096:"), "{verifier}");
+    assert!(!verifier.contains(&pw));
+
+    // A second import of the same path is refused by name and changes nothing.
+    let other_pw = password();
+    let again = ctl_with(&args, format!("{other_pw}\n").as_bytes(), &[]);
+    let (out2, err2) = text(&again);
+    assert_eq!(again.status.code(), Some(1), "{out2}{err2}");
+    assert!(out2.is_empty(), "{out2}");
+    assert!(
+        err2.contains("already holds an active version") && err2.contains("--replace"),
+        "{err2}"
+    );
+    match call(
+        &ccsd.socket,
+        Message::ScramVerifierRelease {
+            path: ADMIN_PATH.into(),
+        },
+    ) {
+        Message::ScramVerifierReleased { version, .. } => assert_eq!(version, 1),
+        other => panic!("{other:?}"),
+    }
+
+    // `--replace` says so, and makes version 2.
+    let mut replace = args.clone();
+    replace.push("--replace".into());
+    let replaced = ctl_with(&replace, format!("{other_pw}\n").as_bytes(), &[]);
+    let (out3, err3) = text(&replaced);
+    assert!(replaced.status.success(), "{out3}{err3}");
+    assert!(out3.contains("version 2"), "{out3}");
+    assert!(!err3.contains("created the vault"), "{err3}");
+
+    let log = ccsd.stderr.lock().unwrap().clone();
+    ccsd.stop();
+    let s = store.path().join("s");
+    assert_eq!(imports_allowed(&s, me()), 2);
+    for value in [&pw, &other_pw] {
+        let found = holders(&s, &[&log, &out1, &err1, &out2, &err2, &out3, &err3], value);
+        assert!(found.is_empty(), "the value is in {found:?}");
+    }
+}
+
+#[test]
+fn a_non_administrator_import_is_refused_by_name_and_stores_nothing() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), false);
+    let pw = password();
+    let refused = ctl_with(
+        &import_args(&ccsd.socket, me()),
+        format!("{pw}\n").as_bytes(),
+        &[],
+    );
+    let (out, err) = text(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains(&format!("UID {}", me())) && err.contains("not an administrator"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("--admin {}", me())), "{err}");
+    let log = ccsd.stderr.lock().unwrap().clone();
+    ccsd.stop();
+    let s = store.path().join("s");
+    assert_eq!(imports_allowed(&s, me()), 0);
+    assert!(!audit(&s)
+        .iter()
+        .any(|r| r.action == AuditAction::VaultInit as u8 && r.outcome == OUTCOME_ALLOWED));
+    let found = holders(&s, &[&log, &out, &err], &pw);
+    assert!(found.is_empty(), "the value is in {found:?}");
+}
+
+/// Core in this process with `OTHER` its only administrator and a vault
+/// `OTHER` made, so this test's UID is not an administrator. Imports as this
+/// UID with `ccsd-ctl`, and returns the output and whether the entry exists.
+fn import_as_a_non_administrator(defeat: bool) -> (Output, bool) {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let mut cfg = RuntimeConfig::new(store.path(), [7u8; 16]);
+    cfg.admins = BTreeSet::from([OTHER]);
+    cfg.defeat_operator_admin = defeat;
+    let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+    rt.init_vault(OTHER).unwrap();
+    let socket = sock_dir.path().join("core.sock");
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let _g = tokio.enter();
+        let daemon = Daemon::bind(DaemonConfig {
+            socket_path: socket.clone(),
+            allowed_uids: BTreeSet::from([me()]),
+            frame_deadline: Duration::from_secs(5),
+        })
+        .unwrap()
+        .with_runtime(Arc::clone(&rt))
+        .with_log_sink(Arc::new(|_| {}));
+        tokio.spawn(daemon.run());
+    }
+    let out = ctl_with(&import_args(&socket, OTHER), b"SYNTH-defeat\n", &[]);
+    let exists = rt.inspect_secret(OTHER, ADMIN_PATH).is_ok();
+    tokio.shutdown_timeout(Duration::from_secs(5));
+    (out, exists)
+}
+
+#[test]
+fn defeat_run_without_the_administrator_check_a_non_administrator_imports() {
+    // Undefeated, the same core refuses this caller by name and stores nothing.
+    let (refused, exists) = import_as_a_non_administrator(false);
+    assert_eq!(refused.status.code(), Some(1), "{:?}", text(&refused));
+    assert!(text(&refused).1.contains("not an administrator"));
+    assert!(!exists);
+    // Defeated, the non-administrator's import lands, so the refusal test's
+    // assertions fail.
+    let (defeated, exists) = import_as_a_non_administrator(true);
+    assert!(
+        defeated.status.success(),
+        "the defeat did not import: {:?}",
+        text(&defeated)
+    );
+    assert!(exists);
+}
+
+#[test]
+fn a_value_given_as_an_argument_or_in_the_environment_is_refused_and_never_shown() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let pw = password();
+    let base = import_args(&ccsd.socket, me());
+    let with = |extra: &[&str]| {
+        let mut a = base.clone();
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a
+    };
+    let mut texts = Vec::new();
+    for (args, why) in [
+        (with(&["--password", &pw]), "--password is refused"),
+        (
+            with(&[&format!("--password={pw}")]),
+            "--password is refused",
+        ),
+        (
+            with(&["--password-file", &pw]),
+            "--password-file is refused",
+        ),
+        (with(&["--secret", &pw]), "--secret is refused"),
+        (with(&[&pw]), "unknown argument at position"),
+    ] {
+        let o = ctl_with(&args, b"", &[]);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.code(), Some(2), "{out}{err}");
+        assert!(err.contains(why), "{err}");
+        texts.push(out);
+        texts.push(err);
+    }
+    // The environment is never read: with the value only there, standard
+    // input is empty and the import is refused.
+    for var in ["CCSD_PASSWORD", "PGPASSWORD", "CCSD_SECRET"] {
+        let o = ctl_with(&base, b"", &[(var, &pw)]);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.code(), Some(2), "{out}{err}");
+        assert!(err.contains("no value on standard input"), "{err}");
+        texts.push(out);
+        texts.push(err);
+    }
+    // Two lines are refused, and neither is shown.
+    let o = ctl_with(&base, format!("{pw}\n{pw}\n").as_bytes(), &[]);
+    assert_eq!(o.status.code(), Some(2));
+    let (out, err) = text(&o);
+    assert!(err.contains("more than one line"), "{err}");
+    texts.push(out);
+    texts.push(err);
+
+    let log = ccsd.stderr.lock().unwrap().clone();
+    ccsd.stop();
+    let s = store.path().join("s");
+    assert_eq!(imports_allowed(&s, me()), 0, "a refused import landed");
+    let mut all: Vec<&str> = texts.iter().map(String::as_str).collect();
+    all.push(&log);
+    let found = holders(&s, &all, &pw);
+    assert!(found.is_empty(), "the value is in {found:?}");
+}
+
+/// A new pseudo-terminal: the controller and the path of its other end.
+fn pty() -> (std::fs::File, PathBuf) {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain libc calls on a descriptor this function owns.
+    unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0, "posix_openpt");
+        assert_eq!(libc::grantpt(fd), 0);
+        assert_eq!(libc::unlockpt(fd), 0);
+        let mut name = [0 as libc::c_char; 128];
+        assert_eq!(libc::ptsname_r(fd, name.as_mut_ptr(), name.len()), 0);
+        let path = std::ffi::CStr::from_ptr(name.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        (std::fs::File::from_raw_fd(fd), PathBuf::from(path))
+    }
+}
+
+/// Reads what the terminal shows until `until` is in it, the terminal
+/// closes, or 30 seconds pass.
+fn read_terminal(controller: &mut std::fs::File, seen: &mut Vec<u8>, until: &str) {
+    use std::os::fd::AsRawFd;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !String::from_utf8_lossy(seen).contains(until) && Instant::now() < deadline {
+        let mut p = libc::pollfd {
+            fd: controller.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, 200) } <= 0 {
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        match controller.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+#[test]
+fn a_terminal_prompt_reads_the_value_once_with_echo_off() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let pw = password();
+    let (mut controller, terminal) = pty();
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&terminal)
+            .unwrap()
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        .args(import_args(&ccsd.socket, me()))
+        .env_clear()
+        .stdin(open())
+        .stdout(Stdio::piped())
+        .stderr(open())
+        .spawn()
+        .unwrap();
+    let mut seen = Vec::new();
+    // The prompt comes after echo is off, so the value is typed only then.
+    read_terminal(&mut controller, &mut seen, "(not echoed): ");
+    assert!(
+        String::from_utf8_lossy(&seen).contains(&format!("value for {ADMIN_PATH}")),
+        "no prompt: {}",
+        String::from_utf8_lossy(&seen)
+    );
+    controller.write_all(format!("{pw}\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    read_terminal(&mut controller, &mut seen, "\u{0}never");
+    let (stdout, _) = text(&out);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(stdout.contains("version 1"), "{stdout}");
+    let shown = String::from_utf8_lossy(&seen).into_owned();
+    let log = ccsd.stderr.lock().unwrap().clone();
+    ccsd.stop();
+    let s = store.path().join("s");
+    assert_eq!(imports_allowed(&s, me()), 1);
+    let found = holders(&s, &[&shown, &stdout, &log], &pw);
+    assert!(found.is_empty(), "the value is in {found:?}: {shown}");
+}
+
+#[test]
+fn defeat_run_the_no_value_scan_finds_a_planted_value() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let pw = password();
+    let o = ctl_with(
+        &import_args(&ccsd.socket, me()),
+        format!("{pw}\n").as_bytes(),
+        &[],
+    );
+    assert!(o.status.success(), "{:?}", text(&o));
+    ccsd.stop();
+    let s = store.path().join("s");
+    assert!(holders(&s, &[], &pw).is_empty());
+    // Planted in a store file and in a log line, the scan finds both.
+    let planted = s.join("planted");
+    std::fs::write(&planted, format!("x{pw}x")).unwrap();
+    let log = format!("refused request: {pw}");
+    let found = holders(&s, &["clean", &log], &pw);
+    assert!(found.contains(&planted.display().to_string()), "{found:?}");
+    assert!(found.contains(&"text 1".to_string()), "{found:?}");
 }
