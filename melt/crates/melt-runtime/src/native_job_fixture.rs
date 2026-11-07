@@ -16,6 +16,9 @@
 //! if missing), `["/task","write",<rel>,<text>]` and `["/task","link",<rel>,<target>]` (write a file or a symlink
 //! under the writable volume) model a job that reads its source and writes its output.
 //!
+//! Scopes, as the server's journal keeps them: a removed incarnation leaves its scope and generation, so a second
+//! `create` of the name is refused `already-exists`, and a `replace` of the current generation starts it again.
+//!
 //! Credentials: a spec with a credential mode activates per `set_receipts`. `Issue` models an enrolled issuer
 //! (the activation consumes a receipt, `["/task","use-credential"]` exits 0 at once), `Withhold` models the
 //! version 1 wire (no receipt can arrive: `activation-receipt-required`, the job stays prepared), and `Lie`
@@ -53,6 +56,8 @@ struct Inc {
 struct Svc {
     spec: Option<ServiceSpec>,
     incs: Vec<Inc>,
+    /// The scope's current generation: 1 at `create`, one more at each `replace`.
+    generation: u64,
 }
 
 struct Inner {
@@ -63,6 +68,8 @@ struct Inner {
     next: u64,
     unknown_on: Option<String>,
     refuse_volumes: bool,
+    /// Whether the provider lists and runs `replace`. Off by default, so a plan that needs it is refused.
+    replace: bool,
     ignore_stop: bool,
     profiles: Vec<String>,
     modes: Vec<String>,
@@ -84,6 +91,7 @@ impl Default for Inner {
             next: 0,
             unknown_on: None,
             refuse_volumes: false,
+            replace: false,
             ignore_stop: false,
             profiles: vec!["native-worker".into(), "native-service".into()],
             modes: vec!["none".into()],
@@ -138,7 +146,17 @@ impl FixtureProvider {
     }
 
     pub fn services(&self) -> Vec<String> {
-        self.g().svcs.keys().cloned().collect()
+        // A removed incarnation leaves its scope, as on the server, but no service.
+        self.g()
+            .svcs
+            .iter()
+            .filter(|(_, s)| {
+                s.incs
+                    .last()
+                    .is_none_or(|i| i.lifecycle != Lifecycle::Removed)
+            })
+            .map(|(n, _)| n.clone())
+            .collect()
     }
 
     /// End the service's latest incarnation as the job itself would.
@@ -162,6 +180,11 @@ impl FixtureProvider {
     /// A lying provider: a stop is acknowledged and the child keeps running.
     pub fn ignore_stop(&self, on: bool) {
         self.g().ignore_stop = on;
+    }
+
+    /// List and run `replace`, as the real version 1 server does: a job that ran before starts again under its name.
+    pub fn offer_replace(&self, on: bool) {
+        self.g().replace = on;
     }
 
     /// Refuse a spec with a volume the way the native server does while the launcher mounts none.
@@ -261,9 +284,11 @@ fn caps_of(g: &Inner) -> Capabilities {
         tiers: vec!["grant".into()],
         profiles: g.profiles.clone(),
         credential_modes: g.modes.clone(),
-        operations: ["create", "prepare", "activate", "stop", "remove"]
+        operations: ["create", "replace", "prepare", "activate", "stop", "remove"]
+            .into_iter()
+            .filter(|op| *op != "replace" || g.replace)
             .map(String::from)
-            .to_vec(),
+            .collect(),
         egress_endpoints: g.egress.clone(),
         network_admission: if g.ingress.is_empty() && g.health_endpoints.is_empty() {
             NetworkAdmission::None
@@ -352,10 +377,35 @@ impl Backend for FixtureProvider {
                     fail(env, "already-exists")
                 } else {
                     g.log.push(format!("create:{name}"));
-                    g.svcs.entry(name).or_default().spec = Some(spec.clone());
+                    let svc = g.svcs.entry(name).or_default();
+                    svc.spec = Some(spec.clone());
+                    svc.generation = 1;
                     ok(json!({"generation": 1}))
                 }
             }
+            // As the server's journal: a replace names the scope's current generation, and its incarnation ended.
+            Mutation::Replace { spec } => match g.svcs.get_mut(&name) {
+                Some(svc) if svc.spec.is_some() => {
+                    let live = svc.incs.iter().any(|i| {
+                        !matches!(
+                            i.lifecycle,
+                            Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                        )
+                    });
+                    if env.expected_generation.map(Generation::get) != Some(svc.generation) {
+                        fail(env, "stale-generation")
+                    } else if live {
+                        fail(env, "incarnation-live")
+                    } else {
+                        svc.spec = Some(spec.clone());
+                        svc.generation += 1;
+                        let made = svc.generation;
+                        g.log.push(format!("replace:{name}"));
+                        ok(json!({"generation": made}))
+                    }
+                }
+                _ => fail(env, "unknown-scope"),
+            },
             Mutation::Prepare => {
                 if !g.svcs.contains_key(&name) {
                     return Ok(fail(env, "unknown-scope"));
@@ -371,7 +421,8 @@ impl Backend for FixtureProvider {
                     log: String::new(),
                     health: HealthState::Unobserved,
                 });
-                ok(json!({"incarnation": id.to_string(), "generation": 1}))
+                let made = g.svcs[&name].generation;
+                ok(json!({"incarnation": id.to_string(), "generation": made}))
             }
             Mutation::Activate => {
                 let want = env.incarnation.clone().unwrap();
@@ -512,7 +563,12 @@ impl Backend for FixtureProvider {
                     .and_then(|s| s.incs.iter().find(|i| i.id == want))
                     .is_some_and(|i| matches!(i.lifecycle, Lifecycle::Exited | Lifecycle::Failed));
                 if ended {
-                    g.svcs.remove(&name);
+                    // As the server's journal: the incarnation is removed, and the scope and its generation stay,
+                    // so a second `create` of the name is refused `already-exists`.
+                    let svc = g.svcs.get_mut(&name).expect("found above");
+                    if let Some(i) = svc.incs.iter_mut().find(|i| i.id == want) {
+                        i.lifecycle = Lifecycle::Removed;
+                    }
                     g.log.push(format!("remove:{name}"));
                     ok(json!({"incarnation": want.to_string()}))
                 } else {
@@ -536,14 +592,14 @@ impl Backend for FixtureProvider {
     fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
         let g = self.g();
         let mut services = Vec::new();
-        if let Some(i) = g
+        if let Some((svc, i)) = g
             .svcs
             .get(scope.service_id.as_str())
-            .and_then(|s| s.incs.last())
+            .and_then(|s| s.incs.last().map(|i| (s, i)))
         {
             services.push(ServiceView {
                 scope: scope.clone(),
-                generation: Generation::new(1),
+                generation: Generation::new(svc.generation),
                 incarnation: Some(i.id.clone()),
                 lifecycle: i.lifecycle,
                 health: i.health,

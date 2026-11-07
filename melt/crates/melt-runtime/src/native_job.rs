@@ -210,6 +210,14 @@ pub enum JobDefeat {
     NoReconnect,
     /// Mount the broker volume writable and skip the broker mount's refusals.
     WritableBrokerMount,
+    /// Start a job that ran before under the same name with a `create`, as if the provider forgot an ended scope.
+    CreateOverEndedJob,
+}
+
+/// The first step a start sent: `create`, or `replace` of the generation the provider held.
+enum FirstStep {
+    Create,
+    Replace(fastenv::backend::Generation),
 }
 
 struct Dial {
@@ -453,6 +461,19 @@ impl NativeJobs {
         credentials_mode: &str,
         spec: ServiceSpec,
     ) -> Result<JobStart, JobError> {
+        self.start_wire_at(id, credentials_mode, spec, None)
+    }
+
+    /// [`NativeJobs::start_wire`], with `replace` naming the generation of a scope the provider already holds: the
+    /// first step is then a `replace` of that exact generation in place of a `create`. A provider keeps every scope
+    /// it was given, so a job that runs again under the same name is a new generation of it.
+    fn start_wire_at(
+        &self,
+        id: &str,
+        credentials_mode: &str,
+        spec: ServiceSpec,
+        replace: Option<fastenv::backend::Generation>,
+    ) -> Result<JobStart, JobError> {
         let caps = self.read(|b| b.capabilities())?;
         let credentialed = credentials_mode != "none";
         if credentialed && !caps.credential_modes.iter().any(|m| m == credentials_mode) {
@@ -461,7 +482,10 @@ impl NativeJobs {
                 "the provider does not offer this mode",
             ));
         }
-        let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
+        let create = match replace {
+            None => self.envelope(id, "create", None, None, Mutation::Create { spec })?,
+            Some(g) => self.envelope(id, "replace", Some(g), None, Mutation::Replace { spec })?,
+        };
         // Admit the whole plan before any side effect.
         caps.admit(&create).map_err(unsupported)?;
         let made = self.send(&create)?;
@@ -530,6 +554,24 @@ impl NativeJobs {
         }
         let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
         caps.admit(&create).map_err(unsupported)
+    }
+
+    /// The first step of a start this session already sent for `id`, as the provider stored it: a `create`, or a
+    /// `replace` of the generation it named. `None` when the provider holds neither.
+    fn first_step_sent(&self, id: &str) -> Option<FirstStep> {
+        let stored = |step: &str| {
+            let r = RequestId::parse(&request_id(self.session.as_str(), id, step)).ok()?;
+            self.be().operation(&self.session, &r).ok()
+        };
+        if stored("create").is_some() {
+            return Some(FirstStep::Create);
+        }
+        let op = stored("replace")?;
+        let OperationState::Succeeded { result } = op.state else {
+            return None;
+        };
+        let made = result.get("generation").and_then(Value::as_u64)?;
+        fastenv::backend::Generation::new(made.checked_sub(1)?).map(FirstStep::Replace)
     }
 
     /// The provider's view of one service, or `None` when it holds none.
@@ -706,7 +748,33 @@ impl JobHost for NativeJobs {
         if self.broker_read_only() {
             admit_broker_mount(job)?;
         }
-        self.start_wire(&job.id, &job.credentials_mode, self.wire_spec(job))
+        // A provider keeps a scope after its incarnation ended, and refuses a second `create` of it
+        // (`already-exists`). A job that ran before under this name, such as each tool job of a snapshot, is
+        // started again as a `replace` of the generation the provider holds. A retry of this session's own start
+        // resends the same first request, so it starts nothing new. A job still alive is never replaced: its
+        // `create` is refused by the provider.
+        let replace = match self.first_step_sent(&job.id) {
+            Some(FirstStep::Create) => None,
+            Some(FirstStep::Replace(g)) => Some(g),
+            None => match self.view_of(&job.id)? {
+                Some(v)
+                    if matches!(
+                        v.lifecycle,
+                        Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                    ) =>
+                {
+                    v.generation
+                }
+                _ => None,
+            },
+        };
+        #[cfg(any(test, debug_assertions))]
+        let replace = if self.defeat() == JobDefeat::CreateOverEndedJob {
+            None
+        } else {
+            replace
+        };
+        self.start_wire_at(&job.id, &job.credentials_mode, self.wire_spec(job), replace)
     }
 
     fn observe(&self, id: &str) -> Result<JobObservation, JobError> {

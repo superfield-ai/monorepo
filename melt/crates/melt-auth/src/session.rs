@@ -21,9 +21,12 @@
 //!   An app answers [`PreIssue::Refuse`] for a disabled account, and nothing is issued.
 //! - A restricted session ([`Sessions::issue_restricted`]) carries [`RESTRICTED_SCOPE`]. A must-rotate subject gets
 //!   one on every sign-in path: [`crate::password::Passwords::sign_in`] and
-//!   [`crate::password::Passwords::passkey_sign_in`] both issue it while the password is still must-rotate. [`Sessions::authenticate`], the check every ordinary route runs, refuses it. Only
-//!   [`Sessions::authenticate_for`] with a [`RestrictedAction`] accepts it: rotating the password and registering
-//!   a passkey on the session's own subject. No caller can put the scope on a full session.
+//!   [`crate::password::Passwords::passkey_sign_in`] both issue it while the password is still must-rotate.
+//!   [`Sessions::authenticate`], the check every ordinary route runs, refuses it. Only
+//!   [`Sessions::authenticate_for`] with a [`RestrictedAction`] accepts it: rotating the password, registering
+//!   a passkey on the session's own subject, reading its own identity, and signing out. No caller can put the scope
+//!   on a full session. [`Sessions::check`] tells a full session from a restricted one in one lookup, so
+//!   `melt_http::session_auth_with` can answer a restricted session 403 on an ordinary route.
 
 use crate::authenticator::{AuthError, Authenticator, RevocationStore};
 use crate::token::{Claims, IssueRequest, Issuer, TokenError, TokenKind, Verifier};
@@ -41,6 +44,19 @@ pub enum RestrictedAction {
     RotatePassword,
     /// Register a passkey on the session subject's own subject (`crate::passkey::Passkeys::begin_own_registration`).
     RegisterPasskey,
+    /// Read the session subject's own identity, such as a "who am I" route that shows the change-password screen.
+    /// The route answers from `claims` only.
+    ReadOwnIdentity,
+    /// End the session itself ([`Sessions::revoke`] on its own claims, `melt_http::session_logout`).
+    SignOut,
+}
+
+/// What [`Sessions::check`] found: a full session or a restricted one. Both passed the signature, class, expiry,
+/// and revocation checks.
+#[derive(Debug, Clone)]
+pub enum SessionCheck {
+    Full(Claims),
+    Restricted(Claims),
 }
 
 /// The app's answer before a session is issued.
@@ -257,10 +273,24 @@ impl Sessions {
         action: RestrictedAction,
     ) -> Result<Claims, AuthError> {
         match action {
-            RestrictedAction::RotatePassword | RestrictedAction::RegisterPasskey => {
-                self.authenticate_any(token)
-            }
+            RestrictedAction::RotatePassword
+            | RestrictedAction::RegisterPasskey
+            | RestrictedAction::ReadOwnIdentity
+            | RestrictedAction::SignOut => self.authenticate_any(token),
         }
+    }
+
+    /// Check a cookie's token once, as [`Sessions::authenticate`] does, and say whether the session is full or
+    /// restricted, so a caller can refuse a restricted session with its own answer (`melt_http::session_auth_with`
+    /// answers 403) without a second revocation lookup. A caller that acts on a `Restricted` answer must act only as
+    /// a [`RestrictedAction`] allows, on `claims.sub` only.
+    pub fn check(&self, token: &str) -> Result<SessionCheck, AuthError> {
+        let claims = self.authenticate_any(token)?;
+        Ok(if is_restricted(&claims) {
+            SessionCheck::Restricted(claims)
+        } else {
+            SessionCheck::Full(claims)
+        })
     }
 
     fn authenticate_any(&self, token: &str) -> Result<Claims, AuthError> {
