@@ -67,6 +67,9 @@ impl Drop for Dir {
 
 /// Core behind its daemon socket, with this UID as administrator and as the broker of [`PROVIDER`].
 pub struct TestCcsd {
+    /// The brokers and their relays. Dropped first, while core still answers, so a broker that ends a connection on
+    /// the way out is not left waiting on a core that has gone.
+    relays: tokio::runtime::Runtime,
     pub sock_dir: Dir,
     pub store: Dir,
     pub socket: PathBuf,
@@ -152,6 +155,11 @@ impl TestCcsd {
             tokio.spawn(daemon.run());
         }
         TestCcsd {
+            relays: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
             sock_dir,
             store,
             socket,
@@ -233,6 +241,12 @@ impl TestCcsd {
 
     /// Serves `<endpoint>/.s.PGSQL.<number>` with the real broker for `role` on `database`, reading `path`, under
     /// `session`. Every connection is authorized by core over its socket.
+    ///
+    /// The broker runs on its own runtime, never on the one core's daemon answers on, as `ccsd-pg-broker` is its own
+    /// process in production. A broker ends each connection's core request with a blocking call from the task that
+    /// served it (`EndGuard` in `ccsd_core::pg_broker`). On a runtime shared with the daemon, two connections ending at
+    /// once took both workers, so the daemon could not answer them or anything else until the 10-second call timeout,
+    /// and a new connection in that window was refused as `refusal 0`.
     pub fn broker(
         &self,
         endpoint: &Path,
@@ -246,7 +260,7 @@ impl TestCcsd {
             incarnation_id: incarnation,
             timeout: Duration::from_secs(10),
         });
-        let _g = self.tokio.enter();
+        let _g = self.relays.enter();
         let broker = PgBroker::bind(
             PgBrokerConfig {
                 socket_dir: endpoint.to_path_buf(),
@@ -262,7 +276,7 @@ impl TestCcsd {
             authority,
         )
         .unwrap();
-        self.tokio.spawn(broker.run());
+        self.relays.spawn(broker.run());
     }
 
     /// The administrator's import of a password into the vault at `path`: a Tier 1 entry of [`PROVIDER`] owned by this
