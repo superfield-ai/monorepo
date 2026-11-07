@@ -753,6 +753,9 @@ struct Shared {
     /// Test-only defeat: forward a cancel for any live key, whoever asks.
     #[cfg(test)]
     defeat_cancel_owner: bool,
+    /// Test-only defeat: make each connection's end call on the async worker.
+    #[cfg(test)]
+    defeat_end_off_worker: bool,
 }
 
 impl Shared {
@@ -807,6 +810,8 @@ impl PgBroker {
                 instance,
                 #[cfg(test)]
                 defeat_cancel_owner: false,
+                #[cfg(test)]
+                defeat_end_off_worker: false,
             },
         })
     }
@@ -823,6 +828,14 @@ impl PgBroker {
     #[cfg(test)]
     pub(crate) fn defeat_cancel_owner(mut self) -> PgBroker {
         self.shared.defeat_cancel_owner = true;
+        self
+    }
+
+    /// Test-only defeat: make each connection's end call on the async
+    /// worker, as before the end moved to the blocking pool.
+    #[cfg(test)]
+    pub(crate) fn defeat_end_off_worker(mut self) -> PgBroker {
+        self.shared.defeat_end_off_worker = true;
         self
     }
 
@@ -1262,12 +1275,44 @@ async fn forward_cancel(shared: &Shared, requester: Owner, key: (i32, i32), dead
 }
 
 /// Ends the core request when the connection ends, however it ends.
+///
+/// The end call blocks for up to the core call timeout, so it runs on the
+/// blocking pool, never on an async worker: a slow core must not stall the
+/// other connections this runtime serves. Outside a runtime it runs inline.
 struct EndGuard {
+    call: Option<EndCall>,
+    /// Test-only defeat: make the end call on the async worker.
+    #[cfg(test)]
+    on_worker: bool,
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+        #[cfg(test)]
+        if self.on_worker {
+            drop(call);
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            // A runtime that is shutting down discards the task unrun, which
+            // drops the closure and so still sends the end, inline.
+            Ok(h) => drop(h.spawn_blocking(move || drop(call))),
+            Err(_) => drop(call),
+        }
+    }
+}
+
+/// One `end` call to core. Dropping it sends it, so it is sent exactly once,
+/// whether the blocking pool runs it or discards it unrun.
+struct EndCall {
     authority: Arc<dyn Authority>,
     hash: [u8; 32],
 }
 
-impl Drop for EndGuard {
+impl Drop for EndCall {
     fn drop(&mut self) {
         self.authority.end(self.hash);
     }
@@ -1335,8 +1380,12 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
         }
     };
     let _end = EndGuard {
-        authority: Arc::clone(authority),
-        hash,
+        call: Some(EndCall {
+            authority: Arc::clone(authority),
+            hash,
+        }),
+        #[cfg(test)]
+        on_worker: shared.defeat_end_off_worker,
     };
     let (mut up, binding) =
         match open_upstream(cfg.upstream, cfg.upstream_tls.as_ref(), deadline).await {
