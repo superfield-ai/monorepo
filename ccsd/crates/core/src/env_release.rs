@@ -24,6 +24,11 @@
 //!   Tier 0 with the `Environment` delivery mode, and the effective constraints
 //!   must name `Environment` explicitly. A rule that leaves the delivery modes
 //!   unbounded does not opt in, and a `socket-release` rule does not either.
+//! * Development only (ADR 0008: "Production policy may not select a
+//!   guard-side delivery (`fd`, `memfd`, environment) for a `static` secret").
+//!   The applied policy's mode must be `Development`. Any other mode, `Team`
+//!   today and every production profile after it, is refused
+//!   [`Refusal::DevelopmentOnly`] by name, before the value is opened.
 //! * The release is journaled and audited (`SecretRelease`, outcome
 //!   `allowed_weak_path`, the session id, and in `detail` the digest of the
 //!   secret's name) before the value is opened. A refusal is audited with the
@@ -39,7 +44,8 @@ use zeroize::Zeroizing;
 use super::static_secret::{secret_name_digest, STATIC_RELEASE_PROVIDER};
 use super::*;
 use crate::audit::OUTCOME_ALLOWED_WEAK_PATH;
-use crate::policy::{names_environment, DeliveryMode};
+use crate::binding::ActivationReceipt;
+use crate::policy::{names_environment, DeliveryMode, Mode};
 
 /// The only tier an environment release serves, as for a socket release.
 const STATIC_TIER: u8 = 0;
@@ -108,6 +114,41 @@ pub struct EnvRelease {
     pub incarnation_id: [u8; 16],
     pub nonce: [u8; 16],
     pub entries: Vec<EnvEntry>,
+}
+
+impl EnvRelease {
+    /// The type 71 `ActivationReceiptEnv` message for `receipt`: the receipt,
+    /// this release's incarnation and nonce, and each variable. The values
+    /// are copied into [`ccsd_protocol::SecretBytes`], which never debug-print
+    /// and are zeroed on drop.
+    pub fn to_wire(&self, receipt: &ActivationReceipt) -> ccsd_protocol::ActivationReceiptEnv {
+        ccsd_protocol::ActivationReceiptEnv {
+            receipt: receipt.to_wire(),
+            incarnation_id: self.incarnation_id,
+            nonce: self.nonce,
+            entries: self
+                .entries
+                .iter()
+                .map(|e| ccsd_protocol::EnvVar {
+                    name: e.name.clone(),
+                    value: ccsd_protocol::SecretBytes::new(e.expose().to_vec()),
+                })
+                .collect(),
+        }
+    }
+
+    /// The `ccsd-protocol` frame payload of [`Self::to_wire`]: the bytes
+    /// fastenv's `present_receipt` frame takes, hex encoded. The caller must
+    /// zero the returned buffer after use.
+    pub fn frame_payload(&self, receipt: &ActivationReceipt, request_id: [u8; 16]) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(
+            ccsd_protocol::Frame {
+                request_id,
+                message: ccsd_protocol::Message::ActivationReceiptEnv(self.to_wire(receipt)),
+            }
+            .encode_payload(),
+        )
+    }
 }
 
 impl Inner {
@@ -206,6 +247,10 @@ impl Runtime {
                 destination: None,
                 delivery_mode: DeliveryMode::Environment,
             };
+            // ADR 0008: the environment is a development-only weak path.
+            if policy.mode != Mode::Development {
+                return g.refuse_env(uid, session_id, digest, Refusal::DevelopmentOnly);
+            }
             match policy.evaluate(&request) {
                 Err(d) => return g.refuse_env(uid, session_id, digest, Refusal::Policy(d)),
                 // The opt-in is explicit: an unbounded rule does not grant it.
