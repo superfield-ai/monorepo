@@ -72,14 +72,24 @@ fn admin_import(socket: &Path, password: &str) -> ccsd_core::operator_import::Im
     use ccsd_core::operator_import::{import, parse_import_args, read_once};
     let uid = me().to_string();
     let args = parse_import_args(
-        ["--path", ADMIN_PATH, "--owner-uid", &uid, "--tier", "1", "--provider", PROVIDER]
-            .iter()
-            .map(|s| s.to_string()),
+        [
+            "--path",
+            ADMIN_PATH,
+            "--owner-uid",
+            &uid,
+            "--tier",
+            "1",
+            "--provider",
+            PROVIDER,
+        ]
+        .iter()
+        .map(|s| s.to_string()),
     )
     .unwrap();
     let stdin = format!("{password}\n");
     let value = read_once(&mut stdin.as_bytes()).unwrap();
-    import(socket, &args, value, Duration::from_secs(10)).unwrap_or_else(|e| panic!("vault import: {e:?}"))
+    import(socket, &args, value, Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("vault import: {e:?}"))
 }
 
 fn free_port() -> u16 {

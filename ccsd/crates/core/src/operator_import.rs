@@ -88,7 +88,9 @@ pub fn parse_import_args(args: impl IntoIterator<Item = String>) -> Result<Impor
             "--path" => {
                 let v = value("--path")?;
                 if !v.starts_with('/') {
-                    return Err("--path must be an absolute vault path, such as /melt/db/postgres".into());
+                    return Err(
+                        "--path must be an absolute vault path, such as /melt/db/postgres".into(),
+                    );
                 }
                 path = Some(v);
             }
@@ -140,9 +142,11 @@ pub fn one_line(mut raw: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, Strin
         }
     }
     if raw.is_empty() {
-        return Err("no value on standard input: ccsd-ctl reads it once from standard \
+        return Err(
+            "no value on standard input: ccsd-ctl reads it once from standard \
                     input or a terminal prompt"
-            .into());
+                .into(),
+        );
     }
     if raw.len() > MAX_SECRET_LEN {
         return Err(format!(
@@ -150,9 +154,11 @@ pub fn one_line(mut raw: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, Strin
         ));
     }
     if raw.contains(&b'\n') || raw.contains(&b'\r') {
-        return Err("standard input holds more than one line: ccsd-ctl reads exactly \
+        return Err(
+            "standard input holds more than one line: ccsd-ctl reads exactly \
                     one value (not shown)"
-            .into());
+                .into(),
+        );
     }
     if raw.contains(&0) {
         return Err("the value holds a NUL byte (not shown)".into());
@@ -185,8 +191,12 @@ pub enum ImportFailure {
 
 /// One request on a new connection to core's socket, and core's reply.
 pub fn call(socket: &Path, message: Message, timeout: Duration) -> Result<Message, ImportFailure> {
-    let unreachable =
-        |e: String| ImportFailure::Unreachable(format!("cannot reach the ccsd at {}: {e}", socket.display()));
+    let unreachable = |e: String| {
+        ImportFailure::Unreachable(format!(
+            "cannot reach the ccsd at {}: {e}",
+            socket.display()
+        ))
+    };
     let mut stream = UnixStream::connect(socket).map_err(|e| unreachable(e.to_string()))?;
     stream
         .set_read_timeout(Some(timeout))
@@ -339,7 +349,10 @@ mod tests {
             let mut v = OK.to_vec();
             v.extend(bad.iter().copied());
             let e = args(&v).unwrap_err();
-            assert!(e.contains("is refused") && e.contains("standard input"), "{e}");
+            assert!(
+                e.contains("is refused") && e.contains("standard input"),
+                "{e}"
+            );
             assert!(!e.contains(PW), "{e}");
         }
         let mut v = OK.to_vec();
@@ -366,6 +379,9 @@ mod tests {
         }
         let long = vec![b'a'; MAX_SECRET_LEN + 1];
         assert!(read(&long).unwrap_err().contains("longer"));
-        assert_eq!(read(&vec![b'a'; MAX_SECRET_LEN]).unwrap().len(), MAX_SECRET_LEN);
+        assert_eq!(
+            read(&vec![b'a'; MAX_SECRET_LEN]).unwrap().len(),
+            MAX_SECRET_LEN
+        );
     }
 }

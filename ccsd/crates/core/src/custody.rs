@@ -401,8 +401,7 @@ impl Runtime {
         }
         g.vault_ready()?;
         if !replace
-            && g
-                .vault
+            && g.vault
                 .as_ref()
                 .expect("checked")
                 .latest_active(path)

@@ -98,10 +98,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use ccsd_core::operator_import::{parse_import_args, ImportArgs};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
-use ccsd_core::operator_import::{parse_import_args, ImportArgs};
 use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
@@ -619,7 +619,10 @@ fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
     match import(socket, &a, value, CORE_TIMEOUT) {
         Ok(done) => {
             if done.created_vault {
-                eprintln!("ccsd-ctl: created the vault of the ccsd at {}", socket.display());
+                eprintln!(
+                    "ccsd-ctl: created the vault of the ccsd at {}",
+                    socket.display()
+                );
             }
             println!(
                 "imported {} version {} for UID {}, tier {}, provider {}",

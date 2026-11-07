@@ -1422,7 +1422,8 @@ mod tests {
                 assert_eq!(h.password_secret, None, "{}", w.name);
             }
         }
-        let db = Spec::parse(&fs::read_to_string(root.join("deploy/database.yaml")).unwrap()).unwrap();
+        let db =
+            Spec::parse(&fs::read_to_string(root.join("deploy/database.yaml")).unwrap()).unwrap();
         for spec in [&spec, &db] {
             let initdb = &spec.jobs[0];
             assert_eq!(initdb.name, "initdb");
@@ -1439,7 +1440,8 @@ mod tests {
             let postgres = &spec.services[0];
             let probe = format!("{:?}", postgres.health.as_ref().unwrap().probe);
             assert!(
-                probe.starts_with("PostgresBroker") && probe.contains("/var/lib/ccsd/demo/pg/health"),
+                probe.starts_with("PostgresBroker")
+                    && probe.contains("/var/lib/ccsd/demo/pg/health"),
                 "{probe}"
             );
             assert!(postgres.secrets.is_empty(), "{:?}", postgres.secrets);
@@ -1455,8 +1457,14 @@ mod tests {
         assert!(guide.contains("core.sock policy apply"), "{guide}");
         // The admin password reaches CCSD through `ccsd-ctl vault import` (feature `ccsd-ctl-imports-admin-password`),
         // before the database deploy that asks CCSD for its verifier, and no step writes a password file.
-        let at = |s: &str| guide.find(s).unwrap_or_else(|| panic!("no {s:?} in the guide"));
-        assert!(at("vault import --path /melt/db/postgres") < at("melt deploy deploy/database.yaml"));
+        let at = |s: &str| {
+            guide
+                .find(s)
+                .unwrap_or_else(|| panic!("no {s:?} in the guide"))
+        };
+        assert!(
+            at("vault import --path /melt/db/postgres") < at("melt deploy deploy/database.yaml")
+        );
         assert!(at("--workload health") < at("melt deploy deploy/database.yaml"));
         assert!(at("melt deploy deploy/database.yaml") < at("melt init-host --out"));
         assert!(!guide.contains("pgpass"), "{guide}");

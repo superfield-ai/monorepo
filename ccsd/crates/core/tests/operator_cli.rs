@@ -801,11 +801,7 @@ fn an_administrator_imports_the_admin_password_once_and_the_verifier_release_suc
     let s = store.path().join("s");
     assert_eq!(imports_allowed(&s, me()), 2);
     for value in [&pw, &other_pw] {
-        let found = holders(
-            &s,
-            &[&log, &out1, &err1, &out2, &err2, &out3, &err3],
-            value,
-        );
+        let found = holders(&s, &[&log, &out1, &err1, &out2, &err2, &out3, &err3], value);
         assert!(found.is_empty(), "the value is in {found:?}");
     }
 }
@@ -905,8 +901,14 @@ fn a_value_given_as_an_argument_or_in_the_environment_is_refused_and_never_shown
     let mut texts = Vec::new();
     for (args, why) in [
         (with(&["--password", &pw]), "--password is refused"),
-        (with(&[&format!("--password={pw}")]), "--password is refused"),
-        (with(&["--password-file", &pw]), "--password-file is refused"),
+        (
+            with(&[&format!("--password={pw}")]),
+            "--password is refused",
+        ),
+        (
+            with(&["--password-file", &pw]),
+            "--password-file is refused",
+        ),
         (with(&["--secret", &pw]), "--secret is refused"),
         (with(&[&pw]), "unknown argument at position"),
     ] {
@@ -1019,7 +1021,11 @@ fn a_terminal_prompt_reads_the_value_once_with_echo_off() {
     let out = child.wait_with_output().unwrap();
     read_terminal(&mut controller, &mut seen, "\u{0}never");
     let (stdout, _) = text(&out);
-    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&seen));
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&seen)
+    );
     assert!(stdout.contains("version 1"), "{stdout}");
     let shown = String::from_utf8_lossy(&seen).into_owned();
     let log = ccsd.stderr.lock().unwrap().clone();
@@ -1035,7 +1041,11 @@ fn defeat_run_the_no_value_scan_finds_a_planted_value() {
     let (sock_dir, store) = (private_dir(), private_dir());
     let ccsd = started(sock_dir.path(), store.path(), true);
     let pw = password();
-    let o = ctl_with(&import_args(&ccsd.socket, me()), format!("{pw}\n").as_bytes(), &[]);
+    let o = ctl_with(
+        &import_args(&ccsd.socket, me()),
+        format!("{pw}\n").as_bytes(),
+        &[],
+    );
     assert!(o.status.success(), "{:?}", text(&o));
     ccsd.stop();
     let s = store.path().join("s");
