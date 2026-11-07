@@ -755,3 +755,23 @@ entries:
     summary: 1 rules deprecated
     rules:
     - IMPL-AUTH-RS-024
+- version: 34
+  date: '2026-11-07'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - AUTH-D-010
+    - IMPL-AUTH-RS-033
+  - action: modified
+    summary: 5 rules modified
+    rules:
+    - AUTH-D-001
+    - AUTH-P-001
+    - AUTH-T-006
+    - IMPL-AUTH-002
+    - IMPL-AUTH-RS-002
+  - action: deprecated
+    summary: 1 rules deprecated
+    rules:
+    - AUTH-X-001

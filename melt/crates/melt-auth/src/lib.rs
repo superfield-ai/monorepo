@@ -12,12 +12,15 @@
 //! `challenge` (one-time ES256 proof-of-possession challenges for a named P-256 key, single use across processes).
 //! `session` (browser sessions: a signed user token in an HttpOnly, Secure, SameSite=Strict cookie, revocation checked on every request).
 //! `passkey` (WebAuthn registration and assertion through the bought `webauthn_rp` verifier; Melt keeps the storage, configuration, rate limit, and audit).
+//! `password` (the primary credential since the owner decision of 7 November 2026: Argon2id hashes, an administrator
+//! bootstrapped from CCSD, admin-issued one-time passwords, restricted sessions until rotation, no self sign-up).
 
 pub mod agents;
 pub mod authenticator;
 pub mod challenge;
 pub mod mnemonic;
 pub mod passkey;
+pub mod password;
 pub mod purge;
 pub mod ratelimit;
 pub mod recovery;
