@@ -1097,10 +1097,12 @@ pub struct Secrets {
     pub token: PathBuf,
 }
 
-/// `melt init-host` on the run's Postgres: it makes the application roles and stores every role password, the
-/// admin's included, in CCSD, never in a file (feature melt-deploy-db-password-via-lease). CCSD is melt-cli's test
-/// core, whose policy lets this UID's brokers read `/melt/db/app_rw` and the admin's entry, so each database
-/// workload reaches Postgres through its own broker ([`Host::database`]).
+/// `melt init-host` on the run's Postgres: it makes the application roles and stores every role password in CCSD,
+/// never in a file (feature melt-deploy-db-password-via-lease). CCSD is melt-cli's test core, whose policy lets this
+/// UID's brokers read `/melt/db/app_rw` and the admin's entry, so each database workload reaches Postgres through its
+/// own broker ([`Host::database`]). The harness imports the admin's password first, as the administrator does before
+/// the first deploy, and init-host reaches Postgres only through the admin role's brokers, one per database it
+/// touches, with nothing on standard input (feature melt-init-host-through-admin-brokers).
 pub fn init_host(h: &Host) -> Secrets {
     let token = h.secret("platform-token", TOKEN);
     let secrets = h.scratch.join("init-host");
@@ -1108,23 +1110,34 @@ pub fn init_host(h: &Host) -> Secrets {
     let admin_path = format!("/melt/db/{PG_USER}");
     let app_path = format!("/melt/db/{APP_ROLE}");
     let ccsd = support_ccsd::TestCcsd::start(upstream, &[&app_path, &admin_path]);
-    let init = h.melt(
+    ccsd.import(&admin_path, &h.pg.password);
+    let admin_brokers = ccsd.admin_brokers(
+        &admin_path,
+        PG_USER,
         &[
-            "init-host",
-            "--host",
-            h.pg.host,
-            "--port",
-            &h.pg.port.to_string(),
-            "--out",
-            secrets.to_str().unwrap(),
-            "--ccsd-socket",
-            ccsd.socket.to_str().unwrap(),
-            "--owner-uid",
-            &support_ccsd::me().to_string(),
-            "--generate",
+            PG_USER,
+            APP_DB,
+            "superfield_analytics",
+            "superfield_audit",
         ],
-        &format!("{}\n", h.pg.password),
     );
+    let mut args: Vec<String> = [
+        "init-host",
+        "--out",
+        secrets.to_str().unwrap(),
+        "--ccsd-socket",
+        ccsd.socket.to_str().unwrap(),
+        "--owner-uid",
+        &support_ccsd::me().to_string(),
+        "--generate",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    args.extend(admin_brokers.args());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let init = h.melt(&args, "");
+    drop(admin_brokers);
     assert_eq!(init.code, 0, "{}", init.text);
     assert!(init.text.contains(&app_path), "{}", init.text);
     assert!(

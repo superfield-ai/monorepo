@@ -118,7 +118,9 @@ fn stop_run(dir: &Path) {
 }
 
 impl Host {
-    /// CCSD's policy lets this UID reach `/melt/db/app_rw` and no other role.
+    /// CCSD's policy lets this UID reach `/melt/db/app_rw` and the admin's `/melt/db/postgres`, and no other role.
+    /// The admin's password is imported by the administrator first, and `melt init-host` reaches Postgres only
+    /// through the admin role's brokers, one per database, with nothing on standard input.
     fn new(tag: &str) -> Host {
         let runs = runs_dir();
         fs::create_dir_all(&runs).unwrap();
@@ -131,16 +133,22 @@ impl Host {
         }
         let pg = melt_runtime::testpg::start();
         let upstream = format!("{}:{}", pg.host, pg.port).parse().unwrap();
-        let ccsd = TestCcsd::start(upstream, &["/melt/db/app_rw"]);
+        let ccsd = TestCcsd::start(upstream, &["/melt/db/app_rw", "/melt/db/postgres"]);
+        ccsd.import("/melt/db/postgres", &pg.password);
+        let admin_brokers = ccsd.admin_brokers(
+            "/melt/db/postgres",
+            "postgres",
+            &[
+                "postgres",
+                "superfield_app",
+                "superfield_analytics",
+                "superfield_audit",
+            ],
+        );
         let keys_out = dir.join("host");
-        let init = Command::new(env!("CARGO_BIN_EXE_melt"))
-            .args([
-                "init-host",
-                "--host",
-                pg.host,
-                "--port",
-                &pg.port.to_string(),
-            ])
+        let mut init = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .arg("init-host")
+            .args(admin_brokers.args())
             .arg("--out")
             .arg(&keys_out)
             .arg("--ccsd-socket")
@@ -151,14 +159,10 @@ impl Host {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        use std::io::Write;
-        let mut init = init;
-        init.stdin
-            .take()
-            .unwrap()
-            .write_all(format!("{}\n", pg.password).as_bytes())
-            .unwrap();
+        // Standard input stays empty: init-host reads no admin password.
+        drop(init.stdin.take());
         let out = init.wait_with_output().unwrap();
+        drop(admin_brokers);
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             out.status.success(),
