@@ -185,6 +185,44 @@ impl FastenvSource {
     }
 }
 
+impl FastenvSource {
+    /// Hands fastenv the receipt and the environment CCSD released for the
+    /// same incarnation, as one type 71 `ActivationReceiptEnv` frame in the
+    /// `present_receipt` query (ADR 0012, "Environment delivery"). fastenv
+    /// refuses it unless the receipt, the release and its prepared record name
+    /// the same incarnation and nonce, and sets the variables only at that
+    /// incarnation's barrier release, after it consumed the receipt. The hex
+    /// line holds the values: it is built, sent and zeroed here, and never
+    /// logged.
+    pub fn present_receipt_with_env(
+        &self,
+        receipt: &ActivationReceipt,
+        release: &crate::runtime::EnvRelease,
+    ) -> Result<(), PresentFault> {
+        let mut rid = [0u8; 16];
+        getrandom::fill(&mut rid).map_err(|_| PresentFault::Unavailable)?;
+        let payload = release.frame_payload(receipt, rid);
+        let hexed = zeroize::Zeroizing::new(hex::encode(&*payload));
+        let v = self
+            .call(json!({
+                "query": "present_receipt",
+                "incarnation": uuid_text(&release.incarnation_id),
+                "receipt": hexed.as_str(),
+            }))
+            .map_err(|_| PresentFault::Unavailable)?;
+        if v["ok"] == json!(true) {
+            return Ok(());
+        }
+        Err(PresentFault::Refused(
+            v["error"]["refusal"]["reason"]
+                .as_str()
+                .or_else(|| v["error"]["message"].as_str())
+                .unwrap_or("refused")
+                .to_owned(),
+        ))
+    }
+}
+
 fn state_of(s: &str) -> IncarnationState {
     match s {
         "prepared" => IncarnationState::Prepared,

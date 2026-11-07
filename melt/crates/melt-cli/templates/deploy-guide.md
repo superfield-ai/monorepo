@@ -166,7 +166,7 @@ Every later release is step 9 alone, with new digests and a new `release` label,
 
 ## The lower-security opt-in
 
-A `database` block may name `credentials: ccsd-env-lower-security`, with `host` and `port` in place of `endpoint`. CCSD would then set `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload would hold the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. `melt deploy` refuses it today, by name, before any change: CCSD sets the variable only at a fastenv activation, and no wire message carries it to `melt deploy`.
+A `database` block may name `credentials: ccsd-env-lower-security`, with `host` and `port` in place of `endpoint`. CCSD would then set `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload would hold the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. `melt deploy` refuses it today, by name, before any change: CCSD sets the variable only at a fastenv activation, and `melt deploy` does not yet bind a workload's session through CCSD's watcher.
 
 ## Limits
 

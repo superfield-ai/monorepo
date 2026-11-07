@@ -77,7 +77,7 @@ use crate::binding::{
     ActivationReceipt, BindFault, BindingIntent, Enrollment, LifecycleSource, ReceiptSigner,
     UseFault, Watcher,
 };
-use crate::fastenv_source::FastenvSource;
+use crate::fastenv_source::{FastenvSource, PresentFault};
 use crate::fastenv_token::{read_claims, ClaimsFault, TokenFile};
 use crate::runtime::{Clock, Runtime};
 use crate::watcher::{Renewer, RenewerThread};
@@ -407,6 +407,30 @@ impl FastenvWatch {
         intent: &BindingIntent,
     ) -> Result<ActivationReceipt, BindFault> {
         self.watcher.bind(rt, intent)
+    }
+
+    /// `WatcherSessionBindEnv` (wire type 72): binds as [`Self::bind`],
+    /// releases each `(variable, static secret path)` in `env` under typed
+    /// policy ([`Watcher::bind_with_env`]), then presents the receipt and the
+    /// release to the enrolled fastenv itself as one type 71 frame. The
+    /// values go only to fastenv, never back to the caller. Any refusal
+    /// presents nothing.
+    pub fn bind_with_env(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+        env: &[(String, String)],
+    ) -> Result<ActivationReceipt, BindFault> {
+        let (receipt, release) = self.watcher.bind_with_env(rt, intent, env)?;
+        match self
+            .watcher
+            .source()
+            .present_receipt_with_env(&receipt, &release)
+        {
+            Ok(()) => Ok(receipt),
+            Err(PresentFault::Unavailable) => Err(BindFault::SourceUnavailable),
+            Err(PresentFault::Refused(why)) => Err(BindFault::PresentRefused(why)),
+        }
     }
 
     pub fn watcher(&self) -> &Arc<Watcher<FastenvSource>> {

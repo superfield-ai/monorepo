@@ -61,6 +61,8 @@
 //! | 67      | `WatcherSessionBind` (answered by `ActivationReceipt`) | client → daemon |
 //! | 68, 69  | `ScramVerifierRelease`, `ScramVerifierReleased` | client → daemon, daemon → client |
 //! | 70      | `VaultImportNew` (answered by `VaultVersion`) | administrator → daemon |
+//! | 71      | `ActivationReceiptEnv` (carried to fastenv; never a request to the daemon) | CCSD → runtime |
+//! | 72      | `WatcherSessionBindEnv` (answered by `ControlOk`) | client → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -146,6 +148,25 @@
 //! refuses it with `RuntimeRefused` reason `Vault(AlreadyImported)` when the
 //! path holds an active version, and stores nothing. `material` is
 //! [`SecretBytes`], so its `Debug` output never shows the value.
+//!
+//! The environment release on the wire, added 7 November 2026 (feature
+//! `ccsd-env-release-wire-message`, decided from canon: ADR 0012,
+//! "Environment delivery", and runtime chapter 7 step 6). It takes the next
+//! free type numbers, 71 and 72, in version 1. `ActivationReceiptEnv` body is
+//! `[receipt, incarnation_id, nonce, entries]`: `receipt` is the type 66
+//! body as one array, `incarnation_id` and `nonce` name the one prepared
+//! incarnation the variables are for, and `entries` is an array of
+//! `[name, value]` pairs whose `value` is [`SecretBytes`]. CCSD's daemon
+//! sends it to its enrolled fastenv in fastenv's `present_receipt` frame, as
+//! it does the type 66 receipt. fastenv refuses it unless the receipt, the
+//! release and its own prepared record name the same incarnation and nonce.
+//! The daemon never accepts it as a request (`UnexpectedMessage`).
+//! `WatcherSessionBindEnv` body is the eight fields of `WatcherSessionBind`
+//! followed by `env`, an array of `[name, path]` pairs: the variable and the
+//! static secret CCSD sets in it. The daemon binds as for type 67, releases
+//! each variable under typed policy, presents the type 71 release to fastenv
+//! itself and answers `ControlOk`. The value never goes back to the caller.
+//! A refusal is `RuntimeRefused` naming the fault, and nothing is presented.
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -267,6 +288,8 @@ pub mod message_type {
     pub const SCRAM_VERIFIER_RELEASE: u64 = 68;
     pub const SCRAM_VERIFIER_RELEASED: u64 = 69;
     pub const VAULT_IMPORT_NEW: u64 = 70;
+    pub const ACTIVATION_RECEIPT_ENV: u64 = 71;
+    pub const WATCHER_SESSION_BIND_ENV: u64 = 72;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -475,6 +498,21 @@ pub enum Message {
         digest: [u8; 32],
         nonce: [u8; 16],
     },
+    /// As `WatcherSessionBind`, then sets each `(name, path)` static secret
+    /// as an environment variable at the bound incarnation's activation: the
+    /// lower-security opt-in of ADR 0012. The daemon presents the type 71
+    /// release to its enrolled fastenv itself; answered by `ControlOk`.
+    WatcherSessionBindEnv {
+        session_id: [u8; 16],
+        domain: String,
+        deployment: String,
+        service_id: [u8; 16],
+        generation: u64,
+        incarnation_id: [u8; 16],
+        digest: [u8; 32],
+        nonce: [u8; 16],
+        env: Vec<EnvBinding>,
+    },
     /// Extends a bound session within its policy-approved window; answered by `SessionRenewed`.
     SessionRenew {
         session_id: [u8; 16],
@@ -623,6 +661,12 @@ pub enum Message {
     /// consumes it before it releases the workload's barrier. Never a request
     /// to the daemon.
     ActivationReceipt(ActivationReceipt),
+    /// A CCSD activation receipt with the environment CCSD released for the
+    /// same exact prepared incarnation and nonce (ADR 0012, "Environment
+    /// delivery"). The runtime sets the variables only in that incarnation's
+    /// barrier release, after it consumed the receipt. Never a request to the
+    /// daemon.
+    ActivationReceiptEnv(ActivationReceiptEnv),
     /// The runtime refused a control request; carries its refusal code and reason.
     RuntimeRefused { code: u16, reason: String },
     /// A protocol-level error.
@@ -678,6 +722,8 @@ impl Message {
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
             Self::WatcherSessionBind { .. } => message_type::WATCHER_SESSION_BIND,
+            Self::ActivationReceiptEnv(_) => message_type::ACTIVATION_RECEIPT_ENV,
+            Self::WatcherSessionBindEnv { .. } => message_type::WATCHER_SESSION_BIND_ENV,
             Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
@@ -704,6 +750,81 @@ pub struct ActivationReceipt {
     pub expires_at: u64,
     /// ES256 `r || s`, low S.
     pub signature: [u8; SIGNATURE_LEN],
+}
+
+/// One `(variable, static secret path)` a `WatcherSessionBindEnv` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvBinding {
+    pub name: String,
+    pub path: String,
+}
+
+/// One released variable. `Debug` never shows the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: SecretBytes,
+}
+
+/// The typed environment release (message type 71).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationReceiptEnv {
+    pub receipt: ActivationReceipt,
+    /// The prepared incarnation the variables are for.
+    pub incarnation_id: [u8; 16],
+    /// That incarnation's activation nonce.
+    pub nonce: [u8; 16],
+    pub entries: Vec<EnvVar>,
+}
+
+fn receipt_value(r: &ActivationReceipt) -> Value {
+    Value::Array(vec![
+        Value::Bytes(r.issuer_id.to_vec()),
+        Value::Integer(r.key_epoch.into()),
+        Value::Text(r.audience.clone()),
+        Value::Text(r.domain.clone()),
+        Value::Text(r.deployment.clone()),
+        Value::Bytes(r.service_id.to_vec()),
+        Value::Integer(r.generation.into()),
+        Value::Bytes(r.incarnation_id.to_vec()),
+        Value::Bytes(r.digest.to_vec()),
+        Value::Bytes(r.nonce.to_vec()),
+        Value::Bytes(r.session_id.to_vec()),
+        Value::Integer(r.policy_epoch.into()),
+        Value::Integer(r.issued_at.into()),
+        Value::Integer(r.expires_at.into()),
+        Value::Bytes(r.signature.to_vec()),
+    ])
+}
+
+fn receipt_of(body: Value) -> Result<ActivationReceipt, DecodeError> {
+    let [iss, kep, aud, dom, dep, srv, gen, inc, dig, non, sid, pep, iat, exp, sig] =
+        array_n(body)?;
+    let uint = |v: &Value, what: &'static str| as_u64(v).ok_or(DecodeError::Shape(what));
+    Ok(ActivationReceipt {
+        issuer_id: fixed(iss)?,
+        key_epoch: uint(&kep, "key_epoch is not a uint")?,
+        audience: text_val(aud)?,
+        domain: text_val(dom)?,
+        deployment: text_val(dep)?,
+        service_id: fixed(srv)?,
+        generation: uint(&gen, "generation is not a uint")?,
+        incarnation_id: fixed(inc)?,
+        digest: fixed(dig)?,
+        nonce: fixed(non)?,
+        session_id: fixed(sid)?,
+        policy_epoch: uint(&pep, "policy_epoch is not a uint")?,
+        issued_at: uint(&iat, "issued_at is not a uint")?,
+        expires_at: uint(&exp, "expires_at is not a uint")?,
+        signature: fixed(sig)?,
+    })
+}
+
+fn pairs_of(value: Value) -> Result<Vec<[Value; 2]>, DecodeError> {
+    let Value::Array(items) = value else {
+        return Err(DecodeError::Shape("entries is not an array"));
+    };
+    items.into_iter().map(pair).collect()
 }
 
 /// One protocol frame.
@@ -1163,22 +1284,52 @@ impl Frame {
                 Value::Bytes(session_id.to_vec()),
                 Value::Bytes(connection_hash.to_vec()),
             ]),
-            Message::ActivationReceipt(r) => Value::Array(vec![
-                Value::Bytes(r.issuer_id.to_vec()),
-                Value::Integer(r.key_epoch.into()),
-                Value::Text(r.audience.clone()),
-                Value::Text(r.domain.clone()),
-                Value::Text(r.deployment.clone()),
-                Value::Bytes(r.service_id.to_vec()),
-                Value::Integer(r.generation.into()),
-                Value::Bytes(r.incarnation_id.to_vec()),
-                Value::Bytes(r.digest.to_vec()),
-                Value::Bytes(r.nonce.to_vec()),
-                Value::Bytes(r.session_id.to_vec()),
-                Value::Integer(r.policy_epoch.into()),
-                Value::Integer(r.issued_at.into()),
-                Value::Integer(r.expires_at.into()),
-                Value::Bytes(r.signature.to_vec()),
+            Message::ActivationReceipt(r) => receipt_value(r),
+            Message::ActivationReceiptEnv(e) => Value::Array(vec![
+                receipt_value(&e.receipt),
+                Value::Bytes(e.incarnation_id.to_vec()),
+                Value::Bytes(e.nonce.to_vec()),
+                Value::Array(
+                    e.entries
+                        .iter()
+                        .map(|v| {
+                            Value::Array(vec![
+                                Value::Text(v.name.clone()),
+                                Value::Bytes(v.value.expose().to_vec()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ]),
+            Message::WatcherSessionBindEnv {
+                session_id,
+                domain,
+                deployment,
+                service_id,
+                generation,
+                incarnation_id,
+                digest,
+                nonce,
+                env,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(domain.clone()),
+                Value::Text(deployment.clone()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Integer((*generation).into()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Bytes(nonce.to_vec()),
+                Value::Array(
+                    env.iter()
+                        .map(|b| {
+                            Value::Array(vec![
+                                Value::Text(b.name.clone()),
+                                Value::Text(b.path.clone()),
+                            ])
+                        })
+                        .collect(),
+                ),
             ]),
             Message::RuntimeRefused { code, reason } => Value::Array(vec![
                 Value::Integer((*code as u64).into()),
@@ -1728,28 +1879,49 @@ impl Frame {
                     connection_hash: fixed(hash_v)?,
                 }
             }
-            message_type::ACTIVATION_RECEIPT => {
-                let [iss, kep, aud, dom, dep, srv, gen, inc, dig, non, sid, pep, iat, exp, sig] =
-                    array_n(body)?;
-                let uint =
-                    |v: &Value, what: &'static str| as_u64(v).ok_or(DecodeError::Shape(what));
-                Message::ActivationReceipt(ActivationReceipt {
-                    issuer_id: fixed(iss)?,
-                    key_epoch: uint(&kep, "key_epoch is not a uint")?,
-                    audience: text_val(aud)?,
-                    domain: text_val(dom)?,
-                    deployment: text_val(dep)?,
-                    service_id: fixed(srv)?,
-                    generation: uint(&gen, "generation is not a uint")?,
-                    incarnation_id: fixed(inc)?,
-                    digest: fixed(dig)?,
-                    nonce: fixed(non)?,
-                    session_id: fixed(sid)?,
-                    policy_epoch: uint(&pep, "policy_epoch is not a uint")?,
-                    issued_at: uint(&iat, "issued_at is not a uint")?,
-                    expires_at: uint(&exp, "expires_at is not a uint")?,
-                    signature: fixed(sig)?,
+            message_type::ACTIVATION_RECEIPT => Message::ActivationReceipt(receipt_of(body)?),
+            message_type::ACTIVATION_RECEIPT_ENV => {
+                let [rec_v, inc_v, nonce_v, ent_v] = array_n(body)?;
+                let entries = pairs_of(ent_v)?
+                    .into_iter()
+                    .map(|[n, v]| {
+                        Ok(EnvVar {
+                            name: text_val(n)?,
+                            value: SecretBytes::new(bytes_val(v)?),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, DecodeError>>()?;
+                Message::ActivationReceiptEnv(ActivationReceiptEnv {
+                    receipt: receipt_of(rec_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    nonce: fixed(nonce_v)?,
+                    entries,
                 })
+            }
+            message_type::WATCHER_SESSION_BIND_ENV => {
+                let [sid_v, dom_v, dep_v, srv_v, gen_v, inc_v, dig_v, nonce_v, env_v] =
+                    array_n(body)?;
+                let env = pairs_of(env_v)?
+                    .into_iter()
+                    .map(|[n, p]| {
+                        Ok(EnvBinding {
+                            name: text_val(n)?,
+                            path: text_val(p)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, DecodeError>>()?;
+                Message::WatcherSessionBindEnv {
+                    session_id: fixed(sid_v)?,
+                    domain: text_val(dom_v)?,
+                    deployment: text_val(dep_v)?,
+                    service_id: fixed(srv_v)?,
+                    generation: as_u64(&gen_v)
+                        .ok_or(DecodeError::Shape("generation is not a uint"))?,
+                    incarnation_id: fixed(inc_v)?,
+                    digest: fixed(dig_v)?,
+                    nonce: fixed(nonce_v)?,
+                    env,
+                }
             }
             message_type::RUNTIME_REFUSED => {
                 let [code_v, reason_v] = pair(body)?;
@@ -2681,6 +2853,70 @@ mod tests {
             Frame::decode_payload(&nine),
             Err(DecodeError::Shape(_))
         ));
+    }
+
+    #[test]
+    fn the_environment_release_is_typed_message_71_round_trips_and_never_debugs_a_value() {
+        const VALUE: &[u8] = b"SYNTHETIC-env-value-71";
+        let message = Message::ActivationReceiptEnv(ActivationReceiptEnv {
+            receipt: receipt(),
+            incarnation_id: [2; 16],
+            nonce: [3; 16],
+            entries: vec![EnvVar {
+                name: "MELT_DB_PASSWORD".into(),
+                value: SecretBytes::new(VALUE.to_vec()),
+            }],
+        });
+        // 70 is `VaultImportNew`. The release takes the next free number.
+        assert_eq!(message.message_type(), 71);
+        assert_eq!(message_type::ACTIVATION_RECEIPT_ENV, 71);
+        assert!(!format!("{message:?}").contains("SYNTHETIC"));
+        let frame = Frame {
+            request_id: rid(),
+            message,
+        };
+        assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        // An entry that is not a pair is malformed.
+        let bad = payload(&frame_value(
+            1,
+            message_type::ACTIVATION_RECEIPT_ENV,
+            Value::Array(vec![
+                receipt_value(&receipt()),
+                Value::Bytes(vec![2; 16]),
+                Value::Bytes(vec![3; 16]),
+                Value::Array(vec![Value::Array(vec![Value::Text("A".into())])]),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&bad),
+            Err(DecodeError::Shape(_))
+        ));
+        assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn the_watcher_bind_with_environment_is_typed_message_72_and_round_trips() {
+        let message = Message::WatcherSessionBindEnv {
+            session_id: [5; 16],
+            domain: "dom".into(),
+            deployment: "dep".into(),
+            service_id: [1; 16],
+            generation: 2,
+            incarnation_id: [2; 16],
+            digest: [4; 32],
+            nonce: [3; 16],
+            env: vec![EnvBinding {
+                name: "MELT_DB_PASSWORD".into(),
+                path: "/melt/db-env/app_rw".into(),
+            }],
+        };
+        assert_eq!(message.message_type(), 72);
+        assert_eq!(message_type::WATCHER_SESSION_BIND_ENV, 72);
+        let frame = Frame {
+            request_id: rid(),
+            message,
+        };
+        assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
     }
 
     #[test]

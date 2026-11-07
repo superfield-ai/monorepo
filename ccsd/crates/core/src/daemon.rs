@@ -57,6 +57,15 @@
 //! watcher's blocking fastenv calls run off the async workers. Without a
 //! watcher the message gets [`ErrorCode::Unavailable`].
 //!
+//! [`Daemon::with_env_watcher`] serves `WatcherSessionBindEnv` (type 72), the
+//! lower-security environment opt-in of ADR 0012 (feature
+//! `ccsd-env-release-wire-message`). The watcher binds as for type 67, core
+//! releases each variable under typed policy and audits it by name digest,
+//! and the watcher presents the receipt and the variables to fastenv itself
+//! as one type 71 `ActivationReceiptEnv`. The daemon answers `ControlOk`: the
+//! values never go back to the caller. Without it the message gets
+//! [`ErrorCode::Unavailable`].
+//!
 //! Not implemented yet: per-peer connection and concurrency limits.
 
 use std::collections::BTreeSet;
@@ -110,6 +119,22 @@ pub type BindHook = Arc<dyn Fn(BoundSession) + Send + Sync>;
 pub type WatcherBind =
     Arc<dyn Fn(&Runtime, &BindingIntent) -> Result<ActivationReceipt, BindFault> + Send + Sync>;
 
+/// The enrolled watcher's bind with environment
+/// ([`crate::fastenv_watch::FastenvWatch::bind_with_env`]): binds, releases
+/// each `(variable, path)` and presents both to fastenv. It blocks on fastenv.
+pub type WatcherBindEnv = Arc<
+    dyn Fn(&Runtime, &BindingIntent, &[(String, String)]) -> Result<ActivationReceipt, BindFault>
+        + Send
+        + Sync,
+>;
+
+/// The watcher binds the daemon serves, each optional.
+#[derive(Clone, Default)]
+struct Watchers {
+    bind: Option<WatcherBind>,
+    bind_env: Option<WatcherBindEnv>,
+}
+
 /// A bound daemon, ready to accept connections.
 pub struct Daemon {
     listener: UnixListener,
@@ -118,7 +143,7 @@ pub struct Daemon {
     runtime: Option<Arc<Runtime>>,
     log: LogSink,
     bind_hook: Option<BindHook>,
-    watcher: Option<WatcherBind>,
+    watcher: Watchers,
 }
 
 impl Daemon {
@@ -132,7 +157,7 @@ impl Daemon {
             runtime: None,
             log: Arc::new(log),
             bind_hook: None,
-            watcher: None,
+            watcher: Watchers::default(),
         })
     }
 
@@ -156,7 +181,13 @@ impl Daemon {
 
     /// Serves `WatcherSessionBind` through `watcher`. Needs a runtime too.
     pub fn with_watcher(mut self, watcher: WatcherBind) -> Self {
-        self.watcher = Some(watcher);
+        self.watcher.bind = Some(watcher);
+        self
+    }
+
+    /// Serves `WatcherSessionBindEnv` through `watcher`. Needs a runtime too.
+    pub fn with_env_watcher(mut self, watcher: WatcherBindEnv) -> Self {
+        self.watcher.bind_env = Some(watcher);
         self
     }
 
@@ -187,7 +218,7 @@ async fn serve_connection(
     runtime: Option<Arc<Runtime>>,
     log: LogSink,
     bind_hook: Option<BindHook>,
-    watcher: Option<WatcherBind>,
+    watcher: Watchers,
 ) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
@@ -504,7 +535,7 @@ async fn serve_connection(
                 digest,
                 nonce,
             } => {
-                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.as_ref()) else {
+                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.bind.as_ref()) else {
                     let _ = send_error(
                         &mut stream,
                         &config,
@@ -540,6 +571,60 @@ async fn serve_connection(
                             });
                         }
                         Ok(Message::ActivationReceipt(receipt.to_wire()))
+                    }
+                    Ok(Err(f)) => Err(DaemonOutcomeError::Bind(f)),
+                    Err(_) => Err(DaemonOutcomeError::Bind(BindFault::SourceUnavailable)),
+                }
+            }
+            Message::WatcherSessionBindEnv {
+                session_id,
+                domain,
+                deployment,
+                service_id,
+                generation,
+                incarnation_id,
+                digest,
+                nonce,
+                env,
+            } => {
+                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.bind_env.as_ref()) else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // As for type 67: the principal is the kernel's answer, every
+                // other field an intent. The pairs name variables and secret
+                // paths, never values; core decides each under typed policy.
+                let intent = BindingIntent {
+                    uid: peer.uid,
+                    session_id,
+                    domain,
+                    deployment,
+                    service_id,
+                    generation,
+                    incarnation_id,
+                    digest,
+                    nonce,
+                };
+                let pairs: Vec<(String, String)> =
+                    env.into_iter().map(|b| (b.name, b.path)).collect();
+                let (rt, w) = (Arc::clone(rt), Arc::clone(w));
+                match tokio::task::spawn_blocking(move || w(&rt, &intent, &pairs)).await {
+                    Ok(Ok(receipt)) => {
+                        if let Some(h) = &bind_hook {
+                            h(BoundSession {
+                                owner_uid: peer.uid,
+                                service_id: receipt.body.service_id,
+                                session_id,
+                                incarnation_id: receipt.body.incarnation_id,
+                            });
+                        }
+                        Ok(Message::ControlOk)
                     }
                     Ok(Err(f)) => Err(DaemonOutcomeError::Bind(f)),
                     Err(_) => Err(DaemonOutcomeError::Bind(BindFault::SourceUnavailable)),
@@ -1016,6 +1101,7 @@ async fn serve_connection(
             }
             Message::Pong(_)
             | Message::ActivationReceipt(_)
+            | Message::ActivationReceiptEnv(_)
             | Message::KeyInfo { .. }
             | Message::Signature(_)
             | Message::PolicyApplied { .. }
