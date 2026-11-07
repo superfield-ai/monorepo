@@ -20,9 +20,7 @@ tokio = { version = "1", features = ["rt"] }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 # Tests only: the default credential mode connects through the real CCSD Postgres broker, with core in the test
-# process (tests/ccsd_broker.rs). The library talks to the broker's socket and links no ccsd crate. `zeroize`,
-# `getrandom` and `libc` are the types and calls that test setup needs, the versions ccsd-core pins.
-ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
-zeroize = "1.9.0"
+# process (tests/ccsd_broker.rs), from melt-test's shared helper behind its test-only `ccsd-broker` feature. The
+# library talks to the broker's socket and links no ccsd crate. `getrandom` makes the opt-in role's random password.
+melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker"] }
 getrandom = "0.4.3"
-libc = "0.2"

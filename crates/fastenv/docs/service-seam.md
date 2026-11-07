@@ -3776,6 +3776,15 @@ the message in `ccsd/crates/protocol/src/lib.rs`. The client is CCSD's (`ccsd/cr
   record is `no-prepared-record`. A receipt that names another incarnation is taken and then refused at
   `activate` as `wrong-incarnation`, and the job stays held.
 - fastenv links `ccsd-protocol` and no other ccsd crate (`scripts/product-deps.toml`).
+- Since 7 November 2026 (feature `ccsd-env-release-wire-message`) the `receipt` hex may instead carry type 71,
+  `ActivationReceiptEnv`: the receipt, the incarnation id and nonce the variables are for, and `[name, value]`
+  pairs CCSD released under the lower-security environment opt-in (ccsd ADR 0012). It is handed over exactly as
+  `Server::present_receipt_with_env` does, with its refusals (`release-env-wrong-incarnation`,
+  `release-env-unsupported`, `release-env-empty`), and a name the loader owns is `release-env-bad-name`. The
+  decoded payload is wiped once decoded. The reply adds `release_env_names`, the names only, never a value.
+  `decode_receipt` refuses type 71 as `receipt-wrong-message`, so no path drops the variables silently. CCSD's
+  daemon sends it for a `WatcherSessionBindEnv` (type 72). Evidence: `ccsd/crates/core/tests/env_release_wire.rs`
+  and the `attest_wire.rs` unit tests.
 
 Evidence, advisory, development host: `ccsd/crates/core/src/fastenv_source_tests.rs` runs a real server in
 process with the fixture cgroup host, a forked job behind the real barrier and CCSD's own `ReceiptSigner` key

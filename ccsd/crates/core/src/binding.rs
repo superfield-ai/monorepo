@@ -145,11 +145,16 @@ pub enum BindFault {
     IncompleteIdentity,
     /// Core refused the bind.
     Runtime(Refusal),
+    /// fastenv refused the type 71 environment release the daemon presented
+    /// for a `WatcherSessionBindEnv`, with fastenv's reason (for example
+    /// `release-env-unsupported`). The session is bound, nothing is held for
+    /// the incarnation, and it cannot activate with the variables.
+    PresentRefused(String),
 }
 
 impl BindFault {
     /// The refusal code a `RuntimeRefused` reply carries. Core's own refusal
-    /// keeps its code. The watcher's faults take 100 to 106, above every code
+    /// keeps its code. The watcher's faults take 100 to 107, above every code
     /// [`Refusal::code`] uses.
     pub fn code(&self) -> u16 {
         match self {
@@ -160,6 +165,7 @@ impl BindFault {
             Self::StaleObservation => 104,
             Self::Mismatch => 105,
             Self::IncompleteIdentity => 106,
+            Self::PresentRefused(_) => 107,
             Self::Runtime(r) => r.code(),
         }
     }

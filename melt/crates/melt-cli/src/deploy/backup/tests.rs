@@ -360,8 +360,10 @@ fn the_backup_job_type_is_the_one_the_queue_names() {
 
 #[test]
 fn keep_backups_defaults_to_seven_and_is_bounded() {
+    // Through the admin role's brokers: a snapshot of a password_secret health check is refused by name (feature
+    // `melt-snapshot-password-secret-refused-and-grant-run`).
     let text = |extra: &str| {
-        format!("release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin{extra}}}\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    network: host\n    secrets: {{pg_pw: /srv/pg_pw}}\n    health: {{kind: pg, port: 5432, user: app_admin, database: app, password_secret: pg_pw}}\n")
+        format!("release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin, brokers: {{maintenance: {{endpoint: /srv/ccsd/m, socket: 11}}, staging: {{endpoint: /srv/ccsd/s, socket: 12}}, scratch: {{endpoint: /srv/ccsd/v, socket: 13}}}}{extra}}}\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    network: host\n    health: {{kind: pg, port: 5432, user: app_admin, database: app, broker: {{endpoint: /srv/ccsd/h, socket: 10}}}}\n")
     };
     let s = Spec::parse(&text("")).unwrap();
     assert_eq!(s.snapshot.unwrap().keep_backups, 7);
