@@ -26,11 +26,16 @@ rules:
     name: passkey-webauthn-fido2
     type: implementation
     description: >
-      Passkey-first authentication via WebAuthn (FIDO2). Server stores the
-      public key and credential ID only; no password hash exists.
+      Optional passkey authentication via WebAuthn (FIDO2), alongside the
+      primary password credential (AUTH-P-001, owner decision of 7 November
+      2026). For a passkey the server stores the public key and credential ID
+      only. A password is stored only as an Argon2id hash with a per-user salt
+      and verified in constant time; it is never stored, logged, or returned
+      in plaintext. A signed-in subject registers a passkey on its own subject
+      only.
     links:
       - {target: 91782768755f, rel: implements}  # AUTH-D-001 passkey-authentication
-      - {target: 24cd299b632f, rel: implements}  # AUTH-P-001 passkey-first-password-never
+      - {target: 24cd299b632f, rel: implements}  # AUTH-P-001 password-primary-passkey-optional
     deprecated: false
 
   - number: IMPL-AUTH-003

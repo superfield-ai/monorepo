@@ -134,6 +134,28 @@ Tests: `crates/melt-auth/tests/enrollment.rs` covers the accept path through sig
 
 Defeat runs, 4 November 2026: with the step that marks the grant used removed, `a_reused_grant_is_refused` fails because the second enrollment succeeds. With the subject check removed, `a_grant_for_another_subject_is_refused` fails because alice enrolls with bob's grant.
 
+## Password sign-in
+
+Owner decision, 7 November 2026, in the owner's words: "Yes, replace passkeys-first: passwords become the primary credential for every Melt app, and passkeys become optional." Blueprint AUTH-P-001 records it, and `docs/decisions.md` has the entry. `melt_auth::password` holds the store. An app writes the routes over these calls:
+
+1. At startup the app calls `Passwords::bootstrap_admin(subject, ccsd, path)`. The first time, CCSD releases the static secret `path` to the app's UID over its socket (`CcsdClient::secret_release`, ccsd ADR 0012), and the administrator is stored with that password flagged must-rotate. Later calls ask CCSD nothing. The call takes a `CcsdClient`, so the password cannot come from a file, an argument, or the environment.
+2. The administrator signs in with `Passwords::sign_in` and gets a restricted session. It rotates with `Passwords::rotate`, which revokes the restricted session and returns a full one.
+3. The administrator's route calls `Passwords::create_user(admin_claims, subject, one_time)`. `password::generate_one_time` makes a 24-character random one-time password. Only a full session of an administrator who has rotated may create a subject. Nothing else creates one: there is no self sign-up.
+4. The person signs in with the one-time password and gets a restricted session: the same `__Host-` cookie, carrying the `melt:must-rotate` scope. `Sessions::authenticate`, which `session_auth` runs on every ordinary route, refuses it with 401. The rotate and passkey routes check the cookie with `Sessions::authenticate_for(token, RestrictedAction::RotatePassword)` or `RegisterPasskey`, so they sit in `session_auth`'s public list.
+5. The person may register a passkey on their own subject with `Passkeys::begin_own_registration(claims, subject)` and `finish_own_registration`. Any subject but `claims.sub` is refused (`Refusal::NotOwnSubject`) and audited.
+6. The person rotates, and the next sign-in is a full session.
+
+Rules:
+
+- **Stored as a hash.** `password_credentials.phc` is an Argon2id PHC string at no less than the OWASP minimum (19 MiB, 2 passes), with a random 16-byte salt per user. A `CHECK` refuses any other value. A hash below the floor never verifies. The compare is the bought crate's, in constant time, and an unknown subject is checked against a dummy hash of the same cost.
+- **Never in plaintext.** A password is taken only inside `Redacted`. No audit row, error text, or `Debug` output holds it.
+- **One limiter, one hook.** `Passwords` and `Passkeys` take an `Arc<LoginGuard>`, so both sign-in paths and rotation count against one limit per address and per account. Every session goes through `Sessions`, whose pre-issue hook (`Sessions::with_pre_issue`) runs before any session, full or restricted, is issued. An app answers `PreIssue::Refuse` for a disabled account.
+- **Configuration.** `PasswordPolicy` holds the minimum length (15 by default, never below 8), the maximum (256 by default, never above 1024), an optional breach list the app supplies, and the Argon2id cost. A password equal to the subject is refused. `Passwords::new` refuses a policy below the floors.
+
+Testing: `melt_test::password` makes random passwords and request bodies, and `scan` and `assert_absent` look for a password's plaintext, hex, and base64 forms in a store dump, a log, or an error. Tests: `crates/melt-auth/tests/password.rs` runs the whole flow against real Postgres and a real CCSD core behind its daemon socket, the refusals, the shared limiter, the pre-issue hook on the password, passkey, and rotation paths, and the no-plaintext scan of the store, the audit log, and every error. Defeat runs: a restricted session reaching an ordinary route is refused (`defeat_run_a_restricted_session_reaching_any_other_route_is_refused`), registering a passkey on another subject is refused (`defeat_run_registering_a_passkey_on_another_subject_is_refused`), and a plaintext stored beside the hash fails the scan (`defeat_run_a_stored_plaintext_password_fails_the_scan`). On 7 November 2026, with the restricted-scope refusal removed from `Sessions::authenticate`, the first fails because the restricted session authenticates. With the subject check removed from `Passkeys::begin_own_registration`, the second fails because alice starts a registration on bob.
+
+Not built: HTTP routes for the password path in melt-http, a `melt` command that stores the first administrator's password in CCSD (a CCSD administrator's `SecretStore` does it, as the tests do), and a shared limiter across processes.
+
 ## Features
 
 melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.

@@ -21,6 +21,13 @@ meta:
     password hashes to exfiltrate, and no reset flows that reduce security to the strength of an
     email inbox.
 
+    Amended 7 November 2026 by owner decision, recorded verbatim in AUTH-P-001: "Yes, replace
+    passkeys-first: passwords become the primary credential for every Melt app, and passkeys become
+    optional." The paragraph above states the original passkey-first position. Where it differs from
+    AUTH-P-001, AUTH-P-001 wins: a password, issued by an administrator and rotated at first sign-in,
+    is the primary credential, and a passkey is an optional credential a person adds to their own
+    account.
+
     Agents — AI systems that act on behalf of the platform — are first-class participants in the
     authorization model, but they are not peers of human users. An agent receives scoped,
     short-lived credentials that grant access only to the specific resources its task requires. No
@@ -56,7 +63,7 @@ rules:
       Phished or stolen user credentials compromise user sessions, personal data,
       and account integrity.
     links:
-      - {target: 24cd299b632f, rel: depends_on}  # AUTH-P-001 passkey-first-password-never
+      - {target: 24cd299b632f, rel: depends_on}  # AUTH-P-001 password-primary-passkey-optional
     deprecated: false
 
   - number: AUTH-T-002
@@ -114,7 +121,8 @@ rules:
       Credential stuffing or brute-force attacks against login endpoints threaten
       account availability and integrity.
     links:
-      - {target: 24cd299b632f, rel: depends_on}  # AUTH-P-001 passkey-first-password-never
+      - {target: 24cd299b632f, rel: depends_on}  # AUTH-P-001 password-primary-passkey-optional
+      - {target: b38917607d24, rel: depends_on}  # AUTH-P-005 auth-policy-enforced-through-deterministic-gates
     deprecated: false
 
   - number: AUTH-T-007
@@ -165,13 +173,23 @@ rules:
 
   - number: AUTH-P-001
     hash: 24cd299b632f
-    name: passkey-first-password-never
+    name: password-primary-passkey-optional
     type: principle
     description: >
-      The system uses passkey-based authentication (FIDO2 WebAuthn) as the sole
-      primary credential mechanism. Passwords are never offered. The private key
-      never leaves the user's device, eliminating server-side credential theft,
-      phishing, credential stuffing, and reuse attacks at the protocol level.
+      Owner decision, 7 November 2026, verbatim: "Yes, replace passkeys-first:
+      passwords become the primary credential for every Melt app, and passkeys
+      become optional." A password is the primary credential. A passkey (FIDO2
+      WebAuthn) is optional, and a signed-in subject registers one on its own
+      subject only. There is no self sign-up: an administrator creates each
+      subject with a one-time password that must be rotated at first sign-in,
+      and until then the subject's session can only rotate the password and
+      register a passkey. The first administrator's first password comes from
+      the credential manager, never from a file, an argument, or an environment
+      variable. A password is stored only as an Argon2id hash with a per-user
+      salt, verified in constant time, and never stored, logged, or returned in
+      plaintext. Every sign-in path is rate limited and passes the
+      application's pre-issue check before a session is issued. This supersedes
+      the earlier rule that passwords are never offered (AUTH-D-010).
     links: []
     deprecated: false
 
@@ -281,7 +299,8 @@ rules:
     name: passkey-authentication
     type: design_pattern
     description: >
-      Use WebAuthn for all user authentication. During registration the device
+      Use WebAuthn for passkey authentication, an optional credential alongside
+      the primary password (AUTH-P-001, AUTH-D-010). During registration the device
       generates an asymmetric key pair; the private key stays on-device. During
       login the server issues a random challenge, the device signs it, and the
       server verifies against the stored public key. No shared secret crosses the
@@ -562,6 +581,47 @@ rules:
     links:
       - rel: mitigates
         target: 6db7c60cbba6
+    deprecated: false
+
+  - number: AUTH-D-010
+    hash: 393d1bf8a207
+    name: admin-issued-password-credential
+    type: design_pattern
+    description: >
+      A password is the primary credential (AUTH-P-001). An administrator creates
+      each subject with a one-time password flagged must-rotate; there is no self
+      sign-up. The first administrator's first password is released by the
+      credential manager. Passwords are stored as Argon2id hashes with a per-user
+      random salt and verified in constant time. A must-rotate password yields a
+      restricted session that can only rotate the password or register a passkey
+      on its own subject. Every sign-in path is rate limited and runs the
+      application's pre-issue check.
+    problem: |
+      Passwords can be phished, guessed, stuffed from other breaches, or exfiltrated as hashes from
+      the server. Self sign-up lets anyone create an account. A password an administrator chose, or
+      one set from a file, stays known to someone other than its owner.
+    solution: |
+      Store only an Argon2id hash (memory-hard, at least the OWASP minimum cost) with a random salt
+      per user, in the algorithm's standard string form, and verify with a constant-time compare.
+      The plaintext is never stored, logged, audited, or returned in an error. An administrator
+      creates a subject with a one-time password and the must-rotate flag. Signing in with it
+      issues a restricted session that every other route refuses: it can only rotate the password
+      or register a passkey for the same subject. After rotation a full session is issued. The
+      first administrator is created at bootstrap from a password the credential manager releases
+      over its socket, and must rotate it too. Sign-in, rotation and passkey assertion share one
+      rate limiter with progressive delay (AUTH-C-014), and every session issue runs the
+      application's pre-issue check, such as whether the account is enabled. A passkey stays
+      available as an optional, phishing-resistant credential (AUTH-D-001).
+    tradeoffs: |
+      A password path can be phished, and a guessed password works from anywhere. Argon2id raises
+      the cost of an offline guess against a stolen hash but does not remove it. Administrators
+      handing out one-time passwords become a delivery channel to protect. Subjects who register a
+      passkey are protected against phishing on that path only.
+    links:
+      - rel: mitigates
+        target: 8122afb85345
+      - rel: mitigates
+        target: 51b316e8cf7f
     deprecated: false
 
   # ── Architectures ────────────────────────────────────────────────────────────
@@ -1118,13 +1178,14 @@ rules:
     name: password-default-passkey-optional
     type: antipattern
     description: >
-      Offering passwords alongside passkeys means the system's security is bounded
-      by the password path. Attackers target the weakest credential type. If
-      passwords exist, phishing works. Passkey-first means passkey-only.
+      DEPRECATED. Superseded by the owner decision of 7 November 2026 recorded in
+      AUTH-P-001: a password is the primary credential and a passkey is optional
+      (AUTH-D-010). The antipattern held that offering passwords alongside
+      passkeys bounds security by the password path.
     links:
       - rel: contradicts
         target: 24cd299b632f
-    deprecated: false
+    deprecated: true
 
   - number: AUTH-X-002
     hash: 1b840588d7ed

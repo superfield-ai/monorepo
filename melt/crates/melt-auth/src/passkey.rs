@@ -22,10 +22,17 @@
 //! accepted, because synced passkeys always send zero (`SignatureCounterEnforcement::Fail`).
 //!
 //! Who may start a registration is the caller's decision: a signed-in session adding a passkey uses
-//! [`Passkeys::begin_registration`] and [`Passkeys::finish_registration`]. A provisioned user with no session
+//! [`Passkeys::begin_own_registration`] and [`Passkeys::finish_own_registration`], which take the session's claims
+//! and refuse any subject but the session's own (AUTH-P-001 as amended 7 November 2026). A restricted session from a
+//! must-rotate password sign-in may do this too: its route checks it with
+//! [`crate::session::Sessions::authenticate_for`] and [`crate::session::RestrictedAction::RegisterPasskey`].
+//! [`Passkeys::begin_registration`] and [`Passkeys::finish_registration`] take a bare subject, for a caller that has
+//! already bound it to the request's own session. A provisioned user with no session
 //! and no passkey enrolls through a first-enrollment grant instead ([`Passkeys::begin_enrollment`] and
 //! [`Passkeys::finish_enrollment`]). A successful assertion returns the subject, and the caller issues the
-//! session cookie through [`crate::session::Sessions::issue`], the same path every login takes.
+//! session cookie through [`crate::session::Sessions::issue`], the same path every login takes, so the app's
+//! pre-issue hook runs on it too. The [`LoginGuard`] may be shared with [`crate::password::Passwords`] (pass the
+//! same `Arc`), so password and passkey sign-in count against one limit per address and per account.
 //!
 //! First-enrollment grants (`melt/docs/design/http.md`, First passkey enrollment):
 //!
@@ -41,6 +48,7 @@
 //!   `allow_existing`.
 
 use crate::ratelimit::{Decision, LoginGuard};
+use crate::token::{Claims, TokenKind};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::{ActorKind, AuditEntry, AuditResult, Redacted};
@@ -168,6 +176,9 @@ pub enum Refusal {
     GrantForAnotherUser,
     /// The subject already holds a passkey, and the grant does not allow another.
     AlreadyEnrolled,
+    /// A signed-in session asked to register a passkey on a subject other than its own, or the claims are not a
+    /// user session's.
+    NotOwnSubject,
 }
 
 #[derive(Debug)]
@@ -357,7 +368,7 @@ struct StoredCredential {
 pub struct Passkeys {
     pool: Pool,
     audit: Arc<AuditLog>,
-    guard: LoginGuard,
+    guard: Arc<LoginGuard>,
     rp_id: RpId,
     origin: String,
     ceremony_secs: u64,
@@ -366,11 +377,12 @@ pub struct Passkeys {
 }
 
 impl Passkeys {
-    /// `pool` connects as the app role to the app database. `audit` writes to the audit database.
+    /// `pool` connects as the app role to the app database. `audit` writes to the audit database. `guard` is a
+    /// [`LoginGuard`], or an `Arc` of one shared with the password path.
     pub fn new(
         pool: Pool,
         audit: Arc<AuditLog>,
-        guard: LoginGuard,
+        guard: impl Into<Arc<LoginGuard>>,
         config: &PasskeyConfig,
     ) -> Result<Passkeys, PasskeyError> {
         let domain = AsciiDomain::try_from(config.rp_id.clone())
@@ -394,7 +406,7 @@ impl Passkeys {
         Ok(Passkeys {
             pool,
             audit,
-            guard,
+            guard: guard.into(),
             rp_id: RpId::Domain(domain),
             origin: origin.to_string(),
             ceremony_secs: MAX_CEREMONY_SECS,
@@ -572,6 +584,48 @@ impl Passkeys {
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
         self.store_ceremony(server.sent_challenge().0, "register", subject, &state)?;
         Ok(json)
+    }
+
+    /// Start registering a passkey on the signed-in subject's own subject. `claims` are the request's session, from
+    /// [`crate::session::Sessions::authenticate`] or, for a restricted session,
+    /// [`crate::session::Sessions::authenticate_for`]. `subject` is the subject the request names. Any subject but
+    /// `claims.sub` is refused with [`Refusal::NotOwnSubject`], and the refusal is audited.
+    pub fn begin_own_registration(
+        &self,
+        claims: &Claims,
+        subject: &str,
+    ) -> Result<String, PasskeyError> {
+        self.own_subject(claims, subject)?;
+        self.begin_registration(subject)
+    }
+
+    /// Finish a registration started by [`Passkeys::begin_own_registration`], with the same own-subject check.
+    pub fn finish_own_registration(
+        &self,
+        claims: &Claims,
+        subject: &str,
+        response: &[u8],
+    ) -> Result<String, PasskeyError> {
+        self.own_subject(claims, subject)?;
+        self.finish_registration(subject, response)
+    }
+
+    fn own_subject(&self, claims: &Claims, subject: &str) -> Result<(), PasskeyError> {
+        if claims.kind == TokenKind::User && claims.sub == subject {
+            return Ok(());
+        }
+        // Nothing was granted, so a lost audit row refuses nothing more.
+        let _ = self.audit.record(&AuditEntry {
+            action: "passkey.register".into(),
+            actor_id: claims.sub.clone(),
+            actor_kind: ActorKind::User,
+            resource_type: "passkey".into(),
+            resource_id: subject.into(),
+            result: AuditResult::Denied,
+            justification: Some(describe(&refused(Refusal::NotOwnSubject))),
+            on_behalf_of: None,
+        });
+        Err(refused(Refusal::NotOwnSubject))
     }
 
     /// Finish a registration with the browser's `RegistrationResponseJSON`. Returns the new credential id,

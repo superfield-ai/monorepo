@@ -12,12 +12,47 @@
 //! switched off here, so a logout takes effect on the very next request on every process. If the revocation
 //! store cannot be reached the request is denied, never allowed (AUTH-D-009). [`Sessions::revoke`] records a
 //! logout, and [`Sessions::clear_cookie_header`] tells the browser to drop the cookie.
+//!
+//! Every sign-in path issues through this type, so two checks hold on all of them (AUTH-P-001 as amended
+//! 7 November 2026, AUTH-D-010):
+//!
+//! - The pre-issue hook ([`Sessions::with_pre_issue`]) runs before any session is issued, full or restricted.
+//!   An app answers [`PreIssue::Refuse`] for a disabled account, and nothing is issued.
+//! - A restricted session ([`Sessions::issue_restricted`]) carries [`RESTRICTED_SCOPE`]. A must-rotate password
+//!   sign-in gets one. [`Sessions::authenticate`], the check every ordinary route runs, refuses it. Only
+//!   [`Sessions::authenticate_for`] with a [`RestrictedAction`] accepts it: rotating the password and registering
+//!   a passkey on the session's own subject. No caller can put the scope on a full session.
 
 use crate::authenticator::{AuthError, Authenticator, RevocationStore};
 use crate::token::{Claims, IssueRequest, Issuer, TokenError, TokenKind, Verifier};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The scope that marks a restricted session. Only [`Sessions::issue_restricted`] puts it on a token.
+pub const RESTRICTED_SCOPE: &str = "melt:must-rotate";
+
+/// What a restricted session may still do. Nothing else accepts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestrictedAction {
+    /// Rotate the session subject's own password (`crate::password::Passwords::rotate`).
+    RotatePassword,
+    /// Register a passkey on the session subject's own subject (`crate::passkey::Passkeys::begin_own_registration`).
+    RegisterPasskey,
+}
+
+/// The app's answer before a session is issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreIssue {
+    Allow,
+    /// Issue nothing, for example because the account is disabled. An app whose own check fails answers this too.
+    Refuse,
+}
+
+/// Whether `claims` are a restricted session's.
+pub fn is_restricted(claims: &Claims) -> bool {
+    claims.scopes.iter().any(|s| s == RESTRICTED_SCOPE)
+}
 
 /// Longest a browser session lives. It is the `User` token cap.
 pub const SESSION_MAX_TTL_SECS: u64 = 3600;
@@ -39,6 +74,8 @@ pub enum SessionError {
     Config(&'static str),
     /// The token could not be issued, for example a malformed scope.
     Issue(TokenError),
+    /// The app's pre-issue hook refused the subject, so no session was issued.
+    Refused,
 }
 
 impl fmt::Display for SessionError {
@@ -46,6 +83,7 @@ impl fmt::Display for SessionError {
         match self {
             SessionError::Config(m) => write!(f, "session configuration: {m}"),
             SessionError::Issue(e) => write!(f, "session token: {e}"),
+            SessionError::Refused => f.write_str("sign-in refused"),
         }
     }
 }
@@ -53,6 +91,7 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+type Hook = Arc<dyn Fn(&str) -> PreIssue + Send + Sync>;
 
 fn system_clock() -> u64 {
     std::time::SystemTime::now()
@@ -96,6 +135,7 @@ pub struct Sessions {
     ttl_secs: u64,
     cookie_name: String,
     clock: Clock,
+    pre_issue: Hook,
 }
 
 impl Sessions {
@@ -119,7 +159,18 @@ impl Sessions {
             ttl_secs,
             cookie_name: DEFAULT_COOKIE_NAME.to_string(),
             clock: Arc::new(system_clock),
+            pre_issue: Arc::new(|_| PreIssue::Allow),
         })
+    }
+
+    /// The app's pre-issue hook, such as an account-enabled check. It runs before every session this type issues,
+    /// full or restricted, so it covers every sign-in path: password, passkey, and rotation.
+    pub fn with_pre_issue(
+        mut self,
+        hook: impl Fn(&str) -> PreIssue + Send + Sync + 'static,
+    ) -> Sessions {
+        self.pre_issue = Arc::new(hook);
+        self
     }
 
     /// Use another cookie name, such as an app's existing one.
@@ -150,8 +201,27 @@ impl Sessions {
         self.ttl_secs
     }
 
-    /// Issue a session for `sub`, a subject the caller has already verified. The token is `User` class.
+    /// Issue a session for `sub`, a subject the caller has already verified. The token is `User` class. The
+    /// pre-issue hook runs first. [`RESTRICTED_SCOPE`] is refused here: only [`Sessions::issue_restricted`] sets it.
     pub fn issue(&self, sub: &str, scopes: &[&str]) -> Result<Session, SessionError> {
+        if scopes.contains(&RESTRICTED_SCOPE) {
+            return Err(SessionError::Config(
+                "the restricted scope is issued only by issue_restricted",
+            ));
+        }
+        self.issue_checked(sub, scopes)
+    }
+
+    /// Issue a restricted session for `sub`: a must-rotate password sign-in. Only
+    /// [`Sessions::authenticate_for`] accepts it. The pre-issue hook runs first.
+    pub fn issue_restricted(&self, sub: &str) -> Result<Session, SessionError> {
+        self.issue_checked(sub, &[RESTRICTED_SCOPE])
+    }
+
+    fn issue_checked(&self, sub: &str, scopes: &[&str]) -> Result<Session, SessionError> {
+        if (self.pre_issue)(sub) != PreIssue::Allow {
+            return Err(SessionError::Refused);
+        }
         let req =
             IssueRequest::new(TokenKind::User, sub, self.ttl_secs, (self.clock)()).scopes(scopes);
         let (token, claims) = self.issuer.issue(&req).map_err(SessionError::Issue)?;
@@ -166,7 +236,32 @@ impl Sessions {
     /// Check a cookie's token: signature, expiry, class, and revocation, every time. Only a `User` token is a
     /// session. Every refusal but a store outage is `Unauthenticated`, `Expired`, or `Revoked`; callers answer
     /// 401 to all three alike.
+    ///
+    /// A restricted session is refused here, like a forged one: every ordinary route refuses it.
     pub fn authenticate(&self, token: &str) -> Result<Claims, AuthError> {
+        let claims = self.authenticate_any(token)?;
+        if is_restricted(&claims) {
+            return Err(AuthError::Unauthenticated);
+        }
+        Ok(claims)
+    }
+
+    /// As [`Sessions::authenticate`], for a route that does `action`. It accepts a full session, and also a
+    /// restricted one, because rotating the password and registering a passkey are what a restricted session is for.
+    /// The route must act on `claims.sub` only.
+    pub fn authenticate_for(
+        &self,
+        token: &str,
+        action: RestrictedAction,
+    ) -> Result<Claims, AuthError> {
+        match action {
+            RestrictedAction::RotatePassword | RestrictedAction::RegisterPasskey => {
+                self.authenticate_any(token)
+            }
+        }
+    }
+
+    fn authenticate_any(&self, token: &str) -> Result<Claims, AuthError> {
         let claims = self.authenticator.authenticate_claims(token)?;
         if claims.kind != TokenKind::User {
             return Err(AuthError::Unauthenticated);

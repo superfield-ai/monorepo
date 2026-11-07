@@ -1,0 +1,869 @@
+//! Passwords, the primary credential. Blueprint: AUTH-P-001 (as amended 7 November 2026), AUTH-D-010,
+//! IMPL-AUTH-RS-033, AUTH-C-014.
+//!
+//! Owner decision, 7 November 2026, verbatim: "Yes, replace passkeys-first: passwords become the primary credential
+//! for every Melt app, and passkeys become optional." The flow (`docs/decisions.md`, 2026-11-07):
+//!
+//! - At startup the system has one administrator. [`Passwords::bootstrap_admin`] creates it once, with a first
+//!   password CCSD releases over its socket (ccsd ADR 0012). The password never comes from a file, an argument, or an
+//!   environment variable: the call takes a [`CcsdClient`] and nothing else that could carry it.
+//! - The administrator creates each subject with a one-time password ([`Passwords::create_user`]). Nothing else
+//!   creates a subject: there is no self sign-up.
+//! - Every created password, the administrator's first one included, is flagged must-rotate. Signing in with it
+//!   ([`Passwords::sign_in`]) issues a restricted session ([`Sessions::issue_restricted`]) that every ordinary route
+//!   refuses. It can only rotate the password ([`Passwords::rotate`]) and register a passkey on its own subject
+//!   ([`crate::passkey::Passkeys::begin_own_registration`]). Rotation ends the restricted session and issues a full one.
+//!
+//! Storage. Hashing is bought (`docs/deps.md`, `argon2`, steps 4 and 5 of "Buy versus build"): Argon2id, at no less
+//! than the OWASP minimum ([`KdfParams::FLOOR`]), a random 16-byte salt per user, kept as the PHC string in
+//! `password_credentials.phc`. Verification goes through the crate's `verify_password`, whose compare is constant
+//! time. A stored hash below the floor never verifies. An unknown subject is checked against a dummy hash of the same
+//! cost, so it takes as long as a wrong password.
+//!
+//! The plaintext is taken only inside [`Redacted`], whose `Debug` and `Display` never show it. It is never stored,
+//! never written to an audit row, and never put in an error: every error's text is fixed or names a rule, a subject,
+//! or an address.
+//!
+//! Every sign-in path is rate limited by the [`LoginGuard`] (share one `Arc` with [`crate::passkey::Passkeys`]) and
+//! issues through [`Sessions`], so the app's pre-issue hook ([`Sessions::with_pre_issue`]) runs on all of them.
+//! Every outcome writes an audit row. A success that cannot be audited is refused.
+
+use crate::ratelimit::{Decision, LoginGuard};
+use crate::recovery::KdfParams;
+use crate::session::{is_restricted, Session, SessionError, Sessions};
+use crate::token::{Claims, TokenKind};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use melt_core::{ActorKind, AuditEntry, AuditResult, Redacted};
+use melt_cred::ccsd::{CcsdClient, CcsdError};
+use melt_data::audit::{AuditError, AuditLog};
+use melt_pg::{Connection, PgError, Pool};
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Layer-two DDL for passwords. Include it in the application's master seed.
+pub const PASSWORD_DDL: &[&str] = &[
+    // `phc` is the Argon2id PHC string: algorithm, cost, the per-user salt, and the hash. Never the password.
+    // `bootstrap` marks the one administrator `bootstrap_admin` created; the partial index allows only one.
+    "CREATE TABLE IF NOT EXISTS password_credentials (
+        subject      TEXT PRIMARY KEY,
+        phc          TEXT NOT NULL CHECK (phc LIKE '$argon2id$%'),
+        must_rotate  BOOLEAN NOT NULL,
+        admin        BOOLEAN NOT NULL,
+        bootstrap    BOOLEAN NOT NULL DEFAULT FALSE,
+        created_by   TEXT NOT NULL,
+        created_at   BIGINT NOT NULL,
+        rotated_at   BIGINT
+    )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS password_credentials_one_bootstrap
+        ON password_credentials (bootstrap) WHERE bootstrap",
+];
+
+pub fn apply(admin: &mut Connection) -> Result<(), PgError> {
+    for sql in PASSWORD_DDL {
+        admin.batch_execute(sql)?;
+    }
+    Ok(())
+}
+
+/// The lowest minimum length a policy may set. NIST SP 800-63B's absolute minimum.
+pub const MIN_LENGTH_FLOOR: usize = 8;
+/// The default minimum length. NIST SP 800-63B rev. 4 asks for 15 when the password is the only factor, as here.
+pub const DEFAULT_MIN_LENGTH: usize = 15;
+/// The highest maximum length a policy may set. It bounds the work one request can ask of the hash.
+pub const MAX_LENGTH_CEILING: usize = 1024;
+/// The default maximum length, in characters.
+pub const DEFAULT_MAX_LENGTH: usize = 256;
+/// Longest subject accepted, in bytes.
+pub const MAX_SUBJECT_LEN: usize = 256;
+
+/// Password rules. Configuration: an app sets them once and [`Passwords::new`] checks them.
+#[derive(Clone)]
+pub struct PasswordPolicy {
+    /// Fewest characters (Unicode scalar values). At least [`MIN_LENGTH_FLOOR`].
+    pub min_length: usize,
+    /// Most characters. At most [`MAX_LENGTH_CEILING`].
+    pub max_length: usize,
+    /// Known-breached passwords, lowercase. A password whose lowercase form is in the set is refused. `None` turns
+    /// the check off. The app supplies the list.
+    pub breached: Option<Arc<HashSet<String>>>,
+    /// Argon2id cost for new hashes. At least [`KdfParams::FLOOR`].
+    pub cost: KdfParams,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        PasswordPolicy {
+            min_length: DEFAULT_MIN_LENGTH,
+            max_length: DEFAULT_MAX_LENGTH,
+            breached: None,
+            cost: KdfParams::DEFAULT,
+        }
+    }
+}
+
+impl fmt::Debug for PasswordPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordPolicy")
+            .field("min_length", &self.min_length)
+            .field("max_length", &self.max_length)
+            .field("breached", &self.breached.as_ref().map(|b| b.len()))
+            .field("cost", &self.cost)
+            .finish()
+    }
+}
+
+fn cost_ok(memory_kib: u32, passes: u32, lanes: u32) -> bool {
+    memory_kib >= KdfParams::FLOOR.memory_kib
+        && passes >= KdfParams::FLOOR.passes
+        && lanes >= 1
+        && memory_kib <= 1 << 21
+        && passes <= 16
+        && lanes <= 16
+}
+
+impl PasswordPolicy {
+    /// Refuse a policy below the floors.
+    pub fn validate(&self) -> Result<(), PasswordError> {
+        if self.min_length < MIN_LENGTH_FLOOR {
+            return Err(PasswordError::Config(
+                "the minimum password length is below 8",
+            ));
+        }
+        if self.max_length > MAX_LENGTH_CEILING || self.max_length < self.min_length {
+            return Err(PasswordError::Config(
+                "the maximum password length must be at least the minimum and at most 1024",
+            ));
+        }
+        if !cost_ok(self.cost.memory_kib, self.cost.passes, self.cost.lanes) {
+            return Err(PasswordError::Config(
+                "the Argon2id cost is below the OWASP minimum or out of range",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a new password for `subject` against the rules.
+    pub fn check(&self, subject: &str, password: &str) -> Result<(), Weakness> {
+        let length = password.chars().count();
+        if length < self.min_length {
+            return Err(Weakness::TooShort {
+                min: self.min_length,
+            });
+        }
+        if length > self.max_length {
+            return Err(Weakness::TooLong {
+                max: self.max_length,
+            });
+        }
+        let lower = password.to_lowercase();
+        if lower == subject.to_lowercase() {
+            return Err(Weakness::SameAsSubject);
+        }
+        if let Some(list) = &self.breached {
+            if list.contains(&lower) {
+                return Err(Weakness::Breached);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why a new password breaks the rules. The text names the rule, never the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Weakness {
+    TooShort {
+        min: usize,
+    },
+    TooLong {
+        max: usize,
+    },
+    /// The password is on the configured breach list.
+    Breached,
+    /// The password is the subject's own name.
+    SameAsSubject,
+    /// The new password is the current one.
+    Unchanged,
+}
+
+impl fmt::Display for Weakness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Weakness::TooShort { min } => {
+                write!(f, "the password must have at least {min} characters")
+            }
+            Weakness::TooLong { max } => {
+                write!(f, "the password must have at most {max} characters")
+            }
+            Weakness::Breached => f.write_str("the password is on a list of breached passwords"),
+            Weakness::SameAsSubject => f.write_str("the password must not be the account name"),
+            Weakness::Unchanged => f.write_str("the new password must differ from the current one"),
+        }
+    }
+}
+
+/// Why a password action was refused. The server logs and audits it. A client sees only "unauthorized".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// No password credential for this subject.
+    UnknownSubject,
+    /// The password does not match.
+    WrongPassword,
+    /// The actor is not a signed-in administrator with a full session and a rotated password.
+    NotAdmin,
+    /// The subject exists already.
+    SubjectExists,
+    /// The subject name is empty, too long, or holds control characters or edge spaces.
+    BadSubject,
+    /// The claims are not a user session's.
+    NotAUserSession,
+    /// Another rotation of this password won.
+    RotationRace,
+}
+
+#[derive(Debug)]
+pub enum PasswordError {
+    /// Callers answer 401 and never say why.
+    Refused(Refusal),
+    RateLimited(Duration),
+    /// A new password breaks the rules. Safe to show the person setting it.
+    Weak(Weakness),
+    /// The session could not be issued; [`SessionError::Refused`] is the app's pre-issue hook refusing.
+    Session(SessionError),
+    /// The password was rotated, and the old session could not be revoked.
+    Revoke(crate::authenticator::AuthError),
+    /// The configuration is invalid.
+    Config(&'static str),
+    /// CCSD did not release the first administrator's password. Its text never holds a secret.
+    Ccsd(CcsdError),
+    /// The audit entry for a success could not be written, so nothing was granted.
+    AuditUnavailable(AuditError),
+    /// The store could not be reached. Nothing was granted.
+    Store(PgError),
+    Internal(&'static str),
+}
+
+impl fmt::Display for PasswordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // What a client may see. The variant, not this text, tells the server how to log it.
+        match self {
+            PasswordError::Refused(_) => f.write_str("unauthorized"),
+            PasswordError::RateLimited(d) => {
+                write!(f, "too many attempts, retry in {} s", d.as_secs() + 1)
+            }
+            PasswordError::Weak(w) => write!(f, "{w}"),
+            PasswordError::Session(SessionError::Refused) => f.write_str("sign-in refused"),
+            PasswordError::Config(m) => write!(f, "password configuration: {m}"),
+            PasswordError::Session(_)
+            | PasswordError::Revoke(_)
+            | PasswordError::Ccsd(_)
+            | PasswordError::AuditUnavailable(_)
+            | PasswordError::Store(_)
+            | PasswordError::Internal(_) => f.write_str("authentication unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for PasswordError {}
+
+impl From<PgError> for PasswordError {
+    fn from(e: PgError) -> Self {
+        PasswordError::Store(e)
+    }
+}
+
+/// One line for the audit justification and the log. Never sent to a client, and never holds a password.
+fn describe(e: &PasswordError) -> String {
+    match e {
+        PasswordError::Refused(r) => format!("refused: {r:?}"),
+        PasswordError::RateLimited(_) => "rate limited".into(),
+        PasswordError::Weak(w) => format!("weak: {w:?}"),
+        PasswordError::Session(SessionError::Refused) => "pre-issue check refused".into(),
+        PasswordError::Session(_) => "session not issued".into(),
+        PasswordError::Revoke(_) => "old session not revoked".into(),
+        PasswordError::Config(m) => format!("configuration: {m}"),
+        PasswordError::Ccsd(e) => format!("ccsd: {e}"),
+        PasswordError::AuditUnavailable(_) => "audit unavailable".into(),
+        PasswordError::Store(_) => "store unavailable".into(),
+        PasswordError::Internal(m) => format!("internal: {m}"),
+    }
+}
+
+fn refused(r: Refusal) -> PasswordError {
+    PasswordError::Refused(r)
+}
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn valid_subject(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.len() <= MAX_SUBJECT_LEN
+        && subject.trim() == subject
+        && !subject.chars().any(char::is_control)
+}
+
+/// A random one-time password for an administrator to hand out: 144 random bits, 24 base64url characters.
+pub fn generate_one_time() -> Result<Redacted<String>, PasswordError> {
+    let mut raw = zeroize::Zeroizing::new([0u8; 18]);
+    getrandom::fill(&mut raw[..]).map_err(|_| PasswordError::Internal("no randomness"))?;
+    Ok(Redacted::new(URL_SAFE_NO_PAD.encode(&raw[..])))
+}
+
+/// Whether `phc` is a well-formed Argon2id hash at or above the cost floor, and `password` matches it. The compare
+/// is the bought crate's, in constant time.
+fn verify(phc: &str, password: &[u8]) -> bool {
+    let Ok(parsed) = PasswordHash::new(phc) else {
+        return false;
+    };
+    if parsed.algorithm != argon2::ARGON2ID_IDENT {
+        return false;
+    }
+    let Ok(params) = Params::try_from(&parsed) else {
+        return false;
+    };
+    if !cost_ok(params.m_cost(), params.t_cost(), params.p_cost()) {
+        return false;
+    }
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .verify_password(password, &parsed)
+        .is_ok()
+}
+
+fn hash(cost: KdfParams, password: &[u8]) -> Result<String, PasswordError> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|_| PasswordError::Internal("no randomness"))?;
+    let salt =
+        SaltString::encode_b64(&salt).map_err(|_| PasswordError::Internal("salt encoding"))?;
+    let params = Params::new(cost.memory_kib, cost.passes, cost.lanes, None)
+        .map_err(|_| PasswordError::Config("the Argon2id cost is out of range"))?;
+    let out = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password(password, &salt)
+        .map_err(|_| PasswordError::Internal("hashing failed"))?;
+    Ok(out.to_string())
+}
+
+/// A stored credential.
+struct Stored {
+    phc: String,
+    must_rotate: bool,
+    admin: bool,
+}
+
+/// What [`Passwords::bootstrap_admin`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bootstrap {
+    /// The first administrator was created, with a must-rotate password from CCSD.
+    Created,
+    /// A bootstrap administrator exists already. CCSD was not asked.
+    AlreadyDone,
+}
+
+/// A successful password sign-in.
+#[derive(Debug)]
+pub struct SignedIn {
+    /// The session to set as the cookie with [`Sessions::set_cookie_header`], as passkey sign-in does.
+    pub session: Session,
+    /// The password must be rotated: the session is restricted to rotation and passkey registration.
+    pub restricted: bool,
+}
+
+/// Password credentials against Postgres.
+pub struct Passwords {
+    pool: Pool,
+    audit: Arc<AuditLog>,
+    guard: Arc<LoginGuard>,
+    policy: PasswordPolicy,
+    dummy: String,
+    clock: Clock,
+    wait: Duration,
+}
+
+impl Passwords {
+    /// `pool` connects as the app role to the app database. `audit` writes to the audit database. `guard` is the
+    /// login guard, best the same `Arc` the passkey path uses. `policy` is checked here.
+    pub fn new(
+        pool: Pool,
+        audit: Arc<AuditLog>,
+        guard: impl Into<Arc<LoginGuard>>,
+        policy: PasswordPolicy,
+    ) -> Result<Passwords, PasswordError> {
+        policy.validate()?;
+        let mut filler = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut filler[..]).map_err(|_| PasswordError::Internal("no randomness"))?;
+        let dummy = hash(policy.cost, &filler[..])?;
+        Ok(Passwords {
+            pool,
+            audit,
+            guard: guard.into(),
+            policy,
+            dummy,
+            clock: Arc::new(system_clock),
+            wait: Duration::from_secs(5),
+        })
+    }
+
+    /// Replace the clock, in seconds since the Unix epoch. For tests.
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Passwords {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub fn policy(&self) -> &PasswordPolicy {
+        &self.policy
+    }
+
+    fn audit_entry(
+        &self,
+        action: &str,
+        actor: &str,
+        subject: &str,
+        result: AuditResult,
+        note: String,
+    ) -> Result<(), AuditError> {
+        self.audit.record(&AuditEntry {
+            action: action.into(),
+            actor_id: actor.into(),
+            actor_kind: ActorKind::User,
+            resource_type: "password".into(),
+            resource_id: subject.into(),
+            result,
+            justification: Some(note),
+            on_behalf_of: None,
+        })
+    }
+
+    fn load(&self, subject: &str) -> Result<Option<Stored>, PasswordError> {
+        let r = self.pool.get(self.wait)?.query(
+            "select phc, must_rotate::text, admin::text from password_credentials where subject = $1",
+            &[Some(subject)],
+        )?;
+        let Some(row) = r.rows.first() else {
+            return Ok(None);
+        };
+        let field = |i: usize| row.get(i).and_then(|v| v.as_deref()).unwrap_or("");
+        Ok(Some(Stored {
+            phc: field(0).to_string(),
+            must_rotate: field(1) == "true",
+            admin: field(2) == "true",
+        }))
+    }
+
+    fn rate_check(&self, ip: &str, subject: &str) -> Result<(), PasswordError> {
+        match self.guard.check(ip, subject, Instant::now()) {
+            Decision::Allowed => Ok(()),
+            Decision::Denied { retry_after } => Err(PasswordError::RateLimited(retry_after)),
+        }
+    }
+
+    /// Check `password` for `subject` under the login guard: the stored hash if there is one, else the dummy, so
+    /// an unknown subject costs the same. Records the failure or the success with the guard.
+    fn check_password(
+        &self,
+        ip: &str,
+        subject: &str,
+        password: &Redacted<String>,
+    ) -> Result<Stored, PasswordError> {
+        self.rate_check(ip, subject)?;
+        let stored = self.load(subject)?;
+        let phc = stored
+            .as_ref()
+            .map_or(self.dummy.as_str(), |s| s.phc.as_str());
+        let matched = verify(phc, password.expose().as_bytes());
+        match stored {
+            Some(s) if matched => {
+                self.guard.record_success(ip, subject);
+                Ok(s)
+            }
+            other => {
+                self.guard.record_failure(ip, subject, Instant::now());
+                Err(refused(if other.is_none() {
+                    Refusal::UnknownSubject
+                } else {
+                    Refusal::WrongPassword
+                }))
+            }
+        }
+    }
+
+    /// Create the first administrator, `subject`, once. Its first password is the static secret `path` that CCSD
+    /// releases to this process over `ccsd` (ADR 0012). It is flagged must-rotate. When a bootstrap administrator
+    /// exists already, CCSD is not asked and nothing changes. The creation is audited without the password.
+    pub fn bootstrap_admin(
+        &self,
+        subject: &str,
+        ccsd: &mut CcsdClient,
+        path: &str,
+    ) -> Result<Bootstrap, PasswordError> {
+        if !valid_subject(subject) {
+            return Err(refused(Refusal::BadSubject));
+        }
+        let done = self
+            .pool
+            .get(self.wait)?
+            .query("select 1 from password_credentials where bootstrap", &[])?;
+        if !done.rows.is_empty() {
+            return Ok(Bootstrap::AlreadyDone);
+        }
+        let (secret, version) = ccsd.secret_release(path).map_err(PasswordError::Ccsd)?;
+        let text = std::str::from_utf8(&secret).map_err(|_| {
+            PasswordError::Config("the released administrator password is not UTF-8")
+        })?;
+        self.policy
+            .check(subject, text)
+            .map_err(PasswordError::Weak)?;
+        let phc = hash(self.policy.cost, text.as_bytes())?;
+        let now = (self.clock)().to_string();
+        let created_by = format!("ccsd:{path}");
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            let r = tx.query(
+                "insert into password_credentials (subject, phc, must_rotate, admin, bootstrap, created_by, created_at) \
+                 values ($1, $2, true, true, true, $3, $4::bigint) on conflict do nothing",
+                &[Some(subject), Some(&phc), Some(&created_by), Some(&now)],
+            )?;
+            if r.affected() != Some(1) {
+                return Ok(Bootstrap::AlreadyDone);
+            }
+            self.audit_entry(
+                "password.bootstrap",
+                subject,
+                subject,
+                AuditResult::Allowed,
+                format!("first administrator, password from ccsd {path} version {version}"),
+            )
+            .map_err(PasswordError::AuditUnavailable)?;
+            Ok(Bootstrap::Created)
+        })
+    }
+
+    /// Whether `claims` are a full session of an administrator who has rotated their password.
+    fn require_admin(&self, claims: &Claims) -> Result<(), PasswordError> {
+        if claims.kind != TokenKind::User || is_restricted(claims) {
+            return Err(refused(Refusal::NotAdmin));
+        }
+        match self.load(&claims.sub)? {
+            Some(s) if s.admin && !s.must_rotate => Ok(()),
+            _ => Err(refused(Refusal::NotAdmin)),
+        }
+    }
+
+    /// The administrator's action: create `subject` with the one-time password `one_time`, flagged must-rotate.
+    /// `admin` are the request's session claims, from [`Sessions::authenticate`]. This is the only way a subject
+    /// gets a password: there is no self sign-up. Every outcome is audited, never with the password.
+    pub fn create_user(
+        &self,
+        admin: &Claims,
+        subject: &str,
+        one_time: &Redacted<String>,
+    ) -> Result<(), PasswordError> {
+        let out = self.create(admin, subject, one_time);
+        if let Err(e) = &out {
+            // Nothing was granted, so a lost audit row refuses nothing more.
+            let _ = self.audit_entry(
+                "password.create",
+                &admin.sub,
+                subject,
+                AuditResult::Denied,
+                describe(e),
+            );
+        }
+        out
+    }
+
+    fn create(
+        &self,
+        admin: &Claims,
+        subject: &str,
+        one_time: &Redacted<String>,
+    ) -> Result<(), PasswordError> {
+        self.require_admin(admin)?;
+        if !valid_subject(subject) {
+            return Err(refused(Refusal::BadSubject));
+        }
+        self.policy
+            .check(subject, one_time.expose())
+            .map_err(PasswordError::Weak)?;
+        let phc = hash(self.policy.cost, one_time.expose().as_bytes())?;
+        let now = (self.clock)().to_string();
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            let r = tx.query(
+                "insert into password_credentials (subject, phc, must_rotate, admin, created_by, created_at) \
+                 values ($1, $2, true, false, $3, $4::bigint) on conflict (subject) do nothing",
+                &[Some(subject), Some(&phc), Some(&admin.sub), Some(&now)],
+            )?;
+            if r.affected() != Some(1) {
+                return Err(refused(Refusal::SubjectExists));
+            }
+            self.audit_entry(
+                "password.create",
+                &admin.sub,
+                subject,
+                AuditResult::Allowed,
+                "one-time password, must rotate".into(),
+            )
+            .map_err(PasswordError::AuditUnavailable)
+        })
+    }
+
+    /// Sign `subject` in with `password`, from client address `ip`. Rate limited, and audited on every outcome. A
+    /// must-rotate password gets a restricted session ([`Sessions::issue_restricted`]). Any other gets a full
+    /// session with `scopes`. Both go through `sessions`, so the cookie is the one passkey sign-in sets and the app's
+    /// pre-issue hook runs first.
+    pub fn sign_in(
+        &self,
+        sessions: &Sessions,
+        subject: &str,
+        password: &Redacted<String>,
+        ip: &str,
+        scopes: &[&str],
+    ) -> Result<SignedIn, PasswordError> {
+        let out = self.check_password(ip, subject, password).and_then(|s| {
+            let issued = if s.must_rotate {
+                sessions.issue_restricted(subject)
+            } else {
+                sessions.issue(subject, scopes)
+            };
+            issued
+                .map(|session| SignedIn {
+                    session,
+                    restricted: s.must_rotate,
+                })
+                .map_err(PasswordError::Session)
+        });
+        let (result, note) = match &out {
+            Ok(s) if s.restricted => (
+                AuditResult::Allowed,
+                format!("restricted session, must rotate, from {ip}"),
+            ),
+            Ok(_) => (AuditResult::Allowed, format!("from {ip}")),
+            Err(e) => (AuditResult::Denied, format!("{}, from {ip}", describe(e))),
+        };
+        let audited = self.audit_entry("password.sign_in", subject, subject, result, note);
+        match (out, audited) {
+            (Ok(s), Ok(())) => Ok(s),
+            (Ok(s), Err(e)) => {
+                // Not audited, so not granted: end the session that was issued.
+                let _ = sessions.revoke(&s.session.claims);
+                Err(PasswordError::AuditUnavailable(e))
+            }
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    /// Rotate the signed-in subject's own password. `claims` are the request's session, from
+    /// [`Sessions::authenticate_for`] with [`crate::session::RestrictedAction::RotatePassword`], so a restricted
+    /// session may call it. The current password is checked again under the login guard, the new one against the
+    /// policy. The old session is revoked and a full session with `scopes` is returned. Audited on every outcome.
+    pub fn rotate(
+        &self,
+        sessions: &Sessions,
+        claims: &Claims,
+        current: &Redacted<String>,
+        new: &Redacted<String>,
+        ip: &str,
+        scopes: &[&str],
+    ) -> Result<Session, PasswordError> {
+        let subject = claims.sub.as_str();
+        let out = self.rotate_inner(sessions, claims, current, new, ip, scopes);
+        if let Err(e) = &out {
+            let _ = self.audit_entry(
+                "password.rotate",
+                subject,
+                subject,
+                AuditResult::Denied,
+                format!("{}, from {ip}", describe(e)),
+            );
+        }
+        out
+    }
+
+    fn rotate_inner(
+        &self,
+        sessions: &Sessions,
+        claims: &Claims,
+        current: &Redacted<String>,
+        new: &Redacted<String>,
+        ip: &str,
+        scopes: &[&str],
+    ) -> Result<Session, PasswordError> {
+        if claims.kind != TokenKind::User {
+            return Err(refused(Refusal::NotAUserSession));
+        }
+        let subject = claims.sub.as_str();
+        let stored = self.check_password(ip, subject, current)?;
+        self.policy
+            .check(subject, new.expose())
+            .map_err(PasswordError::Weak)?;
+        if new.expose() == current.expose() {
+            return Err(PasswordError::Weak(Weakness::Unchanged));
+        }
+        let phc = hash(self.policy.cost, new.expose().as_bytes())?;
+        let now = (self.clock)().to_string();
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            // Compare-and-set on the hash just verified, so two racing rotations cannot both win.
+            let r = tx.query(
+                "update password_credentials set phc = $2, must_rotate = false, rotated_at = $4::bigint \
+                 where subject = $1 and phc = $3",
+                &[Some(subject), Some(&phc), Some(&stored.phc), Some(&now)],
+            )?;
+            if r.affected() != Some(1) {
+                return Err(refused(Refusal::RotationRace));
+            }
+            self.audit_entry(
+                "password.rotate",
+                subject,
+                subject,
+                AuditResult::Allowed,
+                format!("from {ip}"),
+            )
+            .map_err(PasswordError::AuditUnavailable)
+        })?;
+        sessions.revoke(claims).map_err(PasswordError::Revoke)?;
+        sessions
+            .issue(subject, scopes)
+            .map_err(PasswordError::Session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quick() -> PasswordPolicy {
+        PasswordPolicy {
+            cost: KdfParams::FLOOR,
+            ..PasswordPolicy::default()
+        }
+    }
+
+    #[test]
+    fn a_hash_is_argon2id_with_a_salt_per_call_and_verifies_only_its_password() {
+        let a = hash(KdfParams::FLOOR, b"correct horse battery").unwrap();
+        let b = hash(KdfParams::FLOOR, b"correct horse battery").unwrap();
+        assert!(a.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{a}");
+        assert_ne!(a, b, "each hash has its own salt");
+        assert!(!a.contains("correct horse battery"));
+        assert!(verify(&a, b"correct horse battery"));
+        assert!(!verify(&a, b"correct horse batterz"));
+    }
+
+    #[test]
+    fn a_hash_below_the_floor_or_of_another_algorithm_never_verifies() {
+        let weak = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(1024, 1, 1, None).unwrap(),
+        )
+        .hash_password(b"pw", &SaltString::encode_b64(&[1u8; 16]).unwrap())
+        .unwrap()
+        .to_string();
+        assert!(!verify(&weak, b"pw"));
+        let argon2i = Argon2::new(
+            Algorithm::Argon2i,
+            Version::V0x13,
+            Params::new(19_456, 2, 1, None).unwrap(),
+        )
+        .hash_password(b"pw", &SaltString::encode_b64(&[1u8; 16]).unwrap())
+        .unwrap()
+        .to_string();
+        assert!(!verify(&argon2i, b"pw"));
+        assert!(!verify("pw", b"pw"), "a plaintext column never verifies");
+    }
+
+    #[test]
+    fn the_policy_is_configuration_with_floors() {
+        assert!(PasswordPolicy::default().validate().is_ok());
+        assert_eq!(PasswordPolicy::default().min_length, 15);
+        let low = PasswordPolicy {
+            min_length: 7,
+            ..quick()
+        };
+        assert!(matches!(low.validate(), Err(PasswordError::Config(_))));
+        let wide = PasswordPolicy {
+            max_length: 2000,
+            ..quick()
+        };
+        assert!(matches!(wide.validate(), Err(PasswordError::Config(_))));
+        let cheap = PasswordPolicy {
+            cost: KdfParams {
+                memory_kib: 1024,
+                passes: 1,
+                lanes: 1,
+            },
+            ..PasswordPolicy::default()
+        };
+        assert!(matches!(cheap.validate(), Err(PasswordError::Config(_))));
+    }
+
+    #[test]
+    fn the_policy_checks_length_breach_list_and_subject() {
+        let mut p = quick();
+        p.min_length = 10;
+        p.max_length = 20;
+        p.breached = Some(Arc::new(HashSet::from(["correcthorse1".to_string()])));
+        assert_eq!(
+            p.check("alice", "short"),
+            Err(Weakness::TooShort { min: 10 })
+        );
+        assert_eq!(
+            p.check("alice", &"x".repeat(21)),
+            Err(Weakness::TooLong { max: 20 })
+        );
+        assert_eq!(p.check("alice", "CorrectHorse1"), Err(Weakness::Breached));
+        assert_eq!(
+            p.check("alicealice", "AliceAlice"),
+            Err(Weakness::SameAsSubject)
+        );
+        assert_eq!(p.check("alice", "ünïcödé-pässwörd"), Ok(()));
+        // Characters, not bytes: ten two-byte characters pass a ten-character minimum.
+        assert_eq!(p.check("alice", &"é".repeat(10)), Ok(()));
+        p.breached = None;
+        assert_eq!(p.check("alice", "correcthorse1"), Ok(()));
+    }
+
+    #[test]
+    fn errors_name_rules_never_passwords() {
+        let all = [
+            PasswordError::Refused(Refusal::WrongPassword),
+            PasswordError::Weak(Weakness::TooShort { min: 15 }),
+            PasswordError::Weak(Weakness::Breached),
+            PasswordError::Session(SessionError::Refused),
+            PasswordError::Internal("hashing failed"),
+        ];
+        for e in &all {
+            assert!(!e.to_string().is_empty());
+        }
+        assert_eq!(all[0].to_string(), "unauthorized");
+    }
+
+    #[test]
+    fn a_one_time_password_is_long_random_and_redacted() {
+        let a = generate_one_time().unwrap();
+        let b = generate_one_time().unwrap();
+        assert_eq!(a.expose().len(), 24);
+        assert_ne!(a.expose(), b.expose());
+        assert!(!format!("{a:?}").contains(a.expose().as_str()));
+        assert!(PasswordPolicy::default().check("alice", a.expose()).is_ok());
+    }
+
+    #[test]
+    fn subjects_are_checked() {
+        assert!(valid_subject("alice"));
+        for bad in ["", " alice", "alice ", "a\nb", &"a".repeat(257)] {
+            assert!(!valid_subject(bad), "{bad:?}");
+        }
+    }
+}
