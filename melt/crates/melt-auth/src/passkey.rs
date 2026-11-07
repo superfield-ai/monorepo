@@ -29,10 +29,18 @@
 //! [`Passkeys::begin_registration`] and [`Passkeys::finish_registration`] take a bare subject, for a caller that has
 //! already bound it to the request's own session. A provisioned user with no session
 //! and no passkey enrolls through a first-enrollment grant instead ([`Passkeys::begin_enrollment`] and
-//! [`Passkeys::finish_enrollment`]). A successful assertion returns the subject, and the caller issues the
-//! session cookie through [`crate::session::Sessions::issue`], the same path every login takes, so the app's
-//! pre-issue hook runs on it too. The [`LoginGuard`] may be shared with [`crate::password::Passwords`] (pass the
-//! same `Arc`), so password and passkey sign-in count against one limit per address and per account.
+//! [`Passkeys::finish_enrollment`]).
+//!
+//! Passkey sign-in is [`crate::password::Passwords::passkey_sign_in`], never [`Passkeys::finish_assertion`] followed
+//! by [`crate::session::Sessions::issue`]. It finishes the assertion here, then issues the session through
+//! [`crate::session::Sessions`], so the app's pre-issue hook runs on it too. While the subject's password is still
+//! must-rotate the session is restricted ([`crate::session::Sessions::issue_restricted`]), exactly as a password
+//! sign-in is: every sign-in path gives a must-rotate subject only a restricted session until the password is rotated
+//! (`docs/decisions.md`, 2026-11-07, passkey sign-in honors must-rotate). Without it, a person could sign in with the
+//! one-time password, register a passkey in the restricted session, sign in with the passkey, and get a full session
+//! while the administrator-known password stays valid. The [`LoginGuard`] may be shared with
+//! [`crate::password::Passwords`] (pass the same `Arc`), so password and passkey sign-in count against one limit per
+//! address and per account.
 //!
 //! First-enrollment grants (`melt/docs/design/http.md`, First passkey enrollment):
 //!
@@ -773,7 +781,10 @@ impl Passkeys {
     }
 
     /// Finish an assertion with the browser's `AuthenticationResponseJSON`. On success returns the verified
-    /// subject; the caller then issues the session. Rate limited, and audited on every outcome.
+    /// subject. Rate limited, and audited on every outcome. It issues no session: a sign-in route calls
+    /// [`crate::password::Passwords::passkey_sign_in`], which calls this and then issues a restricted session while
+    /// the subject's password is must-rotate. Issuing a full session on this subject with
+    /// [`crate::session::Sessions::issue`] would skip that rule.
     pub fn finish_assertion(
         &self,
         subject: &str,

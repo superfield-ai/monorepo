@@ -13,6 +13,11 @@
 //!   ([`Passwords::sign_in`]) issues a restricted session ([`Sessions::issue_restricted`]) that every ordinary route
 //!   refuses. It can only rotate the password ([`Passwords::rotate`]) and register a passkey on its own subject
 //!   ([`crate::passkey::Passkeys::begin_own_registration`]). Rotation ends the restricted session and issues a full one.
+//! - Every sign-in path honors must-rotate, not only the password one (`docs/decisions.md`, 2026-11-07, passkey
+//!   sign-in honors must-rotate). Passkey sign-in goes through [`Passwords::passkey_sign_in`], which verifies the
+//!   assertion and then issues a restricted session while the subject's password is still must-rotate, so a passkey
+//!   registered in the restricted session cannot skip the rotation. [`Passwords::must_rotate`] answers the same
+//!   question for any other sign-in path an app adds.
 //!
 //! Storage. Hashing is bought (`docs/deps.md`, `argon2`, steps 4 and 5 of "Buy versus build"): Argon2id, at no less
 //! than the OWASP minimum ([`KdfParams::FLOOR`]), a random 16-byte salt per user, kept as the PHC string in
@@ -28,6 +33,7 @@
 //! issues through [`Sessions`], so the app's pre-issue hook ([`Sessions::with_pre_issue`]) runs on all of them.
 //! Every outcome writes an audit row. A success that cannot be audited is refused.
 
+use crate::passkey::{PasskeyError, Passkeys};
 use crate::ratelimit::{Decision, LoginGuard};
 use crate::recovery::KdfParams;
 use crate::session::{is_restricted, Session, SessionError, Sessions};
@@ -234,6 +240,9 @@ pub enum PasswordError {
     Weak(Weakness),
     /// The session could not be issued; [`SessionError::Refused`] is the app's pre-issue hook refusing.
     Session(SessionError),
+    /// The passkey assertion of [`Passwords::passkey_sign_in`] failed. Its text is the passkey error's, which is
+    /// safe for a client.
+    Passkey(PasskeyError),
     /// The password was rotated, and the old session could not be revoked.
     Revoke(crate::authenticator::AuthError),
     /// The configuration is invalid.
@@ -257,6 +266,7 @@ impl fmt::Display for PasswordError {
             }
             PasswordError::Weak(w) => write!(f, "{w}"),
             PasswordError::Session(SessionError::Refused) => f.write_str("sign-in refused"),
+            PasswordError::Passkey(e) => write!(f, "{e}"),
             PasswordError::Config(m) => write!(f, "password configuration: {m}"),
             PasswordError::Session(_)
             | PasswordError::Revoke(_)
@@ -284,6 +294,7 @@ fn describe(e: &PasswordError) -> String {
         PasswordError::Weak(w) => format!("weak: {w:?}"),
         PasswordError::Session(SessionError::Refused) => "pre-issue check refused".into(),
         PasswordError::Session(_) => "session not issued".into(),
+        PasswordError::Passkey(e) => format!("passkey: {e}"),
         PasswordError::Revoke(_) => "old session not revoked".into(),
         PasswordError::Config(m) => format!("configuration: {m}"),
         PasswordError::Ccsd(e) => format!("ccsd: {e}"),
@@ -369,13 +380,34 @@ pub enum Bootstrap {
     AlreadyDone,
 }
 
-/// A successful password sign-in.
+/// A successful sign-in, by password ([`Passwords::sign_in`]) or passkey ([`Passwords::passkey_sign_in`]).
 #[derive(Debug)]
 pub struct SignedIn {
     /// The session to set as the cookie with [`Sessions::set_cookie_header`], as passkey sign-in does.
     pub session: Session,
     /// The password must be rotated: the session is restricted to rotation and passkey registration.
     pub restricted: bool,
+}
+
+/// Issue the session a verified `subject` gets: restricted while its password is must-rotate, else full with
+/// `scopes`. Every sign-in path in this module issues through here.
+fn issue_for(
+    sessions: &Sessions,
+    subject: &str,
+    must_rotate: bool,
+    scopes: &[&str],
+) -> Result<SignedIn, PasswordError> {
+    let issued = if must_rotate {
+        sessions.issue_restricted(subject)
+    } else {
+        sessions.issue(subject, scopes)
+    };
+    issued
+        .map(|session| SignedIn {
+            session,
+            restricted: must_rotate,
+        })
+        .map_err(PasswordError::Session)
 }
 
 /// Password credentials against Postgres.
@@ -629,19 +661,57 @@ impl Passwords {
         ip: &str,
         scopes: &[&str],
     ) -> Result<SignedIn, PasswordError> {
-        let out = self.check_password(ip, subject, password).and_then(|s| {
-            let issued = if s.must_rotate {
-                sessions.issue_restricted(subject)
-            } else {
-                sessions.issue(subject, scopes)
-            };
-            issued
-                .map(|session| SignedIn {
-                    session,
-                    restricted: s.must_rotate,
-                })
-                .map_err(PasswordError::Session)
-        });
+        let out = self
+            .check_password(ip, subject, password)
+            .and_then(|s| issue_for(sessions, subject, s.must_rotate, scopes));
+        self.audited_sign_in("password.sign_in", sessions, subject, ip, out)
+    }
+
+    /// Whether `subject`'s password is still must-rotate: the one-time password an administrator assigned, or the
+    /// first administrator's password from CCSD, not yet rotated. A subject with no password credential is not. A
+    /// store that cannot be reached is an error, never `false`. Any sign-in path an app adds must issue a restricted
+    /// session ([`Sessions::issue_restricted`]) when this is `true`, as [`Passwords::sign_in`] and
+    /// [`Passwords::passkey_sign_in`] do.
+    pub fn must_rotate(&self, subject: &str) -> Result<bool, PasswordError> {
+        Ok(self.load(subject)?.is_some_and(|s| s.must_rotate))
+    }
+
+    /// Sign `subject` in with a passkey: finish the assertion with [`Passkeys::finish_assertion`] (`response` is the
+    /// browser's `AuthenticationResponseJSON`, `ip` the client address), then issue the session. This is the passkey
+    /// sign-in path; an app never issues a passkey session with [`Sessions::issue`] itself. While the subject's
+    /// password is must-rotate the session is restricted ([`Sessions::issue_restricted`]), exactly as a password
+    /// sign-in is, so a passkey registered in the restricted session cannot skip the rotation. Otherwise it is a full
+    /// session with `scopes`. A subject with no password credential gets a full session. The assertion is rate limited
+    /// and audited by `passkeys`, and the session by `password.passkey_sign_in`. A session that cannot be audited is
+    /// revoked and refused.
+    pub fn passkey_sign_in(
+        &self,
+        sessions: &Sessions,
+        passkeys: &Passkeys,
+        subject: &str,
+        ip: &str,
+        response: &[u8],
+        scopes: &[&str],
+    ) -> Result<SignedIn, PasswordError> {
+        let verified = passkeys
+            .finish_assertion(subject, ip, response)
+            .map_err(PasswordError::Passkey)?;
+        // Read the flag after the assertion, so a rotation that lands meanwhile is seen. A store error refuses.
+        let out = self
+            .must_rotate(&verified)
+            .and_then(|must_rotate| issue_for(sessions, &verified, must_rotate, scopes));
+        self.audited_sign_in("password.passkey_sign_in", sessions, &verified, ip, out)
+    }
+
+    /// Audit a sign-in outcome. A session that cannot be audited is revoked and refused.
+    fn audited_sign_in(
+        &self,
+        action: &str,
+        sessions: &Sessions,
+        subject: &str,
+        ip: &str,
+        out: Result<SignedIn, PasswordError>,
+    ) -> Result<SignedIn, PasswordError> {
         let (result, note) = match &out {
             Ok(s) if s.restricted => (
                 AuditResult::Allowed,
@@ -650,7 +720,7 @@ impl Passwords {
             Ok(_) => (AuditResult::Allowed, format!("from {ip}")),
             Err(e) => (AuditResult::Denied, format!("{}, from {ip}", describe(e))),
         };
-        let audited = self.audit_entry("password.sign_in", subject, subject, result, note);
+        let audited = self.audit_entry(action, subject, subject, result, note);
         match (out, audited) {
             (Ok(s), Ok(())) => Ok(s),
             (Ok(s), Err(e)) => {

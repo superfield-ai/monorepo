@@ -1,8 +1,9 @@
 //! Browser sessions: a signed ES256 user token carried in an HttpOnly cookie.
 //! Blueprint: AUTH-D-009, AUTH-C-005, AUTH-C-026, AUTH-C-032.
 //!
-//! A browser signs in on its own origin. The server verifies the person by some means (a passkey through
-//! [`crate::passkey`], or an app's own check), then calls [`Sessions::issue`] for that subject. The token is
+//! A browser signs in on its own origin. The server verifies the person by some means (a password or a passkey
+//! through [`crate::password::Passwords`], or an app's own check that first asks
+//! [`crate::password::Passwords::must_rotate`]), then issues a session for that subject here. The token is
 //! a `User`-class token from the shared [`Issuer`], so its lifetime is capped at one hour. The cookie is
 //! always `HttpOnly; Secure; SameSite=Strict; Path=/` with a `Max-Age` no longer than the token's lifetime,
 //! so script cannot read it and another site cannot send it.
@@ -18,8 +19,10 @@
 //!
 //! - The pre-issue hook ([`Sessions::with_pre_issue`]) runs before any session is issued, full or restricted.
 //!   An app answers [`PreIssue::Refuse`] for a disabled account, and nothing is issued.
-//! - A restricted session ([`Sessions::issue_restricted`]) carries [`RESTRICTED_SCOPE`]. A must-rotate password
-//!   sign-in gets one. [`Sessions::authenticate`], the check every ordinary route runs, refuses it. Only
+//! - A restricted session ([`Sessions::issue_restricted`]) carries [`RESTRICTED_SCOPE`]. A must-rotate subject gets
+//!   one on every sign-in path: [`crate::password::Passwords::sign_in`] and
+//!   [`crate::password::Passwords::passkey_sign_in`] both issue it while the password is still must-rotate.
+//!   [`Sessions::authenticate`], the check every ordinary route runs, refuses it. Only
 //!   [`Sessions::authenticate_for`] with a [`RestrictedAction`] accepts it: rotating the password, registering
 //!   a passkey on the session's own subject, reading its own identity, and signing out. No caller can put the scope
 //!   on a full session. [`Sessions::check`] tells a full session from a restricted one in one lookup, so
