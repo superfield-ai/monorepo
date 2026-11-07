@@ -616,7 +616,8 @@ mod tests {
     }
 
     #[test]
-    fn admin_connections_that_miss_widen_or_misname_a_database_are_refused_by_name_before_connecting() {
+    fn admin_connections_that_miss_widen_or_misname_a_database_are_refused_by_name_before_connecting(
+    ) {
         let plan = InitPlan {
             admin: admin_on("postgres", "postgres"),
             roles: default_roles()

@@ -885,7 +885,8 @@ mod tests {
     /// anywhere holds one. The run reached Postgres through the admin brokers alone: it was given no server address
     /// and no admin password, and the admin's entry in CCSD is still the one version the administrator imported.
     #[test]
-    fn a_phrase_creates_working_roles_through_admin_brokers_and_stores_every_role_password_in_ccsd_never_in_a_file() {
+    fn a_phrase_creates_working_roles_through_admin_brokers_and_stores_every_role_password_in_ccsd_never_in_a_file(
+    ) {
         let fx = fx();
         let (pg, c) = (&fx.pg, &fx.c);
         let out = scratch("ok");
@@ -895,7 +896,11 @@ mod tests {
         let paths: Vec<&str> = report.stored.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
-            ["/melt/db/app_rw", "/melt/db/analytics_w", "/melt/db/audit_w"],
+            [
+                "/melt/db/app_rw",
+                "/melt/db/analytics_w",
+                "/melt/db/audit_w"
+            ],
             "the admin's password is never imported again"
         );
         assert_eq!(admin_versions(c), [1], "the admin's entry is untouched");
@@ -911,7 +916,10 @@ mod tests {
             let pw = password_of(&p, role, 1);
             assert!(login(pg, role, &pw, db).is_ok(), "{role}");
             for (_, other) in DBS.iter().filter(|(_, d)| *d != db) {
-                assert!(login(pg, role, &pw, other).is_err(), "{role} reached {other}");
+                assert!(
+                    login(pg, role, &pw, other).is_err(),
+                    "{role} reached {other}"
+                );
             }
         }
         // Postgres holds each role's SCRAM verifier, never the password itself.
@@ -1030,7 +1038,16 @@ mod tests {
             cfg.admin.brokers.insert(db.into(), b);
             cfg
         };
-        let own = |db: &str| fx.served.endpoints.iter().find(|(d, _)| d == db).unwrap().1 .0.clone();
+        let own = |db: &str| {
+            fx.served
+                .endpoints
+                .iter()
+                .find(|(d, _)| d == db)
+                .unwrap()
+                .1
+                 .0
+                .clone()
+        };
         for (label, cfg, want) in [
             (
                 "a database init-host does not touch",
@@ -1261,10 +1278,7 @@ mod tests {
         let e = run(&cfg, &p).unwrap_err().to_string();
         assert!(e.contains("/melt/db/app_rw"), "{e}");
         assert!(!e.contains(&fx.pg.password), "{e}");
-        assert!(
-            !e.contains(password_of(&p, "app_rw", 1).as_str()),
-            "{e}"
-        );
+        assert!(!e.contains(password_of(&p, "app_rw", 1).as_str()), "{e}");
         assert!(!out.exists(), "no output directory");
     }
 
@@ -1465,7 +1479,8 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_initialises_through_admin_brokers_and_shows_a_generated_phrase_once_only_on_success() {
+    fn the_command_line_initialises_through_admin_brokers_and_shows_a_generated_phrase_once_only_on_success(
+    ) {
         let fx = fx();
         let (pg, c) = (&fx.pg, &fx.c);
         let out = scratch("cli-ok");
@@ -1526,12 +1541,18 @@ mod tests {
             "--owner-uid",
             &uid,
             "--admin-broker",
-            &format!("postgres={}:{ADMIN_BROKER_SOCKET}", fx.served.endpoints[0].1 .0.display()),
+            &format!(
+                "postgres={}:{ADMIN_BROKER_SOCKET}",
+                fx.served.endpoints[0].1 .0.display()
+            ),
             "--generate",
         ]);
         let e = cli(&bad, "").unwrap_err();
         assert!(!e.contains("RECOVERY PHRASE"), "{e}");
-        assert!(e.contains("no admin broker for database superfield_app"), "{e}");
+        assert!(
+            e.contains("no admin broker for database superfield_app"),
+            "{e}"
+        );
         for d in [out, again, bad_out] {
             let _ = fs::remove_dir_all(d);
         }
@@ -1558,7 +1579,10 @@ mod tests {
         let out = scratch("verify");
         let e = run(&host(&fx, &out, 1), &phrase()).unwrap_err();
         assert!(matches!(e, InitHostError::Verify(_)), "{e}");
-        assert!(e.to_string().contains("app_rw: the role may not log in"), "{e}");
+        assert!(
+            e.to_string().contains("app_rw: the role may not log in"),
+            "{e}"
+        );
         assert!(
             !out.exists(),
             "verification failure leaves no output directory"

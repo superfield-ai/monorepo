@@ -1114,12 +1114,7 @@ pub fn init_host(h: &Host) -> Secrets {
     let admin_brokers = ccsd.admin_brokers(
         &admin_path,
         PG_USER,
-        &[
-            PG_USER,
-            APP_DB,
-            "superfield_analytics",
-            "superfield_audit",
-        ],
+        &[PG_USER, APP_DB, "superfield_analytics", "superfield_audit"],
     );
     let mut args: Vec<String> = [
         "init-host",

@@ -268,9 +268,8 @@ impl TestCcsd {
     /// The administrator's import of a password into the vault at `path`: a Tier 1 entry of [`PROVIDER`] owned by this
     /// UID, as the admin role's password is imported before the first deploy. The vault is made when it is not there.
     pub fn import(&self, path: &str, password: &str) {
-        let connect = || {
-            melt_cred::ccsd::CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap()
-        };
+        let connect =
+            || melt_cred::ccsd::CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap();
         match connect().vault_init() {
             Ok(()) => {}
             Err(e) if e.is_vault_exists() => {}
