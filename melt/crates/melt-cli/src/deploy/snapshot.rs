@@ -20,9 +20,12 @@
 //! mounted secret and handed to the tool through a `PGPASSFILE` that is removed afterwards.
 //!
 //! On the native provider (`provider: fastenv`) the same code takes and restores the snapshot. Only the tool runner
-//! differs ([`Tools`]): each tool is a one-shot provider job from the database's image that reaches the database
-//! by its egress name and writes to the snapshot volume, whose host directory holds the labeled snapshots. The
-//! connection comes from the `snapshot:` section's native fields, because the native provider maps no `pg` check.
+//! differs ([`Tools`]): each tool is a one-shot provider job from the database's image that writes to the snapshot
+//! volume, whose host directory holds the labeled snapshots. It reaches Postgres only through the admin role's CCSD
+//! brokers, one per database as above, whose sockets are in `broker_volume`, a provider volume of their own that the
+//! job mounts read-only at [`BROKERS_TARGET`] (ccsd ADR 0013, step 12). It has no egress, no password and no
+//! `PGPASSFILE`. The connection comes from the `snapshot:` section's native fields, because the native provider maps
+//! no `pg` check. A native snapshot that names `password_secret` or `port` is refused by name.
 
 use std::fs;
 use std::io::Write;
@@ -41,6 +44,57 @@ use super::{
 /// Where a tool container sees the snapshot's directory. On the native provider the snapshot volume is mounted
 /// here, and a label's directory is `<TARGET>/<label>`.
 pub(crate) const TARGET: &str = "/run/snapshot";
+
+/// Where a native tool job sees the admin role's broker sockets: the broker volume, mounted read-only.
+pub(crate) const BROKERS_TARGET: &str = "/run/pg-brokers";
+
+/// Why a native snapshot's brokers are not ready, before any change: the broker volume's directory must hold only
+/// sockets (a broker volume holds nothing else), and a broker must listen on each socket the snapshot names. Empty
+/// for a spec with no native snapshot.
+pub(crate) fn native_broker_refusals(spec: &Spec) -> Vec<String> {
+    let Some(b) = spec
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.native.as_ref())
+        .map(|n| &n.brokers)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match fs::read_dir(&b.volume_dir) {
+        Err(e) => out.push(format!(
+            "snapshot: broker_volume volume_dir {}: {e}. It is the directory the admin role's brokers listen in",
+            b.volume_dir.display()
+        )),
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let socket = fs::symlink_metadata(e.path())
+                    .map(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()))
+                    .unwrap_or(false);
+                if !socket {
+                    out.push(format!(
+                        "snapshot: broker_volume volume_dir {} holds {}, which is not a socket. A broker volume holds only the admin role's broker sockets",
+                        b.volume_dir.display(),
+                        e.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+    for (k, s) in b.sockets() {
+        let path = b.volume_dir.join(format!(".s.PGSQL.{s}"));
+        let listening = fs::symlink_metadata(&path)
+            .map(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()))
+            .unwrap_or(false);
+        if !listening {
+            out.push(format!(
+                "snapshot: broker_volume {k}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the admin role on that socket first",
+                path.display()
+            ));
+        }
+    }
+    out
+}
 
 /// How a native deploy runs one snapshot tool: a one-shot provider job from the database's image, with the snapshot
 /// volume mounted at [`TARGET`], that must exit 0 within the section's `timeout_secs`. Built in `native_deploy.rs`.
@@ -114,21 +168,21 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
         .find(|w| w.name == snap.service)
         .ok_or_else(|| format!("snapshot: service {} is not in the spec", snap.service))?;
     if let Some(n) = &snap.native {
-        let password_path = w.secrets.get(&n.password_secret).cloned().ok_or_else(|| {
-            format!(
-                "snapshot: password_secret {} is not a secret of {}",
-                n.password_secret, w.name
-            )
-        })?;
+        // Every broker is a socket in the one broker volume, which the tool job mounts read-only at BROKERS_TARGET.
+        let at = |socket: u16| BrokerEndpoint {
+            endpoint: PathBuf::from(BROKERS_TARGET),
+            socket,
+        };
         return Ok(Db {
             snap,
             w,
             user: n.user.clone(),
             database: n.database.clone(),
-            access: Access::Password {
-                host: w.name.clone(),
-                port: n.port,
-                password_path,
+            access: Access::Broker {
+                main: at(n.brokers.main),
+                maintenance: at(n.brokers.maintenance),
+                staging: at(n.brokers.staging),
+                scratch: n.brokers.scratch.map(at),
             },
             native: true,
         });
@@ -236,7 +290,9 @@ impl Db<'_> {
                 let b = b.ok_or_else(|| {
                     format!(
                         "snapshot: no broker of the snapshot serves the database {database}{}",
-                        if database == BROKER_SCRATCH {
+                        if database == BROKER_SCRATCH && self.native {
+                            ". A backup's check restores into it, so name broker_volume: scratch, the socket of the admin role's broker on melt_verify"
+                        } else if database == BROKER_SCRATCH {
                             ". A backup's check restores into it, so name brokers: scratch, the admin role's broker on melt_verify"
                         } else {
                             ""

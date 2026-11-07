@@ -1067,6 +1067,29 @@ Not observed by that feature, and so not claimed there: the test launcher (`NoAg
 `JobMounts` and mounts nothing. The production launcher and `fastenv serve` came with
 `fastenv-hold-launcher-mounts-implementation`: see "The production launcher, as implemented".
 
+### A job's broker sockets, as decided
+
+Decided from canon, 7 November 2026 (feature `melt-native-snapshot-through-brokers`, ccsd ADR 0013, step 12). The
+owner delegates technical calls, and this is the most conservative option. A job that must reach CCSD Postgres
+brokers gets them through an ordinary volume, mounted read-only. No new mount kind is added to this seam. The
+operator registers one volume over the directory the brokers listen in, shared read-only across service scopes
+(`quota/volume.rs`, rule 4), and keeps only the broker sockets in it. The job names it in `volumes` with
+`read_only: true`, and `plan_mounts` binds it read-only as it binds any read-only volume. Connecting to a Unix
+socket writes nothing to its directory, so the read-only bind is enough. The job needs no egress for it.
+
+The client keeps the rest. melt-runtime's `JobSpec::broker_mount` is always sent read-only, and a broker mount that
+names the job's source or output volume, or shares a mount path with either, is refused as unsupported (field
+`broker_mount`) before any side effect. Melt refuses a broker directory that holds anything but sockets.
+
+Alternatives rejected: a socket mount kind (it widens the seam for what a read-only volume already does); the
+operator's `host_binds` (they reach only a job with no admitted image, and then every such job); a relay
+(the broker reads the peer's kernel UID from the Unix socket, which a relay would replace).
+
+Not observed: no fastenv server has mounted a broker volume for a job, and no real broker has served a job across
+fastenv-ns's user namespace. The kernel reports the peer's host UID through `SO_PEERCRED`, so CCSD core's check
+should hold, but no run proves it. Evidence today is melt's fixture provider (`melt-runtime/tests/native_job.rs`,
+`melt-cli` `native_deploy::tests` and `deploy::backup::tests`).
+
 ### The production launcher, as implemented
 
 Feature `fastenv-hold-launcher-mounts-implementation` (`crates/fastenv/src/launcher/ns_hold.rs`,
