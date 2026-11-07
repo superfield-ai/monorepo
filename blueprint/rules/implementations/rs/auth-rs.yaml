@@ -26,16 +26,45 @@ rules:
     name: passkey-webauthn-fido2
     type: implementation
     description: >
-      Passkey-first authentication via WebAuthn (FIDO2). Server stores the
-      public key and credential ID only; no password hash exists. FIDO2
-      protocol handling is bought, never hand-written. The verifier crate must
-      carry a permissive licence (MIT or Apache-2.0, no licence exception),
-      verify the relying party (relying-party id hash, origin, challenge, and
-      signature over the authenticator data), and enforce the signature
-      counter. Melt uses webauthn_rp for this (melt/docs/decisions.md).
+      Optional passkey authentication via WebAuthn (FIDO2), alongside the
+      primary password credential (AUTH-P-001, owner decision of 7 November
+      2026; IMPL-AUTH-RS-033). For a passkey the server stores the public key
+      and credential ID only. A signed-in subject registers a passkey on its
+      own subject only. FIDO2 protocol handling is bought, never hand-written.
+      The verifier crate must carry a permissive licence (MIT or Apache-2.0,
+      no licence exception), verify the relying party (relying-party id hash,
+      origin, challenge, and signature over the authenticator data), and
+      enforce the signature counter. Melt uses webauthn_rp for this
+      (melt/docs/decisions.md).
     links:
       - {target: 91782768755f, rel: implements}  # AUTH-D-001 passkey-authentication
-      - {target: 24cd299b632f, rel: implements}  # AUTH-P-001 passkey-first-password-never
+      - {target: 24cd299b632f, rel: implements}  # AUTH-P-001 password-primary-passkey-optional
+    deprecated: false
+
+  - number: IMPL-AUTH-RS-033
+    hash: 70f36ec2ad78
+    name: password-argon2id-admin-issued
+    type: implementation
+    description: >
+      The primary password credential (AUTH-P-001). Hashing is bought, never
+      hand-written: the argon2 crate, Argon2id at no less than the OWASP
+      minimum cost, a random 16-byte salt per user, stored as the PHC string,
+      and verified through the crate's constant-time compare. The plaintext is
+      taken in a redacting wrapper, never stored, logged, audited, or put in an
+      error. An administrator's action creates a subject with a one-time
+      password flagged must-rotate; nothing else creates one. A must-rotate
+      sign-in issues a restricted session that ordinary session checks refuse,
+      accepted only by the rotate-password and register-passkey paths. The
+      first administrator's first password is released by CCSD over its socket
+      (ADR 0012), never read from a file, an argument, or the environment.
+      Password sign-in, rotation, and passkey assertion share one login guard
+      (IMPL-AUTH-RS-017), and every session issue runs the application's
+      pre-issue hook. Minimum length and an optional breach list are
+      configuration. Melt implements this in melt-auth's password module
+      (melt/docs/decisions.md).
+    links:
+      - {target: 393d1bf8a207, rel: implements}  # AUTH-D-010 admin-issued-password-credential
+      - {target: 24cd299b632f, rel: implements}  # AUTH-P-001 password-primary-passkey-optional
     deprecated: false
 
   - number: IMPL-AUTH-RS-003
