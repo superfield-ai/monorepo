@@ -68,3 +68,5 @@ melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker
 # `tests/deploy_admin_verifier.rs` imports the admin password with the code of the shipped `ccsd-ctl vault import`
 # (`ccsd_core::operator_import`) itself. Tests only.
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
+# `native_deploy/env_opt_in_tests.rs` serves the real CCSD daemon in the test process, which runs on tokio. Tests only.
+tokio = { workspace = true }
