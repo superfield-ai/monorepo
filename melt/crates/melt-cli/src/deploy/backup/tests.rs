@@ -6,9 +6,19 @@
 //! the pinned Postgres image (`testpg::server_programs`), pointed at the shared test cluster instead of the database
 //! service's egress name, with the snapshot volume's target mapped to the host directory. Everything else is the
 //! code a native deploy runs. Evidence class: ADVISORY (developer-host rootless Postgres).
+//!
+//! The snapshot goes through the admin role's CCSD brokers (feature `melt-native-snapshot-through-brokers`, ccsd
+//! ADR 0013, step 12): the spec names `broker_volume`, whose directory holds one listening socket per broker, bound
+//! by the test in place of `ccsd-pg-broker`. The tool runner checks that each tool dials `/run/pg-brokers` on the
+//! socket of the broker for the database it names, then plays that broker: it logs in to the test cluster with the
+//! cluster's own login, as the broker logs in with the password CCSD holds. No password, `.pgpass` file or secret
+//! is in the spec or written by the code under test. A broker serves one fixed scratch database, `melt_verify`, so
+//! the tests that check a backup are serialized (`VERIFY`).
 
 use super::*;
-use crate::deploy::snapshot::{scratch_name, valid_label, KIND_PRE_MIGRATION, TARGET};
+use crate::deploy::snapshot::{
+    valid_label, BROKERS_TARGET, BROKER_SCRATCH, KIND_PRE_MIGRATION, TARGET,
+};
 use melt_queue::schedules::{NewSchedule, DB_BACKUP_JOB_TYPE};
 use melt_queue::{apply, NewTask, Queue};
 use melt_runtime::testpg::{self, ServerPrograms, TestDb};
@@ -20,6 +30,11 @@ const DIGEST: &str = "sha256:000000000000000000000000000000000000000000000000000
 /// 2026-11-04T00:00:00Z, a multiple of 300.
 const T0: i64 = 1_793_750_400;
 const AGENT: &str = "melt_ops";
+/// The socket numbers of the admin role's brokers in the broker volume: main, maintenance, staging, scratch.
+const BROKERS: [u16; 4] = [6581, 6582, 6583, 6584];
+
+/// One backup check at a time on the cluster: every check restores into the one scratch database `melt_verify`.
+static VERIFY: Mutex<()> = Mutex::new(());
 
 fn programs() -> &'static ServerPrograms {
     static P: OnceLock<ServerPrograms> = OnceLock::new();
@@ -33,6 +48,9 @@ fn programs() -> &'static ServerPrograms {
 struct PgTools {
     snaps: PathBuf,
     host: String,
+    port: u16,
+    /// Each broker's socket number and the one database it serves.
+    brokers: Vec<(u16, String)>,
     /// The container cluster's login, from [`TestDb::client_env`].
     client_env: Vec<(&'static str, String)>,
     /// Cut the dump short right after `pg_dump` wrote it: its header and table of contents still read back, and
@@ -50,7 +68,7 @@ impl NativeTools for PgTools {
     ) -> Result<(), String> {
         let r = run_real_tool(
             &self.snaps,
-            &self.host,
+            (&self.host, self.port, &self.brokers),
             &self.client_env,
             &command,
             what,
@@ -67,24 +85,46 @@ impl NativeTools for PgTools {
     }
 }
 
-/// Run one snapshot tool the snapshot code asks for as a plain process of the pinned Postgres image, pointed at the
-/// test cluster instead of the database's egress name, with the snapshot volume's target mapped to `snaps`.
-/// `corrupt` cuts a dump short right after `pg_dump` wrote it.
+/// Run one snapshot tool the snapshot code asks for as a plain process of the pinned Postgres image, with the
+/// snapshot volume's target mapped to `snaps`. `cluster` is the test cluster's host and port, and each broker's
+/// socket and database: a tool must dial the broker volume on the socket of the broker for the database it names,
+/// and this runner then plays that broker, pointing it at the test cluster. `corrupt` cuts a dump short right after
+/// `pg_dump` wrote it.
 fn run_real_tool(
     snaps: &std::path::Path,
-    host: &str,
+    cluster: (&str, u16, &[(u16, String)]),
     client_env: &[(&'static str, String)],
     command: &[String],
     what: &str,
     corrupt: bool,
 ) -> Result<(), String> {
+    let (host, port, brokers) = cluster;
+    let flag = |f: &str| {
+        command
+            .iter()
+            .position(|a| a == f)
+            .map(|i| command[i + 1].clone())
+    };
     let mut args: Vec<String> = Vec::new();
     let mut it = command[1..].iter();
     while let Some(a) = it.next() {
         if a == "-h" {
-            // The tool reaches the database by its egress name: the test cluster here.
-            assert_eq!(it.next().map(String::as_str), Some("db"), "{command:?}");
+            // The tool reaches the database only through the broker volume, mounted read-only.
+            assert_eq!(
+                it.next().map(String::as_str),
+                Some(BROKERS_TARGET),
+                "{command:?}"
+            );
             args.extend(["-h".into(), host.to_string()]);
+        } else if a == "-p" {
+            // The socket of the broker for the one database the tool names. The broker reaches the test cluster.
+            let socket: u16 = it.next().unwrap().parse().unwrap();
+            let database = flag("-d").unwrap_or_else(|| panic!("no -d in {command:?}"));
+            assert!(
+                brokers.contains(&(socket, database.clone())),
+                "{command:?} dials socket {socket}, which is not the broker of {database}"
+            );
+            args.extend(["-p".into(), port.to_string()]);
         } else if let Some(rest) = a.strip_prefix(&format!("{TARGET}/")) {
             args.push(snaps.join(rest).display().to_string());
         } else {
@@ -92,7 +132,8 @@ fn run_real_tool(
         }
     }
     let mut cmd = Command::new(&command[0]);
-    // The login comes from the container helper. `host` is the test cluster's container, never a host Postgres.
+    // The broker's login, which this runner plays, comes from the container helper. `host` is the test cluster's
+    // container, never a host Postgres. The tool itself was given no password.
     cmd.args(&args).envs(client_env.iter().map(|(k, v)| (k, v)));
     for (k, v) in &programs().env {
         cmd.env(k, v);
@@ -122,20 +163,33 @@ struct Env {
     data: TestDb,
     queue_db: TestDb,
     keep: u64,
+    /// The brokers' listening sockets in the broker volume, held for the test's life.
+    _brokers: Vec<std::os::unix::net::UnixListener>,
+    _verify: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Env {
     fn new(tag: &str, keep: u64) -> Env {
         let dir = std::env::temp_dir().join(format!("mbk-{}-{tag}", std::process::id()));
+        let verify = VERIFY.lock().unwrap_or_else(|p| p.into_inner());
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("melt")).unwrap();
         fs::create_dir_all(dir.join("snaps")).unwrap();
+        fs::create_dir_all(dir.join("pgb")).unwrap();
         fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
+        let brokers = BROKERS
+            .iter()
+            .map(|s| {
+                std::os::unix::net::UnixListener::bind(
+                    dir.join("pgb").join(format!(".s.PGSQL.{s}")),
+                )
+                .unwrap()
+            })
+            .collect();
         // A cluster of these tests' own. Other tests of this binary create roles on the default shared cluster
         // (scheduler_wiring, scheduler_real_recovery), and a shared cluster refuses databases once it holds any. A
         // distinct `cluster_roles` list is a distinct cluster, and these tests create no role on it.
         let pg = testpg::shared_image(testpg::IMAGE, &["melt_backup_tests"]);
-        fs::write(dir.join("pg_pw"), &pg.password).unwrap();
         let data = pg.database();
         // Enough rows that the data section is most of the dump, so cutting its last quarter cuts data only.
         data.connect()
@@ -151,6 +205,8 @@ impl Env {
             data,
             queue_db,
             keep,
+            _brokers: brokers,
+            _verify: verify,
         }
     }
 
@@ -165,9 +221,10 @@ impl Env {
     fn spec_text(&self) -> String {
         let d = self.dir.display();
         let bin = programs().bin_dir.display();
-        let (port, db, keep) = (self.data.port(), &self.data.name, self.keep);
+        let (db, keep) = (&self.data.name, self.keep);
+        let [m, t, s, v] = BROKERS;
         format!(
-            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, port: {port}, user: postgres, database: {db}, password_secret: pg_pw, keep_backups: {keep}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, user: postgres, database: {db}, broker_volume: {{volume: pgb, volume_dir: {d}/pgb, main: {m}, maintenance: {t}, staging: {s}, scratch: {v}}}, keep_backups: {keep}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
         )
     }
 
@@ -175,10 +232,23 @@ impl Env {
         PgTools {
             snaps: self.snaps(),
             host: self.data.host().to_string(),
+            port: self.data.port(),
+            brokers: self.brokers(),
             client_env: self.data.client_env(),
             corrupt,
             seen: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Each broker's socket and the one database it serves.
+    fn brokers(&self) -> Vec<(u16, String)> {
+        let [m, t, s, v] = BROKERS;
+        vec![
+            (m, self.data.name.clone()),
+            (t, "template1".into()),
+            (s, "melt_restore".into()),
+            (v, BROKER_SCRATCH.into()),
+        ]
     }
 
     fn queue(&self) -> Queue {
@@ -328,10 +398,7 @@ fn a_cron_row_fires_the_backup_task_and_a_verified_labeled_snapshot_appears() {
     assert_eq!(record["kind"], KIND_BACKUP);
     assert_eq!(record["service"], "db");
     assert_eq!(record["database"], json!(env.data.name));
-    assert_eq!(
-        record["restored_into"],
-        json!(scratch_name(&env.data.name, &label))
-    );
+    assert_eq!(record["restored_into"], json!(BROKER_SCRATCH));
     // The same code as the snapshot before a migration: dump, read back, then the backup's restore check.
     assert_eq!(
         *handler.tools.seen.lock().unwrap(),
@@ -344,12 +411,22 @@ fn a_cron_row_fires_the_backup_task_and_a_verified_labeled_snapshot_appears() {
         ]
     );
     assert!(
-        !env.database_exists(&scratch_name(&env.data.name, &label)),
+        !env.database_exists(BROKER_SCRATCH),
         "the scratch database was left behind"
     );
     let dir = env.snaps().join(&label);
     for left in [".pgpass", "verify.sql", "verify_drop.sql"] {
         assert!(!dir.join(left).exists(), "{left} was left behind");
+    }
+    // Through the brokers no password file was written anywhere: not in the label, the volumes or the runtime root.
+    let mut stack = vec![env.dir.clone()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            assert_ne!(e.file_name(), ".pgpass", "{}", e.path().display());
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            }
+        }
     }
     let log = env.log();
     assert_eq!(log.len(), 1);
@@ -634,11 +711,8 @@ fn a_hosted_worker_and_the_api_server_sweep_take_a_scheduled_verified_backup() {
     assert!(label.starts_with("r1-backup-"), "{label}");
     let record = env.record(label);
     assert_eq!(record["kind"], KIND_BACKUP);
-    assert_eq!(
-        record["restored_into"],
-        json!(scratch_name(&env.data.name, label))
-    );
-    assert!(!env.database_exists(&scratch_name(&env.data.name, label)));
+    assert_eq!(record["restored_into"], json!(BROKER_SCRATCH));
+    assert!(!env.database_exists(BROKER_SCRATCH));
     assert!(snapshot::checked_for_test(&env.spec(), label).is_ok());
     let log = env.log();
     assert_eq!(log.len(), 1);
@@ -691,7 +765,12 @@ fn native_provider(
     serve(&env.dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (p, snaps, log) = (provider.clone(), env.snaps(), Arc::clone(&seen));
-    let (host, client_env) = (env.data.host().to_string(), env.data.client_env());
+    let (host, port, brokers, client_env) = (
+        env.data.host().to_string(),
+        env.data.port(),
+        env.brokers(),
+        env.data.client_env(),
+    );
     std::thread::spawn(move || {
         let mut ended: HashMap<String, usize> = HashMap::new();
         while !stop.load(Ordering::SeqCst) {
@@ -715,9 +794,24 @@ fn native_provider(
                 }
                 let spec = p.spec_json("db-snapshot").unwrap();
                 let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
-                assert_eq!(spec["network"]["egress"], json!(["db"]));
+                // No network: the broker volume, mounted read-only, is the tool's only way to the database.
+                assert_eq!(spec["network"]["egress"], json!([]));
+                assert_eq!(
+                    spec["volumes"],
+                    json!([
+                        {"name": "snaps", "path": TARGET, "read_only": false},
+                        {"name": "pgb", "path": BROKERS_TARGET, "read_only": true},
+                    ])
+                );
                 let program = cmd[0].rsplit('/').next().unwrap().to_string();
-                let r = run_real_tool(&snaps, &host, &client_env, &cmd, &program, false);
+                let r = run_real_tool(
+                    &snaps,
+                    (&host, port, &brokers),
+                    &client_env,
+                    &cmd,
+                    &program,
+                    false,
+                );
                 log.lock().unwrap().push(format!(
                     "{program}: {}",
                     if r.is_ok() { "ok" } else { "failed" }
@@ -766,11 +860,8 @@ fn melt_deploy_backup_on_a_native_spec_takes_a_verified_backup() {
     );
     let record = env.record(label);
     assert_eq!(record["kind"], KIND_BACKUP);
-    assert_eq!(
-        record["restored_into"],
-        json!(scratch_name(&env.data.name, label))
-    );
-    assert!(!env.database_exists(&scratch_name(&env.data.name, label)));
+    assert_eq!(record["restored_into"], json!(BROKER_SCRATCH));
+    assert!(!env.database_exists(BROKER_SCRATCH));
     assert!(snapshot::checked_for_test(&env.spec(), label).is_ok());
     // Each tool ran as its own provider job: dump, read back, then the restore check into a scratch database.
     assert_eq!(

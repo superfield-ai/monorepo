@@ -743,14 +743,18 @@ fn import_layouts(spec: &Spec) -> Result<Vec<String>, String> {
 }
 
 /// The snapshot's tool jobs on the native provider. Each tool is a fresh one-shot provider job named after the
-/// tool container, from the database's image and profile, with egress to the database and the snapshot volume
-/// mounted at the tool's target. It is removed once it ended, so the next tool of the same name can run.
+/// tool container, from the database's image and profile, with the snapshot volume mounted writable at the tool's
+/// target and the broker volume mounted read-only at `snapshot::BROKERS_TARGET`. It has no egress: the admin role's
+/// CCSD brokers are its only way to Postgres, and it holds no password (ccsd ADR 0013, step 12). It is removed once
+/// it ended, so the next tool of the same name can run.
 struct ProviderTools<'a> {
     spec: &'a Spec,
     image: WireImage,
     profile: String,
     db: String,
     volume: String,
+    /// The provider volume that holds only the admin role's broker sockets.
+    broker_volume: String,
     memory_bytes: u64,
     /// The database service's own bounds. A tool job runs from its image and profile, within its limits.
     cpus: Option<f64>,
@@ -775,12 +779,18 @@ impl<'a> ProviderTools<'a> {
             .ok_or_else(|| format!("snapshot: service {} is not in the spec", snap.service))?;
         let tier = spec.tier.clone().unwrap_or_default();
         let mapped = map_workload(w, &tier, node_of(spec)).map_err(|e| e.join("; "))?;
+        // The brokers must be there before a tool runs: a broker volume of sockets only, each one listening.
+        let not_ready = snapshot::native_broker_refusals(spec);
+        if !not_ready.is_empty() {
+            return Err(not_ready.join("; "));
+        }
         Ok(ProviderTools {
             spec,
             image: mapped.image,
             profile: mapped.profile,
             db: w.name.clone(),
             volume: n.volume.clone(),
+            broker_volume: n.brokers.volume.clone(),
             memory_bytes: mapped.limits.memory_bytes.unwrap_or(256 * MIB),
             cpus: mapped.limits.cpus,
             pids: mapped.limits.pids,
@@ -821,7 +831,8 @@ impl NativeTools for ProviderTools<'_> {
             env: env.into_iter().collect(),
             profile: self.profile.clone(),
             credentials_mode: "none".into(),
-            egress: vec![self.db.clone()],
+            // No network: the brokers' sockets are the tool's only way to the database.
+            egress: Vec::new(),
             memory_bytes: self.memory_bytes,
             cpus: self.cpus,
             pids: self.pids,
@@ -831,6 +842,10 @@ impl NativeTools for ProviderTools<'_> {
             output_mount: Some(SourceMount {
                 volume: self.volume.clone(),
                 path: snapshot::TARGET.into(),
+            }),
+            broker_mount: Some(SourceMount {
+                volume: self.broker_volume.clone(),
+                path: snapshot::BROKERS_TARGET.into(),
             }),
         };
         let inc = jobs
@@ -1056,6 +1071,11 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             return Ok(Report { code: 2, lines });
         }
     };
+    // A snapshot's brokers are checked before any change, so a deploy whose snapshot cannot be taken changes nothing.
+    let brokers = snapshot::native_broker_refusals(spec);
+    if !brokers.is_empty() {
+        return Ok(refused(brokers));
+    }
     let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
     // Refuse a bad scale block before any deploy step changes anything.
     let configs = match wire_configs(spec) {
@@ -1161,6 +1181,11 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
         Ok(c) => c,
         Err(rs) => return Ok(refused(rs)),
     };
+    // The deploy refuses a snapshot whose brokers are not ready, so the plan does too.
+    let brokers = snapshot::native_broker_refusals(spec);
+    if !brokers.is_empty() {
+        return Ok(refused(brokers));
+    }
     let backend = connect(spec)?;
     if reach == Reach::Apply {
         return reconcile(spec, &backend, &want);
@@ -2353,6 +2378,10 @@ mod tests {
     // so the real wire client, the real `Deployer` and the legacy snapshot code run. No process starts: the test's
     // operator thread plays the database tools and the migration. The node registry is a small HTTP server in this
     // test that checks every digest it is sent. No fastenv server and no Postgres ran.
+    //
+    // The snapshot goes through the admin role's brokers (feature `melt-native-snapshot-through-brokers`, ccsd ADR
+    // 0013, step 12): the broker volume `pgb` holds one listening socket per broker, which this test binds in place
+    // of `ccsd-pg-broker`. No password, `.pgpass` file or secret is in the spec or any directory of the test.
 
     use melt_runtime::native_app::AppHealth;
     use std::collections::HashMap;
@@ -2362,12 +2391,18 @@ mod tests {
 
     const PG_BIN: &str = "/usr/lib/postgresql/16/bin";
 
-    /// A served fixture provider with a snapshot volume, and a spec of a database, one job and an api.
+    /// The socket numbers of the admin role's brokers in the broker volume: main, maintenance, staging, scratch.
+    const BROKERS: [u16; 4] = [6571, 6572, 6573, 6574];
+
+    /// A served fixture provider with a snapshot volume and a broker volume, and a spec of a database, one job and
+    /// an api.
     struct Native {
         dir: PathBuf,
         provider: FixtureProvider,
         /// The `limits` of every snapshot tool job the provider received, recorded by the operator thread.
         tool_limits: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// The brokers' listening sockets, held for the test's life.
+        _brokers: Vec<std::os::unix::net::UnixListener>,
     }
 
     impl Native {
@@ -2376,8 +2411,17 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("melt")).unwrap();
             fs::create_dir_all(dir.join("vols").join("snaps")).unwrap();
+            fs::create_dir_all(dir.join("vols").join("pgb")).unwrap();
             fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
-            fs::write(dir.join("pg_pw"), "s3cret").unwrap();
+            let brokers = BROKERS
+                .iter()
+                .map(|s| {
+                    std::os::unix::net::UnixListener::bind(
+                        dir.join("vols/pgb").join(format!(".s.PGSQL.{s}")),
+                    )
+                    .unwrap()
+                })
+                .collect();
             let provider = FixtureProvider::new();
             provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
             provider.set_egress(&["db"]);
@@ -2387,7 +2431,22 @@ mod tests {
                 dir,
                 provider,
                 tool_limits: Arc::default(),
+                _brokers: brokers,
             }
+        }
+
+        /// The host directory behind the broker volume `pgb`.
+        fn brokers_dir(&self) -> PathBuf {
+            self.dir.join("vols").join("pgb")
+        }
+
+        /// The `broker_volume:` of the snapshot section.
+        fn broker_volume(&self) -> String {
+            let [m, t, s, v] = BROKERS;
+            format!(
+                "broker_volume: {{volume: pgb, volume_dir: {}, main: {m}, maintenance: {t}, staging: {s}, scratch: {v}}}",
+                self.brokers_dir().display()
+            )
         }
 
         fn snaps(&self) -> PathBuf {
@@ -2398,15 +2457,16 @@ mod tests {
         fn spec(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> Spec {
             let d = self.dir.display();
             Spec::parse(&format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n{BOUNDS}    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n{BOUNDS}    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
             ))
             .unwrap()
         }
 
         fn snapshot_spec(&self) -> Spec {
             let top = format!(
-                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, port: 6543, user: app_admin, database: app, password_secret: pg_pw}}\n",
-                self.snaps().display()
+                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, user: app_admin, database: app, {}}}\n",
+                self.snaps().display(),
+                self.broker_volume()
             );
             // The migration runs until the operator thread finishes it.
             self.spec(&top, "", "    entrypoint: [/migrate]\n", "")
@@ -2482,11 +2542,37 @@ mod tests {
                         "pg_restore" => "pg_restore into melt_restore".to_string(),
                         _ => format!("psql {}", after("-f").unwrap().rsplit('/').next().unwrap()),
                     };
-                    // A tool that connects reaches the database by its egress name. Listing a dump connects to nothing.
+                    // A tool that connects reaches the database only through the admin role's broker on the database
+                    // it names, in the broker volume mounted read-only. Listing a dump connects to nothing.
                     if what != "pg_restore --list" {
-                        assert_eq!(after("-h").as_deref(), Some("db"), "{cmd:?}");
+                        assert_eq!(after("-h").as_deref(), Some("/run/pg-brokers"), "{cmd:?}");
+                        let want = match after("-d").as_deref() {
+                            Some("app") => BROKERS[0],
+                            Some("template1") => BROKERS[1],
+                            Some("melt_restore") => BROKERS[2],
+                            Some("melt_verify") => BROKERS[3],
+                            other => panic!("a tool asked for the database {other:?}: {cmd:?}"),
+                        };
+                        assert_eq!(after("-p"), Some(want.to_string()), "{cmd:?}");
                     }
-                    assert_eq!(spec["network"]["egress"], serde_json::json!(["db"]));
+                    assert_eq!(
+                        spec["network"]["egress"],
+                        serde_json::json!([]),
+                        "a tool has no network"
+                    );
+                    assert_eq!(
+                        spec["volumes"],
+                        serde_json::json!([
+                            {"name": "snaps", "path": "/run/snapshot", "read_only": false},
+                            {"name": "pgb", "path": "/run/pg-brokers", "read_only": true},
+                        ]),
+                        "the broker volume is mounted read-only and nothing else is mounted"
+                    );
+                    let env = spec["env"].as_object().cloned().unwrap_or_default();
+                    assert!(
+                        !env.keys().any(|k| k.starts_with("PGPASS")),
+                        "a tool holds no password: {env:?}"
+                    );
                     log.lock().unwrap().push(what);
                     provider.finish("db-snapshot", 0);
                 }
@@ -2541,6 +2627,8 @@ mod tests {
             !n.snaps().join(label).join(".pgpass").exists(),
             "the password file was left behind"
         );
+        // No password file was ever written, anywhere under the test's directories.
+        assert_eq!(pgpass_files(&n.dir), Vec::<PathBuf>::new());
         // The failed migration restored the snapshot after the run was unwound: prepare, restore, swap.
         assert_eq!(
             seen,
@@ -2638,6 +2726,23 @@ mod tests {
         assert!(e.contains("disk_bytes\":null"), "{e}");
     }
 
+    /// Every file under `dir` named `.pgpass`.
+    fn pgpass_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(e.path()),
+                    _ if e.file_name() == ".pgpass" => out.push(e.path()),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn a_native_snapshot_section_is_parsed_with_its_native_fields_and_refused_without_them() {
         let n = Native::new("snapparse");
@@ -2645,12 +2750,26 @@ mod tests {
         let snap = s.snapshot.as_ref().unwrap();
         let native = snap.native.as_ref().unwrap();
         assert_eq!(native.volume, "snaps");
-        assert_eq!((native.port, native.user.as_str()), (6543, "app_admin"));
+        assert_eq!(
+            (native.brokers.main, native.user.as_str()),
+            (BROKERS[0], "app_admin")
+        );
+        assert_eq!(native.brokers.volume, "pgb");
+        assert_eq!(native.brokers.volume_dir, n.brokers_dir());
+        assert_eq!(
+            (
+                native.brokers.maintenance,
+                native.brokers.staging,
+                native.brokers.scratch
+            ),
+            (BROKERS[1], BROKERS[2], Some(BROKERS[3]))
+        );
         assert_eq!(s.snapshots_dir(), n.snaps());
         let d = n.dir.display();
         let base = format!(
             "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/s, token_file: {d}/t, deployment: nr}}\nruntime: {{root: {d}/melt, cgroup: /sys/fs/cgroup/melt}}\njobs:\n  - {{name: migrate, image: 'registry.example/app:1@{DIGEST}', entrypoint: [/m], profile: native-service, after: [db]}}\nservices:\n  - {{name: db, image: 'registry.example/db:1@{DIGEST}', entrypoint: [/db], profile: native-service, secrets: {{pg_pw: {d}/pg_pw}}, health: {{kind: tcp, port: 6543}}}}\n"
         );
+        let bv = n.broker_volume();
         for (snapshot, want) in [
             (
                 format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}}}\n"),
@@ -2660,14 +2779,98 @@ mod tests {
                 format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps}}\n"),
                 "volume_dir is required",
             ),
+            // Defeat run of the password path: a password secret, even one the database holds, is refused by
+            // name. The snapshot never reads a password.
             (
-                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, port: 6543, user: u, database: app, password_secret: nope}}\n"),
-                "password_secret nope is not a secret of service db",
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app, password_secret: nope, {bv}}}\n"),
+                "snapshot: password_secret is refused. A snapshot reaches Postgres only through the admin role's CCSD brokers",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app, password_secret: pg_pw, {bv}}}\n"),
+                "snapshot: password_secret is refused",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, port: 6543, user: u, database: app, {bv}}}\n"),
+                "snapshot: port is refused",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app}}\n"),
+                "broker_volume is required with the native fields",
+            ),
+            // Defeat run of the read-only mount: a broker volume that is the snapshot's writable volume is refused
+            // by name, so a broker socket is never mounted writable.
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: pgb, volume_dir: {d}/v, user: u, database: app, {bv}}}\n"),
+                "is the snapshot's own volume, which the tools write. A broker socket is never mounted writable",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {}, user: u, database: app, {bv}}}\n", n.dir.join("vols").display()),
+                "overlap",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app, broker_volume: {{volume: pgb, volume_dir: {d}/b, main: 1, maintenance: 1, staging: 2}}}}\n"),
+                "names socket 1 twice",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app, broker_volume: {{volume: pgb, volume_dir: {d}/b, main: 1, maintenance: 2}}}}\n"),
+                "broker_volume needs staging",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app, {bv}, brokers: {{maintenance: {{endpoint: {d}/m, socket: 1}}, staging: {{endpoint: {d}/m, socket: 2}}}}}}\n"),
+                "On provider: fastenv name broker_volume",
             ),
         ] {
             let e = Spec::parse(&format!("{base}{snapshot}")).unwrap_err();
             assert!(e.contains(want), "{snapshot}: {e}");
         }
+        // A broker volume that a workload also mounts is refused: only the snapshot's tools mount it.
+        let shared = base.replace(
+            "health: {kind: tcp",
+            "volumes: {pgb: /var/run/b}, health: {kind: tcp",
+        );
+        let e = Spec::parse(&format!(
+            "{shared}snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, user: u, database: app, {bv}}}\n"
+        ))
+        .unwrap_err();
+        assert!(
+            e.contains("broker_volume volume pgb is a volume of a workload"),
+            "{e}"
+        );
+    }
+
+    /// Before any change, a native deploy refuses a broker volume that holds anything but sockets, or a broker the
+    /// snapshot names that nothing listens on. Nothing reaches the provider.
+    #[test]
+    fn a_native_snapshot_whose_brokers_are_not_ready_is_refused_before_any_change() {
+        let n = Native::new("snapready");
+        fs::write(n.brokers_dir().join("password"), "not a socket").unwrap();
+        let r = deploy(&n.snapshot_spec()).unwrap();
+        assert_eq!(r.code, 2, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("holds password, which is not a socket")),
+            "{:?}",
+            r.lines
+        );
+        fs::remove_file(n.brokers_dir().join("password")).unwrap();
+        fs::remove_file(n.brokers_dir().join(format!(".s.PGSQL.{}", BROKERS[2]))).unwrap();
+        let r = deploy(&n.snapshot_spec()).unwrap();
+        assert_eq!(r.code, 2, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("broker_volume staging: no CCSD Postgres broker listens at")),
+            "{:?}",
+            r.lines
+        );
+        assert!(n.provider.effects().is_empty(), "a refusal changes nothing");
+        // `melt deploy restore` refuses the same, before any tool job.
+        let Err(e) = restore(&n.snapshot_spec(), "r1-19700101T000000Z") else {
+            panic!("a restore ran with a broker missing");
+        };
+        assert!(e.contains("no CCSD Postgres broker listens at"), "{e}");
+        assert!(n.provider.effects().is_empty());
     }
 
     // run_once: the native replacement for skip_if_exists ----------------------------------------------------
