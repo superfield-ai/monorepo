@@ -14,9 +14,10 @@
 //! layout moves. A file is never written in place: the tree's entry may be a hard link into the layer cache, and
 //! the rename replaces only that link.
 //!
-//! Every copy is written first, then one `syncfs` makes all of them durable, and only then is each renamed over its
-//! entry. No rename ever names a copy whose bytes are not on disk, as with a `fsync` per copy, but an image of
-//! hundreds of programs waits for one flush instead of hundreds of journal commits.
+//! Every copy is written first. Then each copy is flushed with its own `fsync`, [`FLUSHERS`] at a time, and only
+//! when all have returned is each renamed over its entry. No rename ever names a copy whose bytes are not on disk.
+//! Flushes that run together share the file system's journal commits, so an image of hundreds of programs waits for
+//! a few commits instead of one commit per copy, one after another.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -90,17 +91,29 @@ pub(crate) fn tree(root: &Path) -> io::Result<Changed> {
     Ok(job.changed)
 }
 
-/// Flush the file system that holds `root`, every file on it included. `syncfs` reports a write-back error of the
-/// file system since Linux 5.8.
-fn sync_file_system(root: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let dir = File::open(root)?;
-    // SAFETY: syncfs takes an open descriptor, which `dir` holds for the call, and touches no memory.
-    if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+/// How many copies are flushed at once. Not `syncfs`: it waits for every dirty page of the whole file system, which
+/// on a shared host is other programs' writes too, and a loaded test spent most of 24 minutes in it.
+const FLUSHERS: usize = 16;
+
+/// `fsync` each copy, [`FLUSHERS`] at a time. Returns the first error after every flush has returned.
+fn flush_all(copies: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let flushers: Vec<_> = (0..FLUSHERS.min(copies.len()))
+            .map(|_| {
+                s.spawn(|| -> io::Result<()> {
+                    while let Some((copy, _)) = copies.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        File::open(copy)?.sync_all()?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        flushers.into_iter().try_for_each(|f| {
+            f.join()
+                .unwrap_or_else(|_| Err(io::Error::other("a flush thread panicked")))
+        })
+    })
 }
 
 struct Job<'a> {
@@ -117,13 +130,13 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    /// Make every copy durable with one flush, then rename each over its entry. A rename that fails leaves the
+    /// Make every copy durable ([`flush_all`]), then rename each over its entry. A rename that fails leaves the
     /// copies after it for [`tree`] to remove.
     fn commit(&mut self) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        sync_file_system(self.root)?;
+        flush_all(&self.pending)?;
         let mut left = std::mem::take(&mut self.pending).into_iter();
         while let Some((tmp, path)) = left.next() {
             if let Err(e) = fs::rename(&tmp, &path) {
@@ -321,7 +334,7 @@ fn write_new(original: &Path, tmp: &Path, meta: &fs::Metadata, r: &Rewrite) -> i
         }
     }
     // The owner's bits only. No set-id bit: nothing here runs with another identity.
-    // Not flushed here: [`Job::commit`] flushes every copy at once, before any rename.
+    // Not flushed here: [`Job::commit`] flushes the copies together, before any rename.
     out.set_permissions(fs::Permissions::from_mode(
         meta.permissions().mode() & 0o1777,
     ))
