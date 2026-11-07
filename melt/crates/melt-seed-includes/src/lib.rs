@@ -101,11 +101,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(unknown.contains("unknown include"), "{unknown}");
-        let twice = parse_seed(
-            r#"{"version":1,"include":["melt-queue","melt-queue"],"statements":[]}"#,
-        )
-        .unwrap_err()
-        .to_string();
+        let twice =
+            parse_seed(r#"{"version":1,"include":["melt-queue","melt-queue"],"statements":[]}"#)
+                .unwrap_err()
+                .to_string();
         assert!(twice.contains("included twice"), "{twice}");
     }
 
