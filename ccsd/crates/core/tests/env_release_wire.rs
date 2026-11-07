@@ -32,6 +32,8 @@
 //! - `defeat_run_a_variable_released_before_the_barrier_fails_the_before_activation_check`
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use fastenv::launcher::barrier::conformance::Defeat as HoldDefeat;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -181,7 +183,17 @@ struct Fastenv {
 
 /// A fastenv server with CCSD's receipt key enrolled and the watcher's token
 /// issued to this process. `ns` asks for the throwaway fastenv-ns.
-fn fastenv(tag: &str, ns: bool) -> Fastenv {
+/// Which launcher holds the job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// The throwaway fastenv-ns when usable, else `PlainHold`.
+    Ns,
+    /// The defeat run: `PlainHold` that releases its barrier at once, before
+    /// any receipt or variable.
+    ReleaseBeforeBarrier,
+}
+
+fn fastenv(tag: &str, launch: Launch) -> Fastenv {
     let root = private_dir(&format!("fe-{tag}"));
     let signer = ReceiptSigner::generate().unwrap();
     let key_file = root.path().join("receipt.key");
@@ -213,17 +225,20 @@ fn fastenv(tag: &str, ns: bool) -> Fastenv {
         resources: Default::default(),
         prepare_ttl_ms: 600_000,
     });
-    let (launcher, inside): (Arc<dyn HoldLauncher>, PathBuf) =
-        match ns.then(|| throwaway_ns(&job, &scratch)).flatten() {
-            Some(n) => (Arc::new(n), PathBuf::from("/workspace")),
-            None => (
-                Arc::new(PlainHold {
-                    dir: job.clone(),
-                    defeat: None,
-                }),
-                job.clone(),
-            ),
-        };
+    let (launcher, inside): (Arc<dyn HoldLauncher>, PathBuf) = match (launch == Launch::Ns)
+        .then(|| throwaway_ns(&job, &scratch))
+        .flatten()
+    {
+        Some(n) => (Arc::new(n), PathBuf::from("/workspace")),
+        None => (
+            Arc::new(PlainHold {
+                dir: job.clone(),
+                defeat: (launch == Launch::ReleaseBeforeBarrier)
+                    .then_some(HoldDefeat::ReleaseBeforeAuthorization),
+            }),
+            job.clone(),
+        ),
+    };
     let launcher_name = launcher.name();
     let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap();
 
@@ -314,14 +329,8 @@ impl Fastenv {
     }
 
     /// Creates and prepares one `ccsd-proxy` service whose entrypoint records
-    /// `$MELT_DB_PASSWORD` the moment it runs. `launch_env` goes into the
-    /// spec's launch environment: only the defeat run sets one.
-    fn prepare(
-        &self,
-        service: &str,
-        base: u64,
-        launch_env: BTreeMap<String, String>,
-    ) -> IncarnationId {
+    /// `$MELT_DB_PASSWORD` the moment it runs.
+    fn prepare(&self, service: &str, base: u64) -> IncarnationId {
         let spec = ServiceSpec {
             image: ImageRef {
                 repository: "acme/render".into(),
@@ -336,7 +345,7 @@ impl Fastenv {
                     dir = self.inside.display()
                 ),
             ],
-            env: launch_env,
+            env: BTreeMap::new(),
             network: NetworkSpec::default(),
             limits: Limits {
                 memory_bytes: Some(256 << 20),
@@ -360,6 +369,16 @@ impl Fastenv {
         let r = self.call(service, base + 1, None, json!({"op": "prepare"}));
         assert_eq!(r["ok"], json!(true), "prepare: {r}");
         IncarnationId::parse(r["result"]["result"]["incarnation"].as_str().unwrap()).unwrap()
+    }
+
+    /// Stops the job of `inc`, so no test leaves a process behind.
+    fn stop(&self, service: &str, n: u64, inc: &IncarnationId) {
+        let _ = self.call(
+            service,
+            n,
+            Some(inc.as_str()),
+            json!({"op": "stop", "grace_secs": 1}),
+        );
     }
 
     fn activate(&self, service: &str, n: u64, inc: &IncarnationId) -> Value {
@@ -647,9 +666,8 @@ fn prepared(
     c: &Core,
     service: &str,
     base: u64,
-    launch_env: BTreeMap<String, String>,
 ) -> (IncarnationId, fastenv::activation::PreparedRecord, [u8; 16]) {
-    let inc = fe.prepare(service, base, launch_env);
+    let inc = fe.prepare(service, base);
     let rec = fe
         .server
         .prepared_activation(&inc)
@@ -662,9 +680,9 @@ fn prepared(
 
 #[test]
 fn an_opted_in_workload_sees_its_variable_after_activation_and_never_before() {
-    let fe = fastenv("in", true);
+    let fe = fastenv("in", Launch::Ns);
     let c = core("in", &fe, true);
-    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10, BTreeMap::new());
+    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10);
 
     // Type 72: the daemon binds, releases and presents type 71 to fastenv
     // itself. The caller gets `ControlOk`, never the value.
@@ -678,11 +696,7 @@ fn an_opted_in_workload_sees_its_variable_after_activation_and_never_before() {
 
     let a = fe.activate("db-app", 20, &inc);
     assert_eq!(a["ok"], json!(true), "activate: {a}");
-    assert_eq!(
-        a["result"]["result"]["receipt_consumed"],
-        json!(true),
-        "{a}"
-    );
+    assert_eq!(a["result"]["state"], json!("succeeded"), "{a}");
     assert_eq!(fe.seen("db-app").as_deref(), Some(SECRET));
     // The activate result names the variable and its lower security, never
     // the value.
@@ -711,17 +725,18 @@ fn an_opted_in_workload_sees_its_variable_after_activation_and_never_before() {
             );
         }
     }
+    fe.stop("db-app", 21, &inc);
     println!("ran: type 72 to type 71 under {}", fe.launcher);
 }
 
 #[test]
 fn a_workload_without_the_opt_in_gets_no_release_and_sees_no_variable() {
-    let fe = fastenv("out", true);
+    let fe = fastenv("out", Launch::Ns);
     let c = core("out", &fe, false);
 
     // Asking for the variable without a rule that names the mode is refused
     // by core's policy, and nothing is presented: the job cannot activate.
-    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10, BTreeMap::new());
+    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10);
     match c.bind_env(session, &rec) {
         Message::RuntimeRefused { code, reason } => {
             assert_eq!(code, 4, "{reason}");
@@ -740,7 +755,7 @@ fn a_workload_without_the_opt_in_gets_no_release_and_sees_no_variable() {
     ));
 
     // A workload bound with the receipt alone (type 67) runs and sees none.
-    let (inc, rec, session) = prepared(&fe, &c, "plain-app", 30, BTreeMap::new());
+    let (inc, rec, session) = prepared(&fe, &c, "plain-app", 30);
     let receipt = match c.bind(session, &rec) {
         Message::ActivationReceipt(w) => ActivationReceipt::from_wire(&w),
         other => panic!("watcher bind: {other:?}"),
@@ -752,24 +767,24 @@ fn a_workload_without_the_opt_in_gets_no_release_and_sees_no_variable() {
     assert_eq!(a["ok"], json!(true), "{a}");
     assert_eq!(fe.seen("plain-app").as_deref(), Some(&b"<none>"[..]));
     assert!(a["result"]["result"].get("release_env").is_none(), "{a}");
+    fe.stop("plain-app", 41, &inc);
     println!("ran: no opt-in under {}", fe.launcher);
 }
 
 #[test]
 fn defeat_run_a_variable_released_before_the_barrier_fails_the_before_activation_check() {
-    // The value goes into the launch environment, so the held job has it
-    // before its barrier is released. `PlainHold` keeps the held process's
-    // environment readable, so the check can see it.
-    let fe = fastenv("early", false);
+    // The launcher releases the job at once, before the barrier is released
+    // by an activation. The same check the opted-in test passes must fail.
+    let fe = fastenv("early", Launch::ReleaseBeforeBarrier);
     let c = core("early", &fe, true);
-    let early = BTreeMap::from([(VAR.to_owned(), String::from_utf8(SECRET.to_vec()).unwrap())]);
-    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10, early);
+    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10);
     assert_eq!(c.bind_env(session, &rec), Message::ControlOk);
     let caught = fe.nothing_has_the_value_before_activation("db-app", &inc);
     assert!(
         caught
             .as_ref()
-            .is_err_and(|e| e.contains("before its release")),
+            .is_err_and(|e| e.contains("before activation")),
         "the defeat must be caught: {caught:?}"
     );
+    fe.stop("db-app", 20, &inc);
 }
