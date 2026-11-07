@@ -7,7 +7,9 @@
 //!   grant gate, with CCSD's receipt key enrolled. The launcher is the installed fastenv-ns named by
 //!   `FASTENV_THROWAWAY_NS` (`NsHold`, the production launcher), which must list `barrier`, `relay` and
 //!   `release-env`: the spec's `MELT_DB_*` settings reach the job only through a launcher that delivers a job
-//!   environment, and the readiness probe only through the relay. Without it the deploy tests fail by name. The
+//!   environment, and the readiness probe only through the relay. With `FASTENV_THROWAWAY_NS` unset each deploy test
+//!   prints `not run:` with the reason and returns, as fastenv's `grant_host_*` tests do, and `ci/not-run-in-ci.tsv`
+//!   names it. With it set to a launcher that cannot serve, the test fails by name. The
 //!   ccsd daemon (`Daemon`) on its real Unix socket with a real store, its watcher enrolled by
 //!   `fastenv_watch::enroll` from real files, exactly as `ccsd --fastenv` does. `melt deploy` talks to both
 //!   through its own clients, as the binary does.
@@ -221,6 +223,17 @@ fn an_opt_in_the_native_provider_cannot_bind_is_refused_by_field() {
 
 // ---- fastenv, in process ---------------------------------------------------------------
 
+/// Whether the deploy tests run: `FASTENV_THROWAWAY_NS` names the launcher. Prints "not run" and why otherwise.
+fn grant_host(test: &str) -> bool {
+    if std::env::var_os("FASTENV_THROWAWAY_NS").is_some() {
+        return true;
+    }
+    eprintln!(
+        "not run: {test}: FASTENV_THROWAWAY_NS is not set; the deploy tests need the installed fastenv-ns, such as /usr/local/libexec/fastenv/fastenv-ns, with barrier, relay and release-env"
+    );
+    false
+}
+
 /// The installed fastenv-ns at `FASTENV_THROWAWAY_NS`, when its probe says `ok` and it lists every feature the
 /// deploy needs. `Err` names what is missing.
 fn throwaway_ns(job: &Path, scratch: &Path) -> Result<fastenv::launcher::ns_hold::NsHold, String> {
@@ -329,7 +342,7 @@ fn fastenv(dir: &Path) -> Fastenv {
     });
     let launcher: Arc<dyn HoldLauncher> = match throwaway_ns(&job, &scratch) {
         Ok(ns) => Arc::new(ns),
-        Err(why) => panic!("not run: {why}"),
+        Err(why) => panic!("FASTENV_THROWAWAY_NS is set, yet the launcher cannot serve: {why}"),
     };
     let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap();
     // `host` must outlive the server: its directory is the cgroup root.
@@ -687,6 +700,11 @@ fn stop_all(spec: &Spec) {
 
 #[test]
 fn an_opted_in_workload_in_a_development_profile_sees_its_variable_only_after_activation() {
+    if !grant_host(
+        "an_opted_in_workload_in_a_development_profile_sees_its_variable_only_after_activation",
+    ) {
+        return;
+    }
     let dir = Dir::new("dev");
     let fe = fastenv(&dir.0);
     let c = core(&dir.0, &fe, Profile::Development);
@@ -714,6 +732,9 @@ fn an_opted_in_workload_in_a_development_profile_sees_its_variable_only_after_ac
 
 #[test]
 fn a_production_profile_is_refused_by_name_and_the_held_job_never_runs() {
+    if !grant_host("a_production_profile_is_refused_by_name_and_the_held_job_never_runs") {
+        return;
+    }
     let dir = Dir::new("team");
     let fe = fastenv(&dir.0);
     // `Team` is the first profile that is not Development; every production profile after it is refused the same way.
@@ -735,6 +756,9 @@ fn a_production_profile_is_refused_by_name_and_the_held_job_never_runs() {
 
 #[test]
 fn defeat_run_a_release_sent_before_prepare_fails_the_before_activation_check() {
+    if !grant_host("defeat_run_a_release_sent_before_prepare_fails_the_before_activation_check") {
+        return;
+    }
     let dir = Dir::new("early");
     let fe = fastenv(&dir.0);
     let c = core(&dir.0, &fe, Profile::Development);
