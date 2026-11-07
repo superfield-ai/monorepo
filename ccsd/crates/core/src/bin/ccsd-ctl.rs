@@ -631,17 +631,17 @@ fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
             Ok(())
         }
         Err(ImportFailure::Unreachable(e)) => Err(Failure::Core(e)),
-        Err(ImportFailure::Refused(Message::RuntimeRefused { reason, .. }))
-            if reason == "Vault(AlreadyImported)" =>
-        {
-            Err(Failure::Core(format!(
-                "refused: {} already holds an active version in the ccsd at {}; \
-                 nothing changed. Name --replace to replace it",
-                a.path,
-                socket.display()
-            )))
-        }
-        Err(ImportFailure::Refused(other)) => Err(refused(socket, other)),
+        Err(ImportFailure::Refused(reply)) => match *reply {
+            Message::RuntimeRefused { reason, .. } if reason == "Vault(AlreadyImported)" => {
+                Err(Failure::Core(format!(
+                    "refused: {} already holds an active version in the ccsd at {}; \
+                     nothing changed. Name --replace to replace it",
+                    a.path,
+                    socket.display()
+                )))
+            }
+            other => Err(refused(socket, other)),
+        },
     }
 }
 

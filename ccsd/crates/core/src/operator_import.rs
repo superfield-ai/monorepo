@@ -186,7 +186,7 @@ pub enum ImportFailure {
     /// The socket could not be reached or the reply could not be read.
     Unreachable(String),
     /// Core answered with a refusal or an unexpected message.
-    Refused(Message),
+    Refused(Box<Message>),
 }
 
 /// One request on a new connection to core's socket, and core's reply.
@@ -274,7 +274,7 @@ pub fn import(
             Message::ControlOk => created_vault = true,
             // Another administrator made it in between.
             Message::RuntimeRefused { reason, .. } if reason == "Vault(Exists)" => {}
-            other => return Err(ImportFailure::Refused(other)),
+            other => return Err(ImportFailure::Refused(Box::new(other))),
         }
         reply = call(socket, message(), timeout)?;
     }
@@ -283,7 +283,7 @@ pub fn import(
             version,
             created_vault,
         }),
-        other => Err(ImportFailure::Refused(other)),
+        other => Err(ImportFailure::Refused(Box::new(other))),
     }
 }
 
