@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1602
+rule_count: 1604
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -58,7 +58,7 @@ nodes:
   2bc0827e581f: [AUTH-T-008, external-auth-provider-outage, threat, AUTH, blueprints/auth]
   5a23762c9b47: [AUTH-T-009, session-token-xss-exfiltration, threat, AUTH, blueprints/auth]
   2e60e9e971a2: [AUTH-T-010, agent-credential-leaked-in-logs, threat, AUTH, blueprints/auth]
-  24cd299b632f: [AUTH-P-001, passkey-first-password-never, principle, AUTH, blueprints/auth]
+  24cd299b632f: [AUTH-P-001, password-primary-passkey-optional, principle, AUTH, blueprints/auth]
   98659756871c: [AUTH-P-002, tokens-opaque-to-browsers, principle, AUTH, blueprints/auth]
   adff78a52d6d: [AUTH-P-003, agent-credentials-scoped-and-short-lived, principle, AUTH, blueprints/auth]
   fe40f06bf5c2: [AUTH-P-004, credential-domains-stay-separate, principle, AUTH, blueprints/auth]
@@ -76,6 +76,7 @@ nodes:
   583a1a04f43b: [AUTH-D-007, key-recovery-without-passwords, design_pattern, AUTH, blueprints/auth]
   e6c8393de085: [AUTH-D-008, http-only-session-cookies, design_pattern, AUTH, blueprints/auth]
   61846075d02a: [AUTH-D-009, token-revocation-store, design_pattern, AUTH, blueprints/auth]
+  393d1bf8a207: [AUTH-D-010, admin-issued-password-credential, design_pattern, AUTH, blueprints/auth]
   f45cd0927a41: [AUTH-A-001, single-application-passkey-auth, architecture, AUTH, blueprints/auth]
   1e1cdc5ea63a: [AUTH-A-002, federated-identity-self-hosted-fallback, architecture, AUTH, blueprints/auth]
   ec6383e4a5ef: [AUTH-A-003, agent-aware-auth-gateway, architecture, AUTH, blueprints/auth]
@@ -1079,6 +1080,7 @@ nodes:
   6908518a3111: [IMPL-ARCH-RS-028, antipattern-implicit-build-coupling, implementation, IMPL-ARCH-RS, implementations/rs/arch-rs]
   96b9779798bf: [IMPL-AUTH-RS-001, auth-data-in-graph-model, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   a4a23ee8e667: [IMPL-AUTH-RS-002, passkey-webauthn-fido2, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
+  70f36ec2ad78: [IMPL-AUTH-RS-033, password-argon2id-admin-issued, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   7704ad62af58: [IMPL-AUTH-RS-003, challenge-response-flow, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   6157a46d0025: [IMPL-AUTH-RS-004, bip39-recovery-shard, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   5c1aeec07db5: [IMPL-AUTH-RS-005, es256-signing, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
@@ -1688,6 +1690,7 @@ edges:
 - [6db7c60cbba6, depends_on, adff78a52d6d]
 - [6db7c60cbba6, depends_on, b38917607d24]
 - [51b316e8cf7f, depends_on, 24cd299b632f]
+- [51b316e8cf7f, depends_on, b38917607d24]
 - [b23a5949b8dc, depends_on, 0962b79e682e]
 - [2bc0827e581f, depends_on, 701fb5c194b8]
 - [5a23762c9b47, depends_on, 98659756871c]
@@ -1705,6 +1708,8 @@ edges:
 - [583a1a04f43b, mitigates, 8122afb85345]
 - [e6c8393de085, mitigates, 5a23762c9b47]
 - [61846075d02a, mitigates, 6db7c60cbba6]
+- [393d1bf8a207, mitigates, 8122afb85345]
+- [393d1bf8a207, mitigates, 51b316e8cf7f]
 - [eb8f9a2630ca, verifies, 24cd299b632f]
 - [022df6c2433d, verifies, 24cd299b632f]
 - [6d5f068940bd, verifies, 0ce2a38691c6]
@@ -3755,6 +3760,8 @@ edges:
 - [96b9779798bf, implements, f45cd0927a41]
 - [a4a23ee8e667, implements, 91782768755f]
 - [a4a23ee8e667, implements, 24cd299b632f]
+- [70f36ec2ad78, implements, 393d1bf8a207]
+- [70f36ec2ad78, implements, 24cd299b632f]
 - [7704ad62af58, implements, 91782768755f]
 - [6157a46d0025, implements, 583a1a04f43b]
 - [5c1aeec07db5, implements, 7a27eb77385c]

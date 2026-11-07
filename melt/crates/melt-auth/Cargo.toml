@@ -7,7 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+# Argon2id: the recovery shard key, and password hashes as PHC strings verified in constant time (`password-hash`).
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 base64 = "0.23.1"
 bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = "0.4.3"

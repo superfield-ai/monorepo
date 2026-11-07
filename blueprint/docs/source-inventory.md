@@ -9,12 +9,12 @@ Snapshot: 2026-11-02. Counts come from parsing the files in Blueprint; they are 
 | `rules/blueprints/*.yaml` | 15 files, 1,046 rules | Canonical, stack-independent rule records. |
 | `rules/implementations/rs/*.yaml` | 12 files, 258 rules | Rust implementation records. `state-machine-rs.yaml` is also the orchestrator definition. Its `rules` list holds IMPL-SM-RS-001 to -010 for the state kinds and hard gates. |
 | `rules/implementations/ts/*.yaml` | 10 files, 297 rules | TypeScript implementation records. |
-| `rules/graph.yaml` | Generated index for 1,602 rule nodes and their edges | Derived lookup and provenance aid; do not count as independent examples. |
+| `rules/graph.yaml` | Generated index for 1,604 rule nodes and their edges | Derived lookup and provenance aid; do not count as independent examples. |
 | `rules/changelog.yaml` | Rule change history | Version and deprecation context; not an answer label by itself. |
 | `examples/` | Workflow YAML, CI templates, hooks, and PR template | Candidate scenarios and artifacts after review; examples may restate rules and must be grouped with their source family during splitting. |
 | `development/` and `docs/technical/` | Interview, state-machine, and UX working documents | Context only until each document's authority and currency are reviewed. |
 
-The 1,602 rules comprise 148 threats, 161 principles, 191 design patterns, 35 architectures, 369 checklists, 144 antipatterns, and 554 implementation records. Seven rules are marked deprecated. Rule links include `depends_on`, `mitigates`, `refines`, `verifies`, `contradicts`, `implements`, `violates`, and `triggers`.
+The 1,604 rules comprise 148 threats, 161 principles, 192 design patterns, 35 architectures, 369 checklists, 144 antipatterns, and 555 implementation records. Eight rules are marked deprecated. Rule links include `depends_on`, `mitigates`, `refines`, `verifies`, `contradicts`, `implements`, `violates`, and `triggers`.
 
 The validator checks YAML parsing, duplicate hashes and numbers, link targets, and agreement between the rule sources and generated graph. After making its path repository-relative, `bun validate_rules.ts` passes all nine checks, including the rule record format check. It does not yet verify semantic correctness, source rights, label quality, or training split leakage. `rules/implementations/rs/state-machine-rs.yaml` carries both rule records (its `rules` list) and the orchestrator definition (its other top-level keys); exporters read only the `rules` list.
 
