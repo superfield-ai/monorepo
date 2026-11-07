@@ -215,16 +215,19 @@ impl DatabaseSpec {
             DbCredentials::Broker { endpoint, socket } => (endpoint.display().to_string(), *socket),
             DbCredentials::EnvLowerSecurity { host, port } => (host.clone(), *port),
         };
-        [
-            ("MELT_DB_CREDENTIALS", self.credentials.mode().to_string()),
-            ("MELT_DB_HOST", host),
-            ("MELT_DB_PORT", port.to_string()),
-            ("MELT_DB_USER", self.role.clone()),
-            ("MELT_DB_NAME", self.name.clone()),
-        ]
-        .into_iter()
-        .map(|(k, v)| (format!("{}{k}", self.env_prefix), v))
-        .collect()
+        // In the order of DB_ENV_KEYS: credentials, host, port, user, name.
+        let values = [
+            self.credentials.mode().to_string(),
+            host,
+            port.to_string(),
+            self.role.clone(),
+            self.name.clone(),
+        ];
+        DB_ENV_KEYS
+            .iter()
+            .zip(values)
+            .map(|(k, v)| (format!("{}{k}", self.env_prefix), v))
+            .collect()
     }
 }
 
