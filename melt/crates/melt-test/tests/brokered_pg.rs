@@ -138,3 +138,50 @@ fn defeat_run_a_connection_from_another_uid_is_refused() {
     assert!(e.to_string().contains("not authorized"), "{e}");
     assert_eq!(db.db_connects(), (0, 1));
 }
+
+/// Clients that connect, ask and disconnect in a loop beside the held connection.
+const OTHER_CLIENTS: usize = 4;
+
+/// A connection held 150 seconds, past two renewals, polled every 5 seconds while other clients connect through the
+/// same broker. Each new connection is a journaled authorization in core, so on a slow disk they queued ahead of the
+/// held connection's reauthorization, which core then refused as stale and the broker cut the connection
+/// (feature `ccsd-broker-long-held-connection-drops`). Its defeat run is ccsd-core's
+/// `defeat_run_without_keep_alive_priority_a_held_connection_drops_under_load`.
+#[test]
+fn a_connection_held_150_s_while_other_clients_connect_keeps_working() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    let db = Arc::new(BrokeredPg::start("held_app", "held_appdb"));
+    let mut c = connect(&db).expect("connect through the broker");
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicU64::new(0));
+    let others: Vec<_> = (0..OTHER_CLIENTS)
+        .map(|_| {
+            let (db, stop, done) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(mut o) = connect(&db) {
+                        if whoami(&mut o).is_ok() {
+                            done.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    let begun = std::time::Instant::now();
+    let mut failed = None;
+    while begun.elapsed() < Duration::from_secs(150) {
+        std::thread::sleep(Duration::from_secs(5));
+        if let Err(e) = whoami(&mut c) {
+            failed = Some((begun.elapsed(), e.to_string()));
+            break;
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for o in others {
+        o.join().unwrap();
+    }
+    assert_eq!(failed, None, "the held connection dropped");
+    assert!(done.load(Ordering::SeqCst) > 0, "no other client connected");
+}

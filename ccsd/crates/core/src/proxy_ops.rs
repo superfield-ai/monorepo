@@ -249,6 +249,7 @@ impl Runtime {
         request_hash: [u8; 32],
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
+        let _turn = self.keep_alive_turn();
         let mut g = self.guard()?;
         g.require_normal()?;
         let (path, kind) = match g.proxy_uses.get(&(session_id, request_hash)) {
