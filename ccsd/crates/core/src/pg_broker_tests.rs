@@ -1620,8 +1620,6 @@ struct Load {
     sync_delay_ms: u64,
     /// Open one more connection after each poll, and record whether it works.
     new_every_poll: bool,
-    /// Run a direct-IO writer on the store's disk ([`DiskLoad`]).
-    disk_writer: bool,
     /// Turn off the keep-alive priority, and run broker calls on the daemon's
     /// async workers.
     defeat_keep_alive: bool,
@@ -1792,7 +1790,6 @@ fn hold(l: Load) -> Held {
         .store(append_delay_ms, Ordering::SeqCst);
     rt.journal_sync_delay()
         .store(l.sync_delay_ms, Ordering::SeqCst);
-    let disk = l.disk_writer.then(|| DiskLoad::start(e.dir.path()));
     let load_done = Arc::new(AtomicU64::new(0));
     let clients: Vec<_> = (0..load)
         .map(|_| {
@@ -1845,9 +1842,6 @@ fn hold(l: Load) -> Held {
     rt.journal_sync_delay().store(0, Ordering::SeqCst);
     for c in clients {
         c.join().unwrap();
-    }
-    if let Some(d) = disk {
-        assert!(d.finish() > 0, "the direct-IO writer wrote nothing");
     }
     renewer.join().unwrap();
     drop(broker_rt);
@@ -1902,91 +1896,22 @@ fn defeat_run_without_keep_alive_priority_a_held_connection_drops_under_load() {
 
 // ---- broker calls under host disk load: group commit ------------------------
 
-/// A writer that keeps the store's disk busy with direct IO (`O_DIRECT |
-/// O_DSYNC`, so nothing sits in the page cache) until it finishes, then
-/// removes its file: the load of other suites' Postgres writing to the disk.
-struct DiskLoad {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    writer: Option<std::thread::JoinHandle<u64>>,
-    path: PathBuf,
-}
-
-impl DiskLoad {
-    const BLOCK: usize = 1 << 20;
-    const FILE: u64 = 256 << 20;
-
-    fn start(dir: &Path) -> DiskLoad {
-        use std::os::unix::fs::{FileExt, OpenOptionsExt};
-        let path = dir.join("disk-load");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_DIRECT | libc::O_DSYNC)
-            .open(&path)
-            .expect("open the direct-IO load file");
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                // Direct IO needs a buffer aligned to the logical block size.
-                let layout = std::alloc::Layout::from_size_align(Self::BLOCK, 4096).unwrap();
-                // SAFETY: the layout has a non-zero size; freed below.
-                let buf = unsafe { std::alloc::alloc_zeroed(layout) };
-                assert!(!buf.is_null());
-                // SAFETY: `buf` is a live allocation of `BLOCK` bytes.
-                let block = unsafe { std::slice::from_raw_parts(buf, Self::BLOCK) };
-                let (mut off, mut written) = (0u64, 0u64);
-                while !stop.load(Ordering::SeqCst) {
-                    if file.write_all_at(block, off).is_ok() {
-                        written += 1;
-                    }
-                    off = (off + Self::BLOCK as u64) % Self::FILE;
-                }
-                // SAFETY: allocated above with this layout; `block` is unused
-                // from here on.
-                unsafe { std::alloc::dealloc(buf, layout) };
-                written
-            })
-        };
-        DiskLoad {
-            stop,
-            writer: Some(writer),
-            path,
-        }
-    }
-
-    /// Stops the writer and returns the blocks it wrote.
-    fn finish(mut self) -> u64 {
-        self.stop.store(true, Ordering::SeqCst);
-        self.writer.take().unwrap().join().unwrap()
-    }
-}
-
-impl Drop for DiskLoad {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
-        }
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// Clients beside the held connection in the group-commit runs.
 const GROUP_LOAD_CLIENTS: usize = 8;
-/// The slow fsync of the group-commit runs, on top of the direct-IO writer's.
+/// The slow fsync of the group-commit runs.
 const SLOW_SYNC_MS: u64 = 1_000;
 
 /// The load of the group-commit runs: a connection held 90 s and polled every
-/// 5 s, a new connection after each poll, eight clients in a loop, a
-/// direct-IO writer on the store's disk, and every fsync at least 1 s slow.
+/// 5 s, a new connection after each poll, eight clients in a loop, and every
+/// fsync 1 s slower than the disk's. The real direct-IO writer is in
+/// melt-test's `brokered_pg`, so it never loads the disk under this binary's
+/// other held-connection tests.
 fn group_commit_load(defeat: bool) -> Load {
     Load {
         held: Duration::from_secs(90),
         clients: GROUP_LOAD_CLIENTS,
         sync_delay_ms: SLOW_SYNC_MS,
         new_every_poll: true,
-        disk_writer: true,
         defeat_group_commit: defeat,
         ..Load::default()
     }
