@@ -16,7 +16,7 @@
 //! UID, see [`crate::keys`]. A request for a key the peer does not own gets
 //! `Unauthorized`. A request for a missing key gets `UnknownKey`.
 //!
-//! The control messages (`PolicyApply`, `VaultInit`, `VaultImport`,
+//! The control messages (`PolicyApply`, `VaultInit`, `VaultImport`, `VaultImportNew`,
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
 //! `ReauthorizeProxyStream`, `EndProxyRequest`, `ReleaseToBroker`,
@@ -300,6 +300,34 @@ async fn serve_connection(
                     tier,
                     &provider,
                     zeroize::Zeroizing::new(material),
+                )
+                .map(|version| Message::VaultVersion { version })
+                .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::VaultImportNew {
+                owner_uid,
+                path,
+                tier,
+                provider,
+                material,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.import_new_secret(
+                    peer.uid,
+                    owner_uid,
+                    &path,
+                    tier,
+                    &provider,
+                    zeroize::Zeroizing::new(material.expose().to_vec()),
                 )
                 .map(|version| Message::VaultVersion { version })
                 .map_err(DaemonOutcomeError::Refusal)

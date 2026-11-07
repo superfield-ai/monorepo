@@ -348,8 +348,48 @@ impl Runtime {
         provider: &str,
         value: Zeroizing<Vec<u8>>,
     ) -> Result<u64, Refusal> {
+        self.import(uid, owner_uid, path, tier, provider, value, true)
+    }
+
+    /// As [`Runtime::import_secret`], for the first version of `path` only:
+    /// a path that already holds an active version is refused with
+    /// `AlreadyImported` and nothing changes. The check and the commit hold
+    /// the runtime's one lock, so two administrators cannot both create the
+    /// path (wire type 70, `ccsd-ctl vault import` without `--replace`).
+    pub fn import_new_secret(
+        &self,
+        uid: u32,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        value: Zeroizing<Vec<u8>>,
+    ) -> Result<u64, Refusal> {
+        self.import(uid, owner_uid, path, tier, provider, value, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import(
+        &self,
+        uid: u32,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        value: Zeroizing<Vec<u8>>,
+        replace: bool,
+    ) -> Result<u64, Refusal> {
         let mut g = self.guard()?;
-        g.require_admin(uid)?;
+        // The defeat run of `tests/operator_cli.rs` turns the administrator
+        // check off, to show the refusal test would see a non-administrator's
+        // import land.
+        #[cfg(any(test, feature = "test-defeat-operator-admin"))]
+        let defeat = g.cfg.defeat_operator_admin;
+        #[cfg(not(any(test, feature = "test-defeat-operator-admin")))]
+        let defeat = false;
+        if !defeat {
+            g.require_admin(uid)?;
+        }
         // Releasable static secrets enter only through `store_static_secret`,
         // which fixes their tier and audits them as such (ADR 0012).
         if provider == super::static_secret::STATIC_RELEASE_PROVIDER {
@@ -360,6 +400,15 @@ impl Runtime {
             return Err(Refusal::Denied);
         }
         g.vault_ready()?;
+        if !replace
+            && g.vault
+                .as_ref()
+                .expect("checked")
+                .latest_active(path)
+                .is_some()
+        {
+            return Err(vf(VaultFault::AlreadyImported));
+        }
         let now = g.now()?;
         let (next, version) = {
             let seal = g.seal.as_ref().expect("checked");
