@@ -40,7 +40,12 @@
 //! The runtime refuses, with `RuntimeRefused` and no password, any peer that
 //! is not a configured broker UID of a Postgres provider. Only a granted
 //! `DbConnectionAuthorized` carries a password, and every reply frame's
-//! encoded bytes are zeroized after the write.
+//! encoded bytes are zeroized after the write. The three database broker
+//! calls run on tokio's blocking pool ([`off_worker`]), never on an async
+//! worker: each may wait for the runtime's state lock behind journal fsyncs,
+//! and on the async workers they kept the daemon from reading a broker's
+//! reauthorization until its liveness was past the 5-second bound (found 7
+//! November 2026, feature `ccsd-broker-long-held-connection-drops`).
 //!
 //! [`Daemon::with_bind_hook`] tells a caller of every session core binds, by
 //! `SessionBind` or `OperatorSessionBind`, after core took it. The `ccsd`
@@ -210,6 +215,24 @@ impl Daemon {
 }
 
 const ZERO_REQUEST_ID: RequestId = [0; 16];
+
+/// Runs one database broker call to core on tokio's blocking pool, so a call
+/// waiting for the runtime's state lock never holds an async worker and the
+/// daemon keeps reading every other frame, a reauthorization among them. A
+/// call the pool lost (a panic, or a runtime shutting down) is `Unavailable`.
+async fn off_worker<T: Send + 'static>(
+    rt: &Arc<Runtime>,
+    call: impl FnOnce(&Runtime) -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
+    #[cfg(test)]
+    if rt.keep_alive_priority_off() {
+        return call(rt);
+    }
+    let rt = Arc::clone(rt);
+    tokio::task::spawn_blocking(move || call(&rt))
+        .await
+        .unwrap_or(Err(Refusal::Unavailable))
+}
 
 async fn serve_connection(
     mut stream: UnixStream,
@@ -1025,32 +1048,36 @@ async fn serve_connection(
                     .await;
                     return;
                 };
-                let c = crate::runtime::DbConnect {
-                    path: &path,
-                    destination: &destination,
-                    database: &database,
-                    role: &role,
-                    scopes: scopes.into_iter().collect(),
-                    client_uid,
-                    connection_id,
-                };
                 let live = crate::runtime::Liveness {
                     incarnation_id,
                     observed_at,
                 };
                 // The broker is the kernel's answer for this connection.
                 // Nothing in the frame names it.
-                rt.authorize_db_connection(peer.uid, session_id, c, live)
-                    .map(|grant| Message::DbConnectionAuthorized {
-                        session_id: grant.auth.session_id,
-                        connection_hash: grant.auth.request_hash,
-                        authorized_at: grant.auth.authorized_at,
-                        expires_at: grant.auth.expires_at,
-                        policy_epoch: grant.auth.policy_epoch,
-                        version: grant.secret.version,
-                        secret: ccsd_protocol::SecretBytes::new(grant.secret.expose().to_vec()),
-                    })
-                    .map_err(DaemonOutcomeError::Refusal)
+                let broker_uid = peer.uid;
+                off_worker(rt, move |rt| {
+                    let c = crate::runtime::DbConnect {
+                        path: &path,
+                        destination: &destination,
+                        database: &database,
+                        role: &role,
+                        scopes: scopes.into_iter().collect(),
+                        client_uid,
+                        connection_id,
+                    };
+                    rt.authorize_db_connection(broker_uid, session_id, c, live)
+                })
+                .await
+                .map(|grant| Message::DbConnectionAuthorized {
+                    session_id: grant.auth.session_id,
+                    connection_hash: grant.auth.request_hash,
+                    authorized_at: grant.auth.authorized_at,
+                    expires_at: grant.auth.expires_at,
+                    policy_epoch: grant.auth.policy_epoch,
+                    version: grant.secret.version,
+                    secret: ccsd_protocol::SecretBytes::new(grant.secret.expose().to_vec()),
+                })
+                .map_err(DaemonOutcomeError::Refusal)
             }
             Message::ReauthorizeDbConnection {
                 session_id,
@@ -1072,15 +1099,19 @@ async fn serve_connection(
                     incarnation_id,
                     observed_at,
                 };
-                rt.reauthorize_db_connection(peer.uid, session_id, connection_hash, live)
-                    .map(|auth| Message::ProxyRequestAuthorized {
-                        session_id: auth.session_id,
-                        request_hash: auth.request_hash,
-                        authorized_at: auth.authorized_at,
-                        expires_at: auth.expires_at,
-                        policy_epoch: auth.policy_epoch,
-                    })
-                    .map_err(DaemonOutcomeError::Refusal)
+                let broker_uid = peer.uid;
+                off_worker(rt, move |rt| {
+                    rt.reauthorize_db_connection(broker_uid, session_id, connection_hash, live)
+                })
+                .await
+                .map(|auth| Message::ProxyRequestAuthorized {
+                    session_id: auth.session_id,
+                    request_hash: auth.request_hash,
+                    authorized_at: auth.authorized_at,
+                    expires_at: auth.expires_at,
+                    policy_epoch: auth.policy_epoch,
+                })
+                .map_err(DaemonOutcomeError::Refusal)
             }
             Message::EndDbConnection {
                 session_id,
@@ -1096,7 +1127,12 @@ async fn serve_connection(
                     .await;
                     return;
                 };
-                rt.end_db_connection(peer.uid, session_id, connection_hash);
+                let broker_uid = peer.uid;
+                let _ = off_worker(rt, move |rt| {
+                    rt.end_db_connection(broker_uid, session_id, connection_hash);
+                    Ok(())
+                })
+                .await;
                 Ok(Message::ControlOk)
             }
             Message::Pong(_)
