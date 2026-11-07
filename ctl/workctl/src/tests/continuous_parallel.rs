@@ -302,10 +302,22 @@
     /// A forge whose `merge-feature` refuses `refuse` outright and merges
     /// anything else, recording every merge's entry and exit in `log`.
     fn merging_forge(store: &TempStore, refuse: &str, log: &std::path::Path, hold: &str) -> String {
+        merging_forge_refusing_after(store, refuse, ":", log, hold)
+    }
+
+    /// [`merging_forge`], running the shell `before_refusal` just before it
+    /// refuses `refuse`.
+    fn merging_forge_refusing_after(
+        store: &TempStore,
+        refuse: &str,
+        before_refusal: &str,
+        log: &std::path::Path,
+        hold: &str,
+    ) -> String {
         let body = format!(
             "case \"$1\" in\n\
              merge-feature)\n\
-             if [ \"$2\" = '{refuse}' ]; then echo 'refused by the gate' >&2; exit 1; fi\n\
+             if [ \"$2\" = '{refuse}' ]; then {before_refusal}; echo 'refused by the gate' >&2; exit 1; fi\n\
              echo \"enter $2\" >> '{log}'\n\
              {hold}\n\
              echo \"exit $2\" >> '{log}'\n\
@@ -313,6 +325,7 @@
              *) exit 0 ;;\n\
              esac",
             refuse = refuse,
+            before_refusal = before_refusal,
             log = log.display(),
             hold = hold,
         );
@@ -323,8 +336,15 @@
     fn one_unit_refused_does_not_stop_or_park_the_unit_beside_it() {
         let store = TempStore::new("workers-refusal-isolated");
         let release = store.dir().join("release");
+        // `good`'s vendor marks its start, which comes after its claim is
+        // saved. `bad`'s refusal waits for that mark, so the refusal always
+        // lands beside a claimed, running `good`. Without the wait a loaded
+        // host (a slow `ps` in the execution-store claim, a slow plan save)
+        // let the refusal land before `good` was claimed at all.
+        let started = store.dir().join("good-started");
         let script = format!(
-            "i=0; while [ ! -e '{r}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; echo '{{\"novel\": true}}'",
+            "touch '{s}'; i=0; while [ ! -e '{r}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; echo '{{\"novel\": true}}'",
+            s = started.display(),
             r = release.display()
         );
         let mut bad = green_feature();
@@ -340,7 +360,11 @@
         let mut cfg = parallel_config(2);
         cfg.merge = true;
         cfg.max_stalls = 3;
-        cfg.forge = merging_forge(&store, "bad", &store.dir().join("merges.log"), "");
+        let wait_for_good = format!(
+            "i=0; while [ ! -e '{s}' ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done",
+            s = started.display()
+        );
+        cfg.forge = merging_forge_refusing_after(&store, "bad", &wait_for_good, &store.dir().join("merges.log"), "");
         let shutdown = AtomicBool::new(false);
         let events: Mutex<Vec<ContinuousEvent>> = Mutex::new(Vec::new());
         let mut db = Database::load(&db_path).unwrap();
@@ -352,19 +376,29 @@
                     events.lock().unwrap().push(e.clone())
                 })
             });
-            wait_until(Duration::from_secs(20), || {
+            // `NeedsOperator` is reported before the park is written, so
+            // the wait is for both.
+            wait_until(Duration::from_secs(30), || {
                 events.lock().unwrap().iter().any(|e| matches!(e, ContinuousEvent::NeedsOperator { id, .. } if id == "bad"))
+                    && ParkingStore::at(&db_path).get("bad").ok().flatten().is_some()
             });
 
             // `bad` has been refused and parked. `good` is still in its
-            // agent round: running, claimed, not parked, not returned.
+            // agent round: running, claimed, not parked, not returned. The
+            // refusal's claim release runs just after the park, with no event
+            // to wait on, so the claim is watched for a while rather than
+            // read once.
+            let watch = std::time::Instant::now();
+            while watch.elapsed() < Duration::from_secs(2) {
+                let mid = Database::load(&db_path).unwrap();
+                assert_eq!(mid.features["good"].claimed_by.as_deref(), Some(TEST_CALLER), "good lost its claim");
+                std::thread::sleep(Duration::from_millis(50));
+            }
             assert!(!handle.is_finished(), "one refusal must not end the run");
             {
                 let seen = events.lock().unwrap();
                 assert!(events_of(&seen, returned("good")).is_empty(), "good returned early: {:?}", seen);
             }
-            let mid = Database::load(&db_path).unwrap();
-            assert_eq!(mid.features["good"].claimed_by.as_deref(), Some(TEST_CALLER), "good lost its claim");
             let parking = ParkingStore::at(&db_path);
             assert!(parking.get("bad").unwrap().is_some(), "the refused feature is parked");
             assert!(parking.get("good").unwrap().is_none(), "the other worker's feature must not be parked");

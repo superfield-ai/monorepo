@@ -107,16 +107,17 @@ impl TestCcsd {
     /// As [`TestCcsd::start`], and the policy also lets this UID have a SCRAM-SHA-256 verifier of each of
     /// `verifier_paths` (ccsd ADR 0013, step 10: action `Release`, delivery mode `scram-verifier`).
     pub fn start_with(upstream: SocketAddr, paths: &[&str], verifier_paths: &[&str]) -> TestCcsd {
-        TestCcsd::start_for(upstream, paths, verifier_paths, me())
+        TestCcsd::start_for(upstream, &[me()], paths, verifier_paths)
     }
 
-    /// As [`TestCcsd::start_with`], with `workload` as the UID the policy lets use `paths`. This UID stays
-    /// administrator and broker. A `workload` that is not this UID is the defeat run of a connection from another UID.
+    /// As [`TestCcsd::start_with`], and the broker rule also admits each of `principals` as a session's principal:
+    /// a workload that runs as another UID than this one (the root tier's service user, ccsd ADR 0013, step 13).
+    /// The verifier rule stays this UID's alone. This UID stays administrator and broker.
     pub fn start_for(
         upstream: SocketAddr,
+        principals: &[u32],
         paths: &[&str],
         verifier_paths: &[&str],
-        workload: u32,
     ) -> TestCcsd {
         let store = Dir::new("store");
         let sock_dir = Dir::new("sock");
@@ -135,7 +136,7 @@ impl TestCcsd {
                 kind: RuleKind::Allow,
                 selectors: Selectors {
                     actions: BTreeSet::from([Action::Authorize]),
-                    uids: BTreeSet::from([workload]),
+                    uids: principals.iter().copied().chain([me()]).collect(),
                     paths: paths.iter().map(|p| p.to_string()).collect(),
                     tiers: BTreeSet::from([1]),
                 },
@@ -155,7 +156,7 @@ impl TestCcsd {
                 kind: RuleKind::Allow,
                 selectors: Selectors {
                     actions: BTreeSet::from([Action::Release]),
-                    uids: BTreeSet::from([workload]),
+                    uids: BTreeSet::from([me()]),
                     paths: verifier_paths.iter().map(|p| p.to_string()).collect(),
                     tiers: BTreeSet::from([1]),
                 },
@@ -201,11 +202,11 @@ impl TestCcsd {
 
     /// Prepares and binds a session of this UID for `path`, as the workload's principal, for one incarnation.
     pub fn session(&self, path: &str, incarnation: [u8; 16]) -> [u8; 16] {
-        self.session_for(me(), path, incarnation)
+        self.session_as(me(), path, incarnation)
     }
 
-    /// As [`TestCcsd::session`], for the principal `uid`.
-    pub fn session_for(&self, uid: u32, path: &str, incarnation: [u8; 16]) -> [u8; 16] {
+    /// As [`TestCcsd::session`], with `uid` as the session's principal: only that UID's connections are admitted.
+    pub fn session_as(&self, uid: u32, path: &str, incarnation: [u8; 16]) -> [u8; 16] {
         let ids = SessionIds {
             service_id: [1; 16],
             incarnation_id: incarnation,
@@ -246,12 +247,12 @@ impl TestCcsd {
     /// production, until the returned guard drops. A session lives 60 seconds at most, and a deploy with its health
     /// checks can take longer on a loaded host.
     pub fn keep_alive(&self, session: [u8; 16], incarnation: [u8; 16]) -> KeepAlive {
-        self.keep_alive_for(me(), session, incarnation)
+        self.keep_alive_as(me(), session, incarnation)
     }
 
-    /// As [`TestCcsd::keep_alive`], for a session of the principal `uid`. Each renewal is due [`RENEW_AFTER`] after
+    /// As [`TestCcsd::keep_alive`], for a session whose principal is `uid`. Each renewal is due [`RENEW_AFTER`] after
     /// the last bind or renewal, and a refused one is tried again every second until core takes it.
-    pub fn keep_alive_for(&self, uid: u32, session: [u8; 16], incarnation: [u8; 16]) -> KeepAlive {
+    pub fn keep_alive_as(&self, uid: u32, session: [u8; 16], incarnation: [u8; 16]) -> KeepAlive {
         let stop = Arc::new(AtomicBool::new(false));
         let (rt, flag) = (Arc::clone(&self.rt), Arc::clone(&stop));
         let thread = std::thread::spawn(move || {
@@ -323,18 +324,31 @@ impl TestCcsd {
     }
 
     /// The administrator's import of a password into the vault at `path`: a Tier 1 entry of [`PROVIDER`] owned by this
-    /// UID, as the admin role's password is imported before the first deploy. The vault is made when it is not there.
+    /// UID, as the admin role's password is imported before the first deploy. It runs the code of the shipped
+    /// `ccsd-ctl vault import` (`ccsd_core::operator_import`, feature `ccsd-ctl-imports-admin-password`): the same
+    /// flags, the same one-line read of standard input, and the vault made when there is none.
     pub fn import(&self, path: &str, password: &str) {
-        let connect =
-            || melt_cred::ccsd::CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap();
-        match connect().vault_init() {
-            Ok(()) => {}
-            Err(e) if e.is_vault_exists() => {}
-            Err(e) => panic!("vault init: {e}"),
-        }
-        connect()
-            .vault_import(me(), path, 1, PROVIDER, password.as_bytes())
-            .unwrap();
+        use ccsd_core::operator_import::{import, parse_import_args, read_once};
+        let uid = me().to_string();
+        let args = parse_import_args(
+            [
+                "--path",
+                path,
+                "--owner-uid",
+                &uid,
+                "--tier",
+                "1",
+                "--provider",
+                PROVIDER,
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        let stdin = format!("{password}\n");
+        let value = read_once(&mut stdin.as_bytes()).unwrap();
+        import(&self.socket, &args, value, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("vault import: {e:?}"));
     }
 
     /// One broker of `role` reading `path` per database in `databases`, each on an endpoint of its own under a
@@ -548,7 +562,7 @@ impl BrokeredPg {
             .expect("create the database");
         let upstream: SocketAddr = format!("{}:{}", pg.host, pg.port).parse().unwrap();
         let path = format!("/app/db/{}", b.role);
-        let ccsd = TestCcsd::start_for(upstream, &[&path], &[], b.workload);
+        let ccsd = TestCcsd::start_for(upstream, &[b.workload], &[&path], &[]);
         ccsd.rt.init_vault(me()).expect("make the vault");
         ccsd.rt
             .import_secret(
@@ -562,7 +576,7 @@ impl BrokeredPg {
             .expect("import the role's password");
         let mut incarnation = [0u8; 16];
         getrandom::fill(&mut incarnation).unwrap();
-        let session = ccsd.session_for(b.workload, &path, incarnation);
+        let session = ccsd.session_as(b.workload, &path, incarnation);
         let endpoint = Dir::new("ep");
         ccsd.broker(
             &endpoint.0,
@@ -572,7 +586,7 @@ impl BrokeredPg {
         );
         let renew = b
             .renew
-            .then(|| ccsd.keep_alive_for(b.workload, session, incarnation));
+            .then(|| ccsd.keep_alive_as(b.workload, session, incarnation));
         BrokeredPg {
             _renew: renew,
             ccsd,

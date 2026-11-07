@@ -79,6 +79,10 @@ pub enum VaultFault {
     NoSuchSecret,
     /// A new version of a path must keep its owner.
     OwnerMismatch,
+    /// A first import named a path that already holds an active version. The
+    /// operator replaces it only by saying so (`ccsd-ctl vault import
+    /// --replace`).
+    AlreadyImported,
     /// A new version of a path must keep its tier (ADR 0008: re-tiering needs
     /// its own authority, which does not exist yet).
     TierChange,
