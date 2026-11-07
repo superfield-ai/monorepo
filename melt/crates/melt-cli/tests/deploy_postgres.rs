@@ -10,6 +10,13 @@
 //! The image is put in the user's melt image store by `melt_runtime::testpg::ensure_image` (from the node registry
 //! when `FORGE_OCI_REGISTRY` is set, else from its own registry), and the spec imports it with `layout:`, so
 //! `melt deploy` never pulls. A host that cannot get the image fails the test by name. Never skips.
+//!
+//! The snapshot tests go through the admin role's CCSD Postgres brokers (feature
+//! `melt-snapshot-password-secret-refused-and-grant-run`, modeled on `deploy_snapshot_broker.rs`): a snapshot of a
+//! database whose `pg` health check names `password_secret` is refused by name, and the last test is that refusal's
+//! defeat run. CCSD core and the real broker run in this test process (`tests/support_ccsd`).
+
+mod support_ccsd;
 
 use std::fs;
 use std::net::TcpListener;
@@ -18,8 +25,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
+use support_ccsd::{me, Dir, KeepAlive, TestCcsd, PROVIDER};
 
 const PASSWORD: &str = "deploy-test-password";
 const BIN: &str = "/usr/lib/postgresql/16/bin";
@@ -108,17 +118,142 @@ impl Dirs {
     }
 }
 
-/// The guarded deploy of "Snapshot before a migration" (docs/design/deploy.md): `postgres` with a `pg` health check,
-/// a `seed` job after it that runs `seed_sh` (a shell script where `q` is a psql that reaches the server), and
-/// an `app` service after the seed. `app_tag` is the app's argument, so changing it changes a service and the jobs
-/// run. `snapshot` is the `snapshot:` section, or empty for none.
-fn write_snap_spec(d: &Dirs, port: u16, seed_sh: &str, app_tag: &str, snapshot: &str) {
+/// The path of the admin password in CCSD, the brokers' vault entry.
+const ADMIN_PATH: &str = "/melt/db/postgres";
+/// The numbers in the brokers' socket names. No TCP port is opened for any of them.
+const HEALTH: u16 = 6591;
+const MAINTENANCE: u16 = 6592;
+const STAGING: u16 = 6593;
+const SEED_BROKER: u16 = 6594;
+
+/// The snapshot tests' host (feature `melt-snapshot-password-secret-refused-and-grant-run`): CCSD holding the admin
+/// password, and the admin role's CCSD Postgres brokers, one per database, as in `deploy_snapshot_broker.rs`. A
+/// snapshot never reads a password, so `initdb` gets only the SCRAM verifier, the health check and the snapshot's
+/// tools go through the brokers, and the seed job reaches `postgres` through a broker of its own. The test process
+/// stands in for the administrator.
+struct Brokers {
+    ccsd: TestCcsd,
+    /// The health check's broker, on `postgres`: the dump goes through it, and so does the test's own SQL.
+    health: Dir,
+    /// On `template1`.
+    maintenance: Dir,
+    /// On `melt_restore`.
+    staging: Dir,
+    /// The seed job's own broker, on `postgres`.
+    seed: Dir,
+    _renew: Vec<KeepAlive>,
+    /// The port Postgres listens on, 127.0.0.1 only. The brokers' upstream.
+    port: u16,
+}
+
+impl Brokers {
+    fn new() -> Brokers {
+        let port = free_port();
+        let upstream = format!("127.0.0.1:{port}").parse().unwrap();
+        let ccsd = TestCcsd::start_with(upstream, &[ADMIN_PATH], &[ADMIN_PATH]);
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).unwrap();
+        let password = URL_SAFE_NO_PAD.encode(raw);
+        let mut client =
+            melt_cred::ccsd::CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
+        client.vault_init().unwrap();
+        let mut client =
+            melt_cred::ccsd::CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
+        client
+            .vault_import(me(), ADMIN_PATH, 1, PROVIDER, password.as_bytes())
+            .unwrap();
+        let mut renew = Vec::new();
+        let mut serve = |tag: &str, number: u16, database: &str| {
+            let endpoint = Dir::new(tag);
+            let mut incarnation = [0u8; 16];
+            getrandom::fill(&mut incarnation).unwrap();
+            let session = ccsd.session(ADMIN_PATH, incarnation);
+            ccsd.broker(
+                &endpoint.0,
+                number,
+                (session, incarnation),
+                (ADMIN_PATH, "postgres", database),
+            );
+            renew.push(ccsd.keep_alive(session, incarnation));
+            endpoint
+        };
+        let health = serve("phc", HEALTH, "postgres");
+        let maintenance = serve("pmt", MAINTENANCE, "template1");
+        let staging = serve("pst", STAGING, "melt_restore");
+        let seed = serve("psd", SEED_BROKER, "postgres");
+        Brokers {
+            ccsd,
+            health,
+            maintenance,
+            staging,
+            seed,
+            _renew: renew,
+            port,
+        }
+    }
+
+    /// The `snapshot:` section, through the admin role's brokers on `template1` and `melt_restore`.
+    fn section(&self, pg_bin: &str) -> String {
+        format!(
+            "snapshot: {{service: postgres, before: seed, pg_bin: {pg_bin}, brokers: {{maintenance: {{endpoint: {mt}, socket: {MAINTENANCE}}}, staging: {{endpoint: {st}, socket: {STAGING}}}}}}}\n",
+            mt = self.maintenance.0.display(),
+            st = self.staging.0.display(),
+        )
+    }
+
+    /// One query through the health check's broker, with no password.
+    fn sql(&self, q: &str) -> Result<String, String> {
+        let mut c = Connection::connect(&ConnectOptions {
+            host: self.health.0.display().to_string(),
+            port: HEALTH,
+            user: "postgres".into(),
+            password: Redacted::new(String::new()),
+            database: "postgres".into(),
+            timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
+        })
+        .map_err(|e| e.to_string())?;
+        let rows = c.batch_execute(q).map_err(|e| e.to_string())?;
+        Ok(rows
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// Like [`Brokers::sql`], but waits while the server is starting up.
+    fn sql_up(&self, q: &str) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match self.sql(q) {
+                Err(e) if e.contains("starting up") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// The guarded deploy of "Snapshot before a migration" (docs/design/deploy.md): `postgres` with a `pg` health check
+/// through the admin role's broker, a `seed` job after it that runs `seed_sh` (a shell script where `q` is a psql
+/// that reaches the server through the seed's broker), and an `app` service after the seed. `app_tag` is the app's
+/// argument, so changing it changes a service and the jobs run. `snapshot` is the `snapshot:` section, or empty for
+/// none. `initdb` gets only CCSD's SCRAM verifier of the admin password, and no password file is named anywhere.
+fn write_snap_spec(d: &Dirs, b: &Brokers, seed_sh: &str, app_tag: &str, snapshot: &str) {
     let image = melt_runtime::testpg::IMAGE;
     let layout = d.layout();
-    // `q` is psql against the deployed server. The script waits for the server, then runs `seed_sh`. Single quotes
-    // are doubled for the YAML string they go in.
+    let port = b.port;
+    // `q` is psql against the deployed server through the seed's broker. The script waits for the server, then
+    // runs `seed_sh`. Single quotes are doubled for the YAML string they go in.
     let script = format!(
-        "q() {{ {BIN}/psql -X -v ON_ERROR_STOP=1 \"host=127.0.0.1 port={port} user=postgres dbname=postgres password=$(cat /run/secrets/pgpass)\" \"$@\"; }}; until q -c 'select 1' >/dev/null; do sleep 0.2; done; {seed_sh}"
+        "q() {{ {BIN}/psql -X -v ON_ERROR_STOP=1 \"host=$MELT_DB_HOST port=$MELT_DB_PORT user=$MELT_DB_USER dbname=$MELT_DB_NAME\" \"$@\"; }}; until q -c 'select 1' >/dev/null; do sleep 0.2; done; {seed_sh}"
     )
     .replace('\'', "''");
     let spec = format!(
@@ -129,28 +264,25 @@ fn write_snap_spec(d: &Dirs, port: u16, seed_sh: &str, app_tag: &str, snapshot: 
          \x20   entrypoint: [/bin/sh, -c]\n\
          \x20   args: ['{script}']\n\
          \x20   after: postgres\n\
-         \x20   network: host\n\
-         \x20   ports: [{port}]\n\
-         \x20   secrets: {{pgpass: {pass}}}\n\
+         \x20   database: {{role: postgres, name: postgres, endpoint: {sd}, socket: {SEED_BROKER}}}\n\
          \x20   timeout_secs: 120\n\
          \x20 - name: initdb\n    image: {image}\n{layout}\
-         \x20   entrypoint: [{BIN}/initdb]\n\
-         \x20   args: [-D, {DATA}, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, --pwfile=/run/secrets/pgpass, --no-sync]\n\
+         \x20   entrypoint: [/bin/sh, -c]\n\
+         \x20   args: ['v=\"$MELT_PG_ADMIN_VERIFIER\"; unset MELT_PG_ADMIN_VERIFIER; printf %s \"$v\" | {BIN}/initdb -D {DATA} -U postgres --auth=scram-sha-256 -E UTF8 --locale=C --pwfile=/dev/stdin --no-sync']\n\
+         \x20   scram_verifier: {{ccsd_socket: {sock}, path: {ADMIN_PATH}}}\n\
          \x20   network: host\n\
          \x20   volumes_of: postgres\n\
          \x20   volumes: {{data: {DATA}}}\n\
          \x20   skip_if_exists: {DATA}/PG_VERSION\n\
-         \x20   secrets: {{pgpass: {pass}}}\n\
          \x20   timeout_secs: 300\n\
          services:\n  - name: postgres\n    image: {image}\n{layout}\
          \x20   entrypoint: [{BIN}/postgres]\n\
          \x20   args: [-D, {DATA}, -c, listen_addresses=127.0.0.1, -p, '{port}', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap, -c, shared_buffers=32MB]\n\
          \x20   network: host\n\
          \x20   volumes: {{data: {DATA}}}\n\
-         \x20   secrets: {{pgpass: {pass}}}\n\
          \x20   limits: {{memory_mb: 1024, pids: 256}}\n\
          \x20   stop_grace_secs: 30\n\
-         \x20   health: {{kind: pg, port: {port}, user: postgres, database: postgres, password_secret: pgpass, deadline_secs: 120}}\n\
+         \x20   health: {{kind: pg, port: {port}, user: postgres, database: postgres, broker: {{endpoint: {hc}, socket: {HEALTH}}}, timeout_ms: 20000, deadline_secs: 120}}\n\
          \x20 - name: app\n    image: {image}\n{layout}\
          \x20   entrypoint: [/bin/sleep]\n\
          \x20   args: ['10000{app_tag}']\n\
@@ -158,13 +290,11 @@ fn write_snap_spec(d: &Dirs, port: u16, seed_sh: &str, app_tag: &str, snapshot: 
          \x20   network: host\n\
          \x20   health: {{kind: tcp, port: {port}, deadline_secs: 60}}\n",
         root = d.dir.join("runtime").display(),
-        pass = d.dir.join("pgpass").display(),
+        sock = b.ccsd.socket.display(),
+        hc = b.health.0.display(),
+        sd = b.seed.0.display(),
     );
     fs::write(d.dir.join("deploy.yaml"), spec).unwrap();
-}
-
-fn snapshot_section(pg_bin: &str) -> String {
-    format!("snapshot: {{service: postgres, before: seed, pg_bin: {pg_bin}}}\n")
 }
 
 /// The seed of the first release: the schema, a row, and the time the job started, by the database's clock.
@@ -181,9 +311,9 @@ fn label_in(out: &str) -> Option<String> {
 }
 
 /// Every column of every table in `public`, and every row of `kept`.
-fn state(port: u16) -> String {
-    let schema = sql_up(port, "select table_name || '.' || column_name || ':' || data_type from information_schema.columns where table_schema = 'public' order by 1").unwrap();
-    let rows = sql_up(port, "select v from kept order by v").unwrap();
+fn state(b: &Brokers) -> String {
+    let schema = b.sql_up("select table_name || '.' || column_name || ':' || data_type from information_schema.columns where table_schema = 'public' order by 1").unwrap();
+    let rows = b.sql_up("select v from kept order by v").unwrap();
     format!("schema:\n{schema}\nrows:\n{rows}")
 }
 
@@ -214,23 +344,19 @@ fn restore(d: &Dirs, label: &str) -> (i32, String, String) {
 /// Deploy, write rows, run a migration that changes the schema and then fails, and restore the snapshot the failed
 /// deploy took, if it took one. `Err` when the database does not end as it was before the migration. The snapshot
 /// test and its defeat run share this, so the only difference between them is the snapshot step.
-fn failing_migration_then_restore(d: &Dirs, snapshot: &str) -> Result<(), String> {
-    let port = free_port();
-    write_snap_spec(d, port, SEED_V1, "1", snapshot);
+fn failing_migration_then_restore(d: &Dirs, b: &Brokers, snapshot: &str) -> Result<(), String> {
+    write_snap_spec(d, b, SEED_V1, "1", snapshot);
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 0, "{out}{err}");
-    sql_up(port, "insert into kept values ('row a'), ('row b')").unwrap();
-    let before = state(port);
+    b.sql_up("insert into kept values ('row a'), ('row b')")
+        .unwrap();
+    let before = state(b);
 
-    write_snap_spec(d, port, SEED_FAILING, "2", snapshot);
+    write_snap_spec(d, b, SEED_FAILING, "2", snapshot);
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("no service was changed"), "{out}");
-    assert_ne!(
-        state(port),
-        before,
-        "the failed migration changed the schema"
-    );
+    assert_ne!(state(b), before, "the failed migration changed the schema");
 
     if let Some(label) = label_in(&out) {
         let failed = log_lines(d).pop().unwrap();
@@ -242,7 +368,7 @@ fn failing_migration_then_restore(d: &Dirs, snapshot: &str) -> Result<(), String
         assert_eq!(restored["outcome"], "restored", "{restored}");
         assert_eq!(restored["snapshot"], label.as_str(), "{restored}");
     }
-    let after = state(port);
+    let after = state(b);
     if after != before {
         return Err(format!(
             "the database differs from the snapshot.\nbefore the migration:\n{before}\nafter:\n{after}"
@@ -254,8 +380,8 @@ fn failing_migration_then_restore(d: &Dirs, snapshot: &str) -> Result<(), String
 #[test]
 fn snapshot_then_failing_migration_then_restore() {
     let d = Dirs::new("snap");
-    let port = free_port();
-    write_snap_spec(&d, port, SEED_V1, "1", &snapshot_section(BIN));
+    let b = Brokers::new();
+    write_snap_spec(&d, &b, SEED_V1, "1", &b.section(BIN));
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 0, "{out}{err}");
     // The snapshot is taken before the guarded job, which runs after the database is healthy.
@@ -279,7 +405,8 @@ fn snapshot_then_failing_migration_then_restore() {
         "the password file is removed"
     );
     // Its recorded time precedes the job's start, by the database's clock on the same host.
-    let job_start: u64 = sql_up(port, "select min(at_ms) from job_runs")
+    let job_start: u64 = b
+        .sql_up("select min(at_ms) from job_runs")
         .unwrap()
         .parse()
         .unwrap();
@@ -293,10 +420,12 @@ fn snapshot_then_failing_migration_then_restore() {
     assert_eq!(line["outcome"], "deployed", "{line}");
     assert_eq!(line["snapshot"], label.as_str(), "{line}");
     drop(d);
+    drop(b);
 
     // A migration that changes the schema and fails is undone by the restore, in rows and schema.
     let d = Dirs::new("snap-restore");
-    failing_migration_then_restore(&d, &snapshot_section(BIN)).unwrap();
+    let b = Brokers::new();
+    failing_migration_then_restore(&d, &b, &b.section(BIN)).unwrap();
     // A label that names no snapshot is refused by name.
     let (code, out, err) = restore(&d, "pg-19700101T000000Z");
     assert_eq!(code, 2, "{out}{err}");
@@ -311,7 +440,8 @@ fn snapshot_then_failing_migration_then_restore() {
 #[test]
 fn defeat_snapshot_restore_fails_without_the_snapshot_step() {
     let d = Dirs::new("snap-defeat");
-    let e = failing_migration_then_restore(&d, "").unwrap_err();
+    let b = Brokers::new();
+    let e = failing_migration_then_restore(&d, &b, "").unwrap_err();
     assert!(e.contains("differs from the snapshot"), "{e}");
     assert!(e.contains("added_by_v2"), "{e}");
     assert!(!d.dir.join("runtime/deploy/snapshots").exists());
@@ -337,8 +467,8 @@ fn pid_of(d: &Dirs, name: &str) -> String {
 #[test]
 fn snapshot_failure_blocks_the_job() {
     let d = Dirs::new("snap-fail");
-    let port = free_port();
-    write_snap_spec(&d, port, SEED_V1, "1", &snapshot_section(BIN));
+    let b = Brokers::new();
+    write_snap_spec(&d, &b, SEED_V1, "1", &b.section(BIN));
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 0, "{out}{err}");
     let first = label_in(&out).unwrap();
@@ -347,7 +477,7 @@ fn snapshot_failure_blocks_the_job() {
 
     // The forced failure: the tools are not where pg_bin says. The app changes, so the jobs would run.
     let marker = "q -c \"create table ran_marker (x int)\"";
-    write_snap_spec(&d, port, marker, "2", &snapshot_section("/nonexistent/bin"));
+    write_snap_spec(&d, &b, marker, "2", &b.section("/nonexistent/bin"));
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(
@@ -359,7 +489,7 @@ fn snapshot_failure_blocks_the_job() {
     assert!(out.contains("no service was changed"), "{out}");
     assert!(!out.contains("job seed: done"), "{out}");
     // The job never ran: its table is not there.
-    let e = sql_up(port, "select * from ran_marker").unwrap_err();
+    let e = b.sql_up("select * from ran_marker").unwrap_err();
     assert!(e.contains("ran_marker"), "{e}");
     // No service changed: the same processes run, and the app is not replaced.
     assert_eq!(pid_of(&d, "postgres"), db_pid);
@@ -376,6 +506,44 @@ fn snapshot_failure_blocks_the_job() {
     let last = log.last().unwrap();
     assert_eq!(last["outcome"], "failed", "{last}");
     assert!(last.get("snapshot").is_none(), "{last}");
+}
+
+/// Feature `melt-snapshot-password-secret-refused-and-grant-run`, defeat run of criterion 1: the guarded deploy of
+/// the password path, a `pg` health check with `password_secret` and a snapshot section, is refused by name with
+/// exit 2 before anything runs: no snapshot, no runtime root.
+#[test]
+fn defeat_a_legacy_snapshot_with_password_secret_is_refused_by_name() {
+    let d = Dirs::new("snap-pw");
+    let b = Brokers::new();
+    write_snap_spec(&d, &b, SEED_V1, "1", &b.section(BIN));
+    let file = d.dir.join("deploy.yaml");
+    let pw = fs::read_to_string(&file).unwrap().replace(
+        &format!(
+            "broker: {{endpoint: {}, socket: {HEALTH}}}, timeout_ms: 20000",
+            b.health.0.display()
+        ),
+        "password_secret: pgpass",
+    );
+    let pw = pw.replacen(
+        "    volumes: {data: /var/lib/postgresql/data}\n    limits:",
+        &format!(
+            "    volumes: {{data: /var/lib/postgresql/data}}\n    secrets: {{pgpass: {}}}\n    limits:",
+            d.dir.join("pgpass").display()
+        ),
+        1,
+    );
+    assert!(pw.contains("password_secret: pgpass"), "{pw}");
+    assert!(pw.contains("secrets: {pgpass:"), "{pw}");
+    fs::write(&file, pw).unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains(
+            "snapshot: password_secret is refused: service postgres's pg health check names it"
+        ),
+        "{err}"
+    );
+    assert!(!d.dir.join("runtime").exists(), "nothing was started");
 }
 
 impl Drop for Dirs {
