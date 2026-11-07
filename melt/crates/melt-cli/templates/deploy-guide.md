@@ -79,12 +79,20 @@ A database password always comes from CCSD, Superfield's credential manager. No 
 
    A later policy change raises `policy_epoch`. CCSD refuses the same or a lower epoch.
 
-4. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reads the admin password from standard input, creates the application roles and databases, and stores every role password in CCSD for the workloads' UID, the admin's included. It writes one file under `--out`, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
+4. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reaches Postgres only as the admin role through that role's CCSD brokers, one per database it touches, and reads no admin password. It creates the application roles and databases, and stores every role password in CCSD for the workloads' UID. It writes one file under `--out`, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
+
+   Before it runs, the admin password must be in CCSD at `/melt/db/postgres`, a Tier 1 vault entry of provider `melt-pg`. One admin broker must also serve each database init-host touches: `postgres`, `superfield_app`, `superfield_analytics` and `superfield_audit`. Each is a `ccsd-pg-broker` with `--path /melt/db/postgres --role postgres --database <db>`, under a session bound as in step 5 for the UID that runs `melt init-host`. Not built yet: a shipped command that imports the admin password into CCSD. Neither `ccsd-ctl` nor `melt` has one, so today only a CCSD administrator's vault import over the socket does it.
 
    ```sh
-   sudo cat /etc/__NAME__/pgpass | melt init-host --port 5432 --out /etc/__NAME__/host \
-     --ccsd-socket /var/lib/ccsd/__NAME__/core.sock --owner-uid 65532 --generate
+   sock=/var/lib/ccsd/__NAME__/core.sock
+   melt init-host --out /etc/__NAME__/host --ccsd-socket "$sock" --owner-uid 65532 --generate \
+     --admin-broker postgres=/var/lib/ccsd/__NAME__/pg/init-postgres:5432 \
+     --admin-broker superfield_app=/var/lib/ccsd/__NAME__/pg/init-superfield_app:5432 \
+     --admin-broker superfield_analytics=/var/lib/ccsd/__NAME__/pg/init-superfield_analytics:5432 \
+     --admin-broker superfield_audit=/var/lib/ccsd/__NAME__/pg/init-superfield_audit:5432 </dev/null
    ```
+
+   `melt init-host` refuses by name, before any change, a database with no broker, a broker with nothing listening, and anything on standard input with `--generate`.
 
 5. Bind a CCSD session for each workload with a `database` block, then start its `ccsd-pg-broker` on the endpoint the block names. `ccsd-ctl session bind` runs as you, the administrator. The session's principal is the workload's UID, 65532, and CCSD checks the policy for that UID. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload. The command prints the broker's `--session-id` and `--incarnation-id` flags. Run each broker as the broker's UID, with its `--socket-dir` already created and owned by that UID.
 

@@ -67,6 +67,9 @@ impl Drop for Dir {
 
 /// Core behind its daemon socket, with this UID as administrator and as the broker of [`PROVIDER`].
 pub struct TestCcsd {
+    /// The brokers and their relays. Dropped first, while core still answers, so a broker that ends a connection on
+    /// the way out is not left waiting on a core that has gone.
+    relays: tokio::runtime::Runtime,
     pub sock_dir: Dir,
     pub store: Dir,
     pub socket: PathBuf,
@@ -164,6 +167,11 @@ impl TestCcsd {
             tokio.spawn(daemon.run());
         }
         TestCcsd {
+            relays: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
             sock_dir,
             store,
             socket,
@@ -255,6 +263,12 @@ impl TestCcsd {
 
     /// Serves `<endpoint>/.s.PGSQL.<number>` with the real broker for `role` on `database`, reading `path`, under
     /// `session`. Every connection is authorized by core over its socket.
+    ///
+    /// The broker runs on its own runtime, never on the one core's daemon answers on, as `ccsd-pg-broker` is its own
+    /// process in production. A broker ends each connection's core request with a blocking call from the task that
+    /// served it (`EndGuard` in `ccsd_core::pg_broker`). On a runtime shared with the daemon, two connections ending at
+    /// once took both workers, so the daemon could not answer them or anything else until the 10-second call timeout,
+    /// and a new connection in that window was refused as `refusal 0`.
     pub fn broker(
         &self,
         endpoint: &Path,
@@ -268,7 +282,7 @@ impl TestCcsd {
             incarnation_id: incarnation,
             timeout: Duration::from_secs(10),
         });
-        let _g = self.tokio.enter();
+        let _g = self.relays.enter();
         let broker = PgBroker::bind(
             PgBrokerConfig {
                 socket_dir: endpoint.to_path_buf(),
@@ -284,7 +298,47 @@ impl TestCcsd {
             authority,
         )
         .unwrap();
-        self.tokio.spawn(broker.run());
+        self.relays.spawn(broker.run());
+    }
+
+    /// The administrator's import of a password into the vault at `path`: a Tier 1 entry of [`PROVIDER`] owned by this
+    /// UID, as the admin role's password is imported before the first deploy. The vault is made when it is not there.
+    pub fn import(&self, path: &str, password: &str) {
+        let connect =
+            || melt_cred::ccsd::CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap();
+        match connect().vault_init() {
+            Ok(()) => {}
+            Err(e) if e.is_vault_exists() => {}
+            Err(e) => panic!("vault init: {e}"),
+        }
+        connect()
+            .vault_import(me(), path, 1, PROVIDER, password.as_bytes())
+            .unwrap();
+    }
+
+    /// One broker of `role` reading `path` per database in `databases`, each on an endpoint of its own under a
+    /// session of its own that is renewed until the result drops: the admin role's brokers `melt init-host` reaches
+    /// Postgres through (ccsd ADR 0013, step 11).
+    pub fn admin_brokers(&self, path: &str, role: &str, databases: &[&str]) -> AdminBrokers {
+        let mut out = AdminBrokers {
+            endpoints: Vec::new(),
+            _renew: Vec::new(),
+        };
+        for (i, db) in databases.iter().enumerate() {
+            let endpoint = Dir::new(&format!("ab{i}"));
+            let mut incarnation = [0u8; 16];
+            getrandom::fill(&mut incarnation).unwrap();
+            let session = self.session(path, incarnation);
+            self.broker(
+                &endpoint.0,
+                ADMIN_BROKER_SOCKET,
+                (session, incarnation),
+                (path, role, db),
+            );
+            out._renew.push(self.keep_alive(session, incarnation));
+            out.endpoints.push((db.to_string(), endpoint));
+        }
+        out
     }
 
     /// The vault entries CCSD holds at `path`: (owner UID, tier, provider), never a value.
@@ -296,6 +350,31 @@ impl TestCcsd {
                 .collect(),
             Err(_) => Vec::new(),
         }
+    }
+}
+
+/// The number in each admin broker's socket name, `.s.PGSQL.<n>`. No TCP port is opened, and never 5432.
+pub const ADMIN_BROKER_SOCKET: u16 = 6561;
+
+/// The admin role's brokers, one per database, served until dropped.
+pub struct AdminBrokers {
+    /// Each database and the endpoint directory of its broker.
+    pub endpoints: Vec<(String, Dir)>,
+    _renew: Vec<KeepAlive>,
+}
+
+impl AdminBrokers {
+    /// `--admin-broker <database>=<endpoint>:<socket>` for each broker, as `melt init-host` takes them.
+    pub fn args(&self) -> Vec<String> {
+        self.endpoints
+            .iter()
+            .flat_map(|(db, d)| {
+                [
+                    "--admin-broker".to_string(),
+                    format!("{db}={}:{ADMIN_BROKER_SOCKET}", d.0.display()),
+                ]
+            })
+            .collect()
     }
 }
 
