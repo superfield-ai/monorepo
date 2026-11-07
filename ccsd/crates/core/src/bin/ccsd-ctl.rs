@@ -7,6 +7,8 @@
 //! ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH
 //!     --destination HOST:PORT --digest sha256:HEX64
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+//! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
+//!     --tier N --provider NAME [--replace]
 //! ccsd-ctl receipt-key create FILE
 //! ```
 //!
@@ -32,6 +34,21 @@
 //!   --fastenv FILE` and the workload's `WatcherSessionBind`, where the
 //!   daemon reads the prepared record itself and renews the session (feature
 //!   `ccsd-daemon-renews-from-fastenv`, `ccsd/docs/architecture.md`).
+//! * `vault import` stores one password or key in core's vault for the owner
+//!   UID, at the tier, for the provider whose broker reads it (feature
+//!   `ccsd-ctl-imports-admin-password`). It is how an administrator puts a
+//!   Postgres server's admin password in CCSD before the first deploy: a
+//!   Tier 1 entry of provider `melt-pg` at `/melt/db/postgres`, owned by the
+//!   UID that runs `melt deploy` and `melt init-host`. The value is read once:
+//!   from a prompt with echo off when standard input is a terminal, otherwise
+//!   from standard input, one line. It is never an argument, a file or an
+//!   environment variable, and an argument that names one (`--password` and
+//!   the like) is refused by name. Nothing prints it. The vault is created
+//!   first when there is none. Core takes the import only from an `--admin`
+//!   UID. Without `--replace` a path that already holds an active version is
+//!   refused by name and nothing changes (wire type 70). It prints the path,
+//!   the version, the owner, the tier and the provider. Code:
+//!   `ccsd_core::operator_import`.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -81,18 +98,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use ccsd_core::operator_import::{parse_import_args, ImportArgs};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
 use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
 use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+  ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
+      (the value is read once from standard input or a terminal prompt, never an argument)
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -536,6 +557,94 @@ fn session_bind(socket: &Path, b: BindArgs) -> Result<(), Failure> {
     }
 }
 
+/// Reads the value once: from a prompt with echo off when standard input is
+/// a terminal, otherwise standard input to its end. Never shown.
+fn read_value(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    use ccsd_core::operator_import::{one_line, read_once, MAX_SECRET_LEN};
+    // SAFETY: isatty has no preconditions.
+    if unsafe { libc::isatty(0) } != 1 {
+        return read_once(&mut std::io::stdin().lock()).map_err(Failure::Usage);
+    }
+    // SAFETY: a zeroed termios is a valid out-parameter for tcgetattr.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 0 is a terminal and `saved` is valid for writing.
+    if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+        return Err(Failure::Core(
+            "cannot read the terminal settings of standard input".into(),
+        ));
+    }
+    let mut quiet = saved;
+    quiet.c_lflag &= !libc::ECHO;
+    // SAFETY: fd 0 is a terminal and `quiet` is a valid termios.
+    if unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &quiet) } != 0 {
+        return Err(Failure::Core(
+            "cannot turn off echo on the terminal; nothing was read".into(),
+        ));
+    }
+    eprint!("ccsd-ctl: value for {path} (not echoed): ");
+    let _ = std::io::stderr().flush();
+    // One line, byte by byte, into a buffer that never grows.
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_SECRET_LEN + 4));
+    let mut byte = [0u8; 1];
+    let read = loop {
+        // SAFETY: `byte` is valid for one byte.
+        let n = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break Err("cannot read the terminal".to_string());
+        }
+        if n == 0 || byte[0] == b'\n' {
+            break Ok(());
+        }
+        if raw.len() > MAX_SECRET_LEN {
+            break Err(format!(
+                "the value is longer than {MAX_SECRET_LEN} bytes (not shown)"
+            ));
+        }
+        raw.push(byte[0]);
+    };
+    zeroize::Zeroize::zeroize(&mut byte);
+    // SAFETY: restores the settings read above on the same terminal.
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
+    eprintln!();
+    read.map_err(Failure::Usage)?;
+    one_line(raw).map_err(Failure::Usage)
+}
+
+fn vault_import(socket: &Path, a: ImportArgs) -> Result<(), Failure> {
+    use ccsd_core::operator_import::{import, ImportFailure};
+    let value = read_value(&a.path)?;
+    match import(socket, &a, value, CORE_TIMEOUT) {
+        Ok(done) => {
+            if done.created_vault {
+                eprintln!(
+                    "ccsd-ctl: created the vault of the ccsd at {}",
+                    socket.display()
+                );
+            }
+            println!(
+                "imported {} version {} for UID {}, tier {}, provider {}",
+                a.path, done.version, a.owner_uid, a.tier, a.provider
+            );
+            Ok(())
+        }
+        Err(ImportFailure::Unreachable(e)) => Err(Failure::Core(e)),
+        Err(ImportFailure::Refused(reply)) => match *reply {
+            Message::RuntimeRefused { reason, .. } if reason == "Vault(AlreadyImported)" => {
+                Err(Failure::Core(format!(
+                    "refused: {} already holds an active version in the ccsd at {}; \
+                     nothing changed. Name --replace to replace it",
+                    a.path,
+                    socket.display()
+                )))
+            }
+            other => Err(refused(socket, other)),
+        },
+    }
+}
+
 /// Writes a new receipt issuer key to `file`, which must not exist, with
 /// mode 0600, and returns its public key.
 fn receipt_key_create(file: &Path) -> Result<[u8; 65], Failure> {
@@ -602,6 +711,11 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let public = receipt_key_create(Path::new(&f))?;
             println!("public_key {}", hex(&public));
             Ok(())
+        }
+        (Some("vault"), Some("import")) => {
+            let socket = need_socket(socket)?;
+            let a = parse_import_args(it).map_err(Failure::Usage)?;
+            vault_import(&socket, a)
         }
         (Some("session"), Some("bind")) => {
             let socket = need_socket(socket)?;
