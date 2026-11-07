@@ -699,7 +699,11 @@ fn defeat_run_passkey_sign_in_of_a_must_rotate_subject_reaching_an_ordinary_rout
         "a must-rotate subject's passkey session reached an ordinary route"
     );
     // The one-time password still works until it is rotated: the passkey did not replace the rotation.
-    assert!(pw.sign_in(&sessions, "alice", &one_time, IP, &[]).unwrap().restricted);
+    assert!(
+        pw.sign_in(&sessions, "alice", &one_time, IP, &[])
+            .unwrap()
+            .restricted
+    );
 }
 
 /// Defeat run: a stored plaintext password fails the scan the no-plaintext test runs.
@@ -999,7 +1003,14 @@ fn the_pre_issue_hook_refuses_a_disabled_account_on_every_sign_in_path() {
     // The passkey sign-in path runs the hook too, on the restricted session it would issue.
     let options = pk.begin_assertion("alice", IP).unwrap();
     assert!(matches!(
-        pw.passkey_sign_in(&sessions, &pk, "alice", IP, a.assert(&options).as_bytes(), &[]),
+        pw.passkey_sign_in(
+            &sessions,
+            &pk,
+            "alice",
+            IP,
+            a.assert(&options).as_bytes(),
+            &[]
+        ),
         Err(PasswordError::Session(SessionError::Refused))
     ));
     // Rotation: the password changes, and no session is issued.
