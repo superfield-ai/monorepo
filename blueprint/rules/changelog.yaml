@@ -775,3 +775,10 @@ entries:
     summary: 1 rules deprecated
     rules:
     - AUTH-X-001
+- version: 35
+  date: '2026-11-07'
+  changes:
+  - action: modified
+    summary: 1 rules modified
+    rules:
+    - IMPL-AUTH-RS-033

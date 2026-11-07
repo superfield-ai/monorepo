@@ -840,6 +840,7 @@ version = "0.1.0"
 name = "ccsd-core"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "bytes",
  "ccsd-core",
  "ccsd-peercred",
@@ -4747,6 +4748,7 @@ dependencies = [
  "base64 0.23.1",
  "bip39",
  "ccsd-core",
+ "ccsd-protocol",
  "getrandom 0.4.3",
  "libc",
  "melt-core",

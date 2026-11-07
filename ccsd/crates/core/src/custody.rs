@@ -521,8 +521,11 @@ impl Runtime {
             return g.refuse(broker_uid, action, session_id, vf(VaultFault::NoSuchSecret));
         };
         debug_assert_eq!(e_owner, owner);
-        // A static secret stored for direct release is never a broker's root.
-        if e_provider == super::static_secret::STATIC_RELEASE_PROVIDER {
+        // A static secret stored for direct release, and a password whose only
+        // release is its hash, are never a broker's root.
+        if e_provider == super::static_secret::STATIC_RELEASE_PROVIDER
+            || e_provider == super::password_hash::PASSWORD_HASH_PROVIDER
+        {
             return g.refuse(broker_uid, action, session_id, vf(VaultFault::NoSuchSecret));
         }
         if e_provider != provider {
