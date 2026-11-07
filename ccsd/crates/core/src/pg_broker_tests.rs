@@ -1397,3 +1397,185 @@ fn a_long_query_over_tls_is_cancelled_over_tls() {
     let err = c.error_within(Duration::from_secs(30)).expect("cancelled");
     assert!(err.contains(CANCELLED), "{err}");
 }
+
+// ---- a slow end call never stalls the broker's runtime ---------------------
+
+/// Core as a fake: every connection is granted at once, and every end call
+/// takes `end_delay`, as a core that answers at its call timeout would.
+struct SlowEndCore {
+    end_delay: Duration,
+    granted: std::sync::Mutex<Vec<[u8; 32]>>,
+    ends_started: AtomicU64,
+    ended: std::sync::Mutex<Vec<[u8; 32]>>,
+}
+
+impl Authority for SlowEndCore {
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        let hash = db_connect_hash(&c);
+        self.granted.lock().unwrap().push(hash);
+        Ok(DbGrant {
+            auth: ProxyAuthorization {
+                session_id: [7; 16],
+                request_hash: hash,
+                authorized_at: 1_000,
+                expires_at: 1_060,
+                policy_epoch: 1,
+            },
+            secret: BrokerSecret::new(
+                [7; 16],
+                PATH.into(),
+                1,
+                1_060,
+                Zeroizing::new(b"not-a-real-password".to_vec()),
+            ),
+        })
+    }
+
+    fn reauthorize(&self, _: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
+        Err(Declined::Unavailable)
+    }
+
+    fn end(&self, connection_hash: [u8; 32]) {
+        self.ends_started.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.end_delay);
+        self.ended.lock().unwrap().push(connection_hash);
+    }
+}
+
+/// An upstream that closes every connection at once, so each granted
+/// workload connection ends right after its authorization.
+fn closing_upstream() -> std::net::SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            drop(s);
+        }
+    });
+    addr
+}
+
+/// Sends one startup packet and reads the broker's reply up to its close.
+fn startup_reply(socket: &Path) -> Vec<u8> {
+    let mut s = StdUnix::connect(socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut out = BytesMut::new();
+    let params = startup_params(&[]);
+    frontend::startup_message(
+        params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        &mut out,
+    )
+    .unwrap();
+    s.write_all(&out).unwrap();
+    let mut reply = Vec::new();
+    let _ = s.read_to_end(&mut reply);
+    reply
+}
+
+/// Ends `ENDING` connections at once on a 2-worker runtime while every end
+/// call is slow, then times a new connection's authorization. Returns that
+/// time, after checking each granted connection was ended exactly once.
+fn new_connection_wait_while_ends_are_slow(defeat: bool) -> Duration {
+    const ENDING: usize = 4;
+    let end_delay = Duration::from_secs(4);
+    let sock_dir = tempfile::tempdir().unwrap();
+    let cfg = PgBrokerConfig {
+        socket_dir: sock_dir.path().to_path_buf(),
+        socket_number: SOCKET_NUMBER,
+        upstream: closing_upstream(),
+        upstream_tls: None,
+        path: PATH.into(),
+        database: DATABASE.into(),
+        role: ROLE.into(),
+        scopes: set(&["connect"]),
+        handshake_timeout: Duration::from_secs(30),
+    };
+    let core = Arc::new(SlowEndCore {
+        end_delay,
+        granted: std::sync::Mutex::new(Vec::new()),
+        ends_started: AtomicU64::new(0),
+        ended: std::sync::Mutex::new(Vec::new()),
+    });
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let broker = {
+        let _g = tokio_rt.enter();
+        let b = PgBroker::bind(cfg, Arc::clone(&core) as Arc<dyn Authority>).unwrap();
+        if defeat {
+            b.defeat_end_off_worker()
+        } else {
+            b
+        }
+    };
+    let socket = broker.socket_path();
+    tokio_rt.spawn(broker.run());
+
+    let clients: Vec<_> = (0..ENDING)
+        .map(|_| {
+            let socket = socket.clone();
+            std::thread::spawn(move || startup_reply(&socket))
+        })
+        .collect();
+    // At least both workers' worth of end calls are under way.
+    let begun = Instant::now();
+    while core.ends_started.load(Ordering::SeqCst) < 2 {
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "no end call began"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let asked = Instant::now();
+    let reply = startup_reply(&socket);
+    let waited = asked.elapsed();
+    assert!(
+        !contains(&reply, b"not authorized"),
+        "the new connection was refused"
+    );
+    assert_eq!(
+        core.granted.lock().unwrap().len(),
+        ENDING + 1,
+        "core was asked once per connection"
+    );
+
+    for c in clients {
+        let reply = c.join().unwrap();
+        assert!(!contains(&reply, b"not authorized"));
+    }
+    // Every granted connection is ended, exactly once.
+    let begun = Instant::now();
+    while core.ended.lock().unwrap().len() < ENDING + 1 {
+        assert!(begun.elapsed() < Duration::from_secs(60), "an end was lost");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(tokio_rt);
+    let mut granted = core.granted.lock().unwrap().clone();
+    let mut ended = core.ended.lock().unwrap().clone();
+    granted.sort();
+    ended.sort();
+    assert_eq!(ended, granted, "each connection ended exactly once");
+    assert_eq!(core.ends_started.load(Ordering::SeqCst), ENDING as u64 + 1);
+    waited
+}
+
+#[test]
+fn slow_end_calls_never_delay_a_new_connections_authorization() {
+    let waited = new_connection_wait_while_ends_are_slow(false);
+    assert!(
+        waited < Duration::from_secs(2),
+        "a new connection waited {waited:?} behind end calls"
+    );
+}
+
+#[test]
+fn defeat_run_an_end_call_on_the_async_worker_delays_a_new_connection() {
+    let waited = new_connection_wait_while_ends_are_slow(true);
+    assert!(
+        waited >= Duration::from_secs(3),
+        "the defeat run did not stall the runtime: {waited:?}"
+    );
+}
