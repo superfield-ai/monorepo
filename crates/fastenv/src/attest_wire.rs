@@ -183,7 +183,11 @@ pub fn decode_presented(req: &Value) -> Result<Presented, Refusal> {
             let mut env = activation::ReleaseEnv::new(e.incarnation_id, e.nonce);
             for v in &e.entries {
                 env.push(&v.name, v.value.expose()).map_err(|f| {
-                    Refusal::new("activation.release_env", f.name(), Some("activation-receipt"))
+                    Refusal::new(
+                        "activation.release_env",
+                        f.name(),
+                        Some("activation-receipt"),
+                    )
                 })?;
             }
             Ok(Presented::WithEnv(receipt_of(e.receipt.clone()), env))

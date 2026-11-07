@@ -140,7 +140,11 @@ impl EnvRelease {
     /// The `ccsd-protocol` frame payload of [`Self::to_wire`]: the bytes
     /// fastenv's `present_receipt` frame takes, hex encoded. The caller must
     /// zero the returned buffer after use.
-    pub fn frame_payload(&self, receipt: &ActivationReceipt, request_id: [u8; 16]) -> Zeroizing<Vec<u8>> {
+    pub fn frame_payload(
+        &self,
+        receipt: &ActivationReceipt,
+        request_id: [u8; 16],
+    ) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(
             ccsd_protocol::Frame {
                 request_id,

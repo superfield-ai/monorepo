@@ -1,0 +1,775 @@
+//! The environment release on the wire (feature `ccsd-env-release-wire-message`).
+//!
+//! ccsd ADR 0012, "Environment delivery", the lower-security opt-in: CCSD sets
+//! a static secret as an environment variable in the authorized workload at
+//! its activation. Brokers stay the default (owner decision, 6 November 2026).
+//! These tests prove the wire half end to end: a caller sends
+//! `WatcherSessionBindEnv` (type 72) to the real daemon, the daemon's watcher
+//! reads the prepared record from fastenv itself, core releases the variable
+//! under typed policy and audits it by name digest, and the daemon presents the
+//! receipt and the variable to fastenv as one `ActivationReceiptEnv` (type 71)
+//! in fastenv's `present_receipt` frame. fastenv sets the variable only at that
+//! incarnation's barrier release.
+//!
+//! REAL: a `fastenv::wire_server::Server` in this process on a real journal,
+//! serving its real Unix socket behind the real socket grant gate, with a job
+//! that is a real process held at the real prepare barrier. The launcher is
+//! the installed fastenv-ns named by `FASTENV_THROWAWAY_NS` (`NsHold`, the
+//! production launcher) when its probe says `ok` and it lists `release-env`,
+//! and otherwise `PlainHold`, a forked child running the same barrier code.
+//! Each test prints which one ran. The ccsd daemon (`Daemon`) on its real Unix
+//! socket with a real store, its watcher enrolled by `fastenv_watch::enroll`
+//! from real files, exactly as `ccsd --fastenv` does.
+//!
+//! FIXTURE: fastenv's cgroup host is its fixture host, and the job lifecycle
+//! requests (create, prepare, activate) go to the server in process. The
+//! daemon runs in this process, because fastenv binds the watcher's token to
+//! the process it was issued to. Advisory, development host, one UID for
+//! every role.
+//!
+//! - `an_opted_in_workload_sees_its_variable_after_activation_and_never_before`
+//! - `a_workload_without_the_opt_in_gets_no_release_and_sees_no_variable`
+//! - `defeat_run_a_variable_released_before_the_barrier_fails_the_before_activation_check`
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED_WEAK_PATH};
+use ccsd_core::binding::{ActivationReceipt, BindingIntent, ReceiptSigner};
+use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
+use ccsd_core::fastenv_source::FastenvSource;
+use ccsd_core::fastenv_watch::{self, FastenvWatch, RENEW_PERIOD};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
+use ccsd_core::runtime::{secret_name_digest, system_clock, Config as RuntimeConfig, Runtime};
+use ccsd_protocol::{read_frame, write_frame, EnvBinding, Frame, Message};
+use fastenv::activation::{ActivationConfig, Enrollment as FastenvEnrollment};
+use fastenv::backend::{Credentials, ImageRef, IncarnationId, Limits, NetworkSpec, ServiceSpec};
+use fastenv::launcher::barrier::conformance::PlainHold;
+use fastenv::launcher::barrier::{host_boot_id, HoldLauncher};
+use fastenv::socket_grant::{Enrollment as GrantEnrollment, Grant, Peer};
+use fastenv::wire_server::{self, fixture};
+use serde_json::{json, Value};
+
+const STORE: [u8; 16] = [0x7e; 16];
+const WATCHER: &str = "ccsd-watcher";
+const AUDIENCE: &str = "fastenv-dom";
+const DOMAIN: &str = "dom";
+const ISSUER: [u8; 16] = [7; 16];
+const JOBS: &str = "jobs";
+/// The proxy session's own secret path and scope: the session every bind needs.
+const SESSION_PATH: &str = "/app/db";
+const SCOPE: &str = "connect";
+const UPSTREAM: &str = "127.0.0.1:1";
+/// The static secret CCSD sets in the variable.
+const ENV_PATH: &str = "/melt/db-env/app_rw";
+const VAR: &str = "MELT_DB_PASSWORD";
+const SECRET: &[u8] = b"SYNTHETIC-DB-PASSWORD-wire-71-5be2c0-do-not-leak";
+
+fn me() -> u32 {
+    // SAFETY: getuid cannot fail.
+    unsafe { libc::getuid() }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn uuid(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+/// A private directory under `~/tmp`, never `/tmp`, with a short name: the
+/// sockets inside must fit in 107 bytes.
+fn private_dir(tag: &str) -> tempfile::TempDir {
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let d = tempfile::Builder::new()
+        .prefix(&format!("erw-{tag}-"))
+        .tempdir_in(&base)
+        .unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+fn private_write(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(files_under(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+// ---- the launcher ---------------------------------------------------------------
+
+/// The installed fastenv-ns at `FASTENV_THROWAWAY_NS`, when its probe says
+/// `ok` and it lists `release-env`.
+fn throwaway_ns(job: &Path, scratch: &Path) -> Option<fastenv::launcher::ns_hold::NsHold> {
+    let path = PathBuf::from(std::env::var_os("FASTENV_THROWAWAY_NS")?);
+    let said = std::process::Command::new(&path)
+        .arg("probe")
+        .env_clear()
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if said != "ok" {
+        println!(
+            "FASTENV_THROWAWAY_NS {}: probe said {said:?}",
+            path.display()
+        );
+        return None;
+    }
+    let mut ns = fastenv::launcher::ns_hold::NsHold::observe(
+        &path,
+        job.to_path_buf(),
+        scratch.to_path_buf(),
+    );
+    if !ns.delivers_release_env() {
+        println!(
+            "FASTENV_THROWAWAY_NS {}: does not list release-env",
+            path.display()
+        );
+        return None;
+    }
+    ns.host_binds = ["/usr", "/bin", "/lib", "/lib64"]
+        .iter()
+        .filter(|p| Path::new(p).exists())
+        .map(|p| fastenv::ns::Bind {
+            source: PathBuf::from(p),
+            target: PathBuf::from(p),
+            read_only: true,
+        })
+        .collect();
+    Some(ns)
+}
+
+// ---- fastenv, in process ----------------------------------------------------------
+
+struct Fastenv {
+    root: tempfile::TempDir,
+    server: Arc<wire_server::Server>,
+    sock: PathBuf,
+    token: String,
+    enrollment: PathBuf,
+    /// The host directory the probe writes to.
+    job: PathBuf,
+    /// The same directory as the job sees it.
+    inside: PathBuf,
+    launcher: String,
+}
+
+/// A fastenv server with CCSD's receipt key enrolled and the watcher's token
+/// issued to this process. `ns` asks for the throwaway fastenv-ns.
+fn fastenv(tag: &str, ns: bool) -> Fastenv {
+    let root = private_dir(&format!("fe-{tag}"));
+    let signer = ReceiptSigner::generate().unwrap();
+    let key_file = root.path().join("receipt.key");
+    private_write(&key_file, &signer.to_key_text());
+
+    let host = fixture::Host::new(&root.path().join("host")).unwrap();
+    let job = root.path().join("job");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let boot = host_boot_id().unwrap();
+    let mut cfg = wire_server::Config::new(
+        root.path().join("state"),
+        &boot,
+        host.cgroup_root().to_path_buf(),
+        &host.reported_root(),
+    );
+    cfg.profiles = vec![fastenv::conformance::CORE_PROFILE.to_owned()];
+    cfg.activation = Some(ActivationConfig {
+        enrollment: FastenvEnrollment {
+            issuer_id: ISSUER,
+            key_epoch: 3,
+            audience: AUDIENCE.into(),
+            domain: DOMAIN.into(),
+            public_key: signer.public_key(),
+        },
+        policy_epoch: 1,
+        slots: vec![],
+        resources: Default::default(),
+        prepare_ttl_ms: 600_000,
+    });
+    let (launcher, inside): (Arc<dyn HoldLauncher>, PathBuf) =
+        match ns.then(|| throwaway_ns(&job, &scratch)).flatten() {
+            Some(n) => (Arc::new(n), PathBuf::from("/workspace")),
+            None => (
+                Arc::new(PlainHold {
+                    dir: job.clone(),
+                    defeat: None,
+                }),
+                job.clone(),
+            ),
+        };
+    let launcher_name = launcher.name();
+    let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap();
+
+    let pid = std::process::id();
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
+        .unwrap()
+        .unwrap();
+    let peer = Peer {
+        uid: me(),
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    };
+    server
+        .authority()
+        .enroll(GrantEnrollment::controller(WATCHER, &peer, &boot))
+        .unwrap();
+    let grant = Grant {
+        ops: ["attest", "attest_snapshot", "present_receipt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        ..Default::default()
+    };
+    let token = server
+        .authority()
+        .issue_root(WATCHER, "job-ccsd-watcher", grant, None, None)
+        .expect("issue the watcher's token")
+        .token
+        .expose()
+        .to_owned();
+    let token_file = root.path().join("fastenv.token");
+    private_write(&token_file, &format!("{token}\n"));
+
+    let sock = root.path().join("fe.sock");
+    let listener = fastenv::service::bind(&sock).expect("bind the socket");
+    let serving = Arc::clone(&server);
+    std::thread::spawn(move || {
+        let _ = serving.serve(listener);
+    });
+
+    let enrollment = root.path().join("fastenv.json");
+    std::fs::write(
+        &enrollment,
+        json!({
+            "socket": sock,
+            "peer_uid": me(),
+            "token_file": token_file,
+            "receipt_key_file": key_file,
+            "domain": DOMAIN,
+            "audience": AUDIENCE,
+            "issuer_id": hex(&ISSUER),
+            "key_epoch": 3,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    println!("launcher: {launcher_name}");
+    Fastenv {
+        root,
+        server,
+        sock,
+        token,
+        enrollment,
+        job,
+        inside,
+        launcher: launcher_name,
+    }
+}
+
+impl Fastenv {
+    fn call(&self, service: &str, n: u64, inc: Option<&str>, body: Value) -> Value {
+        let mut req = json!({
+            "protocol": 1,
+            "session": uuid(1),
+            "request": uuid(n),
+            "scope": {"deployment_id": "dep", "service_id": service},
+            "expected_generation": 1,
+            "body": body,
+        });
+        if let Some(i) = inc {
+            req["incarnation"] = json!(i);
+        }
+        if body["op"] == json!("create") {
+            req.as_object_mut().unwrap().remove("expected_generation");
+        }
+        self.server.answer(JOBS, &req)
+    }
+
+    /// Creates and prepares one `ccsd-proxy` service whose entrypoint records
+    /// `$MELT_DB_PASSWORD` the moment it runs. `launch_env` goes into the
+    /// spec's launch environment: only the defeat run sets one.
+    fn prepare(
+        &self,
+        service: &str,
+        base: u64,
+        launch_env: BTreeMap<String, String>,
+    ) -> IncarnationId {
+        let spec = ServiceSpec {
+            image: ImageRef {
+                repository: "acme/render".into(),
+                digest: format!("sha256:{}", "c".repeat(64)),
+            },
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"${{{VAR}-<none>}}\" > {dir}/env-{service}.tmp; \
+                     mv {dir}/env-{service}.tmp {dir}/env-{service}; exec sleep 300",
+                    dir = self.inside.display()
+                ),
+            ],
+            env: launch_env,
+            network: NetworkSpec::default(),
+            limits: Limits {
+                memory_bytes: Some(256 << 20),
+                cpus: Some(1.0),
+                pids: Some(64),
+                disk_bytes: Some(64 << 20),
+                wall_clock_secs: Some(0),
+            },
+            tier: "grant".into(),
+            profile: fastenv::conformance::CORE_PROFILE.into(),
+            credentials: Credentials {
+                mode: "ccsd-proxy".into(),
+            },
+            volumes: vec![],
+            files: vec![],
+            readiness: None,
+            incarnation_env: None,
+        };
+        let r = self.call(service, base, None, json!({"op": "create", "spec": spec}));
+        assert_eq!(r["ok"], json!(true), "create: {r}");
+        let r = self.call(service, base + 1, None, json!({"op": "prepare"}));
+        assert_eq!(r["ok"], json!(true), "prepare: {r}");
+        IncarnationId::parse(r["result"]["result"]["incarnation"].as_str().unwrap()).unwrap()
+    }
+
+    fn activate(&self, service: &str, n: u64, inc: &IncarnationId) -> Value {
+        self.call(service, n, Some(inc.as_str()), json!({"op": "activate"}))
+    }
+
+    /// What the probe recorded, without waiting.
+    fn seen_now(&self, service: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.job.join(format!("env-{service}"))).ok()
+    }
+
+    /// What the probe recorded, once it ran.
+    fn seen(&self, service: &str) -> Option<Vec<u8>> {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if let Some(b) = self.seen_now(service) {
+                return Some(b);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// The held job's pid and its ancestors up to, not including, this
+    /// process: every environment the job's own comes from.
+    fn held_chain(&self, inc: &IncarnationId) -> Vec<u32> {
+        let mut pid = self
+            .server
+            .journal()
+            .incarnation(inc)
+            .unwrap()
+            .identity
+            .unwrap()
+            .pid;
+        let me = std::process::id();
+        let mut out = Vec::new();
+        while pid > 1 && pid != me && out.len() < 16 {
+            out.push(pid);
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            pid = status
+                .lines()
+                .find_map(|l| l.strip_prefix("PPid:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+        }
+        out
+    }
+
+    /// The check before activation: the entrypoint has not run, and no
+    /// environment in the held chain the host can read holds the value.
+    fn nothing_has_the_value_before_activation(
+        &self,
+        service: &str,
+        inc: &IncarnationId,
+    ) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(200));
+        if self.seen_now(service).is_some() {
+            return Err("code ran before activation".into());
+        }
+        let chain = self.held_chain(inc);
+        if chain.is_empty() {
+            return Err("no held process".into());
+        }
+        for pid in chain {
+            let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            if contains(&environ, SECRET) {
+                return Err(format!(
+                    "held process {pid} had the value before its release"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---- the daemon, in process -------------------------------------------------------
+
+struct Core {
+    store: tempfile::TempDir,
+    _sock_dir: tempfile::TempDir,
+    socket: PathBuf,
+    watch: Arc<FastenvWatch>,
+    tokio: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.watch.stop_renewal();
+        if let Some(t) = self.tokio.take() {
+            t.shutdown_background();
+        }
+    }
+}
+
+/// A store whose policy lets this UID hold a proxy session and, with
+/// `opt_in`, names the `Environment` delivery mode for the static secret at
+/// [`ENV_PATH`]. The daemon serves it with fastenv enrolled from its file, as
+/// `ccsd --fastenv FILE` does.
+fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
+    let store = private_dir(&format!("st-{tag}"));
+    let sock_dir = private_dir(&format!("so-{tag}"));
+    let mut cfg = RuntimeConfig::new(store.path(), STORE);
+    cfg.admins = BTreeSet::from([me()]);
+    let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+    let mut rules = vec![Rule {
+        id: "app-session".into(),
+        kind: RuleKind::Allow,
+        selectors: Selectors {
+            actions: BTreeSet::from([Action::Authorize]),
+            uids: BTreeSet::from([me()]),
+            paths: BTreeSet::from(["/app/**".to_string()]),
+            tiers: BTreeSet::from([1]),
+        },
+        constraints: Constraints {
+            max_local_lifetime_secs: Some(60),
+            scopes: Some(BTreeSet::from([SCOPE.to_string()])),
+            destinations: Some(BTreeSet::from([UPSTREAM.to_string()])),
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+            ..Default::default()
+        },
+    }];
+    // The opt-in names the mode explicitly. Without it no release rule exists.
+    if opt_in {
+        rules.push(Rule {
+            id: "app-env".into(),
+            kind: RuleKind::Allow,
+            selectors: Selectors {
+                actions: BTreeSet::from([Action::Release]),
+                uids: BTreeSet::from([me()]),
+                paths: BTreeSet::from([ENV_PATH.to_string()]),
+                tiers: BTreeSet::from([0]),
+            },
+            constraints: Constraints {
+                delivery_modes: Some(BTreeSet::from([DeliveryMode::Environment])),
+                ..Default::default()
+            },
+        });
+    }
+    let policy = Policy {
+        store_id: STORE,
+        policy_epoch: 1,
+        roster_epoch: 1,
+        mode: Mode::Development,
+        rules,
+        sources: Default::default(),
+    };
+    rt.apply_policy(me(), &policy.encode()).unwrap();
+    rt.init_vault(me()).unwrap();
+    rt.store_static_secret(
+        me(),
+        me(),
+        ENV_PATH,
+        zeroize::Zeroizing::new(SECRET.to_vec()),
+    )
+    .unwrap();
+
+    let socket = sock_dir.path().join("core.sock");
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = {
+        let _g = tokio.enter();
+        Daemon::bind(DaemonConfig {
+            socket_path: socket.clone(),
+            allowed_uids: BTreeSet::from([me()]),
+            frame_deadline: Duration::from_secs(5),
+        })
+        .unwrap()
+    }
+    .with_runtime(Arc::clone(&rt));
+    let enrolled = fastenv_watch::enroll(&fe.enrollment, system_clock()).expect("enroll");
+    let watch = Arc::new(enrolled.start(Arc::clone(&rt), RENEW_PERIOD).unwrap());
+    let (w1, w2) = (Arc::clone(&watch), Arc::clone(&watch));
+    let daemon = daemon
+        .with_watcher(Arc::new(move |rt: &Runtime, i: &BindingIntent| {
+            w1.bind(rt, i)
+        }))
+        .with_env_watcher(Arc::new(
+            move |rt: &Runtime, i: &BindingIntent, env: &[(String, String)]| {
+                w2.bind_with_env(rt, i, env)
+            },
+        ));
+    tokio.spawn(daemon.run());
+    Core {
+        store,
+        _sock_dir: sock_dir,
+        socket,
+        watch,
+        tokio: Some(tokio),
+    }
+}
+
+impl Core {
+    fn call(&self, message: Message) -> Message {
+        let mut s = UnixStream::connect(&self.socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut request_id = [0u8; 16];
+        getrandom::fill(&mut request_id).unwrap();
+        write_frame(
+            &mut s,
+            &Frame {
+                request_id,
+                message,
+            },
+        )
+        .unwrap();
+        read_frame(&mut s).unwrap().message
+    }
+
+    /// The workload principal prepares its session for the incarnation
+    /// fastenv prepared, over the wire.
+    fn prepare(&self, rec: &fastenv::activation::PreparedRecord) -> [u8; 16] {
+        match self.call(Message::SessionPrepare {
+            service_id: rec.service_id,
+            incarnation_id: rec.incarnation_id,
+            nonce: rec.nonce,
+            digest: rec.digest,
+            job_deadline: None,
+            path: SESSION_PATH.into(),
+            tier: 1,
+            assurance: 0,
+            local_lifetime_secs: 60,
+            upstream_lifetime_secs: None,
+            scopes: vec![SCOPE.into()],
+            destination: Some(UPSTREAM.into()),
+            delivery_mode: DeliveryMode::CcsdProxy as u8,
+        }) {
+            Message::SessionPrepared { session_id } => session_id,
+            other => panic!("prepare: {other:?}"),
+        }
+    }
+
+    /// `WatcherSessionBindEnv` (type 72) for `rec`, asking for [`VAR`] from
+    /// [`ENV_PATH`].
+    fn bind_env(&self, session: [u8; 16], rec: &fastenv::activation::PreparedRecord) -> Message {
+        self.call(Message::WatcherSessionBindEnv {
+            session_id: session,
+            domain: rec.domain.clone(),
+            deployment: rec.deployment.clone(),
+            service_id: rec.service_id,
+            generation: rec.generation,
+            incarnation_id: rec.incarnation_id,
+            digest: rec.digest,
+            nonce: rec.nonce,
+            env: vec![EnvBinding {
+                name: VAR.into(),
+                path: ENV_PATH.into(),
+            }],
+        })
+    }
+
+    /// `WatcherSessionBind` (type 67) for `rec`: the receipt alone.
+    fn bind(&self, session: [u8; 16], rec: &fastenv::activation::PreparedRecord) -> Message {
+        self.call(Message::WatcherSessionBind {
+            session_id: session,
+            domain: rec.domain.clone(),
+            deployment: rec.deployment.clone(),
+            service_id: rec.service_id,
+            generation: rec.generation,
+            incarnation_id: rec.incarnation_id,
+            digest: rec.digest,
+            nonce: rec.nonce,
+        })
+    }
+
+    fn releases(&self) -> Vec<AuditRecord> {
+        let mut out = Vec::new();
+        ccsd_core::journal::replay_readonly(&self.store.path().join("journal.log"), |_, a| {
+            if let Some(sa) = a {
+                out.push(AuditRecord::decode(&sa.bytes).unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+        out.into_iter()
+            .filter(|r| r.action == AuditAction::SecretRelease as u8)
+            .collect()
+    }
+}
+
+/// fastenv prepares `service`, and the workload's session is prepared in core.
+fn prepared(
+    fe: &Fastenv,
+    c: &Core,
+    service: &str,
+    base: u64,
+    launch_env: BTreeMap<String, String>,
+) -> (IncarnationId, fastenv::activation::PreparedRecord, [u8; 16]) {
+    let inc = fe.prepare(service, base, launch_env);
+    let rec = fe
+        .server
+        .prepared_activation(&inc)
+        .expect("a prepared record");
+    let session = c.prepare(&rec);
+    (inc, rec, session)
+}
+
+// ---- tests ------------------------------------------------------------------------
+
+#[test]
+fn an_opted_in_workload_sees_its_variable_after_activation_and_never_before() {
+    let fe = fastenv("in", true);
+    let c = core("in", &fe, true);
+    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10, BTreeMap::new());
+
+    // Type 72: the daemon binds, releases and presents type 71 to fastenv
+    // itself. The caller gets `ControlOk`, never the value.
+    let reply = c.bind_env(session, &rec);
+    assert_eq!(reply, Message::ControlOk, "bind with environment");
+    assert!(!contains(format!("{reply:?}").as_bytes(), SECRET));
+
+    // Presented, held, and not yet released: nothing has the value.
+    fe.nothing_has_the_value_before_activation("db-app", &inc)
+        .unwrap();
+
+    let a = fe.activate("db-app", 20, &inc);
+    assert_eq!(a["ok"], json!(true), "activate: {a}");
+    assert_eq!(
+        a["result"]["result"]["receipt_consumed"],
+        json!(true),
+        "{a}"
+    );
+    assert_eq!(fe.seen("db-app").as_deref(), Some(SECRET));
+    // The activate result names the variable and its lower security, never
+    // the value.
+    let rec_env = &a["result"]["result"]["release_env"];
+    assert_eq!(rec_env["names"], json!([VAR]), "{a}");
+    assert_eq!(rec_env["security"], json!("lower"), "{a}");
+    assert!(!contains(a.to_string().as_bytes(), SECRET));
+
+    // Audited by name digest only: one weak-path release for this session.
+    let ok: Vec<_> = c
+        .releases()
+        .into_iter()
+        .filter(|r| r.outcome == OUTCOME_ALLOWED_WEAK_PATH)
+        .collect();
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].detail, secret_name_digest(ENV_PATH));
+    assert_eq!(ok[0].session_id, session);
+    assert!(!contains(&ok[0].encode(), SECRET));
+    // No file either side wrote holds the value.
+    for dir in [c.store.path(), &fe.root.path().join("state")] {
+        for f in files_under(dir) {
+            assert!(
+                !contains(&std::fs::read(&f).unwrap_or_default(), SECRET),
+                "{} holds the value",
+                f.display()
+            );
+        }
+    }
+    println!("ran: type 72 to type 71 under {}", fe.launcher);
+}
+
+#[test]
+fn a_workload_without_the_opt_in_gets_no_release_and_sees_no_variable() {
+    let fe = fastenv("out", true);
+    let c = core("out", &fe, false);
+
+    // Asking for the variable without a rule that names the mode is refused
+    // by core's policy, and nothing is presented: the job cannot activate.
+    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10, BTreeMap::new());
+    match c.bind_env(session, &rec) {
+        Message::RuntimeRefused { code, reason } => {
+            assert_eq!(code, 4, "{reason}");
+            assert!(reason.contains("NoApplicableAllow"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let a = fe.activate("db-app", 20, &inc);
+    assert_eq!(a["ok"], json!(false), "{a}");
+    assert!(a.to_string().contains("activation-receipt-required"), "{a}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(fe.seen_now("db-app").is_none(), "the job ran");
+    // The refusal is audited by the same name digest.
+    assert!(c.releases().iter().all(
+        |r| r.detail == secret_name_digest(ENV_PATH) && r.outcome != OUTCOME_ALLOWED_WEAK_PATH
+    ));
+
+    // A workload bound with the receipt alone (type 67) runs and sees none.
+    let (inc, rec, session) = prepared(&fe, &c, "plain-app", 30, BTreeMap::new());
+    let receipt = match c.bind(session, &rec) {
+        Message::ActivationReceipt(w) => ActivationReceipt::from_wire(&w),
+        other => panic!("watcher bind: {other:?}"),
+    };
+    FastenvSource::new(fe.sock.clone(), fe.token.clone(), system_clock())
+        .present_receipt(&receipt)
+        .expect("present the receipt");
+    let a = fe.activate("plain-app", 40, &inc);
+    assert_eq!(a["ok"], json!(true), "{a}");
+    assert_eq!(fe.seen("plain-app").as_deref(), Some(&b"<none>"[..]));
+    assert!(a["result"]["result"].get("release_env").is_none(), "{a}");
+    println!("ran: no opt-in under {}", fe.launcher);
+}
+
+#[test]
+fn defeat_run_a_variable_released_before_the_barrier_fails_the_before_activation_check() {
+    // The value goes into the launch environment, so the held job has it
+    // before its barrier is released. `PlainHold` keeps the held process's
+    // environment readable, so the check can see it.
+    let fe = fastenv("early", false);
+    let c = core("early", &fe, true);
+    let early = BTreeMap::from([(VAR.to_owned(), String::from_utf8(SECRET.to_vec()).unwrap())]);
+    let (inc, rec, session) = prepared(&fe, &c, "db-app", 10, early);
+    assert_eq!(c.bind_env(session, &rec), Message::ControlOk);
+    let caught = fe.nothing_has_the_value_before_activation("db-app", &inc);
+    assert!(
+        caught
+            .as_ref()
+            .is_err_and(|e| e.contains("before its release")),
+        "the defeat must be caught: {caught:?}"
+    );
+}
