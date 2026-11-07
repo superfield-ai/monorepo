@@ -181,63 +181,70 @@ impl Runtime {
         req: ProxyRequest<'_>,
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
-        let mut g = self.guard()?;
-        let hash = request_hash(req.request);
-        let mut a = g.proxy_gate(
-            broker_uid,
-            session_id,
-            &live,
-            req.path,
-            AuditAction::ProxyUse,
-            GateKind::Http,
-        )?;
-        if g.cfg.adapters.get(&a.provider).map(|s| s.name.as_str()) != Some(req.request.adapter()) {
-            return g.refuse(
+        // A broker call: its record is fsynced after the lock is let go.
+        let g = self.lock_state()?;
+        self.deferred(g, |g| {
+            let hash = request_hash(req.request);
+            let mut a = g.proxy_gate(
                 broker_uid,
-                AuditAction::ProxyUse,
                 session_id,
-                px(ProxyFault::AdapterMismatch),
-            );
-        }
-        let action = AuditAction::ProxyUse;
-        let request = policy::Request {
-            action: policy::Action::Authorize,
-            uid: a.owner,
-            path: req.path.to_string(),
-            tier: a.tier,
-            assurance: 0,
-            local_lifetime_secs: a.expiry.saturating_sub(a.now).max(1),
-            upstream_lifetime_secs: None,
-            scopes: req.scopes.clone(),
-            destination: Some(req.request.authority()),
-            delivery_mode: DeliveryMode::CcsdProxy,
-        };
-        #[cfg(test)]
-        let skip_destination = g.cfg.defeat_proxy_destination;
-        #[cfg(not(test))]
-        let skip_destination = false;
-        let verdict = g.policy.as_ref().map(|p| p.evaluate(&request));
-        match verdict {
-            None => return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy),
-            Some(Err(d)) if !(skip_destination && d == policy::Denial::Destination) => {
-                return g.refuse(broker_uid, action, session_id, Refusal::Policy(d));
+                &live,
+                req.path,
+                AuditAction::ProxyUse,
+                GateKind::Http,
+            )?;
+            if g.cfg.adapters.get(&a.provider).map(|s| s.name.as_str())
+                != Some(req.request.adapter())
+            {
+                return g.refuse(
+                    broker_uid,
+                    AuditAction::ProxyUse,
+                    session_id,
+                    px(ProxyFault::AdapterMismatch),
+                );
             }
-            _ => {}
-        }
-        if g.proxy_uses.len() >= MAX_PROXY_USES && !g.proxy_uses.contains_key(&(session_id, hash)) {
-            return g.refuse(broker_uid, action, session_id, px(ProxyFault::TooManyOpen));
-        }
-        a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
-        let out = g.commit_proxy_intent(broker_uid, session_id, PROXY_USE, hash, &a)?;
-        g.proxy_uses.insert(
-            (session_id, hash),
-            ProxyUse {
-                broker_uid,
+            let action = AuditAction::ProxyUse;
+            let request = policy::Request {
+                action: policy::Action::Authorize,
+                uid: a.owner,
                 path: req.path.to_string(),
-                kind: GateKind::Http,
-            },
-        );
-        Ok(out)
+                tier: a.tier,
+                assurance: 0,
+                local_lifetime_secs: a.expiry.saturating_sub(a.now).max(1),
+                upstream_lifetime_secs: None,
+                scopes: req.scopes.clone(),
+                destination: Some(req.request.authority()),
+                delivery_mode: DeliveryMode::CcsdProxy,
+            };
+            #[cfg(test)]
+            let skip_destination = g.cfg.defeat_proxy_destination;
+            #[cfg(not(test))]
+            let skip_destination = false;
+            let verdict = g.policy.as_ref().map(|p| p.evaluate(&request));
+            match verdict {
+                None => return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy),
+                Some(Err(d)) if !(skip_destination && d == policy::Denial::Destination) => {
+                    return g.refuse(broker_uid, action, session_id, Refusal::Policy(d));
+                }
+                _ => {}
+            }
+            if g.proxy_uses.len() >= MAX_PROXY_USES
+                && !g.proxy_uses.contains_key(&(session_id, hash))
+            {
+                return g.refuse(broker_uid, action, session_id, px(ProxyFault::TooManyOpen));
+            }
+            a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+            let out = g.commit_proxy_intent(broker_uid, session_id, PROXY_USE, hash, &a)?;
+            g.proxy_uses.insert(
+                (session_id, hash),
+                ProxyUse {
+                    broker_uid,
+                    path: req.path.to_string(),
+                    kind: GateKind::Http,
+                },
+            );
+            Ok(out)
+        })
     }
 
     /// Reauthorizes an active stream. Every check of the first authorization
@@ -249,8 +256,37 @@ impl Runtime {
         request_hash: [u8; 32],
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
-        let _turn = self.keep_alive_turn();
-        let mut g = self.guard()?;
+        // A broker call: its record is fsynced after the lock is let go.
+        let g = self.lock_for_keep_alive()?;
+        self.deferred(g, |g| {
+            g.reauthorize_stream(broker_uid, session_id, request_hash, live)
+        })
+    }
+
+    /// The broker finished or abandoned a request. It cannot be reauthorized.
+    /// Nothing is journaled, so it waits for no fsync.
+    pub fn end_proxy_request(&self, broker_uid: u32, session_id: [u8; 16], request_hash: [u8; 32]) {
+        if let Ok(mut g) = self.lock_state() {
+            if g.proxy_uses
+                .get(&(session_id, request_hash))
+                .is_some_and(|u| u.broker_uid == broker_uid)
+            {
+                g.proxy_uses.remove(&(session_id, request_hash));
+            }
+        }
+    }
+}
+
+impl Inner {
+    /// [`Runtime::reauthorize_proxy_stream`] under the state lock.
+    pub(super) fn reauthorize_stream(
+        &mut self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+        live: Liveness,
+    ) -> Result<ProxyAuthorization, Refusal> {
+        let g = self;
         g.require_normal()?;
         let (path, kind) = match g.proxy_uses.get(&(session_id, request_hash)) {
             Some(u) if u.broker_uid == broker_uid => (u.path.clone(), u.kind),
@@ -284,18 +320,6 @@ impl Runtime {
             g.proxy_uses.remove(&(session_id, request_hash));
         }
         out
-    }
-
-    /// The broker finished or abandoned a request. It cannot be reauthorized.
-    pub fn end_proxy_request(&self, broker_uid: u32, session_id: [u8; 16], request_hash: [u8; 32]) {
-        if let Ok(mut g) = self.guard() {
-            if g.proxy_uses
-                .get(&(session_id, request_hash))
-                .is_some_and(|u| u.broker_uid == broker_uid)
-            {
-                g.proxy_uses.remove(&(session_id, request_hash));
-            }
-        }
     }
 }
 

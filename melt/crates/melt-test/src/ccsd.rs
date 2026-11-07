@@ -129,6 +129,8 @@ impl TestCcsd {
         cfg.admins = BTreeSet::from([me()]);
         cfg.brokers = [(me(), PROVIDER.to_string())].into_iter().collect();
         cfg.pg_providers = BTreeSet::from([PROVIDER.to_string()]);
+        // This UID is also the responder, so a test can revoke a session ([`BrokeredPg::revoke`]).
+        cfg.responders = BTreeSet::from([me()]);
         let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
         let mut policy = Policy {
             store_id: STORE_ID,
@@ -522,6 +524,7 @@ pub struct BrokeredPg {
     // Field order is drop order: the renewer, then the brokers and core, then the endpoint, then Postgres.
     _renew: Option<KeepAlive>,
     ccsd: TestCcsd,
+    session: [u8; 16],
     endpoint: Dir,
     role: String,
     database: String,
@@ -594,6 +597,7 @@ impl BrokeredPg {
         BrokeredPg {
             _renew: renew,
             ccsd,
+            session,
             endpoint,
             role: b.role,
             database: b.database,
@@ -644,6 +648,20 @@ impl BrokeredPg {
     /// The database connections core decided and journaled: `(allowed, refused)`.
     pub fn db_connects(&self) -> (usize, usize) {
         self.ccsd.db_connects()
+    }
+
+    /// Revokes the workload's session as a responder (a session-scoped denial). The broker closes every connection
+    /// it holds for the session within three reauthorization windows, and core refuses every new one.
+    pub fn revoke(&self) {
+        let ack = self
+            .ccsd
+            .rt
+            .deny(me(), ccsd_core::latch::Scope::Session(self.session))
+            .expect("revoke the session");
+        assert!(
+            matches!(ack, ccsd_core::runtime::DenialAck::Durable { .. }),
+            "the revocation is durable: {ack:?}"
+        );
     }
 
     /// CCSD's store directory: the journal and the sealed vault.

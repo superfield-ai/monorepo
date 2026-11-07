@@ -1594,6 +1594,10 @@ const LOAD_CLIENTS: usize = 6;
 struct Held {
     /// When the held connection first failed a poll, if it did.
     dropped_at: Option<Duration>,
+    /// The new connections opened beside the held one that failed, with when.
+    new_failed: Vec<String>,
+    /// The new connections opened beside the held one that worked.
+    new_opened: usize,
     /// Connections the load clients completed.
     load_done: u64,
     /// Whether the broker closed the held connection within three windows of
@@ -1601,6 +1605,26 @@ struct Held {
     closed_after_revoke: Option<bool>,
     /// Reauthorizations core refused as `StaleLiveness` before the revoke.
     stale_reauths: usize,
+}
+
+/// The load of one held-connection run.
+#[derive(Default)]
+struct Load {
+    /// How long the connection is held, polled every [`POLL`].
+    held: Duration,
+    /// Clients that connect, ask and disconnect in a loop.
+    clients: usize,
+    /// How long each journal write waits under the state lock.
+    append_delay_ms: u64,
+    /// How long each journal fsync waits before it runs.
+    sync_delay_ms: u64,
+    /// Open one more connection after each poll, and record whether it works.
+    new_every_poll: bool,
+    /// Turn off the keep-alive priority, and run broker calls on the daemon's
+    /// async workers.
+    defeat_keep_alive: bool,
+    /// Hold the state lock through each broker call's fsync, one per call.
+    defeat_group_commit: bool,
 }
 
 /// The production path end to end: core on the system clock behind the real
@@ -1613,6 +1637,18 @@ struct Held {
 /// keep-alive priority, so reauthorizations queue behind new connections
 /// again and the daemon runs broker calls on its async workers.
 fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
+    hold(Load {
+        held: HELD,
+        clients: load,
+        append_delay_ms,
+        defeat_keep_alive: defeat,
+        ..Load::default()
+    })
+}
+
+/// [`hold_a_connection`] under any [`Load`].
+fn hold(l: Load) -> Held {
+    let (load, append_delay_ms, defeat) = (l.clients, l.append_delay_ms, l.defeat_keep_alive);
     use crate::daemon::{Config as DaemonConfig, Daemon};
     let e = env();
     let destination = upstream().to_string();
@@ -1622,6 +1658,7 @@ fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
     // The daemon takes the broker from the kernel peer UID: this process.
     cfg.brokers = [(me(), PROVIDER.to_string())].into_iter().collect();
     cfg.defeat_keep_alive_priority = defeat;
+    cfg.defeat_group_commit = l.defeat_group_commit;
     let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
     let mut r = rule(
         "app-db",
@@ -1751,6 +1788,8 @@ fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
     assert_eq!(held.query("select current_user").unwrap(), vec![ROLE]);
     rt.journal_append_delay()
         .store(append_delay_ms, Ordering::SeqCst);
+    rt.journal_sync_delay()
+        .store(l.sync_delay_ms, Ordering::SeqCst);
     let load_done = Arc::new(AtomicU64::new(0));
     let clients: Vec<_> = (0..load)
         .map(|_| {
@@ -1771,11 +1810,18 @@ fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
 
     let begun = Instant::now();
     let mut dropped_at = None;
-    while begun.elapsed() < HELD {
+    let (mut new_failed, mut new_opened) = (Vec::new(), 0);
+    while begun.elapsed() < l.held {
         std::thread::sleep(POLL);
         if held.query("select 1").is_err() {
             dropped_at = Some(begun.elapsed());
             break;
+        }
+        if l.new_every_poll {
+            match connect_and_ask(&endpoint_socket) {
+                Ok(_) => new_opened += 1,
+                Err(err) => new_failed.push(format!("at {:?}: {err}", begun.elapsed())),
+            }
         }
     }
     let stale = crate::runtime::refusal_code(&crate::runtime::Refusal::StaleLiveness);
@@ -1793,6 +1839,7 @@ fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
 
     stop.store(true, Ordering::SeqCst);
     rt.journal_append_delay().store(0, Ordering::SeqCst);
+    rt.journal_sync_delay().store(0, Ordering::SeqCst);
     for c in clients {
         c.join().unwrap();
     }
@@ -1801,6 +1848,8 @@ fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
     drop(daemon_rt);
     Held {
         dropped_at,
+        new_failed,
+        new_opened,
         load_done: load_done.load(Ordering::SeqCst),
         closed_after_revoke,
         stale_reauths,
@@ -1842,5 +1891,193 @@ fn defeat_run_without_keep_alive_priority_a_held_connection_drops_under_load() {
     assert!(
         h.dropped_at.is_some(),
         "the held connection survived the defeat run"
+    );
+}
+
+// ---- broker calls under host disk load: group commit ------------------------
+
+/// Clients beside the held connection in the group-commit runs.
+const GROUP_LOAD_CLIENTS: usize = 8;
+/// The slow fsync of the group-commit runs.
+const SLOW_SYNC_MS: u64 = 1_000;
+
+/// The load of the group-commit runs: a connection held 90 s and polled every
+/// 5 s, a new connection after each poll, eight clients in a loop, and every
+/// fsync 1 s slower than the disk's. The real direct-IO writer is in
+/// melt-test's `brokered_pg`, so it never loads the disk under this binary's
+/// other held-connection tests.
+fn group_commit_load(defeat: bool) -> Load {
+    Load {
+        held: Duration::from_secs(90),
+        clients: GROUP_LOAD_CLIENTS,
+        sync_delay_ms: SLOW_SYNC_MS,
+        new_every_poll: true,
+        defeat_group_commit: defeat,
+        ..Load::default()
+    }
+}
+
+/// Every broker call held core's state lock through its journal fsync, so on
+/// a loaded disk the calls ran one fsync at a time: a new connection waited
+/// past `NEW_ACCESS_WAIT_SECS` and was refused as `Unavailable` (refusal 99),
+/// and a held connection was cut (feature
+/// `ccsd-broker-connections-still-drop-under-host-load`). With group commit
+/// a call writes its record under the lock and waits for a shared fsync
+/// after it, so neither happens. Revocation still closes the held connection
+/// within three windows.
+#[test]
+fn group_commit_keeps_a_held_and_every_new_connection_under_disk_load() {
+    let h = hold(group_commit_load(false));
+    assert_eq!(h.dropped_at, None, "the held connection dropped under load");
+    assert_eq!(
+        h.new_failed,
+        Vec::<String>::new(),
+        "a new connection failed"
+    );
+    assert!(h.new_opened > 0, "no new connection was made");
+    assert!(h.load_done > 0, "no load client connected");
+    assert_eq!(h.stale_reauths, 0, "a reauthorization was decided late");
+    assert_eq!(
+        h.closed_after_revoke,
+        Some(true),
+        "the held connection outlived the revoke"
+    );
+}
+
+/// Defeat run: the same load with the state lock held through each broker
+/// call's fsync. The calls queue one fsync at a time, so a new connection is
+/// refused or the held connection drops.
+#[test]
+fn defeat_run_fsync_under_the_lock_new_connections_are_refused_under_load() {
+    let h = hold(group_commit_load(true));
+    assert!(
+        h.dropped_at.is_some() || !h.new_failed.is_empty(),
+        "the defeat run kept every connection: {} new ones opened",
+        h.new_opened
+    );
+}
+
+/// A runtime with one bound session of this UID and a role password, for a
+/// direct call to [`Runtime::authorize_db_connection`]. No Postgres.
+fn granting(e: &Env, defeat_durable_ack: bool) -> (Runtime, [u8; 16]) {
+    const DEST: &str = "127.0.0.1:6549";
+    *e.dest.borrow_mut() = DEST.to_string();
+    let mut cfg = e.cfg();
+    cfg.defeat_durable_ack = defeat_durable_ack;
+    let rt = Runtime::bootstrap(cfg).unwrap();
+    let mut r = rule(
+        "app-db",
+        RuleKind::Allow,
+        "/app/**",
+        Constraints {
+            max_local_lifetime_secs: Some(60),
+            scopes: Some(set(&["connect"])),
+            destinations: Some(set(&[DEST])),
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+            ..Default::default()
+        },
+    );
+    r.selectors.uids = BTreeSet::from([me()]);
+    rt.apply_policy(ADMIN, &policy(vec![r]).encode()).unwrap();
+    rt.init_vault(ADMIN).unwrap();
+    rt.import_secret(
+        ADMIN,
+        me(),
+        PATH,
+        1,
+        PROVIDER,
+        Zeroizing::new(b"crash-consistency-password".to_vec()),
+    )
+    .unwrap();
+    let session = e.bound(&rt, me());
+    (rt, session)
+}
+
+/// Grants one connection, then crashes the way a power loss may: every
+/// journal byte that was not fsynced is lost. Returns whether the restarted
+/// runtime's journal holds the grant.
+fn grant_then_lose_power(defeat_durable_ack: bool) -> bool {
+    let e = env();
+    let (rt, session) = granting(&e, defeat_durable_ack);
+    let c = DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [77; 16],
+    };
+    let hash = db_connect_hash(&c);
+    let live = Liveness {
+        incarnation_id: [101; 16],
+        observed_at: e.now(),
+    };
+    // A slow fsync, so an answer sent before it would beat it.
+    rt.journal_sync_delay().store(300, Ordering::SeqCst);
+    rt.authorize_db_connection(BROKER, session, c, live)
+        .expect("the grant");
+    rt.crash_losing_unsynced();
+    let (_rt, report) = Runtime::open(e.cfg()).expect("restart");
+    assert!(report.unclean_shutdown, "the crash was not seen");
+    e.audit().iter().any(|a| {
+        a.action == AuditAction::DbConnect as u8 && a.outcome == OUTCOME_ALLOWED && a.detail == hash
+    })
+}
+
+/// Crash consistency: a grant core answered is in the journal after a crash
+/// that loses every byte not fsynced, so group commit never answers before
+/// the record is durable.
+#[test]
+fn an_acknowledged_grant_survives_a_crash_that_loses_unsynced_bytes() {
+    assert!(
+        grant_then_lose_power(false),
+        "the acknowledged grant was lost"
+    );
+}
+
+/// Defeat run: a broker call that answers before its fsync loses an
+/// acknowledged grant in the same crash.
+#[test]
+fn defeat_run_answering_before_the_fsync_loses_the_grant_in_a_crash() {
+    assert!(
+        !grant_then_lose_power(true),
+        "the grant survived although it was answered before its fsync"
+    );
+}
+
+/// A failed fsync after a broker call wrote its record stops the runtime:
+/// the call is `Unavailable`, the record it wrote is never answered, and
+/// nothing more is granted, as the state may hold records that are not
+/// durable.
+#[test]
+fn a_failed_group_fsync_refuses_the_grant_and_stops_the_runtime() {
+    let e = env();
+    let (rt, session) = granting(&e, false);
+    let connect = |id: u8| DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [id; 16],
+    };
+    let live = || Liveness {
+        incarnation_id: [101; 16],
+        observed_at: e.now(),
+    };
+    rt.journal_fail_syncs().store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.authorize_db_connection(BROKER, session, connect(1), live())
+            .err(),
+        Some(crate::runtime::Refusal::Unavailable)
+    );
+    assert_eq!(rt.state().unwrap(), crate::runtime::State::Stopped);
+    rt.journal_fail_syncs().store(false, Ordering::SeqCst);
+    assert!(
+        rt.authorize_db_connection(BROKER, session, connect(2), live())
+            .is_err(),
+        "a grant after a failed fsync"
     );
 }

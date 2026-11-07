@@ -31,8 +31,10 @@
 //!
 //! A reauthorization goes ahead of new connections' authorizations
 //! (`KeepAliveGate` in the runtime): it must be decided within the 5-second
-//! liveness bound, and each call holding the state lock may wait on a journal
-//! fsync.
+//! liveness bound. Each of these calls writes its journal record under the
+//! state lock and waits for its fsync after it lets the lock go, shared with
+//! every call waiting at once (group commit). It answers only once its record
+//! is durable.
 //!
 //! The broker UID is always the caller's kernel peer UID. In the
 //! `ccsd-pg-broker` process the daemon passes the connection's `SO_PEERCRED`
@@ -105,94 +107,97 @@ impl Runtime {
         live: Liveness,
     ) -> Result<DbGrant, Refusal> {
         // A new connection yields to the reauthorizations of open ones.
-        let mut g = self.guard_after_keep_alive()?;
-        let hash = db_connect_hash(&c);
-        let action = AuditAction::DbConnect;
-        let mut a = g.proxy_gate(
-            broker_uid,
-            session_id,
-            &live,
-            c.path,
-            action,
-            GateKind::Postgres,
-        )?;
-        #[cfg(test)]
-        let defeat = g.cfg.defeat_db_authorization;
-        #[cfg(not(test))]
-        let defeat = false;
-        if !defeat && c.client_uid != a.owner {
-            return g.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
-        }
-        let request = policy::Request {
-            action: policy::Action::Authorize,
-            uid: a.owner,
-            path: c.path.to_string(),
-            tier: a.tier,
-            assurance: 0,
-            local_lifetime_secs: a.expiry.saturating_sub(a.now).max(1),
-            upstream_lifetime_secs: None,
-            scopes: c.scopes.clone(),
-            destination: Some(c.destination.to_string()),
-            delivery_mode: DeliveryMode::CcsdProxy,
-        };
-        let verdict = g.policy.as_ref().map(|p| p.evaluate(&request));
-        if !defeat {
-            match verdict {
-                None => return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy),
-                Some(Err(d)) => {
-                    return g.refuse(broker_uid, action, session_id, Refusal::Policy(d))
-                }
-                Some(Ok(_)) => {}
-            }
-        }
-        if g.proxy_uses.contains_key(&(session_id, hash)) {
-            return g.refuse(broker_uid, action, session_id, Refusal::Replay);
-        }
-        if g.proxy_uses.len() >= MAX_PROXY_USES {
-            return g.refuse(
+        let g = self.guard_after_keep_alive()?;
+        // Its record is fsynced after the lock is let go.
+        self.deferred(g, |g| {
+            let hash = db_connect_hash(&c);
+            let action = AuditAction::DbConnect;
+            let mut a = g.proxy_gate(
                 broker_uid,
-                action,
                 session_id,
-                Refusal::Proxy(ProxyFault::TooManyOpen),
-            );
-        }
-        a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
-        // Use-intent first. If it cannot be made durable, nothing is opened.
-        let auth = g.commit_proxy_intent(broker_uid, session_id, DB_CONNECT, hash, &a)?;
-        let opened = {
-            let seal = g.seal.as_ref().expect("checked by the gate");
-            let v = g.vault.as_ref().expect("checked by the gate");
-            let entry = v.latest_active(c.path).expect("found by the gate");
-            (entry.version, v.open_entry(seal, entry))
-        };
-        match opened {
-            (version, Ok(value)) => {
-                g.proxy_uses.insert(
-                    (session_id, hash),
-                    ProxyUse {
-                        broker_uid,
-                        path: c.path.to_string(),
-                        kind: GateKind::Postgres,
-                    },
-                );
-                Ok(DbGrant {
-                    auth,
-                    secret: BrokerSecret::new(
-                        session_id,
-                        c.path.to_string(),
-                        version,
-                        a.expiry,
-                        value,
-                    ),
-                })
+                &live,
+                c.path,
+                action,
+                GateKind::Postgres,
+            )?;
+            #[cfg(test)]
+            let defeat = g.cfg.defeat_db_authorization;
+            #[cfg(not(test))]
+            let defeat = false;
+            if !defeat && c.client_uid != a.owner {
+                return g.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
             }
-            (_, Err(f)) => {
-                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
-                    g.vault_poisoned = true;
+            let request = policy::Request {
+                action: policy::Action::Authorize,
+                uid: a.owner,
+                path: c.path.to_string(),
+                tier: a.tier,
+                assurance: 0,
+                local_lifetime_secs: a.expiry.saturating_sub(a.now).max(1),
+                upstream_lifetime_secs: None,
+                scopes: c.scopes.clone(),
+                destination: Some(c.destination.to_string()),
+                delivery_mode: DeliveryMode::CcsdProxy,
+            };
+            let verdict = g.policy.as_ref().map(|p| p.evaluate(&request));
+            if !defeat {
+                match verdict {
+                    None => return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy),
+                    Some(Err(d)) => {
+                        return g.refuse(broker_uid, action, session_id, Refusal::Policy(d))
+                    }
+                    Some(Ok(_)) => {}
                 }
-                Err(Refusal::Vault(f))
             }
-        }
+            if g.proxy_uses.contains_key(&(session_id, hash)) {
+                return g.refuse(broker_uid, action, session_id, Refusal::Replay);
+            }
+            if g.proxy_uses.len() >= MAX_PROXY_USES {
+                return g.refuse(
+                    broker_uid,
+                    action,
+                    session_id,
+                    Refusal::Proxy(ProxyFault::TooManyOpen),
+                );
+            }
+            a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+            // Use-intent first. If it cannot be made durable, nothing is opened.
+            let auth = g.commit_proxy_intent(broker_uid, session_id, DB_CONNECT, hash, &a)?;
+            let opened = {
+                let seal = g.seal.as_ref().expect("checked by the gate");
+                let v = g.vault.as_ref().expect("checked by the gate");
+                let entry = v.latest_active(c.path).expect("found by the gate");
+                (entry.version, v.open_entry(seal, entry))
+            };
+            match opened {
+                (version, Ok(value)) => {
+                    g.proxy_uses.insert(
+                        (session_id, hash),
+                        ProxyUse {
+                            broker_uid,
+                            path: c.path.to_string(),
+                            kind: GateKind::Postgres,
+                        },
+                    );
+                    Ok(DbGrant {
+                        auth,
+                        secret: BrokerSecret::new(
+                            session_id,
+                            c.path.to_string(),
+                            version,
+                            a.expiry,
+                            value,
+                        ),
+                    })
+                }
+                (_, Err(f)) => {
+                    if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
+                        g.vault_poisoned = true;
+                    }
+                    Err(Refusal::Vault(f))
+                }
+            }
+        })
     }
 }
 
@@ -208,10 +213,10 @@ impl Runtime {
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
         // Goes ahead of new connections, so a queue of them on a slow disk
-        // cannot age the broker's liveness past its bound.
-        let _turn = self.keep_alive_turn();
-        {
-            let mut g = self.guard()?;
+        // cannot age the broker's liveness past its bound. Its record is
+        // fsynced after the lock is let go.
+        let g = self.lock_for_keep_alive()?;
+        self.deferred(g, |g| {
             let is_db = g
                 .proxy_uses
                 .get(&(session_id, connection_hash))
@@ -224,8 +229,8 @@ impl Runtime {
                     Refusal::Proxy(ProxyFault::UnknownRequest),
                 );
             }
-        }
-        self.reauthorize_proxy_stream(broker_uid, session_id, connection_hash, live)
+            g.reauthorize_stream(broker_uid, session_id, connection_hash, live)
+        })
     }
 
     /// Ends a database connection this broker UID opened. Anything else is
@@ -236,7 +241,8 @@ impl Runtime {
         session_id: [u8; 16],
         connection_hash: [u8; 32],
     ) {
-        let is_db = match self.guard() {
+        // Nothing is journaled, so it waits for no fsync.
+        let is_db = match self.lock_state() {
             Ok(g) => g
                 .proxy_uses
                 .get(&(session_id, connection_hash))

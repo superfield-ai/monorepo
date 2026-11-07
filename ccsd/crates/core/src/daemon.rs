@@ -44,8 +44,8 @@
 //! `DbConnectionAuthorized` carries a password, and every reply frame's
 //! encoded bytes are zeroized after the write. The three database broker
 //! calls run on tokio's blocking pool ([`off_worker`]), never on an async
-//! worker: each may wait for the runtime's state lock behind journal fsyncs,
-//! and on the async workers they kept the daemon from reading a broker's
+//! worker: each may wait for the runtime's state lock, and for a journal
+//! fsync after it, and on the async workers they kept the daemon from reading a broker's
 //! reauthorization until its liveness was past the 5-second bound (found 7
 //! November 2026, feature `ccsd-broker-long-held-connection-drops`).
 //!
