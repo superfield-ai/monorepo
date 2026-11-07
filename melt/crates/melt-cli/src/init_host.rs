@@ -7,11 +7,17 @@
 //! entropy, and every derived value are wiped when dropped.
 //!
 //! A database password always comes from a credential manager, and CCSD is Superfield's own (owner decisions of
-//! 6 November 2026, `docs/decisions.md`). So every role password, the admin's included, goes to CCSD over its socket and
-//! never to a file (`docs/design/deploy.md`, "Database passwords"). By default each is a vault entry the CCSD Postgres
-//! broker reads (`VaultImport`, ccsd ADR 0013). With the lower-security opt-in each is a static secret CCSD may set as an
+//! 6 November 2026, `docs/decisions.md`). So every role password goes to CCSD over its socket and never to a file
+//! (`docs/design/deploy.md`, "Database passwords"). By default each is a vault entry the CCSD Postgres broker reads
+//! (`VaultImport`, ccsd ADR 0013). With the lower-security opt-in each is a static secret CCSD may set as an
 //! environment variable at activation (`SecretStore`, ccsd ADR 0012). What lands on disk is the KMS master key only,
 //! which is a key and not a password.
+//!
+//! The admin's password is never read here. It is in CCSD before the database is deployed, and this process reaches
+//! Postgres only as the admin role through that role's CCSD brokers, one per database it touches (ccsd ADR 0013,
+//! step 11; `docs/decisions.md`, 7 November 2026). A role's password goes to Postgres only as its SCRAM-SHA-256
+//! verifier, and the run proves each role through the admin broker: Postgres holds exactly that verifier, and the role
+//! may log in to its own database.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -19,9 +25,10 @@ use hkdf::Hkdf;
 use melt_auth::mnemonic::{self, MnemonicError};
 use melt_core::Redacted;
 use melt_cred::ccsd::{CcsdClient, CcsdError};
-use melt_data::init::{default_roles, run as init_run, InitError, InitPlan};
+use melt_data::init::{databases, default_roles, run_through, InitError, InitPlan};
 use melt_pg::{ConnectOptions, Connection};
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -81,8 +88,113 @@ pub struct CcsdTarget {
     pub timeout: Duration,
 }
 
+/// The longest socket path a Unix socket address holds.
+const MAX_SOCKET_PATH: usize = 107;
+
+/// One CCSD Postgres broker endpoint: the socket `<endpoint>/.s.PGSQL.<socket>`. `socket` is a number in a file name and
+/// opens no TCP port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokerEndpoint {
+    pub endpoint: PathBuf,
+    pub socket: u16,
+}
+
+impl BrokerEndpoint {
+    pub fn path(&self) -> PathBuf {
+        self.endpoint.join(format!(".s.PGSQL.{}", self.socket))
+    }
+}
+
+/// How this process reaches Postgres: as the admin role, through that role's CCSD brokers, one per database it
+/// touches. A broker serves one role on one database and holds the password, so this process holds none.
+#[derive(Clone, Debug)]
+pub struct AdminBrokers {
+    /// The admin role every broker logs in as.
+    pub user: String,
+    /// The admin's own database, where roles and databases are made.
+    pub database: String,
+    /// Each database and the admin broker that serves it.
+    pub brokers: BTreeMap<String, BrokerEndpoint>,
+    pub timeout: Duration,
+}
+
+impl AdminBrokers {
+    /// The connection to `database` through its broker, with no password.
+    fn options(&self, database: &str, b: &BrokerEndpoint) -> ConnectOptions {
+        ConnectOptions {
+            host: b.endpoint.display().to_string(),
+            port: b.socket,
+            user: self.user.clone(),
+            password: Redacted::new(String::new()),
+            database: database.into(),
+            timeout: Some(self.timeout),
+            statement_timeout: None,
+        }
+    }
+
+    /// Refuses, by database name and before any change, brokers that miss a database in `needed`, name one outside
+    /// it, are not an absolute endpoint with a usable socket name, share a socket, or have nothing listening.
+    fn check(&self, needed: &[String]) -> Result<(), InitHostError> {
+        let refuse = |m: String| Err(InitHostError::Broker(m));
+        for db in needed {
+            if !self.brokers.contains_key(db) {
+                return refuse(format!(
+                    "no admin broker for database {db}: name it with --admin-broker {db}=<endpoint>:<socket>. init-host reaches each database it touches only through the admin role's CCSD broker for that database"
+                ));
+            }
+        }
+        if let Some(db) = self.brokers.keys().find(|d| !needed.contains(d)) {
+            return refuse(format!(
+                "--admin-broker {db}: init-host touches no database {db}. It touches {}",
+                needed.join(", ")
+            ));
+        }
+        let mut seen: BTreeMap<PathBuf, &str> = BTreeMap::new();
+        for (db, b) in &self.brokers {
+            if !b.endpoint.is_absolute() {
+                return refuse(format!(
+                    "--admin-broker {db}: the endpoint must be an absolute path, not {}",
+                    b.endpoint.display()
+                ));
+            }
+            if b.socket == 0 {
+                return refuse(format!(
+                    "--admin-broker {db}: the socket number must be 1 to 65535"
+                ));
+            }
+            let path = b.path();
+            if path.as_os_str().len() > MAX_SOCKET_PATH {
+                return refuse(format!(
+                    "--admin-broker {db}: the socket path {} is longer than {MAX_SOCKET_PATH} bytes",
+                    path.display()
+                ));
+            }
+            if let Some(other) = seen.insert(path.clone(), db) {
+                return refuse(format!(
+                    "--admin-broker {other} and {db} name one socket, {}. A broker serves one database",
+                    path.display()
+                ));
+            }
+        }
+        for (db, b) in &self.brokers {
+            use std::os::unix::fs::FileTypeExt;
+            let listening = fs::symlink_metadata(b.path())
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false);
+            if !listening {
+                return refuse(format!(
+                    "--admin-broker {db}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the admin role {} on database {db} first",
+                    b.path().display(),
+                    self.user
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct InitHost {
-    pub admin: ConnectOptions,
+    pub admin: AdminBrokers,
     /// Where the KMS master key file is written. It must not exist yet, or be an empty directory.
     pub out_dir: PathBuf,
     /// Rotation counter, at least 1. A new epoch gives new passwords and a new master key.
@@ -103,8 +215,10 @@ pub struct Report {
 pub enum InitHostError {
     Phrase(MnemonicError),
     Init(InitError),
-    /// A derived password did not open its own database.
+    /// A role does not hold its derived password, or may not log in to its own database.
     Verify(String),
+    /// The admin brokers are missing, wrong, or not listening. Names the database.
+    Broker(String),
     Io(String),
     OutDir(&'static str),
     Epoch,
@@ -118,8 +232,9 @@ impl std::fmt::Display for InitHostError {
             InitHostError::Phrase(e) => write!(f, "recovery phrase: {e}"),
             InitHostError::Init(e) => write!(f, "database setup: {e}"),
             InitHostError::Verify(m) => {
-                write!(f, "a role could not log in with its derived password: {m}")
+                write!(f, "a role cannot log in with its derived password: {m}")
             }
+            InitHostError::Broker(m) => f.write_str(m),
             InitHostError::Io(m) => write!(f, "could not write secrets: {m}"),
             InitHostError::OutDir(m) => f.write_str(m),
             InitHostError::Epoch => f.write_str("the epoch must be at least 1"),
@@ -222,18 +337,6 @@ fn write_files(
     Ok(vec![path])
 }
 
-fn copy_options(o: &ConnectOptions, user: &str, password: &str, database: &str) -> ConnectOptions {
-    ConnectOptions {
-        host: o.host.clone(),
-        port: o.port,
-        user: user.into(),
-        password: Redacted::new(password.into()),
-        database: database.into(),
-        timeout: o.timeout,
-        statement_timeout: o.statement_timeout,
-    }
-}
-
 /// Store every `(role, password)` in CCSD as `target` says, in order. A vault that exists already is used as it is.
 /// Each store is one CCSD commit, so a failure part way leaves the earlier ones stored: running again with the same
 /// phrase and epoch stores the same passwords as new versions.
@@ -274,8 +377,49 @@ fn store_in_ccsd(
     Ok(stored)
 }
 
-/// Create the roles and databases, prove each derived password works, store every password in CCSD, and write the
-/// KMS key file.
+/// Proves through the admin's broker that Postgres holds `verifier` as `role`'s password and lets `role` log in to
+/// `database`. Names the role and the check, never a value.
+fn verify_role(
+    admin: &mut Connection,
+    role: &str,
+    verifier: &str,
+    database: &str,
+) -> Result<(), InitHostError> {
+    let rows = admin
+        .query(
+            "select (rolpassword = $2)::text, \
+             (rolcanlogin and rolconnlimit <> 0 and (rolvaliduntil is null or rolvaliduntil > now()))::text, \
+             has_database_privilege(rolname, $3, 'CONNECT')::text \
+             from pg_authid where rolname = $1",
+            &[Some(role), Some(verifier), Some(database)],
+        )
+        .map_err(|e| InitHostError::Verify(format!("{role}: {e}")))?;
+    let Some(row) = rows.rows.first() else {
+        return Err(InitHostError::Verify(format!(
+            "{role}: the role does not exist"
+        )));
+    };
+    let yes = |i: usize| row.get(i).and_then(|v| v.as_deref()) == Some("true");
+    if !yes(0) {
+        return Err(InitHostError::Verify(format!(
+            "{role}: Postgres does not hold the verifier of its derived password"
+        )));
+    }
+    if !yes(1) {
+        return Err(InitHostError::Verify(format!(
+            "{role}: the role may not log in (no LOGIN, a connection limit of 0, or an expired password)"
+        )));
+    }
+    if !yes(2) {
+        return Err(InitHostError::Verify(format!(
+            "{role}: the role may not connect to {database}"
+        )));
+    }
+    Ok(())
+}
+
+/// Create the roles and databases through the admin brokers, prove each role holds its derived password, store every
+/// role password in CCSD, and write the KMS key file. The admin's password is never read.
 pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     if cfg.epoch == 0 {
         return Err(InitHostError::Epoch);
@@ -287,43 +431,52 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
         .iter()
         .map(|s| role_password(&entropy, &s.role, cfg.epoch))
         .collect();
+    // Postgres gets each password as its verifier, which it stores unchanged, so the password never crosses the wire.
+    let verifiers: Vec<String> = passwords
+        .iter()
+        .map(|p| melt_pg::scram_verifier(p))
+        .collect();
     let plan = InitPlan {
-        admin: copy_options(
-            &cfg.admin,
-            &cfg.admin.user,
-            cfg.admin.password.expose(),
-            &cfg.admin.database,
-        ),
+        // Only the role and its own database are read from here. Every connection is a broker's.
+        admin: ConnectOptions {
+            host: String::new(),
+            port: 0,
+            user: cfg.admin.user.clone(),
+            password: Redacted::new(String::new()),
+            database: cfg.admin.database.clone(),
+            timeout: Some(cfg.admin.timeout),
+            statement_timeout: None,
+        },
         roles: specs
             .iter()
-            .zip(&passwords)
-            .map(|(s, p)| (s.clone(), Redacted::new(p.to_string())))
+            .zip(&verifiers)
+            .map(|(s, v)| (s.clone(), Redacted::new(v.clone())))
             .collect(),
     };
-    init_run(&plan).map_err(InitHostError::Init)?;
+    let needed = databases(&plan);
+    cfg.admin.check(&needed)?;
+    let per_database: BTreeMap<String, ConnectOptions> = cfg
+        .admin
+        .brokers
+        .iter()
+        .map(|(db, b)| (db.clone(), cfg.admin.options(db, b)))
+        .collect();
+    run_through(&plan, &per_database).map_err(InitHostError::Init)?;
 
-    // Prove every password before anything is stored, so a half-set-up host never holds passwords that do not work.
-    for (spec, password) in specs.iter().zip(&passwords) {
-        Connection::connect(&copy_options(
-            &cfg.admin,
-            &spec.role,
-            password,
-            &spec.database,
-        ))
-        .map_err(|e| InitHostError::Verify(format!("{}: {e}", spec.role)))?;
+    // Prove every role before anything is stored, so a half-set-up host never holds passwords that do not work.
+    let mut admin = Connection::connect(&per_database[&cfg.admin.database]).map_err(|e| {
+        InitHostError::Verify(format!("the admin broker of {}: {e}", cfg.admin.database))
+    })?;
+    for (spec, verifier) in specs.iter().zip(&verifiers) {
+        verify_role(&mut admin, &spec.role, verifier, &spec.database)?;
     }
 
-    // The admin's password goes to CCSD too, so a seed job reaches the database through its own broker.
-    let mut to_store: Vec<(String, Zeroizing<String>)> = vec![(
-        cfg.admin.user.clone(),
-        Zeroizing::new(cfg.admin.password.expose().to_string()),
-    )];
-    to_store.extend(
-        specs
-            .iter()
-            .zip(&passwords)
-            .map(|(s, p)| (s.role.clone(), p.clone())),
-    );
+    // Only the roles' passwords. The admin's is in CCSD already, and its brokers read it from there.
+    let to_store: Vec<(String, Zeroizing<String>)> = specs
+        .iter()
+        .zip(&passwords)
+        .map(|(s, p)| (s.role.clone(), p.clone()))
+        .collect();
     let stored = store_in_ccsd(&cfg.ccsd, &to_store)?;
 
     prepare_out_dir(&cfg.out_dir)?;
@@ -336,14 +489,33 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     })
 }
 
-/// The command line: `melt init-host --port N --out DIR --ccsd-socket PATH --owner-uid UID [--provider NAME]
-/// [--ccsd-env-lower-security] [--host H] [--user U] [--database D] [--epoch N] [--generate]`.
-/// The phrase and the admin password come from standard input, one per line (only the password with `--generate`),
-/// and never from an argument or the environment. Returns what to print. With `--generate` that is the new phrase,
-/// shown once, after everything succeeded.
+/// `<database>=<endpoint>:<socket>`, the value of `--admin-broker`. The socket number follows the last `:`.
+fn parse_admin_broker(v: &str) -> Result<(String, BrokerEndpoint), String> {
+    let bad = || format!("--admin-broker must be <database>=<endpoint>:<socket>, not {v}");
+    let (db, rest) = v.split_once('=').ok_or_else(bad)?;
+    let (endpoint, socket) = rest.rsplit_once(':').ok_or_else(bad)?;
+    if db.is_empty() || endpoint.is_empty() {
+        return Err(bad());
+    }
+    let socket: u16 = socket.parse().map_err(|_| bad())?;
+    Ok((
+        db.to_string(),
+        BrokerEndpoint {
+            endpoint: PathBuf::from(endpoint),
+            socket,
+        },
+    ))
+}
+
+/// The command line: `melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...
+/// [--provider NAME] [--ccsd-env-lower-security] [--user U] [--database D] [--epoch N] [--generate]`.
+/// One `--admin-broker` names the admin role's CCSD broker for each database init-host touches: the admin's own
+/// database and each role's. The phrase comes from standard input, and never from an argument or the environment.
+/// Standard input holds nothing else, and nothing at all with `--generate`: no admin password is read. Returns what to
+/// print. With `--generate` that is the new phrase, shown once, after everything succeeded.
 pub fn cli(args: &[String], input: &str) -> Result<String, String> {
-    let mut host = "127.0.0.1".to_string();
-    let (mut port, mut out, mut generate) = (None::<u16>, None::<String>, false);
+    let (mut out, mut generate) = (None::<String>, false);
+    let mut brokers: BTreeMap<String, BrokerEndpoint> = BTreeMap::new();
     let (mut user, mut database, mut epoch) =
         ("postgres".to_string(), "postgres".to_string(), 1u32);
     let (mut socket, mut owner_uid, mut provider, mut env_opt_in) =
@@ -357,7 +529,17 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
         };
         match flag.as_str() {
             "--generate" => generate = true,
-            "--host" => host = value("--host")?,
+            "--host" | "--port" => return Err(format!(
+                "{flag} is refused: init-host reaches Postgres only through the admin role's CCSD brokers. Name one per database with --admin-broker <database>=<endpoint>:<socket>"
+            )),
+            "--admin-broker" => {
+                let (db, b) = parse_admin_broker(&value("--admin-broker")?)?;
+                if brokers.insert(db.clone(), b).is_some() {
+                    return Err(format!(
+                        "--admin-broker {db} is named twice. A database has one admin broker"
+                    ));
+                }
+            }
             "--user" => user = value("--user")?,
             "--database" => database = value("--database")?,
             "--out" => out = Some(value("--out")?),
@@ -371,13 +553,6 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
                         .map_err(|_| "--owner-uid must be a numeric UID")?,
                 )
             }
-            "--port" => {
-                port = Some(
-                    value("--port")?
-                        .parse()
-                        .map_err(|_| "--port must be a number from 1 to 65535")?,
-                )
-            }
             "--epoch" => {
                 epoch = value("--epoch")?
                     .parse()
@@ -386,7 +561,6 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             other => return Err(format!("unknown option {other}")),
         }
     }
-    let port = port.filter(|p| *p > 0).ok_or("--port is required")?;
     let out = out.ok_or("--out is required")?;
     let socket = socket.ok_or(
         "--ccsd-socket is required: every database password is stored in CCSD, never in a file",
@@ -409,29 +583,36 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             provider: p.unwrap_or_else(|| DEFAULT_PROVIDER.to_string()),
         },
     };
+    if brokers.is_empty() {
+        return Err("--admin-broker is required: init-host reaches Postgres only through the admin role's CCSD broker for each database it touches, and reads no admin password".into());
+    }
     let mut lines = input.lines();
-    let (phrase, generated) = if generate {
-        let (p, _) = mnemonic::generate().map_err(|e| e.to_string())?;
-        (p, true)
+    let phrase = if generate {
+        None
     } else {
         let line = lines
             .next()
             .ok_or("the recovery phrase must be the first line of standard input")?;
-        (Zeroizing::new(line.to_string()), false)
+        Some(Zeroizing::new(line.to_string()))
     };
-    let password = lines
-        .next()
-        .filter(|l| !l.is_empty())
-        .ok_or("the admin password must be on standard input")?;
+    // Anything more is refused unread: the old form put the admin password here.
+    if lines.any(|l| !l.trim().is_empty()) {
+        return Err(if generate {
+            "standard input must be empty with --generate. init-host reads no admin password: the admin role's CCSD brokers hold it".into()
+        } else {
+            "standard input holds only the recovery phrase. init-host reads no admin password: the admin role's CCSD brokers hold it".into()
+        });
+    }
+    let (phrase, generated) = match phrase {
+        Some(p) => (p, false),
+        None => (mnemonic::generate().map_err(|e| e.to_string())?.0, true),
+    };
     let cfg = InitHost {
-        admin: ConnectOptions {
-            host,
-            port,
+        admin: AdminBrokers {
             user,
-            password: Redacted::new(password.to_string()),
             database,
-            timeout: Some(Duration::from_secs(30)),
-            statement_timeout: None,
+            brokers,
+            timeout: Duration::from_secs(30),
         },
         out_dir: PathBuf::from(out),
         epoch,
@@ -481,14 +662,26 @@ mod tests {
     use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
     use std::os::unix::fs::PermissionsExt;
 
-    use super::ccsd_support::{files_holding, me, TestCcsd, PROVIDER};
+    use super::ccsd_support::{
+        files_holding, me, AdminBrokers as Served, Dir, TestCcsd, ADMIN_BROKER_SOCKET, PROVIDER,
+    };
 
     const DBS: [(&str, &str); 3] = [
         ("app_rw", "superfield_app"),
         ("analytics_w", "superfield_analytics"),
         ("audit_w", "superfield_audit"),
     ];
+    /// The admin role's vault entry, imported by the administrator before init-host runs.
+    const ADMIN_PATH: &str = "/melt/db/postgres";
+    /// Every database init-host touches as the admin: its own, then each role's.
+    const ADMIN_DBS: [&str; 4] = [
+        DATABASE,
+        "superfield_app",
+        "superfield_analytics",
+        "superfield_audit",
+    ];
 
+    /// A direct admin login, for the test's own checks. init-host never gets one.
     fn admin(pg: &TestPg) -> ConnectOptions {
         ConnectOptions {
             host: pg.host.into(),
@@ -505,9 +698,45 @@ mod tests {
         format!("{}:{}", pg.host, pg.port).parse().unwrap()
     }
 
-    /// A CCSD whose policy lets this UID reach every role's broker path.
-    fn ccsd(pg: &TestPg) -> TestCcsd {
-        TestCcsd::start(upstream(pg), &["/melt/db/**"])
+    /// One host: Postgres, CCSD holding the admin's password as the administrator imported it before the first
+    /// deploy, and the admin role's brokers on every database init-host touches. Fields drop in order, brokers first.
+    struct Fx {
+        served: Served,
+        c: TestCcsd,
+        pg: TestPg,
+    }
+
+    /// CCSD's policy lets this UID reach every role's broker path, the admin's included.
+    fn fx() -> Fx {
+        let pg = start();
+        let c = TestCcsd::start(upstream(&pg), &["/melt/db/**"]);
+        c.import(ADMIN_PATH, &pg.password);
+        let served = c.admin_brokers(ADMIN_PATH, USER, &ADMIN_DBS);
+        Fx { served, c, pg }
+    }
+
+    /// init-host's setting for the brokers of `fx`, only those of `databases`.
+    fn brokers_of(fx: &Fx, databases: &[&str]) -> AdminBrokers {
+        AdminBrokers {
+            user: USER.into(),
+            database: DATABASE.into(),
+            brokers: fx
+                .served
+                .endpoints
+                .iter()
+                .filter(|(db, _)| databases.contains(&db.as_str()))
+                .map(|(db, d)| {
+                    (
+                        db.clone(),
+                        BrokerEndpoint {
+                            endpoint: d.0.clone(),
+                            socket: ADMIN_BROKER_SOCKET,
+                        },
+                    )
+                })
+                .collect(),
+            timeout: Duration::from_secs(30),
+        }
     }
 
     fn target(c: &TestCcsd, delivery: Delivery) -> CcsdTarget {
@@ -525,12 +754,12 @@ mod tests {
         }
     }
 
-    fn host(pg: &TestPg, c: &TestCcsd, out: &Path, epoch: u32) -> InitHost {
+    fn host(fx: &Fx, out: &Path, epoch: u32) -> InitHost {
         InitHost {
-            admin: admin(pg),
+            admin: brokers_of(fx, &ADMIN_DBS),
             out_dir: out.to_path_buf(),
             epoch,
-            ccsd: target(c, broker()),
+            ccsd: target(&fx.c, broker()),
         }
     }
 
@@ -560,6 +789,27 @@ mod tests {
 
     fn password_of(p: &str, role: &str, epoch: u32) -> Zeroizing<String> {
         role_password(&mnemonic::parse(p).unwrap(), role, epoch)
+    }
+
+    /// The versions CCSD holds of the admin's entry. The administrator imported one.
+    fn admin_versions(c: &TestCcsd) -> Vec<u64> {
+        c.rt.inspect_secret(me(), ADMIN_PATH)
+            .unwrap()
+            .iter()
+            .map(|i| i.version)
+            .collect()
+    }
+
+    /// How many roles named `role` the cluster has.
+    fn roles_named(pg: &TestPg, role: &str) -> String {
+        let mut a = Connection::connect(&admin(pg)).unwrap();
+        let rows = a
+            .query(
+                "select count(*)::text from pg_roles where rolname = $1",
+                &[Some(role)],
+            )
+            .unwrap();
+        rows.rows[0][0].clone().unwrap()
     }
 
     /// The first phrase word that `text` holds as a whole token. Tokens split on whitespace and on ':', so a word
@@ -631,26 +881,29 @@ mod tests {
         );
     }
 
-    /// Criterion 1: every role password, the admin's included, is a CCSD vault entry for the workload's UID and the
-    /// broker's provider, and no file anywhere holds one.
+    /// Every role password is a CCSD vault entry for the workload's UID and the broker's provider, and no file
+    /// anywhere holds one. The run reached Postgres through the admin brokers alone: it was given no server address
+    /// and no admin password, and the admin's entry in CCSD is still the one version the administrator imported.
     #[test]
-    fn a_phrase_creates_working_roles_and_stores_every_password_in_ccsd_never_in_a_file() {
-        let pg = start();
-        let c = ccsd(&pg);
+    fn a_phrase_creates_working_roles_through_admin_brokers_and_stores_every_role_password_in_ccsd_never_in_a_file(
+    ) {
+        let fx = fx();
+        let (pg, c) = (&fx.pg, &fx.c);
         let out = scratch("ok");
         let p = phrase();
-        let report = run(&host(&pg, &c, &out, 1), &p).unwrap();
+        let report = run(&host(&fx, &out, 1), &p).unwrap();
         assert_eq!(report.roles, ["app_rw", "analytics_w", "audit_w"]);
         let paths: Vec<&str> = report.stored.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
             [
-                "/melt/db/postgres",
                 "/melt/db/app_rw",
                 "/melt/db/analytics_w",
                 "/melt/db/audit_w"
-            ]
+            ],
+            "the admin's password is never imported again"
         );
+        assert_eq!(admin_versions(c), [1], "the admin's entry is untouched");
         for path in &paths {
             assert_eq!(
                 c.entries(path),
@@ -661,13 +914,26 @@ mod tests {
         // Each password works for its own database and no other.
         for (role, db) in DBS {
             let pw = password_of(&p, role, 1);
-            assert!(login(&pg, role, &pw, db).is_ok(), "{role}");
+            assert!(login(pg, role, &pw, db).is_ok(), "{role}");
             for (_, other) in DBS.iter().filter(|(_, d)| *d != db) {
                 assert!(
-                    login(&pg, role, &pw, other).is_err(),
+                    login(pg, role, &pw, other).is_err(),
                     "{role} reached {other}"
                 );
             }
+        }
+        // Postgres holds each role's SCRAM verifier, never the password itself.
+        let mut a = Connection::connect(&admin(pg)).unwrap();
+        for (role, _) in DBS {
+            let rows = a
+                .query(
+                    "select rolpassword from pg_authid where rolname = $1",
+                    &[Some(role)],
+                )
+                .unwrap();
+            let stored = rows.rows[0][0].clone().unwrap();
+            assert!(stored.starts_with("SCRAM-SHA-256$4096:"), "{role}");
+            assert!(!stored.contains(password_of(&p, role, 1).as_str()));
         }
         // The only file is the key file: no db directory, no password file.
         assert_eq!(report.files, [out.join("kms").join("master.keys")]);
@@ -684,11 +950,14 @@ mod tests {
             0o600
         );
         melt_cred::keyfile::load(&out.join("kms").join("master.keys")).unwrap();
-        // No password is in any file: not the output, not CCSD's store (it holds ciphertext), not its socket dir.
+        // No password is in any file: not the output, not CCSD's store (it holds ciphertext), not its socket dir,
+        // not a broker's endpoint.
         let mut every = vec![pg.password.clone()];
         every.extend(DBS.iter().map(|(r, _)| password_of(&p, r, 1).to_string()));
+        let mut dirs = vec![out.clone(), c.store.0.clone(), c.sock_dir.0.clone()];
+        dirs.extend(fx.served.endpoints.iter().map(|(_, d)| d.0.clone()));
         for pw in &every {
-            for dir in [&out, &c.store.0, &c.sock_dir.0] {
+            for dir in &dirs {
                 assert_eq!(
                     files_holding(dir, pw.as_bytes()),
                     Vec::<PathBuf>::new(),
@@ -731,16 +1000,144 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
     }
 
+    /// Defeat run of the broker setting: init-host given only the admin's own database broker refuses by name,
+    /// before any role is made, any password is stored or any file is written.
+    #[test]
+    fn defeat_run_only_the_admin_database_broker_is_refused_by_name_before_any_role_is_created() {
+        let fx = fx();
+        let out = scratch("only-own");
+        let mut cfg = host(&fx, &out, 1);
+        cfg.admin = brokers_of(&fx, &[DATABASE]);
+        let e = run(&cfg, &phrase()).unwrap_err();
+        assert!(matches!(e, InitHostError::Broker(_)), "{e}");
+        assert!(
+            e.to_string()
+                .starts_with("no admin broker for database superfield_app"),
+            "{e}"
+        );
+        for (role, _) in DBS {
+            assert_eq!(roles_named(&fx.pg, role), "0", "{role} was created");
+            assert!(fx.c.entries(&format!("/melt/db/{role}")).is_empty());
+        }
+        assert!(!out.exists(), "nothing was written");
+        // The same host with every broker goes through, so the refusal was the missing brokers alone.
+        run(&host(&fx, &out, 1), &phrase()).unwrap();
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "1");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Every wrong broker setting is refused by name before any change.
+    #[test]
+    fn wrong_admin_broker_settings_are_refused_by_name_before_any_change() {
+        let fx = fx();
+        let out = scratch("wrong-brokers");
+        let p = phrase();
+        let idle = Dir::new("idle");
+        let with = |db: &str, b: BrokerEndpoint| {
+            let mut cfg = host(&fx, &out, 1);
+            cfg.admin.brokers.insert(db.into(), b);
+            cfg
+        };
+        let own = |db: &str| {
+            fx.served
+                .endpoints
+                .iter()
+                .find(|(d, _)| d == db)
+                .unwrap()
+                .1
+                 .0
+                .clone()
+        };
+        for (label, cfg, want) in [
+            (
+                "a database init-host does not touch",
+                with(
+                    "template1",
+                    BrokerEndpoint {
+                        endpoint: idle.0.clone(),
+                        socket: 7,
+                    },
+                ),
+                "--admin-broker template1: init-host touches no database template1",
+            ),
+            (
+                "nothing listening",
+                with(
+                    "superfield_audit",
+                    BrokerEndpoint {
+                        endpoint: idle.0.clone(),
+                        socket: 7,
+                    },
+                ),
+                "--admin-broker superfield_audit: no CCSD Postgres broker listens at",
+            ),
+            (
+                "a relative endpoint",
+                with(
+                    "superfield_audit",
+                    BrokerEndpoint {
+                        endpoint: "pg/audit".into(),
+                        socket: 7,
+                    },
+                ),
+                "--admin-broker superfield_audit: the endpoint must be an absolute path",
+            ),
+            (
+                "socket zero",
+                with(
+                    "superfield_audit",
+                    BrokerEndpoint {
+                        endpoint: idle.0.clone(),
+                        socket: 0,
+                    },
+                ),
+                "--admin-broker superfield_audit: the socket number must be 1 to 65535",
+            ),
+            (
+                "a socket path too long",
+                with(
+                    "superfield_audit",
+                    BrokerEndpoint {
+                        endpoint: idle.0.join("x".repeat(120)),
+                        socket: 7,
+                    },
+                ),
+                "is longer than 107 bytes",
+            ),
+            (
+                "two databases on one broker",
+                with(
+                    "superfield_audit",
+                    BrokerEndpoint {
+                        endpoint: own("superfield_app"),
+                        socket: ADMIN_BROKER_SOCKET,
+                    },
+                ),
+                "--admin-broker superfield_app and superfield_audit name one socket",
+            ),
+        ] {
+            let e = run(&cfg, &p).unwrap_err();
+            assert!(matches!(e, InitHostError::Broker(_)), "{label}: {e}");
+            assert!(e.to_string().contains(want), "{label}: {e}");
+        }
+        for (role, _) in DBS {
+            assert_eq!(roles_named(&fx.pg, role), "0", "{role} was created");
+        }
+        assert!(fx.c.entries("/melt/db/app_rw").is_empty());
+        assert!(!out.exists());
+    }
+
     /// The lower-security opt-in stores each password as a static secret CCSD may release, at its own paths.
     #[test]
     fn the_lower_security_opt_in_stores_static_secrets_at_their_own_paths() {
-        let pg = start();
-        let c = ccsd(&pg);
+        let fx = fx();
+        let c = &fx.c;
         let out = scratch("env");
         let p = phrase();
-        let mut cfg = host(&pg, &c, &out, 1);
+        let mut cfg = host(&fx, &out, 1);
         cfg.ccsd.delivery = Delivery::EnvLowerSecurity;
         let report = run(&cfg, &p).unwrap();
+        assert_eq!(report.stored.len(), 3);
         for (path, _) in &report.stored {
             assert!(path.starts_with(ENV_PATH_PREFIX), "{path}");
             let e = c.entries(path);
@@ -760,16 +1157,16 @@ mod tests {
 
     #[test]
     fn running_again_with_the_same_phrase_stores_the_same_passwords_and_a_new_epoch_rotates_them() {
-        let pg = start();
-        let c = ccsd(&pg);
+        let fx = fx();
+        let pg = &fx.pg;
         let p = phrase();
         let first = scratch("again1");
-        let one = run(&host(&pg, &c, &first, 1), &p).unwrap();
+        let one = run(&host(&fx, &first, 1), &p).unwrap();
         // The vault exists now. A second run uses it and adds a version.
         let second = scratch("again2");
-        let two = run(&host(&pg, &c, &second, 1), &p).unwrap();
-        assert_eq!(one.stored[1].0, two.stored[1].0);
-        assert_eq!(two.stored[1].1, one.stored[1].1 + 1, "a new version");
+        let two = run(&host(&fx, &second, 1), &p).unwrap();
+        assert_eq!(one.stored[0].0, two.stored[0].0);
+        assert_eq!(two.stored[0].1, one.stored[0].1 + 1, "a new version");
         assert_eq!(
             fs::read_to_string(first.join("kms/master.keys")).unwrap(),
             fs::read_to_string(second.join("kms/master.keys")).unwrap(),
@@ -777,18 +1174,19 @@ mod tests {
         );
         // Epoch two rotates the passwords in the database and in CCSD together.
         let third = scratch("again3");
-        run(&host(&pg, &c, &third, 2), &p).unwrap();
+        run(&host(&fx, &third, 2), &p).unwrap();
         let (old, new) = (password_of(&p, "app_rw", 1), password_of(&p, "app_rw", 2));
         assert_ne!(old, new);
         assert!(
-            login(&pg, "app_rw", &old, "superfield_app").is_err(),
+            login(pg, "app_rw", &old, "superfield_app").is_err(),
             "the old password no longer works"
         );
-        assert!(login(&pg, "app_rw", &new, "superfield_app").is_ok());
+        assert!(login(pg, "app_rw", &new, "superfield_app").is_ok());
         assert_ne!(
             fs::read_to_string(first.join("kms/master.keys")).unwrap(),
             fs::read_to_string(third.join("kms/master.keys")).unwrap()
         );
+        assert_eq!(admin_versions(&fx.c), [1], "three runs, no admin import");
         for d in [first, second, third] {
             let _ = fs::remove_dir_all(d);
         }
@@ -796,17 +1194,16 @@ mod tests {
 
     #[test]
     fn bad_input_is_refused_before_the_database_is_touched() {
-        let pg = start();
-        let c = ccsd(&pg);
+        let fx = fx();
         let good = phrase();
         let out = scratch("bad");
         // A bad phrase and a zero epoch.
         assert!(matches!(
-            run(&host(&pg, &c, &out, 1), "not a phrase"),
+            run(&host(&fx, &out, 1), "not a phrase"),
             Err(InitHostError::Phrase(_))
         ));
         assert!(matches!(
-            run(&host(&pg, &c, &out, 0), &good),
+            run(&host(&fx, &out, 0), &good),
             Err(InitHostError::Epoch)
         ));
         assert!(!out.exists(), "nothing was created");
@@ -814,74 +1211,74 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("keep.txt"), "mine").unwrap();
         assert!(
-            matches!(run(&host(&pg, &c, &out, 1), &good), Err(InitHostError::OutDir(m)) if m.contains("not empty"))
+            matches!(run(&host(&fx, &out, 1), &good), Err(InitHostError::OutDir(m)) if m.contains("not empty"))
         );
         assert_eq!(fs::read_to_string(out.join("keep.txt")).unwrap(), "mine");
         // A symbolic link and a file are refused.
         let link = scratch("link");
         std::os::unix::fs::symlink(&out, &link).unwrap();
         assert!(
-            matches!(run(&host(&pg, &c, &link, 1), &good), Err(InitHostError::OutDir(m)) if m.contains("symbolic"))
+            matches!(run(&host(&fx, &link, 1), &good), Err(InitHostError::OutDir(m)) if m.contains("symbolic"))
         );
         let file = scratch("file");
         fs::write(&file, "x").unwrap();
         assert!(
-            matches!(run(&host(&pg, &c, &file, 1), &good), Err(InitHostError::OutDir(m)) if m.contains("file"))
+            matches!(run(&host(&fx, &file, 1), &good), Err(InitHostError::OutDir(m)) if m.contains("file"))
         );
         // Nothing above created a role or stored a password.
-        let mut a = Connection::connect(&admin(&pg)).unwrap();
-        let roles = a
-            .query(
-                "select count(*)::text from pg_roles where rolname = 'app_rw'",
-                &[],
-            )
-            .unwrap();
-        assert_eq!(roles.rows[0][0].as_deref(), Some("0"));
-        assert!(c.entries("/melt/db/app_rw").is_empty());
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+        assert!(fx.c.entries("/melt/db/app_rw").is_empty());
         for p in [out, link, file] {
             let _ = fs::remove_dir_all(&p);
             let _ = fs::remove_file(&p);
         }
     }
 
+    /// Brokers whose upstream is down: the setup fails, nothing is stored and no file is written.
     #[test]
     fn an_unreachable_database_stores_nothing_and_writes_no_files() {
-        let pg = start();
-        let c = ccsd(&pg);
+        let fx = fx();
+        // A second CCSD whose brokers dial a port nothing serves.
+        let dead = TestCcsd::start("127.0.0.1:1".parse().unwrap(), &["/melt/db/**"]);
+        dead.import(ADMIN_PATH, "unused");
+        let served = dead.admin_brokers(ADMIN_PATH, USER, &ADMIN_DBS);
         let out = scratch("down");
-        let mut cfg = host(&pg, &c, &out, 1);
-        cfg.admin.port = 1;
-        cfg.admin.timeout = Some(Duration::from_secs(2));
+        let mut cfg = host(&fx, &out, 1);
+        for (db, d) in &served.endpoints {
+            cfg.admin.brokers.get_mut(db).unwrap().endpoint = d.0.clone();
+        }
+        cfg.ccsd = target(&dead, broker());
         let e = run(&cfg, &phrase()).unwrap_err();
         assert!(matches!(e, InitHostError::Init(_)), "{e}");
         assert!(
             !out.exists(),
             "a database failure leaves no output directory"
         );
-        assert!(c.entries("/melt/db/postgres").is_empty());
+        assert!(dead.entries("/melt/db/app_rw").is_empty());
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
     }
 
     /// A CCSD that is not there, or that refuses this UID as administrator, stores nothing and writes no file.
     #[test]
     fn an_unreachable_or_refusing_ccsd_writes_no_files_and_names_the_path_never_the_password() {
-        let pg = start();
-        let c = ccsd(&pg);
+        let fx = fx();
         let p = phrase();
         let out = scratch("noccsd");
-        let mut cfg = host(&pg, &c, &out, 1);
-        cfg.ccsd.socket = c.sock_dir.0.join("absent.sock");
+        let mut cfg = host(&fx, &out, 1);
+        cfg.ccsd.socket = fx.c.sock_dir.0.join("absent.sock");
         let e = run(&cfg, &p).unwrap_err();
         assert!(matches!(e, InitHostError::Ccsd(_)), "{e}");
         assert!(e.to_string().contains("absent.sock"), "{e}");
         assert!(!out.exists(), "no output directory");
         // A provider CCSD refuses (the reserved static-release identity) fails on the first store, by path.
-        let mut cfg = host(&pg, &c, &out, 1);
+        let mut cfg = host(&fx, &out, 1);
         cfg.ccsd.delivery = Delivery::Broker {
             provider: "ccsd-static-release".into(),
         };
         let e = run(&cfg, &p).unwrap_err().to_string();
-        assert!(e.contains("/melt/db/postgres"), "{e}");
-        assert!(!e.contains(&pg.password), "{e}");
+        assert!(e.contains("/melt/db/app_rw"), "{e}");
+        assert!(!e.contains(&fx.pg.password), "{e}");
+        assert!(!e.contains(password_of(&p, "app_rw", 1).as_str()), "{e}");
         assert!(!out.exists(), "no output directory");
     }
 
@@ -911,63 +1308,49 @@ mod tests {
         let tmp = scratch("cli-bad");
         let out = tmp.display().to_string();
         let good = phrase();
-        let input = format!("{}\nadminpw\n", good.as_str());
+        let input = format!("{}\n", good.as_str());
         let base = [
             "--ccsd-socket",
             "/run/ccsd/core.sock",
             "--owner-uid",
             "4242",
+            "--admin-broker",
+            "postgres=/run/ccsd/pg/admin:6561",
         ];
         let with = |more: &[&str]| -> Vec<String> {
             let mut v = a(&base);
             v.extend(a(more));
             v
         };
+        let two_lines = format!("{}\nadminpw\n", good.as_str());
         for (label, args, stdin, want) in [
             (
-                "no port",
-                with(&["--out", &out]),
-                input.as_str(),
-                "--port is required",
-            ),
-            (
                 "no out",
-                with(&["--port", "5"]),
+                with(&[]),
                 input.as_str(),
                 "--out is required",
             ),
             (
                 "no ccsd",
-                a(&["--port", "5", "--out", &out, "--owner-uid", "4242"]),
+                a(&["--out", &out, "--owner-uid", "4242"]),
                 input.as_str(),
                 "--ccsd-socket is required",
             ),
             (
                 "relative ccsd",
-                a(&[
-                    "--port",
-                    "5",
-                    "--out",
-                    &out,
-                    "--owner-uid",
-                    "4242",
-                    "--ccsd-socket",
-                    "c.sock",
-                ]),
+                a(&["--out", &out, "--owner-uid", "4242", "--ccsd-socket", "c.sock"]),
                 input.as_str(),
                 "--ccsd-socket must be an absolute path",
             ),
             (
                 "no owner",
-                a(&["--port", "5", "--out", &out, "--ccsd-socket", "/run/c.sock"]),
+                a(&["--out", &out, "--ccsd-socket", "/run/c.sock"]),
                 input.as_str(),
                 "--owner-uid is required",
             ),
             (
                 "root owner",
                 a(&[
-                    "--port",
-                    "5",
                     "--out",
                     &out,
                     "--ccsd-socket",
@@ -980,15 +1363,13 @@ mod tests {
             ),
             (
                 "owner text",
-                with(&["--port", "5", "--out", &out, "--owner-uid", "app"]),
+                with(&["--out", &out, "--owner-uid", "app"]),
                 input.as_str(),
                 "--owner-uid must be a numeric UID",
             ),
             (
                 "provider with env",
                 with(&[
-                    "--port",
-                    "5",
                     "--out",
                     &out,
                     "--provider",
@@ -999,95 +1380,130 @@ mod tests {
                 "--ccsd-env-lower-security uses no broker",
             ),
             (
-                "port zero",
-                with(&["--port", "0", "--out", &out]),
+                "no admin broker",
+                a(&[
+                    "--out",
+                    &out,
+                    "--ccsd-socket",
+                    "/run/c.sock",
+                    "--owner-uid",
+                    "4242",
+                ]),
                 input.as_str(),
-                "--port is required",
+                "--admin-broker is required",
             ),
             (
-                "port text",
-                with(&["--port", "x", "--out", &out]),
+                "a server port",
+                with(&["--out", &out, "--port", "5"]),
                 input.as_str(),
-                "--port must be",
+                "--port is refused: init-host reaches Postgres only through the admin role's CCSD brokers",
             ),
             (
-                "port big",
-                with(&["--port", "70000", "--out", &out]),
+                "a server host",
+                with(&["--out", &out, "--host", "127.0.0.1"]),
                 input.as_str(),
-                "--port must be",
+                "--host is refused",
+            ),
+            (
+                "broker without database",
+                with(&["--out", &out, "--admin-broker", "/run/pg:5"]),
+                input.as_str(),
+                "--admin-broker must be <database>=<endpoint>:<socket>",
+            ),
+            (
+                "broker without socket",
+                with(&["--out", &out, "--admin-broker", "superfield_app=/run/pg"]),
+                input.as_str(),
+                "--admin-broker must be <database>=<endpoint>:<socket>",
+            ),
+            (
+                "broker socket text",
+                with(&["--out", &out, "--admin-broker", "superfield_app=/run/pg:x"]),
+                input.as_str(),
+                "--admin-broker must be <database>=<endpoint>:<socket>",
+            ),
+            (
+                "broker named twice",
+                with(&["--out", &out, "--admin-broker", "postgres=/run/pg2:5"]),
+                input.as_str(),
+                "--admin-broker postgres is named twice",
             ),
             (
                 "epoch text",
-                with(&["--port", "5", "--out", &out, "--epoch", "x"]),
+                with(&["--out", &out, "--epoch", "x"]),
                 input.as_str(),
                 "--epoch must be",
             ),
             (
                 "unknown flag",
-                with(&["--port", "5", "--out", &out, "--password", "x"]),
+                with(&["--out", &out, "--password", "x"]),
                 input.as_str(),
                 "unknown option --password",
             ),
             (
                 "flag without value",
-                a(&["--port"]),
+                a(&["--admin-broker"]),
                 input.as_str(),
-                "--port needs a value",
+                "--admin-broker needs a value",
             ),
             (
                 "no stdin",
-                with(&["--port", "5", "--out", &out]),
+                with(&["--out", &out]),
                 "",
                 "recovery phrase must be the first line",
             ),
             (
-                "no password",
-                with(&["--port", "5", "--out", &out]),
-                &format!("{}\n", good.as_str()),
-                "admin password must be",
+                "an admin password after the phrase",
+                with(&["--out", &out]),
+                two_lines.as_str(),
+                "standard input holds only the recovery phrase. init-host reads no admin password",
             ),
             (
-                "empty password",
-                with(&["--port", "5", "--out", &out]),
-                &format!("{}\n\n", good.as_str()),
-                "admin password must be",
+                "an admin password with generate",
+                with(&["--out", &out, "--generate"]),
+                "adminpw\n",
+                "standard input must be empty with --generate",
             ),
             (
-                "generate no password",
-                with(&["--port", "5", "--out", &out, "--generate"]),
-                "",
-                "admin password must be",
+                "only the admin's own broker",
+                with(&["--out", &out]),
+                input.as_str(),
+                "no admin broker for database superfield_app",
             ),
         ] {
             let e = cli(&args, stdin).unwrap_err();
             assert!(e.contains(want), "{label}: {e}");
+            assert!(!e.contains("adminpw"), "{label}: {e}");
         }
         assert!(!tmp.exists(), "nothing was created");
     }
 
     #[test]
-    fn the_command_line_initialises_and_shows_a_generated_phrase_once_only_on_success() {
-        let pg = start();
-        let c = ccsd(&pg);
+    fn the_command_line_initialises_through_admin_brokers_and_shows_a_generated_phrase_once_only_on_success(
+    ) {
+        let fx = fx();
+        let (pg, c) = (&fx.pg, &fx.c);
         let out = scratch("cli-ok");
         let socket = c.socket.display().to_string();
         let uid = me().to_string();
-        let args = a(&[
-            "--host",
-            pg.host,
-            "--port",
-            &pg.port.to_string(),
-            "--out",
-            &out.display().to_string(),
-            "--ccsd-socket",
-            &socket,
-            "--owner-uid",
-            &uid,
-            "--generate",
-        ]);
-        let text = cli(&args, &format!("{}\n", pg.password)).unwrap();
+        let args = |out: &Path, more: &[&str]| -> Vec<String> {
+            let mut v = a(&[
+                "--out",
+                &out.display().to_string(),
+                "--ccsd-socket",
+                &socket,
+                "--owner-uid",
+                &uid,
+            ]);
+            v.extend(fx.served.args());
+            v.extend(a(more));
+            v
+        };
+        // No admin password anywhere on standard input: it is empty with --generate.
+        let text = cli(&args(&out, &["--generate"]), "").unwrap();
         assert!(text.contains("initialised 3 roles at epoch 1"), "{text}");
         assert!(text.contains("/melt/db/app_rw version 1"), "{text}");
+        assert!(!text.contains("/melt/db/postgres"), "{text}");
         assert!(text.contains("ccsd-broker"), "{text}");
         let phrase_line = text.lines().last().unwrap();
         assert_eq!(phrase_line.split(' ').count(), 24, "{text}");
@@ -1095,27 +1511,18 @@ mod tests {
         assert!(!text.contains(password_of(phrase_line, "app_rw", 1).as_str()));
         // The printed phrase reproduces the same passwords, so it is the real root: the role still logs in with it.
         assert!(login(
-            &pg,
+            pg,
             "app_rw",
             &password_of(phrase_line, "app_rw", 1),
             "superfield_app"
         )
         .is_ok());
         let again = scratch("cli-again");
-        let args2 = a(&[
-            "--host",
-            pg.host,
-            "--port",
-            &pg.port.to_string(),
-            "--out",
-            &again.display().to_string(),
-            "--ccsd-socket",
-            &socket,
-            "--owner-uid",
-            &uid,
-            "--ccsd-env-lower-security",
-        ]);
-        let text2 = cli(&args2, &format!("{phrase_line}\n{}\n", pg.password)).unwrap();
+        let text2 = cli(
+            &args(&again, &["--ccsd-env-lower-security"]),
+            &format!("{phrase_line}\n"),
+        )
+        .unwrap();
         assert!(
             !text2.contains("RECOVERY PHRASE"),
             "an existing phrase is never echoed"
@@ -1123,23 +1530,29 @@ mod tests {
         assert!(text2.contains("ccsd-env-lower-security"), "{text2}");
         assert!(text2.contains("Lower security"), "{text2}");
         assert!(text2.contains("/melt/db-env/app_rw version 1"), "{text2}");
-        // A failed run shows no phrase.
+        assert_eq!(admin_versions(c), [1], "the admin's entry is untouched");
+        // A failed run shows no phrase: here a database whose broker is not named.
         let bad_out = scratch("cli-fail");
         let bad = a(&[
-            "--host",
-            pg.host,
-            "--port",
-            "1",
             "--out",
             &bad_out.display().to_string(),
             "--ccsd-socket",
             &socket,
             "--owner-uid",
             &uid,
+            "--admin-broker",
+            &format!(
+                "postgres={}:{ADMIN_BROKER_SOCKET}",
+                fx.served.endpoints[0].1 .0.display()
+            ),
             "--generate",
         ]);
-        let e = cli(&bad, "pw\n").unwrap_err();
+        let e = cli(&bad, "").unwrap_err();
         assert!(!e.contains("RECOVERY PHRASE"), "{e}");
+        assert!(
+            e.contains("no admin broker for database superfield_app"),
+            "{e}"
+        );
         for d in [out, again, bad_out] {
             let _ = fs::remove_dir_all(d);
         }
@@ -1157,34 +1570,63 @@ mod tests {
     }
 
     #[test]
-    fn a_password_that_does_not_open_its_database_stops_the_run_and_stores_nothing() {
-        let pg = start();
-        let c = ccsd(&pg);
+    fn a_role_that_cannot_log_in_stops_the_run_and_stores_nothing() {
+        let fx = fx();
         // A role that exists already and may not connect, so the derived password cannot log in.
-        let mut a = Connection::connect(&admin(&pg)).unwrap();
+        let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
         a.batch_execute("create role app_rw login connection limit 0")
             .unwrap();
         let out = scratch("verify");
-        let e = run(&host(&pg, &c, &out, 1), &phrase()).unwrap_err();
+        let e = run(&host(&fx, &out, 1), &phrase()).unwrap_err();
         assert!(matches!(e, InitHostError::Verify(_)), "{e}");
+        assert!(
+            e.to_string().contains("app_rw: the role may not log in"),
+            "{e}"
+        );
         assert!(
             !out.exists(),
             "verification failure leaves no output directory"
         );
         assert!(
-            c.entries("/melt/db/app_rw").is_empty() && c.entries("/melt/db/postgres").is_empty(),
+            fx.c.entries("/melt/db/app_rw").is_empty(),
             "nothing was stored in CCSD"
         );
+        assert_eq!(admin_versions(&fx.c), [1]);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// The verifier check is not blind: a role whose stored password is not its derived one is refused by name.
+    #[test]
+    fn a_role_that_does_not_hold_its_derived_password_is_refused() {
+        let fx = fx();
+        let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
+        a.batch_execute("create role audit_w login password 'another'")
+            .unwrap();
+        let mut verifier_admin = Connection::connect(&admin(&fx.pg)).unwrap();
+        let e = verify_role(
+            &mut verifier_admin,
+            "audit_w",
+            &melt_pg::scram_verifier("another"),
+            "postgres",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("audit_w: Postgres does not hold the verifier of its derived password"),
+            "{e}"
+        );
+        let e = verify_role(&mut verifier_admin, "absent_role", "x", "postgres")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("absent_role: the role does not exist"), "{e}");
     }
 
     #[test]
     fn the_key_file_holds_the_derived_master_key_at_the_epoch_as_its_version() {
-        let pg = start();
-        let c = ccsd(&pg);
+        let fx = fx();
         let out = scratch("keyfile");
         let p = phrase();
-        run(&host(&pg, &c, &out, 3), &p).unwrap();
+        run(&host(&fx, &out, 3), &p).unwrap();
         let text = fs::read_to_string(out.join("kms/master.keys")).unwrap();
         let keys = melt_cred::keyfile::parse(&text).unwrap();
         assert_eq!(keys.len(), 1);

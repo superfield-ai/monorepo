@@ -18,3 +18,25 @@ pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows, Transact
 pub use grants::{Grants, Rights};
 pub use pool::{Pool, PoolSetError, Pooled, Pools};
 pub use tls::{TlsConfig, TlsError};
+
+/// A SCRAM-SHA-256 verifier of `password`, in the form Postgres stores in `pg_authid.rolpassword`, with a fresh random
+/// salt. Postgres stores a verifier it is given in place of a password unchanged, so a caller can set a role's password
+/// without sending it and then compare the stored text with what it sent. The codec computes it ("Buy versus build",
+/// step 5: SCRAM is never hand-written).
+pub fn scram_verifier(password: &str) -> String {
+    postgres_protocol::password::scram_sha_256(password.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_scram_verifier_has_the_stored_form_a_fresh_salt_and_never_the_password() {
+        let (a, b) = (
+            super::scram_verifier("init-host-pw"),
+            super::scram_verifier("init-host-pw"),
+        );
+        assert!(a.starts_with("SCRAM-SHA-256$4096:"), "{a}");
+        assert_ne!(a, b, "each verifier has its own salt");
+        assert!(!a.contains("init-host-pw"));
+    }
+}

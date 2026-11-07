@@ -15,10 +15,16 @@
 //! A role can also be granted per table, inside one application database (`Access::Tables`). Such a role gets no
 //! default privileges, so a table it is not named on stays closed to it. Its grants need the tables to exist, so
 //! they run after layer two, in `grant_tables`.
+//!
+//! The admin reaches each database it touches over a connection of its own: its own database, where roles and
+//! databases are made, and each role's database, where the schema rights are set. `run` makes those connections from
+//! one server address and password. `run_through` takes one connection per database, such as the admin role's CCSD
+//! Postgres broker for that one database (ccsd ADR 0013, step 11), and holds no password. `melt init-host` uses it.
 
 use melt_core::Redacted;
 use melt_pg::escape::{quote_ident, quote_literal};
 use melt_pg::{ConnectOptions, Connection, Grants, PgError};
+use std::collections::BTreeMap;
 
 pub use melt_pg::Rights;
 
@@ -93,6 +99,8 @@ pub enum InitError {
     DuplicateTable(String),
     /// A table grant names a table that does not exist in the role's database yet.
     MissingTable(String),
+    /// The admin connections of `run_through` do not match the databases the plan touches. Names the database.
+    AdminConnection(String),
 }
 
 impl std::fmt::Display for InitError {
@@ -103,6 +111,7 @@ impl std::fmt::Display for InitError {
             InitError::NotSeparated => write!(f, "roles must be distinct, and only per-table roles with different grants may share a database"),
             InitError::DuplicateTable(t) => write!(f, "table {t} is granted twice to one role"),
             InitError::MissingTable(t) => write!(f, "table {t} does not exist in the role's database"),
+            InitError::AdminConnection(m) => f.write_str(m),
         }
     }
 }
@@ -271,10 +280,78 @@ fn admin_in(plan: &InitPlan, database: &str) -> Result<Connection, PgError> {
     })
 }
 
+/// Every database the plan touches as the admin: the admin's own first, then each role's, each once.
+pub fn databases(plan: &InitPlan) -> Vec<String> {
+    let mut out = vec![plan.admin.database.clone()];
+    for (spec, _) in &plan.roles {
+        if !out.contains(&spec.database) {
+            out.push(spec.database.clone());
+        }
+    }
+    out
+}
+
+/// Refuses, by database name, admin connections that miss a database the plan touches, name one it does not touch,
+/// or are not the admin role on that very database.
+fn check_admin_connections(
+    plan: &InitPlan,
+    per_database: &BTreeMap<String, ConnectOptions>,
+) -> Result<(), InitError> {
+    let needed = databases(plan);
+    for db in &needed {
+        let Some(o) = per_database.get(db) else {
+            return Err(InitError::AdminConnection(format!(
+                "no admin connection for database {db}: the admin reaches each database it touches over a connection of its own"
+            )));
+        };
+        if o.database != *db || o.user != plan.admin.user {
+            return Err(InitError::AdminConnection(format!(
+                "the admin connection for database {db} logs in as {} to {}, not as the admin {} to {db}",
+                o.user, o.database, plan.admin.user
+            )));
+        }
+    }
+    if let Some(db) = per_database.keys().find(|d| !needed.contains(d)) {
+        return Err(InitError::AdminConnection(format!(
+            "an admin connection names database {db}, which the plan does not touch; it touches {}",
+            needed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Create or update roles, databases, and grants. Safe to run repeatedly. Table grants wait for `grant_tables`.
+/// Every database is reached with `plan.admin`'s address and password, as the admin.
 pub fn run(plan: &InitPlan) -> Result<(), InitError> {
+    let per_database = databases(plan)
+        .into_iter()
+        .map(|db| {
+            let o = ConnectOptions {
+                database: db.clone(),
+                host: plan.admin.host.clone(),
+                user: plan.admin.user.clone(),
+                password: Redacted::new(plan.admin.password.expose().clone()),
+                port: plan.admin.port,
+                timeout: plan.admin.timeout,
+                statement_timeout: plan.admin.statement_timeout,
+            };
+            (db, o)
+        })
+        .collect();
+    run_through(plan, &per_database)
+}
+
+/// [`run`] with one admin connection per database: `per_database[db]` reaches `db` as the admin, such as the admin
+/// role's CCSD Postgres broker for that one database, which holds the password so this process holds none. From
+/// `plan.admin` only the role and the admin's own database are read. Connections that miss a database the plan
+/// touches, name another, or are not the admin on that database are refused by name before any connection is made.
+pub fn run_through(
+    plan: &InitPlan,
+    per_database: &BTreeMap<String, ConnectOptions>,
+) -> Result<(), InitError> {
     validate(plan)?;
-    let mut admin = Connection::connect(&plan.admin)?;
+    check_admin_connections(plan, per_database)?;
+    let mut admin = Connection::connect(&per_database[&plan.admin.database])?;
     for (spec, password) in &plan.roles {
         let role_exists = exists(
             &mut admin,
@@ -289,7 +366,7 @@ pub fn run(plan: &InitPlan) -> Result<(), InitError> {
         for sql in cluster_sql(spec, password.expose(), role_exists, db_exists)? {
             admin.batch_execute(&sql)?;
         }
-        let mut in_db = admin_in(plan, &spec.database)?;
+        let mut in_db = Connection::connect(&per_database[&spec.database])?;
         for sql in database_sql(spec)? {
             in_db.batch_execute(&sql)?;
         }
@@ -523,6 +600,77 @@ mod tests {
         ] {
             assert!(matches!(run(&plan), Err(InitError::NotSeparated)));
         }
+    }
+
+    /// The admin on `db` over a port nothing serves, so reaching a connection would be a `Pg` error, not a refusal.
+    fn admin_on(user: &str, db: &str) -> ConnectOptions {
+        ConnectOptions {
+            host: "/nonexistent/broker".into(),
+            port: 1,
+            user: user.into(),
+            password: Redacted::new(String::new()),
+            database: db.into(),
+            timeout: None,
+            statement_timeout: None,
+        }
+    }
+
+    #[test]
+    fn admin_connections_that_miss_widen_or_misname_a_database_are_refused_by_name_before_connecting(
+    ) {
+        let plan = InitPlan {
+            admin: admin_on("postgres", "postgres"),
+            roles: default_roles()
+                .into_iter()
+                .map(|r| (r, Redacted::new("pw".into())))
+                .collect(),
+        };
+        assert_eq!(
+            databases(&plan),
+            [
+                "postgres",
+                "superfield_app",
+                "superfield_analytics",
+                "superfield_audit"
+            ]
+        );
+        let all = || -> BTreeMap<String, ConnectOptions> {
+            databases(&plan)
+                .into_iter()
+                .map(|d| (d.clone(), admin_on("postgres", &d)))
+                .collect()
+        };
+        // Only the admin's own database: the first role database is named.
+        let only_own: BTreeMap<_, _> = [("postgres".to_string(), admin_on("postgres", "postgres"))]
+            .into_iter()
+            .collect();
+        let e = run_through(&plan, &only_own).unwrap_err().to_string();
+        assert!(
+            e.starts_with("no admin connection for database superfield_app"),
+            "{e}"
+        );
+        // A database the plan does not touch.
+        let mut wide = all();
+        wide.insert("template1".into(), admin_on("postgres", "template1"));
+        let e = run_through(&plan, &wide).unwrap_err().to_string();
+        assert!(e.contains("names database template1"), "{e}");
+        // A connection for one database that reaches another, or logs in as another role.
+        let mut swapped = all();
+        swapped.insert(
+            "superfield_audit".into(),
+            admin_on("postgres", "superfield_app"),
+        );
+        let e = run_through(&plan, &swapped).unwrap_err().to_string();
+        assert!(e.contains("for database superfield_audit"), "{e}");
+        let mut other_role = all();
+        other_role.insert(
+            "superfield_audit".into(),
+            admin_on("app_rw", "superfield_audit"),
+        );
+        let e = run_through(&plan, &other_role).unwrap_err().to_string();
+        assert!(e.contains("logs in as app_rw"), "{e}");
+        // Defeat run: the full set passes the check and only then fails to connect.
+        assert!(matches!(run_through(&plan, &all()), Err(InitError::Pg(_))));
     }
 
     #[test]
