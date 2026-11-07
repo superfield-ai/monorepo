@@ -1,7 +1,7 @@
 //! `melt_test::ccsd::BrokeredPg`, the brokered test Postgres a consumer app dev-depends on (feature `ccsd-broker`).
 //!
-//! Each test starts its own: testpg, a SCRAM role and its database, a real CCSD core with the role's password in its
-//! vault, and the real CCSD Postgres broker. The client is `melt_pg::ConnectOptions::from_config` in its default
+//! Each test starts its own: a Postgres from `melt_runtime::testpg` (the helper starts it), a SCRAM role and its
+//! database, a real CCSD core with the role's password in its vault, and the real CCSD Postgres broker. The client is `melt_pg::ConnectOptions::from_config` in its default
 //! `ccsd-broker` mode, so the test is the path an app's own integration test takes.
 //!
 //! The two defeat runs turn off one property each and see access end: without session renewal the broker's access
