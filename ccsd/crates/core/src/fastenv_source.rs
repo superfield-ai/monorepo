@@ -52,6 +52,16 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest reply line read.
 const MAX_REPLY: u64 = 1 << 20;
 
+/// Why a probe of a new token did not admit it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeFault {
+    /// fastenv did not answer: the socket refused the connection, or no reply
+    /// came within [`CALL_TIMEOUT`]. Nothing was judged.
+    Unavailable,
+    /// fastenv answered and refused the token, with its reason.
+    Refused(String),
+}
+
 /// Why fastenv did not take a presented receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresentFault {
@@ -107,19 +117,22 @@ impl FastenvSource {
     }
 
     /// Asks fastenv whether it admits `token` from this process, with one
-    /// `attest_snapshot`, without adopting it. `Err` carries fastenv's refusal
-    /// reason, or `unavailable`. fastenv binds a token to the process it was
-    /// issued to, so a token issued to another process is refused here.
-    pub fn probe(&self, token: &str) -> Result<(), String> {
+    /// `attest_snapshot`, without adopting it. fastenv binds a token to the
+    /// process it was issued to, so a token issued to another process is
+    /// [`ProbeFault::Refused`] here. A fastenv that did not answer within
+    /// [`CALL_TIMEOUT`] judged nothing: [`ProbeFault::Unavailable`].
+    pub fn probe(&self, token: &str) -> Result<(), ProbeFault> {
         match self.call_with(token, json!({"query": "attest_snapshot"})) {
-            Err(_) => Err("unavailable".into()),
+            Err(_) => Err(ProbeFault::Unavailable),
             Ok(v) if v["ok"] == json!(true) => Ok(()),
-            Ok(v) => Err(v["error"]["refusal"]["reason"]
-                .as_str()
-                .or_else(|| v["error"]["message"].as_str())
-                .or_else(|| v["error"]["kind"].as_str())
-                .unwrap_or("refused")
-                .to_owned()),
+            Ok(v) => Err(ProbeFault::Refused(
+                v["error"]["refusal"]["reason"]
+                    .as_str()
+                    .or_else(|| v["error"]["message"].as_str())
+                    .or_else(|| v["error"]["kind"].as_str())
+                    .unwrap_or("refused")
+                    .to_owned(),
+            )),
         }
     }
 

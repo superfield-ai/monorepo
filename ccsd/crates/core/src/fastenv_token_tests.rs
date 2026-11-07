@@ -346,6 +346,60 @@ fn the_same_token_under_a_new_file_identity_is_not_adopted_again() {
     );
 }
 
+/// fastenv that does not answer judges nothing, so ccsd presents the new
+/// token again on the next reread (`ccsd-fastenv-token-refresh-still-fails-one-in-three`).
+/// First the socket is gone, so the connection is refused. Then a listener
+/// that never replies holds the path, so the probe times out after
+/// `CALL_TIMEOUT`. Each leaves the current token in place and logs one line.
+/// When fastenv serves again the new token is adopted. Defeat run: judge the
+/// token before the probe answers, as before, and it is never adopted.
+#[test]
+fn a_token_fastenv_did_not_answer_for_is_presented_again_and_adopted() {
+    let r = rig("unanswered");
+    let mut f = r.file();
+    let first = r.issue(std::process::id(), &WATCHER_OPS);
+    r.write(first.token.expose());
+    assert!(matches!(r.tick(&mut f), Reread::Adopted { .. }));
+
+    let next = r.issue(std::process::id(), &WATCHER_OPS);
+    r.write(next.token.expose());
+    let away = r.sock.with_extension("away");
+    std::fs::rename(&r.sock, &away).unwrap();
+    // The socket refuses the connection.
+    assert_eq!(r.tick(&mut f), Reread::Unanswered);
+    assert_eq!(r.tick(&mut f), Reread::Unanswered);
+    // A listener that never replies: the probe times out.
+    let silent = std::os::unix::net::UnixListener::bind(&r.sock).unwrap();
+    let began = std::time::Instant::now();
+    assert_eq!(r.tick(&mut f), Reread::Unanswered);
+    assert!(
+        began.elapsed() >= crate::fastenv_source::CALL_TIMEOUT,
+        "the probe returned in {:?}, before the call timeout",
+        began.elapsed()
+    );
+    assert_eq!(f.current_exp_ms(), Some(first.expires_ms));
+    drop(silent);
+    std::fs::remove_file(&r.sock).unwrap();
+    std::fs::rename(&away, &r.sock).unwrap();
+
+    assert_eq!(
+        r.tick(&mut f),
+        Reread::Adopted {
+            exp_ms: next.expires_ms
+        }
+    );
+    assert!(r.reads(), "the new token reads fastenv");
+    assert_eq!(r.tick(&mut f), Reread::Unchanged);
+    let log = r.lines.lock().unwrap().join("\n");
+    assert_eq!(log.matches("fastenv did not answer").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("adopted the new watcher token").count(),
+        2,
+        "{log}"
+    );
+    assert!(!log.contains("refused"), "{log}");
+}
+
 #[test]
 fn a_token_issued_to_another_process_is_refused_and_the_current_one_kept() {
     let r = rig("other");
