@@ -80,8 +80,8 @@ test-plaintext-upstream = []
 # default build has it.
 test-defeat-db-broker-uid = []
 # Test-only. Adds `runtime::Config::defeat_operator_admin`, which lets any peer
-# bind a session for another UID, for the defeat run of the operator command
-# test (`tests/operator_cli.rs`). Only this crate's own dev-dependency turns it
+# bind a session for another UID or import a vault secret, for the defeat runs
+# of the operator command test (`tests/operator_cli.rs`). Only this crate's own dev-dependency turns it
 # on. No binary and no default build has it.
 test-defeat-operator-admin = []
 
