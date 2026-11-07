@@ -1579,3 +1579,268 @@ fn defeat_run_an_end_call_on_the_async_worker_delays_a_new_connection() {
         "the defeat run did not stall the runtime: {waited:?}"
     );
 }
+
+// ---- a connection held past the session window, alone and under load -------
+
+/// How long each held connection is held, polled every [`POLL`].
+const HELD: Duration = Duration::from_secs(150);
+const POLL: Duration = Duration::from_secs(5);
+/// The slow disk of the loaded runs: every journal append waits this long.
+const SLOW_APPEND_MS: u64 = 1_000;
+/// Clients that connect, ask and disconnect in a loop in the loaded runs.
+const LOAD_CLIENTS: usize = 6;
+
+/// What one held-connection run saw.
+struct Held {
+    /// When the held connection first failed a poll, if it did.
+    dropped_at: Option<Duration>,
+    /// Connections the load clients completed.
+    load_done: u64,
+    /// Whether the broker closed the held connection within three windows of
+    /// a revoke. `None` when it had dropped before the revoke.
+    closed_after_revoke: Option<bool>,
+    /// Reauthorizations core refused as `StaleLiveness` before the revoke.
+    stale_reauths: usize,
+}
+
+/// The production path end to end: core on the system clock behind the real
+/// daemon socket on a 2-worker runtime, the broker on a runtime of its own
+/// asking core over the wire ([`WireCore`]), and the session renewed from a
+/// thread 21 s after each renewal, as `melt_test::ccsd` does. One workload
+/// connection is held for [`HELD`] and polled every [`POLL`] while
+/// `load` clients connect in a loop on a disk whose appends take
+/// `append_delay_ms`. Then the session is revoked. `defeat` turns off the
+/// keep-alive priority, so reauthorizations queue behind new connections
+/// again and the daemon runs broker calls on its async workers.
+fn hold_a_connection(load: usize, append_delay_ms: u64, defeat: bool) -> Held {
+    use crate::daemon::{Config as DaemonConfig, Daemon};
+    let e = env();
+    let destination = upstream().to_string();
+    *e.dest.borrow_mut() = destination.clone();
+    let mut cfg = e.cfg();
+    cfg.clock = crate::runtime::system_clock();
+    // The daemon takes the broker from the kernel peer UID: this process.
+    cfg.brokers = [(me(), PROVIDER.to_string())].into_iter().collect();
+    cfg.defeat_keep_alive_priority = defeat;
+    let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+    let mut r = rule(
+        "app-db",
+        RuleKind::Allow,
+        "/app/**",
+        Constraints {
+            max_local_lifetime_secs: Some(60),
+            scopes: Some(set(&["connect"])),
+            destinations: Some(set(&[&destination])),
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+            ..Default::default()
+        },
+    );
+    r.selectors.uids = BTreeSet::from([me()]);
+    rt.apply_policy(ADMIN, &policy(vec![r]).encode()).unwrap();
+    rt.init_vault(ADMIN).unwrap();
+    rt.import_secret(
+        ADMIN,
+        me(),
+        PATH,
+        1,
+        PROVIDER,
+        Zeroizing::new(pg().password.as_bytes().to_vec()),
+    )
+    .unwrap();
+    let wall = || crate::runtime::system_clock()();
+    let incarnation = [101; 16];
+    let ids = SessionIds {
+        service_id: [1; 16],
+        incarnation_id: incarnation,
+        nonce: [51; 16],
+        digest: [8; 32],
+        job_deadline: None,
+    };
+    let mut req = crate::policy::tests::request();
+    req.uid = me();
+    req.path = PATH.into();
+    req.assurance = 0;
+    req.scopes = set(&["connect"]);
+    req.destination = Some(destination.clone());
+    req.upstream_lifetime_secs = None;
+    req.local_lifetime_secs = 60;
+    let session = rt.prepare_session(me(), ids, req).unwrap();
+    rt.bind_session(
+        me(),
+        session,
+        Evidence {
+            incarnation_id: incarnation,
+            nonce: [51; 16],
+            service_id: [1; 16],
+            digest: [8; 32],
+            observed_at: wall(),
+        },
+    )
+    .unwrap();
+
+    let socket = e.sock_dir.path().join("core.sock");
+    let daemon_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let _g = daemon_rt.enter();
+        let daemon = Daemon::bind(DaemonConfig {
+            socket_path: socket.clone(),
+            allowed_uids: BTreeSet::from([me()]),
+            frame_deadline: Duration::from_secs(5),
+        })
+        .unwrap()
+        .with_runtime(Arc::clone(&rt))
+        .with_log_sink(Arc::new(|_| {}));
+        daemon_rt.spawn(daemon.run());
+    }
+    let endpoint = tempfile::tempdir().unwrap();
+    let broker_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let endpoint_socket = {
+        let _g = broker_rt.enter();
+        let mut bc = e.broker_cfg();
+        bc.socket_dir = endpoint.path().to_path_buf();
+        let broker = PgBroker::bind(
+            bc,
+            Arc::new(WireCore {
+                socket,
+                session_id: session,
+                incarnation_id: incarnation,
+                timeout: Duration::from_secs(10),
+            }),
+        )
+        .unwrap();
+        let s = broker.socket_path();
+        broker_rt.spawn(broker.run());
+        s
+    };
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renewer = {
+        let (rt, stop) = (Arc::clone(&rt), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let (mut last, mut tried) = (Instant::now(), Instant::now());
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                if last.elapsed() < Duration::from_secs(21)
+                    || tried.elapsed() < Duration::from_secs(1)
+                {
+                    continue;
+                }
+                tried = Instant::now();
+                let seen = crate::runtime::Presence {
+                    incarnation_id: incarnation,
+                    service_id: [1; 16],
+                    digest: [8; 32],
+                    observed_at: wall(),
+                };
+                if rt.renew_session(me(), session, seen).is_ok() {
+                    last = Instant::now();
+                }
+            }
+        })
+    };
+
+    let mut held = Client::connect(&endpoint_socket, &startup_params(&[])).unwrap();
+    assert_eq!(held.query("select current_user").unwrap(), vec![ROLE]);
+    rt.journal_append_delay()
+        .store(append_delay_ms, Ordering::SeqCst);
+    let load_done = Arc::new(AtomicU64::new(0));
+    let clients: Vec<_> = (0..load)
+        .map(|_| {
+            let (stop, done, s) = (
+                Arc::clone(&stop),
+                Arc::clone(&load_done),
+                endpoint_socket.clone(),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if connect_and_ask(&s).is_ok() {
+                        done.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let begun = Instant::now();
+    let mut dropped_at = None;
+    while begun.elapsed() < HELD {
+        std::thread::sleep(POLL);
+        if held.query("select 1").is_err() {
+            dropped_at = Some(begun.elapsed());
+            break;
+        }
+    }
+    let stale = crate::runtime::refusal_code(&crate::runtime::Refusal::StaleLiveness);
+    let stale_reauths = e
+        .audit()
+        .iter()
+        .filter(|a| a.action == AuditAction::ProxyReauth as u8 && a.outcome == stale)
+        .count();
+    let closed_after_revoke = if dropped_at.is_none() {
+        rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+        Some(held.closed_within(Duration::from_secs(STREAM_REAUTH_SECS * 3)))
+    } else {
+        None
+    };
+
+    stop.store(true, Ordering::SeqCst);
+    rt.journal_append_delay().store(0, Ordering::SeqCst);
+    for c in clients {
+        c.join().unwrap();
+    }
+    renewer.join().unwrap();
+    drop(broker_rt);
+    drop(daemon_rt);
+    Held {
+        dropped_at,
+        load_done: load_done.load(Ordering::SeqCst),
+        closed_after_revoke,
+        stale_reauths,
+    }
+}
+
+#[test]
+fn a_connection_held_past_the_session_window_alone_keeps_working_and_closes_on_revoke() {
+    let h = hold_a_connection(0, 0, false);
+    assert_eq!(h.dropped_at, None, "the held connection dropped");
+    assert_eq!(
+        h.closed_after_revoke,
+        Some(true),
+        "the held connection outlived the revoke"
+    );
+}
+
+#[test]
+fn a_connection_held_while_others_connect_on_a_slow_disk_keeps_working_and_closes_on_revoke() {
+    let h = hold_a_connection(LOAD_CLIENTS, SLOW_APPEND_MS, false);
+    assert_eq!(h.dropped_at, None, "the held connection dropped under load");
+    assert_eq!(h.stale_reauths, 0, "a reauthorization was decided late");
+    assert!(h.load_done > 0, "no load client connected");
+    assert_eq!(
+        h.closed_after_revoke,
+        Some(true),
+        "the held connection outlived the revoke"
+    );
+}
+
+/// Defeat run: with reauthorizations queued behind new connections and broker
+/// calls on the daemon's async workers, the same load cuts the held
+/// connection. Core refuses the late reauthorization as `StaleLiveness`, or
+/// the broker's call times out first (refusal 0); both were seen by hand on
+/// 7 November 2026, so only the drop is asserted.
+#[test]
+fn defeat_run_without_keep_alive_priority_a_held_connection_drops_under_load() {
+    let h = hold_a_connection(LOAD_CLIENTS, SLOW_APPEND_MS, true);
+    assert!(
+        h.dropped_at.is_some(),
+        "the held connection survived the defeat run"
+    );
+}

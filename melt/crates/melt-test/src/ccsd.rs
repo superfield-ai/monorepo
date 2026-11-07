@@ -13,6 +13,10 @@
 //! Each broker runs on a runtime of its own, never on the one core's daemon answers on, as `ccsd-pg-broker` is its own
 //! process in production (the lesson of main 810564b9). Each session is renewed from a thread, as the daemon's fastenv
 //! watcher renews a bound session in production, so a test longer than the 60-second session window keeps access.
+//! A connection held open keeps working for as long as the session is renewed: the broker has no per-connection
+//! lifetime. It reauthorizes each open connection every 2.5 seconds, and core decides those reauthorizations ahead of
+//! new connections, so other clients connecting on a slow disk no longer cut it (ccsd ADR 0013 step 5, feature
+//! `ccsd-broker-long-held-connection-drops`).
 //!
 //! [`TestCcsd`] is the lower level that `melt-cli`'s tests, `melt init-host`'s tests and Platform's deploy harness
 //! build on (`melt/crates/melt-cli/tests/support_ccsd` re-exports this module).
