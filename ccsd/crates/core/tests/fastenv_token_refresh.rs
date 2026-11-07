@@ -26,6 +26,11 @@
 //! - `the_shipped_ccsd_renews_from_a_separate_fastenv_across_token_refreshes_and_loses_access_after_revoke`
 //! - `defeat_run_without_the_reread_access_ends_when_the_start_token_ends`
 //! - `defeat_run_a_token_issued_to_another_process_is_refused_and_access_ends`
+//! - `a_token_presented_while_fastenv_does_not_answer_is_adopted_once_it_does`
+//!
+//! FIXTURE, for the last: the fastenv process can be told to take
+//! connections to its version 1 socket and answer none ([`Fastenv::stall`]),
+//! as a host too busy to reply within ccsd's call timeout does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -121,12 +126,39 @@ fn private_write(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
+fn wait_for(what: &str, secs: u64, done: impl FnMut() -> bool) {
+    wait_for_or(what, secs, done, String::new);
+}
+
+/// [`wait_for`], whose failure also prints `context()`.
+fn wait_for_or(
+    what: &str,
+    secs: u64,
+    mut done: impl FnMut() -> bool,
+    context: impl Fn() -> String,
+) {
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(secs);
     while !done() {
-        assert!(Instant::now() < deadline, "{what}: not within {secs} s");
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not within {secs} s at {} ms\n{}",
+            now_ms(),
+            context()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
+    eprintln!(
+        "WAIT {what}: {} ms of {secs} s",
+        began.elapsed().as_millis()
+    );
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 // ---- Postgres -----------------------------------------------------------------
@@ -283,8 +315,22 @@ fn fastenv_token_refresh_fastenv_helper() {
     let v1 = dir.join("fastenv.sock");
     let listener = fastenv::service::bind(&v1).unwrap();
     let serving = Arc::clone(&server);
+    // `Server::serve`, except that while `<dir>/stall` exists a connection is
+    // taken and not answered: fastenv on a host too busy to reply (FIXTURE,
+    // [`Fastenv::stall`]).
+    let stall = dir.join("stall");
     std::thread::spawn(move || {
-        let _ = serving.serve(listener);
+        fastenv::socket_grant::enable_passcred(&listener).unwrap();
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let (me, stall) = (Arc::clone(&serving), stall.clone());
+            std::thread::spawn(move || {
+                while stall.exists() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = me.serve_connection(stream);
+            });
+        }
     });
     // Where `wire_serve::operator_socket` puts it for a `state_dir` of `<dir>/op`.
     let operator = dir.join("op").join("operator").join("operator.sock");
@@ -450,6 +496,17 @@ impl Fastenv {
         assert_eq!(r["ok"], json!(true), "activate: {r}");
     }
 
+    /// While `on`, fastenv takes each connection to its version 1 socket and
+    /// answers nothing until it is off again. The operator socket still serves.
+    fn stall(&self, on: bool) {
+        let flag = self.dir.path().join("stall");
+        if on {
+            std::fs::write(&flag, "").unwrap();
+        } else {
+            std::fs::remove_file(&flag).unwrap();
+        }
+    }
+
     /// The operator: `fastenv issue-watcher-token --pid PID --out FILE`.
     fn issue(&self, pid: u32, ttl_secs: u64, out: &Path) -> u64 {
         let t = watcher_token::request(
@@ -472,6 +529,8 @@ impl Fastenv {
 struct Refresher {
     stop: Arc<AtomicBool>,
     issued: Arc<AtomicU32>,
+    /// One line per issue: when it was asked for, issued and written, in ms.
+    events: Arc<Mutex<Vec<String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -481,10 +540,13 @@ impl Refresher {
         let issued = Arc::new(AtomicU32::new(0));
         let operator = fe.operator.clone();
         let (flag, count) = (Arc::clone(&stop), Arc::clone(&issued));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = Arc::clone(&events);
         let handle = std::thread::spawn(move || {
             let mut next = Instant::now() + every;
             while !flag.load(Ordering::SeqCst) {
                 if Instant::now() >= next {
+                    let asked = now_ms();
                     let t = watcher_token::request(
                         &operator,
                         &IssueRequest {
@@ -495,8 +557,13 @@ impl Refresher {
                         },
                     )
                     .expect("the operator socket issued");
+                    let got = now_ms();
                     watcher_token::write_token_file(&out, &t.token).unwrap();
-                    count.fetch_add(1, Ordering::SeqCst);
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    ev.lock().unwrap().push(format!(
+                        "{} refresher: token {n} asked {asked} issued {got} written",
+                        now_ms()
+                    ));
                     next += every;
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -505,6 +572,7 @@ impl Refresher {
         Refresher {
             stop,
             issued,
+            events,
             handle: Some(handle),
         }
     }
@@ -517,7 +585,11 @@ impl Refresher {
     /// read after the thread ends, so an issue in flight is counted: one
     /// takes up to seconds, and reading before the join missed it
     /// (`ccsd-fastenv-token-refresh-fails-on-main`).
-    fn finish(mut self) -> u32 {
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn finish(&mut self) -> u32 {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             h.join().expect("the refresher thread");
@@ -542,6 +614,8 @@ struct Ccsd {
     child: Child,
     socket: PathBuf,
     stderr: Arc<Mutex<String>>,
+    /// Each stderr line with the wall clock in ms when the test read it.
+    stamped: Arc<Mutex<Vec<String>>>,
     token_file: PathBuf,
     endpoint: PathBuf,
 }
@@ -623,9 +697,15 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
     let stderr = Arc::new(Mutex::new(String::new()));
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let sink = Arc::clone(&stderr);
+    let stamped = Arc::new(Mutex::new(Vec::new()));
+    let stamps = Arc::clone(&stamped);
     std::thread::spawn(move || {
         let mut line = String::new();
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            stamps
+                .lock()
+                .unwrap()
+                .push(format!("{} ccsd: {}", now_ms(), line.trim_end()));
             sink.lock().unwrap().push_str(&line);
             line.clear();
         }
@@ -638,6 +718,7 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
         child,
         socket,
         stderr,
+        stamped,
         token_file,
         endpoint,
     };
@@ -708,6 +789,10 @@ impl Ccsd {
 
     fn stderr(&self) -> String {
         self.stderr.lock().unwrap().clone()
+    }
+
+    fn stamped(&self) -> Vec<String> {
+        self.stamped.lock().unwrap().clone()
     }
 
     fn adopted(&self) -> usize {
@@ -818,7 +903,12 @@ fn bind(fe: &Fastenv, c: &Ccsd, service: &str, base: u64, inc: String) -> ([u8; 
 /// and ccsd adopts it. Returns when the token ends, in seconds.
 fn first_token(fe: &Fastenv, c: &Ccsd, ttl: u64) -> u64 {
     let exp = fe.issue(c.pid(), ttl, &c.token_file);
-    wait_for("ccsd adopts its first token", 15, || c.adopted() == 1);
+    wait_for_or(
+        "ccsd adopts its first token",
+        15,
+        || c.adopted() == 1,
+        || c.stamped().join("\n"),
+    );
     exp
 }
 
@@ -954,7 +1044,7 @@ fn the_shipped_ccsd_renews_from_a_separate_fastenv_across_token_refreshes_and_lo
     first_token(&fe, &c, REFRESH_TTL_SECS);
     // The operator issues the next token before each one ends, to ccsd's pid,
     // into the file ccsd reads.
-    let refresher = Refresher::start(
+    let mut refresher = Refresher::start(
         &fe,
         c.pid(),
         REFRESH_TTL_SECS,
@@ -996,9 +1086,29 @@ fn the_shipped_ccsd_renews_from_a_separate_fastenv_across_token_refreshes_and_lo
         u64::from(issued) * REFRESH_EVERY.as_secs() >= HOLD.as_secs() - REFRESH_EVERY.as_secs(),
         "the operator issued {issued} tokens"
     );
-    wait_for("ccsd adopts the last token", 5, || {
-        c.adopted() == 1 + issued as usize
-    });
+    let finished = now_ms();
+    wait_for_or(
+        "ccsd adopts the last token",
+        5,
+        || c.adopted() == 1 + issued as usize,
+        || {
+            let mut t = refresher.events();
+            t.extend(c.stamped());
+            t.sort();
+            format!(
+                "finished {finished}, issued {issued}, adopted {}\n{}",
+                c.adopted(),
+                t.join("\n")
+            )
+        },
+    );
+    {
+        let mut t = refresher.events();
+        t.extend(c.stamped());
+        t.sort();
+        eprintln!("TIMELINE finished {finished}\n{}", t.join("\n"));
+    }
+    drop(refresher);
     let err = c.stderr();
     assert!(!err.contains("refused the new watcher token"), "{err}");
     assert!(!err.contains("the watcher token ended"), "{err}");
@@ -1095,9 +1205,12 @@ fn defeat_run_a_token_issued_to_another_process_is_refused_and_access_ends() {
         .unwrap();
     let swapped_at = now();
     fe.issue(other.id(), 600, &c.token_file);
-    wait_for("ccsd refuses the other process's token", 15, || {
-        c.stderr().contains("refused the new watcher token")
-    });
+    wait_for_or(
+        "ccsd refuses the other process's token",
+        15,
+        || c.stderr().contains("refused the new watcher token"),
+        || c.stamped().join("\n"),
+    );
     let err = c.stderr();
     assert!(
         err.contains("fastenv refused it") && err.contains("issued to another process"),
@@ -1119,6 +1232,56 @@ fn defeat_run_a_token_issued_to_another_process_is_refused_and_access_ends() {
     assert_eq!(c.adopted(), 1, "{}", c.stderr());
     let _ = other.kill();
     let _ = other.wait();
+    fe.stop(SERVICE, 30, &inc);
+    c.stop();
+}
+
+/// The operator writes a new token while fastenv does not answer ccsd's
+/// probe within its call timeout, as on a host too busy to reply
+/// (`ccsd-fastenv-token-refresh-still-fails-one-in-three`). fastenv judged
+/// nothing, so ccsd keeps its token, says so once, and presents the new one
+/// again until fastenv answers: then it is adopted, never refused. Before the
+/// fix ccsd judged the token on the timeout, refused it as `unavailable` and
+/// never presented it again, so the long test's count of adopted tokens fell
+/// one short. Defeat run: judge an unanswered token, and this test fails at
+/// "ccsd adopts the token fastenv did not answer for".
+#[test]
+fn a_token_presented_while_fastenv_does_not_answer_is_adopted_once_it_does() {
+    let fe = fastenv("stall");
+    let c = ccsd("stall", &fe);
+    first_token(&fe, &c, 600);
+    let (_, _, inc) = deploy(&fe, &c, SERVICE, 10);
+    let mut held = connect_when_served(&c.endpoint);
+    held.query("select 1").unwrap();
+
+    fe.stall(true);
+    fe.issue(c.pid(), 600, &c.token_file);
+    // ccsd presents the new token, and the probe times out.
+    wait_for_or(
+        "ccsd's probe of the new token times out",
+        30,
+        || {
+            let err = c.stderr();
+            err.contains("fastenv did not answer") || err.contains("refused the new watcher token")
+        },
+        || c.stamped().join("\n"),
+    );
+    // Long enough for a second probe to go unanswered too.
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(c.adopted(), 1, "{}", c.stderr());
+    fe.stall(false);
+    wait_for_or(
+        "ccsd adopts the token fastenv did not answer for",
+        15,
+        || c.adopted() == 2,
+        || c.stamped().join("\n"),
+    );
+    let err = c.stderr();
+    assert!(!err.contains("refused the new watcher token"), "{err}");
+    assert_eq!(err.matches("fastenv did not answer").count(), 1, "{err}");
+    // Access went on: a new connection opens and the held one works.
+    fresh_query(&c.endpoint).unwrap_or_else(|e| panic!("{e}\n{}", c.stderr()));
+    held.query("select 1").unwrap();
     fe.stop(SERVICE, 30, &inc);
     c.stop();
 }

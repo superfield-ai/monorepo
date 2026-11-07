@@ -34,6 +34,14 @@
 //!   file, so a reread can see the old file with a new identity. ccsd keeps
 //!   the SHA-256 digest of the last token it judged and treats the same token
 //!   text as unchanged: it is never presented, adopted or logged twice.
+//! * **A token fastenv did not answer for is not judged.** When the socket
+//!   refuses the connection or no reply comes within
+//!   [`crate::fastenv_source::CALL_TIMEOUT`], fastenv neither admitted nor
+//!   refused the token. ccsd keeps its current one, logs that once, and
+//!   presents the new token again on the next reread until fastenv answers.
+//!   A token judged once on a busy host's timeout was lost for good, and
+//!   renewal stopped when the current one ended
+//!   (`ccsd-fastenv-token-refresh-still-fails-one-in-three`).
 //! * **An expired token is never adopted,** and the moment the current one
 //!   ends is logged once: the watcher then reads nothing, renews nothing, and
 //!   every session lapses at its own deadline.
@@ -46,7 +54,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::binding::LifecycleSource;
-use crate::fastenv_source::FastenvSource;
+use crate::fastenv_source::{FastenvSource, ProbeFault};
 
 /// The operations a watcher token may grant. fastenv's
 /// `socket_grant::WATCHER_OPS`.
@@ -197,6 +205,9 @@ pub enum Reread {
     Adopted { exp_ms: u64 },
     /// The new token was refused, with why. The current token is kept.
     Refused(String),
+    /// fastenv did not answer, so the new token was not judged. The current
+    /// token is kept, and the new one is presented again on the next reread.
+    Unanswered,
 }
 
 /// `token_file`, reread after start. One per enrolled watcher.
@@ -209,6 +220,11 @@ pub struct TokenFile {
     /// The SHA-256 digest of the last token text judged, adopted or refused.
     /// The same token is never judged again, whatever the file's identity.
     judged: Option<[u8; 32]>,
+    /// The digest of the token fastenv last left unanswered, and whether that
+    /// is new since the last reread: one line per token, however many rereads
+    /// fastenv leaves unanswered.
+    unanswered: Option<[u8; 32]>,
+    unanswered_new: bool,
     /// When the token the source presents ends, if ccsd could read it.
     current_exp_ms: Option<u64>,
     expiry_logged: bool,
@@ -232,6 +248,8 @@ impl TokenFile {
             pinned_peer,
             seen: seen.map(FileId::of),
             judged: judged.map(digest),
+            unanswered: None,
+            unanswered_new: false,
             current_exp_ms,
             expiry_logged: false,
         }
@@ -250,6 +268,15 @@ impl TokenFile {
         let shown = self.path.display();
         match &r {
             Reread::Unchanged => {}
+            Reread::Unanswered => {
+                if self.unanswered_new {
+                    log(&format!(
+                        "--fastenv: fastenv did not answer for the new watcher token in \
+                         token_file {shown}; the current token is kept and the new one is \
+                         presented again"
+                    ));
+                }
+            }
             Reread::Adopted { exp_ms } => {
                 self.current_exp_ms = Some(*exp_ms);
                 self.expiry_logged = false;
@@ -286,7 +313,8 @@ impl TokenFile {
         if self.seen == Some(id) {
             return Reread::Unchanged;
         }
-        // Each version of the file is judged once.
+        // Each version of the file is read once, unless fastenv left its
+        // token unanswered.
         self.seen = Some(id);
         let text =
             match crate::fastenv_watch::private_file("token_file", &self.path, self.max_bytes) {
@@ -302,7 +330,21 @@ impl TokenFile {
         if self.judged == Some(d) {
             return Reread::Unchanged;
         }
-        self.judged = Some(d);
+        let r = self.judge(token, source, now_ms);
+        if r == Reread::Unanswered {
+            // Not judged: read the file again next tick, whatever its identity.
+            self.seen = None;
+            self.unanswered_new = self.unanswered != Some(d);
+            self.unanswered = Some(d);
+        } else {
+            self.judged = Some(d);
+            self.unanswered = None;
+        }
+        r
+    }
+
+    /// Judges one new token: its claims, its end, the peer pin, then fastenv.
+    fn judge(&self, token: &str, source: &FastenvSource, now_ms: u64) -> Reread {
         let claims = match read_claims(token) {
             Ok(c) => c,
             Err(e) => return Reread::Refused(e.to_string()),
@@ -310,11 +352,16 @@ impl TokenFile {
         if claims.exp_ms <= now_ms {
             return Reread::Refused("it has already ended".into());
         }
-        if source.peer() != self.pinned_peer {
-            return Reread::Refused(format!(
-                "the socket is no longer served by the pinned {}",
-                self.pinned_peer
-            ));
+        match source.peer() {
+            // No peer could be read: the socket did not take the connection.
+            p if p.is_empty() => return Reread::Unanswered,
+            p if p != self.pinned_peer => {
+                return Reread::Refused(format!(
+                    "the socket is no longer served by the pinned {}",
+                    self.pinned_peer
+                ))
+            }
+            _ => {}
         }
         match source.probe(token) {
             Ok(()) => {
@@ -323,7 +370,8 @@ impl TokenFile {
                     exp_ms: claims.exp_ms,
                 }
             }
-            Err(why) => Reread::Refused(format!(
+            Err(ProbeFault::Unavailable) => Reread::Unanswered,
+            Err(ProbeFault::Refused(why)) => Reread::Refused(format!(
                 "fastenv refused it ({why}): it was issued to another process, or revoked"
             )),
         }
