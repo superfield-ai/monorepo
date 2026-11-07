@@ -760,12 +760,17 @@ impl Ccsd {
     }
 }
 
-/// Prepares `service` in fastenv over the wire, reads its prepared record
-/// over the wire, prepares and binds the session through ccsd's watcher
-/// (wire type 67) and activates with the receipt. Returns the session, when
-/// it was bound and the incarnation.
+/// Prepares `service` in fastenv over the wire, then [`bind`]s it. Returns
+/// the session, when it was bound and the incarnation.
 fn deploy(fe: &Fastenv, c: &Ccsd, service: &str, base: u64) -> ([u8; 16], u64, String) {
     let inc = fe.prepare(service, base);
+    bind(fe, c, service, base, inc)
+}
+
+/// Reads the prepared record of `inc` over the wire, prepares and binds the
+/// session through ccsd's watcher (wire type 67) and activates with the
+/// receipt. Returns the session, when it was bound and the incarnation.
+fn bind(fe: &Fastenv, c: &Ccsd, service: &str, base: u64, inc: String) -> ([u8; 16], u64, String) {
     let inc_id: [u8; 16] = ::hex::decode(inc.replace('-', ""))
         .unwrap()
         .try_into()
@@ -1032,10 +1037,14 @@ fn defeat_run_without_the_reread_access_ends_when_the_start_token_ends() {
     let fe = fastenv("noreread");
     let c = ccsd("noreread", &fe);
     let ttl = 30;
+    // The job is forked and held at the barrier before the short token is
+    // issued: that needs no token of ccsd's, and on a busy host it outlasted
+    // the token, so the bind found none (`ccsd-fastenv-token-refresh-fails-on-main`).
+    let prepared = fe.prepare(SERVICE, 10);
     let token_end = first_token(&fe, &c, ttl);
     let elsewhere = c.token_file.with_extension("unread");
     let refresher = Refresher::start(&fe, c.pid(), ttl, Duration::from_secs(10), elsewhere);
-    let (_, bound_at, inc) = deploy(&fe, &c, SERVICE, 10);
+    let (_, bound_at, inc) = bind(&fe, &c, SERVICE, 10, prepared);
     let mut held = connect_when_served(&c.endpoint);
     held.query("select 1").unwrap();
 
