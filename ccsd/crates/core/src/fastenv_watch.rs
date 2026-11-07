@@ -290,6 +290,7 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
         MAX_TOKEN_BYTES,
         pinned_peer.clone(),
         token_meta.as_ref(),
+        Some(token),
         start_token.as_ref().map(|(_, exp)| *exp),
     );
     let enrollment = Enrollment {

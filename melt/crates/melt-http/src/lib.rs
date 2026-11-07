@@ -39,7 +39,9 @@ pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 pub use cookie::{clear_session_cookie, set_session_cookie};
 pub use cookie::{cookie_roles, parse_cookies, SetCookie};
 #[cfg(feature = "auth")]
-pub use middleware::{bearer_auth, rate_limit, session_auth, session_logout};
+pub use middleware::{
+    bearer_auth, rate_limit, session_auth, session_auth_with, session_logout, SessionAuthOptions,
+};
 pub use middleware::{Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,

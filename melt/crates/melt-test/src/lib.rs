@@ -8,7 +8,8 @@
 //! `webauthn` is a software passkey authenticator. It is not a double: it signs with a real key, and the server
 //! under test verifies it with the production verifier. Apps use it to test their passkey routes over HTTP.
 //!
-//! `password` holds the helpers for the password path (`melt_auth::password`): random passwords, request bodies, and a
+//! `password` holds the helpers for the password path (`melt_auth::password`): random passwords, request bodies, a rotated
+//! test administrator stored without CCSD (feature `password-admin`, tests only), and a
 //! scan that fails a test when a password's plaintext, hex, or base64 form is in a store, a log, or an error.
 //!
 //! `model` is a model-service double: a local melt-http server that speaks the Messages and Message Batches wire,
