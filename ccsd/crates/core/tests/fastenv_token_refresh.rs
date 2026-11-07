@@ -512,6 +512,18 @@ impl Refresher {
     fn issued(&self) -> u32 {
         self.issued.load(Ordering::SeqCst)
     }
+
+    /// Stops issuing and returns how many tokens were written. The count is
+    /// read after the thread ends, so an issue in flight is counted: one
+    /// takes up to seconds, and reading before the join missed it
+    /// (`ccsd-fastenv-token-refresh-fails-on-main`).
+    fn finish(mut self) -> u32 {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            h.join().expect("the refresher thread");
+        }
+        self.issued()
+    }
 }
 
 impl Drop for Refresher {
@@ -973,8 +985,7 @@ fn the_shipped_ccsd_renews_from_a_separate_fastenv_across_token_refreshes_and_lo
         std::thread::sleep(Duration::from_secs(5));
     }
     assert!(opened >= 12, "opened {opened} new connections");
-    let issued = refresher.issued();
-    drop(refresher);
+    let issued = refresher.finish();
     // Well past one token's life: every token the operator issued was adopted.
     assert!(
         u64::from(issued) * REFRESH_EVERY.as_secs() >= HOLD.as_secs() - REFRESH_EVERY.as_secs(),
