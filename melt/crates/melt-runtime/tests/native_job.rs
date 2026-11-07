@@ -6,8 +6,9 @@
 //! container, no fastenv server and no protected profile ran. Image tree and volume data are not mounted into a
 //! job by the native server yet, so the fixture refuses a source volume the way the server does.
 //!
-//! Defeat runs: `defeat_run_a_skipped_stop_leaves_the_child_running` and
-//! `defeat_run_a_weakened_profile_is_visible_in_the_provider_spec`.
+//! Defeat runs: `defeat_run_a_skipped_stop_leaves_the_child_running`,
+//! `defeat_run_a_weakened_profile_is_visible_in_the_provider_spec` and
+//! `defeat_run_a_writable_broker_mount_reaches_the_provider`.
 
 use melt_runtime::native_job::*;
 use melt_runtime::native_job_fixture::{serve, serve_controlled, FixtureProvider, Receipts};
@@ -35,6 +36,7 @@ fn job(id: &str) -> JobSpec {
         wall_clock_secs: 30,
         source_mount: None,
         output_mount: None,
+        broker_mount: None,
     }
 }
 
@@ -220,6 +222,86 @@ fn a_source_volume_is_read_and_an_output_volume_is_written() {
         Err(JobError::Unsupported { field, .. }) if field == "volumes"
     ));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A broker volume (ccsd ADR 0013, step 12) is sent read-only beside the writable output volume, and a broker mount
+/// that names the output or source volume, or shares its path, is refused by name before any side effect.
+#[test]
+fn a_broker_mount_is_read_only_and_never_the_output_volume() {
+    let d = Dbl::new();
+    let mut spec = job("brk-1");
+    spec.output_mount = Some(SourceMount {
+        volume: "snaps".into(),
+        path: "/run/snapshot".into(),
+    });
+    spec.broker_mount = Some(SourceMount {
+        volume: "pg-brokers".into(),
+        path: "/run/pg-brokers".into(),
+    });
+    jobs(&d).start(&spec).unwrap();
+    let wire = d.spec_json("brk-1").unwrap();
+    let vols = wire["volumes"].as_array().unwrap();
+    assert_eq!(vols.len(), 2, "{wire}");
+    assert_eq!(vols[0]["name"], "snaps");
+    assert_eq!(vols[0]["read_only"], false);
+    assert_eq!(vols[1]["name"], "pg-brokers");
+    assert_eq!(vols[1]["path"], "/run/pg-brokers");
+    assert_eq!(
+        vols[1]["read_only"], true,
+        "a broker socket is never mounted writable"
+    );
+
+    let d = Dbl::new();
+    for (volume, path, why) in [
+        ("snaps", "/run/pg-brokers", "is the output volume"),
+        ("pg-brokers", "/run/snapshot/", "is the output mount's path"),
+    ] {
+        let mut bad = spec.clone();
+        bad.id = "brk-2".into();
+        bad.broker_mount = Some(SourceMount {
+            volume: volume.into(),
+            path: path.into(),
+        });
+        match jobs(&d).start(&bad) {
+            Err(JobError::Unsupported { field, reason, .. }) => {
+                assert_eq!(field, "broker_mount");
+                assert!(reason.contains(why), "{reason}");
+            }
+            other => panic!("a writable broker mount was not refused: {other:?}"),
+        }
+    }
+    let mut bad = spec.clone();
+    bad.id = "brk-3".into();
+    bad.output_mount = None;
+    bad.source_mount = Some(SourceMount {
+        volume: "pg-brokers".into(),
+        path: "/src".into(),
+    });
+    assert!(matches!(
+        jobs(&d).start(&bad),
+        Err(JobError::Unsupported { field, .. }) if field == "broker_mount"
+    ));
+    assert!(d.effects().is_empty(), "a refusal changes nothing");
+}
+
+/// The defeat run: a host that mounts the broker volume writable and skips the broker mount's refusals. The
+/// broker volume then reaches the provider writable, and the assertion of the test above fails on it.
+#[test]
+fn defeat_run_a_writable_broker_mount_reaches_the_provider() {
+    let d = Dbl::new();
+    let j = jobs(&d);
+    j.set_defeat(JobDefeat::WritableBrokerMount);
+    let mut spec = job("brk-9");
+    spec.broker_mount = Some(SourceMount {
+        volume: "pg-brokers".into(),
+        path: "/run/pg-brokers".into(),
+    });
+    j.start(&spec).unwrap();
+    assert_eq!(
+        d.spec_json("brk-9").unwrap()["volumes"][0]["read_only"],
+        false,
+        "the defeat mounts the broker volume writable"
+    );
 }
 
 /// A short per-test socket directory, removed on drop: a worktree or `$TMPDIR` path is too long for a socket

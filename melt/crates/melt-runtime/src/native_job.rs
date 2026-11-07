@@ -19,6 +19,9 @@
 //! - A source mount is a read-only volume and an output mount is a writable one. A provider whose launcher
 //!   mounts no volume refuses such a job by name (`volumes` or `launcher`). That refusal is surfaced as
 //!   unsupported, never worked around.
+//! - A broker mount holds only CCSD broker sockets and is always read-only. One that names the source or output
+//!   volume, or shares a path with either, is refused as unsupported (`broker_mount`) before any side effect, so a
+//!   broker socket is never reached through a writable mount.
 //! - A credential mode other than `none` starts only if the provider lists the mode, activates the prepared job,
 //!   and says the activation consumed a receipt (`receipt_consumed: true`). Anything else (the mode is not
 //!   offered, the activation is refused, or it succeeds with no consumed receipt) stops the exact incarnation
@@ -71,6 +74,10 @@ pub struct JobSpec {
     pub source_mount: Option<SourceMount>,
     /// A writable volume the job writes its output files to, mounted at this path.
     pub output_mount: Option<SourceMount>,
+    /// A volume that holds only CCSD Postgres broker sockets, mounted at this path, always read-only. The job
+    /// reaches Postgres through those sockets and holds no password (ccsd ADR 0013, step 12). It is never the
+    /// source or the output volume, and never shares a path with either.
+    pub broker_mount: Option<SourceMount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +208,8 @@ pub enum JobDefeat {
     SkipReceiptCheck,
     /// Never dial a dropped connection again.
     NoReconnect,
+    /// Mount the broker volume writable and skip the broker mount's refusals.
+    WritableBrokerMount,
 }
 
 struct Dial {
@@ -620,12 +629,57 @@ impl NativeJobs {
                     path: m.path.clone(),
                     read_only: false,
                 }))
+                .chain(job.broker_mount.iter().map(|m| VolumeMount {
+                    name: m.volume.clone(),
+                    path: m.path.clone(),
+                    read_only: self.broker_read_only(),
+                }))
                 .collect(),
             files: Vec::new(),
             readiness: None,
             incarnation_env: None,
         }
     }
+}
+
+impl NativeJobs {
+    /// A broker mount is always read-only. Only the defeat run mounts it writable and skips its refusals.
+    fn broker_read_only(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        if self.defeat() == JobDefeat::WritableBrokerMount {
+            return false;
+        }
+        true
+    }
+}
+
+/// The broker mount's rules, before any side effect: it never names the source or the output volume, and never
+/// shares a path with either, so a broker socket is never reached through a writable mount.
+fn admit_broker_mount(job: &JobSpec) -> Result<(), JobError> {
+    let Some(b) = &job.broker_mount else {
+        return Ok(());
+    };
+    let refuse = |reason: String| JobError::Unsupported {
+        field: "broker_mount".into(),
+        reason,
+        missing: None,
+    };
+    for (what, m) in [("source", &job.source_mount), ("output", &job.output_mount)] {
+        let Some(m) = m else { continue };
+        if m.volume == b.volume {
+            return Err(refuse(format!(
+                "volume {} is the {what} volume; a broker volume holds only broker sockets and is mounted read-only",
+                b.volume
+            )));
+        }
+        if m.path.trim_end_matches('/') == b.path.trim_end_matches('/') {
+            return Err(refuse(format!(
+                "path {} is the {what} mount's path; a broker volume is mounted read-only at a path of its own",
+                b.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn incarnation_of(v: &Value) -> Result<fastenv::backend::IncarnationId, JobError> {
@@ -649,6 +703,9 @@ impl JobHost for NativeJobs {
     }
 
     fn start(&self, job: &JobSpec) -> Result<JobStart, JobError> {
+        if self.broker_read_only() {
+            admit_broker_mount(job)?;
+        }
         self.start_wire(&job.id, &job.credentials_mode, self.wire_spec(job))
     }
 
