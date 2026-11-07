@@ -9,6 +9,10 @@
 //! - [`scan`] looks for a password in any text, as itself, lowercased, in hex, and in base64 or base64url, the
 //!   forms a careless store or log would hold. [`assert_absent`] fails the test when one is found, and its message
 //!   names the place and the form, never the password.
+//! - [`store_rotated_admin`] (feature `password-admin`, tests only) stores an administrator who has rotated, in a given
+//!   pool, without CCSD, so a test can sign in as one with `Passwords::sign_in` and call `Passwords::create_user`. The
+//!   production path, `Passwords::bootstrap_admin`, still takes only a CCSD client: this helper is outside melt-auth
+//!   and reaches no binary.
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -73,6 +77,42 @@ pub fn assert_absent(place: &str, haystack: &str, password: &str) {
         "the password appears in {place} as {}",
         found.join(", ")
     );
+}
+
+/// Store `subject` as an administrator who has rotated their password, in the app database `pool` connects to as
+/// the app role, and return the password. The row is the one `Passwords::rotate` leaves: Argon2id at melt-auth's
+/// floor (`KdfParams::FLOOR`), with a random salt, not must-rotate. `created_by` is `melt-test`, so the row is never
+/// the bootstrap administrator, and `Passwords::bootstrap_admin` still runs once. The table must exist
+/// (`melt_auth::password::apply`). Feature `password-admin`, tests only: never turn it on in a normal dependency.
+#[cfg(feature = "password-admin")]
+pub fn store_rotated_admin(
+    pool: &melt_pg::Pool,
+    subject: &str,
+) -> Result<String, melt_pg::PgError> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+    use melt_auth::recovery::KdfParams;
+
+    let password = generate(24);
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).expect("randomness");
+    let salt = SaltString::encode_b64(&salt).expect("salt");
+    let cost = KdfParams::FLOOR;
+    let params = Params::new(cost.memory_kib, cost.passes, cost.lanes, None).expect("argon2 cost");
+    let phc = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password(password.as_bytes(), &salt)
+        .expect("argon2 hash")
+        .to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .to_string();
+    pool.get(std::time::Duration::from_secs(5))?.query(
+        "insert into password_credentials (subject, phc, must_rotate, admin, created_by, created_at, rotated_at) \
+         values ($1, $2, false, true, 'melt-test', $3::bigint, $3::bigint)",
+        &[Some(subject), Some(&phc), Some(&now)],
+    )?;
+    Ok(password)
 }
 
 #[cfg(test)]

@@ -1,7 +1,10 @@
 //! Browser sessions against real Postgres: issue, verify, the lifetime cap, revoke, and store outages.
 
 use melt_auth::authenticator::{apply, AuthError, RevocationStore};
-use melt_auth::session::{SessionError, Sessions, DEFAULT_COOKIE_NAME, SESSION_MAX_TTL_SECS};
+use melt_auth::session::{
+    is_restricted, RestrictedAction, SessionCheck, SessionError, Sessions, DEFAULT_COOKIE_NAME,
+    SESSION_MAX_TTL_SECS,
+};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
 use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
@@ -227,4 +230,59 @@ fn an_unreachable_revocation_store_denies_the_session() {
         Err(AuthError::StoreUnavailable(_))
     ));
     assert!(s.revoke(&session.claims).is_err());
+}
+
+#[test]
+fn a_restricted_session_may_read_its_identity_and_sign_out_and_nothing_ordinary() {
+    let env = Env::new();
+    let s = env.sessions();
+    let restricted = s.issue_restricted("alice").unwrap();
+    // Every ordinary route refuses it.
+    assert!(matches!(
+        s.authenticate(&restricted.token),
+        Err(AuthError::Unauthenticated)
+    ));
+    // Each named action accepts it, with its own subject.
+    for action in [
+        RestrictedAction::RotatePassword,
+        RestrictedAction::RegisterPasskey,
+        RestrictedAction::ReadOwnIdentity,
+        RestrictedAction::SignOut,
+    ] {
+        let claims = s.authenticate_for(&restricted.token, action).unwrap();
+        assert_eq!(claims.sub, "alice", "{action:?}");
+        assert!(is_restricted(&claims), "{action:?}");
+    }
+    // Signing out under SignOut ends it for every action.
+    let claims = s
+        .authenticate_for(&restricted.token, RestrictedAction::SignOut)
+        .unwrap();
+    s.revoke(&claims).unwrap();
+    assert!(matches!(
+        s.authenticate_for(&restricted.token, RestrictedAction::ReadOwnIdentity),
+        Err(AuthError::Revoked)
+    ));
+}
+
+#[test]
+fn check_tells_a_restricted_session_from_a_full_one_in_one_lookup_and_refuses_the_rest() {
+    let env = Env::new();
+    let s = env.sessions();
+    let full = s.issue("alice", &["orders:read"]).unwrap();
+    let restricted = s.issue_restricted("bob").unwrap();
+    match s.check(&full.token).unwrap() {
+        SessionCheck::Full(c) => assert_eq!(c.sub, "alice"),
+        other => panic!("{other:?}"),
+    }
+    match s.check(&restricted.token).unwrap() {
+        SessionCheck::Restricted(c) => assert_eq!(c.sub, "bob"),
+        other => panic!("{other:?}"),
+    }
+    // A revoked restricted session is refused, not reported as restricted: check reads revocation like authenticate.
+    s.revoke(&restricted.claims).unwrap();
+    assert!(matches!(
+        s.check(&restricted.token),
+        Err(AuthError::Revoked)
+    ));
+    assert!(s.check("not.a.token").is_err());
 }

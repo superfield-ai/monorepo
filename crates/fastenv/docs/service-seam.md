@@ -1085,10 +1085,26 @@ Alternatives rejected: a socket mount kind (it widens the seam for what a read-o
 operator's `host_binds` (they reach only a job with no admitted image, and then every such job); a relay
 (the broker reads the peer's kernel UID from the Unix socket, which a relay would replace).
 
-Not observed: no fastenv server has mounted a broker volume for a job, and no real broker has served a job across
-fastenv-ns's user namespace. The kernel reports the peer's host UID through `SO_PEERCRED`, so CCSD core's check
-should hold, but no run proves it. Evidence today is melt's fixture provider (`melt-runtime/tests/native_job.rs`,
-`melt-cli` `native_deploy::tests` and `deploy::backup::tests`).
+Observed at grant tier, 7 November 2026 (feature `melt-native-snapshot-grant-tier-run`, branch commit `3a8f089d`).
+Advisory developer-host evidence, never protected-runner proof: an unprotected developer host (kernel
+6.8.0-147-generic, x86_64), the throwaway server on the installed `/usr/local/libexec/fastenv/fastenv-ns` (sha256
+`3ac27b39…a32a2`), testpg, and real CCSD Postgres brokers in the test process
+(`melt/crates/melt-cli/tests/native_snapshot_real.rs`, run by `melt/scripts/native-real-env.sh snapshot`). The
+server mounted the broker volume read-only at `/run/pg-brokers` in each tool job. `pg_dump`, `pg_restore` and
+`psql` in the job reached the brokers' sockets across fastenv-ns's user namespace. The broker read the job's host
+UID through `SO_PEERCRED` (fastenv-ns maps the user one to one), and core admitted the connection because that UID
+was the session's principal: 8 connections allowed, none refused, for the snapshot before the migration, its
+restore and the backup check. The defeat run gives the brokers' sessions, policy and vault entry to another UID:
+the same job's connection is refused, the dump fails, and the deploy stops before the migration. The image needs
+`/run/snapshot` and `/run/pg-brokers` as directories, because a bind needs its mount point.
+
+The run found one defect, fixed with it. The server's journal keeps a scope after its incarnation is removed and
+refuses a second `create` of the name (`already-exists`), so the snapshot's second tool job never started. melt's
+`NativeJobs::start` now starts a job that ended as a `replace` of the generation the server holds. Its defeat run
+is `JobDefeat::CreateOverEndedJob` (`melt-runtime/tests/native_job.rs`). The fixture provider now keeps a removed
+scope as the server does.
+
+Not observed: a broker, core and workload under three accounts, and a protected runner.
 
 ### The production launcher, as implemented
 

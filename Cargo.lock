@@ -5059,6 +5059,7 @@ name = "melt-test"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "argon2",
  "base64 0.23.1",
  "ccsd-core",
  "getrandom 0.4.3",

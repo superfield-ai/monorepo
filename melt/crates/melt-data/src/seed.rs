@@ -158,8 +158,26 @@ fn check_sql(sql: &str) -> Result<(), String> {
 /// ```
 ///
 /// The strings are leaked so the seed can be `'static`. Call it once, from a program that exits when it is done.
-/// The result is validated.
+/// The result is validated. A file with `include` is refused here: only [`parse_seed_with`] resolves names.
 pub fn parse_seed(text: &str) -> Result<Seed, SeedError> {
+    parse_seed_with(text, &|_| None)
+}
+
+/// A crate's layer-two DDL, by the name a seed file's `include` gives it, such as `melt-auth/password`.
+pub type Includes<'a> = &'a dyn Fn(&str) -> Option<&'static [&'static str]>;
+
+/// As [`parse_seed`], and the file may name the Melt crates whose layer-two DDL it includes, so no app copies DDL
+/// text into its seed:
+///
+/// ```json
+/// {"version": 3, "include": ["melt-auth/authenticator", "melt-auth/password"], "statements": [...]}
+/// ```
+///
+/// `resolve` maps a name to that crate's statements (`melt migrate` resolves the names it links). The included
+/// statements run first, in the order named, then the file's own. A name `resolve` does not know, or a name given
+/// twice, is refused, and every included statement passes [`validate`] like the file's own. An included crate's DDL
+/// changing is a schema change: bump `version`.
+pub fn parse_seed_with(text: &str, resolve: Includes<'_>) -> Result<Seed, SeedError> {
     use serde_json::Value;
     let bad = |m: &str| Err(SeedError::Invalid(m.to_string()));
     let Ok(doc) = serde_json::from_str::<Value>(text) else {
@@ -168,8 +186,11 @@ pub fn parse_seed(text: &str) -> Result<Seed, SeedError> {
     let Some(obj) = doc.as_object() else {
         return bad("the seed file must be an object");
     };
-    if obj.keys().any(|k| k != "version" && k != "statements") {
-        return bad("the seed file may only hold `version` and `statements`");
+    if obj
+        .keys()
+        .any(|k| k != "version" && k != "statements" && k != "include")
+    {
+        return bad("the seed file may only hold `version`, `include`, and `statements`");
     }
     let Some(version) = obj
         .get("version")
@@ -183,6 +204,27 @@ pub fn parse_seed(text: &str) -> Result<Seed, SeedError> {
     };
     let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
     let mut statements = Vec::new();
+    if let Some(include) = obj.get("include") {
+        let Some(names) = include.as_array() else {
+            return bad("`include` must be a list of names");
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        for name in names {
+            let Some(name) = name.as_str() else {
+                return bad("`include` must be a list of names");
+            };
+            if seen.contains(&name) {
+                return Err(SeedError::Invalid(format!("{name:?} is included twice")));
+            }
+            seen.push(name);
+            let Some(ddl) = resolve(name) else {
+                return Err(SeedError::Invalid(format!(
+                    "unknown include {name:?}: this program cannot resolve it"
+                )));
+            };
+            statements.extend(ddl.iter().map(|sql| Stmt::Sql(sql)));
+        }
+    }
     for item in list {
         let stmt = match item {
             Value::String(sql) => Stmt::Sql(leak(sql)),
@@ -463,6 +505,64 @@ mod tests {
         assert!(at("entity_types") < at("CREATE TABLE IF NOT EXISTS t "));
         assert!(at("CREATE TABLE IF NOT EXISTS t ") < at("INSERT INTO schema_meta"));
         assert!(at("INSERT INTO schema_meta") < at("COMMIT;"));
+    }
+
+    #[test]
+    fn an_include_resolves_first_in_order_and_an_unknown_or_repeated_name_is_refused() {
+        const A: &[&str] = &["CREATE TABLE IF NOT EXISTS a (id INT)"];
+        const B: &[&str] = &["CREATE TABLE IF NOT EXISTS b (id INT)"];
+        const BAD: &[&str] = &["CREATE TABLE c (id INT)"];
+        let resolve = |name: &str| match name {
+            "x/a" => Some(A),
+            "x/b" => Some(B),
+            "x/bad" => Some(BAD),
+            _ => None,
+        };
+        let seed = parse_seed_with(
+            r#"{"version": 1, "include": ["x/b", "x/a"], "statements": ["CREATE TABLE IF NOT EXISTS mine (id INT)"]}"#,
+            &resolve,
+        )
+        .unwrap();
+        let sql: Vec<&str> = seed
+            .statements
+            .iter()
+            .map(|s| match s {
+                Stmt::Sql(q) => *q,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sql,
+            vec![B[0], A[0], "CREATE TABLE IF NOT EXISTS mine (id INT)"]
+        );
+        for (text, want) in [
+            (
+                r#"{"version": 1, "include": ["x/zzz"], "statements": []}"#,
+                "unknown include",
+            ),
+            (
+                r#"{"version": 1, "include": ["x/a", "x/a"], "statements": []}"#,
+                "included twice",
+            ),
+            (
+                r#"{"version": 1, "include": "x/a", "statements": []}"#,
+                "list of names",
+            ),
+            (
+                r#"{"version": 1, "include": ["x/bad"], "statements": []}"#,
+                "IF NOT EXISTS",
+            ),
+        ] {
+            match parse_seed_with(text, &resolve) {
+                Err(SeedError::Invalid(m)) => assert!(m.contains(want), "{text}: {m}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        // The plain parser resolves nothing, so a file that includes is refused, never applied without its tables.
+        assert!(matches!(
+            parse_seed(r#"{"version": 1, "include": ["x/a"], "statements": []}"#),
+            Err(SeedError::Invalid(m)) if m.contains("unknown include")
+        ));
     }
 
     #[test]
