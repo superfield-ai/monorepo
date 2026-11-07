@@ -423,6 +423,10 @@ pub struct SnapshotSpec {
     /// `provider: fastenv` only: how the tool jobs reach the database and where the dump lives. Required there,
     /// refused on the legacy launcher, which reads the same facts from the `pg` health check.
     pub native: Option<NativeSnapshot>,
+    /// The CCSD Postgres brokers of the database's admin role for the databases a restore and a backup's check
+    /// touch besides the snapshot's own, which the `pg` health check's broker serves. Required when that health
+    /// check names `broker`, and refused otherwise (feature `melt-snapshot-through-ccsd-broker`, ccsd ADR 0013).
+    pub brokers: Option<SnapshotBrokers>,
     /// How many scheduled backups the retention keeps, the newest first ("Scheduled backup" in deploy.md). A
     /// snapshot before a migration is never counted or removed.
     pub keep_backups: u64,
@@ -447,6 +451,33 @@ pub struct NativeSnapshot {
     pub database: String,
     /// The database service's secret that holds the role's password.
     pub password_secret: String,
+}
+
+/// One CCSD Postgres broker endpoint: the broker listens at `<endpoint>/.s.PGSQL.<socket>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokerEndpoint {
+    pub endpoint: PathBuf,
+    pub socket: u16,
+}
+
+impl BrokerEndpoint {
+    /// The broker's socket.
+    pub fn path(&self) -> PathBuf {
+        self.endpoint.join(format!(".s.PGSQL.{}", self.socket))
+    }
+}
+
+/// `snapshot: brokers:`. A CCSD broker serves one role on one database and refuses a startup that names another
+/// (ccsd ADR 0013, step 2), so each database the snapshot's tools touch has a broker of its own, all for the admin
+/// role the `pg` health check names. The databases are fixed, so each broker is configured for its one name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotBrokers {
+    /// Serves `template1`, where a restore and a backup's check create, drop and rename databases.
+    pub maintenance: BrokerEndpoint,
+    /// Serves `melt_restore`, the database a restore builds before it swaps it in.
+    pub staging: BrokerEndpoint,
+    /// Serves `melt_verify`, the database a backup's check restores into. Only a backup needs it.
+    pub scratch: Option<BrokerEndpoint>,
 }
 
 impl SnapshotSpec {
@@ -1067,6 +1098,7 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     let database = sf.string("database")?;
     let password_secret = sf.string("password_secret")?;
     let keep_backups = sf.number("keep_backups")?.unwrap_or(DEFAULT_KEEP_BACKUPS);
+    let brokers = sf.get("brokers").map(parse_snapshot_brokers).transpose()?;
     sf.done()?;
     let any_native = volume.is_some()
         || volume_dir.is_some()
@@ -1128,8 +1160,49 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         pg_bin: pg_bin.trim_end_matches('/').to_string(),
         timeout_secs,
         native,
+        brokers,
         keep_backups,
     })
+}
+
+/// `snapshot: brokers: {maintenance, staging, scratch}`, each `{endpoint, socket}`. No two name one socket, because
+/// each serves its own database.
+fn parse_snapshot_brokers(v: &Value) -> Result<SnapshotBrokers, String> {
+    let mut f = Fields::new("snapshot brokers", v)?;
+    let mut one = |k: &'static str| {
+        f.get(k)
+            .map(|b| parse_broker_endpoint(&format!("snapshot: brokers {k}"), b))
+            .transpose()
+    };
+    let maintenance = one("maintenance")?;
+    let staging = one("staging")?;
+    let scratch = one("scratch")?;
+    f.done()?;
+    let need = |b: Option<BrokerEndpoint>, k: &str, db: &str| {
+        b.ok_or_else(|| {
+            format!(
+                "snapshot: brokers needs {k}, the admin role's CCSD broker on the database {db}"
+            )
+        })
+    };
+    let b = SnapshotBrokers {
+        maintenance: need(maintenance, "maintenance", "template1")?,
+        staging: need(staging, "staging", "melt_restore")?,
+        scratch,
+    };
+    let mut seen = BTreeSet::new();
+    for e in [Some(&b.maintenance), Some(&b.staging), b.scratch.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if !seen.insert(e.path()) {
+            return Err(format!(
+                "snapshot: brokers name {} twice. A broker serves one database, so each needs its own",
+                e.path().display()
+            ));
+        }
+    }
+    Ok(b)
 }
 
 /// The rest of `path` below the volume target `target`, when `path` is at or under it: `""` for the target itself.
@@ -1143,27 +1216,34 @@ fn under_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
 /// A pg health check's `broker: {endpoint, socket}`: the admin role's CCSD Postgres broker listens at
 /// `<endpoint>/.s.PGSQL.<socket>`.
 fn parse_health_broker(what: &str, v: &Value) -> Result<(PathBuf, u16), String> {
-    let mut f = Fields::new(&format!("{what} health broker"), v)?;
+    let what = format!("{what}: health broker");
+    let b = parse_broker_endpoint(&what, v)?;
+    Ok((b.endpoint, b.socket))
+}
+
+/// A broker endpoint `{endpoint, socket}`, with the rules every one keeps: an absolute directory and a socket path
+/// that fits a Unix socket. `what` names it in a refusal.
+fn parse_broker_endpoint(what: &str, v: &Value) -> Result<BrokerEndpoint, String> {
+    let mut f = Fields::new(&what.replace(':', ""), v)?;
     let endpoint = PathBuf::from(f.required("endpoint")?);
-    let socket = f
-        .number("socket")?
-        .filter(|n| (1..=65535).contains(n))
-        .ok_or_else(|| format!("{what}: health broker needs a socket number from 1 to 65535"))?
-        as u16;
+    let socket =
+        f.number("socket")?
+            .filter(|n| (1..=65535).contains(n))
+            .ok_or_else(|| format!("{what} needs a socket number from 1 to 65535"))? as u16;
     f.done()?;
     if !endpoint.is_absolute() {
         return Err(format!(
-            "{what}: health broker endpoint must be the absolute directory the CCSD broker listens in"
+            "{what} endpoint must be the absolute directory the CCSD broker listens in"
         ));
     }
-    let path = endpoint.join(format!(".s.PGSQL.{socket}"));
-    if path.as_os_str().len() > MAX_SOCKET_PATH {
+    let b = BrokerEndpoint { endpoint, socket };
+    if b.path().as_os_str().len() > MAX_SOCKET_PATH {
         return Err(format!(
-            "{what}: health broker socket {} is longer than {MAX_SOCKET_PATH} bytes, the limit of a Unix socket path",
-            path.display()
+            "{what} socket {} is longer than {MAX_SOCKET_PATH} bytes, the limit of a Unix socket path",
+            b.path().display()
         ));
     }
-    Ok((endpoint, socket))
+    Ok(b)
 }
 
 fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
@@ -1611,28 +1691,56 @@ impl Spec {
         match (&s.native, self.provider.is_some()) {
             (Some(_), false) => return Err("snapshot: volume, volume_dir, port, user, database and password_secret need provider: fastenv. The legacy launcher reads the connection from the pg health check".into()),
             (None, true) => return Err("snapshot: on provider: fastenv, the snapshot names volume, volume_dir, port, user, database and password_secret, because the native provider maps no pg health check".into()),
-            (Some(n), true) => return self.check_native_snapshot(s, db, n),
+            (Some(n), true) => {
+                if s.brokers.is_some() {
+                    return Err("snapshot: brokers is not mapped on the native provider yet. It runs on the legacy launcher".into());
+                }
+                return self.check_native_snapshot(s, db, n);
+            }
             (None, false) => {}
         }
-        if matches!(
-            db.health.as_ref().map(|h| &h.probe),
-            Some(Probe::PostgresBroker { .. })
-        ) {
-            return Err(format!(
-                "snapshot: service {}'s pg health check goes through the admin role's CCSD broker, and a snapshot through the broker is not built yet. The dump would need the admin password in a file",
-                s.service
-            ));
-        }
-        if !matches!(
-            db.health.as_ref().map(|h| &h.probe),
-            Some(Probe::Postgres { .. })
-        ) {
-            return Err(format!(
-                "snapshot: service {} is not a database. A snapshot needs a service with a pg health check, which names the port, user, database and password_secret the dump uses",
-                s.service
-            ));
-        }
-        if db.network != Network::Host {
+        let brokered = match (db.health.as_ref().map(|h| &h.probe), &s.brokers) {
+            (Some(Probe::PostgresBroker { endpoint, socket, .. }), Some(b)) => {
+                // The health check's broker serves the snapshot's own database, so no other may share its socket.
+                let main = BrokerEndpoint {
+                    endpoint: endpoint.clone(),
+                    socket: *socket,
+                };
+                for e in [Some(&b.maintenance), Some(&b.staging), b.scratch.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if e.path() == main.path() {
+                        return Err(format!(
+                            "snapshot: brokers name {}, the pg health check's broker. A broker serves one database, so each needs its own",
+                            main.path().display()
+                        ));
+                    }
+                }
+                true
+            }
+            (Some(Probe::PostgresBroker { .. }), None) => {
+                return Err(format!(
+                    "snapshot: service {}'s pg health check goes through the admin role's CCSD broker, so the snapshot needs brokers: {{maintenance, staging}}, the admin role's brokers on template1 and melt_restore. A broker serves one database, and a restore touches those too",
+                    s.service
+                ))
+            }
+            (Some(Probe::Postgres { .. }), Some(_)) => {
+                return Err(format!(
+                    "snapshot: brokers needs service {}'s pg health check to name broker, the admin role's CCSD broker on the snapshot's database",
+                    s.service
+                ))
+            }
+            (Some(Probe::Postgres { .. }), None) => false,
+            _ => {
+                return Err(format!(
+                    "snapshot: service {} is not a database. A snapshot needs a service with a pg health check, which names the user and database the dump uses and the admin role's broker",
+                    s.service
+                ))
+            }
+        };
+        // A tool reaches a brokered database through the broker's socket, so the database's network is its own.
+        if !brokered && db.network != Network::Host {
             return Err(format!(
                 "snapshot: service {} must be on network: host, so the dump reaches it on 127.0.0.1",
                 s.service
@@ -2455,6 +2563,29 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
                     "{what}: health broker: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for role {user} on that endpoint first",
                     path.display()
                 ));
+            }
+        }
+        if let Some(b) = spec
+            .snapshot
+            .as_ref()
+            .filter(|s| s.service == w.name)
+            .and_then(|s| s.brokers.as_ref())
+        {
+            for (k, e) in [
+                ("maintenance", Some(&b.maintenance)),
+                ("staging", Some(&b.staging)),
+                ("scratch", b.scratch.as_ref()),
+            ] {
+                let Some(e) = e else { continue };
+                let listening = fs::symlink_metadata(e.path())
+                    .map(|m| m.file_type().is_socket())
+                    .unwrap_or(false);
+                if !listening {
+                    out.push(format!(
+                        "snapshot: brokers {k}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for the admin role on that endpoint first",
+                        e.path().display()
+                    ));
+                }
             }
         }
         let Some(db) = &w.database else { continue };
@@ -4168,9 +4299,141 @@ mod tests {
         );
         let e = Spec::parse(&snap).unwrap_err();
         assert!(
-            e.contains("a snapshot through the broker is not built yet"),
+            e.contains("so the snapshot needs brokers: {maintenance, staging}"),
             "{e}"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Feature `melt-snapshot-through-ccsd-broker`: a database whose `pg` health check names `broker` is snapshot
+    /// through the admin role's brokers, one per database, and `snapshot: brokers:` names the others. Every way a
+    /// spec could widen a broker or fall back to a password is refused by name.
+    #[test]
+    fn a_brokered_snapshot_names_one_broker_per_database_and_every_other_shape_is_refused() {
+        let dir = scratch("snap-brokers");
+        let ep = |n: &str| dir.join(n);
+        let brokers = format!(
+            "brokers: {{maintenance: {{endpoint: {m}, socket: 6571}}, staging: {{endpoint: {s}, socket: 6572}}, scratch: {{endpoint: {v}, socket: 6573}}}}",
+            m = ep("m").display(),
+            s = ep("s").display(),
+            v = ep("v").display(),
+        );
+        let text = |snap: &str, health: &str| {
+            format!(
+                "release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin{snap}}}\njobs:\n  - name: seed\n    image: db@{DIGEST}\n    after: db\nservices:\n  - name: db\n    image: db@{DIGEST}\n    secrets: {{pgpass: /srv/pgpass}}\n    health: {health}\n",
+                root = dir.join("root").display(),
+            )
+        };
+        let broker_health = format!(
+            "{{kind: pg, port: 6570, user: postgres, database: app, broker: {{endpoint: {}, socket: 6570}}}}",
+            ep("h").display()
+        );
+        let spec = Spec::parse(&text(&format!(", {brokers}"), &broker_health)).unwrap();
+        let b = spec.snapshot.as_ref().unwrap().brokers.as_ref().unwrap();
+        assert_eq!(b.maintenance.path(), ep("m").join(".s.PGSQL.6571"));
+        assert_eq!(b.staging.path(), ep("s").join(".s.PGSQL.6572"));
+        assert_eq!(
+            b.scratch.as_ref().unwrap().path(),
+            ep("v").join(".s.PGSQL.6573")
+        );
+        // A brokered database needs no host network: the tools reach it through the brokers' sockets.
+        assert_ne!(spec.services[0].network, Network::Host);
+        // The scratch broker is optional: only a backup's check needs it.
+        let no_scratch = brokers.replace(
+            &format!(
+                ", scratch: {{endpoint: {}, socket: 6573}}",
+                ep("v").display()
+            ),
+            "",
+        );
+        let s = Spec::parse(&text(&format!(", {no_scratch}"), &broker_health)).unwrap();
+        assert!(s.snapshot.unwrap().brokers.unwrap().scratch.is_none());
+
+        let refused = |snap: &str, health: &str| Spec::parse(&text(snap, health)).unwrap_err();
+        let e = refused("", &broker_health);
+        assert!(e.contains("so the snapshot needs brokers"), "{e}");
+        let e = refused(
+            &format!(", {}", brokers.replace("staging", "stage")),
+            &broker_health,
+        );
+        assert!(e.contains("unknown field stage"), "{e}");
+        let e = refused(
+            &format!(
+                ", brokers: {{maintenance: {{endpoint: {}, socket: 6571}}}}",
+                ep("m").display()
+            ),
+            &broker_health,
+        );
+        assert!(
+            e.contains(
+                "brokers needs staging, the admin role's CCSD broker on the database melt_restore"
+            ),
+            "{e}"
+        );
+        // Two databases never share one broker: not two of the section, not one of it with the health check's.
+        let pair = |m: (&str, u16), s: (&str, u16)| {
+            format!(
+                ", brokers: {{maintenance: {{endpoint: {}, socket: {}}}, staging: {{endpoint: {}, socket: {}}}}}",
+                ep(m.0).display(),
+                m.1,
+                ep(s.0).display(),
+                s.1
+            )
+        };
+        let e = refused(&pair(("m", 6571), ("m", 6571)), &broker_health);
+        assert!(e.contains("twice. A broker serves one database"), "{e}");
+        assert!(Spec::parse(&text(&pair(("m", 6571), ("m", 6572)), &broker_health)).is_ok());
+        let e = refused(&pair(("h", 6570), ("s", 6572)), &broker_health);
+        assert!(e.contains("the pg health check's broker"), "{e}");
+        let e = refused(
+            &format!(", {}", brokers.replace("socket: 6571", "socket: 0")),
+            &broker_health,
+        );
+        assert!(
+            e.contains("snapshot: brokers maintenance needs a socket number"),
+            "{e}"
+        );
+        let e = refused(
+            &format!(
+                ", {}",
+                brokers.replace(&ep("m").display().to_string(), "rel")
+            ),
+            &broker_health,
+        );
+        assert!(
+            e.contains("snapshot: brokers maintenance endpoint must be the absolute directory"),
+            "{e}"
+        );
+        // Brokers with a password health check would mix the two paths, so they are refused.
+        let pw = "{kind: pg, port: 6570, user: postgres, database: app, password_secret: pgpass}";
+        let e = refused(&format!(", {brokers}"), pw);
+        assert!(
+            e.contains("snapshot: brokers needs service db's pg health check to name broker"),
+            "{e}"
+        );
+
+        // Before any change, a deploy refuses a snapshot broker nothing serves, by name.
+        let refusals = refuse_database_credentials(&spec);
+        let snap: Vec<&String> = refusals
+            .iter()
+            .filter(|r| r.starts_with("snapshot: brokers"))
+            .collect();
+        assert_eq!(snap.len(), 3, "{refusals:?}");
+        assert!(
+            snap[0]
+                .starts_with("snapshot: brokers maintenance: no CCSD Postgres broker listens at"),
+            "{}",
+            snap[0]
+        );
+        let mut held = Vec::new();
+        for (d, n) in [("h", 6570), ("m", 6571), ("s", 6572), ("v", 6573)] {
+            fs::create_dir_all(ep(d)).unwrap();
+            held.push(
+                std::os::unix::net::UnixListener::bind(ep(d).join(format!(".s.PGSQL.{n}")))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(refuse_database_credentials(&spec), Vec::<String>::new());
         let _ = fs::remove_dir_all(dir);
     }
 }
