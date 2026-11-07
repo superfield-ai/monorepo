@@ -7,7 +7,8 @@
 //! ```
 //!
 //! The seed file is JSON, see `melt_data::seed::parse_seed_with`. Its `include` names the Melt crates whose layer-two
-//! DDL the seed applies before its own statements ([`layer_two`]), so an app copies no DDL text. Connection settings come from the environment, never
+//! DDL the seed applies before its own statements (`melt_seed_includes`, which an app links too), so an app copies no DDL text
+//! and no table of names. Connection settings come from the environment, never
 //! from arguments, through `melt_pg::ConnectOptions::from_config`, so an application command reads them the same way
 //! (`docs/design/pg.md`, "Connection settings"). Seed with the admin role. By default `MELT_DB_HOST` and `MELT_DB_PORT`
 //! name the CCSD Postgres broker's socket, and this process holds no password. The lower-security opt-in is
@@ -23,24 +24,11 @@ use std::time::Duration;
 
 const DEFAULT_FILE: &str = "db/seed.json";
 
-/// The layer-two DDL a seed file may `include`, by name. Each is the crate's own constant, so a pin bump brings its
-/// tables with it. The app's seed `version` still moves with every schema change, an included one too.
-pub const INCLUDES: &[(&str, &[&str])] = &[
-    (
-        "melt-auth/authenticator",
-        melt_auth::authenticator::AUTH_DDL,
-    ),
-    ("melt-auth/password", melt_auth::password::PASSWORD_DDL),
-    ("melt-auth/passkey", melt_auth::passkey::PASSKEY_DDL),
-    ("melt-queue", melt_queue::QUEUE_DDL),
-];
-
-/// The statements `include` names `name`, or `None` for a name `melt migrate` does not know.
-pub fn layer_two(name: &str) -> Option<&'static [&'static str]> {
-    INCLUDES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, ddl)| *ddl)
+/// Read the seed file the way an app does: `include` resolves through `melt_seed_includes`, the one table an app
+/// links too, so `melt migrate` keeps no table of its own. An unknown or repeated name is refused here, before any
+/// connection.
+pub fn parse(text: &str) -> Result<seed::Seed, SeedError> {
+    melt_seed_includes::parse_seed(text)
 }
 
 /// The connection settings, through `melt_pg::ConnectOptions::from_config`, so an application command that opens the
@@ -73,7 +61,7 @@ pub fn cli(
     })?;
     let path = seed_file(rest).map_err(usage)?;
     let text = read(path).map_err(usage)?;
-    let seed = seed::parse_seed_with(&text, &layer_two).map_err(|e| (2, format!("{path}: {e}")))?;
+    let seed = parse(&text).map_err(|e| (2, format!("{path}: {e}")))?;
     let opts = settings(env).map_err(usage)?;
     let mut conn = Connection::connect(&opts).map_err(|e| (1, format!("cannot connect: {e}")))?;
     let fail = |e: SeedError| (1, e.to_string());
@@ -211,23 +199,56 @@ mod tests {
         assert!(!e.contains("hunter2"), "{e}");
     }
 
-    /// Every name `include` takes resolves to its crate's own DDL, and that DDL passes the seed's rules.
+    /// The included statements of a seed, as text, so two parses compare.
+    fn statements(seed: &seed::Seed) -> Vec<String> {
+        seed.statements.iter().map(|s| format!("{s:?}")).collect()
+    }
+
+    /// Parity: an app that parses its seed with the library's resolver and `melt migrate` resolve every name to the
+    /// same DDL, in the same order. The defeat run gives `parse` a private table with one name changed, and this
+    /// test fails on that name.
     #[test]
-    fn every_include_resolves_to_its_crates_ddl_and_validates() {
-        for (name, ddl) in INCLUDES {
-            assert_eq!(layer_two(name), Some(*ddl), "{name}");
-            let text = format!(r#"{{"version": 1, "include": ["{name}"], "statements": []}}"#);
-            let seed =
-                seed::parse_seed_with(&text, &layer_two).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(seed.statements.len(), ddl.len(), "{name}");
+    fn an_app_side_parse_and_melt_migrate_resolve_every_include_alike() {
+        use melt_seed_includes::{layer_two, INCLUDES};
+        let names: Vec<&str> = INCLUDES.iter().map(|(n, _)| *n).collect();
+        let mut lists: Vec<Vec<&str>> = names.iter().map(|n| vec![*n]).collect();
+        lists.push(names.clone());
+        lists.push(names.iter().rev().copied().collect());
+        for list in lists {
+            let quoted: Vec<String> = list.iter().map(|n| format!("{n:?}")).collect();
+            let text = format!(
+                r#"{{"version": 1, "include": [{}], "statements": ["CREATE TABLE IF NOT EXISTS app_t (id BIGINT PRIMARY KEY)"]}}"#,
+                quoted.join(", ")
+            );
+            let app = seed::parse_seed_with(&text, &layer_two)
+                .unwrap_or_else(|e| panic!("app side, {list:?}: {e}"));
+            let migrate = parse(&text).unwrap_or_else(|e| panic!("melt migrate, {list:?}: {e}"));
+            assert_eq!(app.version, migrate.version, "{list:?}");
+            assert_eq!(statements(&app), statements(&migrate), "{list:?}");
+            let included: usize = list.iter().map(|n| layer_two(n).unwrap().len()).sum();
+            assert_eq!(migrate.statements.len(), included + 1, "{list:?}");
         }
-        assert_eq!(layer_two("melt-auth/nothing"), None);
-        // An unknown include is a usage error, before any connection.
-        let unknown =
-            |_: &str| Ok(r#"{"version":1,"include":["melt-nope"],"statements":[]}"#.to_string());
-        let e = cli(&args(&["seed"]), &no_env, &unknown).unwrap_err();
-        assert_eq!(e.0, 2);
-        assert!(e.1.contains("unknown include"), "{}", e.1);
+    }
+
+    /// Unknown and repeated names are usage errors, before any connection.
+    #[test]
+    fn an_unknown_or_repeated_include_is_refused_before_any_connection() {
+        for (text, want) in [
+            (
+                r#"{"version":1,"include":["melt-nope"],"statements":[]}"#,
+                "unknown include",
+            ),
+            (
+                r#"{"version":1,"include":["melt-queue","melt-queue"],"statements":[]}"#,
+                "included twice",
+            ),
+        ] {
+            let read = |_: &str| Ok(text.to_string());
+            // `broker_env` names a socket no test serves, so reaching a connection would be exit 1, not 2.
+            let e = cli(&args(&["seed"]), &broker_env, &read).unwrap_err();
+            assert_eq!(e.0, 2, "{}", e.1);
+            assert!(e.1.contains(want), "{}", e.1);
+        }
     }
 
     /// The lower-security opt-in reads the password CCSD set.
