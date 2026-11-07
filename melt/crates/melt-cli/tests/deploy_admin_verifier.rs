@@ -7,8 +7,11 @@
 //! CCSD for a SCRAM-SHA-256 verifier of it and hands only that to the `initdb` job, through the job's environment and
 //! a pipe. The server's `pg` health check logs in through the admin role's broker with no password. The password is
 //! never in a file the deploy, CCSD or the broker wrote. The test process stands in for an administrator: it imports
-//! the admin password into CCSD and starts the broker (ccsd ADR 0013, "Not implemented"). One UID plays
-//! administrator, broker and deployer, the development host's limit, as in `deploy_db_broker.rs`.
+//! the admin password into CCSD with the code of the shipped `ccsd-ctl vault import` (`ccsd_core::operator_import`:
+//! the same flags, the same one-line read of standard input, the same wire messages; feature
+//! `ccsd-ctl-imports-admin-password`), and starts the broker. So an administrator's import is followed by a working
+//! verifier release and an admin broker login. One UID plays administrator, broker and deployer, the development
+//! host's limit, as in `deploy_db_broker.rs`.
 //!
 //! The defeat run hands initdb the password in a file again, as the spec did before this feature, and the same scan
 //! finds it.
@@ -63,6 +66,22 @@ fn stop_run(dir: &Path) {
     }
 }
 
+/// `ccsd-ctl --socket SOCKET vault import --path /melt/db/postgres --owner-uid <this UID> --tier 1 --provider
+/// melt-pg`, with the password as the one line on standard input, through the code the shipped command runs.
+fn admin_import(socket: &Path, password: &str) -> ccsd_core::operator_import::Imported {
+    use ccsd_core::operator_import::{import, parse_import_args, read_once};
+    let uid = me().to_string();
+    let args = parse_import_args(
+        ["--path", ADMIN_PATH, "--owner-uid", &uid, "--tier", "1", "--provider", PROVIDER]
+            .iter()
+            .map(|s| s.to_string()),
+    )
+    .unwrap();
+    let stdin = format!("{password}\n");
+    let value = read_once(&mut stdin.as_bytes()).unwrap();
+    import(socket, &args, value, Duration::from_secs(10)).unwrap_or_else(|e| panic!("vault import: {e:?}"))
+}
+
 fn free_port() -> u16 {
     TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
@@ -88,14 +107,9 @@ impl Host {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).unwrap();
         let password = URL_SAFE_NO_PAD.encode(raw);
-        let mut client =
-            melt_cred::ccsd::CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
-        client.vault_init().unwrap();
-        let mut client =
-            melt_cred::ccsd::CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
-        client
-            .vault_import(me(), ADMIN_PATH, 1, PROVIDER, password.as_bytes())
-            .unwrap();
+        let imported = admin_import(&ccsd.socket, &password);
+        assert_eq!(imported.version, 1);
+        assert!(imported.created_vault);
         // The admin role's broker, under a session bound for it.
         let endpoint = Dir::new("adm");
         let mut incarnation = [0u8; 16];
