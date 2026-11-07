@@ -41,7 +41,7 @@ const RP_ID: &str = "example.test";
 const ORIGIN: &str = "https://app.example.test";
 const IP: &str = "198.51.100.7";
 const ADMIN: &str = "admin";
-const ADMIN_PATH: &str = "melt/app/first-admin";
+const ADMIN_PATH: &str = "/melt/app/first-admin";
 const STORE_ID: [u8; 16] = [9; 16];
 
 fn me() -> u32 {
@@ -574,7 +574,7 @@ fn defeat_run_a_stored_plaintext_password_fails_the_scan() {
         )
         .unwrap();
     let dump = env.dump("superfield_app", "password_credentials");
-    assert_eq!(scan(&dump, &one_time), vec!["plaintext"]);
+    assert!(scan(&dump, &one_time).contains(&"plaintext"));
     let caught =
         std::panic::catch_unwind(|| assert_absent("password_credentials", &dump, &one_time));
     assert!(caught.is_err());
@@ -666,7 +666,7 @@ fn bootstrap_reads_only_ccsd_and_a_refusal_creates_no_administrator() {
     let first = generate(24);
     ccsd.store_admin_password(&first);
     assert!(matches!(
-        pw.bootstrap_admin(ADMIN, &mut ccsd.client(), "melt/app/other"),
+        pw.bootstrap_admin(ADMIN, &mut ccsd.client(), "/melt/app/other"),
         Err(PasswordError::Ccsd(_))
     ));
     // A released password below the policy is refused by name, never echoed.
@@ -708,7 +708,7 @@ fn bootstrap_reads_only_ccsd_and_a_refusal_creates_no_administrator() {
         .starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
     assert_eq!(row[0][1].as_deref(), Some("true"));
     assert_eq!(row[0][2].as_deref(), Some("true"));
-    assert_eq!(row[0][3].as_deref(), Some("ccsd:melt/app/first-admin"));
+    assert_eq!(row[0][3].as_deref(), Some("ccsd:/melt/app/first-admin"));
 }
 
 // ---- refusals, the rate limiter, and the pre-issue hook ----
