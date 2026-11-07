@@ -7,8 +7,11 @@
 //! - At startup the system has one administrator. [`Passwords::bootstrap_admin`] creates it once, with a first
 //!   password CCSD releases over its socket (ccsd ADR 0012). The password never comes from a file, an argument, or an
 //!   environment variable: the call takes a [`CcsdClient`] and nothing else that could carry it.
-//! - The administrator creates each subject with a one-time password ([`Passwords::create_user`]). Nothing else
-//!   creates a subject: there is no self sign-up.
+//! - The administrator creates each subject with a one-time password ([`Passwords::create_user`], or
+//!   [`Passwords::create_user_in`] on the app's own transaction). Nothing else creates a subject: there is no self
+//!   sign-up. An administrator makes another subject an administrator with [`Passwords::grant_admin`] and takes it
+//!   back with [`Passwords::revoke_admin`], which refuses to demote the last administrator who can act
+//!   ([`Refusal::LastAdmin`]). An app checks [`Passwords::refuse_if_last_admin`] before it disables an account.
 //! - Every created password, the administrator's first one included, is flagged must-rotate. Signing in with it
 //!   ([`Passwords::sign_in`]) issues a restricted session ([`Sessions::issue_restricted`]) that every ordinary route
 //!   refuses. It can only rotate the password ([`Passwords::rotate`]) and register a passkey on its own subject
@@ -45,7 +48,7 @@ use base64::Engine as _;
 use melt_core::{ActorKind, AuditEntry, AuditResult, Redacted};
 use melt_cred::ccsd::{CcsdClient, CcsdError};
 use melt_data::audit::{AuditError, AuditLog};
-use melt_pg::{Connection, PgError, Pool};
+use melt_pg::{Connection, PgError, Pool, Transaction};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -229,6 +232,8 @@ pub enum Refusal {
     NotAUserSession,
     /// Another rotation of this password won.
     RotationRace,
+    /// The subject is the last administrator who has rotated, so it may not be demoted or disabled.
+    LastAdmin,
 }
 
 #[derive(Debug)]
@@ -410,6 +415,48 @@ fn issue_for(
         .map_err(PasswordError::Session)
 }
 
+/// The audit note of a created subject.
+const CREATED_NOTE: &str = "one-time password, must rotate";
+
+/// Insert `subject`'s must-rotate, non-administrator credential on `tx`. A subject that exists is refused, and `tx`
+/// stays usable.
+fn insert_credential(
+    tx: &mut Transaction<'_>,
+    admin: &Claims,
+    subject: &str,
+    phc: &str,
+    now: &str,
+) -> Result<(), PasswordError> {
+    let r = tx.query(
+        "insert into password_credentials (subject, phc, must_rotate, admin, created_by, created_at) \
+         values ($1, $2, true, false, $3, $4::bigint) on conflict (subject) do nothing",
+        &[Some(subject), Some(phc), Some(&admin.sub), Some(now)],
+    )?;
+    if r.affected() != Some(1) {
+        return Err(refused(Refusal::SubjectExists));
+    }
+    Ok(())
+}
+
+/// Refuse when `subject` is an administrator who has rotated and no other one is left. Every administrator row is
+/// locked until `tx` ends, so two demotions at once cannot both pass.
+fn last_admin_check(tx: &mut Transaction<'_>, subject: &str) -> Result<(), PasswordError> {
+    let r = tx.query(
+        "select subject, must_rotate::text from password_credentials where admin order by subject for update",
+        &[],
+    )?;
+    let able: Vec<&str> = r
+        .rows
+        .iter()
+        .filter(|row| row.get(1).and_then(|v| v.as_deref()) == Some("false"))
+        .filter_map(|row| row.first().and_then(|v| v.as_deref()))
+        .collect();
+    if able.contains(&subject) && able.len() == 1 {
+        return Err(refused(Refusal::LastAdmin));
+    }
+    Ok(())
+}
+
 /// Password credentials against Postgres.
 pub struct Passwords {
     pool: Pool,
@@ -455,15 +502,15 @@ impl Passwords {
         &self.policy
     }
 
-    fn audit_entry(
+    fn entry(
         &self,
         action: &str,
         actor: &str,
         subject: &str,
         result: AuditResult,
         note: String,
-    ) -> Result<(), AuditError> {
-        self.audit.record(&AuditEntry {
+    ) -> AuditEntry {
+        AuditEntry {
             action: action.into(),
             actor_id: actor.into(),
             actor_kind: ActorKind::User,
@@ -472,7 +519,19 @@ impl Passwords {
             result,
             justification: Some(note),
             on_behalf_of: None,
-        })
+        }
+    }
+
+    fn audit_entry(
+        &self,
+        action: &str,
+        actor: &str,
+        subject: &str,
+        result: AuditResult,
+        note: String,
+    ) -> Result<(), AuditError> {
+        self.audit
+            .record(&self.entry(action, actor, subject, result, note))
     }
 
     fn load(&self, subject: &str) -> Result<Option<Stored>, PasswordError> {
@@ -630,20 +689,148 @@ impl Passwords {
         let now = (self.clock)().to_string();
         let mut db = self.pool.get(self.wait)?;
         db.transaction(|tx| {
-            let r = tx.query(
-                "insert into password_credentials (subject, phc, must_rotate, admin, created_by, created_at) \
-                 values ($1, $2, true, false, $3, $4::bigint) on conflict (subject) do nothing",
-                &[Some(subject), Some(&phc), Some(&admin.sub), Some(&now)],
-            )?;
-            if r.affected() != Some(1) {
-                return Err(refused(Refusal::SubjectExists));
-            }
+            insert_credential(tx, admin, subject, &phc, &now)?;
             self.audit_entry(
                 "password.create",
                 &admin.sub,
                 subject,
                 AuditResult::Allowed,
-                "one-time password, must rotate".into(),
+                CREATED_NOTE.into(),
+            )
+            .map_err(PasswordError::AuditUnavailable)
+        })
+    }
+
+    /// [`Passwords::create_user`] on the caller's open transaction `tx` on the app database, with the same checks.
+    /// The credential and its audit entry ([`AuditLog::stage`], so the app database needs melt-data's
+    /// `audit_outbox`) commit or roll back with `tx`, so an app's own user row and audit entry land with the
+    /// credential or not at all. A refusal is audited directly, since nothing was granted. On a refusal `tx` is
+    /// still usable; on a store error the caller rolls it back.
+    pub fn create_user_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        admin: &Claims,
+        subject: &str,
+        one_time: &Redacted<String>,
+    ) -> Result<(), PasswordError> {
+        let out = self.create_in(tx, admin, subject, one_time);
+        if let Err(e) = &out {
+            let _ = self.audit_entry(
+                "password.create",
+                &admin.sub,
+                subject,
+                AuditResult::Denied,
+                describe(e),
+            );
+        }
+        out
+    }
+
+    fn create_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        admin: &Claims,
+        subject: &str,
+        one_time: &Redacted<String>,
+    ) -> Result<(), PasswordError> {
+        self.require_admin(admin)?;
+        if !valid_subject(subject) {
+            return Err(refused(Refusal::BadSubject));
+        }
+        self.policy
+            .check(subject, one_time.expose())
+            .map_err(PasswordError::Weak)?;
+        let phc = hash(self.policy.cost, one_time.expose().as_bytes())?;
+        let now = (self.clock)().to_string();
+        insert_credential(tx, admin, subject, &phc, &now)?;
+        self.audit
+            .stage(
+                tx,
+                &self.entry(
+                    "password.create",
+                    &admin.sub,
+                    subject,
+                    AuditResult::Allowed,
+                    CREATED_NOTE.into(),
+                ),
+                None,
+            )
+            .map_err(PasswordError::AuditUnavailable)
+    }
+
+    /// Make the existing subject `subject` an administrator. `admin` are the request's session claims: a full
+    /// session of an administrator who has rotated. The new administrator acts as one only once its own password
+    /// is rotated. Every outcome is audited as `password.grant_admin`.
+    pub fn grant_admin(&self, admin: &Claims, subject: &str) -> Result<(), PasswordError> {
+        let out = self.set_admin(admin, subject, true);
+        self.audited_admin_change("password.grant_admin", admin, subject, out)
+    }
+
+    /// Take administrator rights from `subject`, which keeps its password. `admin` as for
+    /// [`Passwords::grant_admin`]. Demoting the last administrator who has rotated is refused
+    /// ([`Refusal::LastAdmin`]), so melt-auth never leaves no one able to create a subject. Every outcome is
+    /// audited as `password.revoke_admin`.
+    pub fn revoke_admin(&self, admin: &Claims, subject: &str) -> Result<(), PasswordError> {
+        let out = self.set_admin(admin, subject, false);
+        self.audited_admin_change("password.revoke_admin", admin, subject, out)
+    }
+
+    /// Refuse ([`Refusal::LastAdmin`]) when `subject` is the last administrator who has rotated. An app calls it
+    /// before it disables an account in its own table, since the pre-issue hook, not melt-auth, holds that flag.
+    /// A subject that is not an administrator, or has not rotated, passes.
+    pub fn refuse_if_last_admin(&self, subject: &str) -> Result<(), PasswordError> {
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| last_admin_check(tx, subject))
+    }
+
+    fn audited_admin_change(
+        &self,
+        action: &str,
+        admin: &Claims,
+        subject: &str,
+        out: Result<(), PasswordError>,
+    ) -> Result<(), PasswordError> {
+        if let Err(e) = &out {
+            let _ = self.audit_entry(
+                action,
+                &admin.sub,
+                subject,
+                AuditResult::Denied,
+                describe(e),
+            );
+        }
+        out
+    }
+
+    fn set_admin(&self, admin: &Claims, subject: &str, grant: bool) -> Result<(), PasswordError> {
+        self.require_admin(admin)?;
+        if !valid_subject(subject) {
+            return Err(refused(Refusal::BadSubject));
+        }
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            if !grant {
+                last_admin_check(tx, subject)?;
+            }
+            let flag = if grant { "true" } else { "false" };
+            let r = tx.query(
+                "update password_credentials set admin = $2::boolean where subject = $1",
+                &[Some(subject), Some(flag)],
+            )?;
+            if r.affected() != Some(1) {
+                return Err(refused(Refusal::UnknownSubject));
+            }
+            let (action, note) = if grant {
+                ("password.grant_admin", "administrator granted")
+            } else {
+                ("password.revoke_admin", "administrator revoked")
+            };
+            self.audit_entry(
+                action,
+                &admin.sub,
+                subject,
+                AuditResult::Allowed,
+                note.into(),
             )
             .map_err(PasswordError::AuditUnavailable)
         })
