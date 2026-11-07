@@ -304,6 +304,73 @@ fn defeat_run_a_writable_broker_mount_reaches_the_provider() {
     );
 }
 
+/// A job that ran and was removed starts again under the same name as a `replace` of the generation the provider
+/// still holds, from a new session, as each tool job of a native snapshot does (feature
+/// `melt-native-snapshot-grant-tier-run`: the real server refused the second tool's `create` as `already-exists`).
+/// A retry of that start resends the same `replace` and starts nothing new.
+#[test]
+fn a_job_that_ended_starts_again_under_its_name_as_a_replace() {
+    let d = Dbl::new();
+    d.offer_replace(true);
+    let first = jobs(&d);
+    let a = first.start(&job("tool")).unwrap();
+    d.finish("tool", 0);
+    first.remove_ended("tool", &a.incarnation).unwrap();
+    let second = NativeJobs::new(
+        Arc::new(d.clone()),
+        "tasks",
+        "aaaaaaaa-0000-4000-8000-000000000002",
+    )
+    .unwrap();
+    let b = second.start(&job("tool")).unwrap();
+    assert_ne!(a.incarnation, b.incarnation);
+    assert_eq!(second.observe("tool").unwrap().phase, JobPhase::Running);
+    let again = second.start(&job("tool")).unwrap();
+    assert_eq!(again, b, "a retry starts nothing new");
+    assert_eq!(
+        d.effects(),
+        [
+            "create:tool",
+            "prepare:tool",
+            "activate:tool",
+            "remove:tool",
+            "replace:tool",
+            "prepare:tool",
+            "activate:tool",
+        ]
+    );
+    // A job still alive is never replaced: its create is refused.
+    let third = NativeJobs::new(
+        Arc::new(d.clone()),
+        "tasks",
+        "aaaaaaaa-0000-4000-8000-000000000003",
+    )
+    .unwrap();
+    let e = third.start(&job("tool")).unwrap_err();
+    assert!(format!("{e:?}").contains("already-exists"), "{e:?}");
+}
+
+/// The defeat run: a start that sends `create` for a name the provider still holds is refused `already-exists`, as
+/// the real server refused the snapshot's second tool job.
+#[test]
+fn defeat_run_a_create_over_an_ended_job_is_refused_already_exists() {
+    let d = Dbl::new();
+    d.offer_replace(true);
+    let first = jobs(&d);
+    let a = first.start(&job("tool")).unwrap();
+    d.finish("tool", 0);
+    first.remove_ended("tool", &a.incarnation).unwrap();
+    let second = NativeJobs::new(
+        Arc::new(d.clone()),
+        "tasks",
+        "aaaaaaaa-0000-4000-8000-000000000002",
+    )
+    .unwrap();
+    second.set_defeat(JobDefeat::CreateOverEndedJob);
+    let e = second.start(&job("tool")).unwrap_err();
+    assert!(format!("{e:?}").contains("already-exists"), "{e:?}");
+}
+
 /// A short per-test socket directory, removed on drop: a worktree or `$TMPDIR` path is too long for a socket
 /// (`unix-socket-path-too-long-in-worktrees`).
 fn socket_dir() -> melt_test::socket::SocketDir {

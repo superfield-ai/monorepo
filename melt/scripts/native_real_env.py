@@ -77,6 +77,17 @@ exec /usr/lib/postgresql/16/bin/postgres -D "$D" -p 6543 -c listen_addresses=127
   -c unix_socket_directories= -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap
 """
 
+PG_ANCHOR = """#!/bin/sh
+# The database service of the native snapshot's grant-tier run (melt/crates/melt-cli/tests/native_snapshot_real.rs).
+# It answers the service's tcp health check on 6543 and holds no data: initdb into the job's own /tmp with local
+# trust, no volume and no secret. The snapshot's data is testpg's, reached only through the admin role's CCSD brokers.
+set -eu
+D=/tmp/pg
+/usr/lib/postgresql/16/bin/initdb -D "$D" -U melt --auth=trust --no-sync >/dev/null
+exec /usr/lib/postgresql/16/bin/postgres -D "$D" -p 6543 -c listen_addresses=127.0.0.1 \\
+  -c unix_socket_directories= -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap -c fsync=off
+"""
+
 APP = """#!/bin/sh
 # The typical app, as small as the profile needs. seed: reach postgres through the relay, then exit 0.
 # serve: answer /healthz on 8080. worker: wait for work (the scheduler starts it).
@@ -117,7 +128,9 @@ def run(*cmd, **kw):
 
 def exported(ref):
     """The flat file system of the pinned image, as `docker export` writes it."""
-    run("docker", "pull", "-q", ref, stdout=subprocess.DEVNULL)
+    # A digest names the same bytes wherever they came from, so a pinned image already in docker is not pulled.
+    if subprocess.run(["docker", "image", "inspect", ref], capture_output=True).returncode != 0:
+        run("docker", "pull", "-q", ref, stdout=subprocess.DEVNULL)
     cid = subprocess.run(["docker", "create", ref, "true"], check=True, capture_output=True, text=True)
     cid = cid.stdout.strip()
     try:
@@ -143,7 +156,13 @@ def overlay(kind):
         files["run/secrets/" + s] = (0o644, b"")
     if kind == "postgres":
         files["usr/local/bin/melt-pg-start"] = (0o755, PG_START.encode())
+        files["usr/local/bin/melt-pg-anchor"] = (0o755, PG_ANCHOR.encode())
         files["var/lib/postgresql/data"] = None
+        # The native snapshot's tool jobs run from this image (melt-native-snapshot-grant-tier-run): the snapshot
+        # volume is mounted at /run/snapshot and the broker volume read-only at /run/pg-brokers, and a bind needs
+        # its mount point in the image.
+        files["run/snapshot"] = None
+        files["run/pg-brokers"] = None
     else:
         files["app"] = (0o755, APP.encode())
         files["www"] = None
@@ -468,6 +487,8 @@ def build(out, fixture):
     print("MELT_NATIVE_REAL_SPEC=%s" % spec)
     print("MELT_NATIVE_REAL_INTEGRATIONS=%s" % integ)
     print("MELT_NATIVE_REAL_QUEUE_PKI=%s" % pki)
+    # The image the native snapshot's grant-tier run deploys its database service and tool jobs from.
+    print("MELT_NATIVE_REAL_PG_IMAGE=%s@%s" % (REPOSITORY["postgres"], digests["postgres"]))
     for k, v in sorted(digests.items()):
         print("image %s: %s@%s (from %s)" % (k, REPOSITORY[k], v, PINNED[k]))
 

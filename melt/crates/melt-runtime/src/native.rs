@@ -518,7 +518,15 @@ pub struct Deployer<'a> {
     backend: &'a dyn Backend,
     state_path: PathBuf,
     opts: Options,
+    before_activate: Option<&'a BeforeActivate<'a>>,
 }
+
+/// The caller's step between a workload's `prepare` and its `activate`, given the workload's name and the exact
+/// prepared incarnation. `melt deploy` binds the incarnation's CCSD session there for the lower-security
+/// environment opt-in (feature `melt-deploy-accepts-env-opt-in`): the job is held at its barrier, has run no code,
+/// and is released only by the `activate` that follows. An `Err` names why: the deployer then stops that exact
+/// incarnation, never activates it, and fails the deploy with the reason.
+pub type BeforeActivate<'a> = dyn Fn(&str, &IncarnationId) -> Result<(), String> + 'a;
 
 #[derive(Debug, Default)]
 pub struct Report {
@@ -533,7 +541,48 @@ impl<'a> Deployer<'a> {
             backend,
             state_path,
             opts,
+            before_activate: None,
         }
+    }
+
+    /// Run `step` for every workload between its `prepare` and its `activate` ([`BeforeActivate`]).
+    pub fn with_before_activate(mut self, step: &'a BeforeActivate<'a>) -> Deployer<'a> {
+        self.before_activate = Some(step);
+        self
+    }
+
+    /// The caller's step for `name`'s prepared incarnation `inc`. On a refusal the exact incarnation is stopped:
+    /// it was held at its barrier and ran no code, and it is never activated.
+    fn run_before_activate(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        name: &str,
+        inc: &IncarnationId,
+    ) -> Result<(), String> {
+        let Some(step) = self.before_activate else {
+            return Ok(());
+        };
+        let Err(reason) = step(name, inc) else {
+            return Ok(());
+        };
+        let _ = self.send(
+            st,
+            desired,
+            name,
+            "stop-before-activate",
+            None,
+            Some(inc.clone()),
+            Mutation::Stop {
+                grace_secs: self.opts.stop_grace_secs,
+            },
+        );
+        if let Some(rec) = st.services.get_mut(name) {
+            rec.phase = Phase::Failed;
+            rec.note = Some(reason.clone());
+        }
+        let _ = st.save();
+        Err(reason)
     }
 
     fn scope(d: &DeploymentId, name: &str) -> Result<Scope, Refusal> {
@@ -773,6 +822,8 @@ impl<'a> Deployer<'a> {
         )?;
         let inc = Self::result_incarnation(&r)?;
         self.record_incarnation(st, &job.name, &inc, Phase::Intent)?;
+        self.run_before_activate(st, desired, &job.name, &inc)
+            .map_err(|why| fail(format!("job {}: {why}", job.name)))?;
         self.send(
             st,
             desired,
@@ -1267,6 +1318,12 @@ impl<'a> Deployer<'a> {
         inc: &IncarnationId,
         lines: &mut Vec<String>,
     ) -> Result<(), DeployError> {
+        self.run_before_activate(st, desired, &svc.name, inc)
+            .map_err(|why| DeployError::Failed {
+                reason: format!("{}: {why}", svc.name),
+                rolled_back: vec![],
+                lines: vec![],
+            })?;
         self.send(
             st,
             desired,

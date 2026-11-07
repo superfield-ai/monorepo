@@ -1872,6 +1872,20 @@ impl<T: Transport> WireBackend<T> {
         self
     }
 
+    /// `attest`: the prepared record of one `ccsd-proxy` incarnation, as this daemon journalled it
+    /// (`attest_wire.rs`): its domain, deployment, service id, generation, digest and activation
+    /// nonce, each id in hex. A caller that binds the incarnation's CCSD session reads it here, between
+    /// `prepare` and `activate` (feature `melt-deploy-accepts-env-opt-in`). The socket grant's op table
+    /// must name `attest`. It launches, signals and reads no secret.
+    pub fn attest(&self, incarnation: &IncarnationId) -> Result<Value, BackendError> {
+        let q =
+            json!({ "protocol": self.protocol(), "query": "attest", "incarnation": incarnation });
+        match self.call(&q) {
+            Err(e) => Err(BackendError::NotSent(e.message)),
+            Ok(r) => r,
+        }
+    }
+
     fn call(&self, v: &Value) -> Result<Result<Value, BackendError>, TransportError> {
         let line = match (&self.token, v.as_object()) {
             (Some(tok), Some(o)) => {
