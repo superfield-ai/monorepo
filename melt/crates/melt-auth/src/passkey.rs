@@ -79,7 +79,7 @@ use webauthn_rp::{
     PublicKeyCredentialCreationOptions, Registration, RegistrationServerState,
 };
 
-/// Layer-two DDL for passkeys. Include it in the application's master seed.
+/// Layer-two DDL for passkeys. Name it in the master seed: `"include": ["melt-auth/passkey"]` (`melt migrate`).
 pub const PASSKEY_DDL: &[&str] = &[
     // One random WebAuthn user handle per subject, so the subject string never reaches an authenticator.
     "CREATE TABLE IF NOT EXISTS passkey_users (

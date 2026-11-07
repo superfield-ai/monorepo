@@ -45,7 +45,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Layer-two DDL for passwords. Include it in the application's master seed.
+/// Layer-two DDL for passwords. Name it in the master seed: `"include": ["melt-auth/password"]` (`melt migrate`).
 pub const PASSWORD_DDL: &[&str] = &[
     // `phc` is the Argon2id PHC string: algorithm, cost, the per-user salt, and the hash. Never the password.
     // `bootstrap` marks the one administrator `bootstrap_admin` created; the partial index allows only one.

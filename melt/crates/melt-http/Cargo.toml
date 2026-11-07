@@ -53,5 +53,9 @@ name = "session_cookie"
 required-features = ["auth"]
 
 [[test]]
+name = "session_restricted"
+required-features = ["auth"]
+
+[[test]]
 name = "telemetry"
 required-features = ["auth"]

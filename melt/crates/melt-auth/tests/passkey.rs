@@ -522,14 +522,95 @@ fn a_credential_that_belongs_to_another_user_is_refused() {
     );
 }
 
+/// The options with what changes on every call taken out: the challenge. What is left is what a caller can compare.
+fn options_shape(options: &str) -> Value {
+    let mut v: Value = serde_json::from_str(options).unwrap();
+    v.as_object_mut().unwrap().remove("challenge");
+    v
+}
+
+fn allowed_ids(options: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(options).unwrap();
+    v["allowCredentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The structure of the options with the credential ids blanked: keys, values, the number of credentials, and each id's
+/// length.
+fn options_skeleton(options: &str) -> Value {
+    let mut v = options_shape(options);
+    for c in v["allowCredentials"].as_array_mut().unwrap() {
+        let len = c["id"].as_str().unwrap().len();
+        c["id"] = Value::from(len);
+    }
+    v
+}
+
+/// Decided 7 November 2026 (`docs/decisions.md`): a subject with no passkey gets decoy options, never a refusal, so the
+/// passkey path does not reveal whether a username has a passkey. The defeat run: answer `NoCredentials` again for a
+/// subject with no credential, or offer it a fresh random id each call, and this test fails.
 #[test]
-fn a_subject_with_no_passkey_cannot_start_an_assertion() {
+fn defeat_run_a_subject_with_no_passkey_is_indistinguishable_from_one_with_a_passkey() {
     let env = Env::new();
     let pk = env.passkeys();
+    let _alice = enrolled(&pk, "alice");
+    let real = pk.begin_assertion("alice", IP).unwrap();
+    let decoy = pk.begin_assertion("nobody", IP).unwrap();
+    // The same keys and values, one credential each, ids of one length, the same transports.
+    assert_eq!(options_skeleton(&decoy), options_skeleton(&real));
+    // Asked again, each subject is offered the same credential: a decoy does not change between calls.
+    let again = pk.begin_assertion("nobody", IP).unwrap();
+    assert_eq!(allowed_ids(&again), allowed_ids(&decoy));
     assert_eq!(
-        refusal(pk.begin_assertion("nobody", IP)),
-        Refusal::NoCredentials
+        allowed_ids(&pk.begin_assertion("alice", IP).unwrap()),
+        allowed_ids(&real)
     );
+    // Another subject gets another decoy.
+    let other = pk.begin_assertion("somebody-else", IP).unwrap();
+    assert_ne!(allowed_ids(&other), allowed_ids(&decoy));
+    // Each start stored a ceremony, as a real one does.
+    assert_eq!(
+        env.scalar("select count(*)::text from passkey_ceremonies where kind = 'assert'"),
+        "5"
+    );
+}
+
+#[test]
+fn a_decoy_assertion_signs_no_one_in() {
+    let env = Env::new();
+    let pk = env.passkeys();
+    // Mallory holds a real passkey, and answers the decoy challenge for a subject with none.
+    let mut mallory = enrolled(&pk, "mallory");
+    let decoy = pk.begin_assertion("nobody", IP).unwrap();
+    assert_eq!(
+        refusal(pk.finish_assertion("nobody", IP, mallory.assert(&decoy).as_bytes())),
+        Refusal::CredentialOfAnotherUser
+    );
+    // An authenticator nobody registered is unknown, as against a real subject.
+    let mut stranger = authenticator();
+    let decoy = pk.begin_assertion("nobody", IP).unwrap();
+    assert_eq!(
+        refusal(pk.finish_assertion("nobody", IP, stranger.assert(&decoy).as_bytes())),
+        Refusal::UnknownCredential
+    );
+    assert!(env
+        .audit_actions()
+        .contains(&"passkey.assert:nobody:denied".to_string()));
+}
+
+#[test]
+fn processes_that_share_the_decoy_key_offer_one_subject_the_same_decoy() {
+    let env = Env::new();
+    let a = env.passkeys().with_decoy_key([9u8; 32]);
+    let b = env.passkeys().with_decoy_key([9u8; 32]);
+    let c = env.passkeys().with_decoy_key([8u8; 32]);
+    let from_a = allowed_ids(&a.begin_assertion("nobody", IP).unwrap());
+    assert_eq!(from_a, allowed_ids(&b.begin_assertion("nobody", IP).unwrap()));
+    assert_ne!(from_a, allowed_ids(&c.begin_assertion("nobody", IP).unwrap()));
 }
 
 #[test]
