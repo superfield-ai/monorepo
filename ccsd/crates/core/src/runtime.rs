@@ -196,7 +196,9 @@ pub struct Config {
     #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
     pub defeat_db_broker_uid: bool,
     /// Test-only: let any peer bind a session for another UID with
-    /// [`Runtime::operator_bind_session`], skipping the administrator check.
+    /// [`Runtime::operator_bind_session`], or import a vault secret with
+    /// [`Runtime::import_secret`] and [`Runtime::import_new_secret`],
+    /// skipping the administrator check.
     /// The defeat run of `tests/operator_cli.rs` sets it. It exists only
     /// under `cfg(test)` or the `test-defeat-operator-admin` feature, which
     /// only this crate's own dev-dependency turns on.
