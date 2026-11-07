@@ -16,6 +16,12 @@
 //!
 //! Defeat run: in `crates/melt-cli/src/deploy/snapshot.rs`, `Db::tool`, set `s.user = None` so the tool container
 //! runs as root. The dump is then owned by uid 0, and the owner assertion fails.
+//!
+//! Not ported to brokers yet (feature `melt-snapshot-password-secret-refused-and-grant-run`, melt
+//! `docs/decisions.md` 2026-11-07). Its spec still names `password_secret`, which a snapshot now refuses by name, so
+//! the first deploy exits 2 with that refusal. A broker admits only its session's principal UID, and here the
+//! health check runs as root while the tools run as `999`, through the same broker for the dump. The port waits
+//! for a decision that names the dump's broker for the service user.
 
 #[path = "../../melt-runtime/tests/support/mod.rs"]
 mod support;

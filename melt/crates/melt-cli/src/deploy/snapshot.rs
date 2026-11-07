@@ -754,33 +754,15 @@ fn run_restore(
     let result = (|| {
         db.write_private(&dir.join("prepare.sql"), &prepare)?;
         db.write_private(&dir.join("swap.sql"), &swap)?;
-        db.run(
-            tools,
-            dir,
-            "psql",
-            psql("prepare.sql")?,
-            "restore: prepare",
-        )?;
+        db.run(tools, dir, "psql", psql("prepare.sql")?, "restore: prepare")?;
         let mut args = db.conn(STAGING)?;
         args.extend([
             "--exit-on-error".into(),
             "--single-transaction".into(),
             format!("{target}/dump"),
         ]);
-        db.run(
-            tools,
-            dir,
-            "pg_restore",
-            args,
-            "restore: pg_restore",
-        )?;
-        db.run(
-            tools,
-            dir,
-            "psql",
-            psql("swap.sql")?,
-            "restore: swap",
-        )
+        db.run(tools, dir, "pg_restore", args, "restore: pg_restore")?;
+        db.run(tools, dir, "psql", psql("swap.sql")?, "restore: swap")
     })();
     for f in ["prepare.sql", "swap.sql"] {
         let _ = fs::remove_file(dir.join(f));
@@ -931,7 +913,9 @@ mod tests {
             if !brokers {
                 spec.snapshot.as_mut().unwrap().brokers = None;
             }
-            let e = database(&spec).err().expect("a password snapshot is refused");
+            let e = database(&spec)
+                .err()
+                .expect("a password snapshot is refused");
             assert!(e.contains("snapshot: password_secret is refused"), "{e}");
             assert!(e.contains("service db's pg health check names it"), "{e}");
         }

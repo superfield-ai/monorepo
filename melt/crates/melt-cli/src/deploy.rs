@@ -3994,10 +3994,15 @@ mod tests {
         for net in ["    network: host\n", "    network: private\n", ""] {
             let e = Spec::parse(&snap_text_pw(net, SNAP_PW)).unwrap_err();
             assert!(
-                e.contains("snapshot: password_secret is refused: service db's pg health check names it"),
+                e.contains(
+                    "snapshot: password_secret is refused: service db's pg health check names it"
+                ),
                 "{e}"
             );
-            assert!(e.contains("only through the admin role's CCSD brokers"), "{e}");
+            assert!(
+                e.contains("only through the admin role's CCSD brokers"),
+                "{e}"
+            );
             let e = Spec::parse(&snap_text_pw(net, SNAP)).unwrap_err();
             assert!(e.contains("snapshot: password_secret is refused"), "{e}");
             assert!(Spec::parse(&snap_text_pw(net, "")).is_ok(), "{net:?}");
@@ -4588,7 +4593,9 @@ mod tests {
         assert!(e.contains("snapshot: password_secret is refused"), "{e}");
         let e = refused("", pw);
         assert!(
-            e.contains("snapshot: password_secret is refused: service db's pg health check names it"),
+            e.contains(
+                "snapshot: password_secret is refused: service db's pg health check names it"
+            ),
             "{e}"
         );
 
