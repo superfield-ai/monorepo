@@ -2425,6 +2425,9 @@ mod tests {
             let provider = FixtureProvider::new();
             provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
             provider.set_egress(&["db"]);
+            // The real server keeps a scope after its incarnation is removed, so each tool job after the first is
+            // a replace of the one before (feature melt-native-snapshot-grant-tier-run).
+            provider.offer_replace(true);
             provider.set_volume_root(&dir.join("vols"));
             serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
             Native {

@@ -763,6 +763,8 @@ fn native_provider(
     let provider = FixtureProvider::new();
     provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
     provider.set_egress(&["db"]);
+    // Each tool job after the first is a replace of the one before, as on the real server.
+    provider.offer_replace(true);
     provider.set_volume_root(&env.dir);
     serve(&env.dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
