@@ -2,7 +2,9 @@
 //! administrator's vault calls `melt init-host` stores database role passwords with (`VaultInit`,
 //! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), and the
 //! SCRAM verifier release that bootstraps a Postgres server without its admin password (`ScramVerifierRelease`),
-//! and the static secret release (`SecretRelease`) that hands melt-auth its first administrator's password.
+//! and the static secret release (`SecretRelease`) that hands melt-auth its first administrator's password,
+//! and the session prepare and watcher bind with environment (`SessionPrepare`, `WatcherSessionBindEnv`) that
+//! `melt deploy` sends between a fastenv prepare and activate for the lower-security environment opt-in.
 //!
 //! Melt links `ccsd-protocol` for the wire format. That crate owns the framing, the message types, the
 //! error codes, and the deterministic CBOR codec. This module owns only the connection: the timeouts,
@@ -79,6 +81,23 @@ fn protocol(what: &str) -> CcsdError {
 pub struct KeyInfo {
     pub key_id: KeyId,
     pub public_key: [u8; PUBLIC_KEY_LEN],
+}
+
+/// The prepared fastenv incarnation a session is for, as fastenv's `attest` read reports it, and the secret
+/// path and tier the session's `Authorize` names. Every field is an intent: CCSD's watcher reads the prepared
+/// record from fastenv itself and refuses a bind that does not match it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRequest {
+    pub domain: String,
+    pub deployment: String,
+    pub service_id: [u8; 16],
+    pub generation: u64,
+    pub incarnation_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub nonce: [u8; 16],
+    pub path: String,
+    pub tier: u8,
+    pub local_lifetime_secs: u64,
 }
 
 /// One connection to `ccsd`.
@@ -251,6 +270,64 @@ impl CcsdClient {
             _ => Err(protocol(
                 "ScramVerifierRelease did not get its ScramVerifierReleased",
             )),
+        }
+    }
+
+    /// Prepare an inactive session for one prepared fastenv incarnation (wire type 39, runtime chapter 7 step
+    /// 2). CCSD takes this process's kernel UID as the principal and checks `Authorize` on `path` at `tier` under
+    /// its policy. The session stays inactive until a watcher bind ties it to that incarnation. Returns its id.
+    pub fn session_prepare(&mut self, s: &SessionRequest) -> Result<[u8; 16], CcsdError> {
+        match self.call(Message::SessionPrepare {
+            service_id: s.service_id,
+            incarnation_id: s.incarnation_id,
+            nonce: s.nonce,
+            digest: s.digest,
+            job_deadline: None,
+            path: s.path.clone(),
+            tier: s.tier,
+            assurance: 0,
+            local_lifetime_secs: s.local_lifetime_secs,
+            upstream_lifetime_secs: None,
+            scopes: Vec::new(),
+            destination: None,
+            // The daemon maps every value but `file` to `ccsd-proxy`: the session is the activation binding.
+            delivery_mode: 2,
+        })? {
+            Message::SessionPrepared { session_id } => Ok(session_id),
+            _ => Err(protocol("SessionPrepare did not get its SessionPrepared")),
+        }
+    }
+
+    /// Bind `session` to the prepared incarnation through CCSD's enrolled lifecycle watcher and set each
+    /// `(variable, static secret path)` in that incarnation's environment at its activation (wire type 72, the
+    /// lower-security opt-in of ccsd ADR 0012). CCSD presents the receipt and the variables to fastenv itself and
+    /// answers `ControlOk`: no value ever comes back to this client. A refusal is CCSD's `RuntimeRefused`, whose
+    /// reason names the fault, such as `DevelopmentOnly` when the applied policy is not a Development profile.
+    pub fn watcher_session_bind_env(
+        &mut self,
+        session: [u8; 16],
+        s: &SessionRequest,
+        env: &[(String, String)],
+    ) -> Result<(), CcsdError> {
+        match self.call(Message::WatcherSessionBindEnv {
+            session_id: session,
+            domain: s.domain.clone(),
+            deployment: s.deployment.clone(),
+            service_id: s.service_id,
+            generation: s.generation,
+            incarnation_id: s.incarnation_id,
+            digest: s.digest,
+            nonce: s.nonce,
+            env: env
+                .iter()
+                .map(|(name, path)| ccsd_protocol::EnvBinding {
+                    name: name.clone(),
+                    path: path.clone(),
+                })
+                .collect(),
+        })? {
+            Message::ControlOk => Ok(()),
+            _ => Err(protocol("WatcherSessionBindEnv did not get ControlOk")),
         }
     }
 

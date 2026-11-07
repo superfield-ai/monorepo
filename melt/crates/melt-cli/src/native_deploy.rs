@@ -40,11 +40,161 @@ use sha2::{Digest, Sha256};
 
 use crate::deploy::plan::{refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
-use crate::deploy::{Report, Spec, Step, Workload};
+use crate::deploy::{DbCredentials, Report, Spec, Step, Workload};
 use crate::scheduler_wiring::{ScaleDeps, WireConfig};
+use melt_cred::ccsd::{CcsdClient, CcsdError, SessionRequest};
+use std::collections::BTreeMap;
 
 /// The principal the scheduler loop of `melt deploy` acts as in its reservation authority.
 pub const SCHEDULER_PRINCIPAL: &str = "melt-deploy-scheduler";
+
+/// The credential mode whose job fastenv holds at its barrier until a CCSD activation receipt.
+const MODE_CCSD_PROXY: &str = "ccsd-proxy";
+/// The variable CCSD sets for the lower-security opt-in (`docs/design/pg.md`, "Connection settings").
+pub const DB_PASSWORD_ENV: &str = "MELT_DB_PASSWORD";
+/// The tier of a static secret CCSD sets in the environment (ccsd ADR 0012): Tier 0, as `melt init-host` stores it.
+const ENV_SECRET_TIER: u8 = 0;
+/// The session's local lifetime. CCSD caps every session at 60 seconds (runtime chapter 7, step 2).
+const ENV_SESSION_SECS: u64 = 60;
+/// How long one call to the CCSD daemon may take. A bind waits on CCSD's own read of fastenv.
+const CCSD_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A workload's database entry that opted into `ccsd-env-lower-security` (feature `melt-deploy-accepts-env-opt-in`,
+/// `docs/design/deploy.md`, "Database passwords"). Between the workload's `prepare` and its `activate`,
+/// `melt deploy` reads the prepared record with fastenv's `attest`, prepares a CCSD session for that exact
+/// incarnation as its own UID, and sends `WatcherSessionBindEnv` (ccsd wire type 72) for `MELT_DB_PASSWORD` from
+/// the static secret `path`. CCSD's watcher checks the intent against the record it reads from fastenv itself,
+/// releases the value under its typed policy, which must be a Development profile (ccsd ADR 0008), and presents the
+/// receipt and the variable to fastenv as one type 71. fastenv sets the variable only in that incarnation's barrier
+/// release, so the workload sees it only after activation. The value never reaches `melt deploy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvOptIn {
+    pub ccsd_socket: PathBuf,
+    /// The variable CCSD sets: `MELT_DB_PASSWORD` under the entry's `env_prefix`, beside the entry's other keys.
+    pub variable: String,
+    /// The static secret, `/melt/db-env/<role>`, where `melt init-host --ccsd-env-lower-security` stores it.
+    pub path: String,
+}
+
+/// Every opted-in workload of `spec`, by name. A workload has at most one opt-in entry on the native provider, and an
+/// entry with no `ccsd_socket` is refused, both by `map_as`.
+pub fn env_opt_ins(spec: &Spec) -> BTreeMap<String, EnvOptIn> {
+    spec.jobs
+        .iter()
+        .chain(&spec.services)
+        .filter_map(|w| {
+            w.databases.iter().find_map(|db| match &db.credentials {
+                DbCredentials::EnvLowerSecurity {
+                    ccsd_socket: Some(s),
+                    ..
+                } => Some((
+                    w.name.clone(),
+                    EnvOptIn {
+                        ccsd_socket: s.clone(),
+                        variable: format!("{}{DB_PASSWORD_ENV}", db.env_prefix),
+                        path: format!("{}{}", crate::init_host::ENV_PATH_PREFIX, db.role),
+                    },
+                )),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+fn unhex<const N: usize>(rec: &serde_json::Value, key: &str) -> Result<[u8; N], String> {
+    let text = rec[key]
+        .as_str()
+        .ok_or_else(|| format!("fastenv's attest record has no {key}"))?
+        .replace('-', "");
+    let b = text.as_bytes();
+    if b.len() != N * 2 {
+        return Err(format!("fastenv's attest record {key} is not {N} bytes"));
+    }
+    let mut out = [0u8; N];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("fastenv's attest record {key} is not hex"))?;
+    }
+    Ok(out)
+}
+
+/// The session request for the prepared record fastenv's `attest` returned.
+fn session_request(rec: &serde_json::Value, path: &str) -> Result<SessionRequest, String> {
+    let text = |k: &str| {
+        rec[k]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("fastenv's attest record has no {k}"))
+    };
+    Ok(SessionRequest {
+        domain: text("domain")?,
+        deployment: text("deployment")?,
+        service_id: unhex(rec, "service_id")?,
+        generation: rec["generation"]
+            .as_u64()
+            .ok_or("fastenv's attest record has no generation")?,
+        incarnation_id: unhex(rec, "incarnation")?,
+        digest: unhex(rec, "digest")?,
+        nonce: unhex(rec, "nonce")?,
+        path: path.to_owned(),
+        tier: ENV_SECRET_TIER,
+        local_lifetime_secs: ENV_SESSION_SECS,
+    })
+}
+
+/// CCSD's refusal of the opt-in, by name. `DevelopmentOnly` is the profile rule of ccsd ADR 0008.
+fn env_refusal(step: &str, e: CcsdError) -> String {
+    let mode = melt_pg::CredentialMode::ENVIRONMENT;
+    match e {
+        CcsdError::RuntimeRefused { reason, .. } if reason.contains("DevelopmentOnly") => format!(
+            "database credentials {mode} is development-only (ccsd ADR 0008), and CCSD refused it by name ({reason}): its applied policy is not a Development profile. Use the default, {}",
+            melt_pg::CredentialMode::BROKER
+        ),
+        other => format!("database credentials {mode}: CCSD refused the {step}: {other}"),
+    }
+}
+
+/// Bind the opted-in workload's prepared incarnation `inc` through CCSD with its variable ([`EnvOptIn`]).
+fn bind_env(
+    backend: &WireBackend<UnixTransport>,
+    opt: &EnvOptIn,
+    inc: &IncarnationId,
+) -> Result<(), String> {
+    let mode = melt_pg::CredentialMode::ENVIRONMENT;
+    let rec = backend.attest(inc).map_err(|e| {
+        format!("database credentials {mode}: cannot read the prepared record of incarnation {inc} from fastenv; the deploy token's grant needs the op attest: {e}")
+    })?;
+    let req = session_request(&rec, &opt.path)?;
+    let mut c = CcsdClient::connect(&opt.ccsd_socket, CCSD_CALL_TIMEOUT).map_err(|e| {
+        format!(
+            "database credentials {mode}: cannot reach the CCSD daemon at {}: {e}",
+            opt.ccsd_socket.display()
+        )
+    })?;
+    let session = c
+        .session_prepare(&req)
+        .map_err(|e| env_refusal("session prepare", e))?;
+    c.watcher_session_bind_env(session, &req, &[(opt.variable.clone(), opt.path.clone())])
+        .map_err(|e| env_refusal("watcher bind with environment", e))
+}
+
+/// The deploy's step between prepare and activate: bind every opted-in workload, and nothing else.
+fn before_activate(
+    backend: &WireBackend<UnixTransport>,
+    opts: &BTreeMap<String, EnvOptIn>,
+    name: &str,
+    inc: &IncarnationId,
+) -> Result<(), String> {
+    let Some(opt) = opts.get(name) else {
+        return Ok(());
+    };
+    let bound = bind_env(backend, opt, inc);
+    // TEST HOOK (test build only): the check that nothing in the held job has the value yet, run at the one moment
+    // between the bind and the activate.
+    #[cfg(test)]
+    env_opt_in_tests::observe_before_activation(name, inc);
+    bound
+}
 
 const MIB: u64 = 1 << 20;
 
@@ -223,6 +373,53 @@ fn map_as(
         let kind = if section == "jobs" { "job" } else { "service" };
         refuse("profile", &format!("a native {kind} names its profile"));
     }
+    // The lower-security opt-in (`EnvOptIn`): fastenv holds the job at its barrier until a CCSD receipt, which only
+    // `ccsd-proxy` does, and `melt deploy` binds its session through the CCSD daemon the block names.
+    let opted: Vec<&DbCredentials> = w
+        .databases
+        .iter()
+        .map(|d| &d.credentials)
+        .filter(|c| matches!(c, DbCredentials::EnvLowerSecurity { .. }))
+        .collect();
+    let env_opt_in = !opted.is_empty();
+    if opted.len() > 1 {
+        refuse(
+            "databases",
+            "one session bind delivers one entry's variable, so a native workload names ccsd-env-lower-security in one entry at most",
+        );
+    }
+    if env_opt_in {
+        if opted.iter().any(|c| {
+            matches!(
+                c,
+                DbCredentials::EnvLowerSecurity {
+                    ccsd_socket: None,
+                    ..
+                }
+            )
+        }) {
+            refuse(
+                "database.ccsd_socket",
+                "ccsd-env-lower-security binds the workload's session through the CCSD daemon between prepare and activate; name its socket",
+            );
+        }
+        if w.native
+            .credentials
+            .as_deref()
+            .is_some_and(|m| m != MODE_CCSD_PROXY)
+        {
+            refuse(
+                "credentials.mode",
+                "ccsd-env-lower-security needs ccsd-proxy, the mode whose job fastenv holds at its barrier until CCSD's receipt; drop credentials or name ccsd-proxy",
+            );
+        }
+        if w.native.scale.is_some() {
+            refuse(
+                "scale",
+                "the scheduler loop binds no replica's CCSD session, so a scaled service cannot take ccsd-env-lower-security",
+            );
+        }
+    }
     // A fastenv server admits no workload without a disk and a cpu bound (`unbounded-limit` at prepare). Refuse
     // here, at plan time, by the spec field to set (`docs/design/deploy.md`, "Native resource bounds").
     if w.native.disk_mb.is_none() {
@@ -252,6 +449,17 @@ fn map_as(
     } else {
         (cpus, disk_bytes)
     };
+    #[allow(unused_mut)]
+    let mut env = w.env.clone();
+    // DEFEAT HOOK (test build only): the opted-in variable is put in the spec at create, before prepare, instead of
+    // being set by CCSD at activation. The before-activation check must then fail.
+    #[cfg(test)]
+    if env_opt_in {
+        if let Some((k, v)) = env_opt_in_tests::RELEASE_BEFORE_PREPARE.with(|d| d.borrow().clone())
+        {
+            env.insert(k, v);
+        }
+    }
     let repository = match (image.registry(), image.repository()) {
         // An imported layout is pulled from the node registry, under the image's own repository path.
         (_, Some(p)) if w.layout.is_some() => match node {
@@ -273,7 +481,7 @@ fn map_as(
             digest: image.digest().to_string(),
         },
         command,
-        env: w.env.clone(),
+        env,
         network: NetworkSpec {
             egress: w.native.egress.clone(),
             ingress: w.native.ingress.clone(),
@@ -288,11 +496,11 @@ fn map_as(
         tier: tier.to_owned(),
         profile: w.native.profile.clone().unwrap_or_default(),
         credentials: Credentials {
-            mode: w
-                .native
-                .credentials
-                .clone()
-                .unwrap_or_else(|| "none".into()),
+            mode: match (&w.native.credentials, env_opt_in) {
+                (Some(m), _) => m.clone(),
+                (None, true) => MODE_CCSD_PROXY.into(),
+                (None, false) => "none".into(),
+            },
         },
         volumes: w
             .volumes
@@ -1324,7 +1532,9 @@ fn reconcile(
     want: &Desired,
 ) -> Result<Report, String> {
     let path = State::path_for(&spec.root, &want.deployment);
-    let d = Deployer::new(backend, path, options(spec));
+    let opts = env_opt_ins(spec);
+    let step = |name: &str, inc: &IncarnationId| before_activate(backend, &opts, name, inc);
+    let d = Deployer::new(backend, path, options(spec)).with_before_activate(&step);
     report_of(d.reconcile(want))
 }
 
@@ -1342,7 +1552,9 @@ fn reconcile_guarded(
     };
     let tools = ProviderTools::new(spec)?;
     let path = State::path_for(&spec.root, &want.deployment);
-    let d = Deployer::new(backend, path, options(spec));
+    let opts = env_opt_ins(spec);
+    let step = |name: &str, inc: &IncarnationId| before_activate(backend, &opts, name, inc);
+    let d = Deployer::new(backend, path, options(spec)).with_before_activate(&step);
     let mut taken: Option<String> = None;
     let result = d.reconcile_with(want, &mut |job, lines| {
         if taken.is_some() || !snap.before.iter().any(|b| b == job) {
@@ -3166,3 +3378,6 @@ mod tests {
         assert!(!reg.blobs.lock().unwrap().contains_key(&manifest));
     }
 }
+
+#[cfg(test)]
+mod env_opt_in_tests;
