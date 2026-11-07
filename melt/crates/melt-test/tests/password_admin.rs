@@ -148,7 +148,10 @@ fn a_stored_rotated_admin_signs_in_with_a_full_session_and_creates_a_subject() {
             &["admin"],
         )
         .unwrap();
-    assert!(!signed.restricted, "a rotated administrator gets a full session");
+    assert!(
+        !signed.restricted,
+        "a rotated administrator gets a full session"
+    );
     let claims = sessions.authenticate(&signed.session.token).unwrap();
     assert_eq!(claims.sub, "root");
 
@@ -173,7 +176,10 @@ fn a_stored_rotated_admin_signs_in_with_a_full_session_and_creates_a_subject() {
 
     // The row is a rotated, non-bootstrap administrator stored as Argon2id, never as the password.
     let dump = env.dump();
-    assert!(dump.contains("root $argon2id$v=19$m=19456,t=2,p=1$"), "{dump}");
+    assert!(
+        dump.contains("root $argon2id$v=19$m=19456,t=2,p=1$"),
+        "{dump}"
+    );
     assert!(dump.contains(" false true false"), "{dump}");
     assert_absent("password_credentials", &dump, &password);
 }

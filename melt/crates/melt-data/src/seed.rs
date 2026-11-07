@@ -536,10 +536,22 @@ mod tests {
             vec![B[0], A[0], "CREATE TABLE IF NOT EXISTS mine (id INT)"]
         );
         for (text, want) in [
-            (r#"{"version": 1, "include": ["x/zzz"], "statements": []}"#, "unknown include"),
-            (r#"{"version": 1, "include": ["x/a", "x/a"], "statements": []}"#, "included twice"),
-            (r#"{"version": 1, "include": "x/a", "statements": []}"#, "list of names"),
-            (r#"{"version": 1, "include": ["x/bad"], "statements": []}"#, "IF NOT EXISTS"),
+            (
+                r#"{"version": 1, "include": ["x/zzz"], "statements": []}"#,
+                "unknown include",
+            ),
+            (
+                r#"{"version": 1, "include": ["x/a", "x/a"], "statements": []}"#,
+                "included twice",
+            ),
+            (
+                r#"{"version": 1, "include": "x/a", "statements": []}"#,
+                "list of names",
+            ),
+            (
+                r#"{"version": 1, "include": ["x/bad"], "statements": []}"#,
+                "IF NOT EXISTS",
+            ),
         ] {
             match parse_seed_with(text, &resolve) {
                 Err(SeedError::Invalid(m)) => assert!(m.contains(want), "{text}: {m}"),

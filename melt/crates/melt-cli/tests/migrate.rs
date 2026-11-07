@@ -209,10 +209,7 @@ fn migrate_applies_the_layer_two_ddl_a_seed_includes() {
         "ledger",
     ] {
         let r = admin
-            .query(
-                "select (to_regclass($1) is not null)::text",
-                &[Some(table)],
-            )
+            .query("select (to_regclass($1) is not null)::text", &[Some(table)])
             .unwrap();
         assert_eq!(r.rows[0][0].as_deref(), Some("true"), "{table} is missing");
     }

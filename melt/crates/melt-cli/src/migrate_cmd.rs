@@ -37,7 +37,10 @@ pub const INCLUDES: &[(&str, &[&str])] = &[
 
 /// The statements `include` names `name`, or `None` for a name `melt migrate` does not know.
 pub fn layer_two(name: &str) -> Option<&'static [&'static str]> {
-    INCLUDES.iter().find(|(n, _)| *n == name).map(|(_, ddl)| *ddl)
+    INCLUDES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, ddl)| *ddl)
 }
 
 /// The connection settings, through `melt_pg::ConnectOptions::from_config`, so an application command that opens the
@@ -214,8 +217,8 @@ mod tests {
         for (name, ddl) in INCLUDES {
             assert_eq!(layer_two(name), Some(*ddl), "{name}");
             let text = format!(r#"{{"version": 1, "include": ["{name}"], "statements": []}}"#);
-            let seed = seed::parse_seed_with(&text, &layer_two)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let seed =
+                seed::parse_seed_with(&text, &layer_two).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(seed.statements.len(), ddl.len(), "{name}");
         }
         assert_eq!(layer_two("melt-auth/nothing"), None);

@@ -609,8 +609,14 @@ fn processes_that_share_the_decoy_key_offer_one_subject_the_same_decoy() {
     let b = env.passkeys().with_decoy_key([9u8; 32]);
     let c = env.passkeys().with_decoy_key([8u8; 32]);
     let from_a = allowed_ids(&a.begin_assertion("nobody", IP).unwrap());
-    assert_eq!(from_a, allowed_ids(&b.begin_assertion("nobody", IP).unwrap()));
-    assert_ne!(from_a, allowed_ids(&c.begin_assertion("nobody", IP).unwrap()));
+    assert_eq!(
+        from_a,
+        allowed_ids(&b.begin_assertion("nobody", IP).unwrap())
+    );
+    assert_ne!(
+        from_a,
+        allowed_ids(&c.begin_assertion("nobody", IP).unwrap())
+    );
 }
 
 #[test]
