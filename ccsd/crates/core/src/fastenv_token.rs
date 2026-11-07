@@ -28,6 +28,12 @@
 //!   new token ([`crate::fastenv_source::FastenvSource::probe`]). fastenv
 //!   binds a token to the process it was issued to, so a token issued to
 //!   another process is refused there, and ccsd keeps its current one.
+//! * **Each token is judged once.** The file's identity (inode, size and
+//!   times) only says when to read it again. A rename over `token_file`
+//!   updates the replaced file's ctime a moment before the path shows the new
+//!   file, so a reread can see the old file with a new identity. ccsd keeps
+//!   the SHA-256 digest of the last token it judged and treats the same token
+//!   text as unchanged: it is never presented, adopted or logged twice.
 //! * **An expired token is never adopted,** and the moment the current one
 //!   ends is logged once: the watcher then reads nothing, renews nothing, and
 //!   every session lapses at its own deadline.
@@ -37,6 +43,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::binding::LifecycleSource;
 use crate::fastenv_source::FastenvSource;
@@ -199,19 +206,24 @@ pub struct TokenFile {
     /// The peer the enrollment pinned: a token is never shown to another.
     pinned_peer: String,
     seen: Option<FileId>,
+    /// The SHA-256 digest of the last token text judged, adopted or refused.
+    /// The same token is never judged again, whatever the file's identity.
+    judged: Option<[u8; 32]>,
     /// When the token the source presents ends, if ccsd could read it.
     current_exp_ms: Option<u64>,
     expiry_logged: bool,
 }
 
 impl TokenFile {
-    /// `token_file` as enrollment read it: `seen` is the file it read, and
-    /// `current_exp_ms` the end of the token it gave the source, if any.
+    /// `token_file` as enrollment read it: `seen` is the file it read,
+    /// `judged` the token line enrollment judged, and `current_exp_ms` the end
+    /// of the token it gave the source, if any.
     pub(crate) fn new(
         path: PathBuf,
         max_bytes: u64,
         pinned_peer: String,
         seen: Option<&std::fs::Metadata>,
+        judged: Option<&str>,
         current_exp_ms: Option<u64>,
     ) -> Self {
         Self {
@@ -219,6 +231,7 @@ impl TokenFile {
             max_bytes,
             pinned_peer,
             seen: seen.map(FileId::of),
+            judged: judged.map(digest),
             current_exp_ms,
             expiry_logged: false,
         }
@@ -284,6 +297,12 @@ impl TokenFile {
             Some(t) => t,
             None => return Reread::Refused("it does not hold one token line".into()),
         };
+        // The same token under a new file identity is not a new token.
+        let d = digest(token);
+        if self.judged == Some(d) {
+            return Reread::Unchanged;
+        }
+        self.judged = Some(d);
         let claims = match read_claims(token) {
             Ok(c) => c,
             Err(e) => return Reread::Refused(e.to_string()),
@@ -309,6 +328,11 @@ impl TokenFile {
             )),
         }
     }
+}
+
+/// The digest a token is remembered by: never the token itself.
+fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }
 
 // Tests: `fastenv_token_tests.rs` (the scope check by name, and the reread
