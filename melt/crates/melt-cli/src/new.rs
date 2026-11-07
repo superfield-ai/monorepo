@@ -1391,7 +1391,7 @@ mod tests {
                 w.name,
                 w.env
             );
-            if let Some(db) = &w.database {
+            for db in &w.databases {
                 with_db.push((w.name.as_str(), db.role.as_str()));
                 match &db.credentials {
                     crate::deploy::DbCredentials::Broker { endpoint, .. } => {

@@ -109,9 +109,11 @@ pub struct Workload {
     pub ports: Vec<u16>,
     /// Native provider fields. Empty on the legacy path, where they are refused when set.
     pub native: NativeFields,
-    /// The database this workload reaches, and how CCSD gives it the role's password ("Database passwords" in
-    /// `docs/design/deploy.md`). Its `MELT_DB_*` settings are already in `env`.
-    pub database: Option<DatabaseSpec>,
+    /// The databases this workload reaches, one CCSD broker endpoint per role, and how CCSD gives each role's
+    /// password ("Database passwords" and "One broker per role" in `docs/design/deploy.md`). A `database` block is
+    /// the one-entry case of `databases`. Each entry's `MELT_DB_*` settings, under its `env_prefix`, are already in
+    /// `env`.
+    pub databases: Vec<DatabaseSpec>,
     /// Jobs only: the CCSD entry whose SCRAM-SHA-256 verifier this job gets in [`SCRAM_VERIFIER_ENV`], so `initdb`
     /// makes the Postgres admin role with no password file (ccsd ADR 0013, step 10).
     pub scram_verifier: Option<ScramVerifierSpec>,
@@ -156,6 +158,9 @@ pub struct DatabaseSpec {
     pub role: String,
     pub name: String,
     pub credentials: DbCredentials,
+    /// Put before each `MELT_DB_*` key this entry sets, such as `AUDIT_` for `AUDIT_MELT_DB_HOST`. Empty for the
+    /// plain keys, which at most one entry of a workload uses (feature `melt-deploy-multiple-database-brokers`).
+    pub env_prefix: String,
 }
 
 /// How CCSD gives the workload its role's password.
@@ -202,20 +207,88 @@ impl DbCredentials {
 }
 
 impl DatabaseSpec {
-    /// The `MELT_DB_*` settings melt-pg reads (`docs/design/pg.md`, "Connection settings"). None is a password.
-    fn env(&self) -> Vec<(&'static str, String)> {
+    /// The `MELT_DB_*` settings melt-pg reads (`docs/design/pg.md`, "Connection settings"), each under
+    /// `env_prefix`. With the prefix taken off, they are the keys `melt_pg::ConnectOptions::from_config` reads. None
+    /// is a password.
+    pub fn env(&self) -> Vec<(String, String)> {
         let (host, port) = match &self.credentials {
             DbCredentials::Broker { endpoint, socket } => (endpoint.display().to_string(), *socket),
             DbCredentials::EnvLowerSecurity { host, port } => (host.clone(), *port),
         };
-        vec![
+        [
             ("MELT_DB_CREDENTIALS", self.credentials.mode().to_string()),
             ("MELT_DB_HOST", host),
             ("MELT_DB_PORT", port.to_string()),
             ("MELT_DB_USER", self.role.clone()),
             ("MELT_DB_NAME", self.name.clone()),
         ]
+        .into_iter()
+        .map(|(k, v)| (format!("{}{k}", self.env_prefix), v))
+        .collect()
     }
+}
+
+/// An `env_prefix`: 1 to 32 of A-Z, 0-9 and '_', starting with a letter and ending with '_', so the keys read
+/// `AUDIT_MELT_DB_HOST`.
+fn valid_env_prefix(p: &str) -> bool {
+    (1..=32).contains(&p.len())
+        && p.as_bytes()[0].is_ascii_uppercase()
+        && p.ends_with('_')
+        && p.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A workload's `database` block or its `databases` list (feature `melt-deploy-multiple-database-brokers`). A
+/// `database` block is the one-entry case. Two entries never share an `env_prefix`, so at most one sets the plain
+/// keys, and never share a broker socket, because a broker serves one role on one database (ccsd ADR 0013).
+fn parse_databases(
+    what: &str,
+    one: Option<&Value>,
+    many: Option<&Value>,
+) -> Result<Vec<DatabaseSpec>, String> {
+    let dbs = match (one, many) {
+        (None, None) => return Ok(Vec::new()),
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{what}: name database or databases, not both. A database block is the one-entry case of databases"
+            ))
+        }
+        (Some(v), None) => vec![parse_database(what, v)?],
+        (None, Some(Value::Array(a))) if !a.is_empty() => a
+            .iter()
+            .map(|v| parse_database(what, v))
+            .collect::<Result<Vec<_>, _>>()?,
+        (None, Some(_)) => {
+            return Err(format!(
+                "{what}: databases must be a list of one or more database blocks, one per role"
+            ))
+        }
+    };
+    let mut prefixes = BTreeSet::new();
+    let mut sockets = BTreeSet::new();
+    for db in &dbs {
+        if !prefixes.insert(db.env_prefix.as_str()) {
+            return Err(if db.env_prefix.is_empty() {
+                format!(
+                    "{what}: databases has two entries with no env_prefix. At most one sets the plain MELT_DB_* keys, and each other names its own env_prefix"
+                )
+            } else {
+                format!(
+                    "{what}: databases names env_prefix {} twice. Each entry sets its own keys",
+                    db.env_prefix
+                )
+            });
+        }
+        if let Some(path) = db.credentials.socket_path() {
+            if !sockets.insert(path.clone()) {
+                return Err(format!(
+                    "{what}: databases names the database endpoint {} twice. A broker serves one role on one database, so each entry needs its own",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(dbs)
 }
 
 fn valid_db_name(n: &str) -> bool {
@@ -236,6 +309,15 @@ fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
             ));
         }
     }
+    let env_prefix = match f.string("env_prefix")? {
+        None => String::new(),
+        Some(p) if valid_env_prefix(&p) => p,
+        Some(p) => {
+            return Err(format!(
+                "{what}: database env_prefix {p:?} must be 1 to 32 of A-Z, 0-9 and '_', starting with a letter and ending with '_', such as AUDIT_"
+            ))
+        }
+    };
     let mode = f.string("credentials")?;
     let port_of = |f: &mut Fields, key: &'static str| -> Result<Option<u16>, String> {
         match f.number(key)? {
@@ -301,6 +383,7 @@ fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
         role,
         name,
         credentials,
+        env_prefix,
     })
 }
 
@@ -944,18 +1027,15 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if let Some(v) = f.get("scale") {
         native.scale = Some(parse_scale(&what, v)?);
     }
-    let database = f
-        .get("database")
-        .map(|v| parse_database(&what, v))
-        .transpose()?;
-    if let Some(db) = &database {
-        if let Some(k) = DB_ENV_KEYS.iter().find(|k| env.contains_key(**k)) {
-            return Err(format!(
-                "{what}: {k} is set by melt deploy from `database`, so env must not name it"
-            ));
-        }
+    let databases = parse_databases(&what, f.get("database"), f.get("databases"))?;
+    for db in &databases {
         for (k, v) in db.env() {
-            env.insert(k.to_string(), v);
+            if env.contains_key(&k) {
+                return Err(format!(
+                    "{what}: {k} is set by melt deploy from `database` or `databases`, so env must not name it"
+                ));
+            }
+            env.insert(k, v);
         }
     }
     let scram_verifier = f
@@ -1035,7 +1115,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         volumes,
         ports,
         native,
-        database,
+        databases,
         scram_verifier,
         raw: entry.clone(),
     })
@@ -1562,13 +1642,14 @@ impl Spec {
                 return Err(format!("the name {} is used twice", w.name));
             }
         }
-        // Each workload gets its own broker endpoint, so no two name the same one.
+        // Each workload gets its own broker endpoints, so no two name the same one. One workload never names one
+        // twice either (`parse_databases`).
         let mut endpoints: BTreeMap<PathBuf, &str> = BTreeMap::new();
         for w in jobs.iter().chain(&services) {
-            if let Some(path) = w
-                .database
-                .as_ref()
-                .and_then(|d| d.credentials.socket_path())
+            for path in w
+                .databases
+                .iter()
+                .filter_map(|d| d.credentials.socket_path())
             {
                 if let Some(first) = endpoints.insert(path.clone(), &w.name) {
                     return Err(format!(
@@ -1584,7 +1665,7 @@ impl Spec {
                     w.name
                 ));
             }
-            if provider.is_some() && w.database.is_some() {
+            if provider.is_some() && !w.databases.is_empty() {
                 return Err(format!(
                     "{}: database is not mapped on the native provider yet. It runs on the legacy launcher",
                     w.name
@@ -2042,12 +2123,18 @@ impl Workload {
                 read_only: true,
             });
         }
-        // The broker's endpoint directory, at its own path: the unprivileged tier does not translate a socket path
+        // Each broker's endpoint directory, at its own path: the unprivileged tier does not translate a socket path
         // (`docs/design/runtime-unprivileged.md`), so the workload dials the host path on every tier. It holds a
-        // socket and no password. Connecting to a socket on a read-only mount works.
-        if let Some(DbCredentials::Broker { endpoint, .. }) =
-            self.database.as_ref().map(|d| &d.credentials)
-        {
+        // socket and no password. Connecting to a socket on a read-only mount works. Two entries whose sockets share
+        // one directory get one mount.
+        let mut mounted = BTreeSet::new();
+        for d in &self.databases {
+            let DbCredentials::Broker { endpoint, .. } = &d.credentials else {
+                continue;
+            };
+            if !mounted.insert(endpoint) {
+                continue;
+            }
             m.push(Mount {
                 source: endpoint.clone(),
                 target: endpoint.display().to_string(),
@@ -2750,8 +2837,8 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
                 }
             }
         }
-        let Some(db) = &w.database else { continue };
-        match &db.credentials {
+        for db in &w.databases {
+            match &db.credentials {
             DbCredentials::EnvLowerSecurity { .. } => out.push(format!(
                 "{what}: database credentials {} is named, and melt deploy cannot deliver it today. CCSD sets the variable only at a fastenv activation, through its watcher bind with environment (ccsd wire type 72, ccsd ADR 0012, \"Environment delivery\"), and melt deploy does not bind a workload's session through CCSD's watcher yet: a database block runs on the legacy launcher, which has no activation barrier. Use the default, {}",
                 melt_pg::CredentialMode::ENVIRONMENT,
@@ -2770,6 +2857,7 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
                     ));
                 }
             }
+        }
         }
     }
     out
@@ -4256,7 +4344,7 @@ mod tests {
             "    database: {{role: app_rw, name: superfield_app, endpoint: {EP}/web, socket: 6543}}\n"
         ))
         .unwrap();
-        let db = w.database.as_ref().unwrap();
+        let db = &w.databases[0];
         assert_eq!(
             db.credentials,
             DbCredentials::Broker {
