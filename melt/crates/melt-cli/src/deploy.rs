@@ -4525,6 +4525,233 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // ---- one broker per role (melt-deploy-multiple-database-brokers) -------------------------------------------
+
+    /// A service that writes as app_rw on the app database and as audit_w on the audit database.
+    fn two_roles(app_ep: &str, audit_ep: &str) -> String {
+        format!(
+            "    databases:\n      - {{role: app_rw, name: superfield_app, endpoint: {app_ep}, socket: 6543}}\n      - {{role: audit_w, name: superfield_audit, endpoint: {audit_ep}, socket: 6543, env_prefix: AUDIT_}}\n"
+        )
+    }
+
+    /// The keys under `prefix`, with the prefix taken off: what a workload hands `ConnectOptions::from_config`.
+    fn under(env: &BTreeMap<String, String>, prefix: &str) -> melt_core::Config {
+        melt_core::Config::from_pairs(env.iter().filter_map(|(k, v)| {
+            k.strip_prefix(prefix)
+                .filter(|k| melt_pg::CONFIG_KEYS.contains(k))
+                .map(|k| (k.to_string(), v.clone()))
+        }))
+    }
+
+    /// Criteria 1 to 3: each entry names its own broker endpoint, is mounted read-only at its own path, and sets its
+    /// own keys under its `env_prefix`, which `ConnectOptions::from_config` reads with the prefix taken off. No key is
+    /// a password. A `database` block is the one-entry case of `databases`: the same settings, mounts and
+    /// fingerprint.
+    #[test]
+    fn a_databases_list_gives_each_role_its_own_broker_endpoint_and_its_own_prefixed_keys() {
+        let w = one(&two_roles(&format!("{EP}/app"), &format!("{EP}/audit"))).unwrap();
+        assert_eq!(w.databases.len(), 2);
+        assert_eq!(w.databases[0].env_prefix, "");
+        assert_eq!(w.databases[1].env_prefix, "AUDIT_");
+        assert_eq!(w.env["MELT_DB_HOST"], format!("{EP}/app"));
+        assert_eq!(w.env["MELT_DB_USER"], "app_rw");
+        assert_eq!(w.env["AUDIT_MELT_DB_CREDENTIALS"], "ccsd-broker");
+        assert_eq!(w.env["AUDIT_MELT_DB_HOST"], format!("{EP}/audit"));
+        assert_eq!(w.env["AUDIT_MELT_DB_PORT"], "6543");
+        assert_eq!(w.env["AUDIT_MELT_DB_USER"], "audit_w");
+        assert_eq!(w.env["AUDIT_MELT_DB_NAME"], "superfield_audit");
+        assert!(!w.env.keys().any(|k| k.contains("PASSWORD")), "{:?}", w.env);
+        for (prefix, host, user, db) in [
+            ("", "app", "app_rw", "superfield_app"),
+            ("AUDIT_", "audit", "audit_w", "superfield_audit"),
+        ] {
+            let opts = melt_pg::ConnectOptions::from_config(&under(&w.env, prefix)).unwrap();
+            assert_eq!(opts.host, format!("{EP}/{host}"));
+            assert_eq!(opts.port, 6543);
+            assert_eq!(opts.user, user);
+            assert_eq!(opts.database, db);
+            assert_eq!(opts.password.expose(), "");
+        }
+        let root = Path::new("/srv/melt-root");
+        let got: Vec<(PathBuf, String, bool)> = w
+            .mounts(root)
+            .iter()
+            .map(|m| (m.source.clone(), m.target.clone(), m.read_only))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (format!("{EP}/app").into(), format!("{EP}/app"), true),
+                (format!("{EP}/audit").into(), format!("{EP}/audit"), true),
+            ]
+        );
+        // Two sockets in one directory: one mount, read-only.
+        let shared_dir = one(&format!(
+            "    databases:\n      - {{role: app_rw, name: superfield_app, endpoint: {EP}/s, socket: 6543}}\n      - {{role: audit_w, name: superfield_audit, endpoint: {EP}/s, socket: 6544, env_prefix: AUDIT_}}\n"
+        ))
+        .unwrap();
+        let m = shared_dir.mounts(root);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].read_only);
+        // The single block and a one-entry list are the same workload.
+        let block = one(&format!(
+            "    database: {{role: app_rw, name: superfield_app, endpoint: {EP}/app, socket: 6543}}\n"
+        ))
+        .unwrap();
+        let list = one(&format!(
+            "    databases:\n      - {{role: app_rw, name: superfield_app, endpoint: {EP}/app, socket: 6543}}\n"
+        ))
+        .unwrap();
+        assert_eq!(block.databases, list.databases);
+        assert_eq!(block.env, list.env);
+        let none = BTreeMap::new();
+        assert_eq!(block.fingerprint(&none), list.fingerprint(&none));
+        // A second role redeploys the workload.
+        assert_ne!(block.fingerprint(&none), w.fingerprint(&none));
+        // The single block takes an env_prefix too.
+        let prefixed = one(&format!(
+            "    database: {{role: audit_w, name: superfield_audit, endpoint: {EP}/audit, socket: 6543, env_prefix: AUDIT_}}\n"
+        ))
+        .unwrap();
+        assert_eq!(prefixed.env["AUDIT_MELT_DB_USER"], "audit_w");
+        assert!(!prefixed.env.contains_key("MELT_DB_USER"));
+    }
+
+    #[test]
+    fn a_databases_list_that_is_ambiguous_or_shares_a_broker_is_refused_by_name() {
+        let entry = |role: &str, ep: &str, extra: &str| {
+            format!("      - {{role: {role}, name: superfield_app, endpoint: {EP}/{ep}, socket: 6543{extra}}}\n")
+        };
+        let cases: Vec<(String, &str)> = vec![
+            (
+                format!(
+                    "    database: {{role: app_rw, name: superfield_app, endpoint: {EP}/a, socket: 6543}}\n    databases:\n{}",
+                    entry("audit_w", "b", ", env_prefix: AUDIT_")
+                ),
+                "name database or databases, not both",
+            ),
+            ("    databases: []\n".into(), "databases must be a list of one or more"),
+            (
+                format!("    databases: {{role: app_rw, name: app, endpoint: {EP}/a, socket: 6543}}\n"),
+                "databases must be a list of one or more",
+            ),
+            (
+                format!("    databases:\n{}{}", entry("app_rw", "a", ""), entry("audit_w", "b", "")),
+                "two entries with no env_prefix",
+            ),
+            (
+                format!(
+                    "    databases:\n{}{}",
+                    entry("app_rw", "a", ", env_prefix: X_"),
+                    entry("audit_w", "b", ", env_prefix: X_")
+                ),
+                "names env_prefix X_ twice",
+            ),
+            (
+                format!(
+                    "    databases:\n{}{}",
+                    entry("app_rw", "a", ""),
+                    entry("audit_w", "a", ", env_prefix: AUDIT_")
+                ),
+                "names the database endpoint /srv/ccsd/pg/a/.s.PGSQL.6543 twice",
+            ),
+            (
+                format!(
+                    "    env: {{AUDIT_MELT_DB_HOST: /x}}\n    databases:\n{}{}",
+                    entry("app_rw", "a", ""),
+                    entry("audit_w", "b", ", env_prefix: AUDIT_")
+                ),
+                "AUDIT_MELT_DB_HOST is set by melt deploy",
+            ),
+            (
+                format!("    databases:\n{}", entry("app_rw", "a", ", password_file: /x")),
+                "unknown field password_file",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = one(&text).unwrap_err();
+            assert!(e.contains(want), "{text}: {e}");
+        }
+        for bad in ["audit_", "AUDIT", "_AUDIT_", "1A_", "A-B_", "''"] {
+            let e = one(&format!(
+                "    databases:\n{}",
+                entry("app_rw", "a", &format!(", env_prefix: {bad}"))
+            ))
+            .unwrap_err();
+            assert!(e.contains("env_prefix"), "{bad}: {e}");
+        }
+        let long = format!("{}_", "A".repeat(32));
+        let e = one(&format!(
+            "    databases:\n{}",
+            entry("app_rw", "a", &format!(", env_prefix: {long}"))
+        ))
+        .unwrap_err();
+        assert!(e.contains("must be 1 to 32"), "{e}");
+    }
+
+    /// Criterion 2, defeat run: a second workload that names the endpoint of a service's second entry is refused by
+    /// name, as for the single block. The native provider maps no list either.
+    #[test]
+    fn defeat_run_a_second_workload_naming_another_workloads_second_endpoint_is_refused_by_name() {
+        let text = format!(
+            "release: r1\nruntime:\n  root: /srv/melt-root\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    database: {{role: audit_w, name: superfield_audit, endpoint: {EP}/x, socket: 6543}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{}",
+            two_roles(&format!("{EP}/app"), &format!("{EP}/x"))
+        );
+        let e = Spec::parse(&text).unwrap_err();
+        assert!(
+            e.contains("seed and web name the same database endpoint /srv/ccsd/pg/x/.s.PGSQL.6543"),
+            "{e}"
+        );
+        // Positive control: the seed's own endpoint parses.
+        let ok_text = text.replacen(&format!("{EP}/x,"), &format!("{EP}/seed,"), 1);
+        let ok = Spec::parse(&ok_text).unwrap();
+        assert_eq!(ok.services[0].databases.len(), 2);
+        let e = Spec::parse(&ok_native_text(&ok_text)).unwrap_err();
+        assert!(
+            e.contains("database is not mapped on the native provider"),
+            "{e}"
+        );
+    }
+
+    /// Criterion 2, defeat run: a missing listener on the second endpoint is refused by name before any change, by
+    /// the deploy's check and by the plan, which writes nothing. With both listening, nothing is refused.
+    #[test]
+    fn defeat_run_a_missing_listener_on_the_second_endpoint_is_refused_before_any_change() {
+        let dir = scratch("db-two");
+        let (app, audit) = (dir.join("app"), dir.join("audit"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&audit).unwrap();
+        let text = format!(
+            "release: r1\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{}",
+            dir.join("root").display(),
+            two_roles(&app.display().to_string(), &audit.display().to_string())
+        );
+        let spec = Spec::parse(&text).unwrap();
+        let _app = std::os::unix::net::UnixListener::bind(app.join(".s.PGSQL.6543")).unwrap();
+        let refused = refuse_database_credentials(&spec);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains(&format!(
+                "service web: no CCSD Postgres broker listens at {}",
+                audit.join(".s.PGSQL.6543").display()
+            )),
+            "{}",
+            refused[0]
+        );
+        assert!(refused[0].contains("for role audit_w"), "{}", refused[0]);
+        let report = plan::legacy(&spec, Tier::Unprivileged, plan::Reach::ReadOnly).unwrap();
+        assert_eq!(report.code, 2);
+        assert!(
+            report.lines.iter().any(|l| l.contains("for role audit_w")),
+            "{:?}",
+            report.lines
+        );
+        assert!(!dir.join("root").exists(), "the plan wrote nothing");
+        let _audit = std::os::unix::net::UnixListener::bind(audit.join(".s.PGSQL.6543")).unwrap();
+        assert_eq!(refuse_database_credentials(&spec), Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// Feature `melt-postgres-admin-password-via-ccsd`: the admin role's pg health check goes through its CCSD broker
     /// and names no password file, and an initdb job names the CCSD entry whose verifier it gets. Each wrong block
     /// is refused by name.
