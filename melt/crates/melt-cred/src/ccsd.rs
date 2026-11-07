@@ -2,7 +2,9 @@
 //! administrator's vault calls `melt init-host` stores database role passwords with (`VaultInit`,
 //! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), and the
 //! SCRAM verifier release that bootstraps a Postgres server without its admin password (`ScramVerifierRelease`),
-//! and the static secret release (`SecretRelease`) that hands melt-auth its first administrator's password,
+//! and the static secret release (`SecretRelease`, ccsd's development-only Tier 0 weak path), and the
+//! Argon2id hash release (`PasswordHashRelease`) that hands melt-auth its first administrator's credential without the
+//! password,
 //! and the session prepare and watcher bind with environment (`SessionPrepare`, `WatcherSessionBindEnv`) that
 //! `melt deploy` sends between a fastenv prepare and activate for the lower-security environment opt-in.
 //!
@@ -227,8 +229,9 @@ impl CcsdClient {
     /// Ask for the active version of the static secret `path` (wire type 59, ccsd ADR 0012, socket release). CCSD
     /// decides from this process's kernel UID and its policy: the peer must own the entry, and an `Allow` rule must
     /// select action `Release`, this UID, the path and Tier 0 with the `socket-release` delivery mode. Returns the
-    /// secret and its version. The secret is zeroized on drop and never appears in an error. melt-auth reads the
-    /// first administrator's first password this way (`melt_auth::password`, owner decision of 7 November 2026).
+    /// secret and its version. The secret is zeroized on drop and never appears in an error. CCSD refuses it by name,
+    /// `DevelopmentOnly`, unless its applied policy is a Development profile (ccsd ADR 0008, ADR 0012 "Tier and
+    /// exposure"). melt-auth does not use it: its first administrator takes [`CcsdClient::password_hash_release`].
     pub fn secret_release(
         &mut self,
         path: &str,
@@ -269,6 +272,35 @@ impl CcsdClient {
             }
             _ => Err(protocol(
                 "ScramVerifierRelease did not get its ScramVerifierReleased",
+            )),
+        }
+    }
+
+    /// Ask for an Argon2id PHC string derived from the password entry `path` (wire type 73, ccsd ADR 0012, "The
+    /// administrator's hash release"). CCSD decides from this process's kernel UID and its policy, and sends only the
+    /// hash, `$argon2id$v=19$m=..,t=..,p=..$<salt>$<hash>`, never the password. Returns the PHC string and the version
+    /// of the password it was derived from. The string is zeroized on drop and never appears in an error. melt-auth
+    /// stores its first administrator this way (`melt_auth::password::Passwords::bootstrap_admin`).
+    pub fn password_hash_release(
+        &mut self,
+        path: &str,
+    ) -> Result<(zeroize::Zeroizing<String>, u64), CcsdError> {
+        match self.call(Message::PasswordHashRelease {
+            path: path.to_string(),
+        })? {
+            Message::PasswordHashReleased {
+                path: got,
+                version,
+                phc,
+            } if got == path => {
+                let text = std::str::from_utf8(phc.expose())
+                    .ok()
+                    .filter(|v| v.starts_with("$argon2id$"))
+                    .ok_or_else(|| protocol("the hash is not an Argon2id PHC string"))?;
+                Ok((zeroize::Zeroizing::new(text.to_string()), version))
+            }
+            _ => Err(protocol(
+                "PasswordHashRelease did not get its PasswordHashReleased",
             )),
         }
     }
@@ -461,6 +493,17 @@ mod tests {
         let frame = request(rid(), Message::ScramVerifierRelease { path: "/p".into() }).encode();
         // array(4), 1, uint 68, bytes(16) request ID, array(1) [text(2) "/p"]
         let mut expected = vec![0x84, 0x01, 0x18, 0x44, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x81, 0x62, b'/', b'p']);
+        assert_eq!(&frame[4..], &expected[..]);
+    }
+
+    /// The hash request is ccsd wire type 73 with the path alone: nothing in it names this process.
+    #[test]
+    fn golden_password_hash_release_is_type_73_with_the_path_alone() {
+        let frame = request(rid(), Message::PasswordHashRelease { path: "/p".into() }).encode();
+        // array(4), 1, uint 73, bytes(16) request ID, array(1) [text(2) "/p"]
+        let mut expected = vec![0x84, 0x01, 0x18, 0x49, 0x50];
         expected.extend(0u8..16);
         expected.extend([0x81, 0x62, b'/', b'p']);
         assert_eq!(&frame[4..], &expected[..]);

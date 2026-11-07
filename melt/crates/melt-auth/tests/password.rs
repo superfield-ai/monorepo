@@ -3,13 +3,14 @@
 //! registration, the rate limiter and the pre-issue hook on every sign-in path, and no plaintext anywhere.
 //!
 //! CCSD is a real `ccsd_core::runtime::Runtime` behind its real daemon socket, in the test process, with this UID as
-//! administrator and as the workload the static secret is released to (ccsd ADR 0012), as melt-cli's tests run it.
+//! administrator and as the workload the first administrator's Argon2id hash is released to (ccsd ADR 0012, "The
+//! administrator's hash release"), as melt-cli's tests run it. The plaintext stays in CCSD.
 
 use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
-use ccsd_core::runtime::{Config as RuntimeConfig, Runtime};
+use ccsd_core::runtime::{Config as RuntimeConfig, Runtime, PASSWORD_HASH_PROVIDER};
 use melt_auth::authenticator::{self, AuthError, RevocationStore};
 use melt_auth::passkey::{self, PasskeyConfig, PasskeyError, Passkeys};
 use melt_auth::password::{
@@ -43,6 +44,8 @@ const IP: &str = "198.51.100.7";
 const ADMIN: &str = "admin";
 const ADMIN_PATH: &str = "/melt/app/first-admin";
 const STORE_ID: [u8; 16] = [9; 16];
+/// The tier of the first administrator's password entry: Tier 1, the production tier, since only its hash leaves CCSD.
+const ADMIN_TIER: u8 = 1;
 
 fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -85,8 +88,8 @@ impl Drop for Dir {
     }
 }
 
-/// CCSD core behind its daemon socket. This UID is the administrator, and policy releases exactly `ADMIN_PATH` to
-/// it over the socket (`socket-release`, Tier 0).
+/// CCSD core behind its daemon socket. This UID is the administrator, and policy releases exactly the Argon2id hash
+/// of `ADMIN_PATH` to it over the socket (`argon2id-hash`, Tier 1), never the plaintext.
 struct TestCcsd {
     socket: PathBuf,
     _rt: Arc<Runtime>,
@@ -114,10 +117,10 @@ impl TestCcsd {
                     actions: BTreeSet::from([Action::Release]),
                     uids: BTreeSet::from([me()]),
                     paths: BTreeSet::from([ADMIN_PATH.to_string()]),
-                    tiers: BTreeSet::from([0]),
+                    tiers: BTreeSet::from([ADMIN_TIER]),
                 },
                 constraints: Constraints {
-                    delivery_modes: Some(BTreeSet::from([DeliveryMode::SocketRelease])),
+                    delivery_modes: Some(BTreeSet::from([DeliveryMode::Argon2idHash])),
                     ..Default::default()
                 },
             }],
@@ -155,7 +158,9 @@ impl TestCcsd {
         CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap()
     }
 
-    /// The CCSD administrator stores the first administrator's password, held for this UID (ADR 0012).
+    /// The CCSD administrator imports the first administrator's password, held for this UID under the password-hash
+    /// provider, as `ccsd-ctl vault import --provider ccsd-password-hash` does (ADR 0012, "The administrator's hash
+    /// release").
     fn store_admin_password(&self, password: &str) {
         match self.client().vault_init() {
             Ok(()) => {}
@@ -163,7 +168,13 @@ impl TestCcsd {
             Err(e) => panic!("vault init: {e}"),
         }
         self.client()
-            .secret_store(me(), ADMIN_PATH, password.as_bytes())
+            .vault_import(
+                me(),
+                ADMIN_PATH,
+                ADMIN_TIER,
+                PASSWORD_HASH_PROVIDER,
+                password.as_bytes(),
+            )
             .unwrap();
     }
 }
@@ -823,25 +834,13 @@ fn bootstrap_reads_only_ccsd_and_a_refusal_creates_no_administrator() {
         pw.bootstrap_admin(ADMIN, &mut ccsd.client(), "/melt/app/other"),
         Err(PasswordError::Ccsd(_))
     ));
-    // A released password below the policy is refused by name, never echoed.
-    let strict = env.passwords_with(
-        Arc::new(LoginGuard::with_defaults()),
-        PasswordPolicy {
-            min_length: 30,
-            max_length: 64,
-            ..Env::policy()
-        },
-    );
-    let err = strict
-        .bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        PasswordError::Weak(Weakness::TooShort { min: 30 })
-    ));
-    assert_absent("the error", &format!("{err} {err:?}"), &first);
+    // The plaintext never leaves CCSD: asking for it over the socket release gets nothing, not even in a
+    // Development profile, because the entry is a password-hash entry.
+    let err = ccsd.client().secret_release(ADMIN_PATH).unwrap_err();
+    assert!(err.to_string().contains("unknown secret"), "{err}");
+    assert_absent("the refusal", &format!("{err} {err:?}"), &first);
     assert_eq!(env.dump("superfield_app", "password_credentials"), "");
-    // The released password is stored only as its Argon2id hash, flagged must-rotate.
+    // CCSD's Argon2id hash is stored as it came, at CCSD's cost, flagged must-rotate.
     assert_eq!(
         pw.bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
             .unwrap(),
@@ -859,10 +858,112 @@ fn bootstrap_reads_only_ccsd_and_a_refusal_creates_no_administrator() {
     assert!(row[0][0]
         .as_deref()
         .unwrap()
-        .starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        .starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
     assert_eq!(row[0][1].as_deref(), Some("true"));
     assert_eq!(row[0][2].as_deref(), Some("true"));
     assert_eq!(row[0][3].as_deref(), Some("ccsd:/melt/app/first-admin"));
+    assert_absent("the stored row", row[0][0].as_deref().unwrap(), &first);
+    // The stored hash verifies the operator's password, and only it.
+    let sessions = env.sessions();
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, ADMIN, &red(&generate(24)), IP, &[])),
+        Refusal::WrongPassword
+    );
+    assert!(
+        pw.sign_in(&sessions, ADMIN, &red(&first), IP, &[])
+            .unwrap()
+            .restricted
+    );
+    // The audit names CCSD's hash release, never the password or the hash.
+    let audit = env.dump("superfield_audit", "audit_log");
+    assert_absent("the audit", &audit, &first);
+    assert!(!audit.contains(row[0][0].as_deref().unwrap()));
+}
+
+/// A stand-in CCSD that answers one `PasswordHashRelease` with `phc`, so the test controls what CCSD would release.
+fn fake_ccsd_releasing(phc: String) -> (Dir, PathBuf, std::thread::JoinHandle<()>) {
+    use ccsd_protocol::{read_frame, write_frame, Frame, Message, SecretBytes};
+    let dir = Dir::new("fake");
+    let socket = dir.0.join("core.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let req = read_frame(&mut stream).unwrap();
+        let Message::PasswordHashRelease { path } = req.message else {
+            panic!("expected a PasswordHashRelease");
+        };
+        let reply = Frame {
+            request_id: req.request_id,
+            message: Message::PasswordHashReleased {
+                path,
+                version: 1,
+                phc: SecretBytes::new(phc.into_bytes()),
+            },
+        };
+        write_frame(&mut stream, &reply).unwrap();
+    });
+    (dir, socket, served)
+}
+
+#[test]
+fn a_released_hash_below_the_cost_floor_or_not_argon2id_is_refused_by_name_and_stores_nothing() {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let env = Env::new();
+    let pw = env.passwords();
+    let first = generate(24);
+    let at = |m: u32, t: u32, alg: Algorithm| {
+        Argon2::new(alg, Version::V0x13, Params::new(m, t, 1, None).unwrap())
+            .hash_password(
+                first.as_bytes(),
+                &SaltString::encode_b64(&[7u8; 16]).unwrap(),
+            )
+            .unwrap()
+            .to_string()
+    };
+    let floor = KdfParams::FLOOR;
+    for (what, phc) in [
+        (
+            "memory below the floor",
+            at(floor.memory_kib - 1, floor.passes, Algorithm::Argon2id),
+        ),
+        (
+            "passes below the floor",
+            at(floor.memory_kib, floor.passes - 1, Algorithm::Argon2id),
+        ),
+        (
+            "Argon2i",
+            at(floor.memory_kib, floor.passes, Algorithm::Argon2i),
+        ),
+    ] {
+        let (_dir, socket, served) = fake_ccsd_releasing(phc.clone());
+        let mut client = CcsdClient::connect(&socket, Duration::from_secs(10)).unwrap();
+        let err = pw
+            .bootstrap_admin(ADMIN, &mut client, ADMIN_PATH)
+            .unwrap_err();
+        served.join().unwrap();
+        match &err {
+            PasswordError::Config(m) => assert_eq!(*m, password::RELEASED_HASH_REFUSED, "{what}"),
+            // An Argon2i string is refused by the client before it reaches melt-auth.
+            PasswordError::Ccsd(e) if what == "Argon2i" => {
+                assert!(e.to_string().contains("not an Argon2id PHC string"), "{e}")
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(!format!("{err} {err:?}").contains(&phc), "{what}");
+        assert_absent("the error", &format!("{err} {err:?}"), &first);
+        assert_eq!(
+            env.dump("superfield_app", "password_credentials"),
+            "",
+            "{what}"
+        );
+    }
+    // At the floor it is admissible: the check refuses only what would never verify.
+    assert!(password::released_hash_admissible(&at(
+        floor.memory_kib,
+        floor.passes,
+        Algorithm::Argon2id
+    )));
 }
 
 // ---- refusals, the rate limiter, and the pre-issue hook ----

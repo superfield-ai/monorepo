@@ -55,8 +55,12 @@ rules:
       password flagged must-rotate; nothing else creates one. A must-rotate
       sign-in issues a restricted session that ordinary session checks refuse,
       accepted only by the rotate-password and register-passkey paths. The
-      first administrator's first password is released by CCSD over its socket
-      (ADR 0012), never read from a file, an argument, or the environment.
+      first administrator's credential is the Argon2id hash CCSD derives from
+      the password the operator stored there; CCSD releases only that hash,
+      never the plaintext (ADR 0012, the administrator's hash release), and a
+      hash that is not Argon2id at or above the minimum cost is refused. The
+      first password is never read from a file, an argument, or the
+      environment.
       Password sign-in, rotation, and passkey assertion share one login guard
       (IMPL-AUTH-RS-017), and every session issue runs the application's
       pre-issue hook. Minimum length and an optional breach list are
