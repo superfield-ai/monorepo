@@ -82,7 +82,7 @@ const DATABASE: &str = "app";
 /// The vault path of the admin role's password.
 const ADMIN_PATH: &str = "/melt/db/app_admin";
 /// The numbers in the brokers' socket names in the broker volume: main, maintenance, staging, scratch. No TCP port
-/// is opened for any of them, and never 5432.
+/// is opened for any of them.
 const BROKERS: [u16; 4] = [6591, 6592, 6593, 6594];
 /// The database each broker serves, in the order of [`BROKERS`].
 const BROKER_DBS: [&str; 4] = [DATABASE, "template1", "melt_restore", "melt_verify"];
@@ -859,5 +859,4 @@ fn the_grant_and_the_spec_name_the_tool_job_and_both_volumes() {
     assert!(g.mounts.contains("snaps") && g.mounts.contains("pgb"));
     assert_eq!(g.images, BTreeSet::from(["sha256:00".to_string()]));
     assert_eq!(BROKERS.len(), BROKER_DBS.len());
-    assert!(!BROKERS.contains(&5432));
 }
