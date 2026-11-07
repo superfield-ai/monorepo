@@ -47,13 +47,18 @@ use serde_json::json;
 
 use super::*;
 
+/// The check run before activation, given the workload and its prepared incarnation.
+type Check = Box<dyn Fn(&str, &IncarnationId) -> Result<(), String>>;
+/// What each check found, by workload.
+type Checked = Vec<(String, Result<(), String>)>;
+
 thread_local! {
     /// DEFEAT (test build only): the pair `map_as` puts in the spec's environment at create, before prepare.
     pub(super) static RELEASE_BEFORE_PREPARE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     /// The check `before_activate` runs between the bind and the activate, and what it found.
-    static CHECK: RefCell<Option<Box<dyn Fn(&str, &IncarnationId) -> Result<(), String>>>> =
+    static CHECK: RefCell<Option<Check>> =
         const { RefCell::new(None) };
-    static CHECKED: RefCell<Vec<(String, Result<(), String>)>> = const { RefCell::new(Vec::new()) };
+    static CHECKED: RefCell<Checked> = const { RefCell::new(Vec::new()) };
 }
 
 /// Called by `before_activate` once the bind was sent and before the activate.
@@ -640,7 +645,7 @@ fn deploy_spec(dir: &Path, fe: &Fastenv, c: &Core) -> Spec {
 }
 
 /// Run the deploy with the before-activation check armed. Returns its report and what the check found.
-fn deploy_checked(fe: &Fastenv, spec: &Spec) -> (Report, Vec<(String, Result<(), String>)>) {
+fn deploy_checked(fe: &Fastenv, spec: &Spec) -> (Report, Checked) {
     let server = Arc::clone(&fe.server);
     let job = fe.job.clone();
     let probe = Fastenv {
