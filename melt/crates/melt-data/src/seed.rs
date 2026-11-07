@@ -173,8 +173,9 @@ pub type Includes<'a> = &'a dyn Fn(&str) -> Option<&'static [&'static str]>;
 /// {"version": 3, "include": ["melt-auth/authenticator", "melt-auth/password"], "statements": [...]}
 /// ```
 ///
-/// `resolve` maps a name to that crate's statements (`melt migrate` resolves the names it links). The included
-/// statements run first, in the order named, then the file's own. A name `resolve` does not know, or a name given
+/// `resolve` maps a name to that crate's statements. `melt_seed_includes::layer_two` is the table of Melt's names,
+/// which `melt migrate` and an app both link. The included statements run first, in the order named, then the file's
+/// own. A name `resolve` does not know, or a name given
 /// twice, is refused, and every included statement passes [`validate`] like the file's own. An included crate's DDL
 /// changing is a schema change: bump `version`.
 pub fn parse_seed_with(text: &str, resolve: Includes<'_>) -> Result<Seed, SeedError> {
