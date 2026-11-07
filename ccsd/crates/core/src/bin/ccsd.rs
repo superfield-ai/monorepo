@@ -743,10 +743,17 @@ fn main() -> ExitCode {
     };
     let daemon = match &watch {
         Some(w) => {
-            let w = Arc::clone(w);
-            daemon.with_watcher(Arc::new(move |rt: &Runtime, intent: &BindingIntent| {
-                w.bind(rt, intent)
-            }))
+            let w1 = Arc::clone(w);
+            let w2 = Arc::clone(w);
+            daemon
+                .with_watcher(Arc::new(move |rt: &Runtime, intent: &BindingIntent| {
+                    w1.bind(rt, intent)
+                }))
+                .with_env_watcher(Arc::new(
+                    move |rt: &Runtime, intent: &BindingIntent, env: &[(String, String)]| {
+                        w2.bind_with_env(rt, intent, env)
+                    },
+                ))
         }
         None => daemon,
     };

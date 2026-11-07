@@ -20,7 +20,13 @@
 //   - `present_receipt` carries one `ccsd-protocol` frame payload, hex encoded, whose message must be
 //     the type 66 receipt. It hands the receipt to the next `activate` of the named incarnation, as
 //     `Server::present_receipt` does in process. It verifies and consumes nothing: `activate` does
-//     both, before the barrier is released.
+//     both, before the barrier is released. Since 7 November 2026 (feature
+//     `ccsd-env-release-wire-message`) the frame may instead carry the type 71
+//     `ActivationReceiptEnv`: the receipt and the variables CCSD released for the same incarnation
+//     and nonce under the lower-security environment opt-in (ccsd ADR 0012). It is handed over as
+//     `Server::present_receipt_with_env` does in process, with the same refusals. The decoded
+//     values are copied once into the `ReleaseEnv` and the decoded frame is dropped, which zeroes
+//     its `SecretBytes`. Nothing here logs or returns a value.
 //
 // Rules this file keeps:
 //   - Authority is the socket grant's op table (`attest`, `attest_snapshot`, `present_receipt`),
@@ -132,26 +138,72 @@ pub fn snapshot(a: &Activation, journal: &Journal, now_ms: u64) -> Value {
     })
 }
 
+/// What a `present_receipt` frame carries: the type 66 receipt alone, or the type 71 receipt with
+/// the environment CCSD released for the same incarnation.
+#[derive(Debug)]
+pub enum Presented {
+    Receipt(activation::ActivationReceipt),
+    WithEnv(activation::ActivationReceipt, activation::ReleaseEnv),
+}
+
 /// Decode the `receipt` field: hex of one `ccsd-protocol` frame payload carrying message type 66.
 pub fn decode_receipt(req: &Value) -> Result<activation::ActivationReceipt, Refusal> {
+    match decode_presented(req)? {
+        Presented::Receipt(r) => Ok(r),
+        Presented::WithEnv(..) => Err(Refusal::new(
+            "receipt",
+            &format!(
+                "receipt-wrong-message: message type {} is not the activation receipt ({})",
+                ccsd_protocol::message_type::ACTIVATION_RECEIPT_ENV,
+                ccsd_protocol::message_type::ACTIVATION_RECEIPT
+            ),
+            Some("activation-receipt"),
+        )),
+    }
+}
+
+/// Decode the `receipt` field: hex of one `ccsd-protocol` frame payload carrying message type 66,
+/// or type 71 with its release environment.
+pub fn decode_presented(req: &Value) -> Result<Presented, Refusal> {
     let bad = |why: &str| Refusal::new("receipt", why, Some("activation-receipt"));
-    let payload = req
+    let mut payload = req
         .get("receipt")
         .and_then(Value::as_str)
         .and_then(|h| hex::decode(h).ok())
         .ok_or_else(|| {
             bad("receipt-not-hex: the receipt is hex of a ccsd-protocol frame payload")
         })?;
-    let frame = ccsd_protocol::Frame::decode_payload(&payload)
-        .map_err(|e| bad(&format!("receipt-malformed: {e}")))?;
-    let ccsd_protocol::Message::ActivationReceipt(w) = frame.message else {
-        return Err(bad(&format!(
-            "receipt-wrong-message: message type {} is not the activation receipt ({})",
-            frame.message.message_type(),
-            ccsd_protocol::message_type::ACTIVATION_RECEIPT
-        )));
-    };
-    Ok(activation::ActivationReceipt {
+    let decoded = ccsd_protocol::Frame::decode_payload(&payload);
+    // The payload of a type 71 frame holds the values: wipe it once decoded.
+    crate::launcher::barrier::wipe(&mut payload);
+    let frame = decoded.map_err(|e| bad(&format!("receipt-malformed: {e}")))?;
+    match frame.message {
+        ccsd_protocol::Message::ActivationReceipt(w) => Ok(Presented::Receipt(receipt_of(w))),
+        ccsd_protocol::Message::ActivationReceiptEnv(e) => {
+            let mut env = activation::ReleaseEnv::new(e.incarnation_id, e.nonce);
+            for v in &e.entries {
+                env.push(&v.name, v.value.expose()).map_err(|f| {
+                    Refusal::new(
+                        "activation.release_env",
+                        f.name(),
+                        Some("activation-receipt"),
+                    )
+                })?;
+            }
+            Ok(Presented::WithEnv(receipt_of(e.receipt.clone()), env))
+        }
+        other => Err(bad(&format!(
+            "receipt-wrong-message: message type {} is not the activation receipt ({}) or the \
+             environment release ({})",
+            other.message_type(),
+            ccsd_protocol::message_type::ACTIVATION_RECEIPT,
+            ccsd_protocol::message_type::ACTIVATION_RECEIPT_ENV
+        ))),
+    }
+}
+
+fn receipt_of(w: ccsd_protocol::ActivationReceipt) -> activation::ActivationReceipt {
+    activation::ActivationReceipt {
         body: activation::ReceiptBody {
             issuer_id: w.issuer_id,
             key_epoch: w.key_epoch,
@@ -169,7 +221,7 @@ pub fn decode_receipt(req: &Value) -> Result<activation::ActivationReceipt, Refu
             expires_at: w.expires_at,
         },
         signature: w.signature,
-    })
+    }
 }
 
 /// The incarnation a `present_receipt` frame names.
@@ -212,6 +264,58 @@ mod tests {
         assert_eq!(r.body.incarnation_id, [2; 16]);
         assert_eq!(r.body.policy_epoch, 9);
         assert_eq!(r.signature, [6; 64]);
+    }
+
+    #[test]
+    fn a_type_71_frame_decodes_to_the_receipt_and_its_release_environment() {
+        let payload = ccsd_protocol::Frame {
+            request_id: [0; 16],
+            message: ccsd_protocol::Message::ActivationReceiptEnv(
+                ccsd_protocol::ActivationReceiptEnv {
+                    receipt: wire_receipt(),
+                    incarnation_id: [2; 16],
+                    nonce: [3; 16],
+                    entries: vec![ccsd_protocol::EnvVar {
+                        name: "MELT_DB_PASSWORD".into(),
+                        value: ccsd_protocol::SecretBytes::new(b"SYNTHETIC-71".to_vec()),
+                    }],
+                },
+            ),
+        }
+        .encode_payload();
+        let req = json!({"receipt": hex::encode(&payload)});
+        let Presented::WithEnv(r, env) = decode_presented(&req).unwrap() else {
+            panic!("not a release environment");
+        };
+        assert_eq!(r.body.incarnation_id, [2; 16]);
+        assert_eq!(env.incarnation_id, [2; 16]);
+        assert_eq!(env.nonce, [3; 16]);
+        assert_eq!(env.names(), &["MELT_DB_PASSWORD".to_owned()]);
+        assert!(!format!("{env:?}").contains("SYNTHETIC"));
+        // The receipt-only decoder refuses it by name: it never drops the variables silently.
+        let e = decode_receipt(&req).unwrap_err();
+        assert!(e.reason.starts_with("receipt-wrong-message"), "{e:?}");
+    }
+
+    #[test]
+    fn a_type_71_frame_with_a_name_the_loader_owns_is_refused_by_name() {
+        let payload = ccsd_protocol::Frame {
+            request_id: [0; 16],
+            message: ccsd_protocol::Message::ActivationReceiptEnv(
+                ccsd_protocol::ActivationReceiptEnv {
+                    receipt: wire_receipt(),
+                    incarnation_id: [2; 16],
+                    nonce: [3; 16],
+                    entries: vec![ccsd_protocol::EnvVar {
+                        name: "LD_PRELOAD".into(),
+                        value: ccsd_protocol::SecretBytes::new(b"/x.so".to_vec()),
+                    }],
+                },
+            ),
+        }
+        .encode_payload();
+        let e = decode_presented(&json!({"receipt": hex::encode(payload)})).unwrap_err();
+        assert_eq!(e.reason, "release-env-bad-name", "{e:?}");
     }
 
     #[test]

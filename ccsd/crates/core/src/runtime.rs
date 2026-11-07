@@ -314,6 +314,10 @@ pub enum Refusal {
     Monitor(MonitorFault),
     /// A provider call was refused. See [`ProviderFault`].
     Provider(ProviderFault),
+    /// A development-only weak path (ADR 0008: environment delivery of a
+    /// static secret) asked for under a policy whose mode is not
+    /// `Development`: a production profile never gets it.
+    DevelopmentOnly,
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
 }
@@ -341,6 +345,7 @@ impl Refusal {
             Self::IncarnationMismatch => 18,
             Self::ClockRollback => 19,
             Self::Vault(_) => 20,
+            Self::DevelopmentOnly => 21,
             Self::Proxy(f) => 30 + (*f as u16),
             Self::SourcePaused => 55,
             Self::SourceFrozen => 56,
