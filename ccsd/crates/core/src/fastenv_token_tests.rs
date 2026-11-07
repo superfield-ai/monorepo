@@ -11,7 +11,7 @@
 //! `tests/fastenv_token_refresh.rs`.
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -243,6 +243,7 @@ impl Rig {
             format!("fastenv uid={} at {}", me(), self.sock.display()),
             None,
             None,
+            None,
         )
     }
 
@@ -301,6 +302,47 @@ fn a_token_issued_to_this_process_after_start_is_adopted_on_the_next_reread() {
     assert!(
         !log.contains(t2.token.expose()),
         "a token was logged: {log}"
+    );
+}
+
+/// A rename over `token_file` updates the replaced file's ctime a moment
+/// before the path shows the new file, so a reread can see the old token
+/// under a new file identity (`ccsd-fastenv-token-refresh-fails-on-main`).
+/// Changing only the ctime, as that race does, must not adopt the same token
+/// again. Defeat run: drop the digest check in `TokenFile::reread` and the
+/// second tick adopts and logs the same token twice.
+#[test]
+fn the_same_token_under_a_new_file_identity_is_not_adopted_again() {
+    let r = rig("same");
+    let mut f = r.file();
+    let t = r.issue(std::process::id(), &WATCHER_OPS);
+    r.write(t.token.expose());
+    assert!(matches!(r.tick(&mut f), Reread::Adopted { .. }));
+
+    let before = std::fs::symlink_metadata(&r.token_file).unwrap();
+    let mut after = before.clone();
+    while after.ctime_nsec() == before.ctime_nsec() && after.ctime() == before.ctime() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::set_permissions(&r.token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        after = std::fs::symlink_metadata(&r.token_file).unwrap();
+    }
+    assert_eq!(after.ino(), before.ino(), "the same file, a new ctime");
+    assert_eq!(r.tick(&mut f), Reread::Unchanged);
+    let log = r.lines.lock().unwrap().join("\n");
+    assert_eq!(
+        log.matches("adopted the new watcher token").count(),
+        1,
+        "{log}"
+    );
+
+    // A new token is still adopted.
+    let t2 = r.issue(std::process::id(), &WATCHER_OPS);
+    r.write(t2.token.expose());
+    assert_eq!(
+        r.tick(&mut f),
+        Reread::Adopted {
+            exp_ms: t2.expires_ms
+        }
     );
 }
 

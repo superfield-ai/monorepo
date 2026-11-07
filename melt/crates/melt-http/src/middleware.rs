@@ -11,7 +11,7 @@ use melt_auth::authenticator::AuthError;
 #[cfg(feature = "auth")]
 use melt_auth::ratelimit::{Decision, RateLimiter};
 #[cfg(feature = "auth")]
-use melt_auth::session::Sessions;
+use melt_auth::session::{RestrictedAction, SessionCheck, Sessions};
 #[cfg(feature = "auth")]
 use melt_auth::token::Verifier;
 
@@ -258,25 +258,87 @@ pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
 /// expiry, class, and revocation on every request, off the async workers. A request without a valid,
 /// unrevoked `User` session gets 401 and never reaches the handler. If the revocation store cannot be
 /// reached the request gets 503: it is denied, never allowed. On success `ctx.claims` holds the session's
-/// claims, so a handler sees the subject and scopes.
+/// claims, so a handler sees the subject and scopes. A restricted session (`melt_auth::session::RESTRICTED_SCOPE`)
+/// gets 401 on every route, like no session. [`session_auth_with`] can name the routes a restricted session may
+/// reach and answer it 403 elsewhere.
 ///
 /// `public` lists exact paths that pass without a session, such as the sign-in routes. Health endpoints
 /// never reach a layer.
 #[cfg(feature = "auth")]
 pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
-    let public: Vec<String> = public.iter().map(|p| p.to_string()).collect();
+    session_auth_with(sessions, SessionAuthOptions::new().public(public))
+}
+
+/// What [`session_auth_with`] does besides requiring a session. The default is [`session_auth`]'s behavior.
+#[cfg(feature = "auth")]
+#[derive(Debug, Clone, Default)]
+pub struct SessionAuthOptions {
+    public: Vec<String>,
+    restricted: Vec<(String, RestrictedAction)>,
+    forbid_restricted: bool,
+}
+
+#[cfg(feature = "auth")]
+impl SessionAuthOptions {
+    pub fn new() -> SessionAuthOptions {
+        SessionAuthOptions::default()
+    }
+
+    /// Exact paths that pass without a session, such as the sign-in routes.
+    pub fn public(mut self, paths: &[&str]) -> SessionAuthOptions {
+        self.public.extend(paths.iter().map(|p| p.to_string()));
+        self
+    }
+
+    /// The exact path `path` does `action`, so a restricted session reaches it too, with its claims in `ctx.claims`
+    /// (`melt_auth::session::is_restricted` is true for them). The handler must act on `claims.sub` only and only as
+    /// `action` allows, as `melt_auth::session::Sessions::authenticate_for` says. A full session reaches it as
+    /// always. A route signs out a restricted session with [`session_logout`] under `RestrictedAction::SignOut`.
+    pub fn restricted_route(mut self, path: &str, action: RestrictedAction) -> SessionAuthOptions {
+        self.restricted.push((path.to_string(), action));
+        self
+    }
+
+    /// Answer a valid, unrevoked restricted session on any other route 403 in JSON
+    /// (`{"error":"password change required"}`) instead of 401, so an app can tell the person to change the
+    /// password first. It is the same single check: no second revocation lookup. A revoked, expired, or forged
+    /// session still gets 401.
+    pub fn forbid_restricted(mut self) -> SessionAuthOptions {
+        self.forbid_restricted = true;
+        self
+    }
+}
+
+/// [`session_auth`] with [`SessionAuthOptions`]. Each request checks its cookie once (`Sessions::check`). A full
+/// session reaches every route. A restricted session reaches only the routes named with
+/// [`SessionAuthOptions::restricted_route`]. Anywhere else it gets 401, or 403 with
+/// [`SessionAuthOptions::forbid_restricted`], and never reaches the handler.
+#[cfg(feature = "auth")]
+pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -> Middleware {
+    let options = Arc::new(options);
     Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
-        if public.iter().any(|p| p == req.path()) {
+        if options.public.iter().any(|p| p == req.path()) {
             return next.run(req);
         }
         let Some(token) = req.cookie(sessions.cookie_name()) else {
             return Box::pin(async { session_unauthorized() });
         };
         let sessions = sessions.clone();
+        let options = options.clone();
         Box::pin(async move {
-            let checked = tokio::task::spawn_blocking(move || sessions.authenticate(&token)).await;
+            let checked = tokio::task::spawn_blocking(move || sessions.check(&token)).await;
             let claims = match checked {
-                Ok(Ok(claims)) => claims,
+                Ok(Ok(SessionCheck::Full(claims))) => claims,
+                Ok(Ok(SessionCheck::Restricted(claims))) => {
+                    let named = options.restricted.iter().any(|(p, _)| p == req.path());
+                    if named {
+                        claims
+                    } else if options.forbid_restricted {
+                        return restricted_forbidden();
+                    } else {
+                        return session_unauthorized();
+                    }
+                }
                 Ok(Err(AuthError::StoreUnavailable(_))) | Err(_) => {
                     return text(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -295,12 +357,18 @@ pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
 }
 
 #[cfg(feature = "auth")]
+fn restricted_forbidden() -> Response {
+    refusal(StatusCode::FORBIDDEN, "password change required")
+}
+
+#[cfg(feature = "auth")]
 fn session_unauthorized() -> Response {
     refusal(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
 /// A sign-out handler for a route behind [`session_auth`]: it revokes the session the request carries and
-/// answers 204 with a cookie that clears it. A request with no session gets 401. If the revocation cannot
+/// answers 204 with a cookie that clears it. Behind [`session_auth_with`], name its path with
+/// `restricted_route(path, RestrictedAction::SignOut)` and a restricted session can sign out too. A request with no session gets 401. If the revocation cannot
 /// be recorded the answer is 503 and the cookie is kept, so the person can try again.
 #[cfg(feature = "auth")]
 pub fn session_logout(

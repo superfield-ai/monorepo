@@ -512,6 +512,18 @@ impl Refresher {
     fn issued(&self) -> u32 {
         self.issued.load(Ordering::SeqCst)
     }
+
+    /// Stops issuing and returns how many tokens were written. The count is
+    /// read after the thread ends, so an issue in flight is counted: one
+    /// takes up to seconds, and reading before the join missed it
+    /// (`ccsd-fastenv-token-refresh-fails-on-main`).
+    fn finish(mut self) -> u32 {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            h.join().expect("the refresher thread");
+        }
+        self.issued()
+    }
 }
 
 impl Drop for Refresher {
@@ -748,12 +760,17 @@ impl Ccsd {
     }
 }
 
-/// Prepares `service` in fastenv over the wire, reads its prepared record
-/// over the wire, prepares and binds the session through ccsd's watcher
-/// (wire type 67) and activates with the receipt. Returns the session, when
-/// it was bound and the incarnation.
+/// Prepares `service` in fastenv over the wire, then [`bind`]s it. Returns
+/// the session, when it was bound and the incarnation.
 fn deploy(fe: &Fastenv, c: &Ccsd, service: &str, base: u64) -> ([u8; 16], u64, String) {
     let inc = fe.prepare(service, base);
+    bind(fe, c, service, base, inc)
+}
+
+/// Reads the prepared record of `inc` over the wire, prepares and binds the
+/// session through ccsd's watcher (wire type 67) and activates with the
+/// receipt. Returns the session, when it was bound and the incarnation.
+fn bind(fe: &Fastenv, c: &Ccsd, service: &str, base: u64, inc: String) -> ([u8; 16], u64, String) {
     let inc_id: [u8; 16] = ::hex::decode(inc.replace('-', ""))
         .unwrap()
         .try_into()
@@ -973,8 +990,7 @@ fn the_shipped_ccsd_renews_from_a_separate_fastenv_across_token_refreshes_and_lo
         std::thread::sleep(Duration::from_secs(5));
     }
     assert!(opened >= 12, "opened {opened} new connections");
-    let issued = refresher.issued();
-    drop(refresher);
+    let issued = refresher.finish();
     // Well past one token's life: every token the operator issued was adopted.
     assert!(
         u64::from(issued) * REFRESH_EVERY.as_secs() >= HOLD.as_secs() - REFRESH_EVERY.as_secs(),
@@ -1021,10 +1037,14 @@ fn defeat_run_without_the_reread_access_ends_when_the_start_token_ends() {
     let fe = fastenv("noreread");
     let c = ccsd("noreread", &fe);
     let ttl = 30;
+    // The job is forked and held at the barrier before the short token is
+    // issued: that needs no token of ccsd's, and on a busy host it outlasted
+    // the token, so the bind found none (`ccsd-fastenv-token-refresh-fails-on-main`).
+    let prepared = fe.prepare(SERVICE, 10);
     let token_end = first_token(&fe, &c, ttl);
     let elsewhere = c.token_file.with_extension("unread");
     let refresher = Refresher::start(&fe, c.pid(), ttl, Duration::from_secs(10), elsewhere);
-    let (_, bound_at, inc) = deploy(&fe, &c, SERVICE, 10);
+    let (_, bound_at, inc) = bind(&fe, &c, SERVICE, 10, prepared);
     let mut held = connect_when_served(&c.endpoint);
     held.query("select 1").unwrap();
 

@@ -6,6 +6,10 @@
 //! `host=$MELT_DB_HOST port=$MELT_DB_PORT` and no password: the Unix socket `$MELT_DB_HOST/.s.PGSQL.$MELT_DB_PORT`,
 //! a protocol 3.0 startup naming `$MELT_DB_USER` and `$MELT_DB_NAME`, and `select current_user`. It writes
 //! `user=<name>` or `error=<why>` to `/out/result`, and exits 0 only when the server says it is `$MELT_DB_USER`.
+//!
+//! `PROBE_PREFIXES` (comma-separated) names more `env_prefix`es of a `databases` list (feature
+//! `melt-deploy-multiple-database-brokers`). For each prefix `P` it connects the same way with `P` before each key,
+//! such as `AUDIT_MELT_DB_HOST`, and writes `/out/result-P`. It exits 0 only when every connection is its role.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -49,8 +53,11 @@ fn error_text(body: &[u8]) -> String {
         .join(" ")
 }
 
-fn query_user() -> Result<String, String> {
-    let var = |k: &str| std::env::var(k).map_err(|_| format!("{k} is not set"));
+fn query_user(prefix: &str) -> Result<String, String> {
+    let var = |k: &str| {
+        let k = format!("{prefix}{k}");
+        std::env::var(&k).map_err(|_| format!("{k} is not set"))
+    };
     let (host, port, user, db) = (
         var("MELT_DB_HOST")?,
         var("MELT_DB_PORT")?,
@@ -115,13 +122,24 @@ fn main() {
         }
     }
     std::fs::write("/out/seen", &seen).expect("write /out/seen");
-    let (result, code) = match query_user() {
-        Ok(u) if Some(u.as_str()) == std::env::var("MELT_DB_USER").ok().as_deref() => {
-            (format!("user={u}"), 0)
+    let more = std::env::var("PROBE_PREFIXES").unwrap_or_default();
+    let mut exit = 0;
+    for prefix in std::iter::once("").chain(more.split(',').filter(|p| !p.is_empty())) {
+        let want = std::env::var(format!("{prefix}MELT_DB_USER")).ok();
+        let (result, code) = match query_user(prefix) {
+            Ok(u) if Some(u.as_str()) == want.as_deref() => (format!("user={u}"), 0),
+            Ok(u) => (format!("user={u}"), 2),
+            Err(e) => (format!("error={e}"), 3),
+        };
+        let file = if prefix.is_empty() {
+            "/out/result".to_string()
+        } else {
+            format!("/out/result-{prefix}")
+        };
+        std::fs::write(&file, result).expect("write the result");
+        if exit == 0 {
+            exit = code;
         }
-        Ok(u) => (format!("user={u}"), 2),
-        Err(e) => (format!("error={e}"), 3),
-    };
-    std::fs::write("/out/result", result).expect("write /out/result");
-    std::process::exit(code);
+    }
+    std::process::exit(exit);
 }
