@@ -20,7 +20,8 @@
 //!   skipped. It binds a session for another UID, so the refusal test's
 //!   assertion fails.
 //! - `the_scaffold_guide_policy_compiles`: the policy file in melt's
-//!   `deploy-guide.md` template compiles with `ccsd-ctl policy check`.
+//!   `deploy-guide.md` template compiles with `ccsd-ctl policy check`, and
+//!   the guide imports the admin password with `vault import`, never a file.
 //!
 //! `vault import` (feature `ccsd-ctl-imports-admin-password`):
 //!
@@ -557,7 +558,9 @@ fn the_scaffold_guide_policy_compiles() {
         !body.is_empty(),
         "the guide writes its policy file with a heredoc"
     );
-    let body = body.replace("STORE_ID", &hex(&[9u8; 16]));
+    let body = body
+        .replace("STORE_ID", &hex(&[9u8; 16]))
+        .replace("OPERATOR_UID", "1000");
     let dir = private_dir();
     let file = dir.path().join("policy.json");
     std::fs::write(&file, body).unwrap();
@@ -569,6 +572,15 @@ fn the_scaffold_guide_policy_compiles() {
     assert!(guide.contains("ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock policy apply"));
     assert!(guide.contains("session bind --workload seed"));
     assert!(guide.contains("session bind --workload server"));
+    // The admin password reaches CCSD through the shipped import, with the
+    // flags this binary takes, and is never a host file.
+    assert!(guide.contains(
+        "ccsd-ctl --socket \"$sock\" vault import --path /melt/db/postgres \\\n     --owner-uid \"$(id -u)\" --tier 1 --provider melt-pg"
+    ));
+    assert!(!guide.contains("pgpass"));
+    // The import line parses as `vault import` arguments.
+    let line = "--path /melt/db/postgres --owner-uid 1000 --tier 1 --provider melt-pg";
+    ccsd_core::operator_import::parse_import_args(line.split(' ').map(String::from)).unwrap();
 }
 
 // ---- vault import -----------------------------------------------------------

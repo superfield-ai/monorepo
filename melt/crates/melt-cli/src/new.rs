@@ -1453,6 +1453,14 @@ mod tests {
         // The operator steps are commands (feature `ccsd-operator-cli`): the guide applies the policy with
         // `ccsd-ctl`, and binds a session and starts a broker for every workload with a `database` block.
         assert!(guide.contains("core.sock policy apply"), "{guide}");
+        // The admin password reaches CCSD through `ccsd-ctl vault import` (feature `ccsd-ctl-imports-admin-password`),
+        // before the database deploy that asks CCSD for its verifier, and no step writes a password file.
+        let at = |s: &str| guide.find(s).unwrap_or_else(|| panic!("no {s:?} in the guide"));
+        assert!(at("vault import --path /melt/db/postgres") < at("melt deploy deploy/database.yaml"));
+        assert!(at("--workload health") < at("melt deploy deploy/database.yaml"));
+        assert!(at("melt deploy deploy/database.yaml") < at("melt init-host --out"));
+        assert!(!guide.contains("pgpass"), "{guide}");
+        assert!(!guide.contains("Not built yet"), "{guide}");
         for (name, role) in with_db {
             assert!(
                 guide.contains(&format!("session bind --workload {name} ")),
