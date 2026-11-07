@@ -93,7 +93,8 @@ rules:
 - {hash: 583a1a04f43b, id: AUTH-D-007, kind: design_pattern, status: framework, note: "melt-auth::recovery and recovery_flow: phrase plus second factor open a sealed shard the server cannot open; success spends it, revokes devices, and files a single-use grant; the passkey store plugs in through the Devices trait"}
 - {hash: e6c8393de085, id: AUTH-D-008, kind: design_pattern, status: pending, note: ""}
 - {hash: 61846075d02a, id: AUTH-D-009, kind: design_pattern, status: framework, note: "an unreachable revocation store denies the request; tested"}
-- {hash: 24cd299b632f, id: AUTH-P-001, kind: principle, status: pending, note: ""}
+- {hash: 393d1bf8a207, id: AUTH-D-010, kind: design_pattern, status: framework, note: "melt-auth::password and session: admin-issued one-time passwords, restricted sessions refused by authenticate, own-subject passkey registration, one login guard and the pre-issue hook on every sign-in path; tests/password.rs with defeat runs"}
+- {hash: 24cd299b632f, id: AUTH-P-001, kind: principle, status: framework, note: "amended by the owner decision of 7 November 2026: melt-auth::password is the primary credential (Argon2id, CCSD-bootstrapped administrator, admin-issued must-rotate passwords, restricted sessions, no self sign-up) and passkeys are optional; tested with defeat runs"}
 - {hash: 98659756871c, id: AUTH-P-002, kind: principle, status: pending, note: ""}
 - {hash: adff78a52d6d, id: AUTH-P-003, kind: principle, status: pending, note: ""}
 - {hash: fe40f06bf5c2, id: AUTH-P-004, kind: principle, status: framework, note: "TokenKind has four distinct classes: user, agent, worker, delegated; each has its own lifetime cap"}
@@ -112,7 +113,7 @@ rules:
 - {hash: 2bc0827e581f, id: AUTH-T-008, kind: threat, status: pending, note: ""}
 - {hash: 5a23762c9b47, id: AUTH-T-009, kind: threat, status: pending, note: ""}
 - {hash: 2e60e9e971a2, id: AUTH-T-010, kind: threat, status: framework, note: "every agent has its own id and its own tokens; revoking one leaves others untouched; tested"}
-- {hash: ad98bf6ca677, id: AUTH-X-001, kind: antipattern, status: pending, note: ""}
+- {hash: ad98bf6ca677, id: AUTH-X-001, kind: antipattern, status: n/a, note: "deprecated in Blueprint by the owner decision of 7 November 2026 that makes a password the primary credential (AUTH-P-001)"}
 - {hash: 1b840588d7ed, id: AUTH-X-002, kind: antipattern, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: af21f9cd0cc1, id: AUTH-X-003, kind: antipattern, status: pending, note: ""}
 - {hash: 178dc0b4cde5, id: AUTH-X-004, kind: antipattern, status: pending, note: ""}

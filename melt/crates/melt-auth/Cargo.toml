@@ -27,6 +27,11 @@ webauthn_rp = { version = "=0.3.0", default-features = false, features = ["bin",
 zeroize = "1.9.0"
 
 [dev-dependencies]
+# tests/password.rs: a real CCSD core behind its daemon socket releases the first administrator's password (ADR 0012),
+# as melt-cli's tests run it. A dev-dependency only: melt-auth links only melt-cred's client.
+ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 # The software passkey authenticator tests/passkey.rs drives (`melt_test::webauthn`).
 melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }

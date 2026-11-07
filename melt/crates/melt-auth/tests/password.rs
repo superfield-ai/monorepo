@@ -1,0 +1,971 @@
+//! Passwords against real Postgres and a real CCSD (owner decision of 7 November 2026, `docs/decisions.md`): the first
+//! administrator from CCSD, admin-issued one-time passwords, restricted sessions until rotation, own-subject passkey
+//! registration, the rate limiter and the pre-issue hook on every sign-in path, and no plaintext anywhere.
+//!
+//! CCSD is a real `ccsd_core::runtime::Runtime` behind its real daemon socket, in the test process, with this UID as
+//! administrator and as the workload the static secret is released to (ccsd ADR 0012), as melt-cli's tests run it.
+
+use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
+use ccsd_core::runtime::{Config as RuntimeConfig, Runtime};
+use melt_auth::authenticator::{self, AuthError, RevocationStore};
+use melt_auth::passkey::{self, PasskeyConfig, PasskeyError, Passkeys};
+use melt_auth::password::{
+    self, Bootstrap, PasswordError, PasswordPolicy, Passwords, Refusal, Weakness,
+};
+use melt_auth::ratelimit::{BucketConfig, DelayConfig, LoginGuard};
+use melt_auth::recovery::KdfParams;
+use melt_auth::session::{
+    is_restricted, PreIssue, RestrictedAction, SessionError, Sessions, RESTRICTED_SCOPE,
+};
+use melt_auth::token::{generate_signing_key, Claims, Issuer, Verifier};
+use melt_core::Redacted;
+use melt_cred::ccsd::CcsdClient;
+use melt_cred::kms::Kms;
+use melt_data::audit::{apply_audit, AuditLog};
+use melt_data::init::{default_roles_for, run, InitPlan};
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+use melt_test::password::{assert_absent, generate, scan};
+use melt_test::webauthn::SoftAuthenticator;
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const NOW: u64 = 1_800_000_000;
+const RP_ID: &str = "example.test";
+const ORIGIN: &str = "https://app.example.test";
+const IP: &str = "198.51.100.7";
+const ADMIN: &str = "admin";
+const ADMIN_PATH: &str = "melt/app/first-admin";
+const STORE_ID: [u8; 16] = [9; 16];
+
+fn me() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+fn red(s: &str) -> Redacted<String> {
+    Redacted::new(s.to_string())
+}
+
+/// A short private directory under `TMPDIR`, removed on drop. A socket path must fit in 108 bytes.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let mut raw = [0u8; 4];
+        getrandom::fill(&mut raw).unwrap();
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let p = std::env::temp_dir().join(format!("mau-{tag}-{hex}"));
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// CCSD core behind its daemon socket. This UID is the administrator, and policy releases exactly `ADMIN_PATH` to
+/// it over the socket (`socket-release`, Tier 0).
+struct TestCcsd {
+    socket: PathBuf,
+    _rt: Arc<Runtime>,
+    _store: Dir,
+    _sock: Dir,
+    _tokio: tokio::runtime::Runtime,
+}
+
+impl TestCcsd {
+    fn start() -> TestCcsd {
+        let store = Dir::new("store");
+        let sock = Dir::new("sock");
+        let mut cfg = RuntimeConfig::new(&store.0, STORE_ID);
+        cfg.admins = BTreeSet::from([me()]);
+        let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+        let policy = Policy {
+            store_id: STORE_ID,
+            policy_epoch: 1,
+            roster_epoch: 1,
+            mode: Mode::Development,
+            rules: vec![Rule {
+                id: "first-admin".into(),
+                kind: RuleKind::Allow,
+                selectors: Selectors {
+                    actions: BTreeSet::from([Action::Release]),
+                    uids: BTreeSet::from([me()]),
+                    paths: BTreeSet::from([ADMIN_PATH.to_string()]),
+                    tiers: BTreeSet::from([0]),
+                },
+                constraints: Constraints {
+                    delivery_modes: Some(BTreeSet::from([DeliveryMode::SocketRelease])),
+                    ..Default::default()
+                },
+            }],
+            sources: Default::default(),
+        };
+        rt.apply_policy(me(), &policy.encode()).unwrap();
+        let socket = sock.0.join("core.sock");
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let _g = tokio.enter();
+            let daemon = Daemon::bind(DaemonConfig {
+                socket_path: socket.clone(),
+                allowed_uids: BTreeSet::from([me()]),
+                frame_deadline: Duration::from_secs(5),
+            })
+            .unwrap()
+            .with_runtime(Arc::clone(&rt))
+            .with_log_sink(Arc::new(|_| {}));
+            tokio.spawn(daemon.run());
+        }
+        TestCcsd {
+            socket,
+            _rt: rt,
+            _store: store,
+            _sock: sock,
+            _tokio: tokio,
+        }
+    }
+
+    fn client(&self) -> CcsdClient {
+        CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap()
+    }
+
+    /// The CCSD administrator stores the first administrator's password, held for this UID (ADR 0012).
+    fn store_admin_password(&self, password: &str) {
+        match self.client().vault_init() {
+            Ok(()) => {}
+            Err(e) if e.is_vault_exists() => {}
+            Err(e) => panic!("vault init: {e}"),
+        }
+        self.client()
+            .secret_store(me(), ADMIN_PATH, password.as_bytes())
+            .unwrap();
+    }
+}
+
+struct Env {
+    pg: Scope,
+    key: p256::ecdsa::SigningKey,
+    clock: Arc<AtomicU64>,
+}
+
+impl Env {
+    fn new() -> Env {
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        let mut app =
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap();
+        authenticator::apply(&mut app).unwrap();
+        passkey::apply(&mut app).unwrap();
+        password::apply(&mut app).unwrap();
+        apply_audit(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
+        )
+        .unwrap();
+        Env {
+            pg,
+            key: generate_signing_key().unwrap(),
+            clock: Arc::new(AtomicU64::new(NOW)),
+        }
+    }
+
+    fn pool(&self) -> Pool {
+        Pool::new(
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
+            4,
+        )
+    }
+
+    fn audit(&self) -> Arc<AuditLog> {
+        Arc::new(AuditLog::new(
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                2,
+            ),
+            Arc::new(Kms::new(vec![(1, [6u8; 32])]).unwrap()),
+        ))
+    }
+
+    fn sessions(&self) -> Sessions {
+        let clock = self.clock.clone();
+        Sessions::new(
+            Issuer::new(self.key.clone(), "k1"),
+            Verifier::new(vec![("k1".into(), *self.key.verifying_key())]),
+            RevocationStore::new(self.pool()),
+            900,
+        )
+        .unwrap()
+        .with_clock(move || clock.load(Ordering::SeqCst))
+    }
+
+    fn policy() -> PasswordPolicy {
+        PasswordPolicy {
+            cost: KdfParams::FLOOR,
+            ..PasswordPolicy::default()
+        }
+    }
+
+    fn passwords_with(&self, guard: Arc<LoginGuard>, policy: PasswordPolicy) -> Passwords {
+        let clock = self.clock.clone();
+        Passwords::new(self.pool(), self.audit(), guard, policy)
+            .unwrap()
+            .with_clock(move || clock.load(Ordering::SeqCst))
+    }
+
+    fn passwords(&self) -> Passwords {
+        self.passwords_with(Arc::new(LoginGuard::with_defaults()), Env::policy())
+    }
+
+    fn passkeys_with(&self, guard: Arc<LoginGuard>) -> Passkeys {
+        let clock = self.clock.clone();
+        Passkeys::new(
+            self.pool(),
+            self.audit(),
+            guard,
+            &PasskeyConfig {
+                rp_id: RP_ID.into(),
+                origin: ORIGIN.into(),
+            },
+        )
+        .unwrap()
+        .with_clock(move || clock.load(Ordering::SeqCst))
+    }
+
+    fn admin_conn(&self, db: &str) -> Connection {
+        Connection::connect(&opts(&self.pg, USER, &self.pg.password, &self.pg.name(db))).unwrap()
+    }
+
+    /// Every row of `table` in `db`, as JSON text, for the plaintext scan.
+    fn dump(&self, db: &str, table: &str) -> String {
+        self.admin_conn(db)
+            .query(
+                &format!(
+                    "select coalesce(string_agg(row_to_json(t)::text, '\n'), '') from {table} t"
+                ),
+                &[],
+            )
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn audit_actions(&self) -> Vec<String> {
+        self.admin_conn("superfield_audit")
+            .query(
+                "select action || ':' || resource_id || ':' || result from audit_log order by id",
+                &[],
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// Bootstrap the administrator from a fresh CCSD and rotate its first password. Returns its full-session claims
+    /// and its rotated password.
+    fn rotated_admin(&self, pw: &Passwords, sessions: &Sessions) -> (Claims, String) {
+        let ccsd = TestCcsd::start();
+        let first = generate(24);
+        ccsd.store_admin_password(&first);
+        assert_eq!(
+            pw.bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
+                .unwrap(),
+            Bootstrap::Created
+        );
+        let signed = pw.sign_in(sessions, ADMIN, &red(&first), IP, &[]).unwrap();
+        assert!(signed.restricted);
+        let restricted = sessions
+            .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+            .unwrap();
+        let second = generate(24);
+        let full = pw
+            .rotate(sessions, &restricted, &red(&first), &red(&second), IP, &[])
+            .unwrap();
+        (sessions.authenticate(&full.token).unwrap(), second)
+    }
+}
+
+fn refusal(r: Result<impl std::fmt::Debug, PasswordError>) -> Refusal {
+    match r {
+        Err(PasswordError::Refused(why)) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+// ---- the whole flow ----
+
+#[test]
+fn admin_bootstraps_from_ccsd_creates_a_user_who_signs_in_restricted_adds_a_passkey_and_rotates() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+
+    // The administrator, from CCSD, must rotate first. Until then it cannot create anyone.
+    let ccsd = TestCcsd::start();
+    let first = generate(24);
+    ccsd.store_admin_password(&first);
+    assert_eq!(
+        pw.bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
+            .unwrap(),
+        Bootstrap::Created
+    );
+    let signed = pw.sign_in(&sessions, ADMIN, &red(&first), IP, &[]).unwrap();
+    assert!(signed.restricted);
+    let restricted_admin = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    assert_eq!(
+        refusal(pw.create_user(&restricted_admin, "alice", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+    let admin_pw = generate(24);
+    let full = pw
+        .rotate(
+            &sessions,
+            &restricted_admin,
+            &red(&first),
+            &red(&admin_pw),
+            IP,
+            &[],
+        )
+        .unwrap();
+    let admin = sessions.authenticate(&full.token).unwrap();
+    assert!(!is_restricted(&admin));
+    // The restricted session ended with the rotation.
+    assert!(matches!(
+        sessions.authenticate_for(&signed.session.token, RestrictedAction::RotatePassword),
+        Err(AuthError::Revoked)
+    ));
+    // The first password from CCSD no longer signs in.
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, ADMIN, &red(&first), "203.0.113.1", &[])),
+        Refusal::WrongPassword
+    );
+
+    // The administrator creates alice with a one-time password.
+    let one_time = password::generate_one_time().unwrap();
+    pw.create_user(&admin, "alice", &one_time).unwrap();
+
+    // Alice's first sign-in is restricted: the same hardened cookie, but only rotation and passkey registration.
+    let signed = pw
+        .sign_in(&sessions, "alice", &one_time, IP, &["orders:read"])
+        .unwrap();
+    assert!(signed.restricted);
+    let cookie = sessions.set_cookie_header(&signed.session);
+    for part in [
+        "HttpOnly",
+        "Secure",
+        "SameSite=Strict",
+        "Path=/",
+        "__Host-melt-session=",
+    ] {
+        assert!(cookie.contains(part), "{cookie} lacks {part}");
+    }
+    assert_eq!(
+        signed.session.claims.scopes,
+        vec![RESTRICTED_SCOPE.to_string()]
+    );
+    assert!(matches!(
+        sessions.authenticate(&signed.session.token),
+        Err(AuthError::Unauthenticated)
+    ));
+    let alice = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+
+    // Alice registers a passkey on her own subject, and it signs her in.
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&alice, "alice").unwrap();
+    pk.finish_own_registration(&alice, "alice", a.register(&options).as_bytes())
+        .unwrap();
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    assert_eq!(
+        pk.finish_assertion("alice", IP, a.assert(&options).as_bytes())
+            .unwrap(),
+        "alice"
+    );
+
+    // Alice rotates and gets a full session with the scopes asked for.
+    let alice_pw = generate(24);
+    let claims = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    let full = pw
+        .rotate(
+            &sessions,
+            &claims,
+            &one_time,
+            &red(&alice_pw),
+            IP,
+            &["orders:read"],
+        )
+        .unwrap();
+    let full = sessions.authenticate(&full.token).unwrap();
+    assert_eq!(full.sub, "alice");
+    assert_eq!(full.scopes, vec!["orders:read".to_string()]);
+    // The next sign-in is a full session.
+    let again = pw
+        .sign_in(&sessions, "alice", &red(&alice_pw), IP, &["orders:read"])
+        .unwrap();
+    assert!(!again.restricted);
+    assert!(sessions.authenticate(&again.session.token).is_ok());
+
+    let actions = env.audit_actions();
+    for want in [
+        "password.bootstrap:admin:allowed",
+        "password.create:alice:allowed",
+        "password.rotate:alice:allowed",
+        "passkey.register:alice:allowed",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == want),
+            "{want} not in {actions:?}"
+        );
+    }
+}
+
+// ---- defeat runs ----
+
+/// Defeat run: a restricted session reaching any route but rotation and passkey registration is refused.
+#[test]
+fn defeat_run_a_restricted_session_reaching_any_other_route_is_refused() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let one_time = red(&generate(24));
+    pw.create_user(&admin, "alice", &one_time).unwrap();
+    let signed = pw.sign_in(&sessions, "alice", &one_time, IP, &[]).unwrap();
+    // `authenticate` is what every ordinary route (melt-http's `session_auth`) runs.
+    assert!(matches!(
+        sessions.authenticate(&signed.session.token),
+        Err(AuthError::Unauthenticated)
+    ));
+    // Nobody can put the restricted scope on a full session, or take it off one.
+    assert!(matches!(
+        sessions.issue("alice", &[RESTRICTED_SCOPE]),
+        Err(SessionError::Config(_))
+    ));
+    // A restricted session is no administrator, even the administrator's.
+    let claims = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    assert_eq!(
+        refusal(pw.create_user(&claims, "mallory", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+}
+
+/// Defeat run: registering a passkey on another subject is refused, and nothing is stored for it.
+#[test]
+fn defeat_run_registering_a_passkey_on_another_subject_is_refused() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let one_time = red(&generate(24));
+    pw.create_user(&admin, "alice", &one_time).unwrap();
+    pw.create_user(&admin, "bob", &red(&generate(24))).unwrap();
+    let signed = pw.sign_in(&sessions, "alice", &one_time, IP, &[]).unwrap();
+    let alice = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+    let not_own = |r: Result<String, PasskeyError>| {
+        assert!(
+            matches!(
+                r,
+                Err(PasskeyError::Refused(passkey::Refusal::NotOwnSubject))
+            ),
+            "{r:?}"
+        )
+    };
+    not_own(pk.begin_own_registration(&alice, "bob"));
+    // A ceremony alice started for herself cannot finish on bob.
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&alice, "alice").unwrap();
+    not_own(pk.finish_own_registration(&alice, "bob", a.register(&options).as_bytes()));
+    assert_eq!(
+        env.admin_conn("superfield_app")
+            .query(
+                "select count(*)::text from passkey_credentials where subject = 'bob'",
+                &[]
+            )
+            .unwrap()
+            .rows[0][0]
+            .as_deref(),
+        Some("0")
+    );
+    assert!(env
+        .audit_actions()
+        .iter()
+        .any(|a| a == "passkey.register:bob:denied"));
+}
+
+/// Defeat run: a stored plaintext password fails the scan the no-plaintext test runs.
+#[test]
+fn defeat_run_a_stored_plaintext_password_fails_the_scan() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let one_time = generate(24);
+    pw.create_user(&admin, "alice", &red(&one_time)).unwrap();
+    assert!(scan(
+        &env.dump("superfield_app", "password_credentials"),
+        &one_time
+    )
+    .is_empty());
+    // Store the plaintext beside the hash, as a careless schema would.
+    env.admin_conn("superfield_app")
+        .query(
+            "update password_credentials set created_by = $1 where subject = 'alice'",
+            &[Some(&one_time)],
+        )
+        .unwrap();
+    let dump = env.dump("superfield_app", "password_credentials");
+    assert_eq!(scan(&dump, &one_time), vec!["plaintext"]);
+    let caught =
+        std::panic::catch_unwind(|| assert_absent("password_credentials", &dump, &one_time));
+    assert!(caught.is_err());
+    // The phc column refuses a plaintext outright.
+    assert!(env
+        .admin_conn("superfield_app")
+        .query(
+            "update password_credentials set phc = $1 where subject = 'alice'",
+            &[Some(&one_time)],
+        )
+        .is_err());
+}
+
+// ---- no self sign-up ----
+
+#[test]
+fn there_is_no_self_sign_up() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    // Before any administrator exists, nobody can create a subject.
+    let stranger = sessions
+        .authenticate(&sessions.issue("stranger", &[]).unwrap().token)
+        .unwrap();
+    assert_eq!(
+        refusal(pw.create_user(&stranger, "stranger", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let alice_pw = red(&generate(24));
+    pw.create_user(&admin, "alice", &alice_pw).unwrap();
+    let signed = pw.sign_in(&sessions, "alice", &alice_pw, IP, &[]).unwrap();
+    let claims = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    let alice_new = generate(24);
+    let full = pw
+        .rotate(&sessions, &claims, &alice_pw, &red(&alice_new), IP, &[])
+        .unwrap();
+    let alice = sessions.authenticate(&full.token).unwrap();
+    // A signed-in user who is not the administrator creates nobody.
+    assert_eq!(
+        refusal(pw.create_user(&alice, "carol", &red(&generate(24)))),
+        Refusal::NotAdmin
+    );
+    // The administrator cannot create a subject twice, or replace one's password that way.
+    assert_eq!(
+        refusal(pw.create_user(&admin, "alice", &red(&generate(24)))),
+        Refusal::SubjectExists
+    );
+    assert!(
+        !pw.sign_in(&sessions, "alice", &red(&alice_new), IP, &[])
+            .unwrap()
+            .restricted
+    );
+    // A second bootstrap asks CCSD nothing and creates nothing.
+    let ccsd = TestCcsd::start();
+    assert_eq!(
+        pw.bootstrap_admin("admin2", &mut ccsd.client(), ADMIN_PATH)
+            .unwrap(),
+        Bootstrap::AlreadyDone
+    );
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, "admin2", &red(&generate(24)), IP, &[])),
+        Refusal::UnknownSubject
+    );
+}
+
+// ---- bootstrap ----
+
+#[test]
+fn bootstrap_reads_only_ccsd_and_a_refusal_creates_no_administrator() {
+    let env = Env::new();
+    let pw = env.passwords();
+    // Nothing stored at the path: CCSD refuses, and no administrator exists.
+    let ccsd = TestCcsd::start();
+    match ccsd.client().vault_init() {
+        Ok(()) => {}
+        Err(e) if e.is_vault_exists() => {}
+        Err(e) => panic!("vault init: {e}"),
+    }
+    let err = pw
+        .bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
+        .unwrap_err();
+    assert!(matches!(err, PasswordError::Ccsd(_)), "{err:?}");
+    assert_eq!(err.to_string(), "authentication unavailable");
+    assert_eq!(env.dump("superfield_app", "password_credentials"), "");
+    // A path the policy does not release is refused too.
+    let first = generate(24);
+    ccsd.store_admin_password(&first);
+    assert!(matches!(
+        pw.bootstrap_admin(ADMIN, &mut ccsd.client(), "melt/app/other"),
+        Err(PasswordError::Ccsd(_))
+    ));
+    // A released password below the policy is refused by name, never echoed.
+    let strict = env.passwords_with(
+        Arc::new(LoginGuard::with_defaults()),
+        PasswordPolicy {
+            min_length: 30,
+            max_length: 64,
+            ..Env::policy()
+        },
+    );
+    let err = strict
+        .bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PasswordError::Weak(Weakness::TooShort { min: 30 })
+    ));
+    assert_absent("the error", &format!("{err} {err:?}"), &first);
+    assert_eq!(env.dump("superfield_app", "password_credentials"), "");
+    // The released password is stored only as its Argon2id hash, flagged must-rotate.
+    assert_eq!(
+        pw.bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
+            .unwrap(),
+        Bootstrap::Created
+    );
+    let row = env
+        .admin_conn("superfield_app")
+        .query(
+            "select phc, must_rotate::text, admin::text, created_by from password_credentials",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(row.len(), 1);
+    assert!(row[0][0]
+        .as_deref()
+        .unwrap()
+        .starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+    assert_eq!(row[0][1].as_deref(), Some("true"));
+    assert_eq!(row[0][2].as_deref(), Some("true"));
+    assert_eq!(row[0][3].as_deref(), Some("ccsd:melt/app/first-admin"));
+}
+
+// ---- refusals, the rate limiter, and the pre-issue hook ----
+
+#[test]
+fn a_wrong_password_and_the_rate_limit_are_refused_on_every_sign_in_path() {
+    let env = Env::new();
+    // A tight guard, shared by the password and passkey paths.
+    let guard = Arc::new(LoginGuard::new(
+        BucketConfig {
+            capacity: 100,
+            refill_per_sec: 1.0,
+            max_keys: 100,
+        },
+        BucketConfig {
+            capacity: 100,
+            refill_per_sec: 1.0,
+            max_keys: 100,
+        },
+        DelayConfig::default(),
+        // A long first delay, so the account is still delayed when every path is tried, however slow the host.
+        DelayConfig {
+            base: Duration::from_secs(120),
+            ..DelayConfig::default()
+        },
+    ));
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard.clone());
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let alice_pw = red(&generate(24));
+    pw.create_user(&admin, "alice", &alice_pw).unwrap();
+
+    let wrong = red(&generate(24));
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, "alice", &wrong, "203.0.113.9", &[])),
+        Refusal::WrongPassword
+    );
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, "nobody", &wrong, "203.0.113.10", &[])),
+        Refusal::UnknownSubject
+    );
+    // Repeated failures on alice delay every path for alice: password sign-in, rotation, and passkey assertion.
+    let mut limited = false;
+    for i in 0..20 {
+        match pw.sign_in(
+            &sessions,
+            "alice",
+            &wrong,
+            &format!("203.0.113.{}", 20 + i),
+            &[],
+        ) {
+            Err(PasswordError::RateLimited(_)) => {
+                limited = true;
+                break;
+            }
+            Err(PasswordError::Refused(Refusal::WrongPassword)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(limited, "the account was never delayed");
+    assert!(matches!(
+        pw.sign_in(&sessions, "alice", &alice_pw, "203.0.113.99", &[]),
+        Err(PasswordError::RateLimited(_))
+    ));
+    assert!(matches!(
+        pk.begin_assertion("alice", "203.0.113.98"),
+        Err(PasskeyError::RateLimited(_))
+    ));
+    let claims = sessions
+        .authenticate(&sessions.issue("alice", &[]).unwrap().token)
+        .unwrap();
+    assert!(matches!(
+        pw.rotate(
+            &sessions,
+            &claims,
+            &alice_pw,
+            &red(&generate(24)),
+            "203.0.113.97",
+            &[]
+        ),
+        Err(PasswordError::RateLimited(_))
+    ));
+    assert!(env
+        .audit_actions()
+        .iter()
+        .any(|a| a == "password.sign_in:alice:denied"));
+}
+
+#[test]
+fn the_pre_issue_hook_refuses_a_disabled_account_on_every_sign_in_path() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let open = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &open);
+    let alice_pw = red(&generate(24));
+    pw.create_user(&admin, "alice", &alice_pw).unwrap();
+    // alice registers a passkey while she is enabled.
+    let restricted = pw.sign_in(&open, "alice", &alice_pw, IP, &[]).unwrap();
+    let claims = open
+        .authenticate_for(&restricted.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&claims, "alice").unwrap();
+    pk.finish_own_registration(&claims, "alice", a.register(&options).as_bytes())
+        .unwrap();
+
+    // Now the app disables alice.
+    let disabled: Arc<HashSet<String>> = Arc::new(HashSet::from(["alice".to_string()]));
+    let d = disabled.clone();
+    let sessions = env.sessions().with_pre_issue(move |sub| {
+        if d.contains(sub) {
+            PreIssue::Refuse
+        } else {
+            PreIssue::Allow
+        }
+    });
+    // Password sign-in, restricted: refused.
+    let err = pw
+        .sign_in(&sessions, "alice", &alice_pw, IP, &[])
+        .unwrap_err();
+    assert!(
+        matches!(err, PasswordError::Session(SessionError::Refused)),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), "sign-in refused");
+    // Passkey sign-in: the assertion passes, and the session it would get is refused.
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    let sub = pk
+        .finish_assertion("alice", IP, a.assert(&options).as_bytes())
+        .unwrap();
+    assert!(matches!(
+        sessions.issue(&sub, &[]),
+        Err(SessionError::Refused)
+    ));
+    // Rotation: the password changes, and no session is issued.
+    let claims = sessions
+        .authenticate_for(&restricted.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    assert!(matches!(
+        pw.rotate(&sessions, &claims, &alice_pw, &red(&generate(24)), IP, &[]),
+        Err(PasswordError::Session(SessionError::Refused))
+    ));
+    // Others still sign in.
+    assert!(sessions.issue(ADMIN, &[]).is_ok());
+}
+
+// ---- configuration ----
+
+#[test]
+fn password_rules_are_configuration() {
+    let env = Env::new();
+    let sessions = env.sessions();
+    let pw = env.passwords();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let strict = env.passwords_with(
+        Arc::new(LoginGuard::with_defaults()),
+        PasswordPolicy {
+            min_length: 20,
+            max_length: 40,
+            breached: Some(Arc::new(HashSet::from([
+                "correct-horse-battery-staple".to_string()
+            ]))),
+            ..Env::policy()
+        },
+    );
+    assert!(matches!(
+        strict.create_user(&admin, "alice", &red(&generate(19))),
+        Err(PasswordError::Weak(Weakness::TooShort { min: 20 }))
+    ));
+    assert!(matches!(
+        strict.create_user(&admin, "alice", &red(&generate(41))),
+        Err(PasswordError::Weak(Weakness::TooLong { max: 40 }))
+    ));
+    assert!(matches!(
+        strict.create_user(&admin, "alice", &red("Correct-Horse-Battery-Staple")),
+        Err(PasswordError::Weak(Weakness::Breached))
+    ));
+    strict
+        .create_user(&admin, "alice", &red(&generate(20)))
+        .unwrap();
+    // The default policy is a different configuration: 15 characters pass there.
+    pw.create_user(&admin, "bob", &red(&generate(15))).unwrap();
+    // A policy below the floors is refused at construction.
+    assert!(matches!(
+        Passwords::new(
+            env.pool(),
+            env.audit(),
+            LoginGuard::with_defaults(),
+            PasswordPolicy {
+                min_length: 4,
+                ..Env::policy()
+            }
+        ),
+        Err(PasswordError::Config(_))
+    ));
+}
+
+// ---- no plaintext ----
+
+#[test]
+fn the_password_never_appears_in_the_store_the_audit_or_an_error() {
+    let env = Env::new();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let ccsd = TestCcsd::start();
+    let first = generate(24);
+    ccsd.store_admin_password(&first);
+    pw.bootstrap_admin(ADMIN, &mut ccsd.client(), ADMIN_PATH)
+        .unwrap();
+    let mut errors = String::new();
+    let signed = pw.sign_in(&sessions, ADMIN, &red(&first), IP, &[]).unwrap();
+    errors.push_str(&format!("{signed:?}"));
+    let claims = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    let second = generate(24);
+    // Every refusal on the way: a weak new password, the same password, a wrong current one.
+    for (current, new) in [
+        (first.as_str(), "short"),
+        (first.as_str(), first.as_str()),
+        (second.as_str(), second.as_str()),
+    ] {
+        let e = pw
+            .rotate(&sessions, &claims, &red(current), &red(new), IP, &[])
+            .unwrap_err();
+        errors.push_str(&format!("{e} {e:?}\n"));
+    }
+    let full = pw
+        .rotate(&sessions, &claims, &red(&first), &red(&second), IP, &[])
+        .unwrap();
+    let admin = sessions.authenticate(&full.token).unwrap();
+    let one_time = password::generate_one_time().unwrap();
+    errors.push_str(&format!("{one_time:?} {one_time}"));
+    pw.create_user(&admin, "alice", &one_time).unwrap();
+    let e = pw.create_user(&admin, "alice", &one_time).unwrap_err();
+    errors.push_str(&format!("{e} {e:?}\n"));
+    let e = pw
+        .sign_in(
+            &sessions,
+            "alice",
+            &red(&format!("{}x", one_time.expose())),
+            IP,
+            &[],
+        )
+        .unwrap_err();
+    errors.push_str(&format!("{e} {e:?}\n"));
+
+    let store = env.dump("superfield_app", "password_credentials");
+    let audit = env.dump("superfield_audit", "audit_log");
+    assert!(store.contains("$argon2id$"));
+    assert!(audit.contains("password.sign_in"));
+    for secret in [first.as_str(), second.as_str(), one_time.expose().as_str()] {
+        assert_absent("password_credentials", &store, secret);
+        assert_absent("the audit log", &audit, secret);
+        assert_absent("the errors and debug output", &errors, secret);
+    }
+}

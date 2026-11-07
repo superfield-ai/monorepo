@@ -176,8 +176,12 @@ impl PasswordPolicy {
 /// Why a new password breaks the rules. The text names the rule, never the password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Weakness {
-    TooShort { min: usize },
-    TooLong { max: usize },
+    TooShort {
+        min: usize,
+    },
+    TooLong {
+        max: usize,
+    },
     /// The password is on the configured breach list.
     Breached,
     /// The password is the subject's own name.
@@ -189,8 +193,12 @@ pub enum Weakness {
 impl fmt::Display for Weakness {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Weakness::TooShort { min } => write!(f, "the password must have at least {min} characters"),
-            Weakness::TooLong { max } => write!(f, "the password must have at most {max} characters"),
+            Weakness::TooShort { min } => {
+                write!(f, "the password must have at least {min} characters")
+            }
+            Weakness::TooLong { max } => {
+                write!(f, "the password must have at most {max} characters")
+            }
             Weakness::Breached => f.write_str("the password is on a list of breached passwords"),
             Weakness::SameAsSubject => f.write_str("the password must not be the account name"),
             Weakness::Unchanged => f.write_str("the new password must differ from the current one"),
@@ -468,7 +476,9 @@ impl Passwords {
     ) -> Result<Stored, PasswordError> {
         self.rate_check(ip, subject)?;
         let stored = self.load(subject)?;
-        let phc = stored.as_ref().map_or(self.dummy.as_str(), |s| s.phc.as_str());
+        let phc = stored
+            .as_ref()
+            .map_or(self.dummy.as_str(), |s| s.phc.as_str());
         let matched = verify(phc, password.expose().as_bytes());
         match stored {
             Some(s) if matched => {
@@ -498,10 +508,10 @@ impl Passwords {
         if !valid_subject(subject) {
             return Err(refused(Refusal::BadSubject));
         }
-        let done = self.pool.get(self.wait)?.query(
-            "select 1 from password_credentials where bootstrap",
-            &[],
-        )?;
+        let done = self
+            .pool
+            .get(self.wait)?
+            .query("select 1 from password_credentials where bootstrap", &[])?;
         if !done.rows.is_empty() {
             return Ok(Bootstrap::AlreadyDone);
         }
@@ -633,7 +643,10 @@ impl Passwords {
                 .map_err(PasswordError::Session)
         });
         let (result, note) = match &out {
-            Ok(s) if s.restricted => (AuditResult::Allowed, format!("restricted session, must rotate, from {ip}")),
+            Ok(s) if s.restricted => (
+                AuditResult::Allowed,
+                format!("restricted session, must rotate, from {ip}"),
+            ),
             Ok(_) => (AuditResult::Allowed, format!("from {ip}")),
             Err(e) => (AuditResult::Denied, format!("{}, from {ip}", describe(e))),
         };
@@ -801,10 +814,19 @@ mod tests {
         p.min_length = 10;
         p.max_length = 20;
         p.breached = Some(Arc::new(HashSet::from(["correcthorse1".to_string()])));
-        assert_eq!(p.check("alice", "short"), Err(Weakness::TooShort { min: 10 }));
-        assert_eq!(p.check("alice", &"x".repeat(21)), Err(Weakness::TooLong { max: 20 }));
+        assert_eq!(
+            p.check("alice", "short"),
+            Err(Weakness::TooShort { min: 10 })
+        );
+        assert_eq!(
+            p.check("alice", &"x".repeat(21)),
+            Err(Weakness::TooLong { max: 20 })
+        );
         assert_eq!(p.check("alice", "CorrectHorse1"), Err(Weakness::Breached));
-        assert_eq!(p.check("alicealice", "AliceAlice"), Err(Weakness::SameAsSubject));
+        assert_eq!(
+            p.check("alicealice", "AliceAlice"),
+            Err(Weakness::SameAsSubject)
+        );
         assert_eq!(p.check("alice", "ünïcödé-pässwörd"), Ok(()));
         // Characters, not bytes: ten two-byte characters pass a ten-character minimum.
         assert_eq!(p.check("alice", &"é".repeat(10)), Ok(()));
