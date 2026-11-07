@@ -174,6 +174,7 @@ fn the_native_provider_maps_the_opt_in_as_ccsd_proxy_with_its_settings_and_no_pa
         opts.get("web"),
         Some(&EnvOptIn {
             ccsd_socket: PathBuf::from("/run/ccsd/core.sock"),
+            variable: DB_PASSWORD_ENV.into(),
             path: ENV_PATH.into(),
         })
     );
@@ -204,6 +205,24 @@ fn an_opt_in_the_native_provider_cannot_bind_is_refused_by_field() {
         let e = desired(&spec).unwrap_err();
         assert!(e.iter().any(|r| r.starts_with(field)), "{field}: {e:?}");
     }
+    // One session bind delivers one entry's variable: two opt-in entries are refused by field. One entry with an
+    // `env_prefix` gets its variable under that prefix.
+    let two = opt_in_spec(NATIVE_TOP, "", "").replace(
+        "    database: {role: app_rw, name: app, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 6543}\n",
+        "    databases:\n      - {role: app_rw, name: app, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 6543, ccsd_socket: /run/ccsd/core.sock}\n      - {role: audit_w, name: audit, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 6543, ccsd_socket: /run/ccsd/core.sock, env_prefix: AUDIT_}\n",
+    );
+    let e = desired(&Spec::parse(&two).unwrap()).unwrap_err();
+    assert!(
+        e.iter().any(|r| r.starts_with("services.web.databases")),
+        "{e:?}"
+    );
+    let prefixed = opt_in_spec(
+        NATIVE_TOP,
+        "",
+        ", ccsd_socket: /run/ccsd/core.sock, env_prefix: AUDIT_",
+    );
+    let opts = env_opt_ins(&Spec::parse(&prefixed).unwrap());
+    assert_eq!(opts["web"].variable, "AUDIT_MELT_DB_PASSWORD");
     // A relative socket is refused when the spec parses.
     let e = Spec::parse(&opt_in_spec(NATIVE_TOP, "", ", ccsd_socket: run/core.sock")).unwrap_err();
     assert!(e.contains("ccsd_socket must be the absolute path"), "{e}");

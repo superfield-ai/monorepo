@@ -59,7 +59,7 @@ const ENV_SESSION_SECS: u64 = 60;
 /// How long one call to the CCSD daemon may take. A bind waits on CCSD's own read of fastenv.
 const CCSD_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A workload that opted into `ccsd-env-lower-security` (feature `melt-deploy-accepts-env-opt-in`,
+/// A workload's database entry that opted into `ccsd-env-lower-security` (feature `melt-deploy-accepts-env-opt-in`,
 /// `docs/design/deploy.md`, "Database passwords"). Between the workload's `prepare` and its `activate`,
 /// `melt deploy` reads the prepared record with fastenv's `attest`, prepares a CCSD session for that exact
 /// incarnation as its own UID, and sends `WatcherSessionBindEnv` (ccsd wire type 72) for `MELT_DB_PASSWORD` from
@@ -70,18 +70,20 @@ const CCSD_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvOptIn {
     pub ccsd_socket: PathBuf,
+    /// The variable CCSD sets: `MELT_DB_PASSWORD` under the entry's `env_prefix`, beside the entry's other keys.
+    pub variable: String,
     /// The static secret, `/melt/db-env/<role>`, where `melt init-host --ccsd-env-lower-security` stores it.
     pub path: String,
 }
 
-/// Every opted-in workload of `spec`, by name. A block with no `ccsd_socket` is refused by `map_as`.
+/// Every opted-in workload of `spec`, by name. A workload has at most one opt-in entry on the native provider, and an
+/// entry with no `ccsd_socket` is refused, both by `map_as`.
 pub fn env_opt_ins(spec: &Spec) -> BTreeMap<String, EnvOptIn> {
     spec.jobs
         .iter()
         .chain(&spec.services)
         .filter_map(|w| {
-            let db = w.database.as_ref()?;
-            match &db.credentials {
+            w.databases.iter().find_map(|db| match &db.credentials {
                 DbCredentials::EnvLowerSecurity {
                     ccsd_socket: Some(s),
                     ..
@@ -89,11 +91,12 @@ pub fn env_opt_ins(spec: &Spec) -> BTreeMap<String, EnvOptIn> {
                     w.name.clone(),
                     EnvOptIn {
                         ccsd_socket: s.clone(),
+                        variable: format!("{}{DB_PASSWORD_ENV}", db.env_prefix),
                         path: format!("{}{}", crate::init_host::ENV_PATH_PREFIX, db.role),
                     },
                 )),
                 _ => None,
-            }
+            })
         })
         .collect()
 }
@@ -171,7 +174,7 @@ fn bind_env(
     let session = c
         .session_prepare(&req)
         .map_err(|e| env_refusal("session prepare", e))?;
-    c.watcher_session_bind_env(session, &req, &[(DB_PASSWORD_ENV.into(), opt.path.clone())])
+    c.watcher_session_bind_env(session, &req, &[(opt.variable.clone(), opt.path.clone())])
         .map_err(|e| env_refusal("watcher bind with environment", e))
 }
 
@@ -372,18 +375,29 @@ fn map_as(
     }
     // The lower-security opt-in (`EnvOptIn`): fastenv holds the job at its barrier until a CCSD receipt, which only
     // `ccsd-proxy` does, and `melt deploy` binds its session through the CCSD daemon the block names.
-    let env_opt_in = matches!(
-        w.database.as_ref().map(|d| &d.credentials),
-        Some(DbCredentials::EnvLowerSecurity { .. })
-    );
+    let opted: Vec<&DbCredentials> = w
+        .databases
+        .iter()
+        .map(|d| &d.credentials)
+        .filter(|c| matches!(c, DbCredentials::EnvLowerSecurity { .. }))
+        .collect();
+    let env_opt_in = !opted.is_empty();
+    if opted.len() > 1 {
+        refuse(
+            "databases",
+            "one session bind delivers one entry's variable, so a native workload names ccsd-env-lower-security in one entry at most",
+        );
+    }
     if env_opt_in {
-        if !matches!(
-            w.database.as_ref().map(|d| &d.credentials),
-            Some(DbCredentials::EnvLowerSecurity {
-                ccsd_socket: Some(_),
-                ..
-            })
-        ) {
+        if opted.iter().any(|c| {
+            matches!(
+                c,
+                DbCredentials::EnvLowerSecurity {
+                    ccsd_socket: None,
+                    ..
+                }
+            )
+        }) {
             refuse(
                 "database.ccsd_socket",
                 "ccsd-env-lower-security binds the workload's session through the CCSD daemon between prepare and activate; name its socket",
