@@ -21,6 +21,17 @@
 //! [`TestCcsd`] is the lower level that `melt-cli`'s tests, `melt init-host`'s tests and Platform's deploy harness
 //! build on (`melt/crates/melt-cli/tests/support_ccsd` re-exports this module).
 //!
+//! [`AdminHashRelease`] is the first administrator's password in CCSD, for an app whose startup calls
+//! `melt_auth::password::Passwords::bootstrap_admin` (ccsd ADR 0012, "The administrator's hash release"). It imports
+//! the password under the reserved provider `ccsd-password-hash` with the code of `ccsd-ctl vault import`, and applies
+//! a policy whose one rule lets this UID have that entry's Argon2id hash (action `Release`, delivery mode
+//! `argon2id-hash`). It returns the socket path and the entry name, what the app passes to its startup. The caller
+//! needs no ccsd-core dependency.
+//!
+//! Policy profile. Every policy here is the `Development` profile (`ccsd_core::policy::Mode::Development`), the one
+//! profile CCSD's `Runtime::apply_policy` accepts: it refuses `Team` until quorum exists. The hash release needs no
+//! more than that: it is audited `allowed`, not a development-only weak path, since no plaintext leaves core.
+//!
 //! The role's password is random. It lives in CCSD's vault and in this process's memory only, zeroized on drop.
 //! Postgres gets a SCRAM-SHA-256 verifier made from it, never the password, so no server log can hold it. Nothing
 //! here returns it, prints it, or writes it to a file or the environment.
@@ -39,7 +50,9 @@ use ccsd_core::pg_broker::{PgBroker, PgBrokerConfig, WireCore};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
-use ccsd_core::runtime::{Config as RuntimeConfig, Evidence, Runtime, SessionIds};
+use ccsd_core::runtime::{
+    Config as RuntimeConfig, Evidence, Runtime, SessionIds, PASSWORD_HASH_PROVIDER as HASH_PROVIDER,
+};
 use zeroize::Zeroizing;
 
 pub const STORE_ID: [u8; 16] = [7; 16];
@@ -174,23 +187,7 @@ impl TestCcsd {
         }
         rt.apply_policy(me(), &policy.encode()).unwrap();
         let socket = sock_dir.0.join("core.sock");
-        let tokio = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        {
-            let _g = tokio.enter();
-            let daemon = Daemon::bind(DaemonConfig {
-                socket_path: socket.clone(),
-                allowed_uids: BTreeSet::from([me()]),
-                frame_deadline: Duration::from_secs(5),
-            })
-            .unwrap()
-            .with_runtime(Arc::clone(&rt))
-            .with_log_sink(Arc::new(|_| {}));
-            tokio.spawn(daemon.run());
-        }
+        let tokio = serve(&rt, &socket);
         TestCcsd {
             relays: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -334,27 +331,7 @@ impl TestCcsd {
     /// `ccsd-ctl vault import` (`ccsd_core::operator_import`, feature `ccsd-ctl-imports-admin-password`): the same
     /// flags, the same one-line read of standard input, and the vault made when there is none.
     pub fn import(&self, path: &str, password: &str) {
-        use ccsd_core::operator_import::{import, parse_import_args, read_once};
-        let uid = me().to_string();
-        let args = parse_import_args(
-            [
-                "--path",
-                path,
-                "--owner-uid",
-                &uid,
-                "--tier",
-                "1",
-                "--provider",
-                PROVIDER,
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        )
-        .unwrap();
-        let stdin = format!("{password}\n");
-        let value = read_once(&mut stdin.as_bytes()).unwrap();
-        import(&self.socket, &args, value, Duration::from_secs(10))
-            .unwrap_or_else(|e| panic!("vault import: {e:?}"));
+        import_entry(&self.socket, path, 1, PROVIDER, password);
     }
 
     /// One broker of `role` reading `path` per database in `databases`, each on an endpoint of its own under a
@@ -412,6 +389,28 @@ impl TestCcsd {
         .unwrap();
         (allowed, refused)
     }
+}
+
+/// Serves `rt` on the real daemon socket at `socket`, for this UID only, on a runtime of its own that the caller keeps.
+fn serve(rt: &Arc<Runtime>, socket: &Path) -> tokio::runtime::Runtime {
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let _g = tokio.enter();
+        let daemon = Daemon::bind(DaemonConfig {
+            socket_path: socket.to_path_buf(),
+            allowed_uids: BTreeSet::from([me()]),
+            frame_deadline: Duration::from_secs(5),
+        })
+        .unwrap()
+        .with_runtime(Arc::clone(rt))
+        .with_log_sink(Arc::new(|_| {}));
+        tokio.spawn(daemon.run());
+    }
+    tokio
 }
 
 /// The number in each admin broker's socket name, `.s.PGSQL.<n>`. No TCP port is opened, and never 5432.
@@ -687,4 +686,183 @@ fn is_identifier(name: &str) -> bool {
     matches!(chars.next(), Some('a'..='z' | '_'))
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
         && name.len() <= 63
+}
+
+/// The reserved provider identity of a password whose only release is its Argon2id hash (ccsd ADR 0012, "The
+/// administrator's hash release"), as `ccsd-ctl vault import --provider` names it.
+pub const PASSWORD_HASH_PROVIDER: &str = HASH_PROVIDER;
+/// The entry name [`AdminHashRelease::start`] stores the first administrator's password under.
+pub const ADMIN_HASH_PATH: &str = "/melt/app/first-admin";
+/// The tier of that entry: Tier 1, the production tier, since only its hash leaves CCSD.
+pub const ADMIN_HASH_TIER: u8 = 1;
+
+/// How an [`AdminHashRelease`] starts. [`AdminHashRelease::start`] takes the defaults. The one setting that differs
+/// from them is for a defeat run only.
+pub struct AdminHashReleaseBuilder {
+    path: String,
+    socket_release_instead: bool,
+}
+
+impl AdminHashReleaseBuilder {
+    /// Stores the password under `path` instead of [`ADMIN_HASH_PATH`].
+    pub fn path(mut self, path: &str) -> AdminHashReleaseBuilder {
+        self.path = path.to_string();
+        self
+    }
+
+    /// Grants the entry delivery mode `socket-release` instead of `argon2id-hash`, so CCSD refuses the hash release
+    /// as `policy DeliveryMode`. For the defeat run only.
+    pub fn granting_socket_release_instead(mut self) -> AdminHashReleaseBuilder {
+        self.socket_release_instead = true;
+        self
+    }
+
+    /// Starts core behind its daemon socket, applies the policy, and imports `password` for this UID.
+    pub fn start(self, password: &str) -> AdminHashRelease {
+        AdminHashRelease::start_from(self, password)
+    }
+}
+
+/// A real CCSD core behind its real daemon socket, holding the first administrator's password under
+/// [`PASSWORD_HASH_PROVIDER`] for this UID, with a policy that releases only its Argon2id hash to this UID. An app's
+/// test passes [`AdminHashRelease::socket`] and [`AdminHashRelease::path`] to its startup, which calls
+/// `Passwords::bootstrap_admin`. Everything stops when it drops.
+///
+/// ```no_run
+/// let first = melt_test::password::generate(24);
+/// let ccsd = melt_test::ccsd::AdminHashRelease::start(&first);
+/// # let passwords: melt_auth::password::Passwords = todo!();
+/// let mut client =
+///     melt_cred::ccsd::CcsdClient::connect(ccsd.socket(), std::time::Duration::from_secs(10)).unwrap();
+/// passwords.bootstrap_admin("admin", &mut client, ccsd.path()).unwrap();
+/// ```
+pub struct AdminHashRelease {
+    // Field order is drop order: the daemon first, then core and its directories.
+    _daemon: tokio::runtime::Runtime,
+    rt: Arc<Runtime>,
+    socket: PathBuf,
+    path: String,
+    _sock: Dir,
+    store: Dir,
+}
+
+impl AdminHashRelease {
+    /// Stores `password` at [`ADMIN_HASH_PATH`] and grants its `argon2id-hash` release to this UID.
+    pub fn start(password: &str) -> AdminHashRelease {
+        AdminHashRelease::builder().start(password)
+    }
+
+    /// The defaults of [`AdminHashRelease::start`], to change for a defeat run.
+    pub fn builder() -> AdminHashReleaseBuilder {
+        AdminHashReleaseBuilder {
+            path: ADMIN_HASH_PATH.to_string(),
+            socket_release_instead: false,
+        }
+    }
+
+    fn start_from(b: AdminHashReleaseBuilder, password: &str) -> AdminHashRelease {
+        let store = Dir::new("hstore");
+        let sock = Dir::new("hsock");
+        let mut cfg = RuntimeConfig::new(&store.0, STORE_ID);
+        cfg.admins = BTreeSet::from([me()]);
+        let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+        let mode = if b.socket_release_instead {
+            DeliveryMode::SocketRelease
+        } else {
+            DeliveryMode::Argon2idHash
+        };
+        let policy = Policy {
+            store_id: STORE_ID,
+            policy_epoch: 1,
+            roster_epoch: 1,
+            mode: Mode::Development,
+            rules: vec![Rule {
+                id: "melt-first-admin".into(),
+                kind: RuleKind::Allow,
+                selectors: Selectors {
+                    actions: BTreeSet::from([Action::Release]),
+                    uids: BTreeSet::from([me()]),
+                    paths: BTreeSet::from([b.path.clone()]),
+                    tiers: BTreeSet::from([ADMIN_HASH_TIER]),
+                },
+                constraints: Constraints {
+                    delivery_modes: Some(BTreeSet::from([mode])),
+                    ..Default::default()
+                },
+            }],
+            sources: Default::default(),
+        };
+        rt.apply_policy(me(), &policy.encode()).unwrap();
+        let socket = sock.0.join("core.sock");
+        let daemon = serve(&rt, &socket);
+        import_entry(
+            &socket,
+            &b.path,
+            ADMIN_HASH_TIER,
+            PASSWORD_HASH_PROVIDER,
+            password,
+        );
+        AdminHashRelease {
+            _daemon: daemon,
+            rt,
+            socket,
+            path: b.path,
+            _sock: sock,
+            store,
+        }
+    }
+
+    /// CCSD's daemon socket, which the app connects to (`melt_cred::ccsd::CcsdClient::connect`).
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// The entry name the app passes to `Passwords::bootstrap_admin`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The vault entries CCSD holds at the entry name: (owner UID, tier, provider), never a value.
+    pub fn entries(&self) -> Vec<(u32, u8, String)> {
+        match self.rt.inspect_secret(me(), &self.path) {
+            Ok(info) => info
+                .iter()
+                .map(|i| (i.owner_uid, i.tier, i.provider.clone()))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// CCSD's store directory: the journal and the sealed vault.
+    pub fn store(&self) -> &Path {
+        &self.store.0
+    }
+}
+
+/// The administrator's import of `password` at `path` for this UID, with the code of the shipped `ccsd-ctl vault
+/// import` (`ccsd_core::operator_import`): the same flags, the same one-line read of standard input, and the vault
+/// made when there is none.
+fn import_entry(socket: &Path, path: &str, tier: u8, provider: &str, password: &str) {
+    use ccsd_core::operator_import::{import, parse_import_args, read_once};
+    let uid = me().to_string();
+    let tier = tier.to_string();
+    let args = parse_import_args(
+        [
+            "--path",
+            path,
+            "--owner-uid",
+            &uid,
+            "--tier",
+            &tier,
+            "--provider",
+            provider,
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    )
+    .unwrap();
+    let stdin = format!("{password}\n");
+    let value = read_once(&mut stdin.as_bytes()).unwrap();
+    import(socket, &args, value, Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("vault import: {e:?}"));
 }

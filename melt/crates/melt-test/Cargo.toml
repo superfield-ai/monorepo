@@ -52,7 +52,8 @@ ccsd-broker = [
 
 [dev-dependencies]
 # Its own tests build the brokered test Postgres (tests/brokered_pg.rs), as ccsd-core turns on its test features, and
-# store a rotated administrator (tests/password_admin.rs).
+# store a rotated administrator (tests/password_admin.rs), and bootstrap the first administrator from CCSD's hash
+# release (tests/admin_hash_release.rs).
 melt-test = { version = "0.1.0", path = ".", features = ["ccsd-broker", "password-admin"] }
 # tests/webauthn.rs: a melt-http server with melt-auth passkeys on a real Postgres.
 melt-auth = { version = "0.1.0", path = "../melt-auth" }
