@@ -4793,7 +4793,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tar",
- "tokio",
  "zeroize",
 ]
 
@@ -4950,16 +4949,14 @@ name = "melt-pg"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "ccsd-core",
  "fallible-iterator",
  "getrandom 0.4.3",
- "libc",
  "melt-core",
  "melt-runtime",
+ "melt-test",
  "postgres-protocol",
  "rustls",
  "tokio",
- "zeroize",
 ]
 
 [[package]]
@@ -5062,7 +5059,9 @@ version = "0.1.0"
 dependencies = [
  "anomaly",
  "base64 0.23.1",
+ "ccsd-core",
  "getrandom 0.4.3",
+ "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",
@@ -5070,10 +5069,13 @@ dependencies = [
  "melt-http",
  "melt-pg",
  "melt-runtime",
+ "melt-test",
  "p256 0.14.0",
+ "postgres-protocol",
  "serde_json",
  "sha2 0.11.0",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -7569,6 +7571,7 @@ dependencies = [
  "melt-runbook",
  "melt-runtime",
  "melt-telemetry",
+ "melt-test",
  "melt-ui",
  "p256 0.14.0",
  "rcgen",
