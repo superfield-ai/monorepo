@@ -39,6 +39,7 @@ const HEALTH: u16 = 6581;
 const MAINTENANCE: u16 = 6582;
 const STAGING: u16 = 6583;
 const SEED: u16 = 6584;
+const SCRATCH: u16 = 6585;
 
 /// The seed of the first release: the schema and a row.
 const SEED_V1: &str = "q -c \"create table if not exists kept (v text primary key); insert into kept values ('by v1') on conflict do nothing\"";
@@ -58,6 +59,8 @@ struct Host {
     staging: Dir,
     /// The seed job's own broker, on `postgres`.
     seed: Dir,
+    /// On `melt_verify`: a backup's check restores into it.
+    scratch: Dir,
     /// Renew the brokers' sessions for as long as the host lives.
     _renew: Vec<KeepAlive>,
     port: u16,
@@ -154,6 +157,7 @@ impl Host {
         let maintenance = serve("mt", MAINTENANCE, "template1");
         let staging = serve("st", STAGING, "melt_restore");
         let seed = serve("sd", SEED, "postgres");
+        let scratch = serve("vf", SCRATCH, "melt_verify");
         Host {
             dir,
             ccsd,
@@ -161,6 +165,7 @@ impl Host {
             maintenance,
             staging,
             seed,
+            scratch,
             _renew: renew,
             port,
             password,
@@ -178,6 +183,19 @@ impl Host {
     /// role's broker, a `seed` job after it that runs `seed_sh` (where `q` is psql through the seed's broker), and
     /// an `app` service after the seed. `app_tag` changes the app, so the jobs run. The snapshot names the brokers.
     fn spec(&self, seed_sh: &str, app_tag: &str) -> String {
+        self.spec_with(seed_sh, app_tag, false)
+    }
+
+    /// [`Host::spec`], and with `scratch` the snapshot also names the scratch broker a backup's check needs.
+    fn spec_with(&self, seed_sh: &str, app_tag: &str, scratch: bool) -> String {
+        let scratch = if scratch {
+            format!(
+                ", scratch: {{endpoint: {}, socket: {SCRATCH}}}",
+                self.scratch.0.display()
+            )
+        } else {
+            String::new()
+        };
         let image = melt_runtime::testpg::IMAGE;
         let layout = self.layout();
         let port = self.port;
@@ -188,7 +206,7 @@ impl Host {
         format!(
             "release: pg\n\
              runtime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
-             snapshot: {{service: postgres, before: seed, pg_bin: {BIN}, brokers: {{maintenance: {{endpoint: {mt}, socket: {MAINTENANCE}}}, staging: {{endpoint: {st}, socket: {STAGING}}}}}}}\n\
+             snapshot: {{service: postgres, before: seed, pg_bin: {BIN}, brokers: {{maintenance: {{endpoint: {mt}, socket: {MAINTENANCE}}}, staging: {{endpoint: {st}, socket: {STAGING}}}{scratch}}}}}\n\
              jobs:\n  - name: seed\n    image: {image}\n{layout}\
              \x20   entrypoint: [/bin/sh, -c]\n\
              \x20   args: ['{script}']\n\
@@ -306,6 +324,7 @@ impl Host {
             &self.maintenance.0,
             &self.staging.0,
             &self.seed.0,
+            &self.scratch.0,
         ] {
             out.extend(files_holding(d, self.password.as_bytes()));
         }
@@ -417,4 +436,87 @@ fn defeat_run_writing_the_pgpass_file_again_fails_the_no_secret_scan() {
         found.contains(&pgpass),
         "the scan missed the .pgpass file: {found:?}"
     );
+}
+
+/// The last line of the backup log next to the labeled snapshots.
+fn last_backup(h: &Host) -> serde_json::Value {
+    let text = fs::read_to_string(h.dir.join("runtime/deploy/snapshots/backups.jsonl")).unwrap();
+    serde_json::from_str(text.lines().last().unwrap()).unwrap()
+}
+
+/// Feature `melt-native-snapshot-and-init-host-through-brokers`, criterion 4: a legacy backup's check restores the
+/// dump through the scratch broker on `melt_verify`, against real Postgres, and drops the scratch database again
+/// through the broker on `template1`. No password file and no `.pgpass` file is written.
+#[test]
+fn a_legacy_backup_checks_its_dump_through_the_scratch_broker_against_real_postgres() {
+    let h = Host::new("backup");
+    let (code, out) = h.melt(&[], Some(&h.spec_with(SEED_V1, "1", true)));
+    assert_eq!(code, 0, "{out}");
+    h.sql("insert into kept values ('row a')").unwrap();
+
+    let (code, bout) = h.melt(&["backup"], None);
+    assert_eq!(code, 0, "{bout}");
+    let line = bout
+        .lines()
+        .find(|l| {
+            l.starts_with("backup ") && l.contains(": taken, and restored into a scratch database")
+        })
+        .unwrap_or_else(|| panic!("no backup in the run:\n{bout}"));
+    let label = &line["backup ".len()..line.find(':').unwrap()];
+    let record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            h.dir
+                .join("runtime/deploy/snapshots")
+                .join(label)
+                .join("snapshot.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["kind"], "backup", "{record}");
+    assert_eq!(record["restored_into"], "melt_verify", "{record}");
+    assert_eq!(last_backup(&h)["outcome"], "taken");
+    // The check dropped its scratch database again, and the database itself is untouched.
+    assert_eq!(
+        h.sql("select count(*)::text from pg_database where datname = 'melt_verify'")
+            .unwrap(),
+        "0"
+    );
+    assert!(h.state().contains("row a"), "{}", h.state());
+
+    assert!(!h.dir.join("runtime/secrets").exists(), "no secret copied");
+    assert_eq!(h.no_secret_scan(), Vec::<PathBuf>::new());
+    assert!(
+        !bout.contains(&h.password),
+        "the run's output holds the password"
+    );
+}
+
+/// The same backup with no scratch broker in the spec is refused by name before anything is created: the check
+/// never asks another broker for `melt_verify`, and the failed backup leaves no restorable label.
+#[test]
+fn a_legacy_backup_without_the_scratch_broker_is_refused_by_name() {
+    let h = Host::new("backup-noscratch");
+    let (code, out) = h.deploy(SEED_V1, "1");
+    assert_eq!(code, 0, "{out}");
+    let (code, bout) = h.melt(&["backup"], None);
+    assert_eq!(code, 1, "{bout}");
+    assert!(
+        bout.contains("no broker of the snapshot serves the database melt_verify"),
+        "{bout}"
+    );
+    let failed = last_backup(&h);
+    assert_eq!(failed["outcome"], "failed", "{failed}");
+    let restorable = fs::read_dir(h.dir.join("runtime/deploy/snapshots"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("-backup-"))
+        .any(|e| e.path().join("snapshot.json").exists());
+    assert!(!restorable, "a failed backup left a restorable label");
+    assert_eq!(
+        h.sql("select count(*)::text from pg_database where datname = 'melt_verify'")
+            .unwrap(),
+        "0"
+    );
+    assert_eq!(h.no_secret_scan(), Vec::<PathBuf>::new());
 }
