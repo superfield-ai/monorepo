@@ -66,6 +66,8 @@ mod env_release;
 mod monitor_ops;
 #[path = "operator_ops.rs"]
 mod operator_ops;
+#[path = "password_hash.rs"]
+mod password_hash;
 #[path = "provider_ops.rs"]
 mod provider_ops;
 #[path = "proxy_ops.rs"]
@@ -83,6 +85,9 @@ pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
     MAX_INCIDENTS,
+};
+pub use password_hash::{
+    ReleasedHash, HASH_LANES, HASH_MEMORY_KIB, HASH_PASSES, PASSWORD_HASH_PROVIDER,
 };
 pub use provider_ops::{
     issue_with_adapter, IssueError, LeaseState, LeaseStatus, MintRequest, MintVerdict,
@@ -184,6 +189,10 @@ pub struct Config {
     /// its explicit opt-in.
     #[cfg(test)]
     pub(crate) defeat_verifier_policy: bool,
+    /// Test-only: release an Argon2id hash without the typed policy check and
+    /// its explicit opt-in.
+    #[cfg(test)]
+    pub(crate) defeat_hash_policy: bool,
     /// Test-only: set a static secret as a workload environment variable
     /// without the typed policy check and its explicit opt-in.
     #[cfg(test)]
@@ -246,6 +255,8 @@ impl Config {
             defeat_release_policy: false,
             #[cfg(test)]
             defeat_verifier_policy: false,
+            #[cfg(test)]
+            defeat_hash_policy: false,
             #[cfg(test)]
             defeat_env_policy: false,
             #[cfg(test)]
@@ -325,9 +336,10 @@ pub enum Refusal {
     Monitor(MonitorFault),
     /// A provider call was refused. See [`ProviderFault`].
     Provider(ProviderFault),
-    /// A development-only weak path (ADR 0008: environment delivery of a
-    /// static secret) asked for under a policy whose mode is not
-    /// `Development`: a production profile never gets it.
+    /// A development-only weak path (ADR 0008: environment delivery or a
+    /// socket release of a static secret's plaintext) asked for under a
+    /// policy whose mode is not `Development`: a production profile never
+    /// gets it.
     DevelopmentOnly,
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,

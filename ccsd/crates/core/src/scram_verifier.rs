@@ -126,7 +126,12 @@ impl Runtime {
             .map(|e| (e.owner_uid, e.tier, e.version, e.provider.clone()));
         // Only a Postgres broker's role password has a verifier. A missing
         // entry, another kind and another owner's entry look the same.
-        let pg = |provider: &str| g.cfg.pg_providers.contains(provider);
+        // A password whose only release is its Argon2id hash never has a
+        // verifier, whatever the configuration names.
+        let pg = |provider: &str| {
+            provider != super::password_hash::PASSWORD_HASH_PROVIDER
+                && g.cfg.pg_providers.contains(provider)
+        };
         let Some((_, tier, version, _)) = found.filter(|f| f.0 == peer_uid && pg(&f.3)) else {
             return g.refuse_verifier(peer_uid, digest, Refusal::Vault(VaultFault::NoSuchSecret));
         };

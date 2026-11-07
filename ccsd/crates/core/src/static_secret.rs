@@ -21,6 +21,11 @@
 //!   selecting action `Release`, that UID, that exact path and Tier 0, whose
 //!   constraints admit the `socket-release` delivery mode. Another owner's
 //!   secret and a missing one give the same answer, `unknown secret`.
+//! * Development only (ADR 0008, ADR 0012 "Tier and exposure"): the applied
+//!   policy's mode must be `Development`. Any other mode is refused
+//!   [`Refusal::DevelopmentOnly`] by name, before the value is opened. A
+//!   production app's first administrator takes the hash release instead
+//!   (`password_hash.rs`), whose plaintext never leaves core.
 //! * The release is journaled and audited (`weak_path`) before the value is
 //!   decrypted. A refusal is audited too. Each record binds the digest of the
 //!   secret's name, never the value.
@@ -37,7 +42,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::audit::OUTCOME_ALLOWED_WEAK_PATH;
 use crate::journal::VAULT_IMPORT;
-use crate::policy::DeliveryMode;
+use crate::policy::{DeliveryMode, Mode};
 
 /// Reserved provider identity of a vault entry that may be released to its
 /// consuming peer. `import_secret` refuses it, so only
@@ -240,6 +245,14 @@ impl Runtime {
                 destination: None,
                 delivery_mode: DeliveryMode::SocketRelease,
             };
+            // ADR 0008 and ADR 0012 "Tier and exposure": a socket release puts
+            // the plaintext in the peer, the development-only Tier 0 weak
+            // path. A production profile never gets it, and an app's first
+            // administrator takes the hash release instead
+            // (`password_hash.rs`).
+            if policy.mode != Mode::Development {
+                return g.refuse_release(peer_uid, digest, Refusal::DevelopmentOnly);
+            }
             if let Err(d) = policy.evaluate(&request) {
                 return g.refuse_release(peer_uid, digest, Refusal::Policy(d));
             }

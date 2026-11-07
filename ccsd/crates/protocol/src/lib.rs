@@ -63,6 +63,7 @@
 //! | 70      | `VaultImportNew` (answered by `VaultVersion`) | administrator → daemon |
 //! | 71      | `ActivationReceiptEnv` (carried to fastenv; never a request to the daemon) | CCSD → runtime |
 //! | 72      | `WatcherSessionBindEnv` (answered by `ControlOk`) | client → daemon |
+//! | 73, 74  | `PasswordHashRelease`, `PasswordHashReleased` | client → daemon, daemon → client |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -167,6 +168,22 @@
 //! each variable under typed policy, presents the type 71 release to fastenv
 //! itself and answers `ControlOk`. The value never goes back to the caller.
 //! A refusal is `RuntimeRefused` naming the fault, and nothing is presented.
+//!
+//! The administrator's hash release, added 7 November 2026 (feature
+//! `melt-auth-admin-bootstrap-releases-only-a-hash`, decided from canon: ADR
+//! 0012, "The administrator's hash release"). It takes the next free type
+//! numbers, 73 and 74, in version 1, the same shape as 68 and 69.
+//! `PasswordHashRelease` body is `[path]`: the connected peer asks for an
+//! Argon2id PHC string derived from the active version of a stored password,
+//! so an app stores it as its first administrator's credential. Core decides
+//! from the peer's kernel UID and typed policy, never from a field of the
+//! request. `PasswordHashReleased` body is `[path, version, phc]`, where
+//! `phc` is the text `$argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<hash>`
+//! with a fresh salt. The plaintext password never leaves core. The `phc`
+//! field is [`SecretBytes`]: it is not the password, but it is
+//! offline-attackable material, so its `Debug` output never shows it either.
+//! A refusal is `RuntimeRefused` whose reason names `unknown secret` or
+//! `unauthorized peer`.
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -290,6 +307,8 @@ pub mod message_type {
     pub const VAULT_IMPORT_NEW: u64 = 70;
     pub const ACTIVATION_RECEIPT_ENV: u64 = 71;
     pub const WATCHER_SESSION_BIND_ENV: u64 = 72;
+    pub const PASSWORD_HASH_RELEASE: u64 = 73;
+    pub const PASSWORD_HASH_RELEASED: u64 = 74;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -615,6 +634,18 @@ pub enum Message {
         version: u64,
         verifier: SecretBytes,
     },
+    /// The connected peer asks for an Argon2id PHC string derived from the
+    /// active version of a stored password; answered by
+    /// `PasswordHashReleased`. The peer's kernel UID and policy decide, not
+    /// this body.
+    PasswordHashRelease { path: String },
+    /// The PHC string, `$argon2id$v=19$m=..,t=..,p=..$<salt>$<hash>`, and the
+    /// version of the password it was derived from. Never the password.
+    PasswordHashReleased {
+        path: String,
+        version: u64,
+        phc: SecretBytes,
+    },
     /// A Postgres broker asks core to authorize one workload connection
     /// (ADR 0013); answered by `DbConnectionAuthorized`. The broker is the
     /// connection's kernel peer UID, not a field of this body.
@@ -716,6 +747,8 @@ impl Message {
             Self::SecretReleased { .. } => message_type::SECRET_RELEASED,
             Self::ScramVerifierRelease { .. } => message_type::SCRAM_VERIFIER_RELEASE,
             Self::ScramVerifierReleased { .. } => message_type::SCRAM_VERIFIER_RELEASED,
+            Self::PasswordHashRelease { .. } => message_type::PASSWORD_HASH_RELEASE,
+            Self::PasswordHashReleased { .. } => message_type::PASSWORD_HASH_RELEASED,
             Self::AuthorizeDbConnection { .. } => message_type::AUTHORIZE_DB_CONNECTION,
             Self::DbConnectionAuthorized { .. } => message_type::DB_CONNECTION_AUTHORIZED,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
@@ -1225,6 +1258,12 @@ impl Frame {
                 Value::Text(path.clone()),
                 Value::Integer((*version).into()),
                 Value::Bytes(verifier.expose().to_vec()),
+            ]),
+            Message::PasswordHashRelease { path } => Value::Array(vec![Value::Text(path.clone())]),
+            Message::PasswordHashReleased { path, version, phc } => Value::Array(vec![
+                Value::Text(path.clone()),
+                Value::Integer((*version).into()),
+                Value::Bytes(phc.expose().to_vec()),
             ]),
             Message::AuthorizeDbConnection {
                 session_id,
@@ -1821,6 +1860,20 @@ impl Frame {
                     path: text_val(path_v)?,
                     version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
                     verifier: SecretBytes::new(bytes_val(ver_bytes)?),
+                }
+            }
+            message_type::PASSWORD_HASH_RELEASE => {
+                let [path_v] = array_n(body)?;
+                Message::PasswordHashRelease {
+                    path: text_val(path_v)?,
+                }
+            }
+            message_type::PASSWORD_HASH_RELEASED => {
+                let [path_v, ver_v, phc_v] = array_n(body)?;
+                Message::PasswordHashReleased {
+                    path: text_val(path_v)?,
+                    version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
+                    phc: SecretBytes::new(bytes_val(phc_v)?),
                 }
             }
             message_type::AUTHORIZE_DB_CONNECTION => {
@@ -2702,6 +2755,48 @@ mod tests {
         };
         assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
         assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn the_password_hash_messages_are_73_and_74_round_trip_and_never_debug_the_hash() {
+        const PHC: &[u8] = b"$argon2id$v=19$m=65536,t=3,p=1$SYNTHETICsalt$SYNTHETIChash";
+        let messages = vec![
+            Message::PasswordHashRelease {
+                path: "/melt/app/first-admin".into(),
+            },
+            Message::PasswordHashReleased {
+                path: "/melt/app/first-admin".into(),
+                version: 2,
+                phc: SecretBytes::new(PHC.to_vec()),
+            },
+        ];
+        // 68 to 72 are taken: appended numbers, no existing type renumbered.
+        for (message, ty) in messages.into_iter().zip([73, 74]) {
+            assert_eq!(message.message_type(), ty);
+            assert!(!format!("{message:?}").contains("SYNTHETIC"));
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert!(!format!("{frame:?}").contains("SYNTHETIC"));
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        assert_eq!(message_type::PASSWORD_HASH_RELEASE, 73);
+        assert_eq!(message_type::PASSWORD_HASH_RELEASED, 74);
+        assert_eq!(VERSION, 1);
+        // The peer is never a field: a request that names a UID too is malformed.
+        let extra = payload(&frame_value(
+            1,
+            message_type::PASSWORD_HASH_RELEASE,
+            Value::Array(vec![
+                Value::Text("/melt/app/first-admin".into()),
+                Value::Integer(1000.into()),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&extra),
+            Err(DecodeError::Shape(_))
+        ));
     }
 
     #[test]
