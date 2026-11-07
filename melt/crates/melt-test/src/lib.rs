@@ -18,7 +18,8 @@
 //!
 //! `ccsd` (feature `ccsd-broker`, tests only) puts a real CCSD Postgres broker in front of testpg: `BrokeredPg` returns
 //! the settings `melt-pg` reads in its default mode, and never the password (`docs/design/pg.md`, Testing through the
-//! broker).
+//! broker). `AdminHashRelease` holds an app's first administrator password in a real CCSD and grants its Argon2id hash
+//! release, so a test drives `Passwords::bootstrap_admin` with no ccsd-core dependency (ccsd ADR 0012).
 //!
 //! Not built yet: HTTP interception at the transport (waits on the `melt-http` decision) and the scheduled refresh job.
 
