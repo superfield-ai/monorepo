@@ -81,6 +81,11 @@ pub enum Action {
     /// bootstrap"). `detail` is the digest of the secret's name, never the
     /// password or the verifier.
     ScramVerifierRelease = 26,
+    /// An Argon2id PHC string derived from a stored password sent to the
+    /// authorized peer, or the refusal (ADR 0012, "The administrator's hash
+    /// release"). `detail` is the digest of the secret's name, never the
+    /// password or the hash.
+    PasswordHashRelease = 27,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

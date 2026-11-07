@@ -100,6 +100,13 @@ pub enum DeliveryMode {
     /// `Environment`, an unbounded `delivery_modes` never admits it: the
     /// effective constraints must name it (see [`names_scram_verifier`]).
     ScramVerifier = 5,
+    /// Core sends the authorized peer an Argon2id PHC string derived from a
+    /// stored password, never the password, so an app stores it as its first
+    /// administrator's credential (ADR 0012, "The administrator's hash
+    /// release"). Like `ScramVerifier`, an unbounded `delivery_modes` never
+    /// admits it: the effective constraints must name it (see
+    /// [`names_argon2id_hash`]).
+    Argon2idHash = 6,
 }
 
 /// Whether effective constraints name the environment delivery mode
@@ -118,6 +125,15 @@ pub fn names_scram_verifier(c: &Constraints) -> bool {
     c.delivery_modes
         .as_ref()
         .is_some_and(|m| m.contains(&DeliveryMode::ScramVerifier))
+}
+
+/// Whether effective constraints name the Argon2id hash delivery mode
+/// explicitly. A rule that leaves `delivery_modes` unbounded, or that names
+/// only other modes, does not grant a hash release.
+pub fn names_argon2id_hash(c: &Constraints) -> bool {
+    c.delivery_modes
+        .as_ref()
+        .is_some_and(|m| m.contains(&DeliveryMode::Argon2idHash))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,6 +750,7 @@ fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
         3 => Ok(DeliveryMode::SocketRelease),
         4 => Ok(DeliveryMode::Environment),
         5 => Ok(DeliveryMode::ScramVerifier),
+        6 => Ok(DeliveryMode::Argon2idHash),
         _ => Err(PolicyError::UnknownTag),
     })?;
     let min_assurance =

@@ -39,7 +39,19 @@ The release is journaled and audited (action `SecretRelease`, outcome `allowed_w
 
 **No other place.** Core never writes the value to a file, the environment or a log line. The vault and journal hold ciphertext and names. The daemon logs the refusal reason and never a frame body. Delivery is the reply frame only.
 
-**Tier and exposure.** ADR 0008 keeps guard-side delivery of a static secret (`fd`, `memfd`, environment) as the development-only Tier 0 weak path with `weak_path=true`. A socket release puts the same plaintext in the consuming process, so it is that path: Tier 0 only, `weak_path` in the audit outcome. The consuming peer holds a copy that local denial cannot recall. Rotation under ADR 0007 is the remedy, as for every static key.
+**Tier and exposure.** ADR 0008 keeps guard-side delivery of a static secret (`fd`, `memfd`, environment) as the development-only Tier 0 weak path with `weak_path=true`. A socket release puts the same plaintext in the consuming process, so it is that path: Tier 0 only, `weak_path` in the audit outcome. The consuming peer holds a copy that local denial cannot recall. Rotation under ADR 0007 is the remedy, as for every static key. Since 7 November 2026 (feature `melt-auth-admin-bootstrap-releases-only-a-hash`) core enforces the development-only part: it refuses a socket release `DevelopmentOnly` by name unless the applied policy's mode is `Development`, before the value is opened, as for the environment opt-in below.
+
+### The administrator's hash release
+
+Decided from canon, 7 November 2026 (feature `melt-auth-admin-bootstrap-releases-only-a-hash`; the owner delegates technical calls). A Melt app's first administrator needs a first password from CCSD (the owner decision above; `melt/docs/decisions.md`, 2026-11-07). The socket release gave it the plaintext, the Tier 0 weak path, so that bootstrap had no production route. The app stores only an Argon2id PHC string. So core derives that string and sends only it, the same shape as the SCRAM verifier release of [ADR 0013](0013-postgres-static-key-broker.md) step 10, and the plaintext never leaves core. `ccsd/crates/core/src/password_hash.rs` holds it.
+
+**Store.** An administrator imports the password with `ccsd-ctl vault import --provider ccsd-password-hash`, for the app's UID, at the tier policy names (Tier 1 in production). `ccsd-password-hash` is a reserved provider identity: no broker is served such an entry, and the static release, the environment release and the SCRAM verifier release refuse it as `unknown secret`, whatever the configuration names. Its hash is the only form in which it leaves core.
+
+**Release.** `PasswordHashRelease` (wire type 73, answered by `PasswordHashReleased`, type 74) names only a path. Core releases only when the store is normal and the vault ready, no denial covers the peer or the store, the entry is a `ccsd-password-hash` entry owned by the peer's kernel UID, and typed policy has an applicable `Allow` rule and no applicable `Deny` rule for action `Release`, that UID, that exact path and the entry's tier, whose effective constraints name the new delivery mode `Argon2idHash` (policy tag 6, `argon2id-hash` in `ccsd-ctl`) explicitly. An unbounded rule, a `socket-release` rule and an `environment` rule grant nothing.
+
+**Hash.** Argon2id version 19 at 64 MiB, 3 passes and 1 lane, Melt's default cost and above the OWASP floor Melt refuses to store below, with a fresh 16-byte salt per release, from the bought `argon2` crate Melt already links ("Buy versus build", step 1). The opened password is zeroized as soon as the hash exists, and the hash runs after the runtime's lock is released.
+
+**Audit and exposure.** Each release and refusal is audited as `PasswordHashRelease` (audit action 27), with the name digest in `detail`, never the password or the hash, and the release record is durable before the password is opened. A release is `allowed`, not `allowed_weak_path`: no plaintext reaches the peer, so it is not development-only. A holder of the hash can guess offline at Argon2id's cost per guess, which a long random password defeats, and cannot sign in without a guess. The app flags the password must-rotate, so the copy in CCSD stops working at the first sign-in.
 
 ### Environment delivery, the lower-security opt-in
 
@@ -80,7 +92,9 @@ In `ccsd/crates/core/tests/static_secret_socket.rs`: the same store, release and
 
 In `ccsd/crates/core/src/env_release_tests.rs`, the environment opt-in: an opted-in workload gets its variable bound to its own incarnation and nonce, audited by name digest; no release rule, a `socket-release` rule, an unbounded rule and a narrowing `Constrain` rule each refuse with no receipt; the defeat run turns off the policy check and the unbounded rule then yields the variable; an unbound, foreign or expired session refuses; loader-owned names, a missing secret and a repeated name refuse; no audit record, store file, `Debug` output or environment holds the value. The fastenv half is in `crates/fastenv/tests/credential_activation.rs`.
 
-Missing before support: a Melt client and the A-DB suite of the testing design.
+In `ccsd/crates/core/src/password_hash_tests.rs`, the administrator's hash release: the released string is Argon2id at the release cost, verifies the stored password with the `argon2` crate's own verifier and nothing else, and has a fresh salt per release; another owner, a missing path and every rule that does not name `argon2id-hash` refuse; the defeat run turns off the policy check and the unbounded rule then yields a hash; a `ccsd-password-hash` entry never leaves by the static or SCRAM verifier release, even when the configuration names its provider a Postgres one; a principal denial stops it; every release and refusal is audited by name digest, and no file or audit record holds the password or the hash. In `static_secret_tests.rs`, a socket release under a policy that is not `Development` is refused `DevelopmentOnly`, and its defeat run turns off the policy check and the plaintext then leaves. Melt's half, against this core behind its real socket, is in `melt/crates/melt-auth/tests/password.rs`.
+
+Missing before support: the A-DB suite of the testing design.
 
 ## References
 
