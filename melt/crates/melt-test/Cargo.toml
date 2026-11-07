@@ -28,8 +28,16 @@ melt-runtime = { version = "0.1.0", path = "../melt-runtime", optional = true }
 postgres-protocol = { version = "0.6.12", optional = true }
 zeroize = { version = "1.9.0", optional = true }
 libc = { version = "0.2", optional = true }
+# The rotated test administrator (`password::store_rotated_admin`, feature `password-admin`): the Argon2id hash at
+# melt-auth's floor, written through melt-pg. Optional, tests only.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"], optional = true }
+melt-auth = { version = "0.1.0", path = "../melt-auth", optional = true }
+melt-pg = { version = "0.1.0", path = "../melt-pg", optional = true }
 
 [features]
+# Test-only. `password::store_rotated_admin` stores an administrator who has rotated, in a given pool, without CCSD,
+# so an app's tests need no SQL against `password_credentials`. A consumer turns it on in a dev-dependency only.
+password-admin = ["dep:argon2", "dep:melt-auth", "dep:melt-pg"]
 # Test-only. A consumer turns it on in its dev-dependency on melt-test, never in a normal dependency, so no binary
 # links CCSD (scripts/product-deps.toml, melt/docs/design/pg.md "Testing through the broker").
 ccsd-broker = [
@@ -43,8 +51,9 @@ ccsd-broker = [
 ]
 
 [dev-dependencies]
-# Its own tests build the brokered test Postgres (tests/brokered_pg.rs), as ccsd-core turns on its test features.
-melt-test = { version = "0.1.0", path = ".", features = ["ccsd-broker"] }
+# Its own tests build the brokered test Postgres (tests/brokered_pg.rs), as ccsd-core turns on its test features, and
+# store a rotated administrator (tests/password_admin.rs).
+melt-test = { version = "0.1.0", path = ".", features = ["ccsd-broker", "password-admin"] }
 # tests/webauthn.rs: a melt-http server with melt-auth passkeys on a real Postgres.
 melt-auth = { version = "0.1.0", path = "../melt-auth" }
 melt-core = { version = "0.1.0", path = "../melt-core" }
