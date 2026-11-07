@@ -13,6 +13,10 @@
 //! The new headers live in one new read-write `PT_LOAD` segment at the end of the copy, so nothing in the original
 //! layout moves. A file is never written in place: the tree's entry may be a hard link into the layer cache, and
 //! the rename replaces only that link.
+//!
+//! Every copy is written first, then one `syncfs` makes all of them durable, and only then is each renamed over its
+//! entry. No rename ever names a copy whose bytes are not on disk, as with a `fsync` per copy, but an image of
+//! hundreds of programs waits for one flush instead of hundreds of journal commits.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -73,23 +77,64 @@ pub(crate) fn tree(root: &Path) -> io::Result<Changed> {
         rpath_tail: dirs.join(":").into_bytes(),
         loader: plain::find_loader(root).ok(),
         done: HashMap::new(),
+        pending: Vec::new(),
         changed: Changed::default(),
     };
-    job.walk(root)?;
+    let walked = job.walk(root);
+    let outcome = walked.and_then(|()| job.commit());
+    // A copy left over is unrenamed: an error stopped the walk or the commit before its rename.
+    for (tmp, _) in job.pending.drain(..) {
+        let _ = fs::remove_file(&tmp);
+    }
+    outcome?;
     Ok(job.changed)
+}
+
+/// Flush the file system that holds `root`, every file on it included. `syncfs` reports a write-back error of the
+/// file system since Linux 5.8.
+fn sync_file_system(root: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = File::open(root)?;
+    // SAFETY: syncfs takes an open descriptor, which `dir` holds for the call, and touches no memory.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 struct Job<'a> {
     root: &'a Path,
     rpath_tail: Vec<u8>,
     loader: Option<PathBuf>,
-    /// The (device, inode) of each original file already rewritten, and the new file, so names that shared an inode
+    /// The (device, inode) of each original file already rewritten, and its copy, so names that shared an inode
     /// in the layer share the rewritten one too.
     done: HashMap<(u64, u64), PathBuf>,
+    /// Each copy written and not yet renamed, with the entry it replaces. A name that shares an inode gets its own
+    /// hard link to the copy.
+    pending: Vec<(PathBuf, PathBuf)>,
     changed: Changed,
 }
 
 impl Job<'_> {
+    /// Make every copy durable with one flush, then rename each over its entry. A rename that fails leaves the
+    /// copies after it for [`tree`] to remove.
+    fn commit(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        sync_file_system(self.root)?;
+        let mut left = std::mem::take(&mut self.pending).into_iter();
+        while let Some((tmp, path)) = left.next() {
+            if let Err(e) = fs::rename(&tmp, &path) {
+                self.pending.push((tmp, path));
+                self.pending.extend(left);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     fn walk(&mut self, dir: &Path) -> io::Result<()> {
         let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
         entries.sort_by_key(|e| e.file_name());
@@ -107,8 +152,11 @@ impl Job<'_> {
 
     fn file(&mut self, path: &Path, meta: &fs::Metadata) -> io::Result<()> {
         let key = (meta.dev(), meta.ino());
-        if let Some(done) = self.done.get(&key) {
-            return replace_with_link(done, path);
+        if let Some(copy) = self.done.get(&key) {
+            let tmp = tmp_name(path);
+            fs::hard_link(copy, &tmp)?;
+            self.pending.push((tmp, path.to_path_buf()));
+            return Ok(());
         }
         let mut head = [0u8; SHEBANG_MAX];
         let n = match File::open(path).and_then(|mut f| read_up_to(&mut f, &mut head)) {
@@ -131,12 +179,12 @@ impl Job<'_> {
             return Ok(());
         };
         let tmp = tmp_name(path);
-        let outcome = write_new(path, &tmp, meta, &rewritten).and_then(|()| fs::rename(&tmp, path));
-        if outcome.is_err() {
+        if let Err(e) = write_new(path, &tmp, meta, &rewritten) {
             let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        outcome?;
-        self.done.insert(key, path.to_path_buf());
+        self.pending.push((tmp.clone(), path.to_path_buf()));
+        self.done.insert(key, tmp);
         Ok(())
     }
 
@@ -252,16 +300,6 @@ fn tmp_name(path: &Path) -> PathBuf {
     ))
 }
 
-/// Point `path` at the same new file as `done`, by a link made under a temporary name and renamed over it.
-fn replace_with_link(done: &Path, path: &Path) -> io::Result<()> {
-    let tmp = tmp_name(path);
-    let outcome = fs::hard_link(done, &tmp).and_then(|()| fs::rename(&tmp, path));
-    if outcome.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    outcome
-}
-
 fn write_new(original: &Path, tmp: &Path, meta: &fs::Metadata, r: &Rewrite) -> io::Result<()> {
     let mut out = File::create(tmp)?;
     match r {
@@ -283,10 +321,10 @@ fn write_new(original: &Path, tmp: &Path, meta: &fs::Metadata, r: &Rewrite) -> i
         }
     }
     // The owner's bits only. No set-id bit: nothing here runs with another identity.
+    // Not flushed here: [`Job::commit`] flushes every copy at once, before any rename.
     out.set_permissions(fs::Permissions::from_mode(
         meta.permissions().mode() & 0o1777,
-    ))?;
-    out.sync_all()
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -792,6 +830,34 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_that_fails_after_a_copy_renames_nothing_and_leaves_no_copy() {
+        let t = scratch("failed-walk");
+        let (layer, root) = image_with_cat(&t);
+        // Walked after `bin` and `lib`, and unreadable, so the walk fails once `bin/cat` has its copy.
+        let shut = root.join("zz");
+        fs::create_dir(&shut).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = tree(&root);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        // Both names are still the layer's inode: no copy was renamed before every copy was flushed.
+        assert_eq!(ino(&layer.join("bin/cat")), ino(&root.join("bin/cat")));
+        assert_eq!(ino(&layer.join("bin/cat")), ino(&root.join("bin/kitten")));
+        let left: Vec<_> = fs::read_dir(root.join("bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("melt-retarget"))
+            .collect();
+        assert!(left.is_empty(), "copies left behind: {left:?}");
+        // Once the tree can be read, the same call finishes the job.
+        assert_eq!(tree(&root).unwrap().programs, 1);
+        assert_eq!(ino(&root.join("bin/cat")), ino(&root.join("bin/kitten")));
+        assert_ne!(ino(&layer.join("bin/cat")), ino(&root.join("bin/cat")));
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
     fn a_program_in_a_tree_with_no_loader_names_a_missing_tree_path_and_never_the_hosts() {
         let t = scratch("noloader");
         fs::create_dir_all(t.join("bin")).unwrap();
@@ -895,6 +961,7 @@ mod tests {
             rpath_tail: Vec::new(),
             loader: None,
             done: HashMap::new(),
+            pending: Vec::new(),
             changed: Changed::default(),
         };
         assert_eq!(
