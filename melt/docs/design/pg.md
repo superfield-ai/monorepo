@@ -52,6 +52,21 @@ No error names a password value, and `ConnectOptions`' `Debug` shows the passwor
 
 **The deploy side.** A workload's `database` block makes `melt deploy` set these keys (`docs/design/deploy.md`, "Database passwords"). In the default mode it sets the broker's socket directory and number, and mounts only that workload's endpoint. The opt-in is named in the spec and set as `MELT_DB_CREDENTIALS=ccsd-env-lower-security` with a TCP host and port, and `melt deploy` refuses it today by name: CCSD sets `MELT_DB_PASSWORD` only at a fastenv activation, and no wire message carries it to a launcher. `melt init-host` stores the role passwords in CCSD for either mode. The `melt new` deploy scaffold names a `database` block for its seed job and its server, and no `MELT_DB_PASSWORD_FILE`.
 
+## Testing through the broker
+
+An app tests its database access in the default mode, through a real broker, with `melt_test::ccsd::BrokeredPg`. It is behind melt-test's `ccsd-broker` feature, which is test-only: turn it on in a dev-dependency, never in a normal one, so no binary links CCSD (`scripts/product-deps.toml`).
+
+```toml
+[dev-dependencies]
+melt-test = { path = "../melt-test", features = ["ccsd-broker"] }
+```
+
+`BrokeredPg::start(role, database)` starts a testpg Postgres, a SCRAM role that owns the database, a real CCSD core in the test process with the role's random password in its vault, and the real CCSD Postgres broker on a socket for the current UID. `config()` returns the keys `ConnectOptions::from_config` reads in the `ccsd-broker` mode: `MELT_DB_HOST` (the socket directory), `MELT_DB_PORT` (the socket number), `MELT_DB_USER` and `MELT_DB_NAME`. `env()` returns the same pairs for a child process. Nothing returns the password. A test checks a value with `holds_password` and a directory with `files_holding_password`, and the password never leaves the helper. Postgres gets a SCRAM-SHA-256 verifier of it, made by the bought codec, so no server log can hold the password. `psql` runs setup SQL as testpg's superuser. `db_connects` counts the connections core allowed and refused.
+
+The helper renews the session from a thread every 21 seconds, so a test longer than the 60-second session window keeps access. The broker runs on a tokio runtime of its own, never on the one core's daemon answers on, as `ccsd-pg-broker` is its own process in production. Two connections ending at once on a shared runtime once stalled the daemon for 10 seconds (main 810564b9).
+
+melt-test's own `tests/brokered_pg.rs` holds a connection past the window and checks that no password is in the settings, the client options, the environment or the helper's files. Its two defeat runs turn renewal off (`without_renewal`: access ends at the bound) and bind the session to another UID (`workload_uid`: core refuses this process's connection). `melt-pg`'s `tests/ccsd_broker.rs` and `melt-cli`'s `tests/support_ccsd` use the same helper.
+
 ## TLS
 
 `TlsConfig::from_ca_pem` trusts exactly the certificates the caller passes as PEM. It uses `rustls` with the `ring` provider. There are no system roots. There is no switch that turns verification off. `connect_tls` sends the codec's SSLRequest. An `N` answer is an error, never a fall back to plain text. The handshake ends before the startup message. So a server with the wrong certificate never sees the password.

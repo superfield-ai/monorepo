@@ -12,8 +12,14 @@
 //! records every request byte for byte, and serves recorded batch results. Apps test their melt-inference client
 //! against it over real HTTP.
 //!
+//! `ccsd` (feature `ccsd-broker`, tests only) puts a real CCSD Postgres broker in front of testpg: `BrokeredPg` returns
+//! the settings `melt-pg` reads in its default mode, and never the password (`docs/design/pg.md`, Testing through the
+//! broker).
+//!
 //! Not built yet: HTTP interception at the transport (waits on the `melt-http` decision) and the scheduled refresh job.
 
+#[cfg(feature = "ccsd-broker")]
+pub mod ccsd;
 pub mod fixtures;
 pub mod lint;
 pub mod model;

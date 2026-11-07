@@ -88,6 +88,9 @@ tar = "0.4"
 # shared test support (`melt/crates/melt-cli/tests/support_ccsd`), so every deployed Platform workload reaches
 # Postgres through its own broker. No Platform binary links a CCSD crate.
 ccsd-core = { path = "../ccsd/crates/core" }
+# That shared test support is melt-test's `ccsd` module, behind its test-only `ccsd-broker` feature. Dev-dependency
+# only, so no Platform binary links it.
+melt-test = { path = "../melt/crates/melt-test", features = ["ccsd-broker"] }
 # The pkt-line encoder, so unit tests build Git requests and reports.
 gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 
