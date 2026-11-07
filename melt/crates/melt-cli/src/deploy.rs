@@ -1223,6 +1223,14 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     })
 }
 
+/// The refusal of a legacy snapshot whose database's `pg` health check names `password_secret`: the snapshot would
+/// hand the tools that password through a file. Both the parse and the snapshot code give it.
+pub(crate) fn snapshot_password_refused(service: &str) -> String {
+    format!(
+        "snapshot: password_secret is refused: service {service}'s pg health check names it. {NO_SNAPSHOT_PASSWORD}"
+    )
+}
+
 /// Why a snapshot names no password, in each refusal of the password path.
 const NO_SNAPSHOT_PASSWORD: &str = "A snapshot reaches Postgres only through the admin role's CCSD brokers, with no password: on the native provider name broker_volume, on the legacy launcher a pg health check with broker and snapshot brokers";
 
@@ -1823,7 +1831,7 @@ impl Spec {
             }
             (None, false) => {}
         }
-        let brokered = match (db.health.as_ref().map(|h| &h.probe), &s.brokers) {
+        match (db.health.as_ref().map(|h| &h.probe), &s.brokers) {
             (Some(Probe::PostgresBroker { endpoint, socket, .. }), Some(b)) => {
                 // The health check's broker serves the snapshot's own database, so no other may share its socket.
                 let main = BrokerEndpoint {
@@ -1841,7 +1849,6 @@ impl Spec {
                         ));
                     }
                 }
-                true
             }
             (Some(Probe::PostgresBroker { .. }), None) => {
                 return Err(format!(
@@ -1851,25 +1858,24 @@ impl Spec {
             }
             (Some(Probe::Postgres { .. }), Some(_)) => {
                 return Err(format!(
-                    "snapshot: brokers needs service {}'s pg health check to name broker, the admin role's CCSD broker on the snapshot's database",
-                    s.service
+                    "snapshot: brokers needs service {}'s pg health check to name broker, the admin role's CCSD broker on the snapshot's database. {}",
+                    s.service,
+                    snapshot_password_refused(&s.service)
                 ))
             }
-            (Some(Probe::Postgres { .. }), None) => false,
+            // The password path is refused by name: a snapshot's tools never read a password (feature
+            // `melt-snapshot-password-secret-refused-and-grant-run`, ccsd ADR 0013, step 11).
+            (Some(Probe::Postgres { .. }), None) => {
+                return Err(snapshot_password_refused(&s.service))
+            }
             _ => {
                 return Err(format!(
                     "snapshot: service {} is not a database. A snapshot needs a service with a pg health check, which names the user and database the dump uses and the admin role's broker",
                     s.service
                 ))
             }
-        };
-        // A tool reaches a brokered database through the broker's socket, so the database's network is its own.
-        if !brokered && db.network != Network::Host {
-            return Err(format!(
-                "snapshot: service {} must be on network: host, so the dump reaches it on 127.0.0.1",
-                s.service
-            ));
         }
+        // A tool reaches the database through the brokers' sockets, so the database's network is its own.
         let tool = s.tool_name();
         if !valid_service_name(&tool) {
             return Err(format!(
@@ -3955,15 +3961,47 @@ mod tests {
         assert_eq!(refuse_bridge_off_root(&plain, Tier::Unprivileged), Ok(()));
     }
 
+    /// The snapshot section through the admin role's brokers on `template1` and `melt_restore` (feature
+    /// `melt-snapshot-password-secret-refused-and-grant-run`: the password path these tests used is refused).
     const SNAP: &str =
+        "snapshot: {service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin, brokers: {maintenance: {endpoint: /run/ccsd/m, socket: 11}, staging: {endpoint: /run/ccsd/s, socket: 12}}}\n";
+
+    /// The section the password path used: no brokers, so the tools would read `password_secret`.
+    const SNAP_PW: &str =
         "snapshot: {service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin}\n";
 
-    /// A database `db` (pg health check, host network), an `api`, and a `seed` job after `db`. `db_net` is the
-    /// database's network line, `top` is added at the top level.
+    /// A database `db` (pg health check through the admin role's broker), an `api`, and a `seed` job after `db`.
+    /// `db_net` is the database's network line, `top` is added at the top level.
     fn snap_text(db_net: &str, top: &str) -> String {
         format!(
-            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n{top}jobs:\n  - name: seed\n    image: db@{DIGEST}\n    after: db\nservices:\n  - name: db\n    image: db@{DIGEST}\n{db_net}    user: \"999\"\n    secrets: {{pgpass: /srv/pgpass}}\n    health: {{kind: pg, port: 5432, user: postgres, database: app, password_secret: pgpass}}\n  - name: api\n    image: api@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n"
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n{top}jobs:\n  - name: seed\n    image: db@{DIGEST}\n    after: db\nservices:\n  - name: db\n    image: db@{DIGEST}\n{db_net}    user: \"999\"\n    health: {{kind: pg, port: 5432, user: postgres, database: app, broker: {{endpoint: /run/ccsd/h, socket: 10}}}}\n  - name: api\n    image: api@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n"
         )
+    }
+
+    /// [`snap_text`] with the password path's health check: `password_secret` from a mounted secret.
+    fn snap_text_pw(db_net: &str, top: &str) -> String {
+        snap_text(db_net, top).replace(
+            "    health: {kind: pg, port: 5432, user: postgres, database: app, broker: {endpoint: /run/ccsd/h, socket: 10}}\n",
+            "    secrets: {pgpass: /srv/pgpass}\n    health: {kind: pg, port: 5432, user: postgres, database: app, password_secret: pgpass}\n",
+        )
+    }
+
+    /// Feature `melt-snapshot-password-secret-refused-and-grant-run`, criterion 1 and its defeat run's spec: a
+    /// legacy snapshot of a database whose `pg` health check names `password_secret` is refused by name on every
+    /// network, with or without `brokers`, and the same database with no snapshot section still parses.
+    #[test]
+    fn a_legacy_snapshot_whose_health_check_names_password_secret_is_refused_by_name() {
+        for net in ["    network: host\n", "    network: private\n", ""] {
+            let e = Spec::parse(&snap_text_pw(net, SNAP_PW)).unwrap_err();
+            assert!(
+                e.contains("snapshot: password_secret is refused: service db's pg health check names it"),
+                "{e}"
+            );
+            assert!(e.contains("only through the admin role's CCSD brokers"), "{e}");
+            let e = Spec::parse(&snap_text_pw(net, SNAP)).unwrap_err();
+            assert!(e.contains("snapshot: password_secret is refused"), "{e}");
+            assert!(Spec::parse(&snap_text_pw(net, "")).is_ok(), "{net:?}");
+        }
     }
 
     #[test]
@@ -4003,10 +4041,16 @@ mod tests {
         );
         let e = refused(&SNAP.replace("service: db", "service: api"), host);
         assert!(e.contains("snapshot: service api is not a database"), "{e}");
-        let e = refused(SNAP, "    network: private\n");
-        assert!(e.contains("must be on network: host"), "{e}");
-        let e = refused(SNAP, "");
-        assert!(e.contains("must be on network: host"), "{e}");
+        // The host-network rule belonged to the password path, whose tools reached the database on 127.0.0.1. That
+        // path is refused by name on every network, and through brokers the database's network is its own.
+        let refused_pw =
+            |top: &str, db_net: &str| Spec::parse(&snap_text_pw(db_net, top)).unwrap_err();
+        let e = refused_pw(SNAP_PW, "    network: private\n");
+        assert!(e.contains("snapshot: password_secret is refused"), "{e}");
+        let e = refused_pw(SNAP_PW, "");
+        assert!(e.contains("snapshot: password_secret is refused"), "{e}");
+        assert!(Spec::parse(&snap_text("    network: private\n", SNAP)).is_ok());
+        assert!(Spec::parse(&snap_text("", SNAP)).is_ok());
         let e = refused(&SNAP.replace("before: seed", "before: migrate"), host);
         assert!(
             e.contains("snapshot: before names migrate, which is not a job of this spec"),
@@ -4533,11 +4577,18 @@ mod tests {
             e.contains("snapshot: brokers maintenance endpoint must be the absolute directory"),
             "{e}"
         );
-        // Brokers with a password health check would mix the two paths, so they are refused.
+        // Brokers with a password health check would mix the two paths, so they are refused, and so is the
+        // password health check with no brokers: password_secret is refused by name either way.
         let pw = "{kind: pg, port: 6570, user: postgres, database: app, password_secret: pgpass}";
         let e = refused(&format!(", {brokers}"), pw);
         assert!(
             e.contains("snapshot: brokers needs service db's pg health check to name broker"),
+            "{e}"
+        );
+        assert!(e.contains("snapshot: password_secret is refused"), "{e}");
+        let e = refused("", pw);
+        assert!(
+            e.contains("snapshot: password_secret is refused: service db's pg health check names it"),
             "{e}"
         );
 

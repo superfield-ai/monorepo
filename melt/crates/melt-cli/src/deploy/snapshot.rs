@@ -2,7 +2,7 @@
 //! before a migration"). Blueprint DEPLOY-P-017 and DEPLOY-C-034.
 //!
 //! A spec with `snapshot:` names a Postgres service and the jobs it guards. Before the first guarded job of a run,
-//! `melt deploy` runs `pg_dump` from the database service's own image, as the service's user, on the host network,
+//! `melt deploy` runs `pg_dump` from the database service's own image, as the service's user, with no network,
 //! into `<root>/deploy/snapshots/<label>/dump`. It then reads the dump back with `pg_restore --list`, checks its
 //! header, and only then writes `snapshot.json`, the record that makes the label restorable. A snapshot that cannot
 //! be taken or checked stops the run before the job starts.
@@ -11,13 +11,14 @@
 //! one transaction does it swap the new database in for the old one. A restore that fails part way leaves the
 //! database as it was.
 //!
-//! The dump and restore connect with the role the database service's `pg` health check names. When that check
-//! names `broker`, every tool reaches Postgres through the admin role's CCSD Postgres brokers, with no password
+//! The dump and restore connect with the role the database service's `pg` health check names, and that check
+//! must name `broker`: every tool reaches Postgres through the admin role's CCSD Postgres brokers, with no password
 //! (feature `melt-snapshot-through-ccsd-broker`, ccsd ADR 0013). A broker serves one role on one database, so the
 //! dump goes through the health check's broker, and `snapshot: brokers:` names one broker for each other database
 //! the tools touch: `template1`, `melt_restore` and, for a backup's check, `melt_verify`. A tool is given only those
-//! endpoint directories, no network, and no password file. Otherwise the password is read from the service's
-//! mounted secret and handed to the tool through a `PGPASSFILE` that is removed afterwards.
+//! endpoint directories, no network, and no password file. A snapshot of a database whose `pg` health check names
+//! `password_secret` is refused by name (feature `melt-snapshot-password-secret-refused-and-grant-run`): no tool
+//! reads a password, and no `.pgpass` or `PGPASSFILE` is ever written.
 //!
 //! On the native provider (`provider: fastenv`) the same code takes and restores the snapshot. Only the tool runner
 //! differs ([`Tools`]): each tool is a one-shot provider job from the database's image that writes to the snapshot
@@ -125,27 +126,17 @@ pub(crate) const BROKER_SCRATCH: &str = "melt_verify";
 /// A custom-format `pg_dump` archive starts with these bytes.
 const DUMP_MAGIC: &[u8] = b"PGDMP";
 
-/// How a tool reaches Postgres.
-enum Access {
-    /// With the role's password, through a `PGPASSFILE`.
-    Password {
-        /// Where a tool reaches the database: 127.0.0.1 on the legacy host network, the service's name natively.
-        host: String,
-        port: u16,
-        /// The host file that holds the role's password.
-        password_path: PathBuf,
-    },
-    /// Through the admin role's CCSD brokers, one per database, with no password.
-    Broker {
-        /// The `pg` health check's broker, on the snapshot's own database.
-        main: BrokerEndpoint,
-        /// On `template1`.
-        maintenance: BrokerEndpoint,
-        /// On `melt_restore`.
-        staging: BrokerEndpoint,
-        /// On `melt_verify`, when the spec names one.
-        scratch: Option<BrokerEndpoint>,
-    },
+/// How a tool reaches Postgres: through the admin role's CCSD brokers, one per database, with no password. There
+/// is no other way: a snapshot never reads a password.
+struct Access {
+    /// The `pg` health check's broker, on the snapshot's own database.
+    main: BrokerEndpoint,
+    /// On `template1`.
+    maintenance: BrokerEndpoint,
+    /// On `melt_restore`.
+    staging: BrokerEndpoint,
+    /// On `melt_verify`, when the spec names one.
+    scratch: Option<BrokerEndpoint>,
 }
 
 /// The database service and what its `pg` health check says about how to reach it.
@@ -178,7 +169,7 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
             w,
             user: n.user.clone(),
             database: n.database.clone(),
-            access: Access::Broker {
+            access: Access {
                 main: at(n.brokers.main),
                 maintenance: at(n.brokers.maintenance),
                 staging: at(n.brokers.staging),
@@ -201,7 +192,7 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
             w,
             user: user.clone(),
             database: database.clone(),
-            access: Access::Broker {
+            access: Access {
                 main: BrokerEndpoint {
                     endpoint: endpoint.clone(),
                     socket: *socket,
@@ -212,33 +203,10 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
             },
             native: false,
         }),
-        (
-            Some(Probe::Postgres {
-                port,
-                user,
-                database,
-                password_file,
-                ..
-            }),
-            None,
-        ) => Ok(Db {
-            snap,
-            w,
-            user: user.clone(),
-            database: database.clone(),
-            access: Access::Password {
-                host: "127.0.0.1".into(),
-                port: *port,
-                password_path: w.secrets_dir(&spec.root).join(password_file),
-            },
-            native: false,
-        }),
+        // The password path is refused by name, never taken: a tool would read the password from a file.
+        (Some(Probe::Postgres { .. }), _) => Err(super::snapshot_password_refused(&snap.service)),
         (Some(Probe::PostgresBroker { .. }), None) => Err(format!(
             "snapshot: service {}'s pg health check goes through a CCSD broker, and the snapshot names no brokers",
-            snap.service
-        )),
-        (Some(Probe::Postgres { .. }), Some(_)) => Err(format!(
-            "snapshot: brokers needs service {}'s pg health check to name broker",
             snap.service
         )),
         _ => Err(format!(
@@ -253,55 +221,34 @@ impl Db<'_> {
         self.w.user.as_deref().and_then(numeric_user)
     }
 
-    fn password(&self, path: &Path) -> Result<String, String> {
-        fs::read_to_string(path)
-            .map(|p| p.trim_end().to_string())
-            .map_err(|e| {
-                format!(
-                    "snapshot: cannot read the password of {} from {}: {e}",
-                    self.w.name,
-                    path.display()
-                )
-            })
-    }
-
     /// The connection arguments every tool takes. Through brokers, `database` picks the one broker that serves it,
     /// and a database no broker serves is refused: a tool never asks a broker for another database.
     fn conn(&self, database: &str) -> Result<Vec<String>, String> {
-        let (host, port) = match &self.access {
-            Access::Password { host, port, .. } => (host.clone(), *port),
-            Access::Broker {
-                main,
-                maintenance,
-                staging,
-                scratch,
-            } => {
-                let b = if database == self.database {
-                    Some(main)
-                } else if database == MAINTENANCE {
-                    Some(maintenance)
-                } else if database == STAGING {
-                    Some(staging)
-                } else if database == BROKER_SCRATCH {
-                    scratch.as_ref()
-                } else {
-                    None
-                };
-                let b = b.ok_or_else(|| {
-                    format!(
-                        "snapshot: no broker of the snapshot serves the database {database}{}",
-                        if database == BROKER_SCRATCH && self.native {
-                            ". A backup's check restores into it, so name broker_volume: scratch, the socket of the admin role's broker on melt_verify"
-                        } else if database == BROKER_SCRATCH {
-                            ". A backup's check restores into it, so name brokers: scratch, the admin role's broker on melt_verify"
-                        } else {
-                            ""
-                        }
-                    )
-                })?;
-                (b.endpoint.display().to_string(), b.socket)
-            }
+        let a = &self.access;
+        let b = if database == self.database {
+            Some(&a.main)
+        } else if database == MAINTENANCE {
+            Some(&a.maintenance)
+        } else if database == STAGING {
+            Some(&a.staging)
+        } else if database == BROKER_SCRATCH {
+            a.scratch.as_ref()
+        } else {
+            None
         };
+        let b = b.ok_or_else(|| {
+            format!(
+                "snapshot: no broker of the snapshot serves the database {database}{}",
+                if database == BROKER_SCRATCH && self.native {
+                    ". A backup's check restores into it, so name broker_volume: scratch, the socket of the admin role's broker on melt_verify"
+                } else if database == BROKER_SCRATCH {
+                    ". A backup's check restores into it, so name brokers: scratch, the admin role's broker on melt_verify"
+                } else {
+                    ""
+                }
+            )
+        })?;
+        let (host, port) = (b.endpoint.display().to_string(), b.socket);
         Ok(vec![
             "-h".into(),
             host,
@@ -315,45 +262,20 @@ impl Db<'_> {
         ])
     }
 
-    /// The scratch database a backup's check of the snapshot labeled `label` restores into.
-    fn scratch(&self, label: &str) -> String {
-        match &self.access {
-            Access::Broker { .. } => BROKER_SCRATCH.to_string(),
-            Access::Password { .. } => scratch_name(&self.database, label),
-        }
-    }
-
-    /// Write the `.pgpass` a password tool reads into `dir`. Through brokers there is no password, so none.
-    fn write_pgpass(&self, dir: &Path) -> Result<(), String> {
-        match &self.access {
-            Access::Password {
-                host,
-                port,
-                password_path,
-            } => self.write_private(
-                &dir.join(".pgpass"),
-                &self.pgpass(host, *port, &self.password(password_path)?),
-            ),
-            Access::Broker { .. } => Ok(()),
-        }
+    /// The scratch database a backup's check of any label restores into: the one database the scratch broker
+    /// serves, whatever the label.
+    fn scratch(&self, _label: &str) -> String {
+        BROKER_SCRATCH.to_string()
     }
 
     /// The broker endpoint directories a tool is given, each once.
     fn broker_dirs(&self) -> Vec<PathBuf> {
-        let Access::Broker {
-            main,
-            maintenance,
-            staging,
-            scratch,
-        } = &self.access
-        else {
-            return Vec::new();
-        };
+        let a = &self.access;
         let mut dirs: Vec<PathBuf> = [
-            Some(main),
-            Some(maintenance),
-            Some(staging),
-            scratch.as_ref(),
+            Some(&a.main),
+            Some(&a.maintenance),
+            Some(&a.staging),
+            a.scratch.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -364,21 +286,14 @@ impl Db<'_> {
         dirs
     }
 
-    /// A one-shot container that runs `program` from `pg_bin` in the database's image, as the database's user, on
-    /// the host network, with the snapshot directory mounted read-write and nothing else.
+    /// A one-shot container that runs `program` from `pg_bin` in the database's image, as the database's user, with
+    /// no network, the snapshot directory mounted read-write and the brokers' endpoint directories read-only.
     /// Where a tool sees the directory of the snapshot labeled `label`.
     fn target(&self, label: &str) -> String {
         if self.native {
             format!("{TARGET}/{label}")
         } else {
             TARGET.to_string()
-        }
-    }
-
-    fn pgpassfile(&self, target: &str) -> Vec<(String, String)> {
-        match self.access {
-            Access::Password { .. } => vec![("PGPASSFILE".into(), format!("{target}/.pgpass"))],
-            Access::Broker { .. } => Vec::new(),
         }
     }
 
@@ -390,7 +305,8 @@ impl Db<'_> {
         );
         s.entrypoint = Some(vec![format!("{}/{program}", self.snap.pg_bin)]);
         s.args = Some(args);
-        s.env = self.pgpassfile(TARGET);
+        // No PGPASSFILE and no password of any kind: the brokers log in for the tool.
+        s.env = Vec::new();
         s.read_only_root = true;
         s.user = self.w.user.clone();
         s.mounts = vec![Mount {
@@ -398,26 +314,17 @@ impl Db<'_> {
             target: TARGET.into(),
             read_only: false,
         }];
-        match &self.access {
-            Access::Password { port, .. } => {
-                s.network = Network::Host;
-                // The unprivileged tier confines the tool to the ports it names.
-                s.tcp_ports = vec![*port];
-            }
-            Access::Broker { .. } => {
-                // The brokers' sockets are the tool's only way to Postgres: no network and no port. Each endpoint
-                // directory is mounted read-only at its own path, as a workload's is, because the unprivileged
-                // tier does not translate a socket path. Connecting to a socket on a read-only mount works.
-                s.network = Network::Private;
-                s.tcp_ports = Vec::new();
-                for d in self.broker_dirs() {
-                    s.mounts.push(Mount {
-                        source: d.clone(),
-                        target: d.display().to_string(),
-                        read_only: true,
-                    });
-                }
-            }
+        // The brokers' sockets are the tool's only way to Postgres: no network and no port. Each endpoint
+        // directory is mounted read-only at its own path, as a workload's is, because the unprivileged tier does
+        // not translate a socket path. Connecting to a socket on a read-only mount works.
+        s.network = Network::Private;
+        s.tcp_ports = Vec::new();
+        for d in self.broker_dirs() {
+            s.mounts.push(Mount {
+                source: d.clone(),
+                target: d.display().to_string(),
+                read_only: true,
+            });
         }
         s.weak_isolation_ok = true;
         s
@@ -428,7 +335,6 @@ impl Db<'_> {
         &self,
         tools: &Tools,
         dir: &Path,
-        target: &str,
         program: &str,
         args: Vec<String>,
         what: &str,
@@ -443,7 +349,8 @@ impl Db<'_> {
             Tools::Native(n) => {
                 let mut command = vec![format!("{}/{program}", self.snap.pg_bin)];
                 command.extend(args);
-                n.run(command, self.pgpassfile(target), what)
+                // No PGPASSFILE and no password: the brokers log in for the tool.
+                n.run(command, Vec::new(), what)
             }
         }
     }
@@ -501,7 +408,7 @@ impl Db<'_> {
         self.write_private(&dir.join("verify.sql"), &create)?;
         self.write_private(&dir.join("verify_drop.sql"), &drop)?;
         let restored = psql("verify.sql")
-            .and_then(|a| self.run(tools, dir, target, "psql", a, "verify: create scratch"))
+            .and_then(|a| self.run(tools, dir, "psql", a, "verify: create scratch"))
             .and_then(|()| {
                 let mut args = self.conn(scratch)?;
                 args.extend([
@@ -509,27 +416,15 @@ impl Db<'_> {
                     "--single-transaction".into(),
                     format!("{target}/dump"),
                 ]);
-                self.run(tools, dir, target, "pg_restore", args, "verify: pg_restore")
+                self.run(tools, dir, "pg_restore", args, "verify: pg_restore")
             });
         let dropped = psql("verify_drop.sql")
-            .and_then(|a| self.run(tools, dir, target, "psql", a, "verify: drop scratch"));
+            .and_then(|a| self.run(tools, dir, "psql", a, "verify: drop scratch"));
         for f in ["verify.sql", "verify_drop.sql"] {
             let _ = fs::remove_file(dir.join(f));
         }
         restored.map_err(|e| format!("the dump does not restore into a scratch database: {e}"))?;
         dropped.map_err(|e| format!("the scratch database {scratch} was not dropped: {e}"))
-    }
-
-    /// The `.pgpass` line for this database: any database name, so a restore can reach the maintenance database.
-    fn pgpass(&self, host: &str, port: u16, password: &str) -> String {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace(':', "\\:");
-        format!(
-            "{}:{}:*:{}:{}\n",
-            esc(host),
-            port,
-            esc(&self.user),
-            esc(password)
-        )
     }
 }
 
@@ -587,16 +482,6 @@ pub(crate) const KIND_PRE_MIGRATION: &str = "pre-migration";
 /// The record's `kind` of a scheduled backup.
 pub(crate) const KIND_BACKUP: &str = "backup";
 
-/// The scratch database a backup's check restores into: one name per database and label, so two checks on one
-/// cluster never share one.
-pub(crate) fn scratch_name(database: &str, label: &str) -> String {
-    let key = format!("{database}/{label}");
-    format!(
-        "melt_verify_{}",
-        &hex(&Sha256::digest(key.as_bytes()))[..16]
-    )
-}
-
 /// Take the labeled snapshot of the database before `job`, and return its label. The record (`snapshot.json`) is
 /// written only once the dump has been read back, so a label that has one is restorable.
 pub(crate) fn take(tools: &Tools, spec: &Spec, job: &str) -> Result<String, String> {
@@ -634,18 +519,17 @@ pub(crate) fn take_kind(tools: &Tools, spec: &Spec, kind: Kind) -> Result<String
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         db.give(&dir)?;
-        db.write_pgpass(&dir)?;
         let target = db.target(&label);
         let mut args = db.conn(&db.database)?;
         args.extend(["-Fc".into(), "-f".into(), format!("{target}/dump")]);
-        db.run(tools, &dir, &target, "pg_dump", args, "pg_dump")?;
+        db.run(tools, &dir, "pg_dump", args, "pg_dump")?;
         let toc = vec![
             "--list".into(),
             "-f".into(),
             format!("{target}/toc.txt"),
             format!("{target}/dump"),
         ];
-        db.run(tools, &dir, &target, "pg_restore", toc, "pg_restore --list")?;
+        db.run(tools, &dir, "pg_restore", toc, "pg_restore --list")?;
         let dump = dir.join("dump");
         let head = fs::read(&dump).map_err(|e| format!("the dump is not readable: {e}"))?;
         if !head.starts_with(DUMP_MAGIC) {
@@ -696,7 +580,6 @@ pub(crate) fn take_kind(tools: &Tools, spec: &Spec, kind: Kind) -> Result<String
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
         fs::rename(&tmp, dir.join("snapshot.json")).map_err(|e| format!("snapshot.json: {e}"))
     })();
-    let _ = fs::remove_file(dir.join(".pgpass"));
     match result {
         Ok(()) => Ok(label),
         Err(e) => {
@@ -869,13 +752,11 @@ fn run_restore(
         Ok(a)
     };
     let result = (|| {
-        db.write_pgpass(dir)?;
         db.write_private(&dir.join("prepare.sql"), &prepare)?;
         db.write_private(&dir.join("swap.sql"), &swap)?;
         db.run(
             tools,
             dir,
-            &target,
             "psql",
             psql("prepare.sql")?,
             "restore: prepare",
@@ -889,7 +770,6 @@ fn run_restore(
         db.run(
             tools,
             dir,
-            &target,
             "pg_restore",
             args,
             "restore: pg_restore",
@@ -897,13 +777,12 @@ fn run_restore(
         db.run(
             tools,
             dir,
-            &target,
             "psql",
             psql("swap.sql")?,
             "restore: swap",
         )
     })();
-    for f in [".pgpass", "prepare.sql", "swap.sql"] {
+    for f in ["prepare.sql", "swap.sql"] {
         let _ = fs::remove_file(dir.join(f));
     }
     let services = [db.w.name.clone()];
@@ -995,15 +874,10 @@ mod tests {
             assert!(e.contains("no broker of the snapshot serves"), "{e}");
         }
         assert_eq!(db.scratch("any-label"), BROKER_SCRATCH);
-        assert!(db.pgpassfile(TARGET).is_empty());
-        let dir = std::env::temp_dir().join(format!("melt-snap-brokered-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        db.write_pgpass(&dir).unwrap();
-        assert!(!dir.join(".pgpass").exists());
-        let _ = fs::remove_dir_all(&dir);
-
         // The tool gets no network, no port and no password, and sees only the brokers' endpoint directories.
         let tool = db.tool(Path::new("/srv/snap/x"), "pg_dump", vec![]);
+        // No password path is left to write a `.pgpass` or name a `PGPASSFILE`: the tool's environment is empty.
+        assert!(tool.env.is_empty(), "{:?}", tool.env);
         assert_eq!(tool.network, Network::Private);
         assert!(tool.tcp_ports.is_empty());
         assert!(
@@ -1037,6 +911,30 @@ mod tests {
         let db = database(&spec).unwrap();
         let e = db.conn(BROKER_SCRATCH).unwrap_err();
         assert!(e.contains("name brokers: scratch"), "{e}");
+    }
+
+    /// Feature `melt-snapshot-password-secret-refused-and-grant-run`, criterion 1: a legacy snapshot of a database
+    /// whose `pg` health check names `password_secret` is refused by name, before any tool runs. `database` is the
+    /// one way every take and restore reaches the connection, so this is the refusal both see, even for a spec
+    /// built without the parse-time check.
+    #[test]
+    fn a_legacy_snapshot_of_a_password_secret_health_check_is_refused_by_name() {
+        let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+        let text = format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: db@{digest}\n    after: db\nservices:\n  - name: db\n    image: db@{digest}\n    network: host\n    secrets: {{pgpass: /srv/pgpass}}\n    health: {{kind: pg, port: 6570, user: postgres, database: app, password_secret: pgpass}}\n"
+        );
+        let mut spec = Spec::parse(&text).unwrap();
+        // The section is set after the parse, so the parse-time refusal in `check_snapshot` is not what stops it.
+        spec.snapshot = brokered(false).snapshot;
+        // With the section's brokers and without them: neither makes the password path acceptable.
+        for brokers in [true, false] {
+            if !brokers {
+                spec.snapshot.as_mut().unwrap().brokers = None;
+            }
+            let e = database(&spec).err().expect("a password snapshot is refused");
+            assert!(e.contains("snapshot: password_secret is refused"), "{e}");
+            assert!(e.contains("service db's pg health check names it"), "{e}");
+        }
     }
 
     #[test]
