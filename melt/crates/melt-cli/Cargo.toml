@@ -61,7 +61,10 @@ libc = "0.2"
 melt-queue = { version = "0.1.0", path = "../melt-queue" }
 # Tests only (feature melt-deploy-db-password-via-lease): `melt init-host` stores role passwords in a real CCSD core
 # behind its real daemon socket, and a deployed workload reaches Postgres through the real CCSD Postgres broker
-# (tests/support_ccsd). The binary links no ccsd crate: it talks to CCSD through melt-cred's client. `tokio` runs the
-# daemon and the broker in the test process, as melt-pg's broker test does.
+# (tests/support_ccsd), from melt-test's shared helper behind its test-only `ccsd-broker` feature. The feature is on
+# here, in the dev-dependency, never in the normal one above, so the binary links no ccsd crate: it talks to CCSD
+# through melt-cred's client.
+melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker"] }
+# `tests/deploy_admin_verifier.rs` imports the admin password with the code of the shipped `ccsd-ctl vault import`
+# (`ccsd_core::operator_import`) itself. Tests only.
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
-tokio = { workspace = true }

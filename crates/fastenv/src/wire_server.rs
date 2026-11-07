@@ -1843,10 +1843,28 @@ impl Server {
             "attest" => attest_wire::attest(a, &self.journal, req, now),
             "attest_snapshot" => Ok(attest_wire::snapshot(a, &self.journal, now)),
             _ => attest_wire::present_target(req).and_then(|inc| {
-                let receipt = attest_wire::decode_receipt(req).map_err(AttestFail::Refused)?;
-                self.present_receipt(&inc, receipt)
-                    .map(|()| json!({"incarnation": inc.as_str(), "presented": true}))
-                    .map_err(AttestFail::Refused)
+                let presented = attest_wire::decode_presented(req).map_err(AttestFail::Refused)?;
+                let (done, names) = match presented {
+                    attest_wire::Presented::Receipt(receipt) => {
+                        (self.present_receipt(&inc, receipt), None)
+                    }
+                    // The type 71 release: the variables' names are answered, never a value.
+                    attest_wire::Presented::WithEnv(receipt, env) => {
+                        let names = env.names().to_vec();
+                        (
+                            self.present_receipt_with_env(&inc, receipt, env),
+                            Some(names),
+                        )
+                    }
+                };
+                done.map(|()| {
+                    let mut v = json!({"incarnation": inc.as_str(), "presented": true});
+                    if let Some(n) = names {
+                        v["release_env_names"] = json!(n);
+                    }
+                    v
+                })
+                .map_err(AttestFail::Refused)
             }),
         };
         match out {

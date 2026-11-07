@@ -2683,9 +2683,10 @@ pub(crate) fn refuse_bridge_off_root(spec: &Spec, tier: Tier) -> Result<(), Stri
 /// Every workload's `database` checked before any change ("Database passwords" in `docs/design/deploy.md`). The
 /// broker mode needs the CCSD Postgres broker to listen on the workload's endpoint already: melt deploy does not
 /// start one (ccsd ADR 0013, "Not implemented"). The lower-security opt-in is named and refused, because nothing can
-/// deliver it to this launcher today: CCSD sets the variable only through its lifecycle watcher at a fastenv
-/// activation (`Watcher::bind_with_env`), and no wire message carries it (ccsd architecture, "The daemon's runtime
-/// configuration", rule 5). One line per refusal. Reads only.
+/// deliver it to this launcher today: CCSD sets the variable only at a fastenv activation, through
+/// `WatcherSessionBindEnv` (ccsd wire type 72, which presents type 71 to fastenv), and melt deploy binds no workload
+/// session through CCSD's watcher yet (feature `ccsd-env-release-wire-message`, split). One line per refusal. Reads
+/// only.
 pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
     use std::os::unix::fs::FileTypeExt;
     let mut out = Vec::new();
@@ -2752,7 +2753,7 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
         let Some(db) = &w.database else { continue };
         match &db.credentials {
             DbCredentials::EnvLowerSecurity { .. } => out.push(format!(
-                "{what}: database credentials {} is named, and melt deploy cannot deliver it today. CCSD sets the variable only through its lifecycle watcher at a fastenv activation, and no wire message carries it to a launcher (ccsd ADR 0012, \"Environment delivery\"). Use the default, {}",
+                "{what}: database credentials {} is named, and melt deploy cannot deliver it today. CCSD sets the variable only at a fastenv activation, through its watcher bind with environment (ccsd wire type 72, ccsd ADR 0012, \"Environment delivery\"), and melt deploy does not bind a workload's session through CCSD's watcher yet: a database block runs on the legacy launcher, which has no activation barrier. Use the default, {}",
                 melt_pg::CredentialMode::ENVIRONMENT,
                 melt_pg::CredentialMode::BROKER
             )),
@@ -4387,7 +4388,11 @@ mod tests {
             "{}",
             refused[0]
         );
-        assert!(refused[0].contains("no wire message"), "{}", refused[0]);
+        assert!(
+            refused[0].contains("does not bind a workload's session"),
+            "{}",
+            refused[0]
+        );
         // The plan refuses it too, and writes nothing.
         let report = plan::legacy(&spec, Tier::Unprivileged, plan::Reach::ReadOnly).unwrap();
         assert_eq!(report.code, 2);

@@ -17,8 +17,34 @@ sha2 = "0.11.0"
 # The model-service double (`model`): a melt-http server on a loopback port.
 melt-http = { version = "0.1.0", path = "../melt-http" }
 tokio = { version = "1", features = ["rt", "net", "sync", "time"] }
+# The brokered test Postgres (`ccsd`, feature `ccsd-broker`): testpg behind the real CCSD Postgres broker, with core in
+# the test process. Optional, so no build that leaves the feature off links a ccsd crate. `postgres-protocol` makes the
+# role's SCRAM verifier, so Postgres never gets the password. `zeroize` and `libc` are the vault's secret type and
+# `getuid`, at the versions ccsd-core pins. `TestCcsd::import` runs ccsd-core's `operator_import`, the
+# code of the shipped `ccsd-ctl vault import`.
+ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core", optional = true }
+melt-core = { version = "0.1.0", path = "../melt-core", optional = true }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime", optional = true }
+postgres-protocol = { version = "0.6.12", optional = true }
+zeroize = { version = "1.9.0", optional = true }
+libc = { version = "0.2", optional = true }
+
+[features]
+# Test-only. A consumer turns it on in its dev-dependency on melt-test, never in a normal dependency, so no binary
+# links CCSD (scripts/product-deps.toml, melt/docs/design/pg.md "Testing through the broker").
+ccsd-broker = [
+    "dep:ccsd-core",
+    "dep:melt-core",
+    "dep:melt-runtime",
+    "dep:postgres-protocol",
+    "dep:zeroize",
+    "dep:libc",
+    "tokio/rt-multi-thread",
+]
 
 [dev-dependencies]
+# Its own tests build the brokered test Postgres (tests/brokered_pg.rs), as ccsd-core turns on its test features.
+melt-test = { version = "0.1.0", path = ".", features = ["ccsd-broker"] }
 # tests/webauthn.rs: a melt-http server with melt-auth passkeys on a real Postgres.
 melt-auth = { version = "0.1.0", path = "../melt-auth" }
 melt-core = { version = "0.1.0", path = "../melt-core" }

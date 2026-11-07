@@ -552,6 +552,160 @@ fn defeat_run_registering_a_passkey_on_another_subject_is_refused() {
         .any(|a| a == "passkey.register:bob:denied"));
 }
 
+/// Every sign-in path honors must-rotate (`docs/decisions.md`, 2026-11-07, passkey sign-in honors must-rotate): a
+/// passkey registered in the restricted session signs in restricted until the password is rotated, then full, and the
+/// one-time password stops working at the rotation.
+#[test]
+fn passkey_sign_in_is_restricted_while_the_password_is_must_rotate_and_full_after_rotation() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let one_time = password::generate_one_time().unwrap();
+    pw.create_user(&admin, "alice", &one_time).unwrap();
+    assert!(pw.must_rotate("alice").unwrap());
+    assert!(!pw.must_rotate(ADMIN).unwrap());
+    assert!(!pw.must_rotate("nobody").unwrap());
+
+    // One-time password sign-in, then a passkey registered in the restricted session.
+    let signed = pw.sign_in(&sessions, "alice", &one_time, IP, &[]).unwrap();
+    assert!(signed.restricted);
+    let claims = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&claims, "alice").unwrap();
+    pk.finish_own_registration(&claims, "alice", a.register(&options).as_bytes())
+        .unwrap();
+
+    // Passkey sign-in while the password is must-rotate: restricted, whatever scopes the app asks for.
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    let by_passkey = pw
+        .passkey_sign_in(
+            &sessions,
+            &pk,
+            "alice",
+            IP,
+            a.assert(&options).as_bytes(),
+            &["orders:read"],
+        )
+        .unwrap();
+    assert!(by_passkey.restricted);
+    assert_eq!(
+        by_passkey.session.claims.scopes,
+        vec![RESTRICTED_SCOPE.to_string()]
+    );
+    assert!(matches!(
+        sessions.authenticate(&by_passkey.session.token),
+        Err(AuthError::Unauthenticated)
+    ));
+
+    // A failed assertion issues nothing.
+    assert!(matches!(
+        pw.passkey_sign_in(&sessions, &pk, "alice", IP, b"not json", &[]),
+        Err(PasswordError::Passkey(PasskeyError::Refused(_)))
+    ));
+
+    // The passkey's restricted session may rotate the password, and gets a full session.
+    let restricted = sessions
+        .authenticate_for(&by_passkey.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    let alice_pw = generate(24);
+    let full = pw
+        .rotate(
+            &sessions,
+            &restricted,
+            &one_time,
+            &red(&alice_pw),
+            IP,
+            &["orders:read"],
+        )
+        .unwrap();
+    assert!(sessions.authenticate(&full.token).is_ok());
+    assert!(!pw.must_rotate("alice").unwrap());
+    // The one-time password stops working once rotated.
+    assert_eq!(
+        refusal(pw.sign_in(&sessions, "alice", &one_time, "203.0.113.9", &[])),
+        Refusal::WrongPassword
+    );
+
+    // After rotation, passkey sign-in is a full session with the scopes asked for.
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    let by_passkey = pw
+        .passkey_sign_in(
+            &sessions,
+            &pk,
+            "alice",
+            IP,
+            a.assert(&options).as_bytes(),
+            &["orders:read"],
+        )
+        .unwrap();
+    assert!(!by_passkey.restricted);
+    let claims = sessions.authenticate(&by_passkey.session.token).unwrap();
+    assert_eq!(claims.sub, "alice");
+    assert_eq!(claims.scopes, vec!["orders:read".to_string()]);
+
+    let actions = env.audit_actions();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| *a == "password.passkey_sign_in:alice:allowed")
+            .count(),
+        2,
+        "{actions:?}"
+    );
+}
+
+/// Defeat run: a must-rotate subject who signs in with a passkey registered in the restricted session gets no session
+/// any ordinary route accepts. With `Passwords::passkey_sign_in` issuing a full session regardless of must-rotate, it
+/// fails because the passkey session authenticates.
+#[test]
+fn defeat_run_passkey_sign_in_of_a_must_rotate_subject_reaching_an_ordinary_route_is_refused() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let one_time = red(&generate(24));
+    pw.create_user(&admin, "alice", &one_time).unwrap();
+    let signed = pw.sign_in(&sessions, "alice", &one_time, IP, &[]).unwrap();
+    let claims = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&claims, "alice").unwrap();
+    pk.finish_own_registration(&claims, "alice", a.register(&options).as_bytes())
+        .unwrap();
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    let by_passkey = pw
+        .passkey_sign_in(
+            &sessions,
+            &pk,
+            "alice",
+            IP,
+            a.assert(&options).as_bytes(),
+            &["orders:read"],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            sessions.authenticate(&by_passkey.session.token),
+            Err(AuthError::Unauthenticated)
+        ),
+        "a must-rotate subject's passkey session reached an ordinary route"
+    );
+    // The one-time password still works until it is rotated: the passkey did not replace the rotation.
+    assert!(
+        pw.sign_in(&sessions, "alice", &one_time, IP, &[])
+            .unwrap()
+            .restricted
+    );
+}
+
 /// Defeat run: a stored plaintext password fails the scan the no-plaintext test runs.
 #[test]
 fn defeat_run_a_stored_plaintext_password_fails_the_scan() {
@@ -845,6 +999,19 @@ fn the_pre_issue_hook_refuses_a_disabled_account_on_every_sign_in_path() {
     assert!(matches!(
         sessions.issue(&sub, &[]),
         Err(SessionError::Refused)
+    ));
+    // The passkey sign-in path runs the hook too, on the restricted session it would issue.
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    assert!(matches!(
+        pw.passkey_sign_in(
+            &sessions,
+            &pk,
+            "alice",
+            IP,
+            a.assert(&options).as_bytes(),
+            &[]
+        ),
+        Err(PasswordError::Session(SessionError::Refused))
     ));
     // Rotation: the password changes, and no session is issued.
     let claims = sessions

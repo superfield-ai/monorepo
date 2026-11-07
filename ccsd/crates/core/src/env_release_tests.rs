@@ -432,3 +432,47 @@ fn every_release_and_refusal_is_audited_by_name_digest_and_no_record_or_file_hol
     assert!(std::env::vars_os().all(|(_, v)| !contains(v.as_encoded_bytes(), PW)));
     assert!(!ENV_EXPOSURE.is_empty() && ENV_EXPOSURE.contains("lower security"));
 }
+
+// ---- development only, and the wire form (`ccsd-env-release-wire-message`) ------------
+
+#[test]
+fn a_policy_not_in_development_mode_never_releases_to_the_environment_and_names_why() {
+    // ADR 0008: environment delivery of a static secret is development-only.
+    // `Team` cannot be applied without quorum today, so the mode is set in the
+    // applied policy directly: the check must hold for every mode that is not
+    // `Development`, whatever path set it.
+    let e = env_with(vec![opted_in()], |_| {});
+    let id = e.prepared(1);
+    e.watcher.bind(&e.rt, &e.intent(1, id)).unwrap();
+    e.rt.inner.lock().unwrap().policy.as_mut().unwrap().mode = policy::Mode::Team;
+    assert_eq!(
+        e.rt.release_static_secret_env(APP, id, VAR, ROLE)
+            .unwrap_err(),
+        Refusal::DevelopmentOnly
+    );
+    // The refusal is audited by the same name digest, with no value.
+    let recs = releases(&e);
+    let last = recs.last().unwrap();
+    assert_eq!(last.detail, secret_name_digest(ROLE));
+    assert_ne!(last.outcome, OUTCOME_ALLOWED_WEAK_PATH);
+    assert!(!contains(&last.encode(), PW));
+    assert_eq!(Refusal::DevelopmentOnly.code(), 21);
+}
+
+#[test]
+fn the_release_goes_on_the_wire_as_type_71_for_the_receipt_s_own_incarnation() {
+    let e = env_with(vec![opted_in()], |_| {});
+    let (receipt, rel) = e.bind_env(1).unwrap();
+    let payload = rel.frame_payload(&receipt, [1; 16]);
+    let frame = ccsd_protocol::Frame::decode_payload(&payload).unwrap();
+    let ccsd_protocol::Message::ActivationReceiptEnv(w) = frame.message else {
+        panic!("not type 71");
+    };
+    assert_eq!(w.receipt, receipt.to_wire());
+    assert_eq!(w.incarnation_id, receipt.body.incarnation_id);
+    assert_eq!(w.nonce, receipt.body.nonce);
+    assert_eq!(w.entries.len(), 1);
+    assert_eq!(w.entries[0].name, VAR);
+    assert_eq!(w.entries[0].value.expose(), PW);
+    assert!(!format!("{w:?}").contains("SYNTHETIC"));
+}
