@@ -1330,9 +1330,8 @@ pub enum Commands {
         /// An approved secret version, as `NAME=VERSION`. Repeatable.
         #[arg(long = "secret")]
         secrets: Vec<String>,
-        /// A candidate commit to check against the pinned policy: the
-        /// command refuses when it removes or alters a gate step or asks for
-        /// an unapproved secret.
+        /// A candidate commit to check: refused when its gate flow file is
+        /// missing or has another digest.
         #[arg(long)]
         candidate: Option<String>,
         /// Project id used when building the candidate manifest.

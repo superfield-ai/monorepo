@@ -306,6 +306,42 @@ fn resolve_ci_command_in(db: &Database, worktree: Option<&str>) -> Result<String
     Ok(fallback)
 }
 
+/// The gate flow file `ci.workflow` names, resolved the same worktree-aware
+/// way [`resolve_ci_command_in`] resolves the command: the feature's own
+/// `.forgectl.yaml` wins, then the caller's resolved answer. Empty means the
+/// project names no flow file.
+fn resolve_ci_workflow_in(db: &Database, worktree: Option<&str>) -> Result<String, String> {
+    if let Some(dir) = worktree {
+        if let Some(project) = forge_core::config::ProjectConfig::load(std::path::Path::new(dir))? {
+            if !project.ci.workflow.is_empty() {
+                return Ok(project.ci.workflow);
+            }
+        }
+    }
+    Ok(db.config().ci_workflow.value.clone())
+}
+
+/// The run steps of the gate flow file `path` as committed at `rev` in the
+/// repository at `repo` (`None` is the current directory), read with the
+/// parser flowd uses (`forge_flow::gate`). A node with no v2 listener runs
+/// these in order; a node with one lets flowd resolve the same file from
+/// trunk, so the two paths give the same ordered ids and commands
+/// (`flowd-gate-steps-from-pinned-flow-file`).
+pub fn gate_flow_steps_at(
+    repo: Option<&str>,
+    rev: &str,
+    path: &str,
+) -> Result<Vec<forge_flow::gate::GateStep>, String> {
+    let out = forge_git::run_in("git", &["show", &format!("{rev}:{path}")], repo);
+    if !out.exit_ok {
+        return Err(format!(
+            "ci.workflow names the gate flow file {path}, and it cannot be read at {rev}: {}",
+            out.stderr.trim()
+        ));
+    }
+    forge_flow::gate::gate_steps_from_flow_text(&out.stdout, path)
+}
+
 /// Refuse a run whose checkout holds uncommitted tracked changes, naming
 /// every path (`run-ci-refuses-dirty-worktree`).
 ///
@@ -579,8 +615,23 @@ fn run_ci_attempt(
     // Per-group commands come from the manifest at trunk, never from the
     // candidate's own `.forgectl.yaml` (`path-scoped-ci`).
     let group_commands = scope::pinned_group_commands(db, &trunk);
-    if ci_command.is_empty() && group_commands.is_empty() {
+    let ci_workflow = resolve_ci_workflow_in(db, worktree.as_deref())?;
+    if ci_command.is_empty() && group_commands.is_empty() && ci_workflow.is_empty() {
         return Err("no ci_command configured (use set-ci-command)".to_string());
+    }
+    // `flowd-gate-steps-from-pinned-flow-file`: a gate judged through a v2
+    // listener has one step list, the flow file `ci.workflow` names, and
+    // flowd resolves its steps from trunk. A project that sets only
+    // `ci.command` has no file for flowd to read, so the run is refused
+    // before an attempt begins.
+    let v2_listener = forge_ci::v2_attempt::v2_listener_configured(db.config());
+    if v2_listener && ci_workflow.is_empty() {
+        return Err(format!(
+            "{feature_id}: refused: this node names a flowd v2 listener, which resolves a gate's \
+             steps from the flow file `ci.workflow` names in .forgectl.yaml, and this project \
+             sets no `ci.workflow` (`ci.command` alone is for a node with no v2 listener). Set \
+             `ci.workflow` to the gate flow file's path"
+        ));
     }
 
     if !forge_git::git_branch_exists(&branch) {
@@ -708,10 +759,24 @@ fn run_ci_attempt(
             forge_core::ci_profile::select_ci_profile(&profiles, &changed).cloned()
         }
     };
+    // A node with no v2 listener runs the flow file's run steps in order, read
+    // at the commit under test with flowd's own parser. A scoped selection or
+    // a docs profile still names what it runs.
+    let flow_commands: Option<Vec<String>> =
+        if scoped || profile.is_some() || ci_workflow.is_empty() || v2_listener {
+            None
+        } else {
+            let rev = branch_sha.clone().unwrap_or_else(|| branch.clone());
+            let steps = gate_flow_steps_at(worktree.as_deref(), &rev, &ci_workflow)
+                .map_err(|why| format!("{feature_id}: refused: {why}"))?;
+            Some(steps.into_iter().map(|s| s.command).collect())
+        };
     let commands_to_run: Vec<String> = if scoped {
         selection.iter().map(|s| s.command.clone()).collect()
     } else if let Some(p) = &profile {
         vec![p.command.clone()]
+    } else if let Some(commands) = flow_commands {
+        commands
     } else {
         vec![ci_command.clone()]
     };
@@ -1120,7 +1185,6 @@ fn run_ci_attempt(
     // flowd signed for it is the result's receipt. flowd resolves the steps
     // from the project it registered, so `commands_to_run` does not apply.
     // Only a node with no v2 listener takes the v1 `run_step` loop below.
-    let v2_listener = forge_ci::v2_attempt::v2_listener_configured(db.config());
     let mut v2_receipt: Option<forge_flowd_protocol::ExecutionReceipt> = None;
     if v2_listener && job_ready {
         let client_config = forge_ci::v2_attempt::client_config(db.config());

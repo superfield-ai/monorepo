@@ -2,7 +2,7 @@ use super::*;
 use crate::config::TrustConfig;
 use forge_flowd_protocol::{
     AncestryRule, AttemptRecord, ExecutionManifest, ReceiptPayload, AttemptState, AttemptStatus, AttemptStep, CandidateBinding, ManifestStep,
-    OperationId, RegisteredWorkflow, RevokedKey, TrustedExecutor,
+    OperationId, RevokedKey, TrustedExecutor,
 };
 
 /// The fixed test seed every signature vector is produced with. A test
@@ -24,28 +24,22 @@ fn golden_payload() -> ReceiptPayload {
     forge_flowd_protocol::receipt_canon::vectors::fixed_payload()
 }
 
+/// The gate flow file `sample_project` pins and `sample_manifest` records.
+fn sample_gate_flow() -> forge_flowd_protocol::GateFlowPin {
+    forge_flowd_protocol::GateFlowPin {
+        name: "ci".to_string(),
+        path: ".forgectl/gate.yaml".to_string(),
+        digest: format!("sha256:{}", "ab".repeat(32)),
+    }
+}
+
 fn sample_project(key_id: &str, pk_hex: &str) -> RegisteredProject {
     RegisteredProject {
         project_id: "ctl".to_string(),
         repository: "/var/lib/flowd/repos/ctl".to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/staging/*".to_string()],
-        gate_workflow: RegisteredWorkflow {
-            name: "ci".to_string(),
-            steps: vec![
-                ManifestStep {
-                    id: "build".to_string(),
-                    command: "cargo build".to_string(),
-                    timeout_seconds: Some(600),
-                },
-                ManifestStep {
-                    id: "test".to_string(),
-                    command: "cargo test".to_string(),
-                    timeout_seconds: Some(1200),
-                },
-            ],
-        },
-        policy_adoption: None,
+        gate_flow: sample_gate_flow(),
         execution_profile: "ci-small".to_string(),
         image: "rust:1.80".to_string(),
         builder_image: "docker:cli".to_string(),
@@ -99,6 +93,9 @@ fn sample_manifest() -> ExecutionManifest {
         ],
         execution_profile: "ci-small".to_string(),
         policy_version: "v1".to_string(),
+        workflow: sample_gate_flow().name,
+        flow_path: sample_gate_flow().path,
+        flow_digest: sample_gate_flow().digest,
         candidate: Some(CandidateBinding {
             destination_ref: "refs/heads/main".to_string(),
             staging_ref: "refs/staging/x".to_string(),
@@ -308,17 +305,21 @@ fn policy_bindings_are_checked_against_the_current_project() {
     v2.policy_version = "v2".to_string();
     assert!(matches!(verify(&receipt, &v2), Err(ReceiptVerificationError::PolicyVersionMismatch { .. })));
 
-    let mut cmd = project.clone();
-    cmd.gate_workflow.steps[1].command = "cargo test --release".to_string();
-    assert!(matches!(verify(&receipt, &cmd), Err(ReceiptVerificationError::StepCommandMismatch { .. })));
+    // Defeat runs for the gate flow binding: each comparison, removed, would
+    // let one of these through.
+    let mut other_path = project.clone();
+    other_path.gate_flow.path = "ci/other.yaml".to_string();
+    assert!(matches!(
+        verify(&receipt, &other_path),
+        Err(ReceiptVerificationError::FlowPathMismatch { .. })
+    ));
 
-    let mut more_steps = project.clone();
-    more_steps.gate_workflow.steps.push(ManifestStep {
-        id: "lint".to_string(),
-        command: "cargo clippy".to_string(),
-        timeout_seconds: None,
-    });
-    assert!(matches!(verify(&receipt, &more_steps), Err(ReceiptVerificationError::StepSequenceMismatch { .. })));
+    let mut other_digest = project.clone();
+    other_digest.gate_flow.digest = format!("sha256:{}", "cd".repeat(32));
+    assert!(matches!(
+        verify(&receipt, &other_digest),
+        Err(ReceiptVerificationError::FlowDigestMismatch { .. })
+    ));
 
     let mut non_gate = receipt.clone();
     let mut m = non_gate.manifest.take().unwrap();
@@ -498,8 +499,7 @@ fn pinned_policy() -> forge_flowd_protocol::policy_pin::PinnedPolicy {
         trunk_ref: "main".to_string(),
         trunk_oid: TRUNK_OID.to_string(),
         object_format: "sha1".to_string(),
-        workflow: String::new(),
-        steps: sample_manifest().steps,
+        gate_flow: sample_gate_flow(),
         image: "rust:1.80".to_string(),
         execution_profile: "ci-small".to_string(),
         network_rules: Vec::new(),
@@ -559,26 +559,40 @@ fn receipt_manifest_is_checked_against_the_pinned_merge_policy() {
     ));
 }
 
-/// Under policy adoption the registered-command check is skipped, so a
-/// manifest whose gate command was weakened passed. The pinned policy closes
-/// that: this is the receipt-side "candidate edited the gate" refusal.
+/// The pinned policy binds the manifest to the gate flow file by path and
+/// digest: a manifest that read another file, or an edited one, is refused by
+/// the policy even when the registered project's own pin is not consulted.
 #[test]
-fn pinned_policy_refuses_a_weakened_gate_step_even_under_policy_adoption() {
+fn pinned_policy_refuses_a_manifest_that_read_another_gate_flow_file() {
     let key = test_key();
     let mut project = sample_project(key.key_id(), &key.public_key_hex());
-    project.policy_adoption = Some(forge_flowd_protocol::PolicyAdoptionRule {
-        adopt_source_workflow: true,
-        min_required_steps: 1,
-    });
-    let mut weakened = pinned_manifest();
-    weakened.steps[1].command = "true".to_string();
-    let receipt = receipt_for(&key, weakened);
-    verify(&receipt, &project).expect("without a pinned policy the weakened gate passes adoption");
     project.pinned_policy = Some(pinned_policy());
+
+    let mut other_digest = pinned_manifest();
+    other_digest.flow_digest = format!("sha256:{}", "cd".repeat(32));
+    // Not the pinned policy's: the project-level comparison refuses it first.
     assert!(matches!(
-        verify(&receipt, &project),
+        verify(&receipt_for(&key, other_digest), &project),
+        Err(ReceiptVerificationError::FlowDigestMismatch { .. })
+    ));
+
+    // Project and policy agree with each other, and disagree with the manifest.
+    let mut repinned = project.clone();
+    repinned.gate_flow.digest = format!("sha256:{}", "cd".repeat(32));
+    repinned.pinned_policy.as_mut().unwrap().gate_flow.digest = repinned.gate_flow.digest.clone();
+    assert!(matches!(
+        verify(&receipt_for(&key, pinned_manifest()), &repinned),
+        Err(ReceiptVerificationError::FlowDigestMismatch { .. })
+    ));
+
+    // The policy's pin differs from the project's: the policy refuses.
+    let mut skewed = project.clone();
+    skewed.pinned_policy.as_mut().unwrap().gate_flow.path = "ci/other.yaml".to_string();
+    assert!(matches!(
+        verify(&receipt_for(&key, pinned_manifest()), &skewed),
         Err(ReceiptVerificationError::PolicyPin(
-            forge_flowd_protocol::policy_pin::PolicyPinError::StepAltered { .. }
+            forge_flowd_protocol::policy_pin::PolicyPinError::RevisionMismatch { .. }
+                | forge_flowd_protocol::policy_pin::PolicyPinError::FlowPathMismatch { .. }
         ))
     ));
 }

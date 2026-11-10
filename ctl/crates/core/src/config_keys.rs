@@ -54,11 +54,11 @@ pub(crate) const GLOBAL_KEYS: &[&str] = &[
 ///
 /// The two inventories above cover the top level, which is where the layer
 /// split lives; these cover everything below it, which is where the typos
-/// live. `ci.workflow[]` is one element of the list under `ci.workflow`,
+/// live. `ci.groups[]` is one element of the list under `ci.groups`,
 /// spelled with the brackets so a reader is told which thing to go and look
 /// at. A mapping with no entry here — an element of `peers`, say — is not
-/// checked, because nothing is known about its keys. `ci.cache[]` and
-/// `ci.workflow[].cache[]` are two more such unchecked mappings, on purpose:
+/// checked, because nothing is known about its keys. `ci.cache[]` is
+/// one more such unchecked mapping, on purpose:
 /// `crate::cache::CacheMount::paths` has no `#[serde(default)]`, so a typo'd
 /// key inside a `cache:` entry already fails to deserialize as a missing
 /// required field rather than silently vanishing, and the extra inventory
@@ -96,10 +96,6 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "sandbox",
             "workflow",
         ],
-    ),
-    (
-        "ci.workflow[]",
-        &["cache", "capabilities", "name", "run", "secrets"],
     ),
     ("ci.groups[]", &["command", "group"]),
     (
@@ -378,13 +374,6 @@ pub(crate) fn validate_env_pointer(name: &str, what: &str, file: &str) -> Result
         ));
     }
     Ok(())
-}
-
-pub(crate) fn quoted_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
-    values
-        .map(|v| format!("'{}'", v))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// `flowd.v1_downgrade` is `allow` (the default, also spelled empty) or `refuse`.

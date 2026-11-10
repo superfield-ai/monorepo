@@ -12,39 +12,7 @@ pub fn validate_registered_projects(
         if entry.repository.trim().is_empty() {
             return Err(format!("project {}: empty repository", entry.project_id));
         }
-        if entry.gate_workflow.steps.is_empty() {
-            return Err(format!(
-                "project {}: gate_workflow has no steps (a gate must require at least one)",
-                entry.project_id
-            ));
-        }
-        let mut ids = std::collections::HashSet::new();
-        for step in &entry.gate_workflow.steps {
-            if step.id.trim().is_empty() {
-                return Err(format!(
-                    "project {}: gate_workflow step with empty id",
-                    entry.project_id
-                ));
-            }
-            if !ids.insert(step.id.clone()) {
-                return Err(format!(
-                    "project {}: duplicate gate step id {}",
-                    entry.project_id, step.id
-                ));
-            }
-        }
-        if let Some(adoption) = &entry.policy_adoption {
-            if adoption.adopt_source_workflow
-                && adoption.min_required_steps > entry.gate_workflow.steps.len()
-            {
-                return Err(format!(
-                    "project {}: policy_adoption.min_required_steps {} exceeds the {} registered gate steps",
-                    entry.project_id,
-                    adoption.min_required_steps,
-                    entry.gate_workflow.steps.len()
-                ));
-            }
-        }
+        validate_gate_flow(&entry.project_id, &entry.gate_flow)?;
         for te in &entry.trusted_executors {
             if te.key_id.trim().is_empty() {
                 return Err(format!(
@@ -84,25 +52,7 @@ pub fn validate_registered_projects(
             repository: entry.repository.clone(),
             protected_destination: entry.protected_destination.clone(),
             allowed_staging_refs: entry.allowed_staging_refs.clone(),
-            gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-                name: entry.gate_workflow.name.clone(),
-                steps: entry
-                    .gate_workflow
-                    .steps
-                    .iter()
-                    .map(|s| ManifestStep {
-                        id: s.id.clone(),
-                        command: s.command.clone(),
-                        timeout_seconds: s.timeout_seconds,
-                    })
-                    .collect(),
-            },
-            policy_adoption: entry.policy_adoption.as_ref().map(|a| {
-                forge_flowd_protocol::PolicyAdoptionRule {
-                    adopt_source_workflow: a.adopt_source_workflow,
-                    min_required_steps: a.min_required_steps,
-                }
-            }),
+            gate_flow: entry.gate_flow.clone(),
             execution_profile: entry.execution_profile.clone(),
             image: entry.image.clone(),
             builder_image: entry.builder_image.clone(),
@@ -136,6 +86,38 @@ pub fn validate_registered_projects(
     Ok(projects)
 }
 
+/// A gate flow pin names a repository-relative file and the sha256 of its
+/// bytes. Both are the operator's: flowd reads the file from the expected
+/// trunk object, never from a candidate, and refuses it when the digest
+/// differs.
+fn validate_gate_flow(
+    project_id: &str,
+    flow: &forge_flowd_protocol::GateFlowPin,
+) -> Result<(), String> {
+    if flow.name.trim().is_empty() {
+        return Err(format!("project {project_id}: gate_flow.name is empty"));
+    }
+    let path = flow.path.trim();
+    if path.is_empty()
+        || path != flow.path
+        || path.starts_with('/')
+        || path.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return Err(format!(
+            "project {project_id}: gate_flow.path {:?} is not a repository-relative file path",
+            flow.path
+        ));
+    }
+    if !forge_flowd_protocol::GateFlowPin::digest_is_sha256(&flow.digest) {
+        return Err(format!(
+            "project {project_id}: gate_flow.digest {:?} is not a sha256 digest (`sha256:` and 64 lowercase hex digits); \
+             `forgectl pin-policy` prints it",
+            flow.digest
+        ));
+    }
+    Ok(())
+}
+
 /// An application graph registration is a different kind of project: it
 /// can never be a gate. The registration must name its owner and at least
 /// one full source object id, and may not carry any gate machinery.
@@ -158,11 +140,6 @@ fn validate_application(
                 "project {id}: application source object is not a full git object id: {oid}"
             ));
         }
-    }
-    if entry.policy_adoption.is_some() {
-        return Err(format!(
-            "project {id}: an application workflow cannot adopt steps from source (policy_adoption)"
-        ));
     }
     if entry.pinned_policy.is_some() {
         return Err(format!(

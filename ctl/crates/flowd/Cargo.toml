@@ -44,6 +44,8 @@ serde-saphyr = "1"
 # machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
 libc = "0.2"
 forge-flowd-protocol = { path = "../flowd-protocol" }
+# `flow_pin`: the shared flow parser and its gate-step reader, the same code `run-ci` uses.
+forge-flow = { path = "../flow" }
 # `context_executor` (`ctx-executor-budgets`): the confined-command adapter for the
 # authority crate's transport-neutral `StepExecutor` boundary.
 flowd-authority = { path = "../flowd-authority" }

@@ -30,6 +30,9 @@ struct AppHarness {
 
 fn app_project(repo: &Path, root: &Path, oids: &[&str]) -> RegisteredProject {
     let marker = root.join("marker.txt");
+    // `project` commits the gate flow file to the repository's trunk. An
+    // application attempt reads it at the registered source object, so the
+    // registered objects must be commits that hold the file.
     let mut p = project(
         "melt-agent-graph",
         repo.to_str().unwrap(),
@@ -47,16 +50,17 @@ fn app_project(repo: &Path, root: &Path, oids: &[&str]) -> RegisteredProject {
 
 async fn app_harness(name: &str) -> AppHarness {
     let root = scratch_root(name);
-    let (repo, oid) = init_repo(&root, "melt-app");
+    let (repo, _initial) = init_repo(&root, "melt-app");
+    // The project commits its gate file; that commit is the registered source.
+    let mut registered = app_project(&repo, &root, &[]);
+    let oid = git(&repo, &["rev-parse", "HEAD"]);
+    registered.application.as_mut().unwrap().source_oids = vec![oid.clone()];
     std::fs::write(repo.join("other.txt"), "other\n").unwrap();
     git(&repo, &["add", "other.txt"]);
     git(&repo, &["commit", "-m", "second"]);
     let other_oid = git(&repo, &["rev-parse", "HEAD"]);
     let mut projects = HashMap::new();
-    projects.insert(
-        "melt-agent-graph".to_string(),
-        app_project(&repo, &root, &[&oid]),
-    );
+    projects.insert("melt-agent-graph".to_string(), registered);
     let projects_for_policy = projects.clone();
     let store = Arc::new(
         DurableStore::new_in_memory(
@@ -351,11 +355,10 @@ projects:
   - project_id: melt-agent-graph
     repository: /srv/git/melt.git
     protected_destination: ""
-    gate_workflow:
+    gate_flow:
       name: agent-graph
-      steps:
-        - id: run
-          command: "true"
+      path: .forgectl/gate.yaml
+      digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
     image: "ci:1"
     builder_image: "docker:27"
     policy_version: "1"
@@ -380,18 +383,27 @@ projects:
     assert!(parse(none).unwrap_err().contains("not a full git object id"));
     let empty = yaml("").replace(&format!("[{}]", "a".repeat(40)), "[]");
     assert!(parse(empty).unwrap_err().contains("registers no source objects"));
+    // Policy adoption is retired: the key is refused by name when the file loads.
     let adopt = yaml("    policy_adoption:\n      adopt_source_workflow: true\n");
-    assert!(parse(adopt).unwrap_err().contains("cannot adopt steps"));
+    let path = root_for_policy_file("app-adopt");
+    std::fs::write(&path, adopt).unwrap();
+    let err = crate::config::load_policy_config(&path).unwrap_err();
+    assert!(err.contains("policy_adoption"), "{err}");
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
+fn root_for_policy_file(name: &str) -> PathBuf {
+    scratch_root(name).join("policy.yaml")
 }
 
 #[test]
 fn only_application_projects_defer_the_digest_check_to_the_engine() {
     let root = scratch_root("app-policy");
-    let (repo, oid) = init_repo(&root, "melt-app");
+    let (repo, _initial) = init_repo(&root, "melt-app");
     let mut projects = HashMap::new();
     projects.insert(
         "melt-agent-graph".to_string(),
-        app_project(&repo, &root, &[&oid]),
+        app_project(&repo, &root, &[]),
     );
     projects.insert(
         "a-gate".to_string(),

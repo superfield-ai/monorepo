@@ -1188,7 +1188,9 @@ pub struct Install {
 pub struct ProjectSpec {
     pub project_id: String,
     pub repository: PathBuf,
-    pub steps: Vec<(String, String)>,
+    /// The gate flow file the project pins, by path and digest. The file
+    /// itself is committed to the repository's trunk by the scenario.
+    pub gate_flow: forge_flowd_protocol::GateFlowPin,
     pub trusted_executor: Option<(String, String)>,
 }
 
@@ -1343,15 +1345,13 @@ impl Install {
             text.push_str("projects:\n");
             for project in projects {
                 text.push_str(&format!(
-                    "  - project_id: {id}\n    repository: {repo}\n    protected_destination: refs/heads/main\n    allowed_staging_refs: [\"refs/heads/staging/*\"]\n    gate_workflow:\n      name: gate\n      steps:\n",
+                    "  - project_id: {id}\n    repository: {repo}\n    protected_destination: refs/heads/main\n    allowed_staging_refs: [\"refs/heads/staging/*\"]\n    gate_flow:\n      name: {name}\n      path: {path}\n      digest: \"{digest}\"\n",
                     id = project.project_id,
-                    repo = project.repository.display()
+                    repo = project.repository.display(),
+                    name = project.gate_flow.name,
+                    path = project.gate_flow.path,
+                    digest = project.gate_flow.digest,
                 ));
-                for (id, command) in &project.steps {
-                    text.push_str(&format!(
-                        "        - id: {id}\n          command: {command:?}\n"
-                    ));
-                }
                 text.push_str(&format!(
                     "    execution_profile: ci-dev-noquota\n    image: {STEP_IMAGE}\n    builder_image: {STEP_IMAGE}\n    policy_version: \"1\"\n"
                 ));

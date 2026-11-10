@@ -8,8 +8,8 @@ use forge_flowd_client::{
 };
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, GateAction, ManifestDefaults, ManifestStep, OperationId,
-    ProtocolError, RegisteredProject,
+    BearerToken, Endpoint, ExecutionSpec, GateAction, ManifestDefaults, OperationId, ProtocolError,
+    RegisteredProject,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -131,6 +131,15 @@ fn scratch_root(name: &str) -> PathBuf {
     dir
 }
 
+/// The gate flow file every fixture repository commits on trunk, and the pin
+/// the registered project holds for it (`flowd-gate-steps-from-pinned-flow-file`).
+const GATE_STEPS: &[(&str, &str)] = &[("step1", "echo step1-ran"), ("step2", "echo step2-ran")];
+const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+fn gate_flow() -> (String, forge_flowd_protocol::GateFlowPin) {
+    forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, GATE_STEPS)
+}
+
 fn init_repo(root: &Path) -> (PathBuf, String) {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -138,7 +147,9 @@ fn init_repo(root: &Path) -> (PathBuf, String) {
     git(&repo, &["config", "user.email", "test@flowd"]);
     git(&repo, &["config", "user.name", "flowd test"]);
     std::fs::write(repo.join("file.txt"), "hello world\n").unwrap();
-    git(&repo, &["add", "file.txt"]);
+    std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+    std::fs::write(repo.join(GATE_FLOW_PATH), gate_flow().0).unwrap();
+    git(&repo, &["add", "file.txt", GATE_FLOW_PATH]);
     git(&repo, &["commit", "-m", "init"]);
     let oid = git(&repo, &["rev-parse", "HEAD"]);
     (repo, oid)
@@ -150,22 +161,7 @@ fn registered_project(project_id: &str, repository: &str) -> RegisteredProject {
         repository: repository.to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/heads/staging/merge".to_string()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-            name: "gate".to_string(),
-            steps: vec![
-                ManifestStep {
-                    id: "step1".to_string(),
-                    command: "echo step1-ran".to_string(),
-                    timeout_seconds: None,
-                },
-                ManifestStep {
-                    id: "step2".to_string(),
-                    command: "echo step2-ran".to_string(),
-                    timeout_seconds: None,
-                },
-            ],
-        },
-        policy_adoption: None,
+        gate_flow: gate_flow().1,
         execution_profile: "ci-unprivileged".to_string(),
         image: "ci-image:latest".to_string(),
         builder_image: "docker:27".to_string(),

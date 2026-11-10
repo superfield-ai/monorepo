@@ -731,6 +731,15 @@ pub struct ExecutionManifest {
     /// gate projects, so their manifests keep their bytes and digests.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub application: String,
+    /// Path of the gate flow file the steps were read from
+    /// ([`GateFlowPin::path`]). Empty (not serialized) for a manifest
+    /// written before the gate flow was pinned.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_path: String,
+    /// `sha256:` digest of that file's bytes, equal to the pinned
+    /// [`GateFlowPin::digest`]. Empty (not serialized) like `flow_path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_digest: String,
 }
 
 impl ExecutionManifest {
@@ -773,6 +782,8 @@ impl Default for ExecutionManifest {
             policy_revision: String::new(),
             image: String::new(),
             application: String::new(),
+            flow_path: String::new(),
+            flow_digest: String::new(),
         }
     }
 }
@@ -821,6 +832,7 @@ pub enum ManifestParseError {
 }
 
 pub mod descriptor_transport;
+pub mod gate_flow;
 pub mod job_evidence;
 pub mod policy_pin;
 pub mod receipt_canon;
@@ -829,6 +841,7 @@ pub use descriptor_transport::{
     RegistryDescribeGrant, RegistryDescribeRequest, RegistryDescribeResponse,
     REGISTRY_DESCRIBE_KIND,
 };
+pub use gate_flow::GateFlowPin;
 pub use receipts::*;
 
 /// Lifecycle of one execution attempt (§7.1: preparation, ready,
@@ -1184,13 +1197,11 @@ pub struct RegisteredProject {
     pub protected_destination: String,
     /// Staging refs the candidate may be published to before testing.
     pub allowed_staging_refs: Vec<String>,
-    /// The registered gate workflow. Without an explicit policy-adoption
-    /// rule this is the *only* source of steps and commands.
-    pub gate_workflow: RegisteredWorkflow,
-    /// Optional explicit rule permitting candidate source to contribute
-    /// workflow steps. When absent or disabled, candidate `ci.workflow`
-    /// changes cannot affect what tests run at all.
-    pub policy_adoption: Option<PolicyAdoptionRule>,
+    /// The gate flow file, pinned by path and sha256 digest. It is the only
+    /// source of steps and commands, and the registered project holds no
+    /// step list of its own. A change to the file takes effect only when an
+    /// operator pins the new digest.
+    pub gate_flow: GateFlowPin,
     pub execution_profile: String,
     /// Image steps run in. A `dockerfile:` spec is built by the confined
     /// builder during preparation.
@@ -1247,29 +1258,6 @@ pub struct ApplicationWorkflowRegistration {
     /// The only source objects (full git object ids) a caller may name for
     /// this project. A source object not listed is refused.
     pub source_oids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegisteredWorkflow {
-    pub name: String,
-    /// All registered steps are required: a passing attempt must run every
-    /// one of them in order.
-    pub steps: Vec<ManifestStep>,
-}
-
-/// The explicit policy-adoption rule (§7.1): candidate workflow changes can
-/// affect tests only through this rule, and can never remove a required
-/// check — the adopted step set must cover the registered one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyAdoptionRule {
-    /// Adopt steps from the verified source's `ci.workflow` when the
-    /// registered gate definition allows it.
-    pub adopt_source_workflow: bool,
-    /// Refuse adoption when the source's adopted steps would leave the
-    /// registered required steps uncovered.
-    pub min_required_steps: usize,
 }
 
 /// Authority-resolved location of one secret's value. Only the name travels

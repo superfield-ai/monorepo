@@ -551,10 +551,75 @@ by the execution policy in the confined preparation stage.
 A requested hash is an expected value to compare, never a fact to copy into the
 ledger. The shared workflow parser resolves `run:` steps; this does not give
 flowd prompt execution or feature scheduling. Candidate tests can change under
-the project's normal rules. The top-level gate definition comes from registered
-policy or an explicitly permitted policy-update rule, so changing a candidate's
-CI file cannot silently remove required checks. This needs no new human review
-gate for each change.
+the project's normal rules. The gate's steps come from one flow file that the
+operator pinned by path and digest (below), so changing a candidate's CI file
+cannot silently remove required checks. A change to the gate file takes effect
+only when an operator pins its new digest.
+
+**The gate flow file (`flowd-gate-steps-from-pinned-flow-file`, owner decision
+2 of 2026-11-10).** One flow file is the only list of a gate's steps. The
+registered project's `gate_flow` names it:
+
+```yaml
+projects:
+  - project_id: ctl
+    repository: /srv/git/ctl.git
+    protected_destination: refs/heads/main
+    gate_flow:
+      name: gate                           # stamped into the manifest as `workflow`
+      path: .forgectl/gate.yaml            # repository-relative
+      digest: "sha256:<64 lowercase hex>"  # sha256 of the file's bytes
+```
+
+`BeginExecution` resolves the steps like this:
+
+1. The expected trunk object is the destination tip that candidate
+   verification recorded. An attempt with no candidate binding uses the tip of
+   the project's `protected_destination`, which flowd fetches from the
+   registered repository itself. An application graph attempt (7.1.1) uses its
+   registered source object. The candidate's tree is never read.
+2. flowd reads `path` at that object, hashes the bytes, and refuses the file
+   when the sha256 is not `digest`. The refusal names both digests.
+3. The shared flow parser (`forge_flow::gate`) reads the file. Each `run:` step
+   becomes a manifest step in file order, its commands joined with ` && `, its
+   `timeout-minutes` as `timeout_seconds`. A `prompt:` or `wait:` step, an
+   `if:` condition, a `branches:`/`default:` route, or a file with no run step
+   is refused by step name.
+4. The manifest records `flow_path` and `flow_digest`. Receipt verification
+   refuses a manifest whose `flow_path` differs from the registered `path`, or
+   whose `flow_digest` differs from the registered `digest`.
+
+Refused by name, as a policy denial: no expected trunk object (the destination
+has no tip), a gate path that is absent at trunk, a digest mismatch, a file the
+parser refuses, and a prompt or wait step.
+
+This is a security boundary. A candidate never supplies its own gate file: a
+candidate that edits or drops a step is run with the pinned file's whole step
+list. When the edit merges, the next attempt measured against the new trunk is
+refused, naming the pinned digest and the file's digest, until an operator pins
+the new digest. `forgectl pin-policy` prints the `gate_flow` block, with the
+digest of the file at trunk, for the operator to review and copy.
+
+**Breaking change to every operator's policy.yaml.** `gate_workflow` (name and
+step list), `policy_adoption.adopt_source_workflow`, and `pinned_policy.steps`
+and `pinned_policy.workflow` are retired. flowd refuses a policy.yaml that
+carries any of them, naming the key, when it loads the file. What an operator
+must change:
+
+- Replace each project's `gate_workflow:` block with `gate_flow:` as above.
+  Commit the steps as a flow file in the repository on trunk. Take the
+  `digest` from `forgectl pin-policy` or from `sha256sum` of the file.
+- Delete `policy_adoption:`. A candidate's CI file never sets gate steps.
+- In a `pinned_policy:` block, delete `steps` and `workflow` and add
+  `gate_flow`. `forgectl pin-policy` prints the new block.
+- In the repository's `.forgectl.yaml`, set `ci.workflow` to the gate file's
+  path. It was an inline list of steps and is now the path. An inline list is
+  refused. A project with a v2 listener that sets only `ci.command` is refused
+  by `run-ci`, which names `ci.workflow`. `ci.command` remains for a node with
+  no v2 listener. A project sets one of the two, not both.
+- After a merged edit to the gate file, pin the new digest in policy.yaml. The
+  edit is refused until then. policy.yaml is read on every request, so no
+  restart is needed.
 
 Preserve the sequential CI semantics in
 [`workflow.rs`](../crates/ci/src/workflow.rs): one admitted **execution
@@ -663,11 +728,10 @@ projects:
   - project_id: melt-agent-graph          # the project the graph step names
     repository: /srv/git/melt.git          # the registered repository
     protected_destination: ""              # unused: an application is never a gate
-    gate_workflow:                         # the registered workflow (name, ordered steps)
+    gate_flow:                             # the pinned flow file holding the application's steps
       name: agent-graph
-      steps:
-        - id: run
-          command: "..."
+      path: .forgectl/graph.yaml
+      digest: "sha256:<64 lowercase hex>"
     execution_profile: ci-unprivileged     # the execution policy
     image: ...
     builder_image: ...
@@ -677,23 +741,26 @@ projects:
       source_oids: [<full git object id>]  # the only source objects a caller may name
 ```
 
-The registration is the project, the workflow (`gate_workflow`, whose name and
-steps are the application's), the execution policy (profile, image, limits,
+The registration is the project, the workflow (`gate_flow`, the pinned flow file
+whose steps are the application's, read at the registered source object), the
+execution policy (profile, image, limits,
 mounts, network rules, secret references, all from the same record), and the
 source objects. Rules, all enforced in `crates/flowd/src/execution_validation.rs`
 and `execution.rs`:
 
 - Load time refuses an `application:` block with no owner name, with no source
   objects, with a source object that is not a full git object id, or on an entry
-  that also has `policy_adoption`, `pinned_policy`, `trusted_executors` or an
-  `ancestry_rule`.
+  that also has `pinned_policy`, `trusted_executors` or an `ancestry_rule`. The
+  retired `policy_adoption` key is refused on any entry (7.1).
 - `BeginExecution` for such a project may carry only the project id, an
   expected digest, a profile equal to the registered one and a registered source
   object. It refuses, by field name, a workspace, a candidate binding, commands,
   environment, capabilities, secrets, cache mounts, a runtime bound and resource
   limits (`caller-asserted scope refused`). A source object not registered for the
   project is refused. An unregistered project is refused.
-- The manifest is resolved from the record. It sets `application` to the owner,
+- The manifest is resolved from the record. Its steps are the `run:` steps of
+  the `gate_flow` file read at the registered source object, with the digest
+  checked against the pin (7.1). It sets `application` to the owner,
   `gate_eligible` to `false` (such an attempt can never satisfy a protected gate,
   and gate receipt verification refuses its manifest), and keeps flowd's own
   workspace cleanup. The expected digest is compared with the resolved manifest
