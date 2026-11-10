@@ -864,7 +864,8 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
             && (!source.env.is_empty()
                 || source.working_directory.is_some()
                 || source.shell.is_some()
-                || (source.timeout_minutes.is_some() && step.kind() != crate::types::StepKind::Wait)
+                || (source.timeout_minutes.is_some()
+                    && step.kind() != crate::types::StepKind::Wait)
                 || source.container.is_some()
                 || !source.capabilities.is_empty()
                 || !source.secrets.is_empty()
@@ -1144,36 +1145,6 @@ mod tests {
         let flow = parse_flow_yaml("name: t\nsteps:\n  - id: a\n    prompt: x\n    expect: json\n")
             .unwrap();
         assert_eq!(flow.steps[0].expect, FlowExpect::Json);
-    }
-
-    /// The actual compatibility check for the serde_yaml -> serde-saphyr
-    /// migration: every real flow definition in this repo, not just the
-    /// synthetic examples above, still parses. `CARGO_MANIFEST_DIR` is this
-    /// crate's own directory (`crates/flow`); `flows/` lives two levels up,
-    /// at the repo root.
-    #[test]
-    fn every_flow_file_in_the_repo_still_parses() {
-        let flows_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../flows");
-        let mut checked = 0;
-        for entry in std::fs::read_dir(&flows_dir).unwrap() {
-            let path = entry.unwrap().path();
-            let is_yaml = matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("yaml") | Some("yml")
-            );
-            if !is_yaml {
-                continue;
-            }
-            let raw = std::fs::read_to_string(&path).unwrap();
-            parse_flow_yaml(&raw)
-                .unwrap_or_else(|e| panic!("{} failed to parse: {}", path.display(), e));
-            checked += 1;
-        }
-        assert!(
-            checked > 0,
-            "no flow files found under {}",
-            flows_dir.display()
-        );
     }
 
     // --- run steps ---

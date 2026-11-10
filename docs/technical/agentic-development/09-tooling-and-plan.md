@@ -67,7 +67,7 @@ A nested flow can choose its own registered `vendor` today. Using a different ve
 
 The existing feature interpolation includes CI status, failure text, and blockers. It does not provide arbitrary `{{steps.<id>.output}}` interpolation in worker prompts. Named flow outputs and nested-flow result insertion provide narrower existing mechanisms; add a general binding only if those mechanisms do not meet the actual handoff need.
 
-These claims are grounded in [FlowStep and Flow](../../../ctl/crates/flow-model/src/types.rs), [the YAML parser](../../../ctl/crates/flow/src/parse.rs), [feature interpolation](../../../ctl/workctl/src/governance.rs), and [nested flow execution](../../../ctl/docs/architecture.md#nested-flow-execution). The current [development flow](../../../ci/workctl-flows/develop-feature.yaml) uses only a small part of that surface.
+These claims are grounded in [FlowStep and Flow](../../../crates/flow-model/src/types.rs), [the YAML parser](../../../crates/flow/src/parse.rs), [feature interpolation](../../../ctl/workctl/src/governance.rs), and [nested flow execution](../../../ctl/docs/architecture.md#nested-flow-execution). The current [development flow](../../../ci/workctl-flows/develop-feature.yaml) uses only a small part of that surface.
 
 ### What YAML cannot supply
 

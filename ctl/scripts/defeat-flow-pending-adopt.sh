@@ -7,7 +7,7 @@
 set -u
 cd "$(git rev-parse --show-toplevel)/ctl"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-FILE=crates/flow/src/driver.rs
+FILE=../crates/flow/src/driver.rs
 BACKUP="$FILE.defeat-bak"
 restore() {
   if [ -f "$BACKUP" ]; then

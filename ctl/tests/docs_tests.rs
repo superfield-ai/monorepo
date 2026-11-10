@@ -18,6 +18,8 @@ mod ci_isolation_backends_doc;
 mod consumer_first_gate;
 #[path = "control_flow_docs_match_code.rs"]
 mod control_flow_docs_match_code;
+#[path = "flow_crates_decision.rs"]
+mod flow_crates_decision;
 #[path = "flowd_v2_conformance.rs"]
 mod flowd_v2_conformance;
 #[path = "group_path_ownership.rs"]

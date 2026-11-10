@@ -257,7 +257,7 @@ fn a_real_github_workflow_and_the_repositorys_flows_convert_through_the_binary()
     // The workflow is a fixture, not a live workflow: the repository's former
     // .github/workflows/ci.yml, kept unchanged after `ctl-remove-gh-actions`.
     let (wf_dir, flow_dir) = (
-        repo.join("crates/flow/src/convert_fixtures/ok"),
+        repo.join("../crates/flow/src/convert_fixtures/ok"),
         repo.join("flows"),
     );
     let (wf_before, flow_before) = (snapshot(&wf_dir), snapshot(&flow_dir));
@@ -267,7 +267,7 @@ fn a_real_github_workflow_and_the_repositorys_flows_convert_through_the_binary()
     // the parser by `workctl/tests/development_flow.rs` instead, which
     // registers it through the real binary.
     for rel in [
-        "crates/flow/src/convert_fixtures/ok/github_actions_ci.yml",
+        "../crates/flow/src/convert_fixtures/ok/github_actions_ci.yml",
         "flows/meta-improve.yaml",
     ] {
         let f = repo.join(rel);

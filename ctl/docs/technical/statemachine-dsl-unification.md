@@ -79,7 +79,7 @@ Three implementations of one idea, two of them unused or stale:
 | Where | What | Status |
 |---|---|---|
 | `forge_core::Database::flow_*` + `workctl/src/flow_engine.rs` | the production path: persisted `FlowExecution`, `flow_start`/`flow_advance`, nested `@skill:` runs, budget, spin-check, versioning, feedback, `--apply-to` | live |
-| `crates/flow` (`FlowExecutor`, `parse_flow_yaml`, `conditions.rs`) | the parser is used; `FlowExecutor` was deleted. The second condition evaluator is gone — `conditions.rs` re-exports `forge-core`'s | half-consolidated |
+| `../crates/flow` (shared `crates/` directory since 10 November 2026; `FlowExecutor`, `parse_flow_yaml`, `conditions.rs`) | the parser is used; `FlowExecutor` was deleted. The second condition evaluator is gone — `conditions.rs` re-exports `forge-flow-model`'s | half-consolidated |
 | `forge-ci` + `ci_command` string | CI is one shell string, run on the branch, exit code → green | live, but not a state machine at all |
 
 The condition language *was* implemented twice, and both copies shared the same

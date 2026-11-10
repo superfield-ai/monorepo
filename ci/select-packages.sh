@@ -22,9 +22,10 @@
 
 # The packages a CI run tests. With an argument, only the packages whose top
 # directory is that one: `list_ci_packages ctl` is the `ctl` lane's set
-# (`ctl-import-ci-lane`). ctl's 26 packages are in the unfiltered set too, so a
+# (`ctl-import-ci-lane`). ctl's 24 packages are in the unfiltered set too, so a
 # diff that touches ctl/** and anything else matches no profile, runs `ci`, and
-# still runs ctl's tests.
+# still runs ctl's tests. `forge-flow` and `forge-flow-model` live in the shared `crates/` directory
+# (`flow-crates-move-to-shared-crates`), so the unfiltered set holds them and the `ctl` lane does not.
 list_ci_packages() {
   cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
@@ -47,6 +48,10 @@ for p in meta["packages"]:
     elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):
         print(p["name"])
     elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):
+        print(p["name"])
+    elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):
+        print(p["name"])
+    elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):
         print(p["name"])
 ' "$@"
 }

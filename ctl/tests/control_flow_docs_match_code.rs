@@ -36,8 +36,14 @@ fn read(path: &Path) -> String {
 
 // ---------------------------------------------------------------- manifests
 
+/// The shared crates under the repository's `crates/` directory that ctl links and its
+/// architecture table lists (`flow-crates-move-to-shared-crates`). They are not ctl packages,
+/// but the table still holds one row for each, so a ctl crate's edge to them reads there.
+const SHARED_CRATES: [&str; 2] = ["crates/flow", "crates/flow-model"];
+
 /// The quoted entries of the root `Cargo.toml`'s `[workspace] members` list
-/// that are ctl packages (`ctl` itself or a path under `ctl/`).
+/// that the table covers: ctl packages (`ctl` itself or a path under `ctl/`) and
+/// [`SHARED_CRATES`].
 fn ctl_member_dirs(root_manifest: &str) -> Vec<String> {
     let from = root_manifest
         .find("members = [")
@@ -48,7 +54,7 @@ fn ctl_member_dirs(root_manifest: &str) -> Vec<String> {
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter_map(|l| l.strip_prefix('"'))
         .filter_map(|l| l.split('"').next())
-        .filter(|m| *m == "ctl" || m.starts_with("ctl/"))
+        .filter(|m| *m == "ctl" || m.starts_with("ctl/") || SHARED_CRATES.contains(m))
         .map(str::to_string)
         .collect()
 }
@@ -126,7 +132,7 @@ fn package_and_path_deps(manifest: &str, where_: &str) -> (String, BTreeSet<Stri
     )
 }
 
-/// Every ctl workspace package mapped to its workspace-internal
+/// Every ctl workspace package, and each shared crate it links, mapped to its workspace-internal
 /// `[dependencies]` edges.
 fn workspace_manifest_edges() -> BTreeMap<String, BTreeSet<String>> {
     let root = workspace_root();

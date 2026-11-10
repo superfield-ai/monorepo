@@ -55,9 +55,15 @@ mod tests {
 
     #[test]
     fn refuses_an_empty_name_no_paths_a_blank_path_and_a_duplicate_name() {
-        assert!(validate_mounts(&[mount("", &["/x"])]).unwrap_err().contains("name"));
-        assert!(validate_mounts(&[mount("cargo", &[])]).unwrap_err().contains("paths"));
-        assert!(validate_mounts(&[mount("cargo", &["  "])]).unwrap_err().contains("empty path"));
+        assert!(validate_mounts(&[mount("", &["/x"])])
+            .unwrap_err()
+            .contains("name"));
+        assert!(validate_mounts(&[mount("cargo", &[])])
+            .unwrap_err()
+            .contains("paths"));
+        assert!(validate_mounts(&[mount("cargo", &["  "])])
+            .unwrap_err()
+            .contains("empty path"));
         let dup = validate_mounts(&[mount("cargo", &["/x"]), mount("cargo", &["/y"])]).unwrap_err();
         assert!(dup.contains("cargo"), "{dup}");
         assert!(validate_mounts(&[mount("cargo", &["/x"])]).is_ok());
