@@ -34,10 +34,12 @@
 //! filesystem, and on nothing above it.
 
 pub mod journal;
+pub mod port;
 pub mod snapshot;
 
 use crate::schema::{validate_identifier, Digest, Identifier, NamespaceId, SchemaError};
 pub use journal::{CommitRecord, HeadTransition, IdempotencyKey, ObjectRef, OutboxIntent};
+pub use port::ContextStore;
 use serde_json::Value;
 pub use snapshot::{IdempotencyEntry, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -464,6 +466,26 @@ pub struct StoreSnapshot {
 }
 
 impl StoreSnapshot {
+    /// A snapshot a backend other than the file store builds: the namespace,
+    /// the commit position it was taken at, the visible heads and the digest
+    /// of every retained object (by `<kind>/<id>/revisions/<revision>.jsonl`).
+    /// It records no purge markers.
+    pub fn new(
+        namespace: impl Into<String>,
+        current_at: u64,
+        heads: BTreeMap<String, String>,
+        retained: BTreeMap<String, String>,
+    ) -> Self {
+        StoreSnapshot {
+            namespace: namespace.into(),
+            current_at,
+            heads,
+            retained,
+            purged: BTreeSet::new(),
+            salt: Vec::new(),
+        }
+    }
+
     pub fn head(&self, key: &str) -> Option<&str> {
         self.heads.get(key).map(String::as_str)
     }

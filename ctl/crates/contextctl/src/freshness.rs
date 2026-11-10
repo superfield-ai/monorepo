@@ -35,7 +35,7 @@
 //! only after regeneration, and a running refresh never upgrades it.
 
 use crate::sha256_hex;
-use crate::store::{NamespaceStore, ObjectPath, StoreSnapshot};
+use crate::store::{ContextStore, NamespaceStore, ObjectPath, StoreSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,8 +85,8 @@ pub struct ReadSnapshot {
 /// Pin a snapshot for a read. `acknowledged` is the greatest commit position
 /// the caller was told was durable (its `S`); the snapshot is taken at
 /// `R >= S`, or the read is refused.
-pub fn pin(
-    store: &NamespaceStore,
+pub fn pin<S: ContextStore + ?Sized>(
+    store: &S,
     acknowledged: Option<u64>,
 ) -> Result<ReadSnapshot, FreshnessError> {
     let snapshot = store.snapshot();
@@ -668,8 +668,8 @@ impl Default for DeliverOptions {
 /// Revalidate an asynchronous candidate at final delivery: a fresh snapshot at
 /// `R >= S`, every section's certificate checked against it, and a report that
 /// keeps freshness, coverage and operation status apart.
-pub fn deliver(
-    store: &NamespaceStore,
+pub fn deliver<S: ContextStore + ?Sized>(
+    store: &S,
     candidate: &DocumentCandidate,
     options: &DeliverOptions,
 ) -> Result<DeliveryReport, FreshnessError> {
