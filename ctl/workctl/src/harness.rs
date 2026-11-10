@@ -32,6 +32,7 @@ mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
 mod tool_step;
+mod flow_run_once;
 mod stacking;
 mod trunk_merge;
 use trunk_merge::{find_worktree, merge_trunk_before_sync, TrunkConflicts};
@@ -1579,6 +1580,26 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 context: context_store.map(|store_dir| ContextSettings { store_dir, session_logs: context_log }),
                 allow_unconfined: no_sandbox,
                 ..AutoOptions::new(&vendor)
+            },
+        ),
+
+        FlowCommands::Run {
+            file,
+            once: _,
+            log,
+            vendor,
+            timeout,
+            verbose,
+            no_sandbox,
+        } => flow_run_once::run_once(
+            db,
+            &flow_run_once::OnceArgs {
+                file,
+                log,
+                vendor,
+                timeout,
+                verbose,
+                allow_unconfined: no_sandbox,
             },
         ),
 

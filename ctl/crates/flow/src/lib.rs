@@ -18,6 +18,7 @@ pub mod types;
 // own `crate::expr` / `crate::versioned` paths resolving.
 pub use forge_flow_model::expr;
 pub use forge_flow_model::json_reply;
+pub use forge_flow_model::{event_log, reduce, spend};
 pub(crate) use forge_flow_model::versioned;
 
 pub use driver::{Driver, DriverError, Ended, RunReport, Start};

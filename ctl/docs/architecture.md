@@ -789,6 +789,7 @@ A skill is just a flow, referenced by convention — see [Skills are flows](#ski
 | `workctl flow start <id> [--vendor <v>] [start flags]` | yes | Start or resume a flow execution, prints first prompt |
 | `workctl flow advance <id> --response <resp> [--vendor <v>]` | yes | Feed agent response, evaluate conditions, route to next step |
 | `workctl flow auto <id> --vendor <v> [start flags]` | yes | Run a flow end to end automatically — see [Running a flow autonomously](#running-a-flow-autonomously) |
+| `workctl flow run <file> --once --log <path> --vendor <v>` | no | Run one flow file on the driver against an event log, with no registered flow and no plan store write — see [Running one flow file](#running-one-flow-file-flow-run---once) |
 | `workctl flow feedback <execution-id> --outcome ok\|bad [--note] [--by]` | yes | Record a human verdict on whether an execution succeeded — see [Human feedback](#human-feedback) |
 | `workctl flow versions <id>` | no | List a flow's versions (status, origin, note) — see [Versioning](#versioning) |
 | `workctl flow approve <id> --version <n>` | yes | Promote a pending draft version to live |
@@ -797,6 +798,25 @@ A skill is just a flow, referenced by convention — see [Skills are flows](#ski
 **Why `flow prompt`/`start`/`advance` only resolve `@skill:` references when `--vendor` is given.** Resolving a reference now means *running* the referenced flow to completion (see [Nested flow execution](#nested-flow-execution) below), not splicing in static text — that spends real time and, potentially, real money. These manual, single-step commands leave references as literal, unresolved `@skill:<id>` tokens unless a vendor is explicitly supplied to actually run them.
 
 "start flags" are the governance/rewrite flags shared by `flow start` and `flow auto` — `--budget-tokens`/`--budget-usd`, `--spin-check-vendor`/`--spin-check-every`, `--apply-to`/`--apply-var`/`--draft` — covered in [Governance](#governance) and [Agent-driven rewriting](#agent-driven-rewriting---apply-to).
+
+### Running one flow file: `flow run --once`
+
+`workctl flow run <file> --once --log <path> --vendor <id>` parses one flow file and runs it on `forge-flow`'s driver. The driver takes three ports and no `forge_core::Database`: a `PromptPort` (here the vendor CLI), a `RunPort` (here the `run:` executor) and a `LogStore` (here `forge_flow::FileLog`, the `events.jsonl` file). All transition logic is `forge-flow-model`'s `reduce`. The command registers no flow, starts no execution in the plan store and saves nothing to it. The plan store is read for the registered vendor only. `--log` is required, so the command writes no file the caller did not name.
+
+Running the same command again with the same `--log` resumes. The driver replays the log, a finished step is not run again, and a step that was issued with no reply is issued again under the attempt key the log recorded. Exit codes: 0 when the flow ended well, 1 when its last step failed or the log could not be written, 6 when the run was refused. Refused before any step starts, by step name: a `wait:` step (a one-file run has no feature to watch), an `@skill:` reference (there is no flow registry), and a log that began from a different flow file (its execution id carries the digest of the file).
+
+A port reply is `Finished`, `Refused`, `Failed` or `Pending`. `Refused` ends the run and is never retried. `Pending` ends the run with an error that names the step, because waiting on a handle is a later step of the control flow design. A `Failed` step is retried only when its strategy is `retry`, which is set from Rust and not from the flow file.
+
+**Which ports honour the attempt key.** After a crash between a port's effect and the log append, the driver reissues the step under the same key. A port honours the key when it recognises work it already did under that key and adopts it.
+
+| Port | Honours the key | Why |
+|---|---|---|
+| `FileLog` | yes | An append of a record whose `seq` is already in the file adds nothing. A different record under that `seq` is refused. |
+| A port with a reply journal keyed by the attempt key | yes | It answers a seen key from the journal. The driver tests use one. |
+| The vendor CLI prompt port | no | A vendor process has no idempotency key. If the command dies while the vendor runs, the step runs again. |
+| The `run:` executor port, in `flow run --once` | no | The executor's exactly-once record is a sidecar of the plan store, and this command writes nothing there. If the command dies after the commands ran and before the append, they run again. |
+
+A port that cannot honour the key must say so in its own documentation and must never claim an adoption it cannot prove. Everything the log already holds is never run again.
 
 ### Flow YAML schema
 
