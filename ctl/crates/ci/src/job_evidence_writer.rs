@@ -14,8 +14,8 @@ use crate::job_evidence_producer::{job_evidence_for_run, FinishedRun};
 use forge_core::plan::results::{
     write_step_result, ResultKey, StepResultFile, RESULT_FORMAT_VERSION,
 };
-use forge_core::StepConclusion;
 use forge_core::receipt_key::ReceiptKey;
+use forge_core::StepConclusion;
 use std::path::Path;
 
 /// The step name the gate looks for.

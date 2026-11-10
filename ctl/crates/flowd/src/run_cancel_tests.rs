@@ -128,5 +128,8 @@ fn the_stderr_markers_are_the_protocol_crates_constants() {
         crate::output::OUTPUT_LIMIT_EXCEEDED,
         forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED
     );
-    assert_eq!(crate::output::OUTPUT_LIMIT_EXCEEDED, "OUTPUT_LIMIT_EXCEEDED");
+    assert_eq!(
+        crate::output::OUTPUT_LIMIT_EXCEEDED,
+        "OUTPUT_LIMIT_EXCEEDED"
+    );
 }

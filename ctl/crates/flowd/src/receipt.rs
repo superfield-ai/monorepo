@@ -30,8 +30,8 @@
 //! library has been independently qualified by this repository.
 
 use forge_flowd_protocol::{
-    AttemptStepStatus, ExecutionReceipt, InstallProfile,
-    ReceiptVerificationError, RegisteredProject,
+    AttemptStepStatus, ExecutionReceipt, InstallProfile, ReceiptVerificationError,
+    RegisteredProject,
 };
 use ring::signature::{UnparsedPublicKey, ED25519};
 use std::path::Path;

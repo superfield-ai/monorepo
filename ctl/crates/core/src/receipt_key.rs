@@ -512,9 +512,17 @@ mod tests {
         std::fs::write(&hex, hex_encode(&SEED)).unwrap();
         let junk = dir.path().join("junk");
         std::fs::write(&junk, b"nope").unwrap();
-        let want = ReceiptKey::from_seed(&SEED, "k", "n").unwrap().public_key_hex();
-        assert_eq!(ReceiptKey::load(&raw, "k", "n").unwrap().public_key_hex(), want);
-        assert_eq!(ReceiptKey::load(&hex, "k", "n").unwrap().public_key_hex(), want);
+        let want = ReceiptKey::from_seed(&SEED, "k", "n")
+            .unwrap()
+            .public_key_hex();
+        assert_eq!(
+            ReceiptKey::load(&raw, "k", "n").unwrap().public_key_hex(),
+            want
+        );
+        assert_eq!(
+            ReceiptKey::load(&hex, "k", "n").unwrap().public_key_hex(),
+            want
+        );
         assert!(ReceiptKey::load(&junk, "k", "n").is_err());
         assert!(ReceiptKey::load(&dir.path().join("absent"), "k", "n").is_err());
     }
