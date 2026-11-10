@@ -279,7 +279,7 @@ impl<'a> Driver<'a> {
             .is_some_and(|s| s.kind() == StepKind::Prompt)
     }
 
-/// Reduce `event`, then make the records it produced durable.
+    /// Reduce `event`, then make the records it produced durable.
     fn append(&mut self, event: Event) -> Result<(), DriverError> {
         let before = self.records.len();
         let state = std::mem::replace(&mut self.state, ExecState::new());
