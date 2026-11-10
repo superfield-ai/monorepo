@@ -25,7 +25,7 @@
 
 use crate::schema::{validate_identifier, ProjectionLifecycle, SectionKind};
 use crate::sha256_hex;
-use crate::store::{CommitRequest, NamespaceStore, ObjectPath, StoreError};
+use crate::store::{CommitRequest, ContextStore, ObjectPath, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -758,8 +758,8 @@ pub fn refresh_maintained(state: &ProjectionState) -> Result<ProjectionState, Li
 
 /// Retain a pinned projection in the namespace store as its next revision.
 /// `expected_head` is the revision the caller last saw (`None`: none yet).
-pub fn retain_pinned(
-    store: &NamespaceStore,
+pub fn retain_pinned<S: ContextStore + ?Sized>(
+    store: &S,
     state: &ProjectionState,
     expected_head: Option<&str>,
     principal: &str,
@@ -777,13 +777,9 @@ pub fn retain_pinned(
         &state.projection.revision,
     )?;
     let key = path.head_key();
-    let mut tx = store.begin()?;
-    if let Err(e) = store.stage_object(&mut tx, path, &body) {
-        store.abort(tx);
-        return Err(e.into());
-    }
-    let ack = store.commit(
-        tx,
+    let ack = store.commit_object(
+        path,
+        &body,
         CommitRequest {
             principal: principal.to_string(),
             request_digest: sha256_hex(&body),
@@ -800,8 +796,8 @@ pub fn retain_pinned(
 }
 
 /// The retained pinned projection with id `id`, at its current head.
-pub fn load_pinned(
-    store: &NamespaceStore,
+pub fn load_pinned<S: ContextStore + ?Sized>(
+    store: &S,
     id: &str,
 ) -> Result<Option<ProjectionState>, LifecycleError> {
     let Some(revision) = store.head(&format!("projections/{id}")) else {

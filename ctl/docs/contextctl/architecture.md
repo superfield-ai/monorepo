@@ -781,7 +781,15 @@ maintenance cost, counting abstentions, escalations and unresolved cases.
 
 An authoritative backend implements atomic expected-head commit, snapshot reads,
 idempotency lookup, exact selector/dependency evaluation, ordered change cursors,
-retention/purge and export/restore. JSONL is the baseline implementation. A relational
+retention/purge and export/restore. JSONL is the baseline implementation. The
+library names the part of that contract it consumes as the `ContextStore` trait
+(`crates/contextctl/src/store/port.rs`): snapshot, head and object reads, and an
+atomic expected-head, idempotent object commit. `NamespaceStore` implements it,
+and `freshness::pin`, `template::retain_pinned` and `template::load_pinned` take
+it, so a maintained projection can be pinned, retained and refreshed against any
+backend that passes `tests/store_port.rs`. Retrieval, compaction, continuation,
+change feeds, channels and purge still take `NamespaceStore` until a product needs
+them ported. Adding the seam adopts no alternative authority. A relational
 or graph database can replace it only after passing the same contract; one namespace
 has one configured authority at a time. Migration stops source writes, drains or
 pins operations, exports a consistent snapshot, validates identities/digests/heads,

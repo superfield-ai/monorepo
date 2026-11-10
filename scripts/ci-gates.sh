@@ -284,6 +284,10 @@ check bash scripts/check-melt-review-disposition.sh
 check bash tests/melt-review-disposition-selftest.sh
 check bash scripts/check-fastenv-design.sh
 check bash tests/fastenv-design-selftest.sh
+# The control flow design is on main, marked built, and keeps its table, decisions and links
+# (control-flow-design-doc-merge).
+check bash scripts/check-control-flow-design.sh
+check bash tests/control-flow-design-selftest.sh
 check bash scripts/check-runtime-contract.sh
 check bash tests/runtime-contract-selftest.sh
 # Every repository path Sharp's docs cite exists or is labelled not built, and
