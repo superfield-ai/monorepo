@@ -305,6 +305,25 @@ fn flow_show_prints_flowds_real_granted_and_refused_verdicts_and_spawns_nothing(
     );
 }
 
+/// `ctl-refuse-unconfined-run-step`: a `run:` step with no `container:` is
+/// reported as refused. The refusal is local, so no flowd is needed and the
+/// run step with a container is not reported at all.
+#[test]
+fn flow_show_prints_a_refusal_for_a_run_step_with_no_container() {
+    let fx = Fixture::new("unconfined-refused");
+    fx.register_flow(
+        "bare-demo",
+        "name: bare-demo\nsteps:\n  - id: bare\n    run: echo hi\n    default: boxed\n  - id: boxed\n    run: echo hi\n    container: alpine:3\n",
+    );
+    let xdg = unreachable_xdg_config_home(&fx.root);
+    let out = fx.flow_show("bare-demo", &xdg);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = stdout_of(&out);
+    assert!(stdout.contains("bare [refused]"), "expected the refusal line:\n{stdout}");
+    assert!(stdout.contains("container:"), "{stdout}");
+    assert!(!stdout.contains("boxed [refused]"), "a step with a container is not refused:\n{stdout}");
+}
+
 #[test]
 fn flow_show_with_flowd_unreachable_prints_unavailable_and_exits_0() {
     let fx = Fixture::new("flowd-stopped");

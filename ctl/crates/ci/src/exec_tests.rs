@@ -84,7 +84,7 @@ use forge_core::FlowExpect;
         step.env.insert("MARK".to_string(), "present".to_string());
         step.working_directory = Some("child".to_string());
         step.shell = Some("bash".to_string());
-        let output = RunExecutor.run_full(&step, Some(&root), None);
+        let output = run_on_host(&step, Some(&root));
         assert!(output.success, "{}", output.stderr);
         assert_eq!(output.stdout, "present:bash");
         assert!(command_for_step(
@@ -191,6 +191,166 @@ use forge_core::FlowExpect;
         assert!(output.stderr.contains("container"), "{}", output.stderr);
     }
 
+    /// The host-exec permit, for the tests that exercise the low-level host
+    /// path on purpose. Every other test in this file runs the step through a
+    /// refusal or a container.
+    fn host_permit() -> RunLedgerContext<'static> {
+        RunLedgerContext {
+            allow_unconfined: true,
+            ..RunLedgerContext::default()
+        }
+    }
+
+    /// A bare step run on the host under the permit, for tests of the host
+    /// primitive and not of the refusal.
+    fn run_on_host(step: &FlowStep, dir: Option<&Path>) -> RunOutput {
+        RunExecutor.run_full_env_with_grants(
+            step,
+            dir,
+            None,
+            &[],
+            Path::new(""),
+            None,
+            &host_permit(),
+        )
+    }
+
+    /// `ctl-refuse-unconfined-run-step`: a run step with no container and no
+    /// permit is refused by name, and the command it would have run never
+    /// runs. The marker file is what the step would have written.
+    #[test]
+    fn an_unconfined_run_step_is_refused_and_runs_nothing() {
+        let root = scratch("unconfined-refused");
+        let marker = root.join("MARKER");
+        let step = run_step("bare", &[&format!("touch '{}'", marker.display())]);
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            Some(&root),
+            None,
+            &[],
+            Path::new("/nonexistent/unused-for-this-refusal/flowd.sock"),
+            None,
+            &RunLedgerContext::default(),
+        );
+        let wrote = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!output.success);
+        assert!(output.exit_code.is_none(), "nothing was ever spawned");
+        assert!(output.stderr.contains("'bare'"), "{}", output.stderr);
+        assert!(output.stderr.contains("container:"), "{}", output.stderr);
+        assert!(is_unconfined_refusal(&output.stderr), "{}", output.stderr);
+        assert!(!wrote, "the refused step ran on the host");
+    }
+
+    /// The same refusal through the `StepExecutor` seam that workctl and
+    /// forgectl call, with no permit on the request.
+    #[test]
+    fn an_unconfined_run_step_through_the_executor_seam_is_refused() {
+        let root = scratch("unconfined-seam");
+        let marker = root.join("MARKER");
+        let step = run_step("seam", &[&format!("touch '{}'", marker.display())]);
+        let outcome = RunExecutor
+            .execute(&StepRequest::new(&step).in_dir(Some(&root)))
+            .unwrap();
+        let wrote = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(outcome.conclusion, StepConclusion::Failure);
+        assert!(!wrote, "the refused step ran on the host");
+    }
+
+    /// The refusal is local: it opens no socket. The flowd socket path does
+    /// not exist, and the text is the unconfined refusal, not the unreachable
+    /// socket message a confined step would get.
+    #[test]
+    fn the_unconfined_refusal_opens_no_socket() {
+        let step = run_step("nosock", &["true"]);
+        let socket = crate::test_flowd::unreachable_socket();
+        assert!(!socket.exists());
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            None,
+            None,
+            &[],
+            &socket,
+            None,
+            &RunLedgerContext::default(),
+        );
+        assert!(!output.success);
+        assert!(is_unconfined_refusal(&output.stderr), "{}", output.stderr);
+        assert!(
+            !output.stderr.contains(&socket.display().to_string()),
+            "a socket error, not the refusal: {}",
+            output.stderr
+        );
+        assert!(!output.stderr.contains("status flowd"), "{}", output.stderr);
+    }
+
+    /// With the permit set the same step runs on the host and writes its marker.
+    #[test]
+    fn an_unconfined_run_step_runs_on_the_host_with_the_permit() {
+        let root = scratch("unconfined-permit");
+        let marker = root.join("MARKER");
+        let step = run_step("bare", &[&format!("touch '{}'", marker.display())]);
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            Some(&root),
+            None,
+            &[],
+            Path::new("/nonexistent/unused-unconfined/flowd.sock"),
+            None,
+            &host_permit(),
+        );
+        let wrote = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(output.success, "{}", output.stderr);
+        assert!(wrote, "the permitted step did not run");
+    }
+
+    /// The permit on a `StepRequest` reaches the executor.
+    #[test]
+    fn the_request_permit_lets_the_executor_seam_run_a_bare_step() {
+        let root = scratch("unconfined-seam-permit");
+        let marker = root.join("MARKER");
+        let step = run_step("seam", &[&format!("touch '{}'", marker.display())]);
+        let outcome = RunExecutor
+            .execute(
+                &StepRequest::new(&step)
+                    .in_dir(Some(&root))
+                    .allow_unconfined(true),
+            )
+            .unwrap();
+        let wrote = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(outcome.conclusion, StepConclusion::Success);
+        assert!(wrote);
+    }
+
+    /// `flow show --dry-run` reports the refusal for a run step with no
+    /// container, and nothing for a step that has one.
+    #[test]
+    fn the_dry_run_refuses_a_run_step_with_no_container() {
+        let bare = run_step("bare", &["true"]);
+        let socket = Path::new("/nonexistent/unused-for-this-refusal/flowd.sock");
+        match RunExecutor.dry_run_step(&bare, None, socket, "") {
+            DryRunVerdict::Refused { reason, .. } => {
+                assert!(is_unconfined_refusal(&reason), "{reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let lines = describe_lines("bare", &RunExecutor.dry_run_step(&bare, None, socket, ""));
+        assert!(lines[0].contains("[refused]"), "{lines:?}");
+        let mut boxed = run_step("boxed", &["true"]);
+        boxed.container = Some("alpine:3".to_string());
+        assert!(matches!(
+            RunExecutor.dry_run_step(&boxed, None, socket, ""),
+            DryRunVerdict::Unconfined
+        ));
+        assert!(matches!(
+            RunExecutor.dry_run_step(&prompt_step("ask"), None, socket, ""),
+            DryRunVerdict::Unconfined
+        ));
+    }
+
     /// A step with no `capabilities:` at all is completely unaffected by this
     /// feature — the exact backward-compatibility guarantee the acceptance
     /// criteria ask for, checked at the level every existing caller actually
@@ -206,7 +366,7 @@ use forge_core::FlowExpect;
             &[],
             Path::new("/nonexistent/unused-unconfined/flowd.sock"),
             None,
-            &RunLedgerContext::default(),
+            &host_permit(),
         );
         assert!(output.success, "{}", output.stderr);
     }
@@ -227,7 +387,7 @@ use forge_core::FlowExpect;
         assert_eq!(flow.steps.len(), 1);
         assert!(flow.steps[0].run[0].contains("\"${FORGE_EXPR_0}\""));
         let step: FlowStep = flow.steps[0].clone();
-        let output = RunExecutor.run_full(&step, Some(&root), None);
+        let output = run_on_host(&step, Some(&root));
         let marker_exists = marker.exists();
         let _ = std::fs::remove_dir_all(&root);
         assert!(output.success, "{}", output.stderr);
@@ -690,7 +850,7 @@ use forge_core::FlowExpect;
     #[test]
     fn forgectl_runs_a_run_step_and_refuses_a_prompt_step() {
         let outcome = RunExecutor
-            .execute(&StepRequest::new(&run_step("gates", &["true"])))
+            .execute(&StepRequest::new(&run_step("gates", &["true"])).allow_unconfined(true))
             .expect("a run step is forgectl's kind");
         assert_eq!(outcome.conclusion, StepConclusion::Success);
 
@@ -1551,7 +1711,7 @@ use forge_core::FlowExpect;
             &[],
             Path::new("/nonexistent/unused-unconfined/flowd.sock"),
             None,
-            &RunLedgerContext::default(),
+            &host_permit(),
         );
         assert!(
             output.success,

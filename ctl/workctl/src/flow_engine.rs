@@ -84,6 +84,9 @@ pub struct RunConfig {
     /// Set only by `flow auto --context-store`: each prompt step is pinned to
     /// its context before the agent runs and captured after it. `None` is off.
     pub context: Option<ContextSettings>,
+    /// The unconfined permit for `run:` steps with no container. Set only by
+    /// the hidden `--debug-no-sandbox` of `work`, `loop`, and `flow auto`.
+    pub allow_unconfined: bool,
 }
 
 /* Historical local helpers retained below only as migration notes. The
@@ -195,6 +198,7 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
                 verbose: self.cfg.verbose,
                 poll: crate::tool_step::WAIT_POLL,
                 stop: &|| forge_agent::current_runtime_cancel().is_some_and(|c| c.is_requested()),
+                allow_unconfined: self.cfg.allow_unconfined,
             };
             let reply = crate::tool_step::execute(db, db_path, step, &ctx).map_err(RunError::Other)?;
             return Ok(forge_flow::StepReply {

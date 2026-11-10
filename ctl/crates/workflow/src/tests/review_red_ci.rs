@@ -40,9 +40,21 @@
     #[test]
     fn a_missing_sandbox_image_is_recorded_as_interrupted_naming_the_tag() {
         let tag = "forge-sandbox/bf66aca867ef997a:latest";
-        let one = forge_ci::run_ci_script(
+        // A stand-in for the container engine's output, so it runs on the host
+        // under the unconfined permit (`ctl-refuse-unconfined-run-step`).
+        let one = forge_ci::run_ci_script_in_with_grants_env(
             &format!("echo 'docker: Error response from daemon: No such image: {tag}' >&2; exit 125"),
             None,
+            None,
+            &[],
+            std::path::Path::new(""),
+            Some(&forge_ci::exec::RunLedgerContext {
+                allow_unconfined: true,
+                ..Default::default()
+            }),
+            &[],
+            None,
+            &[],
         );
         let mut ci = forge_ci::CiResult {
             green: true,

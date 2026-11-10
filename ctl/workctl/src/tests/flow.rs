@@ -202,6 +202,7 @@ steps:
         let cfg = RunConfig {
             max_steps: 10,
             cwd: Some(work.clone()),
+            allow_unconfined: true,
             ..RunConfig::default()
         };
 
@@ -785,6 +786,7 @@ steps:
             cwd: None,
             target: None,
             context: None,
+            allow_unconfined: false,
         }
     }
 
@@ -1034,7 +1036,7 @@ steps:
             ..Default::default()
         }).unwrap();
         flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &RunConfig {
-            max_steps: 10, cwd: Some(work), ..RunConfig::default()
+            max_steps: 10, cwd: Some(work), allow_unconfined: true, ..RunConfig::default()
         }).unwrap();
         let exec = &db.flow_executions[&exec_id];
         assert!(exec.state.done);
