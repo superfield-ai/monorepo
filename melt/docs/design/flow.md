@@ -40,12 +40,16 @@ A park does not use up the task's failure budget (`scheduler.md`, "Parked tasks"
 
 ## Model calls
 
-The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call` or `StepRequest::Batch` with the `InferenceRequest`. A flow file carries no model detail.
+The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call`, `StepRequest::Batch` or `StepRequest::Items` with the `InferenceRequest`. A flow file carries no model detail.
 
 * A call answers `Finished`, `Refused`, or `Failed` in the task. A completion with `StopReason::Refused` is `Refused`: a conclusion, never retried. Spend is the usage tokens and the settled cost, and the driver's budget check reads it.
-* A batch is a one-item batch. The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
+* A `Batch` is a one-item batch. An `Items` step is a batch of many items keyed by custom id (see "Many items" below). The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
 * On the wake the driver reissues the step under its original attempt key with the logged handle. The port adopts the batch (`adopt_batch`), polls it, and answers `Pending` again with the same handle if it has not ended. When it has ended the port fetches the results and answers `Finished`, `Refused`, or `Failed`. It never submits a second batch for a step whose handle is on the log. A process keeps the handle it already holds, so a wake in the same process takes no new reservation.
 * A request error that a retry cannot fix fails the step. A cap refusal, rate limit, 5xx, timeout, or transport failure aborts the step: nothing is recorded and the task retries.
+
+## Many items
+
+`StepRequest::Items(vec![(custom_id, request), ...])` is one batch of many items. The port checks every id (`[A-Za-z0-9_-]{1,64}`, unique, at least one item) and answers `Failed` before any provider request when one is bad. One submission takes one reservation and parks one step. A reissue with the logged handle adopts the batch and never submits a second one, and a running batch answers `Pending` with the same handle. When the batch ends the reply is one JSON object keyed by custom id, in custom id order whatever order the provider returned. Each entry has a `status` (`succeeded`, `refused`, `errored`, `canceled`, `expired`, `missing`, `malformed`) and, where it applies, `text` and `error_type`. A refused or errored item does not make the step `Refused` or `Failed`: the step is `Finished` and the flow reads each entry. Spend is the sum over every item. An adopted batch carries no request modes, so there is no decoded structured value. The choices are in `decisions.md` (2026-11-10, many-item batch). `tests/multi_batch.rs` covers it without the `api-server` feature, so CI's plain `cargo test -p melt-flow` runs it.
 
 ## What the attempt key does not cover
 

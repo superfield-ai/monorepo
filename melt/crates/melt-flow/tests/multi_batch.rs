@@ -1,0 +1,551 @@
+//! A many-item batch step through the real `InferencePromptPort`, the real `melt-inference` client over real HTTP,
+//! and the model-service double (`melt_test::model`). No Postgres and no `api-server` feature, so the `ci` lane's
+//! plain `cargo test -p melt-flow` builds and runs this file (`tests/host_flow.rs` is not built there).
+//!
+//! Each check is a function that returns `Err` when the behaviour is wrong. The real port must pass it. A
+//! deliberately broken port (`Broken`) must fail the matching check, which shows the check detects the defect (the
+//! defeat runs). The adopt defeat run uses `without_adopt_for_test()`.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anomaly::conventions::Resource;
+use anomaly::model::SpanRow;
+use forge_flow::{PortCall, PortReply, PromptPort};
+use forge_flow_model::reduce::AttemptKey;
+use forge_flow_model::spend::Spend;
+use forge_flow_model::types::FlowStep;
+use melt_flow::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder, StepRequest};
+use melt_inference::{
+    ApiKey, BatchRecord, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider,
+    RetryPolicy, StaticKey,
+};
+use melt_test::model::ModelDouble;
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
+
+const RATES: Rates = Rates {
+    input_per_mtok: 3_000_000,
+    output_per_mtok: 15_000_000,
+    cache_read_per_mtok: 300_000,
+    cache_write_per_mtok: 3_750_000,
+};
+
+const BATCHES: &str = "/v1/messages/batches";
+
+struct Rig {
+    /// Runs the double's server. Kept alive for the test.
+    double_rt: Runtime,
+    double: ModelDouble,
+    /// The port's own runtime, as the worker host has.
+    port_rt: Runtime,
+}
+
+type Spans = Arc<Mutex<Vec<SpanRow>>>;
+
+impl Rig {
+    fn new() -> Rig {
+        let double_rt = Runtime::new().unwrap();
+        let double = double_rt.block_on(ModelDouble::start());
+        Rig {
+            double_rt,
+            double,
+            port_rt: Runtime::new().unwrap(),
+        }
+    }
+
+    fn client(&self) -> (InferenceClient, Spans) {
+        let spans: Spans = Arc::default();
+        let mut cfg = ClientConfig::new(
+            self.double.url(),
+            1_000_000_000,
+            RATES,
+            Resource::new("melt-flow-test", "0.1.0", "acme", "docs").with_deployment("dep-1"),
+        );
+        cfg.retry = RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(10),
+        };
+        let sink = Arc::clone(&spans);
+        cfg.on_span = Some(Arc::new(move |row| sink.lock().unwrap().push(row)));
+        let http = melt_http::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build();
+        let client = InferenceClient::new(
+            http,
+            ReferenceProvider::new(),
+            StaticKey(ApiKey::new("sk-test-key")),
+            cfg,
+        );
+        (client, spans)
+    }
+
+    fn posts(&self) -> usize {
+        self.double
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == BATCHES)
+            .count()
+    }
+
+    fn stop(self) {
+        self.double.stop();
+        drop(self.port_rt);
+        drop(self.double_rt);
+    }
+}
+
+fn items_of(prompt: &str) -> Vec<(String, InferenceRequest)> {
+    prompt
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|id| (id.to_string(), InferenceRequest::new("model-a", id, 64)))
+        .collect()
+}
+
+/// A step whose id starts with `b` is a one-item batch. Any other step is a many-item batch whose items are the
+/// comma-separated custom ids of its prompt (an empty prompt is an empty item list).
+fn builder() -> Box<RequestBuilder> {
+    Box::new(|step: &FlowStep, prompt: &str| {
+        if step.id.starts_with('b') {
+            return Ok(StepRequest::Batch(InferenceRequest::new(
+                "model-a", prompt, 64,
+            )));
+        }
+        Ok(StepRequest::Items(items_of(prompt)))
+    })
+}
+
+fn ask(port: &mut dyn PromptPort, step_id: &str, prompt: &str, handle: Option<&str>) -> PortReply {
+    let k = AttemptKey {
+        exec_id: "exec-1".to_string(),
+        step_id: step_id.to_string(),
+        attempt: 1,
+    };
+    let s = FlowStep {
+        id: step_id.to_string(),
+        ..FlowStep::default()
+    };
+    port.prompt(&PortCall {
+        key: &k,
+        step: &s,
+        handle,
+        prompt,
+    })
+}
+
+fn pending(reply: PortReply) -> Result<String, String> {
+    match reply {
+        PortReply::Pending { handle } => Ok(handle),
+        other => Err(format!("expected Pending, got {other:?}")),
+    }
+}
+
+fn finished(reply: PortReply) -> Result<(String, f64, u64), String> {
+    match reply {
+        PortReply::Finished { reply, spend, .. } => Ok((reply, spend.usd, spend.tokens)),
+        other => Err(format!("expected Finished, got {other:?}")),
+    }
+}
+
+fn record(handle: &str) -> BatchRecord {
+    serde_json::from_str(handle).expect("the handle is a batch record")
+}
+
+/// A deliberately broken port, for the defeat runs. It adopts like the real one.
+#[derive(Clone, Copy)]
+enum Defect {
+    /// One batch per item instead of one batch.
+    PerItem,
+    /// The first item's outcome is the step's outcome, as the one-item path does.
+    FirstItem,
+    /// Spend sums only the items that succeeded.
+    SucceededOnlySpend,
+}
+
+struct Broken<'a> {
+    defect: Defect,
+    client: &'a InferenceClient,
+    runtime: &'a Runtime,
+}
+
+impl Broken<'_> {
+    fn replay(&self, logged: &str) -> PortReply {
+        let handle = self.client.adopt_batch(record(logged)).expect("adopt");
+        let status = self
+            .runtime
+            .block_on(self.client.poll_batch(&handle))
+            .expect("poll");
+        if !status.ended() {
+            return PortReply::Pending {
+                handle: logged.to_string(),
+            };
+        }
+        let results = self
+            .runtime
+            .block_on(self.client.fetch_batch(handle))
+            .expect("fetch");
+        match self.defect {
+            Defect::FirstItem => {
+                let first = results.items.into_iter().next().unwrap();
+                match first.outcome {
+                    Ok(done) => PortReply::Finished {
+                        reply: done.text,
+                        spend: Spend::default(),
+                        node: None,
+                    },
+                    Err(_) => PortReply::Refused {
+                        reason: "first item".into(),
+                    },
+                }
+            }
+            _ => {
+                let mut micros = 0;
+                let mut entries = BTreeMap::new();
+                for item in results.items {
+                    if item.outcome.is_ok() {
+                        micros += item.cost_micros;
+                    }
+                    entries.insert(item.custom_id, json!({"status": "x"}));
+                }
+                PortReply::Finished {
+                    reply: serde_json::to_string(&entries).unwrap(),
+                    spend: Spend {
+                        tokens: 0,
+                        usd: micros as f64 / 1e6,
+                    },
+                    node: None,
+                }
+            }
+        }
+    }
+
+    fn submit(&self, batches: Vec<Vec<(String, InferenceRequest)>>) -> PortReply {
+        let mut last = None;
+        for items in batches {
+            let h = self
+                .runtime
+                .block_on(self.client.submit_batch(items))
+                .expect("submit");
+            last = Some(serde_json::to_string(&h.record()).unwrap());
+        }
+        PortReply::Pending {
+            handle: last.unwrap(),
+        }
+    }
+}
+
+impl PromptPort for Broken<'_> {
+    fn prompt(&mut self, call: &PortCall<'_>) -> PortReply {
+        if let Some(logged) = call.handle {
+            return self.replay(logged);
+        }
+        let items = items_of(call.prompt);
+        match self.defect {
+            Defect::PerItem => self.submit(items.into_iter().map(|i| vec![i]).collect()),
+            _ => self.submit(vec![items]),
+        }
+    }
+}
+
+fn message(text: &str, stop: &str, input: u64, output: u64) -> Value {
+    json!({
+        "id": "msg_01", "type": "message", "role": "assistant", "model": "model-a",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": stop, "stop_sequence": null,
+        "usage": {"input_tokens": input, "output_tokens": output}
+    })
+}
+
+// ---- checks -------------------------------------------------------------------------------------------------
+
+/// Three items make one batch POST whose body holds all three ids, and a record with three reserved keys.
+fn check_single_submit(rig: &Rig, port: &mut dyn PromptPort) -> Result<(), String> {
+    let handle = pending(ask(port, "i1", "doc-a,doc_b,doc-c", None))?;
+    if rig.posts() != 1 {
+        return Err(format!("expected one batch POST, saw {}", rig.posts()));
+    }
+    let body = rig
+        .double
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path == BATCHES)
+        .unwrap()
+        .json();
+    let ids: Vec<&str> = body["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["custom_id"].as_str().unwrap())
+        .collect();
+    if ids != ["doc-a", "doc_b", "doc-c"] {
+        return Err(format!("the body holds {ids:?}"));
+    }
+    let keys: Vec<String> = record(&handle).reserved_micros.keys().cloned().collect();
+    if keys != ["doc-a", "doc-c", "doc_b"] {
+        return Err(format!("reserved keys {keys:?}"));
+    }
+    Ok(())
+}
+
+/// The reply of a four-outcome batch keeps each item apart.
+fn check_per_item(reply: PortReply) -> Result<(), String> {
+    let (text, _, _) = finished(reply)?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("reply is not JSON: {e}: {text}"))?;
+    let map = v.as_object().ok_or("reply is not an object")?;
+    if map.len() != 4 {
+        return Err(format!("{} entries in {text}", map.len()));
+    }
+    let want = json!({
+        "a-ok": {"status": "succeeded", "text": "answer a-ok"},
+        "b-refused": {"status": "refused", "text": "I cannot help with that."},
+        "c-err": {"status": "errored", "error_type": "overloaded_error"},
+        "d-missing": {"status": "missing"},
+    });
+    if v != want {
+        return Err(format!("entries differ: {text}"));
+    }
+    let order: Vec<&String> = map.keys().collect();
+    if order != ["a-ok", "b-refused", "c-err", "d-missing"] {
+        return Err(format!("not in custom id order: {order:?}"));
+    }
+    Ok(())
+}
+
+/// Cost micros of an item at RATES: 3 per input token and 15 per output token.
+const fn micros(input: u64, output: u64) -> u64 {
+    input * 3 + output * 15
+}
+
+fn check_spend(reply: PortReply) -> Result<(), String> {
+    let (_, usd, tokens) = finished(reply)?;
+    // succeeded (10, 5), refused (7, 3), errored (100, 0): every item is paid for.
+    let want_usd = (micros(10, 5) + micros(7, 3) + micros(100, 0)) as f64 / 1e6;
+    if (usd - want_usd).abs() > 1e-12 {
+        return Err(format!("usd {usd} want {want_usd}"));
+    }
+    // The errored item's usage is not exposed by melt-inference, so its tokens are not summed (decisions.md).
+    if tokens != 15 + 10 {
+        return Err(format!("tokens {tokens} want 25"));
+    }
+    Ok(())
+}
+
+/// Results in reverse order, one refusal, one errored item. The fourth, missing item comes from the handle.
+fn stage_outcomes(rig: &Rig, errored_usage: bool) {
+    rig.double.with(|s| {
+        s.results_order = vec!["c-err".into(), "b-refused".into(), "a-ok".into()];
+        s.item_results.insert(
+            "b-refused".into(),
+            json!({"type": "succeeded", "message": message("I cannot help with that.", "refusal", 7, 3)}),
+        );
+        let mut errored = json!({"type": "errored", "error": {"type": "overloaded_error"}});
+        if errored_usage {
+            errored["usage"] = json!({"input_tokens": 100, "output_tokens": 0});
+        }
+        s.item_results.insert("c-err".into(), errored);
+    });
+}
+
+/// The handle of a three-item batch with a fourth reserved key the results never name, so that item is `missing`.
+fn with_missing_key(handle: &str) -> String {
+    let mut rec = record(handle);
+    rec.reserved_micros.insert("d-missing".into(), 1_000);
+    serde_json::to_string(&rec).unwrap()
+}
+
+/// Submit three items with the real port, then reissue on a fresh client with the real port (`None`) or a broken one.
+fn replay_outcomes(defect: Option<Defect>, errored_usage: bool) -> PortReply {
+    let rig = Rig::new();
+    stage_outcomes(&rig, errored_usage);
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let prompt = "a-ok,b-refused,c-err";
+    let first = {
+        let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+        pending(ask(&mut port, "i1", prompt, None)).unwrap()
+    };
+    let handle = with_missing_key(&first);
+    let (client2, _) = rig.client();
+    let held2 = HeldBatches::default();
+    let reply = match defect {
+        None => {
+            let mut port = InferencePromptPort::new(&client2, &*build, &rig.port_rt, &held2);
+            ask(&mut port, "i1", prompt, Some(&handle))
+        }
+        Some(defect) => {
+            let mut broken = Broken {
+                defect,
+                client: &client2,
+                runtime: &rig.port_rt,
+            };
+            ask(&mut broken, "i1", prompt, Some(&handle))
+        }
+    };
+    rig.stop();
+    reply
+}
+
+// ---- tests --------------------------------------------------------------------------------------------------
+
+#[test]
+fn items_submit_one_batch() {
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    check_single_submit(&rig, &mut port).expect("one batch of three items");
+    rig.stop();
+
+    // Defeat run: one batch per item makes three POSTs and the check fails.
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let mut broken = Broken {
+        defect: Defect::PerItem,
+        client: &client,
+        runtime: &rig.port_rt,
+    };
+    let err = check_single_submit(&rig, &mut broken).expect_err("per-item submit is detected");
+    assert!(err.contains("expected one batch POST, saw 3"), "{err}");
+    rig.stop();
+}
+
+#[test]
+fn items_replay_adopts_and_submits_nothing() {
+    let adopts = |spans: &Spans| {
+        spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.name == "melt.inference.batch.adopt")
+            .count()
+    };
+    let rig = Rig::new();
+    let (client_a, spans_a) = rig.client();
+    let (build, held_a) = (builder(), HeldBatches::default());
+    let mut port_a = InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a);
+    let handle = pending(ask(&mut port_a, "i1", "doc-a,doc-b,doc-c", None)).unwrap();
+    assert_eq!(adopts(&spans_a), 0);
+
+    // The double ends the batch at once (polls_before_end is 0). A new client and a new port adopt it.
+    let (client_b, spans_b) = rig.client();
+    let held_b = HeldBatches::default();
+    let mut port_b = InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b);
+    let reply = ask(&mut port_b, "i1", "doc-a,doc-b,doc-c", Some(&handle));
+    let (text, _, _) = finished(reply).expect("the adopted batch finishes");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v.as_object().unwrap().len(), 3);
+    assert_eq!(rig.posts(), 1, "adoption submits nothing");
+    assert_eq!(adopts(&spans_b), 1);
+
+    // Defeat run: a port that ignores the handle submits a second batch.
+    let (client_c, _) = rig.client();
+    let held_c = HeldBatches::default();
+    let mut port_c = InferencePromptPort::new(&client_c, &*build, &rig.port_rt, &held_c)
+        .without_adopt_for_test();
+    let _ = ask(&mut port_c, "i1", "doc-a,doc-b,doc-c", Some(&handle));
+    assert_eq!(rig.posts(), 2, "without adopt the same call submits again");
+    rig.stop();
+}
+
+#[test]
+fn items_pending_while_running() {
+    let rig = Rig::new();
+    rig.double.with(|s| s.polls_before_end = 5);
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let h1 = pending(ask(&mut port, "i1", "x,y", None)).unwrap();
+    let h2 = pending(ask(&mut port, "i1", "x,y", Some(&h1))).unwrap();
+    let h3 = pending(ask(&mut port, "i1", "x,y", Some(&h2))).unwrap();
+    assert_eq!(h1.as_bytes(), h2.as_bytes());
+    assert_eq!(h2.as_bytes(), h3.as_bytes());
+    assert_eq!(rig.posts(), 1, "a running batch is never submitted again");
+    rig.stop();
+}
+
+#[test]
+fn items_keep_per_item_outcomes_apart() {
+    check_per_item(replay_outcomes(None, false)).expect("each item keeps its own outcome");
+    // Defeat run: the first item's outcome as the step's outcome.
+    check_per_item(replay_outcomes(Some(Defect::FirstItem), false))
+        .expect_err("first-item mapping is detected");
+}
+
+#[test]
+fn items_spend_sums_every_item() {
+    check_spend(replay_outcomes(None, true)).expect("spend sums every item");
+    // Defeat run: summing only succeeded items gives a smaller value.
+    check_spend(replay_outcomes(Some(Defect::SucceededOnlySpend), true))
+        .expect_err("succeeded-only spend is detected");
+}
+
+#[test]
+fn items_bad_ids_fail_before_submit() {
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let long = "x".repeat(65);
+    let cases: [(&str, &str); 4] = [
+        ("repeat", "a,b,a"),
+        ("bad character", "a,b c"),
+        ("too long", long.as_str()),
+        ("empty list", ""),
+    ];
+    for (name, prompt) in cases {
+        match ask(&mut port, "i1", prompt, None) {
+            PortReply::Failed { .. } => {}
+            other => panic!("{name}: expected Failed, got {other:?}"),
+        }
+        assert_eq!(rig.double.count(), 0, "{name}: no provider request");
+    }
+    // The longest allowed id and every allowed character still submit.
+    let ok = "A".repeat(64);
+    pending(ask(&mut port, "i1", &format!("{ok},a-b_9"), None)).expect("good ids submit");
+    rig.stop();
+}
+
+#[test]
+fn one_item_batch_reply_unchanged() {
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let handle = pending(ask(&mut port, "b1", "hello", None)).unwrap();
+    let (text, usd, tokens) = finished(ask(&mut port, "b1", "hello", Some(&handle))).unwrap();
+    assert_eq!(
+        text, "answer b1-1",
+        "the plain completion text, not the Items JSON"
+    );
+    assert_eq!(tokens, 15);
+    assert!((usd - micros(10, 5) as f64 / 1e6).abs() < 1e-12);
+    assert_eq!(rig.posts(), 1);
+    rig.stop();
+}
+
+/// The known gap (`docs/design/flow.md`): a crash between the submit and the `StepPending` append leaves a reissue
+/// with no handle, and the port cannot find the batch by its key, so it submits the whole batch again. This test pins
+/// that behaviour so a change to it is deliberate.
+#[test]
+fn items_crash_before_pending_append_submits_again() {
+    let rig = Rig::new();
+    let (client_a, _) = rig.client();
+    let (build, held_a) = (builder(), HeldBatches::default());
+    let mut port_a = InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a);
+    let _lost = pending(ask(&mut port_a, "i1", "a,b,c", None)).unwrap();
+    // The process dies before the handle is logged: the reissue carries no handle.
+    let (client_b, _) = rig.client();
+    let held_b = HeldBatches::default();
+    let mut port_b = InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b);
+    pending(ask(&mut port_b, "i1", "a,b,c", None)).unwrap();
+    assert_eq!(
+        rig.posts(),
+        2,
+        "the unlogged batch is submitted again: the documented gap"
+    );
+    rig.stop();
+}
