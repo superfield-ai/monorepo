@@ -826,10 +826,11 @@ same zero-cost `capability_refusal` shape as today, now naming whichever of
 capability/secret was missing.
 
 A new module, `crates/ci/src/workflow.rs`, closes the first named gap: it
-walks `CiSection.workflow: Vec<CiStep>`, builds one `BoundRequest` per step,
-and runs each through the existing `RunExecutor` — the same enforcement
-point `ci_command`-desugared single steps already go through, not a
-parallel path. **v1 executes `ci.workflow` steps strictly sequentially,
+runs `CiSection.workflow: Vec<CiStep>` as one chain of run steps on the
+forge-flow driver (the one engine for CI since design step 13, see
+`architecture.md`), builds one `BoundRequest` per step, and runs each through
+the existing `RunExecutor` — the same enforcement point
+`ci_command`-desugared single steps already go through, not a parallel path. **v1 executes `ci.workflow` steps strictly sequentially,
 inside one `ci_exec` invocation, holding one worktree/slot for the whole
 workflow's duration.** This is a real, stated architectural choice, not an
 oversight: `CiStep` carries no `needs:` today, and true DAG fan-out for

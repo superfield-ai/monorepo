@@ -68,7 +68,7 @@ impl Drop for Repo {
     }
 }
 
-/// The scratch directories one `ci_exec_workflow` invocation is given, plus
+/// The scratch directories one `run_ci_workflow` invocation is given, plus
 /// a real, in-process flowd with no capability grants — the workflow twin of
 /// `exec_tests.rs`'s `Roots`.
 struct Roots {
@@ -196,7 +196,7 @@ fn a_workflow_step_declaring_an_ungranted_capability_refuses_before_anything_run
         &["network"],
     )];
 
-    let report = match ci_exec_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap() {
+    let report = match run_ci_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap() {
         CiExecResult::Ran(report) => report,
         CiExecResult::Busy { .. } => panic!("an idle node must run the workflow"),
     };
@@ -246,7 +246,7 @@ fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
         expires_at: None,
     }]);
 
-    let report = match ci_exec_workflow(&request_with_grants(
+    let report = match run_ci_workflow(&request_with_grants(
         &repo,
         &head,
         &steps,
@@ -286,7 +286,7 @@ fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
 // all: for as long as the test declines to write "go", step "second" has
 // not finished, and a slot free during that time can only mean it was
 // released between steps rather than held for the workflow's whole
-// duration. `ci_exec_workflow_acquires_the_slot_exactly_once_for_the_whole_workflow`
+// duration. `run_ci_workflow_acquires_the_slot_exactly_once_for_the_whole_workflow`
 // below is this property's other, timing-independent proof.
 #[test]
 fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its_own_steps() {
@@ -324,7 +324,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     let steps_for_thread = steps.clone();
 
     let handle = std::thread::spawn(move || {
-        ci_exec_workflow(&CiExecWorkflow {
+        run_ci_workflow(&CiExecWorkflow {
             repo: &repo_dir,
             sha: &head_for_thread,
             workflow: "ci-workflow",
@@ -366,7 +366,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     // large enough that slots, not capacity, always loses first.
     let single_step = vec![ci_step("second-workflow", "true", &[])];
     for _ in 0..15 {
-        match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)) {
+        match run_ci_workflow(&request(&repo, &head, &single_step, &roots, 1)) {
             Ok(CiExecResult::Busy { total }) => assert_eq!(total, 1),
             Ok(CiExecResult::Ran(_)) => panic!(
                 "a second workflow ran while the first's slot should still be held \
@@ -400,7 +400,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     // (`first`, `second`) would be the real bug, and still fails at once.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
-        match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
+        match run_ci_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
             CiExecResult::Ran(report) => {
                 assert_eq!(report.conclusion, StepConclusion::Success);
                 break;
@@ -584,7 +584,7 @@ fn a_signal_wait_container_that_is_never_signalled_exits_within_its_bound() {
 }
 
 /// The timing-independent half of test plan 3: read this module's own
-/// source and confirm `ci_exec_workflow` calls `slots::acquire*` exactly
+/// source and confirm `run_ci_workflow` calls `slots::acquire*` exactly
 /// once. A per-step reacquire bug adds a second call site inside the loop
 /// over `request.steps`; this fails the moment that call site exists,
 /// regardless of how narrow or wide the resulting release window would be
@@ -592,16 +592,16 @@ fn a_signal_wait_container_that_is_never_signalled_exits_within_its_bound() {
 /// end, and this proves the *shape* that behavior depends on can't quietly
 /// regress even when a timing-based probe gets unlucky.
 #[test]
-fn ci_exec_workflow_acquires_the_slot_exactly_once_for_the_whole_workflow() {
+fn run_ci_workflow_acquires_the_slot_exactly_once_for_the_whole_workflow() {
     let source = include_str!("workflow.rs");
     let start = source
-        .find("pub fn ci_exec_workflow(")
-        .expect("ci_exec_workflow must be defined in workflow.rs");
+        .find("pub fn run_ci_workflow(")
+        .expect("run_ci_workflow must be defined in workflow.rs");
     let body = &source[start..];
     let occurrences = body.matches("slots::acquire").count();
     assert_eq!(
         occurrences, 1,
-        "ci_exec_workflow must acquire the capacity slot exactly once for the whole \
+        "run_ci_workflow must acquire the capacity slot exactly once for the whole \
          workflow, not once per step; found {occurrences} call site(s) to `slots::acquire*`"
     );
 }
@@ -626,7 +626,7 @@ fn steps_with_no_capabilities_run_sequentially_in_the_same_worktree() {
         ci_step("read", "cat handoff.txt", &[]),
     ];
 
-    let report = match ci_exec_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap() {
+    let report = match run_ci_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap() {
         CiExecResult::Ran(report) => report,
         CiExecResult::Busy { .. } => panic!("an idle node must run the workflow"),
     };
@@ -657,7 +657,7 @@ fn a_failing_step_stops_the_workflow_before_the_next_step_runs() {
         ci_step("never-runs", "echo should-not-run > should-not-exist.txt", &[]),
     ];
 
-    let report = match ci_exec_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap() {
+    let report = match run_ci_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap() {
         CiExecResult::Ran(report) => report,
         CiExecResult::Busy { .. } => panic!("an idle node must run the workflow"),
     };
@@ -680,26 +680,26 @@ fn a_failing_step_stops_the_workflow_before_the_next_step_runs() {
 // --- guards that cost the node nothing ---
 
 #[test]
-fn ci_exec_workflow_refuses_an_empty_step_list_before_any_guard() {
+fn run_ci_workflow_refuses_an_empty_step_list_before_any_guard() {
     let repo = Repo::new("workflow-empty");
     let head = repo.head();
     let roots = roots(&repo);
     let steps: Vec<CiStep> = Vec::new();
-    let err = ci_exec_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap_err();
+    let err = run_ci_workflow(&request(&repo, &head, &steps, &roots, 1)).unwrap_err();
     assert!(err.contains("no steps"), "{}", err);
     assert!(!roots.slot.exists(), "no slot directory was even created");
     assert!(!roots.work.exists(), "no worktree was made");
 }
 
 #[test]
-fn ci_exec_workflow_refuses_with_no_image_before_any_guard() {
+fn run_ci_workflow_refuses_with_no_image_before_any_guard() {
     let repo = Repo::new("workflow-no-image");
     let head = repo.head();
     let roots = roots(&repo);
     let steps = vec![ci_step("gates", "true", &[])];
     let mut request = request(&repo, &head, &steps, &roots, 1);
     request.image = None;
-    let err = ci_exec_workflow(&request).unwrap_err();
+    let err = run_ci_workflow(&request).unwrap_err();
     assert!(err.contains("--image"), "{}", err);
     assert!(!roots.slot.exists(), "no slot directory was even created");
 }
@@ -752,7 +752,7 @@ fn a_daemon_that_predates_the_build_check_is_refused_before_any_worktree_or_log(
     let roots = roots(&repo);
     let socket = crate::daemon_version::test_support::fake_daemon(None);
 
-    let err = ci_exec_workflow(&request_at(&repo, &head, &steps, &roots, 1, &socket)).unwrap_err();
+    let err = run_ci_workflow(&request_at(&repo, &head, &steps, &roots, 1, &socket)).unwrap_err();
     assert!(err.contains("reports no build commit"), "{err}");
     assert!(err.contains("systemctl --user restart flowd"), "{err}");
     for (name, root) in [("work_root", &roots.work), ("log_root", &roots.log)] {

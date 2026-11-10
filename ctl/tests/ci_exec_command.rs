@@ -1230,11 +1230,11 @@ fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
 }
 
 /// The same guarantee for a job workflow (`mode: scheduled`), whose steps
-/// the job driver (`forge_ci::job_driver`) runs, each under its own slot
+/// the fan-out host (`forge_ci::fan_out_host`) runs, each under its own slot
 /// taken on the thread that sends the step, so the step's `slot_claim`
 /// names it (`flowd-custody-compat-and-job-driver`).
 #[test]
-fn a_job_driver_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
+fn a_job_workflow_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
     orphaned_step_keeps_its_slot_until_its_container_exits("orphan-jobs", |run| {
         format!(
                 "format_version: 1\nmode: scheduled\nname: ci\njobs:\n  build:\n    steps:\n      - id: gates\n        run: {run}\n"
