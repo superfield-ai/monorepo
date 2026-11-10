@@ -32,7 +32,12 @@ fn sha256_of(text: &str) -> String {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("sha256sum");
-    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     let hex = String::from_utf8(out.stdout).unwrap();
     format!("sha256:{}", hex.split_whitespace().next().unwrap())
@@ -130,7 +135,10 @@ fn emits_trunk_policy_that_round_trips_through_the_flowd_loader() {
     assert!(block.starts_with("pinned_policy:"), "{block}");
     // The block pins the gate file and holds no step list.
     assert!(block.contains("gate_flow:"), "{block}");
-    assert!(!block.contains("steps:") && !block.contains("command:"), "{block}");
+    assert!(
+        !block.contains("steps:") && !block.contains("command:"),
+        "{block}"
+    );
 
     let entry = load_through_flowd(&root, &block);
     let policy = entry.pinned_policy.expect("pinned_policy parsed");
@@ -216,8 +224,14 @@ fn candidate_that_edits_the_gate_file_is_refused() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty(), "no policy is printed on refusal");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("alters the gate flow file .forgectl/gate.yaml"), "{err}");
-    assert!(err.contains(&sha256_of(GATE_FLOW)), "names the pinned digest: {err}");
+    assert!(
+        err.contains("alters the gate flow file .forgectl/gate.yaml"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&sha256_of(GATE_FLOW)),
+        "names the pinned digest: {err}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

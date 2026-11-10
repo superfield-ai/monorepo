@@ -57,9 +57,9 @@ use forge_flowd_proto_grpc::DurableStore;
 use forge_flowd_protocol::{
     AttemptRecord, AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus,
     BeginExecutionIntent, BeginExecutionOutcome, BuildProvenance, CandidateBinding,
-    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec,
-    OperationId, ProtocolError, RegisteredProject, SecretReference, StepSubmissionOutcome,
-    StopCause, SubmitStepIntent,
+    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec, OperationId,
+    ProtocolError, RegisteredProject, SecretReference, StepSubmissionOutcome, StopCause,
+    SubmitStepIntent,
 };
 
 use crate::attempt_state::RuntimeSupervisor;
@@ -917,7 +917,13 @@ impl AttemptEngine {
         let clone_str = clone.to_str().unwrap_or_default();
         let fetch = forge_git::run_in(
             "git",
-            &["-C", clone_str, "fetch", &project.repository, destination_ref],
+            &[
+                "-C",
+                clone_str,
+                "fetch",
+                &project.repository,
+                destination_ref,
+            ],
             None,
         );
         if !fetch.exit_ok {
@@ -925,7 +931,13 @@ impl AttemptEngine {
         }
         let rev = forge_git::run_in(
             "git",
-            &["-C", clone_str, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            &[
+                "-C",
+                clone_str,
+                "rev-parse",
+                "--verify",
+                "FETCH_HEAD^{commit}",
+            ],
             None,
         );
         rev.exit_ok.then(|| rev.stdout.trim().to_string())

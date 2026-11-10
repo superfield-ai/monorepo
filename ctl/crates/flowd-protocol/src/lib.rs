@@ -1309,11 +1309,9 @@ impl GateFlowPin {
 
     /// Whether `digest` is `sha256:` followed by 64 lowercase hex digits.
     pub fn digest_is_sha256(digest: &str) -> bool {
-        digest
-            .strip_prefix("sha256:")
-            .is_some_and(|hex| {
-                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            })
+        digest.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
     }
 }
 

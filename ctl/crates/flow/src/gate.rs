@@ -90,7 +90,8 @@ mod tests {
 
     #[test]
     fn a_prompt_step_is_refused_by_name() {
-        let text = "name: gate\nsteps:\n  - id: build\n    run: make\n  - id: ask\n    prompt: hello\n";
+        let text =
+            "name: gate\nsteps:\n  - id: build\n    run: make\n  - id: ask\n    prompt: hello\n";
         let err = gate_steps_from_flow_text(text, "gate.yaml").unwrap_err();
         assert!(err.contains("'ask'") && err.contains("prompt"), "{err}");
     }

@@ -15,8 +15,8 @@ use forge_flowd_client::{
 };
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, ManifestDefaults, OperationId,
-    ProtocolError, RegisteredProject, SessionConstraints,
+    BearerToken, Endpoint, ExecutionSpec, ManifestDefaults, OperationId, ProtocolError,
+    RegisteredProject, SessionConstraints,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

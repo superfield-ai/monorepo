@@ -762,16 +762,15 @@ fn run_ci_attempt(
     // A node with no v2 listener runs the flow file's run steps in order, read
     // at the commit under test with flowd's own parser. A scoped selection or
     // a docs profile still names what it runs.
-    let flow_commands: Option<Vec<String>> = if scoped || profile.is_some() || ci_workflow.is_empty()
-        || v2_listener
-    {
-        None
-    } else {
-        let rev = branch_sha.clone().unwrap_or_else(|| branch.clone());
-        let steps = gate_flow_steps_at(worktree.as_deref(), &rev, &ci_workflow)
-            .map_err(|why| format!("{feature_id}: refused: {why}"))?;
-        Some(steps.into_iter().map(|s| s.command).collect())
-    };
+    let flow_commands: Option<Vec<String>> =
+        if scoped || profile.is_some() || ci_workflow.is_empty() || v2_listener {
+            None
+        } else {
+            let rev = branch_sha.clone().unwrap_or_else(|| branch.clone());
+            let steps = gate_flow_steps_at(worktree.as_deref(), &rev, &ci_workflow)
+                .map_err(|why| format!("{feature_id}: refused: {why}"))?;
+            Some(steps.into_iter().map(|s| s.command).collect())
+        };
     let commands_to_run: Vec<String> = if scoped {
         selection.iter().map(|s| s.command.clone()).collect()
     } else if let Some(p) = &profile {

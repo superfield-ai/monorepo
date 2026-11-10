@@ -19,7 +19,7 @@ use forge_flowd::receipt::ReceiptKey;
 use forge_flowd_client::{BeginExecutionOptions, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, InstallProfile, ManifestDefaults, 
+    BearerToken, Endpoint, ExecutionSpec, InstallProfile, ManifestDefaults,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -250,7 +250,10 @@ fn a_candidate_that_alters_a_gate_step_fails_closed() {
     git(&f.repo, &["checkout", "-q", "-b", "cand"]);
     let sha = commit_files(
         &f.repo,
-        &[("gate.yaml", "name: gate\nsteps:\n  - id: gates\n    run: 'true'\n")],
+        &[(
+            "gate.yaml",
+            "name: gate\nsteps:\n  - id: gates\n    run: 'true'\n",
+        )],
         "weaken",
     );
     git(&f.repo, &["checkout", "-q", "main"]);
@@ -266,7 +269,10 @@ fn a_candidate_that_removes_a_gate_step_fails_closed() {
     git(&f.repo, &["checkout", "-q", "-b", "cand"]);
     let sha = commit_files(
         &f.repo,
-        &[("gate.yaml", "name: gate\nsteps:\n  - id: other\n    run: cargo test\n")],
+        &[(
+            "gate.yaml",
+            "name: gate\nsteps:\n  - id: other\n    run: cargo test\n",
+        )],
         "drop gate",
     );
     git(&f.repo, &["checkout", "-q", "main"]);

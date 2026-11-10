@@ -1037,7 +1037,10 @@ impl Repos {
         sup::write_file(&seed.join(".forgectl.yaml"), TRUNK_CONFIG);
         std::fs::create_dir_all(seed.join(".forgectl")).unwrap();
         sup::write_file(&seed.join(GATE_FLOW_PATH), &gate_flow().0);
-        sup::git(&seed, &["add", "README.md", ".forgectl.yaml", GATE_FLOW_PATH]);
+        sup::git(
+            &seed,
+            &["add", "README.md", ".forgectl.yaml", GATE_FLOW_PATH],
+        );
         sup::git(&seed, &["commit", "-q", "-m", "initial"]);
         sup::git(
             &seed,

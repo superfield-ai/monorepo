@@ -8,8 +8,8 @@ use forge_flowd_client::{
 };
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, GateAction, ManifestDefaults, OperationId,
-    ProtocolError, RegisteredProject,
+    BearerToken, Endpoint, ExecutionSpec, GateAction, ManifestDefaults, OperationId, ProtocolError,
+    RegisteredProject,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
