@@ -74,7 +74,7 @@ fn run(fail: Option<&str>) -> (JobGraph, JobRunState) {
     let graph = parse_job_workflow(TWO_JOBS, "ci.yml").unwrap();
     let mut s = JobScheduler::new(graph.clone());
     let d = digest();
-    let mut runner = |a: &Admission| {
+    let runner = |a: &Admission| {
         if Some(a.job.as_str()) == fail {
             JobReport::failure()
         } else if a.job == "build" {

@@ -42,7 +42,7 @@ pub fn unsatisfiable_steps(flow: &Flow, node_labels: &[Vec<String>]) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FlowBranch, FlowExpect, FlowStep};
+    use crate::types::{FlowExpect, FlowStep};
 
     fn run_step(id: &str, needs: &[&str], runs_on: &[&str]) -> FlowStep {
         FlowStep {
