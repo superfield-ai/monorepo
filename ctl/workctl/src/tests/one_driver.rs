@@ -220,13 +220,11 @@
         std::fs::create_dir_all(&work).unwrap();
         let mut db = Database::new();
         db.add_feature(work_feature());
-        for id in ["batched"] {
-            let mut f = work_feature();
-            f.id = id.to_string();
-            f.branch_name = format!("feature/{id}");
-            f.dependencies.clear();
-            db.add_feature(f);
-        }
+        let mut batched = work_feature();
+        batched.id = "batched".to_string();
+        batched.branch_name = "feature/batched".to_string();
+        batched.dependencies.clear();
+        db.add_feature(batched);
         let mixed = "name: mixed\nsteps:\n  - id: p1\n    prompt: one\n    expect: text\n    default: r\n  - id: r\n    run: \"true\"\n    default: p2\n  - id: p2\n    prompt: two\n    expect: text\n";
         register_yaml(&mut db, "mixed", mixed);
         register_yaml(&mut db, "two-step", TWO_STEP_YAML);
