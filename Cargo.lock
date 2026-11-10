@@ -4891,6 +4891,7 @@ name = "melt-flow"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "contextctl",
  "forge-flow",
  "forge-flow-model",
  "melt-core",

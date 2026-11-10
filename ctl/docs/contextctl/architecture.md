@@ -923,13 +923,13 @@ retrieval improvements from end-task outcomes and authority guarantees.
 The PRD's [§17](../technical/contextctl-requirements.md#17-requirement-traceability-and-delivery-scope-amendment-2026-10-09)
 carries the finding-by-finding version of this table.
 
-Today [the contextctl crate](../../crates/contextctl/src/lib.rs) provides explicit
-file assembly and manifests. Its [CLI](../../crates/contextctl/src/main.rs) exposes
+Today [the contextctl crate](../../../crates/contextctl/src/lib.rs) provides explicit
+file assembly and manifests. Its [CLI](../../../crates/contextctl/src/main.rs) exposes
 `assemble`, `cache-key` and `policy-version`. Its source pinning, digests, ordered
 assembly and omission reporting are reusable delivery components.
 
 Shipped by `ctx-domain-model` (2026-10-09): the schema layer of §15 as
-[`contextctl::schema`](../../crates/contextctl/src/schema/mod.rs) — the
+[`contextctl::schema`](../../../crates/contextctl/src/schema/mod.rs) — the
 namespace-scoped identifiers and the record, revision, source, policy, template,
 projection, channel, proposal, delivery and outcome envelopes of §3 and §6, the
 five independent dimensions of §3.1, the evidence DAG, live dependency map and
@@ -944,7 +944,7 @@ context runtime described here still require implementation and their own plan
 features.
 
 Shipped by `ctx-jsonl-transactions` (2026-10-09): the namespace JSONL store of
-§4 as [`contextctl::store`](../../crates/contextctl/src/store/mod.rs) — one
+§4 as [`contextctl::store`](../../../crates/contextctl/src/store/mod.rs) — one
 exclusive writer per namespace (an `flock` held for the store's lifetime),
 immutable objects at validated `<kind>/<id>/revisions/<revision>.jsonl` paths and
 digest-addressed artifacts, private staging, and the hash-linked commit journal
@@ -991,7 +991,7 @@ contextctl's acceptance under the publication transaction
 
 Shipped by `ctx-policy-applicability` (2026-10-09): the authority and
 applicability rules of §3.1 and §10 as pure functions in
-[`contextctl::schema::authority`](../../crates/contextctl/src/schema/authority.rs).
+[`contextctl::schema::authority`](../../../crates/contextctl/src/schema/authority.rs).
 A policy envelope's `rules` compile to a versioned, bounded, typed predicate
 (equality, membership, time comparison, presence, bounded composition) over
 named authoritative attributes built from the authenticated principal, the
@@ -1011,7 +1011,7 @@ the publication transaction and the service surface (`ctx-operation-publication`
 `ctx-flowd-service`) and the purge barrier (`ctx-purge-withdrawal`).
 
 Shipped by `ctx-capture-streams` (2026-10-11): the capture stream of §8.1 as
-[`contextctl::capture`](../../crates/contextctl/src/capture.rs). An event is
+[`contextctl::capture`](../../../crates/contextctl/src/capture.rs). An event is
 named by producer, session incarnation and producer sequence. On acceptance it
 takes two separately assigned positions: a dense **capture position** within its
 stream and the **namespace commit position** of the store commit that made it
@@ -1095,7 +1095,7 @@ acceptance under the publication transaction (`ctx-operation-publication`),
 checkpoint restore (`ctx-continuation`), and a typed client wrapper.
 
 Shipped by `ctx-snapshot-freshness` (2026-10-11): the truthful-freshness rules
-of §5 as [`contextctl::freshness`](../../crates/contextctl/src/freshness.rs),
+of §5 as [`contextctl::freshness`](../../../crates/contextctl/src/freshness.rs),
 over a new atomic `NamespaceStore::snapshot` (heads, retained digests and purge
 markers at one commit position). A read pins a snapshot, states `current_at=R`
 and is refused rather than served from a position behind an acknowledged commit
@@ -1125,7 +1125,7 @@ wiring these checks into the service surface and publication transaction
 same decision, and a reusable proof across positions.
 
 Shipped by `ctx-template-patches` (2026-10-11): the structured template of §9.2
-as [`contextctl::template`](../../crates/contextctl/src/template.rs). A
+as [`contextctl::template`](../../../crates/contextctl/src/template.rs). A
 template is versioned data with sections that have stable ids, a kind
 (`literal`, `reference`, `curated`, `generated`), requiredness, the principals
 allowed to edit them, an input selector, applicability, typed validation rules
@@ -1185,7 +1185,7 @@ surface for dispatch, cancellation and reconciliation, and a dispatcher thread
 (callers run `dispatch_outbox` and `recover`).
 
 Shipped by `ctx-purge-withdrawal` (2026-10-11): the purge of §12.2 as
-[`contextctl::purge`](../../crates/contextctl/src/purge.rs) over the namespace
+[`contextctl::purge`](../../../crates/contextctl/src/purge.rs) over the namespace
 store, and its orchestration with the operation runtime in
 [`forge_flowd::context_purge`](../../crates/flowd/src/context_purge.rs). A purge
 **plans** what it withdraws (the source's revisions, then every pinned
@@ -1267,9 +1267,9 @@ digest. There is also no flowd operation or CLI that drives backup, restore or
 retention yet.
 
 Shipped by `ctx-channel-deliveries` (2026-10-11): the channel surface of §6 as
-[`contextctl::channel`](../../crates/contextctl/src/channel.rs),
-[`retrieval`](../../crates/contextctl/src/retrieval.rs) and
-[`changes`](../../crates/contextctl/src/changes.rs), with a JSON/JSONL command
+[`contextctl::channel`](../../../crates/contextctl/src/channel.rs),
+[`retrieval`](../../../crates/contextctl/src/retrieval.rs) and
+[`changes`](../../../crates/contextctl/src/changes.rs), with a JSON/JSONL command
 line (`contextctl channel ...`: `define`, `read`, `replay`, `deliveries`,
 `evidence`, `watch`, `capabilities`) over a namespace store. A channel is a
 versioned definition (`channels/<id>`, published with an expected head, its
@@ -1309,7 +1309,7 @@ beyond the bounded operation-id sink, delivery adoption and outcome records, and
 semantic providers.
 
 Shipped by `ctx-bounded-compaction` (2026-10-11): the bounded hierarchical
-reducer of §8.2 as [`contextctl::compaction`](../../crates/contextctl/src/compaction.rs),
+reducer of §8.2 as [`contextctl::compaction`](../../../crates/contextctl/src/compaction.rs),
 reading events through a new `CaptureStream::read_events`. A compaction freezes a
 stream prefix `P` with a policy and a selector snapshot; later capture cannot
 change it, and a delayed event, which takes a later capture position, falls after
@@ -1359,6 +1359,31 @@ the arrows stay. Nothing below exists yet except the assembler.
 | flowd host | Authentication, scope and limits, the durable namespaced operation runtime (§7, transport amendment 2026-10-09), executor leases and confinement, storage custody | `forge-sandbox`, the generic durable operation runtime | knowledge semantics: what is relevant, canonical or publishable |
 | Source and session adapters, workctl adapter | Capture, rendering of delivered context, delivery receipts | `contextctl-client` | the service or store directly |
 | `crates/contextctl` (existing assembler) | Explicit-file assembly, manifests, `assemble`/`cache-key`/`policy-version` — unchanged scope (§14) | as today | nothing new; its caller-declared trust labels are never read as authenticated authority |
+
+### 15.1 The library and the `harness` feature
+
+Status: decided 10 November 2026 (owner decision 1 of
+[the control flow design](../technical/control-flow-design.md) applied to this crate; feature
+`contextctl-library-for-products`). `contextctl` lives in the shared `crates/contextctl` directory, not
+under `ctl/crates`, so a product worker may link its library (`scripts/product-deps.toml`,
+[`melt/docs/decisions.md`](../../../melt/docs/decisions.md)). The crate keeps its name, its API and its
+behaviour. One default feature, `harness`, holds everything a product does not link.
+
+| Part | Modules and files | Needs `harness` |
+|---|---|---|
+| Library | `schema`, `store` (the `ContextStore` port and the file store), `assemble` (`assemble` and `assemble_from`), `source` (the `ContentSource` trait), `manifest`, `request`, `policy`, `digest`, `freshness`, `maintained`, `template`, `capture`, `channel`, `changes`, `retrieval`, `compaction`, `continuation`, `purge`, `propagation`, `company`, `support` | no |
+| Harness readers | `source_harness`: the reader of `Source::Revision` (a `git` subprocess) and of `Source::WorkingTree` (the file system), and `policy::check_on_disk` | yes |
+| Harness modules | `coding` (the coding profile, `git` subprocesses) and `workctl` (the workctl adapter) | yes |
+| Binaries | `contextctl` and `contextctl-coding`, with `clap` | yes |
+
+Built with `default-features = false`, the crate links `serde`, `serde_json` and `sha2` only. It links no
+`clap`, no `libc` (the namespace lock is `File::try_lock`), no async runtime and no ctl crate, and it spawns
+no process. `assemble` then refuses a `Source` it cannot read, and the caller supplies the content through
+`assemble_from` and a `ContentSource`, for example one over its own `ContextStore`. With the same content the
+manifest and bundle are byte-identical to `assemble`'s. `crates/contextctl/tests/boundary.rs` holds the line:
+the direct dependencies, the forbidden crates in the tree, the process scan over the files outside the gated
+list, and the paths the moved tests and documents read. The crate's own tests link ctl crates (a flowd for the
+continuation test, `forge-eval` for the support profile) through a tests-only allow row.
 
 Versioned capability negotiation is how a client and an installation agree on
 what the installation can promise:

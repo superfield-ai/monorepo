@@ -22,7 +22,7 @@ fn repo_root() -> &'static Path {
 /// measures it, and must never be guessed into the checkout.
 #[test]
 fn the_coding_evaluation_publishes_its_record_outside_the_checkout() {
-    let fixture = repo_root().join("crates/contextctl/tests/coding_profile.rs");
+    let fixture = repo_root().join("../crates/contextctl/tests/coding_profile.rs");
     let source = std::fs::read_to_string(&fixture).expect("the coding evaluation fixture");
     assert!(
         source.contains(CODING_RECORD_ENV),
@@ -50,7 +50,7 @@ fn the_coding_evaluation_publishes_its_record_outside_the_checkout() {
 /// is the repository-root write this feature removed.
 #[test]
 fn the_recorder_never_derives_its_path_from_the_ci_report() {
-    let recorder = repo_root().join("crates/contextctl/tests/continuation_e2e_cases/mod.rs");
+    let recorder = repo_root().join("../crates/contextctl/tests/continuation_e2e_cases/mod.rs");
     let source = std::fs::read_to_string(&recorder).expect("the continuation e2e recorder");
     let offenders: Vec<&str> = source
         .lines()

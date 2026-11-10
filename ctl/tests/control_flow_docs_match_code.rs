@@ -37,9 +37,10 @@ fn read(path: &Path) -> String {
 // ---------------------------------------------------------------- manifests
 
 /// The shared crates under the repository's `crates/` directory that ctl links and its
-/// architecture table lists (`flow-crates-move-to-shared-crates`). They are not ctl packages,
-/// but the table still holds one row for each, so a ctl crate's edge to them reads there.
-const SHARED_CRATES: [&str; 2] = ["crates/flow", "crates/flow-model"];
+/// architecture table lists (`flow-crates-move-to-shared-crates`, `contextctl-library-for-products`).
+/// They are not ctl packages, but the table still holds one row for each, so a ctl crate's edge to
+/// them reads there.
+const SHARED_CRATES: [&str; 3] = ["crates/flow", "crates/flow-model", "crates/contextctl"];
 
 /// The quoted entries of the root `Cargo.toml`'s `[workspace] members` list
 /// that the table covers: ctl packages (`ctl` itself or a path under `ctl/`) and

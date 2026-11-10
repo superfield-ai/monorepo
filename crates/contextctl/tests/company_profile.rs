@@ -30,7 +30,7 @@ struct Reference {
 fn reference() -> Reference {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/company/reference.json"
+        "/../../ctl/examples/company/reference.json"
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -56,7 +56,7 @@ fn human(id: &str, roles: &[&str]) -> Principal {
 fn the_reference_profile_is_versioned_and_declares_every_part_of_each_domain() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/company/reference.json"
+        "/../../ctl/examples/company/reference.json"
     );
     let text = std::fs::read_to_string(path).unwrap();
     let doc: serde_json::Value = serde_json::from_str(&text).unwrap();

@@ -124,8 +124,9 @@ def check(root):
 
 
 def defeat_selftest():
-    """Defeat run: the real manifests and allow list pass. With "flow" deleted from the ctl allow row
-    the lint must exit non-zero and name forge-flow or forge-flow-model."""
+    """Defeat runs: the real manifests and allow list pass. With "flow" deleted from the ctl allow row the lint
+    must exit non-zero and name forge-flow or forge-flow-model. With "contextctl" deleted from the melt row it
+    must exit non-zero and name contextctl (melt-flow's link to it, feature contextctl-library-for-products)."""
     import shutil
     import subprocess
 
@@ -138,23 +139,34 @@ def defeat_selftest():
         allow_copy = os.path.join(tmp, "scripts", "product-deps.toml")
         os.makedirs(os.path.dirname(allow_copy), exist_ok=True)
         shutil.copyfile(os.path.join(repo, "scripts", "product-deps.toml"), allow_copy)
+        original = open(allow_copy).read()
         me = os.path.realpath(__file__)
 
         def run():
             return subprocess.run([sys.executable, me, "--root", tmp], capture_output=True, text=True)
 
+        def without(row, entry, replacement):
+            """The allow file with `entry` dropped from the `row` row. The row must name it exactly once."""
+            lines = original.splitlines(keepends=True)
+            hits = [i for i, line in enumerate(lines)
+                    if line.startswith(row + " =") and f'"{entry}"' in line]
+            assert len(hits) == 1, f"the {row} allow row must name {entry} exactly once"
+            lines[hits[0]] = replacement
+            with open(allow_copy, "w") as fh:
+                fh.writelines(lines)
+
         done = run()
         assert done.returncode == 0, "the repository's manifests must pass on the copy:\n" + done.stdout
-        with open(allow_copy) as fh:
-            lines = fh.read().splitlines(keepends=True)
-        hits = [i for i, line in enumerate(lines) if line.startswith("ctl") and "=" in line and '"flow"' in line]
-        assert len(hits) == 1, "the ctl allow row must name flow exactly once"
-        lines[hits[0]] = 'ctl = []\n'
-        with open(allow_copy, "w") as fh:
-            fh.writelines(lines)
+        without("ctl", "flow", "ctl = []\n")
         done = run()
         assert done.returncode != 0, "ctl without the flow entry must fail the lint"
         assert "forge-flow" in done.stdout, "the failure must name forge-flow or forge-flow-model:\n" + done.stdout
+        without("melt", "contextctl", 'melt = ["wham", "anomaly", "ccsd", "fastenv", "studio", "flow"]\n')
+        done = run()
+        assert done.returncode != 0, "melt without the contextctl entry must fail the lint"
+        assert "links 'contextctl' from product 'contextctl'" in done.stdout and "melt" in done.stdout, \
+            "the failure must name melt-flow's link to contextctl:\n" + done.stdout
+        assert "melt-flow" in done.stdout, "the failure must name melt-flow:\n" + done.stdout
 
 
 def selftest():

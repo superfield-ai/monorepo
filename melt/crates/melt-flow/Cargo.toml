@@ -27,6 +27,10 @@ melt-queue = { version = "0.1.0", path = "../melt-queue", optional = true }
 api-server = ["dep:melt-pg", "dep:melt-queue"]
 
 [dev-dependencies]
+# `tests/contextctl_link.rs`: a Melt crate links contextctl's library without the `harness` feature (no clap, no
+# libc, no ctl crate, no process) and assembles a bundle from an app-supplied store (owner decision, 10 November 2026,
+# melt/docs/decisions.md; feature contextctl-library-for-products).
+contextctl = { version = "0.19.0", path = "../../../crates/contextctl", default-features = false }
 melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
