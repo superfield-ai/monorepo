@@ -975,6 +975,21 @@ protected ref updates (§7.3) are `flowd-v2-peer-receipts-protected-push`.
 
 ### 8.2 Persistence and replay
 
+**Gate steps on the shared driver (`flowd-gate-lane-on-the-flow-driver`).** An
+execution attempt keeps an event log, `attempts/<execution_id>.events.jsonl`,
+beside its `AttemptRecord` in the checkpointing store. The sequence of an
+attempt's steps is the shared reducer's: `SubmitStep` asks `forge_flow::Driver`
+for one command (its `step` entry), flowd performs it as the driver's run port,
+and the result is appended to the log before the record is updated. The record is
+a projection of the log. At startup `reconcile` replays the log. A step that may
+have started is issued again under the same attempt key. The port adopts it by
+its persisted runtime name and reports the lost outcome, and it never spawns the
+step a second time, so the attempt can never pass. A live record with no log is
+stopped as `Interrupted`. The synchronous gate attempt never answers a pending
+reply. The paragraphs below still describe the file-per-object store the log
+lives in.
+
+
 ```mermaid
 stateDiagram-v2
     [*] --> Accepted: authorize, reserve capacity, journal

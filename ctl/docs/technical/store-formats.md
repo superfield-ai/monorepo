@@ -16,6 +16,7 @@ The store holds these kinds of state, and two of them are machine-written facts:
 | Node-local runtime — `<P>.git/forgectl/local.json` | JSON, whole file | no | `forgectl` only |
 | CI logs — `<state>/<repo>/logs/ci/<Y>/<M>/<D>/<run>.jsonl` | JSONL, one event per line | no | `forgectl` only |
 | Flow execution log — `events.jsonl` (decision 6) | JSONL, one record per line | no | the flow driver |
+| flowd gate attempt log — `attempts/<execution_id>.events.jsonl` in flowd's durable store | JSONL, the same record format | no | flowd, through the flow driver |
 
 The proposal on the table was JSONL for the machine-written halves, on two
 arguments: that CI result records keyed by `(sha, workflow, image)` could merge
