@@ -1382,3 +1382,54 @@ fn sweep_dead_scratch_dirs_ba158a38() {
         }
     }
 }
+
+#[test]
+fn forge_core_and_the_model_share_one_spend_and_one_budget() {
+    fn wants_model_spend(s: forge_flow_model::spend::Spend) -> u64 {
+        s.tokens
+    }
+    fn wants_core_spend(s: crate::types::Spend) -> u64 {
+        s.tokens
+    }
+    fn wants_model_budget(b: forge_flow_model::spend::Budget) -> Option<u64> {
+        b.max_tokens
+    }
+    // Each is passed where the other is expected: they are one type.
+    assert_eq!(wants_model_spend(crate::types::Spend { tokens: 3, usd: 0.0 }), 3);
+    assert_eq!(
+        wants_core_spend(forge_flow_model::spend::Spend { tokens: 4, usd: 0.0 }),
+        4
+    );
+    assert_eq!(
+        wants_model_budget(crate::types::Budget {
+            max_tokens: Some(9),
+            max_usd: None
+        }),
+        Some(9)
+    );
+}
+
+/// A `flow_executions` record as an earlier build wrote it: no `spend`, no
+/// `budget`, and steps without `status`, `conclusion` or timestamps.
+#[test]
+fn a_flow_execution_stored_before_the_event_log_still_loads() {
+    let stored = r#"{
+        "flow_id": "old",
+        "state": {
+            "current_step": "b",
+            "variables": {"k": "v"},
+            "executed": [
+                {"step_id": "a", "response": "hi", "parsed": null, "variables": []}
+            ],
+            "done": false
+        },
+        "budget": {"max_tokens": 10, "max_usd": null}
+    }"#;
+    let exec: crate::types::FlowExecution = serde_json::from_str(stored).unwrap();
+    assert_eq!(exec.state.executed[0].conclusion, crate::types::StepConclusion::Success);
+    assert_eq!(exec.spend, crate::types::Spend::default());
+    assert_eq!(exec.budget.unwrap().max_tokens, Some(10));
+    // And a record carrying the new conclusion round-trips.
+    let refused = serde_json::to_string(&crate::types::StepConclusion::Refused).unwrap();
+    assert_eq!(refused, r#""refused""#);
+}

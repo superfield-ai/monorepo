@@ -8,6 +8,8 @@ pub use forge_flow_model::types::{
     FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowTrigger, FlowVariable,
     HaltReason, StepConclusion, StepKind, StepOutcome, StepStatus,
 };
+// One `Budget` and one `Spend`, defined beside the check that reads them.
+pub use forge_flow_model::spend::{Budget, Spend};
 
 /// A test the CI runner deliberately did not execute, with the declared
 /// prerequisite that made it unavailable.
@@ -1234,24 +1236,6 @@ pub struct HumanFeedback {
     pub note: String,
     pub recorded_at: u64,
     pub recorded_by: Option<String>,
-}
-
-/// A ceiling on what a flow execution (and everything it nest-runs) may
-/// spend. This, not a depth or cycle limit, is what makes an intentionally
-/// self-referential flow terminate: recursion itself is allowed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct Budget {
-    pub max_tokens: Option<u64>,
-    pub max_usd: Option<f64>,
-}
-
-/// Cumulative spend charged against a *root* execution — nested executions
-/// triggered via `@skill:<id>` share their root's wallet rather than getting
-/// their own, so a nested loop can't dodge its parent's ceiling.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct Spend {
-    pub tokens: u64,
-    pub usd: f64,
 }
 
 /// Periodically asks a vendor to judge whether an execution is still making

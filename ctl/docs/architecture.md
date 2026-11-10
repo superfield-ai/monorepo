@@ -991,6 +991,8 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 - `workctl/src/harness.rs`: the `workctl flow advance` subcommand (`harness.rs:1526-1530`), which advances one step by hand and holds no loop.
 <!-- flow-advancing-files:end -->
 
+The transition owner is `forge_flow_model::reduce::reduce`, one pure function from a flow, a state and an event to a new state and the commands to perform. It holds the routing, the strategies (`once`, `retry`, `fan-out`, `wait-until`), the budget check and the rule that a `Refused` step is never reissued. `Database::flow_advance_on` calls it and stores the `FlowState` it projects, so no host carries transition logic of its own. An execution's record is an event log whose state is a fold through `reduce` (`forge_flow_model::event_log`, format in `technical/store-formats.md`). `Spend` and `Budget` are defined in `forge-flow-model` and re-exported by `forge-core`. The three loops above still decide when to ask for the next step. Moving them onto the driver is later work.
+
 `tests/control_flow_docs_match_code.rs` refuses this list when it drifts from the source. `crates/flow` has one driver, `run_to_completion`. The standalone second driver, the scheduled-flow wave runner, and the sequential job runner were removed, and `tests/flow_engine_names.rs` refuses their return.
 
 ## Dependencies

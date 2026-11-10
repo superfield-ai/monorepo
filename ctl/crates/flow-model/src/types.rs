@@ -315,7 +315,7 @@ pub struct FlowBranch {
     pub goto: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowVariable {
     pub name: String,
     pub value: String,
@@ -370,6 +370,12 @@ pub enum StepConclusion {
     Interrupted,
     #[serde(rename = "halted")]
     Halted { reason: HaltReason },
+    /// The executor declined the step on principle (a policy or a safety
+    /// refusal), which is a verdict and not a fault. No strategy reissues a
+    /// refused step (R8 of the control-flow problem definition): retrying a
+    /// refusal only repeats it, or worse, hunts for a way past it.
+    #[serde(rename = "refused")]
+    Refused,
 }
 
 impl StepConclusion {
@@ -441,7 +447,7 @@ impl StepOutcome {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowExecutedStep {
     pub step_id: String,
     pub response: String,
@@ -475,7 +481,7 @@ pub struct FlowExecutedStep {
     pub node: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowState {
     pub current_step: String,
     pub variables: HashMap<String, String>,

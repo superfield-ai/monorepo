@@ -5,6 +5,9 @@
 //! * [`versioned`]: that grammar applied to a versioned flow's steps.
 //! * [`conditions`]: the one branch/`if:` condition evaluator.
 //! * [`jobs`] and [`job_sched`]: opt-in job DAG scheduling (matrix, readiness, artifacts).
+//! * [`reduce`], [`strategy`] and [`spend`]: the one pure transition function, its closed
+//!   strategies and the budget check inside it.
+//! * [`event_log`]: the log as a value, one JSON line per record, state as a fold.
 //! * [`transitions`]: the pure step-to-step transition functions.
 //! * [`bindings`]: `{{steps.<id>.output}}`, a later prompt reading an earlier step's output.
 //! * [`json_reply`]: the one JSON object an `expect: json` reply carries.
@@ -14,6 +17,9 @@
 
 pub mod bindings;
 pub mod conditions;
+pub mod event_log;
+#[cfg(test)]
+mod event_log_tests;
 pub mod expr;
 pub mod job_sched;
 #[cfg(test)]
@@ -22,6 +28,11 @@ pub mod jobs;
 #[cfg(test)]
 mod jobs_tests;
 pub mod json_reply;
+pub mod reduce;
+#[cfg(test)]
+mod reduce_tests;
+pub mod spend;
+pub mod strategy;
 pub mod transitions;
 pub mod types;
 pub mod versioned;

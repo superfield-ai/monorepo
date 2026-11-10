@@ -1307,3 +1307,127 @@ fn sweep_dead_scratch_dirs_f559dd40() {
         }
     }
 }
+
+// --- `flow_advance_on` and `reduce` give the same record -------------------
+
+/// Drive `steps` two ways with the same replies: through the ledger's
+/// `flow_advance_on`, and through a direct `reduce` call fed the same events.
+/// The stored `FlowState` must be identical after every reply.
+fn assert_ledger_and_reduce_agree(steps: Vec<crate::types::FlowStep>, replies: &[&str]) {
+    use forge_flow_model::reduce::{reduce, Event, ExecState, Verdict};
+
+    let mut db = Database::new();
+    db.register_flow("parity", "parity", None, "name: parity\nsteps: []", steps);
+    let flow = flow_of(db.flows.get("parity").unwrap());
+    let exec_id = db.flow_start("parity").unwrap();
+
+    let (mut direct, _) = reduce(
+        &flow,
+        ExecState::new(),
+        Event::Started {
+            exec_id: exec_id.clone(),
+            budget: None,
+            strategies: Default::default(),
+            now: 0,
+        },
+    );
+    assert_eq!(direct.flow, db.flow_executions[&exec_id].state, "after start");
+
+    for (n, reply) in replies.iter().enumerate() {
+        if db.flow_executions[&exec_id].state.done {
+            break;
+        }
+        let current = db.flow_executions[&exec_id].state.current_step.clone();
+        let now = 100 + n as u64;
+        let key = direct
+            .in_flight
+            .iter()
+            .find(|k| k.step_id == current)
+            .unwrap_or_else(|| panic!("{current} is not in flight in the direct run"))
+            .clone();
+        direct = reduce(
+            &flow,
+            direct,
+            Event::StepFinished {
+                key,
+                verdict: Verdict::Finished,
+                reply: reply.to_string(),
+                spend: Default::default(),
+                node: Some("n1".to_string()),
+                now,
+            },
+        )
+        .0;
+        let next = db
+            .flow_advance_on(&exec_id, reply, Some("n1"), now)
+            .unwrap();
+        let stored = &db.flow_executions[&exec_id].state;
+        assert_eq!(&direct.flow, stored, "after reply {n}");
+        assert_eq!(next.is_none(), stored.done);
+    }
+    assert!(db.flow_executions[&exec_id].state.done, "the script ends the flow");
+}
+
+fn parity_step(id: &str) -> crate::types::FlowStep {
+    crate::types::FlowStep {
+        id: id.to_string(),
+        prompt: format!("do {id}"),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_ledger_and_a_direct_reduce_agree_on_a_routed_flow() {
+    let mut a = parity_step("a");
+    a.expect = crate::types::FlowExpect::Json;
+    a.branches = vec![crate::types::FlowBranch {
+        condition: ".ok == true".to_string(),
+        goto: "c".to_string(),
+    }];
+    a.default = Some("b".to_string());
+    let mut b = parity_step("b");
+    b.default = Some("a".to_string());
+    b.max_visits = Some(2);
+    // a falls through to b by `default`, b loops to a, a takes its branch to c.
+    assert_ledger_and_reduce_agree(
+        vec![a, b, parity_step("c")],
+        &[r#"{"ok": false}"#, "x", r#"{"ok": true}"#, "done"],
+    );
+}
+
+#[test]
+fn the_ledger_and_a_direct_reduce_agree_on_a_scheduled_flow() {
+    let mut d = parity_step("d");
+    d.needs = vec!["b".to_string(), "c".to_string()];
+    let mut b = parity_step("b");
+    b.needs = vec!["a".to_string()];
+    let mut c = parity_step("c");
+    c.needs = vec!["a".to_string()];
+    assert_ledger_and_reduce_agree(vec![d, c, b, parity_step("a")], &["1", "2", "3", "4"]);
+}
+
+#[test]
+fn the_ledger_and_a_direct_reduce_agree_on_a_skipped_step() {
+    let mut b = parity_step("b");
+    b.needs = vec!["a".to_string()];
+    b.if_condition = Some("failure()".to_string());
+    let mut c = parity_step("c");
+    c.needs = vec!["a".to_string()];
+    assert_ledger_and_reduce_agree(vec![parity_step("a"), b, c], &["ok", "ok"]);
+
+    // The routed form: a false `if:` is recorded and passed over.
+    let mut skipped = parity_step("skipped");
+    skipped.if_condition = Some("failure()".to_string());
+    assert_ledger_and_reduce_agree(
+        vec![parity_step("first"), skipped, parity_step("last")],
+        &["ok", "ok"],
+    );
+}
+
+#[test]
+fn a_run_step_reply_concludes_the_same_way_in_the_ledger_and_in_reduce() {
+    let mut run = parity_step("gates");
+    run.run = vec!["cargo test".to_string()];
+    run.expect = crate::types::FlowExpect::Json;
+    assert_ledger_and_reduce_agree(vec![run], &[r#"{"success": false}"#]);
+}

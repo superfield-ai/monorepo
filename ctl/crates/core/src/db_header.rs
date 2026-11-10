@@ -31,27 +31,23 @@ use crate::types::{
 /// envelope's own shape changes.
 pub const SCHEMA_VERSION: u32 = 14;
 
-/// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
-/// in characters. Every step of every flow execution appends one of these
-/// and the whole database is rewritten on every save — an unbounded model
-/// response, times however many steps a long-running flow accumulates,
-/// makes both grow without limit. Matches `forge-workflow`'s `CI_OUTPUT_LIMIT`
-/// in spirit: this is retained for audit/history, not re-parsed, so
-/// truncating it costs nothing functional — the spin-check transcript that
-/// *does* read `.response` back already caps itself to 200 characters
-/// per step (`workctl/src/flow_engine.rs`), and the value actually used for
-/// prompt interpolation (`exec.state.variables`) is captured separately,
-/// before this truncation, and is never touched by it.
-const MAX_PERSISTED_STEP_RESPONSE_CHARS: usize = 4000;
+// The persisted-response ceiling and its truncation live with `reduce`, the one
+// place a step is recorded.
+use forge_flow_model::reduce::{reduce, Event as ModelEvent, ExecState, Verdict};
+#[cfg(test)]
+use forge_flow_model::reduce::MAX_PERSISTED_STEP_RESPONSE_CHARS;
 
-/// Truncate to `max` characters, counted in characters not bytes so a
-/// multi-byte character near the cut can't panic the slice.
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+/// A registered flow as the model reads it: its live steps.
+fn flow_of(registered: &RegisteredFlow) -> forge_flow_model::types::Flow {
+    forge_flow_model::types::Flow {
+        format_version: None,
+        mode: None,
+        name: registered.name.clone(),
+        steps: registered.steps.clone(),
+        vendor: registered.vendor.clone(),
+        worktree: Default::default(),
+        triggers: registered.triggers.clone(),
     }
-    let kept: String = s.chars().take(max).collect();
-    format!("{}...", kept)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
