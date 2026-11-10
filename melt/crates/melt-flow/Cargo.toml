@@ -1,23 +1,43 @@
 [package]
 name = "melt-flow"
-description = "Graph runner speaking the flowd wire protocol. Replaces LangGraph and Temporal."
+description = "The product worker host: runs a versioned flow as one queue task on the shared flow driver, with model calls through melt-inference and the event log in the product's Postgres."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# The default tree is database-free: a product worker links melt-worker, melt-inference and the two shared flow
+# crates. tests/boundary.rs holds that line. The API-server half (`log_ops`) is behind `api-server`.
 [dependencies]
-# The lease store behind `lease_broker::LeaseBroker`.
-melt-cred = { version = "0.1.0", path = "../melt-cred" }
-fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
+# The shared flow engine (owner decision 1 of ctl/docs/technical/control-flow-design.md, melt/docs/decisions.md).
+forge-flow = { version = "0.19.0", path = "../../../crates/flow" }
+forge-flow-model = { version = "0.19.0", path = "../../../crates/flow-model" }
+melt-worker = { version = "0.1.0", path = "../melt-worker" }
+melt-inference = { version = "=0.1.0", path = "../melt-inference" }
 serde_json = "1"
 sha2 = "0.10"
-# gRPC carrier for the flowd execution-attempt protocol. Bought under step 5 of "Buy versus build"
-# (melt/docs/decisions.md, "melt-flow buys tonic and prost"). The messages in src/pb are generated from proto/flowd.proto
-# with tonic-build outside the build (no build script, no protoc at build time). No ctl crate is linked.
-tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "tls"] }
-prost = "0.13"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+# One small runtime drives the async InferenceClient from the worker's handler threads.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
+# The API server half: the flow.log.append and flow.log.replay app ops over the product's Postgres.
+melt-pg = { version = "0.1.0", path = "../melt-pg", optional = true }
+melt-queue = { version = "0.1.0", path = "../melt-queue", optional = true }
+
+[features]
+# Off by default. The API server (never a worker) turns it on to register the log app ops.
+api-server = ["dep:melt-pg", "dep:melt-queue"]
 
 [dev-dependencies]
-tokio-stream = { version = "0.1", features = ["net"] }
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-data = { version = "0.1.0", path = "../melt-data" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-queue = { version = "0.1.0", path = "../melt-queue" }
+anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
+melt-http = { version = "0.1.0", path = "../melt-http", default-features = false }
+melt-quic = { version = "0.1.0", path = "../melt-quic" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+melt-test = { version = "=0.1.0", path = "../melt-test" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[[test]]
+name = "host_flow"
+required-features = ["api-server"]

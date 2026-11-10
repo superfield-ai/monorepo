@@ -563,13 +563,15 @@ pub fn inventory_for(declared: &DeliveryDeclared) -> Vec<Consumer> {
     v.push(typical_app_profile(&image_and_volume, &delivery, declared));
     v.push(Consumer {
         id: "examples".into(),
-        what: "`melt/examples/agent-graph` and `melt/examples/wham-demo`: library examples, none deploys through the launcher".into(),
+        what:
+            "`melt/examples/wham-demo`: a library example, it does not deploy through the launcher"
+                .into(),
         user: "none".into(),
         image: "none".into(),
         mounts: "none".into(),
         network: "none".into(),
         credentials: "none".into(),
-        not_native: Some("neither example depends on melt-runtime or starts a container".into()),
+        not_native: Some("the example depends on no launcher crate and starts no container".into()),
         gaps: vec![],
         required: vec![],
         proofs: vec![],

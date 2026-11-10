@@ -1,23 +1,44 @@
-//! Application-owned graph runner for Melt.
+//! The product worker host: Melt runs a product's versioned flow as one queue task on the shared flow driver.
 //!
-//! Melt owns the graph semantics. The flowd protocol is a harness integration seam, so this crate links no ctl
-//! implementation crate and needs no development daemon at run time (a test reads `Cargo.toml` to hold that line).
-//! Steps, credentials, approvals and telemetry are ports (`runner`). The fixture adapters in `fixture` are advisory
-//! evidence only: no real container, credential host, flowd wire exchange or Postgres is behind them.
+//! The engine is the shared `forge-flow-model` (events, `reduce`, the event log) and `forge-flow` (the driver and its
+//! three ports). This crate holds no transition logic. It supplies the ports a product worker needs
+//! (`docs/design/flow.md`):
+//!
+//! * [`prompt_port::InferencePromptPort`]: a prompt step is a model call, or a batch that parks the task, through
+//!   `melt-inference`. A reissued batch step adopts the recorded batch and submits nothing.
+//! * [`log_store::AppOpLogStore`]: the event log in the product's Postgres, through the queue API's app ops. The
+//!   worker holds no database credentials. `log_ops` (feature `api-server`) is the API server half.
+//! * No run port. A flow with a `run` step is refused by step id before any step starts.
+//!
+//! [`host::FlowHandler`] ties them together as a `melt_worker::Handler`.
+//!
+//! The graph runner this crate once held (`GraphIntent`, `HumanApproval`, the file journal, and the flowd wire
+//! adapters) is gone. It was a second graph engine (design finding F9). Each removed item fails to compile:
+//!
+//! ```compile_fail
+//! use melt_flow::graph::GraphIntent;
+//! ```
+//!
+//! ```compile_fail
+//! use melt_flow::graph::ActionIntent::HumanApproval;
+//! ```
+//!
+//! ```compile_fail
+//! use melt_flow::journal::FileJournal;
+//! ```
+//!
+//! ```compile_fail
+//! use melt_flow::runner::run_graph;
+//! ```
+//!
+//! The dependency half (no database crate, no tonic, both shared flow crates, no ctl crate) is
+//! `tests/boundary.rs`.
 
-// Plan: melt-agent-flow-runtime
-// Intent: first subset of application-owned graph semantics (see docs/prototypes/hero-pass/coverage.md).
-// Status: runner, durable journal, fixture adapters and the melt-cred lease broker (`lease_broker`) built. The flowd wire adapter and the melt-runtime provider
-// adapter are not built (see melt/docs/architecture.md, "melt-flow").
-pub mod fixture;
-pub mod flowd;
-pub mod graph;
-#[allow(clippy::all, unused_qualifications, missing_docs)]
-#[rustfmt::skip]
-pub mod pb {
-    include!("pb/flowd.v2.rs");
-}
-pub mod journal;
-pub mod lease_broker;
-pub mod runner;
-pub mod runtime;
+// Plan: melt-flow-product-worker-host
+// Intent: melt-flow is the product worker host on the shared flow driver, not a second graph engine.
+// Status: built. See melt/docs/architecture.md, "melt-flow".
+pub mod host;
+#[cfg(feature = "api-server")]
+pub mod log_ops;
+pub mod log_store;
+pub mod prompt_port;

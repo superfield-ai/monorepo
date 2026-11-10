@@ -32,7 +32,7 @@ melt is a reference implementation that apps build on. `melt new` writes an app 
 | Data layer | ORMs, hosted KMS SDKs | JSON Schema, AES-GCM envelope | blueprint data rules | `melt-data`, `melt-cred` |
 | Authentication | Auth0, Clerk, jsonwebtoken | WebAuthn, JWT with pinned ES256 | blueprint auth rules | `melt-auth` |
 | ETL | Airbyte, Fivetran | IMAP, source adapter trait | blueprint etl rules | `melt-etl` |
-| Agent graphs | LangGraph, Temporal | flowd wire protocol | ctl flowd and workctl | `melt-flow` |
+| Agent graphs | LangGraph, Temporal | the shared flow driver | `forge-flow-model` and `forge-flow` | `melt-flow` |
 | HTTP server and client | axum, actix, reqwest | HTTP/1.1, HTTP/2 | none, melt buys `hyper` and `hyper-util`'s client and writes the layers above | `melt-http` |
 | Model inference client | Anthropic SDK, OpenAI SDK | HTTP and JSON through `melt-http`, behind a provider-neutral `Provider` trait | none; rig-core's codec is a provisional exception behind a feature (`docs/decisions.md`, 2026-11-04) | `melt-inference` |
 | Web pages and server-driven UI | none, wham is the starting point | HTTP, HTML, WebAssembly, a melt UI wire format | wham as the exemplar wasm renderer | `melt-ui`, `examples/wham-demo` |
@@ -91,9 +91,8 @@ anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it
 ### M6: agent graphs
 
 - Read ctl's flowd protocol and workctl. Write `docs/design/flow.md`.
-- `melt-flow`: a small graph runner that speaks the flowd wire protocol, so workctl can drive it. Steps run through `melt-runtime`, get secrets from `melt-cred`, and emit spans to `melt-telemetry`.
-- Examples: a linear graph (fetch, summarize, store), a fan-out graph with a join, a human-approval graph.
-- Exit: each example runs end to end with no crate outside this workspace except the named exceptions.
+- `melt-flow`: the product worker host on the shared flow driver (`docs/design/flow.md`). A product runs a versioned flow as one queue task. Prompt steps go to the model through `melt-inference`, and the event log lives in the product's Postgres through the queue API. Superseded on 10 November 2026: the small graph runner that spoke the flowd wire protocol, with its examples (decision 2026-11-10 in `decisions.md`).
+- Exit: `tests/host_flow.rs` runs a flow end to end against a real API server, Postgres, and the model double, and a batch step parks the task and is adopted, not resubmitted, when it wakes.
 
 ### M7: web pages and server-driven UI
 
