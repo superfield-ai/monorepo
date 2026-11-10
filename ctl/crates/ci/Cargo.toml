@@ -33,11 +33,11 @@ forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-client = { path = "../flowd-client" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
 
-# The receipt key and `sign_ci_step`: the one signing path a CI result's
-# executor receipt is made with (`executor-trust-receipts-producer`).
-forge-flowd = { path = "../flowd" }
-
 [dev-dependencies]
+# The in-process flowd the tests resolve against. Dev-only: the server crate is
+# never a normal dependency (`technical/flowd.md`: workctl never links it).
+# The receipt key and `sign_ci_step` live in forge-core.
+forge-flowd = { path = "../flowd" }
 forge-test-skip = { path = "../test-skip" }
 # `RunExecutor::run_full_env_with_grants` sends a confined step to flowd
 # instead of resolving capability grants in-process (`flowd-switch-run-executor`):

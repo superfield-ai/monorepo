@@ -268,11 +268,11 @@ pub fn outcome_was_interrupted(
 /// Did flowd stop the run on purpose: an operator's `forgectl ci cancel`, a
 /// revocation, or the output budget? Such a run is still not a verdict, but
 /// it is no infrastructure failure either, and running it again would undo
-/// the stop. flowd writes [`forge_flowd::run_cancel::RUN_STOPPED_PREFIX`] or
-/// [`forge_flowd::output::OUTPUT_LIMIT_EXCEEDED`] into the run's stderr.
+/// the stop. flowd writes [`forge_flowd_protocol::RUN_STOPPED_PREFIX`] or
+/// [`forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED`] into the run's stderr.
 pub fn run_was_stopped(stderr: &str) -> bool {
-    stderr.contains(forge_flowd::run_cancel::RUN_STOPPED_PREFIX)
-        || stderr.contains(forge_flowd::output::OUTPUT_LIMIT_EXCEEDED)
+    stderr.contains(forge_flowd_protocol::RUN_STOPPED_PREFIX)
+        || stderr.contains(forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED)
 }
 
 /// `ctl-sandbox-build-prunes-live-run-tags`: the `forge-sandbox/*` tag docker
@@ -993,7 +993,7 @@ mod tests {
     fn a_run_flowd_stopped_on_purpose_is_lost_with_no_class() {
         let line = format!(
             "{}cancelled by uid 1000 (forgectl ci cancel)",
-            forge_flowd::run_cancel::RUN_STOPPED_PREFIX
+            forge_flowd_protocol::RUN_STOPPED_PREFIX
         );
         let stopped = run_ci_script(&format!("echo '{line}' >&2; exit 137"), None);
         assert!(!stopped.green && stopped.interrupted, "{stopped:?}");
@@ -1002,7 +1002,7 @@ mod tests {
         let over = run_ci_script(
             &format!(
                 "echo '{}: retained output exceeded' >&2; exit 137",
-                forge_flowd::output::OUTPUT_LIMIT_EXCEEDED
+                forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED
             ),
             None,
         );

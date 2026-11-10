@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Diagnostic marker recorded when output limit is exceeded.
-pub const OUTPUT_LIMIT_EXCEEDED: &str = "OUTPUT_LIMIT_EXCEEDED";
+pub use forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED;
 
 /// Default per-run maximum output bytes (50 MiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 50 * 1024 * 1024;

@@ -5,7 +5,7 @@
 //! node holds a receipt key. It folds the scheduler's persisted
 //! [`JobRunState`] into one [`JobEvidence`]: one selected attempt per job,
 //! the producer digests the driver recorded, and a receipt for every
-//! succeeded job signed through `forge_flowd::receipt::sign_ci_manifest`
+//! succeeded job signed through `forge_core::receipt_key::sign_ci_manifest`
 //! (the one signing path) over one shared manifest that lists every receipt
 //! step. Nothing here verifies: verification stays at the merge gate
 //! (`forge_core::job_evidence_gate`).
@@ -16,7 +16,7 @@
 
 use forge_core::executor_trust;
 use forge_flow::{JobGraph, JobRunState, JobState};
-use forge_flowd::receipt::{sign_ci_manifest, CiStepClaim, ReceiptKey};
+use forge_core::receipt_key::{sign_ci_manifest, CiStepClaim, ReceiptKey};
 use forge_flowd_protocol::job_evidence::{
     evidence_step_id, EvidenceJobSpec, JobAttemptEvidence, JobEvidence, JobEvidenceEntry,
     JobOutcome, JOB_EVIDENCE_SCHEMA,

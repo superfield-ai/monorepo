@@ -15,7 +15,7 @@ use forge_core::plan::results::{
     write_step_result, ResultKey, StepResultFile, RESULT_FORMAT_VERSION,
 };
 use forge_core::StepConclusion;
-use forge_flowd::receipt::ReceiptKey;
+use forge_core::receipt_key::ReceiptKey;
 use std::path::Path;
 
 /// The step name the gate looks for.
