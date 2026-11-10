@@ -152,8 +152,7 @@ pub fn validate_ci(
     sandbox_image: &str,
     file: &str,
 ) -> Result<(), String> {
-    let capability_lists = std::iter::once(ci.capabilities.as_slice())
-        .chain(ci.workflow.iter().map(|s| s.capabilities.as_slice()));
+    let capability_lists = std::iter::once(ci.capabilities.as_slice());
     if !is_declared(&ci.sandbox, &ci.require) {
         if let Some(warning) = undeclared_privilege_warning(file, capability_lists, &ci.docker_args)
         {

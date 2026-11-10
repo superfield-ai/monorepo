@@ -1288,6 +1288,25 @@ impl GateFlowPin {
         hex
     }
 
+    /// A flow file with one `run:` step per `(id, command)` pair, and the pin
+    /// that names it: `(file text, pin)`. The commands are written as JSON
+    /// strings, which YAML reads as written. For the fixtures that need a gate
+    /// file whose steps they choose, and for tooling that must not hand-write
+    /// YAML.
+    pub fn render(name: &str, path: &str, steps: &[(&str, &str)]) -> (String, GateFlowPin) {
+        let mut text = format!("name: {name}\nsteps:\n");
+        for (id, command) in steps {
+            let command = serde_json::to_string(command).unwrap_or_default();
+            text.push_str(&format!("  - id: {id}\n    run: {command}\n"));
+        }
+        let pin = GateFlowPin {
+            name: name.to_string(),
+            path: path.to_string(),
+            digest: GateFlowPin::digest_of(text.as_bytes()),
+        };
+        (text, pin)
+    }
+
     /// Whether `digest` is `sha256:` followed by 64 lowercase hex digits.
     pub fn digest_is_sha256(digest: &str) -> bool {
         digest

@@ -141,7 +141,12 @@ mod producer {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
-        std::fs::write(repo.join(".forgectl.yaml"), "ci:\n  command: cargo test\n").unwrap();
+        std::fs::write(repo.join(".forgectl.yaml"), "ci:\n  workflow: gate.yaml\n").unwrap();
+        std::fs::write(
+            repo.join("gate.yaml"),
+            "name: gate\nsteps:\n  - id: ci\n    run: cargo test\n",
+        )
+        .unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "trunk"]);
         let sha = git(&repo, &["rev-parse", "HEAD"]);

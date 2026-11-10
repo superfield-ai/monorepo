@@ -14,7 +14,8 @@ use std::path::PathBuf;
 
 const STEP: &str = "gates";
 const NOW: u64 = 1_000;
-const TRUNK_YAML: &str = "ci:\n  workflow:\n    - name: gates\n      run: cargo test\n";
+const TRUNK_YAML: &str = "ci:\n  workflow: gate.yaml\n";
+const GATE_FLOW: &str = "name: gate\nsteps:\n  - id: gates\n    run: cargo test\n";
 
 struct Fixture {
     root: PathBuf,
@@ -39,7 +40,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn commit_yaml(repo: &Path, yaml: &str, msg: &str) -> String {
-    std::fs::write(repo.join(".forgectl.yaml"), yaml).unwrap();
+    commit_files(repo, &[(".forgectl.yaml", yaml)], msg)
+}
+
+fn commit_files(repo: &Path, files: &[(&str, &str)], msg: &str) -> String {
+    for (path, text) in files {
+        std::fs::write(repo.join(path), text).unwrap();
+    }
     git(repo, &["add", "."]);
     git(repo, &["commit", "-q", "-m", msg]);
     git(repo, &["rev-parse", "HEAD"])
@@ -66,7 +73,11 @@ fn fixture(name: &str, pin: Option<&str>) -> Fixture {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
-    let trunk_sha = commit_yaml(&repo, TRUNK_YAML, "trunk");
+    let trunk_sha = commit_files(
+        &repo,
+        &[(".forgectl.yaml", TRUNK_YAML), ("gate.yaml", GATE_FLOW)],
+        "trunk",
+    );
     let store = root.join("proj.plan");
     forge_core::plan::bootstrap(&store).unwrap();
     let key = ReceiptKey::generate("rk-test", "node-test").unwrap();
@@ -190,11 +201,10 @@ fn a_pinned_policy_result_signs_the_pinned_manifest_and_passes_the_gate() {
 }
 
 #[test]
-fn a_candidate_that_keeps_the_gate_step_still_signs_the_pinned_digest() {
+fn a_candidate_that_leaves_the_gate_file_alone_still_signs_the_pinned_digest() {
     let f = fixture("cand-ok", None);
     git(&f.repo, &["checkout", "-q", "-b", "cand"]);
-    let extra = format!("{TRUNK_YAML}    - name: extra\n      run: echo hi\n");
-    let sha = commit_yaml(&f.repo, &extra, "add a step");
+    let sha = commit_files(&f.repo, &[("notes.txt", "hello")], "unrelated change");
     git(&f.repo, &["checkout", "-q", "main"]);
     // The digest binds the commit, so the operator pins this candidate's.
     let digest = pinned_digest(&f.repo, &sha);
@@ -238,9 +248,9 @@ fn an_unreadable_trunk_policy_fails_closed() {
 fn a_candidate_that_alters_a_gate_step_fails_closed() {
     let f = fixture("altered", None);
     git(&f.repo, &["checkout", "-q", "-b", "cand"]);
-    let sha = commit_yaml(
+    let sha = commit_files(
         &f.repo,
-        "ci:\n  workflow:\n    - name: gates\n      run: true\n",
+        &[("gate.yaml", "name: gate\nsteps:\n  - id: gates\n    run: 'true'\n")],
         "weaken",
     );
     git(&f.repo, &["checkout", "-q", "main"]);
@@ -254,9 +264,9 @@ fn a_candidate_that_alters_a_gate_step_fails_closed() {
 fn a_candidate_that_removes_a_gate_step_fails_closed() {
     let f = fixture("removed", None);
     git(&f.repo, &["checkout", "-q", "-b", "cand"]);
-    let sha = commit_yaml(
+    let sha = commit_files(
         &f.repo,
-        "ci:\n  workflow:\n    - name: other\n      run: cargo test\n",
+        &[("gate.yaml", "name: gate\nsteps:\n  - id: other\n    run: cargo test\n")],
         "drop gate",
     );
     git(&f.repo, &["checkout", "-q", "main"]);

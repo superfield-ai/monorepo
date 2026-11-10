@@ -19,7 +19,7 @@ use forge_flowd::receipt::ReceiptKey;
 use forge_flowd_client::{BeginExecutionOptions, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, InstallProfile, ManifestDefaults, ManifestStep,
+    BearerToken, Endpoint, ExecutionSpec, InstallProfile, ManifestDefaults, 
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,7 +120,16 @@ async fn world(
     git(&repo, &["config", "user.email", "t@flowd"]);
     git(&repo, &["config", "user.name", "t"]);
     std::fs::write(repo.join("README.md"), "# p\n").unwrap();
-    git(&repo, &["add", "README.md"]);
+    // The gate's one step lives in a flow file on trunk; the project pins it
+    // by path and digest (`flowd-gate-steps-from-pinned-flow-file`).
+    let (flow_text, gate_flow) = forge_flowd_protocol::GateFlowPin::render(
+        "gate",
+        ".forgectl/gate.yaml",
+        &[("ci", command)],
+    );
+    std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+    std::fs::write(repo.join(&gate_flow.path), flow_text).unwrap();
+    git(&repo, &["add", "README.md", &gate_flow.path]);
     git(&repo, &["commit", "-m", "initial"]);
     let sha = git(&repo, &["rev-parse", "HEAD"]);
 
@@ -129,15 +138,7 @@ async fn world(
         repository: repo.display().to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/heads/staging/merge".to_string()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-            name: "gate".to_string(),
-            steps: vec![ManifestStep {
-                id: "ci".to_string(),
-                command: command.to_string(),
-                timeout_seconds: None,
-            }],
-        },
-        policy_adoption: None,
+        gate_flow,
         execution_profile: "ci-unprivileged".to_string(),
         image: "ci-image:latest".to_string(),
         builder_image: "docker:27".to_string(),

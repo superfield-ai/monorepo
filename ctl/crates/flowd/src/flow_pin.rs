@@ -106,6 +106,5 @@ fn read_at(clone: &Path, oid: &str, path: &str) -> Result<Vec<u8>, ProtocolError
     Ok(out.stdout)
 }
 
-#[cfg(test)]
-#[path = "flow_pin_tests.rs"]
-mod tests;
+// The tests are `include!`d into `execution.rs`'s test module
+// (`flow_pin_tests.rs`), where they share the attempt-engine harness.
