@@ -205,7 +205,7 @@ fn begin(project: &str, key: &str) -> tonic::Request<pb::BeginExecutionRequest> 
 /// name. No project can take every slot.
 #[tokio::test]
 async fn one_project_cannot_take_every_build_slot() {
-    assert!(MAX_BUILDS_PER_PROJECT < MAX_CONCURRENT_BUILDS);
+    const { assert!(MAX_BUILDS_PER_PROJECT < MAX_CONCURRENT_BUILDS) };
     let store = SessionStore::new("tenants");
     store.register_simple_session(TOKEN, "s-tenants", vec!["run.submit".to_string()], u64::MAX);
     let svc = FlowdService::new_with_session_store("tenants", store)
