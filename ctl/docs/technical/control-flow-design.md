@@ -164,12 +164,12 @@ the wake-up.
 flowd keeps its written role: grants, secrets, confined spawn, gates, and the
 audit log. Three things change.
 
-- **Pins, not copies.** A registered project names its gate flow file by
-  path. flowd reads that file from the trunk commit the candidate is measured
-  against, never from the candidate's own tree, and reads the steps with the
-  shared parser. It records the file's path and digest in the manifest. A
-  change to the gate file takes effect once it merges, with no operator
-  re-pin (owner decision 2). `gate_workflow` step lists and the
+- **Pins, not copies.** A registered project's policy names its gate flow
+  file by path and digest. flowd reads that file, refuses it when its digest
+  is not the pinned one, and reads the steps with the shared parser. A
+  candidate never supplies its own gate file. It records the file's path and
+  digest in the manifest. A change to the gate file takes effect only when an
+  operator pins the new digest (owner decision 2). `gate_workflow` step lists and the
   step lists of application registrations go away. The rule of zero
   caller-asserted scope is kept: a caller still sends only a pin (R7).
 - **One CI gate source.** The flow file in the repository is the only list of
@@ -273,7 +273,7 @@ Settled by the owner on 2026-11-10.
 | # | Decision | Answer | Basis |
 |---|---|---|---|
 | 1 | `forge-flow-model` and `forge-flow` move to the shared `crates/` directory, and Melt may link them | Yes | `docs/engineering-strategy.md` lets Melt link listed Superfield libraries and bars only the harness binaries from products. Out of `ctl/`, the two crates are libraries, not harness. |
-| 2 | Where a gate's steps come from, and how a change to them takes effect | The gate flow file on trunk. A merged change takes effect with no operator re-pin | Owner answer. A candidate is still gated by trunk's file, never its own, which keeps the rule of `policy-pinned-manifest` that a change cannot erase its own gate. |
+| 2 | Where a gate's steps come from, and how a change to them takes effect | The flow file pinned by path and digest in flowd's policy. A change takes effect when an operator pins the new digest | Owner answer, 2026-11-10. It replaces an earlier answer of the same day (trunk's file, no operator re-pin). A pinned digest keeps the rule of `policy-pinned-manifest` that a change cannot erase its own gate. |
 | 3 | An unconfined `run` step is refused outside `--debug-no-sandbox` | Yes | `universal-isolation.md`, `flowd.md`, and `architecture.md` already say a run step is never unconfined. |
 | 4 | `melt-worker` gains a parked outcome | Yes | Melt puts slow work on the queue and runs sparse workers. A worker blocked for hours breaks both. The change is additive. |
 
