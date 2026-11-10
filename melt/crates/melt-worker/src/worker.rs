@@ -15,6 +15,11 @@
 //!   wake stream is up, and a reconnect of the stream triggers one fresh claim attempt.
 //! - A handler gets a [`Cancel`] it can poll. It is set when the claim is lost and when the drain grace expires.
 //!   Cancellation does not undo effects, and the report names abandoned work without claiming otherwise.
+//! - A handler that waits on outside work, such as a model batch, returns [`Outcome::Parked`]. The worker sends
+//!   `worker.park` under the live token, frees its slot at once, and the queue wakes the task at `wake_after` on any
+//!   worker of the type. A park does not use the task's failure budget. An API server without `worker.park` gets a
+//!   retryable failure that names the missing op, never a silent weaker park (docs/design/scheduler.md, "Parked
+//!   tasks").
 //! - Audit records carry SHA-256 hashes of input and output, never the data (WORKER-D-005, WORKER-X-008).
 //! - A handler that makes a large file hands it to the API server with [`PayloadOut::put_payload`]: one streamed
 //!   call under the live claim token, never held whole, retried from byte zero after a transient failure. The
@@ -205,6 +210,13 @@ pub trait Api: Send + Sync {
         terminal: bool,
     ) -> Result<FailureDisposition, ApiError>;
     fn audit(&self, record: &AuditRecord) -> Result<(), ApiError>;
+
+    /// End the claim with a park (`worker.park`): the queue keeps the task as pending, wakes it after
+    /// `wake_after_secs` (0 to [`MAX_PARK_SECS`]), and does not count the claim against its failure budget. The
+    /// default is `Unsupported`, and the worker then reports a retryable failure that names the op.
+    fn park(&self, _task_id: &str, _token: &str, _wake_after_secs: u32) -> Result<(), ApiError> {
+        Err(ApiError::Unsupported("worker.park".into()))
+    }
 
     /// Register this incarnation before the first claim. A second incarnation under the same worker ID is rejected.
     fn register(
@@ -475,7 +487,18 @@ pub enum Outcome {
     Retry(String),
     /// Failed in a way retrying cannot fix, such as bad input.
     Terminal(String),
+    /// Waiting on outside work. The claim ends now and the task is claimed again, on any worker of the type, once
+    /// `wake_after` has passed. It keeps its id, payload and idempotency key, and the park does not count against
+    /// `max_attempts`. `wake_after` is rounded up to whole seconds and may be at most [`MAX_PARK_SECS`] seconds: a
+    /// longer wait parks again when it wakes.
+    Parked { wake_after: Duration },
 }
+
+/// The longest wait one park may ask for, in seconds: one day. The queue refuses a longer one.
+pub const MAX_PARK_SECS: u32 = 86_400;
+
+/// The audit status and error text of a park the API server does not offer.
+pub const PARK_UNSUPPORTED: &str = "park_unsupported";
 
 pub trait Handler: Send + Sync {
     fn handle(&self, task: &Task) -> Outcome;
@@ -594,6 +617,8 @@ pub fn hash_hex(data: &[u8]) -> String {
 pub struct Report {
     pub completed: u64,
     pub retried: u64,
+    /// Tasks whose handler returned [`Outcome::Parked`] and whose park the API applied. Their slots were freed.
+    pub parked: u64,
     pub dead_by_worker: u64,
     pub panicked: u64,
     /// Results dropped because the claim was lost.
@@ -789,6 +814,7 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         match result {
                             Processed::Completed => r.completed += 1,
                             Processed::Retried => r.retried += 1,
+                            Processed::Parked => r.parked += 1,
                             Processed::Dead => r.dead_by_worker += 1,
                             Processed::Panicked(disposition) => {
                                 r.panicked += 1;
@@ -1080,6 +1106,8 @@ fn wake_loop<A: Api>(
 enum Processed {
     Completed,
     Retried,
+    /// The API applied the park. The task waits as pending for its wake time.
+    Parked,
     Dead,
     Panicked(Option<FailureDisposition>),
     LostClaim,
@@ -1093,6 +1121,7 @@ impl Processed {
         match self {
             Processed::Completed => "completed",
             Processed::Retried => "retried",
+            Processed::Parked => "parked",
             Processed::Dead => "dead",
             Processed::Panicked(_) => "panicked",
             Processed::LostClaim => "lost_claim",
@@ -1159,7 +1188,8 @@ fn process<A: Api, H: Handler>(
         run_task(api, handler, cfg, retry, task, held, &telemetry)
     };
     let end = unix_nanos().max(start);
-    let ok = matches!(result, Processed::Completed);
+    // A park is not an error: the task span ends well and names the outcome.
+    let ok = matches!(result, Processed::Completed | Processed::Parked);
     let added = telemetry.close();
     let mut attributes = serde_json::json!({
         "melt.task.id": task.id,
@@ -1314,6 +1344,7 @@ fn run_task<A: Api, H: Handler>(
                 Processed::LostClaim
             }
         },
+        Ok(Outcome::Parked { wake_after }) => park(api, task, wake_after, &audit),
         Ok(Outcome::Terminal(why)) => match api.fail(&task.id, &task.token, &why, true) {
             Ok(FailureDisposition::RetryScheduled) => {
                 audit("run", b"", "retry");
@@ -1328,6 +1359,54 @@ fn run_task<A: Api, H: Handler>(
                 Processed::LostClaim
             }
         },
+    }
+}
+
+/// Report a parked outcome. Reached only once the claim is still ours: the late and lost cases return before it.
+fn park<A: Api>(
+    api: &A,
+    task: &Task,
+    wake_after: Duration,
+    audit: &dyn Fn(&str, &[u8], &str),
+) -> Processed {
+    // Whole seconds, rounded up, so the task never wakes before the handler asked.
+    let secs = wake_after
+        .as_secs()
+        .saturating_add(u64::from(wake_after.subsec_nanos() > 0));
+    let retry = |why: String, status: &str| match api.fail(&task.id, &task.token, &why, false) {
+        Ok(FailureDisposition::RetryScheduled) => {
+            audit("run", b"", status);
+            Processed::Retried
+        }
+        Ok(FailureDisposition::Dead) => {
+            audit("run", b"", status);
+            Processed::Dead
+        }
+        Err(_) => {
+            audit("run", b"", "fail_report_failed");
+            Processed::LostClaim
+        }
+    };
+    let Some(secs) = u32::try_from(secs).ok().filter(|s| *s <= MAX_PARK_SECS) else {
+        // Never clamped: a shorter park than asked would wake the handler early without saying so.
+        return retry(
+            format!("parked outcome asked for {secs} seconds, above the {MAX_PARK_SECS} a park allows"),
+            "park_invalid",
+        );
+    };
+    match api.park(&task.id, &task.token, secs) {
+        Ok(()) => {
+            audit("run", b"", "parked");
+            Processed::Parked
+        }
+        Err(ApiError::Unsupported(m)) => retry(
+            format!("handler parked, but the API server does not offer worker.park ({m})"),
+            PARK_UNSUPPORTED,
+        ),
+        Err(_) => {
+            audit("run", b"", "park_report_failed");
+            Processed::LostClaim
+        }
     }
 }
 
@@ -1494,6 +1573,297 @@ mod tests {
             Ok(ActivityAck { draining: false })
         );
         assert_eq!(*api.0.lock().unwrap(), vec![1, 2]);
+    }
+
+    /// A fake API that records the calls a task run makes. `park` answers as `park_answer` says.
+    struct Recording {
+        calls: Mutex<Vec<String>>,
+        audits: Mutex<Vec<String>>,
+        park_answer: Option<ApiError>,
+        reject_heartbeat: bool,
+    }
+
+    impl Recording {
+        fn new(park_answer: Option<ApiError>) -> Recording {
+            Recording {
+                calls: Mutex::new(Vec::new()),
+                audits: Mutex::new(Vec::new()),
+                park_answer,
+                reject_heartbeat: false,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn audits(&self) -> Vec<String> {
+            self.audits.lock().unwrap().clone()
+        }
+
+        fn note(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Api for Recording {
+        fn claim(&self, _: &str, _: &str, _: u32) -> Result<Option<Task>, ApiError> {
+            Ok(None)
+        }
+        fn start(&self, _: &str, _: &str) -> Result<(), ApiError> {
+            self.note("start".into());
+            Ok(())
+        }
+        fn heartbeat(&self, _: &str, _: &str, _: u32) -> Result<(), ApiError> {
+            if self.reject_heartbeat {
+                Err(ApiError::Rejected("claim lost".into()))
+            } else {
+                Ok(())
+            }
+        }
+        fn submitting(&self, _: &str, _: &str) -> Result<(), ApiError> {
+            self.note("submitting".into());
+            Ok(())
+        }
+        fn complete(&self, _: &str, _: &str) -> Result<(), ApiError> {
+            self.note("complete".into());
+            Ok(())
+        }
+        fn fail(
+            &self,
+            _: &str,
+            _: &str,
+            error: &str,
+            terminal: bool,
+        ) -> Result<FailureDisposition, ApiError> {
+            self.note(format!("fail terminal={terminal} error={error}"));
+            Ok(FailureDisposition::RetryScheduled)
+        }
+        fn audit(&self, r: &AuditRecord) -> Result<(), ApiError> {
+            self.audits.lock().unwrap().push(r.status.clone());
+            Ok(())
+        }
+        fn park(&self, _: &str, _: &str, secs: u32) -> Result<(), ApiError> {
+            self.note(format!("park {secs}"));
+            match &self.park_answer {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn unit_cfg(claim_secs: u32) -> WorkerConfig {
+        WorkerConfig {
+            agent_type: "test".into(),
+            worker_id: "w".into(),
+            max_concurrent: 1,
+            claim_secs,
+            drain_secs: 1,
+            poll_ms: 50,
+            incarnation: None,
+            report_ms: 5000,
+        }
+    }
+
+    fn unit_task() -> Task {
+        Task {
+            id: "id".into(),
+            job_type: "work".into(),
+            payload: Value::Null,
+            idempotency_key: "key".into(),
+            attempt: 1,
+            max_attempts: 3,
+            token: "token".into(),
+            traceparent: None,
+        }
+    }
+
+    fn parks(_: &Task) -> Outcome {
+        Outcome::Parked {
+            wake_after: Duration::from_millis(1500),
+        }
+    }
+
+    #[test]
+    fn a_park_is_sent_under_the_token_with_the_delay_rounded_up() {
+        let api = Recording::new(None);
+        let result = process(
+            &api,
+            &parks,
+            &unit_cfg(30),
+            PayloadRetry::default(),
+            &unit_task(),
+            &Held::default(),
+            false,
+        );
+        assert!(matches!(result, Processed::Parked));
+        assert_eq!(api.calls(), ["start", "park 2"]);
+        assert_eq!(api.audits(), ["parked"]);
+    }
+
+    #[test]
+    fn an_unsupported_park_is_reported_as_a_named_retry() {
+        let api = Arc::new(Recording::new(Some(ApiError::Unsupported(
+            "unsupported_op: unknown worker API operation".into(),
+        ))));
+        let result = process(
+            &*api,
+            &parks,
+            &unit_cfg(30),
+            PayloadRetry::default(),
+            &unit_task(),
+            &Held::default(),
+            false,
+        );
+        assert!(matches!(result, Processed::Retried));
+        let calls = api.calls();
+        let fails: Vec<&String> = calls.iter().filter(|c| c.starts_with("fail")).collect();
+        assert_eq!(fails.len(), 1, "exactly one fail call: {calls:?}");
+        assert!(
+            fails[0].starts_with("fail terminal=false ") && fails[0].contains("worker.park"),
+            "a retryable failure that names the missing op: {}",
+            fails[0]
+        );
+        assert!(!calls.iter().any(|c| c == "complete" || c == "submitting"));
+        assert_eq!(api.audits(), [PARK_UNSUPPORTED]);
+
+        // Through the worker loop, the report counts a retry and no park.
+        struct OneTask(Recording, AtomicBool);
+        impl Api for OneTask {
+            fn claim(&self, _: &str, _: &str, _: u32) -> Result<Option<Task>, ApiError> {
+                if self.1.swap(true, Ordering::SeqCst) {
+                    Ok(None)
+                } else {
+                    Ok(Some(unit_task()))
+                }
+            }
+            fn start(&self, a: &str, b: &str) -> Result<(), ApiError> {
+                self.0.start(a, b)
+            }
+            fn heartbeat(&self, a: &str, b: &str, c: u32) -> Result<(), ApiError> {
+                self.0.heartbeat(a, b, c)
+            }
+            fn submitting(&self, a: &str, b: &str) -> Result<(), ApiError> {
+                self.0.submitting(a, b)
+            }
+            fn complete(&self, a: &str, b: &str) -> Result<(), ApiError> {
+                self.0.complete(a, b)
+            }
+            fn fail(
+                &self,
+                a: &str,
+                b: &str,
+                c: &str,
+                d: bool,
+            ) -> Result<FailureDisposition, ApiError> {
+                self.0.fail(a, b, c, d)
+            }
+            fn audit(&self, r: &AuditRecord) -> Result<(), ApiError> {
+                self.0.audit(r)
+            }
+            // `park` is left at the trait's default: an API that does not offer it.
+        }
+        let api = Arc::new(OneTask(Recording::new(None), AtomicBool::new(false)));
+        let stop = Shutdown::new();
+        let worker = Worker::new(unit_cfg(30), api.clone(), Arc::new(parks));
+        let watcher = {
+            let (api, stop) = (api.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(30);
+                while api.0.audits().is_empty() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                stop.trigger();
+            })
+        };
+        let report = worker.run(&stop);
+        watcher.join().unwrap();
+        assert_eq!((report.parked, report.retried), (0, 1), "{report:?}");
+        let calls = api.0.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("fail terminal=false")).count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(calls.iter().any(|c| c.contains("worker.park")), "{calls:?}");
+        assert_eq!(api.0.audits(), [PARK_UNSUPPORTED]);
+    }
+
+    #[test]
+    fn a_late_parked_outcome_is_dropped_like_any_other() {
+        // The drain abandoned the task before the handler returned.
+        let api = Recording::new(None);
+        let held = Held::default();
+        let abandon_first = |_: &Task| {
+            assert!(held.abandon(), "the drain wins the race in this test");
+            Outcome::Parked {
+                wake_after: Duration::from_secs(60),
+            }
+        };
+        let result = process(
+            &api,
+            &abandon_first,
+            &unit_cfg(30),
+            PayloadRetry::default(),
+            &unit_task(),
+            &held,
+            false,
+        );
+        assert!(matches!(result, Processed::Abandoned));
+        assert!(
+            !api.calls().iter().any(|c| c.starts_with("park") || c.starts_with("fail")),
+            "{:?}",
+            api.calls()
+        );
+        assert_eq!(api.audits(), ["abandoned"]);
+
+        // The heartbeat learned the claim was lost while the handler ran.
+        let mut api = Recording::new(None);
+        api.reject_heartbeat = true;
+        let slow_park = |_: &Task| {
+            std::thread::sleep(Duration::from_millis(600));
+            Outcome::Parked {
+                wake_after: Duration::from_secs(60),
+            }
+        };
+        // A one-second claim beats every 333 ms, so the rejected heartbeat lands before the handler returns.
+        let result = process(
+            &api,
+            &slow_park,
+            &unit_cfg(1),
+            PayloadRetry::default(),
+            &unit_task(),
+            &Held::default(),
+            false,
+        );
+        assert!(matches!(result, Processed::LostClaim));
+        assert!(
+            !api.calls().iter().any(|c| c.starts_with("park") || c.starts_with("fail")),
+            "{:?}",
+            api.calls()
+        );
+        assert_eq!(api.audits(), ["claim_lost"]);
+    }
+
+    #[test]
+    fn a_park_longer_than_a_day_is_a_named_retry_never_a_shorter_park() {
+        let api = Recording::new(None);
+        let too_long = |_: &Task| Outcome::Parked {
+            wake_after: Duration::from_secs(u64::from(MAX_PARK_SECS) + 1),
+        };
+        let result = process(
+            &api,
+            &too_long,
+            &unit_cfg(30),
+            PayloadRetry::default(),
+            &unit_task(),
+            &Held::default(),
+            false,
+        );
+        assert!(matches!(result, Processed::Retried));
+        let calls = api.calls();
+        assert!(!calls.iter().any(|c| c.starts_with("park")), "{calls:?}");
+        assert_eq!(api.audits(), ["park_invalid"]);
     }
 
     #[test]
