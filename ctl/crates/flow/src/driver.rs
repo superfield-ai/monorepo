@@ -350,6 +350,7 @@ impl<'a> Driver<'a> {
 
     fn perform(&mut self, key: &AttemptKey) -> PortReply {
         let state = &self.state;
+        // defeat-anchor: reissue-handle
         let handle = state.handle_of(key);
         let Some(step) = self.flow.steps.iter().find(|s| s.id == key.step_id) else {
             return PortReply::Refused {
