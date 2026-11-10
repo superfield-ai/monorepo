@@ -314,3 +314,144 @@ fn only_a_versioned_scheduled_job_workflow_passes_the_gate() {
     assert!(fake.calls.is_empty());
     assert!(!env.run_dir().exists(), "a refusal leaves no run directory");
 }
+
+// ---- golden capture (design step 13) ----
+// One fixed job workflow, sha, and clock, run through a fake executor. The
+// outcome JSON and the job evidence are compared to a fixture captured before
+// the driver became a fan-out host.
+
+const GOLDEN_WF: &str = r#"
+format_version: 1
+mode: scheduled
+name: gold
+jobs:
+  a:
+    outputs: [out.txt]
+    steps:
+      - {id: a1, run: echo a}
+      - {id: a2, run: echo a2}
+  b:
+    needs: [a]
+    inputs:
+      - {name: out.txt, from: a}
+    steps:
+      - {id: b1, run: echo b}
+  c:
+    needs: [a]
+    steps:
+      - {id: c1, run: echo c}
+  d:
+    needs: [b, c]
+    steps:
+      - {id: d1, run: echo d}
+  clean:
+    needs: [d]
+    if: always()
+    steps:
+      - {id: z1, run: echo z}
+"#;
+
+/// A receipt's attempt and execution ids are fresh uuids and its signature
+/// covers them.
+fn redact(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if k == "attempt_id"
+                    || k == "signature"
+                    || (k == "execution_id" && x != "run-1")
+                {
+                    *x = serde_json::json!("<redacted>");
+                } else {
+                    redact(x);
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(redact),
+        _ => {}
+    }
+}
+
+fn golden_json(passing: bool) -> serde_json::Value {
+    let env = Env::new(if passing { "golden-ok" } else { "golden-red" });
+    let mut fake = Fake::default();
+    fake.writes
+        .insert("a".into(), ("out.txt".into(), "payload".into()));
+    if !passing {
+        fake.fail_steps.insert("c1".into());
+    }
+    let work = env.root.join("work");
+    let slots = env.root.join("slots");
+    let cache = env.root.join("cache");
+    let run_dir = env.root.join("job-runs").join("run-1");
+    let req = JobWorkflowRequest {
+        repo: &env.repo,
+        sha: &env.sha,
+        workflow: "wf.yaml",
+        text: GOLDEN_WF,
+        workflow_hash: "wfhash",
+        image: None,
+        flowd_socket: Path::new(""),
+        project: "",
+        cache_root: &cache,
+        work_root: &work,
+        slot_dir: &slots,
+        slots: 2,
+        run_dir: &run_dir,
+        now: 100,
+    };
+    let r = report(run_job_workflow_with(&req, &mut fake));
+    let (graph, state) = load_run_state(&req).unwrap();
+    let key = forge_core::receipt_key::ReceiptKey::from_seed(&[7u8; 32], "rk-golden", "node")
+        .unwrap();
+    let store = env.root.join("proj.plan");
+    forge_core::plan::bootstrap(&store).unwrap();
+    forge_core::executor_trust::trust_executor(
+        &store,
+        "proj",
+        forge_flowd_protocol::TrustedExecutor {
+            key_id: key.key_id().to_string(),
+            public_key: key.public_key_hex(),
+            allowed_profiles: Vec::new(),
+        },
+        &forge_core::node::Signer::default(),
+    )
+    .unwrap();
+    // The evidence names a fixed commit: the scratch repo's own differs per run.
+    let run = crate::job_evidence_producer::FinishedRun {
+        sha: "c0ffee0000000000000000000000000000000001",
+        workflow_hash: req.workflow_hash,
+        execution_id: "run-1",
+        started_at: 100,
+        finished_at: 150,
+    };
+    let evidence =
+        crate::job_evidence_producer::job_evidence_for_run(&store, Some(&key), &run, &graph, &state)
+            .expect("evidence is owed");
+    let mut evidence = serde_json::to_value(&evidence).unwrap();
+    redact(&mut evidence);
+    let json = serde_json::json!({
+        "conclusion_success": r.conclusion.is_success(),
+        "exit_code": r.exit_code,
+        "outcome": r.outcome,
+        "evidence": evidence,
+    });
+    // The scratch root and the commit differ per run: name them.
+    let text = json
+        .to_string()
+        .replace(env.root.to_str().unwrap(), "<root>")
+        .replace(&env.sha, "<sha>");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn golden_capture() {
+    let got = serde_json::json!({ "green": golden_json(true), "red": golden_json(false) });
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/job_run_golden.json");
+    if std::env::var("JOB_RUN_GOLDEN_WRITE").is_ok() {
+        std::fs::write(&path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+    }
+    let want: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(got, want);
+}
