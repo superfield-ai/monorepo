@@ -563,7 +563,9 @@ pub fn inventory_for(declared: &DeliveryDeclared) -> Vec<Consumer> {
     v.push(typical_app_profile(&image_and_volume, &delivery, declared));
     v.push(Consumer {
         id: "examples".into(),
-        what: "`melt/examples/wham-demo`: a library example, it does not deploy through the launcher".into(),
+        what:
+            "`melt/examples/wham-demo`: a library example, it does not deploy through the launcher"
+                .into(),
         user: "none".into(),
         image: "none".into(),
         mounts: "none".into(),

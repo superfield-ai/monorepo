@@ -194,7 +194,10 @@ fn replay(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
     let rows = conn.query(
         "select flow_digest, record::text from flow_events \
          where tenant = $1 and execution_id = $2 order by seq",
-        &[Some(call.binding.tenant.as_str()), Some(call.task_id.as_str())],
+        &[
+            Some(call.binding.tenant.as_str()),
+            Some(call.task_id.as_str()),
+        ],
     )?;
     let digest = rows.rows.first().and_then(|r| r[0].clone());
     let records: Vec<Value> = rows

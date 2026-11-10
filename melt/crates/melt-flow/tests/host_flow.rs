@@ -626,7 +626,10 @@ fn append_is_idempotent_and_bound_to_the_flow_digest() {
     assert_eq!((status, body["stored"].as_u64()), (200, Some(0)), "{body}");
     assert_eq!(env.rows(&task), 1, "a repeated seq stores one row");
     let (status, body) = call("d1", vec![event(0, "another")]);
-    assert_eq!((status, body["error"].as_str()), (409, Some("seq_conflict")));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("seq_conflict"))
+    );
     let (status, body) = call("d2", vec![event(1, "x")]);
     assert_eq!(
         (status, body["error"].as_str()),
