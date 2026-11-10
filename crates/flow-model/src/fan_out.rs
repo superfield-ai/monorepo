@@ -27,7 +27,7 @@ use crate::job_sched::{Admission, JobConclusion, JobReport, JobScheduler};
 use crate::jobs::JobGraph;
 use crate::reduce::{Event, ExecState};
 use crate::strategy::Strategy;
-use crate::types::{Flow, FlowBranch, FlowStep, StepConclusion};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep, StepConclusion};
 use std::collections::BTreeMap;
 
 /// The first step of a job attempt: slot, workspace and verified inputs.
@@ -51,13 +51,16 @@ pub fn is_synthetic(id: &str) -> bool {
 /// routes past a refusal).
 ///
 /// Each step keeps what it runs and loses its own routing: a workflow step's
-/// `if:`, `needs:`, `branches:` and `default:` do not apply inside a job.
+/// `if:`, `needs:`, `branches:` and `default:` do not apply inside a job. Its
+/// reply is text, whatever `expect:` it was parsed with.
 pub fn command_flow(name: &str, steps: &[FlowStep], fail_fast: bool) -> Flow {
     let mut chained: Vec<FlowStep> = Vec::with_capacity(steps.len());
     for (at, step) in steps.iter().enumerate() {
         let mut step = step.clone();
         step.needs = Vec::new();
         step.if_condition = None;
+        // A command has an exit status and no JSON reply to parse.
+        step.expect = FlowExpect::Text;
         step.default = Some(
             steps
                 .get(at + 1)
