@@ -1367,9 +1367,11 @@ impl ExecutionBackend for AttemptEngine {
         // step is next, from a replay of the attempt's event log; flowd keeps
         // no step-choosing code of its own (`gate_lane_ports.rs`).
         let flow = gate_flow(&record).map_err(ProtocolError::ExecutionFailed)?;
-        let expected = self.gate_next_step(&flow, intent.execution_id)?.ok_or_else(|| {
-            ProtocolError::StalePrecondition("the attempt has no pending steps".to_string())
-        })?;
+        let expected = self
+            .gate_next_step(&flow, intent.execution_id)?
+            .ok_or_else(|| {
+                ProtocolError::StalePrecondition("the attempt has no pending steps".to_string())
+            })?;
         if intent.step_id != expected {
             return Err(ProtocolError::StalePrecondition(format!(
                 "only the next manifest step is accepted: expected {}, got {}",
@@ -1429,12 +1431,9 @@ impl ExecutionBackend for AttemptEngine {
                     Some(GateStepResult::Lost(why)) => {
                         self.step_outcome_lost(&mut record, &step.step_id, &why, now)
                     }
-                    _ => self.step_outcome_lost(
-                        &mut record,
-                        &step.step_id,
-                        &error.to_string(),
-                        now,
-                    ),
+                    _ => {
+                        self.step_outcome_lost(&mut record, &step.step_id, &error.to_string(), now)
+                    }
                 }
             }
         };

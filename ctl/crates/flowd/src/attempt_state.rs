@@ -661,48 +661,48 @@ impl AttemptEngine {
         docker_available: bool,
     ) -> Result<(), ProtocolError> {
         match inspection {
-                RuntimeInspection::Exited(code) => {
-                    // The container finished while no daemon was watching:
-                    // record its exit, then leave through Stopping.
-                    if let Some(s) = record.steps.get_mut(step) {
-                        s.exit_code = code;
-                        s.finished_at = Some(now);
-                        s.status = AttemptStepStatus::Failed;
-                    }
-                    let cause = if code == Some(0) {
-                        StopCause::Interrupted
-                    } else {
-                        StopCause::StepFailed
-                    };
-                    let reason = format!(
-                        "step {step} container exited with {} while the daemon was down; its \
-                         output was not collected",
-                        code.map(|c| c.to_string())
-                            .unwrap_or_else(|| "no code".into())
-                    );
-                    self.stop(record, cause, Some(reason), now)?;
+            RuntimeInspection::Exited(code) => {
+                // The container finished while no daemon was watching:
+                // record its exit, then leave through Stopping.
+                if let Some(s) = record.steps.get_mut(step) {
+                    s.exit_code = code;
+                    s.finished_at = Some(now);
+                    s.status = AttemptStepStatus::Failed;
                 }
-                RuntimeInspection::Absent => {
-                    self.stop(
-                        record,
-                        StopCause::RuntimeLost,
-                        Some(format!(
-                            "step {step} was running but no container with the attempt's \
+                let cause = if code == Some(0) {
+                    StopCause::Interrupted
+                } else {
+                    StopCause::StepFailed
+                };
+                let reason = format!(
+                    "step {step} container exited with {} while the daemon was down; its \
+                         output was not collected",
+                    code.map(|c| c.to_string())
+                        .unwrap_or_else(|| "no code".into())
+                );
+                self.stop(record, cause, Some(reason), now)?;
+            }
+            RuntimeInspection::Absent => {
+                self.stop(
+                    record,
+                    StopCause::RuntimeLost,
+                    Some(format!(
+                        "step {step} was running but no container with the attempt's \
                              runtime name exists after restart: termination confirmed absent, \
                              outcome lost"
-                        )),
-                        now,
-                    )?;
-                }
-                RuntimeInspection::Running | RuntimeInspection::Undeterminable => {
-                    record.degraded = !docker_available;
-                    let next = self.reconciling(now, false, Some(StopCause::Interrupted));
-                    self.advance(record, next, now)?;
-                    if docker_available {
-                        self.reconcile_uncertain(record, now)?;
-                    }
+                    )),
+                    now,
+                )?;
+            }
+            RuntimeInspection::Running | RuntimeInspection::Undeterminable => {
+                record.degraded = !docker_available;
+                let next = self.reconciling(now, false, Some(StopCause::Interrupted));
+                self.advance(record, next, now)?;
+                if docker_available {
+                    self.reconcile_uncertain(record, now)?;
                 }
             }
+        }
         Ok(())
     }
 
@@ -742,7 +742,10 @@ impl AttemptEngine {
             AttemptState::Ready { .. }
                 | AttemptState::Running { .. }
                 | AttemptState::Finalizing
-                | AttemptState::Reconciling { resumable: true, .. }
+                | AttemptState::Reconciling {
+                    resumable: true,
+                    ..
+                }
         ) {
             match self.gate_log_view(record) {
                 LogView::Missing => {
@@ -818,13 +821,7 @@ impl AttemptEngine {
                 if log_agrees {
                     self.reissue_gate_step(record, inspection, now);
                 }
-                self.settle_running_after_restart(
-                    record,
-                    step,
-                    inspection,
-                    now,
-                    docker_available,
-                )?;
+                self.settle_running_after_restart(record, step, inspection, now, docker_available)?;
             }
             AttemptState::Finalizing => {
                 record.degraded = !docker_available;
