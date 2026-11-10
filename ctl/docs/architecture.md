@@ -772,7 +772,7 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 
 ## Flow control
 
-`forge-flow` provides YAML-based control flow for a flow's steps — and a flow's steps are no longer only inference. A step has one of **two kinds**, read off which key it sets (`FlowStep` in `crates/flow/src/types.rs`): a `prompt:` step, unchanged from before — sent to an inference agent, routed on the parsed reply — and a `run:` step, one or more shell commands, deterministic, the same step shape [CI and review](#ci-and-review) above runs through `forgectl ci-exec`/`RunExecutor`. A flow also runs in one of **two scheduling modes**: **routed**, today's model, where `goto`/`branches`/`default` pick one next step at a time off what the model just said, natural for agent flows; or **scheduled**, where steps declare `needs:` and the engine runs the resulting DAG, fanning independent steps out in parallel (and, across a fleet, via the `ci-worker` pull loop above). A flow mixing `needs:` with `goto`/`branches` is refused at registration — the two modes don't compose within one flow, though a routed flow may still call a scheduled one as a nested `@skill:` reference. Both modes are the same engine underneath: a routed flow is, formally, the scheduled flow where every step needs the one before it — `crates/flow/src/scheduler.rs`'s own module doc makes exactly this claim, over the one `forge_core::dag::ready_among` call that both `Database::flow_advance` and `Scheduler::ready` share.
+`forge-flow` provides YAML-based control flow for a flow's steps — and a flow's steps are no longer only inference. A step has one of **two kinds**, read off which key it sets (`FlowStep` in `crates/flow/src/types.rs`): a `prompt:` step, unchanged from before — sent to an inference agent, routed on the parsed reply — and a `run:` step, one or more shell commands, deterministic, the same step shape [CI and review](#ci-and-review) above runs through `forgectl ci-exec`/`RunExecutor`. A flow also runs in one of **two scheduling modes**: **routed**, today's model, where `goto`/`branches`/`default` pick one next step at a time off what the model just said, natural for agent flows; or **scheduled**, where steps declare `needs:` and the engine runs the resulting DAG, fanning independent steps out in parallel (and, across a fleet, via the `ci-worker` pull loop above). A flow mixing `needs:` with `goto`/`branches` is refused at registration — the two modes don't compose within one flow, though a routed flow may still call a scheduled one as a nested `@skill:` reference. Both modes are the same engine underneath: a routed flow is, formally, the scheduled flow where every step needs the one before it — `crates/flow/src/scheduler.rs`'s own module doc makes exactly this claim, over the one `forge_core::dag::ready_among` call. That claim described a `Scheduler` that was deleted; `Database::flow_advance` now calls `ready_among` directly.
 
 **Which binary runs which kind.** `workctl` drives the routed, prompt-carrying path end to end (`flow start`/`advance`/`auto`, below) and composes in `forge-ci`'s `RunExecutor` for any `run:` step it meets along the way, rather than reimplementing `run:` itself. `forgectl` runs the other side: `ci-exec`/`run-ci` execute a `run:` step and refuse a `prompt:` step by name — the inference-agnostic boundary this project has kept since `forge-core` was first split out survives a shared engine because it's enforced at the executor trait (`RunExecutor::supports`), not by which crate happens to link what.
 
@@ -983,31 +983,58 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 
 `workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt.
 
-This used to be two implementations of the same cycle, and it is down to one now with one genuine leftover. `crates/flow::run_to_completion` (`crates/flow/src/executor.rs`) — not `forge_core::Database`'s `flow_*` methods directly — is the shared driver: `workctl/src/flow_engine.rs` calls it, plugging in `WorkctlPromptExecutor` as the `StepRunner` that supplies prompt replies, and `workctl`'s own earlier hand-rolled loop is retired (left commented out, by name, in the same file) rather than still running alongside it. What remains genuinely dead is `FlowExecutor` itself — a self-contained struct in that same `executor.rs`, offering the same step/prompt/advance cycle as an alternative, standalone driver to `run_to_completion`. Nothing in `forgectl` or `workctl` constructs one; it survives only inside `crates/flow`'s own test module, as the thing that proves routed and scheduled execution share one `Scheduler`. Removing it is still open work, tracked in `docs/technical/statemachine-dsl-unification.md`'s own phasing as the unfinished half of its consolidation phase — a real, small, named leftover, not a second production path.
+`crates/flow::run_to_completion` (`crates/flow/src/executor.rs:291`) is one of several loops that advance a flow, not the only one. It is the shared driver for `workctl flow auto` without a bound feature: `workctl/src/flow_engine.rs:351-356` calls it, plugging in `WorkctlPromptExecutor` as the `StepRunner` that supplies prompt replies. `flow_engine.rs`'s own earlier loop sits in block comments (`flow_engine.rs:89-146,358-575`), so its `flow_advance` calls compile to nothing. Other workctl code still calls `Database::flow_advance` itself, in loops of its own. Only `run_to_completion` checks the root budget (`executor.rs:319`), records spend (`executor.rs:354`) and runs the spin check (`executor.rs:387`). These are the workctl source files, tests excluded, that call `flow_advance(` outside a comment:
+
+<!-- flow-advancing-files:begin -->
+- `workctl/src/feature_flow.rs`: the feature-bound loop (`feature_flow.rs:45`) that `workctl work` enters through `run_work` and `run_flow_auto` (`governance.rs:927,1120`, `harness.rs:1758-1759`). It advances a prompt step at `feature_flow.rs:176` and a tool step at `feature_flow.rs:250`.
+- `workctl/src/governance.rs`: the parallel batch loop `run_batch` (`governance.rs:67`, loop at `governance.rs:240`, advance at `governance.rs:471`). `workctl loop` calls it (`governance.rs:1477`), and so does `workctl run` (`continuous.rs:461`).
+- `workctl/src/harness.rs`: the `workctl flow advance` subcommand (`harness.rs:1526-1530`), which advances one step by hand and holds no loop.
+<!-- flow-advancing-files:end -->
+
+`tests/control_flow_docs_match_code.rs` refuses this list when it drifts from the source. `crates/flow` has one driver, `run_to_completion`. The standalone second driver, the scheduled-flow wave runner, and the sequential job runner were removed, and `tests/flow_engine_names.rs` refuses their return.
 
 ## Dependencies
 
 ### Workspace crates
 
+One row per ctl package in the root `Cargo.toml` workspace members list. The second column lists only the package's `[dependencies]` path edges to other workspace packages. Dev-dependencies, build-dependencies and third-party crates are left out. `tests/control_flow_docs_match_code.rs` refuses this table when it drifts from the manifests.
+
 | Crate | Internal deps |
 |---|---|
-| `forge-core` | none |
-| `forge-git` | `forge-core`, `serde_json` |
-| `forge-ci` | `forge-core`, `forge-git`, `forge-flow`, `forge-sandbox`, `serde`, `serde_json` |
-| `forge-workflow` | `forge-core`, `forge-git`, `forge-ci` |
-| `forge-flow` | `forge-core`, `serde_yaml` |
-| `forge-supervisor` | `serde`, `serde_yaml` |
-| `forge-agent` | `forge-core`, `serde_json` |
-| `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` (and `forge-flow` transitively, through `forge-ci`) |
-| `workctl` | `forge-core`, `forge-flow`, `forge-ci`, `forge-agent`, `serde_json` (no longer `forge-supervisor` — see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) |
+| `forge-uds` | none |
+| `forge-flowd-protocol` | none |
+| `forge-flow-model` | none |
+| `forge-core` | `forge-uds`, `forge-flowd-protocol`, `forge-flow-model` |
+| `forge-git` | none |
+| `forge-sandbox` | `forge-core`, `forge-uds` |
+| `forge-flow` | `forge-core`, `forge-flow-model` |
+| `forge-agent` | `forge-uds`, `forge-core`, `forge-sandbox` |
+| `forge-oci` | none |
+| `forge-rustc-cache` | none |
+| `forge-rust-hygiene` | none |
+| `forge-test-skip` | none |
+| `forge-eval` | none |
+| `ctl-compat` | none |
+| `contextctl` | none |
+| `contextctl-governance` | `contextctl` |
+| `contextctl-retention` | `contextctl` |
+| `flowd-authority` | `forge-flowd-protocol`, `forge-flow-model` |
+| `flowd-watchdog` | `forge-uds` |
+| `forge-flowd-proto-grpc` | `forge-flowd-protocol`, `flowd-authority` |
+| `forge-flowd-client` | `forge-uds`, `forge-flowd-protocol`, `forge-flowd-proto-grpc` |
+| `forge-flowd` | `forge-uds`, `forge-oci`, `forge-core`, `forge-sandbox`, `forge-git`, `forge-flowd-protocol`, `flowd-authority`, `contextctl`, `flowd-watchdog`, `forge-flowd-proto-grpc` |
+| `forge-ci` | `forge-uds`, `forge-core`, `forge-flow`, `forge-git`, `forge-rustc-cache`, `forge-sandbox`, `forge-flowd-protocol`, `forge-flowd-client`, `forge-flowd` |
+| `forge-workflow` | `forge-core`, `forge-git`, `forge-ci`, `forge-sandbox`, `forge-flowd`, `forge-flowd-protocol` |
+| `forgectl` | `forge-uds`, `forge-core`, `forge-git`, `forge-ci`, `forge-sandbox`, `forge-rustc-cache`, `forge-workflow`, `forge-flow`, `forge-flowd-protocol`, `forge-flowd-client`, `ctl-compat` |
+| `workctl` | `forge-uds`, `forge-core`, `forge-flow`, `forge-ci`, `forge-agent`, `contextctl`, `forge-eval`, `forge-sandbox` |
 
 ### External crates
 
 | Crate | Used by | Purpose |
 |---|---|---|
 | clap (4) | `forgectl`, `workctl` | CLI argument parsing, derive-based |
-| serde (1) | `forge-core`, `forge-flow`, `forge-supervisor`, `forge-ci` | Serialization framework |
-| serde_json (1) | `forge-git`, `forge-ci`, `forge-core`, `forge-agent`, `forge-supervisor`, `workctl` | JSON parsing (workctl: parsing a spin-check judge's verdict; `forge-core`: the plan store's node-local sidecars, `derived.json`/`local.json`) |
+| serde (1) | `forge-core`, `forge-flow`, `forge-ci` | Serialization framework |
+| serde_json (1) | `forge-git`, `forge-ci`, `forge-core`, `forge-agent`, `workctl` | JSON parsing (workctl: parsing a spin-check judge's verdict; `forge-core`: the plan store's node-local sidecars, `derived.json`/`local.json`) |
 | serde-saphyr (1) | `forge-core`, `forge-flow` | YAML parsing — for `forge-core` this is the plan store's own file format (see [Plan Repo](#plan-repo)); `serde_yaml` was retired workspace-wide after upstream archived it in 2024 |
 | shlex (1) | `forgectl` | Shell-style quoting for interactive input |
 

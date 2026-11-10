@@ -134,7 +134,7 @@ fn restart_never_reruns_a_preparing_attempt_without_a_container() {
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
         .with_runtime_supervisor(Arc::clone(&supervisor) as Arc<dyn crate::attempt_state::RuntimeSupervisor>)
         .with_docker_probe(Arc::new(|| true))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_clock(Arc::new(|| 2000));
     assert_eq!(engine.reconcile().unwrap(), 1);
 

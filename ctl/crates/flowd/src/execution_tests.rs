@@ -156,7 +156,7 @@ impl ScriptStepRunner {
     }
 }
 
-impl StepRunner for ScriptStepRunner {
+impl AttemptStepRuntime for ScriptStepRunner {
     fn run(
         &self,
         command: &str,
@@ -317,7 +317,7 @@ fn harness(projects: HashMap<String, RegisteredProject>, repos_root: PathBuf, ru
     let clock = Arc::new(AtomicU64::new(1000));
     let clock_handle = Arc::clone(&clock);
     let engine = AttemptEngine::new(projects, durable, repos_root, run_root.clone())
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_runtime_supervisor(
             Arc::clone(&supervisor) as Arc<dyn crate::attempt_state::RuntimeSupervisor>
         )
@@ -760,7 +760,7 @@ fn cancelling_a_running_step_never_releases_its_workspace_or_slot_before_the_ste
         started: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
     }
-    impl StepRunner for BlockingRunner {
+    impl AttemptStepRuntime for BlockingRunner {
         fn run(
             &self,
             _command: &str,
@@ -1249,7 +1249,7 @@ fn builder_records_recipe_context_base_image_entrypoint_and_platform() {
     // confined builder would.
     h.runner
         .answer("docker build", "FLOWD_BUILD_DIGEST=sha256:0123456789abcdef\n");
-    let engine = h.engine.with_step_runner(Arc::clone(&h.runner) as Arc<dyn StepRunner>);
+    let engine = h.engine.with_step_runner(Arc::clone(&h.runner) as Arc<dyn AttemptStepRuntime>);
     let outcome = engine
         .begin(
             &begin_intent("ctl", &oid, vec![]),
@@ -1314,7 +1314,7 @@ fn builder_refuses_when_docker_is_unavailable() {
     );
     let runner = Arc::new(ScriptStepRunner::new());
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| false));
     let err = engine
         .begin(
@@ -1346,7 +1346,7 @@ fn builder_refuses_when_provenance_cannot_be_established() {
     );
     let runner = Arc::new(ScriptStepRunner::new());
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| true));
     // The builder runs but never reports its result digest: provenance
     // cannot be established, so preparation refuses.
@@ -1381,7 +1381,7 @@ fn builder_refuses_a_recipe_without_a_base_image() {
     );
     let runner = Arc::new(ScriptStepRunner::new());
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| true));
     let err = engine
         .begin(
@@ -1462,7 +1462,7 @@ fn reconcile_marks_interrupted_attempts_reconciling_and_holds_their_slot() {
     let clock = Arc::new(AtomicU64::new(2000));
     let clock_handle = Arc::clone(&clock);
     let engine_a = AttemptEngine::new(projects.clone(), Arc::clone(&durable), root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_clock(Arc::new(move || clock_handle.load(Ordering::SeqCst)));
     let outcome = engine_a
         .begin(
@@ -1476,7 +1476,7 @@ fn reconcile_marks_interrupted_attempts_reconciling_and_holds_their_slot() {
     // A fresh engine over the same durable store re-reserves the slot and
     // marks the interrupted attempt Reconciling.
     let engine_b = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_clock(Arc::new(|| 2001));
     let reconciled = engine_b.reconcile().expect("reconcile");
     assert_eq!(reconciled, 1);
@@ -1850,7 +1850,7 @@ fn attempt_succeeded_signs_and_attaches_execution_receipt() {
     std::fs::create_dir_all(&run_root).unwrap();
 
     let engine = AttemptEngine::new(projects, durable, repos_root, run_root)
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| true))
         .with_clock(Arc::new(|| 1000))
         .with_receipt_key(Arc::new(key));

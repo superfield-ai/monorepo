@@ -91,7 +91,7 @@ fn definition(input: &str) -> OperationDefinition {
 
 struct Echo;
 
-impl StepExecutor for Echo {
+impl ContextStepExecutor for Echo {
     fn capability(&self) -> &str {
         CAPABILITY
     }
@@ -203,7 +203,7 @@ impl Bench {
     fn ready(&self, key: &str, input_name: &str, bytes: &[u8]) -> (OperationId, u64, String) {
         let op = self.admit(key, input_name);
         let lease = self.runtime.lease(op, "exec", 600, NOW).unwrap();
-        let run = StepRunner::new(&self.runtime, &self.candidates, &self.policy)
+        let run = ContextStepRunner::new(&self.runtime, &self.candidates, &self.policy)
             .run_step(
                 op,
                 &lease,
@@ -407,7 +407,7 @@ fn a_step_is_not_started_on_withdrawn_content() {
     let lease = b.runtime.lease(op, "exec", 600, NOW + 1).unwrap();
     let snapshot = store.snapshot();
     let withdrawn = |digest: &str| snapshot.is_digest_withdrawn(digest);
-    let mut runner = StepRunner::new(&b.runtime, &b.candidates, &b.policy);
+    let mut runner = ContextStepRunner::new(&b.runtime, &b.candidates, &b.policy);
     runner.withdrawn = Some(&withdrawn);
     let refused = runner.run_step(
         op,

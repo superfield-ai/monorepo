@@ -1,5 +1,27 @@
 use super::*;
 use crate::{parse_flow_yaml, JobState};
+use forge_flow_model::job_sched::{Admission, JobReport, JobScheduler, WorkflowResult};
+
+/// Test-local driver: runs a scheduler to completion one job at a time in
+/// ready order, returning the order jobs ran and the result.
+fn drive_in_ready_order(
+    scheduler: &mut JobScheduler,
+    runner: &mut dyn FnMut(&Admission) -> JobReport,
+) -> Result<(Vec<String>, WorkflowResult), String> {
+    let mut order = Vec::new();
+    while let Some(next) = scheduler.ready().into_iter().next() {
+        let admission = scheduler.admit(&next).expect("ready jobs admit");
+        let report = runner(&admission);
+        scheduler
+            .report(&next, admission.attempt, report)
+            .expect("the attempt just admitted is in flight");
+        order.push(next);
+    }
+    let result = scheduler.result().ok_or_else(|| {
+        "jobs are still in flight or unreachable: requeue or report them first".to_string()
+    })?;
+    Ok((order, result))
+}
 
 const DIAMOND: &str = r#"
 format_version: 1
@@ -67,7 +89,7 @@ fn parses_a_diamond_and_runs_it_in_order() {
     );
     let mut s = JobScheduler::new(g);
     let mut seen_inputs = Vec::new();
-    let (order, result) = run_jobs_sequential(&mut s, &mut |a: &Admission| {
+    let (order, result) = drive_in_ready_order(&mut s, &mut |a: &Admission| {
         seen_inputs.push((a.job.clone(), a.inputs.len()));
         outputs_for(a)
     })
@@ -80,7 +102,7 @@ fn parses_a_diamond_and_runs_it_in_order() {
 #[test]
 fn a_failing_job_blocks_dependents_and_cleanup_stays_red() {
     let mut s = JobScheduler::new(parse_job_workflow(DIAMOND, "ci.yml").unwrap());
-    let (order, result) = run_jobs_sequential(&mut s, &mut |a: &Admission| {
+    let (order, result) = drive_in_ready_order(&mut s, &mut |a: &Admission| {
         if a.job == "left" {
             JobReport::failure()
         } else {
@@ -192,11 +214,11 @@ fn restart_with_saved_state_between_admission_and_response() {
     let saved = serde_json::to_string(s.state()).unwrap();
     let mut s = JobScheduler::restore(g(), serde_json::from_str(&saved).unwrap()).unwrap();
     assert!(
-        run_jobs_sequential(&mut s, &mut outputs_for_runner).is_err(),
+        drive_in_ready_order(&mut s, &mut outputs_for_runner).is_err(),
         "in-flight jobs are not silently skipped"
     );
     s.requeue("left").unwrap();
-    let (_, r) = run_jobs_sequential(&mut s, &mut outputs_for_runner).unwrap();
+    let (_, r) = drive_in_ready_order(&mut s, &mut outputs_for_runner).unwrap();
     assert_eq!(r, WorkflowResult::Success);
 }
 

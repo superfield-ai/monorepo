@@ -16,6 +16,8 @@ mod support;
 mod ci_isolation_backends_doc;
 #[path = "consumer_first_gate.rs"]
 mod consumer_first_gate;
+#[path = "control_flow_docs_match_code.rs"]
+mod control_flow_docs_match_code;
 #[path = "flowd_v2_conformance.rs"]
 mod flowd_v2_conformance;
 #[path = "group_path_ownership.rs"]

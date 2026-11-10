@@ -116,7 +116,15 @@ something has drifted.
 - **flowd** owns operator policy and everything that must not exist inside
   the agent's uid: grant resolution, secret delivery, container spawn,
   output scrubbing, gate-family execution, the gate audit log. Per-node.
-  No plan model, no DAG, no scheduling.
+  No plan model and no feature DAG. flowd does schedule two kinds of work.
+  It owns CI triggers: its trigger scheduler starts a project's `schedule:`
+  profiles on the clock and its `on_tag:` profiles when flowd pushes a
+  matching release tag (operator ruling of 2026-10-19,
+  `crates/flowd/src/triggers.rs:1-5`, started at `crates/flowd/src/main.rs:1040`).
+  It runs context operations: bounded, sequential, namespaced plans with
+  admission, leases and budgets, which refuse fan-out (the flowd transport
+  paper's amendment of 2026-10-09, `crates/flowd-authority/src/context_ops/mod.rs:1-3`,
+  hosted by `crates/flowd/src/context_host.rs`).
 - **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
   and `replan` remain local — they are the agent's legitimate work, and
   since 4 November 2026 forgectl gates none of them and reshaping a plan an agent can already
@@ -949,7 +957,7 @@ a later one landing to be correct on its own.
 | **Standalone `forge-flowd` crate** (the design this document started from) | *Reopened 2026-09-03: a daemon must be its own binary, so `crates/flowd` now exists — see the revision section.* Original reasoning: Its own first migration step was a verbatim port with no behavior change — evidence the abstraction wasn't earning a new compilation unit. Both named gaps close entirely inside `crates/core`/`crates/ci`; a third crate adds a sync burden across three crates for a boundary the sealed type gets for free with a private constructor. Superseded by extending `bound.rs` in place, above. |
 | **Per-node standalone daemon / supervisor with a status socket** | *Reversed in part 2026-09-03: the daemon is adopted (see the revision section); the status socket is still rejected.* Original reasoning: Directly contradicts multimaster-forge.md's explicit "no daemon, no API" stance and its stated preference for pull-based, isomorphic nodes over any central or per-node service surface. Its docker-label-plus-`docker ps`-reconciliation idea for `worker.rs`'s slot-peek race is genuinely worth having — kept on the shelf as a separately scoped fix (see [Open questions](#open-questions-and-risks)), deliberately decoupled from this decision. |
 | **"Embedded flowd" (module + optional in-process supervisor relocating `worker.rs`'s loop)** | The resolution logic is what this proposal keeps; the optional supervisor wasn't justified by either named gap and is exactly the kind of feature that drifts toward daemon shape over time. Its explicit written non-goal — never let the optional supervisor grow a status socket "just for observability" — is adopted here as a standing guard regardless. |
-| **Journal / `JournalingRunner` (decorator over `StepRunner`, `ExecutionRecord`/replay)** | Solves execution-outcome durability, a different problem (that's `workctl-resumable-workers`' problem, not this one). If a journaling capability is ever built, it should coordinate with that specced feature up front rather than land independently — noted, not built here. |
+| **Journal / `JournalingRunner` (decorator over `AttemptStepRuntime`, `ExecutionRecord`/replay)** | Solves execution-outcome durability, a different problem (that's `workctl-resumable-workers`' problem, not this one). If a journaling capability is ever built, it should coordinate with that specced feature up front rather than land independently — noted, not built here. |
 | **Reuse forgectl's env-var capability gate for secret/capability grants** | Already rejected for capabilities, for a reason that applies identically to secrets: that gate reads the *current process's own* environment, reachable by a step running inside the very container it's meant to bound. Never reconsidered. |
 
 ## Open questions and risks

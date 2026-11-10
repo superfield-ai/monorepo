@@ -162,11 +162,9 @@ classification. A lookup table does that with no grammar at all.
 
 `workctl` had a hand-rolled flow loop beside `crates/flow`'s
 `run_to_completion`. The loop is retired (left commented out, by name, in
-`workctl/src/flow_engine.rs`). `FlowExecutor` in `crates/flow/src/executor.rs`
-is still dead code, kept because its test is the proof that routed and
-scheduled modes share one scheduler. `architecture-status.md` records that
-the two surviving paths still disagree: the public executor refuses a routed
-loop back to a completed step and the persisted path accepts it, and a
+`workctl/src/flow_engine.rs`). The dead `FlowExecutor` that `crates/flow/src/executor.rs` once held was deleted
+(design step 2), along with its scheduler, so `run_to_completion` is the one
+driver. A
 skipped conditional step can end a scheduled flow before an `always()`
 cleanup step runs.
 

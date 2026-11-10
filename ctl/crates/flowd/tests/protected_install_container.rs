@@ -1112,7 +1112,7 @@ impl Repos {
 /// verifies; the commands belong to the peer).
 struct PeerRunner;
 
-impl forge_flowd::execution::StepRunner for PeerRunner {
+impl forge_flowd::execution::AttemptStepRuntime for PeerRunner {
     fn run(
         &self,
         _command: &str,

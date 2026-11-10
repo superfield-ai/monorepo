@@ -10,7 +10,7 @@ use forge_core::plan::results::{
     read_step_result, write_step_result, ResultKey, StepResultFile, RESULT_FORMAT_VERSION,
 };
 use forge_core::StepConclusion;
-use forge_flow::{parse_job_workflow, run_jobs_sequential, Admission, JobReport, JobScheduler};
+use forge_flow::{parse_job_workflow, Admission, JobReport, JobScheduler};
 use forge_flowd_protocol::TrustedExecutor;
 use std::path::PathBuf;
 
@@ -74,7 +74,7 @@ fn run(fail: Option<&str>) -> (JobGraph, JobRunState) {
     let graph = parse_job_workflow(TWO_JOBS, "ci.yml").unwrap();
     let mut s = JobScheduler::new(graph.clone());
     let d = digest();
-    let mut runner = |a: &Admission| {
+    let runner = |a: &Admission| {
         if Some(a.job.as_str()) == fail {
             JobReport::failure()
         } else if a.job == "build" {
@@ -83,7 +83,14 @@ fn run(fail: Option<&str>) -> (JobGraph, JobRunState) {
             JobReport::success(&[])
         }
     };
-    run_jobs_sequential(&mut s, &mut runner).unwrap();
+    // The driver is local to this test module: ready jobs run one at a time.
+    while let Some(next) = s.ready().into_iter().next() {
+        let admission = s.admit(&next).expect("ready jobs admit");
+        let report = runner(&admission);
+        s.report(&next, admission.attempt, report)
+            .expect("the attempt just admitted is in flight");
+    }
+    s.result().expect("every job finished");
     (graph, s.state().clone())
 }
 
