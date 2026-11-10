@@ -151,6 +151,10 @@ pub fn run_once(db: &Database, args: &OnceArgs) -> CommandOutcome {
                 eprintln!("[{exec_id}] halted: {reason:?}");
                 CommandOutcome::failed()
             }
+            Ended::StepLimit { max } => {
+                eprintln!("[{exec_id}] stopped at the step limit of {max}");
+                CommandOutcome::failed()
+            }
             Ended::Done { .. } => {
                 let last = report.state.flow.executed.last();
                 let failed = last.is_some_and(|step| {

@@ -25,6 +25,7 @@ use forge_sandbox::{
 };
 
 mod flow_engine;
+mod drive;
 use flow_engine::RunConfig;
 
 mod eval_cmd;
@@ -206,6 +207,8 @@ enum Commands {
         /// Show the selection and the resolved prompt without running the agent
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        governance: GovernArgs,
     },
     /// Work the plan autonomously: select, run an agent, sync, repeat
     Loop {
@@ -247,6 +250,8 @@ enum Commands {
         timeout: u64,
         #[arg(long)]
         verbose: bool,
+        #[command(flatten)]
+        governance: GovernArgs,
     },
     /// Supervise workctl's own agent loop continuously: WAIT on no ready
     /// work instead of exiting, retry a transient infra failure with capped
@@ -444,6 +449,41 @@ impl StartArgs {
             apply_to: self.apply_to,
             apply_var: Some(self.apply_var),
             apply_draft: self.draft,
+        }
+    }
+}
+
+/// The budget and spin-check flags of `workctl work` and `workctl loop`. They
+/// apply to every execution the command starts.
+#[derive(clap::Args)]
+struct GovernArgs {
+    /// Halt an execution once this many tokens have been spent, before the
+    /// next paid step
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    /// Halt an execution once this many dollars have been spent
+    #[arg(long)]
+    budget_usd: Option<f64>,
+    /// Vendor consulted periodically to judge whether an execution is still
+    /// making progress. A soft, model-judged signal.
+    #[arg(long)]
+    spin_check_vendor: Option<String>,
+    #[arg(long, default_value = "5")]
+    spin_check_every: u32,
+}
+
+impl GovernArgs {
+    fn into_options(self) -> StartOptions {
+        StartOptions {
+            budget: (self.budget_tokens.is_some() || self.budget_usd.is_some()).then_some(Budget {
+                max_tokens: self.budget_tokens,
+                max_usd: self.budget_usd,
+            }),
+            spin_check: self.spin_check_vendor.map(|vendor_id| SpinCheckConfig {
+                vendor_id,
+                every_n_steps: self.spin_check_every,
+            }),
+            ..StartOptions::default()
         }
     }
 }
@@ -663,9 +703,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             timeout,
             verbose,
             dry_run,
+            governance,
         } => {
             let caller = caller_identity(db);
-            run_work(
+            run_work_with(
             db,
             db_path,
             WorkArgs {
@@ -682,6 +723,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 dry_run,
             },
             &caller,
+            governance.into_options(),
         )
         },
         Commands::Loop {
@@ -697,9 +739,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             max_steps,
             timeout,
             verbose,
+            governance,
         } => {
             let caller = caller_identity(db);
-            run_loop(
+            run_loop_with(
             db,
             db_path,
             LoopArgs {
@@ -717,6 +760,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 verbose,
             },
             &caller,
+            governance.into_options(),
         )
         },
         Commands::Run {
@@ -1687,8 +1731,7 @@ struct AutoOptions<'a> {
     cwd: Option<PathBuf>,
     /// Governance/rewrite-target settings applied when a *new* execution is
     /// started (ignored when resuming one, since those are already set).
-    /// `None` for feature-bound runs (`work`/`loop`) — those flags are only
-    /// exposed on the plain `flow start`/`flow auto` CLI paths.
+    /// `workctl work` and `workctl loop` carry the budget and spin-check flags too.
     start: Option<StartOptions>,
     /// The context namespace each prompt step is pinned and captured in. `None`
     /// is off, which is the default (`flow auto --context-store` sets it).
