@@ -209,13 +209,15 @@ fn flow_pin_a_merged_edit_is_refused_until_the_operator_pins_the_new_digest() {
     let (repo, _initial) = init_repo(&root, "ctl");
     let trunk_before = flow_pin_commit(&repo, FLOW_PIN_TWO_STEPS);
     let old_pin = flow_pin_pin(FLOW_PIN_TWO_STEPS);
-    let h = flow_pin_harness(&root, flow_pin_project(&repo, old_pin.clone()));
-    flow_pin_begin(&h, &trunk_before).expect("before the edit merges");
+    // One engine per attempt: a succeeded begin holds the project's one slot.
+    let before = flow_pin_harness(&root, flow_pin_project(&repo, old_pin.clone()));
+    flow_pin_begin(&before, &trunk_before).expect("before the edit merges");
 
     // The candidate's edit merges: trunk now holds the edited file.
     let merged = flow_pin_commit(&repo, FLOW_PIN_ONE_STEP);
     let new_digest = flow_pin_sha256(FLOW_PIN_ONE_STEP.as_bytes());
-    let err = flow_pin_begin(&h, &merged).unwrap_err();
+    let after = flow_pin_harness(&root, flow_pin_project(&repo, old_pin.clone()));
+    let err = flow_pin_begin(&after, &merged).unwrap_err();
     assert!(matches!(err, ProtocolError::PolicyDenied(_)), "{err:?}");
     let message = err.to_string();
     assert!(message.contains(&old_pin.digest), "names the pinned digest: {message}");
