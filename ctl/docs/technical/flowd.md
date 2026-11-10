@@ -116,7 +116,15 @@ something has drifted.
 - **flowd** owns operator policy and everything that must not exist inside
   the agent's uid: grant resolution, secret delivery, container spawn,
   output scrubbing, gate-family execution, the gate audit log. Per-node.
-  No plan model, no DAG, no scheduling.
+  No plan model and no feature DAG. flowd does schedule two kinds of work.
+  It owns CI triggers: its trigger scheduler starts a project's `schedule:`
+  profiles on the clock and its `on_tag:` profiles when flowd pushes a
+  matching release tag (operator ruling of 2026-10-19,
+  `crates/flowd/src/triggers.rs:1-5`, started at `crates/flowd/src/main.rs:1040`).
+  It runs context operations: bounded, sequential, namespaced plans with
+  admission, leases and budgets, which refuse fan-out (the flowd transport
+  paper's amendment of 2026-10-09, `crates/flowd-authority/src/context_ops/mod.rs:1-3`,
+  hosted by `crates/flowd/src/context_host.rs`).
 - **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
   and `replan` remain local — they are the agent's legitimate work, and
   since 4 November 2026 forgectl gates none of them and reshaping a plan an agent can already
