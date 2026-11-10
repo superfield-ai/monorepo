@@ -382,7 +382,7 @@ fn strip_comments(src: &str) -> String {
                 continue;
             }
             let mut close = vec![b'"'];
-            close.extend(std::iter::repeat(b'#').take(hashes));
+            close.extend(std::iter::repeat_n(b'#', hashes));
             let end = b[j + 1..]
                 .windows(close.len())
                 .position(|w| w == close.as_slice())
