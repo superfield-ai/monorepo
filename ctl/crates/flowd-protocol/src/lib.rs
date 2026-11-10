@@ -731,6 +731,15 @@ pub struct ExecutionManifest {
     /// gate projects, so their manifests keep their bytes and digests.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub application: String,
+    /// Path of the gate flow file the steps were read from
+    /// ([`GateFlowPin::path`]). Empty (not serialized) for a manifest
+    /// written before the gate flow was pinned.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_path: String,
+    /// `sha256:` digest of that file's bytes, equal to the pinned
+    /// [`GateFlowPin::digest`]. Empty (not serialized) like `flow_path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_digest: String,
 }
 
 impl ExecutionManifest {
@@ -773,6 +782,8 @@ impl Default for ExecutionManifest {
             policy_revision: String::new(),
             image: String::new(),
             application: String::new(),
+            flow_path: String::new(),
+            flow_digest: String::new(),
         }
     }
 }
@@ -1184,13 +1195,11 @@ pub struct RegisteredProject {
     pub protected_destination: String,
     /// Staging refs the candidate may be published to before testing.
     pub allowed_staging_refs: Vec<String>,
-    /// The registered gate workflow. Without an explicit policy-adoption
-    /// rule this is the *only* source of steps and commands.
-    pub gate_workflow: RegisteredWorkflow,
-    /// Optional explicit rule permitting candidate source to contribute
-    /// workflow steps. When absent or disabled, candidate `ci.workflow`
-    /// changes cannot affect what tests run at all.
-    pub policy_adoption: Option<PolicyAdoptionRule>,
+    /// The gate flow file, pinned by path and sha256 digest. It is the only
+    /// source of steps and commands, and the registered project holds no
+    /// step list of its own. A change to the file takes effect only when an
+    /// operator pins the new digest.
+    pub gate_flow: GateFlowPin,
     pub execution_profile: String,
     /// Image steps run in. A `dockerfile:` spec is built by the confined
     /// builder during preparation.
@@ -1249,27 +1258,44 @@ pub struct ApplicationWorkflowRegistration {
     pub source_oids: Vec<String>,
 }
 
+/// A gate flow file pinned by path and digest
+/// (`flowd-gate-steps-from-pinned-flow-file`). flowd reads the file at `path`
+/// from the expected trunk object, refuses it when its sha256 is not
+/// `digest`, and takes the steps from it with the shared flow parser. A
+/// candidate never supplies its own gate file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RegisteredWorkflow {
+pub struct GateFlowPin {
+    /// The workflow name stamped into the manifest.
     pub name: String,
-    /// All registered steps are required: a passing attempt must run every
-    /// one of them in order.
-    pub steps: Vec<ManifestStep>,
+    /// Repository path of the flow file, relative to the repository root.
+    pub path: String,
+    /// `sha256:<64 lowercase hex>` of the file's bytes.
+    pub digest: String,
 }
 
-/// The explicit policy-adoption rule (§7.1): candidate workflow changes can
-/// affect tests only through this rule, and can never remove a required
-/// check — the adopted step set must cover the registered one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyAdoptionRule {
-    /// Adopt steps from the verified source's `ci.workflow` when the
-    /// registered gate definition allows it.
-    pub adopt_source_workflow: bool,
-    /// Refuse adoption when the source's adopted steps would leave the
-    /// registered required steps uncovered.
-    pub min_required_steps: usize,
+impl GateFlowPin {
+    /// The pin digest of `bytes`: `sha256:` and 64 lowercase hex digits.
+    pub fn digest_of(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let out = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(71);
+        hex.push_str("sha256:");
+        for byte in out {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    /// Whether `digest` is `sha256:` followed by 64 lowercase hex digits.
+    pub fn digest_is_sha256(digest: &str) -> bool {
+        digest
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+    }
 }
 
 /// Authority-resolved location of one secret's value. Only the name travels

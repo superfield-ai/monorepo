@@ -327,40 +327,34 @@ pub fn verify_receipt(
         });
     }
 
-    // 9. Required steps: the registered sequence, from this one attempt.
-    let expected_step_ids: Vec<String> = project
-        .gate_workflow
-        .steps
-        .iter()
-        .map(|s| s.id.clone())
-        .collect();
+    // 9. The gate flow file: the manifest must have read the file the
+    //    registered project pins, by path and by digest. The steps are read
+    //    from that file, so these two comparisons are what bind them to the
+    //    operator's approval. Then the required steps: the receipt's must be
+    //    the manifest's own, from this one attempt.
+    if manifest.flow_path != project.gate_flow.path {
+        return Err(ReceiptVerificationError::FlowPathMismatch {
+            receipt_path: manifest.flow_path.clone(),
+            expected_path: project.gate_flow.path.clone(),
+        });
+    }
+    if manifest.flow_digest != project.gate_flow.digest {
+        return Err(ReceiptVerificationError::FlowDigestMismatch {
+            receipt_digest: manifest.flow_digest.clone(),
+            expected_digest: project.gate_flow.digest.clone(),
+        });
+    }
+    let expected_step_ids: Vec<String> = manifest.steps.iter().map(|s| s.id.clone()).collect();
     let receipt_step_ids: Vec<String> = p
         .required_step_results
         .iter()
         .map(|s| s.step_id.clone())
         .collect();
-    if expected_step_ids != receipt_step_ids {
+    if expected_step_ids != manifest.required_step_ids || expected_step_ids != receipt_step_ids {
         return Err(ReceiptVerificationError::StepSequenceMismatch {
             expected: expected_step_ids,
             got: receipt_step_ids,
         });
-    }
-    let require_command_match = project
-        .policy_adoption
-        .as_ref()
-        .is_none_or(|rule| !rule.adopt_source_workflow);
-    if require_command_match {
-        for expected_step in &project.gate_workflow.steps {
-            if let Some(m_step) = manifest.steps.iter().find(|s| s.id == expected_step.id) {
-                if m_step.command != expected_step.command {
-                    return Err(ReceiptVerificationError::StepCommandMismatch {
-                        step_id: expected_step.id.clone(),
-                        receipt_command: m_step.command.clone(),
-                        expected_command: expected_step.command.clone(),
-                    });
-                }
-            }
-        }
     }
     for step in &p.required_step_results {
         if step.status != AttemptStepStatus::Succeeded || step.exit_code != Some(0) {
@@ -373,10 +367,10 @@ pub fn verify_receipt(
     }
 
     // 9b. The current merge policy, pinned to trunk (`policy-pinned-manifest`):
-    //     the manifest must carry the pinned revision and run exactly the
-    //     pinned steps, image, profile, network policy and secret versions.
-    //     This runs after the registered-workflow checks above, so a project
-    //     with no pinned policy behaves as before.
+    //     the manifest must carry the pinned revision, the pinned gate flow
+    //     path and digest, and the pinned image, profile, network policy and
+    //     secret versions. This runs after the gate flow checks above, so a
+    //     project with no pinned policy behaves as before.
     if let Some(pinned) = &project.pinned_policy {
         pinned.check_manifest(manifest)?;
     }

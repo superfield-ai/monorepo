@@ -503,9 +503,9 @@ pub struct RegisteredProjectYaml {
     pub protected_destination: String,
     #[serde(default)]
     pub allowed_staging_refs: Vec<String>,
-    pub gate_workflow: RegisteredWorkflowYaml,
-    #[serde(default)]
-    pub policy_adoption: Option<PolicyAdoptionRuleYaml>,
+    /// The gate flow file, pinned by path and digest. The only source of
+    /// gate steps.
+    pub gate_flow: forge_flowd_protocol::GateFlowPin,
     #[serde(default = "default_execution_profile")]
     pub execution_profile: String,
     pub image: String,
@@ -539,7 +539,7 @@ pub struct RegisteredProjectYaml {
     /// by `forge_ci::manifest::pin_policy_from_trunk`.
     #[serde(default)]
     pub pinned_policy: Option<forge_flowd_protocol::policy_pin::PinnedPolicy>,
-    /// Registers `gate_workflow` as an application-owned graph workflow
+    /// Registers `gate_flow` as an application-owned graph workflow
     /// (`ctl/docs/flowd-transports.md` 7.1.1) instead of a gate.
     #[serde(default)]
     pub application: Option<ApplicationWorkflowYaml>,
@@ -549,28 +549,6 @@ pub struct RegisteredProjectYaml {
 pub struct ApplicationWorkflowYaml {
     pub application: String,
     pub source_oids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RegisteredWorkflowYaml {
-    pub name: String,
-    pub steps: Vec<ManifestStepYaml>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ManifestStepYaml {
-    pub id: String,
-    pub command: String,
-    #[serde(default)]
-    pub timeout_seconds: Option<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PolicyAdoptionRuleYaml {
-    #[serde(default)]
-    pub adopt_source_workflow: bool,
-    #[serde(default = "default_min_required_steps")]
-    pub min_required_steps: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -585,10 +563,6 @@ fn default_execution_profile() -> String {
 
 fn default_builder_platform() -> String {
     "linux/amd64".to_string()
-}
-
-fn default_min_required_steps() -> usize {
-    1
 }
 
 fn default_manifest_defaults() -> forge_flowd_protocol::ManifestDefaults {
@@ -751,9 +725,61 @@ pub fn validate_flowd_config(config: &FlowdConfig, path: &Path) -> Result<(), St
 }
 
 /// Read and parse `path` as [`PolicyConfig`].
+///
+/// A `projects:` entry is validated here as well
+/// ([`crate::execution::validate_registered_projects`]), so a policy that still
+/// carries a retired step-list key, or pins a gate flow with no sha256
+/// digest, fails to load with an error that names the key.
 pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_saphyr::from_str(&text).map_err(|e| format!("{}: YAML parse error: {e}", path.display()))
+    refuse_retired_policy_keys(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config: PolicyConfig = serde_saphyr::from_str(&text)
+        .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
+    crate::execution::validate_registered_projects(&config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(config)
+}
+
+/// The keys `flowd-gate-steps-from-pinned-flow-file` retired from a
+/// `projects:` entry: a step list in the policy is a second copy of the gate
+/// flow file. Each is refused by its own name, before the typed parse can
+/// report a different key first.
+fn refuse_retired_policy_keys(text: &str) -> Result<(), String> {
+    let Ok(value) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+        return Ok(());
+    };
+    let Some(projects) = value.get("projects").and_then(|p| p.as_array()) else {
+        return Ok(());
+    };
+    for project in projects {
+        let id = project
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        if project.get("gate_workflow").is_some() {
+            return Err(format!(
+                "project {id}: `gate_workflow` is retired: pin the gate flow file with `gate_flow: {{name, path, digest}}` (docs/flowd-transports.md 7.1)"
+            ));
+        }
+        if project.get("policy_adoption").is_some() {
+            return Err(format!(
+                "project {id}: `policy_adoption.adopt_source_workflow` is retired: a candidate never sets gate steps; pin the gate flow file with `gate_flow` (docs/flowd-transports.md 7.1)"
+            ));
+        }
+        if let Some(pinned) = project.get("pinned_policy") {
+            if pinned.get("steps").is_some() {
+                return Err(format!(
+                    "project {id}: `pinned_policy.steps` is retired: a pinned policy names the gate flow file with `gate_flow`, and holds no step list (docs/flowd-transports.md 7.1)"
+                ));
+            }
+            if pinned.get("workflow").is_some() {
+                return Err(format!(
+                    "project {id}: `pinned_policy.workflow` is retired: use `pinned_policy.gate_flow.name` (docs/flowd-transports.md 7.1)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]

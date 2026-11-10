@@ -57,7 +57,7 @@ use forge_flowd_proto_grpc::DurableStore;
 use forge_flowd_protocol::{
     AttemptRecord, AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus,
     BeginExecutionIntent, BeginExecutionOutcome, BuildProvenance, CandidateBinding,
-    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec, ManifestStep,
+    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec,
     OperationId, ProtocolError, RegisteredProject, SecretReference, StepSubmissionOutcome,
     StopCause, SubmitStepIntent,
 };
@@ -763,23 +763,27 @@ impl AttemptEngine {
         Ok(env)
     }
 
-    /// Resolve the execution manifest from registered policy and the
-    /// verified source (under an explicit adoption rule, and never
-    /// removing a required check), then compare the caller's expectations
-    /// against it.
+    /// Resolve the execution manifest from registered policy and the pinned
+    /// gate flow file read from the expected trunk object (never from the
+    /// candidate), then compare the caller's expectations against it.
     #[allow(clippy::too_many_arguments)]
     fn resolve_manifest(
         &self,
         project: &RegisteredProject,
         spec: &ExecutionSpec,
-        workspace: &str,
         gate_eligible: bool,
         build: Option<BuildProvenance>,
         candidate: Option<CandidateBinding>,
         source_oid: &str,
         object_format: &str,
     ) -> Result<ExecutionManifest, ProtocolError> {
-        let steps = self.resolve_steps(project, workspace, gate_eligible)?;
+        let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
+        let flow = crate::flow_pin::resolve(
+            &self.clone_path(&project.project_id),
+            trunk_oid.as_deref(),
+            &project.gate_flow,
+        )?;
+        let steps = flow.steps;
         let required_step_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
 
         let manifest = ExecutionManifest {
@@ -787,7 +791,7 @@ impl AttemptEngine {
             repository: project.repository.clone(),
             source_oid: source_oid.to_string(),
             object_format: object_format.to_string(),
-            workflow: project.gate_workflow.name.clone(),
+            workflow: project.gate_flow.name.clone(),
             gate_eligible,
             required_step_ids,
             steps,
@@ -829,6 +833,8 @@ impl AttemptEngine {
                 .as_ref()
                 .map(|a| a.application.clone())
                 .unwrap_or_default(),
+            flow_path: project.gate_flow.path.clone(),
+            flow_digest: flow.digest,
             ..ExecutionManifest::default()
         };
 
@@ -872,70 +878,57 @@ impl AttemptEngine {
         Ok(manifest)
     }
 
-    /// Resolve the ordered step list. Without an explicit policy-adoption
-    /// rule the registered gate workflow is the only source of steps and
-    /// commands. With one, the verified source's `ci.workflow` may
-    /// contribute, but it can never silently remove a required check.
-    fn resolve_steps(
+    /// The trunk object the pinned gate flow file is read from. Never the
+    /// candidate's tree.
+    ///
+    /// * A merge candidate: the destination's tip that candidate verification
+    ///   recorded (`CandidateBinding::destination_oid`).
+    /// * An application graph attempt: the registered source object, which the
+    ///   operator named in `policy.yaml` (`application.source_oids`).
+    /// * Any other attempt: the tip of the project's protected destination,
+    ///   fetched here from the registered repository.
+    ///
+    /// `None` when there is none (a destination with no tip). The caller
+    /// refuses that by name, because there is no trunk file to read.
+    fn expected_trunk(
         &self,
         project: &RegisteredProject,
-        workspace: &str,
-        gate_eligible: bool,
-    ) -> Result<Vec<ManifestStep>, ProtocolError> {
-        // An approved trunk-pinned policy is the only source of steps: the
-        // candidate's `ci.workflow` cannot add, remove or alter any.
-        if let Some(pinned) = &project.pinned_policy {
-            return Ok(pinned.steps.clone());
+        spec: &ExecutionSpec,
+        candidate: Option<&CandidateBinding>,
+    ) -> Result<Option<String>, ProtocolError> {
+        if project.application.is_some() {
+            return Ok(Some(spec.source_oid.to_ascii_lowercase()));
         }
-        let registered = &project.gate_workflow.steps;
-        let adopt = project
-            .policy_adoption
-            .as_ref()
-            .is_some_and(|a| a.adopt_source_workflow && gate_eligible);
-        if !adopt {
-            return Ok(registered.clone());
+        if let Some(binding) = candidate {
+            return Ok(binding.destination_oid.clone());
         }
-        let config = forge_core::config::ProjectConfig::load(Path::new(workspace))
-            .map_err(|e| {
-                ProtocolError::ExecutionFailed(format!(
-                    "cannot read candidate .forgectl.yaml for policy adoption: {}",
-                    e
-                ))
-            })?
-            .ok_or_else(|| {
-                ProtocolError::PolicyDenied(
-                    "policy adoption is enabled but the candidate has no .forgectl.yaml with \
-                     ci.workflow"
-                        .to_string(),
-                )
-            })?;
-        let source_steps: Vec<ManifestStep> = config
-            .ci
-            .workflow
-            .iter()
-            .map(|step| ManifestStep {
-                id: step.name.clone(),
-                command: step.run.clone(),
-                timeout_seconds: None,
-            })
-            .collect();
-        let rule = project.policy_adoption.as_ref().unwrap();
-        if source_steps.len() < rule.min_required_steps {
-            return Err(ProtocolError::PolicyDenied(format!(
-                "candidate ci.workflow has {} steps but policy adoption requires at least {}",
-                source_steps.len(),
-                rule.min_required_steps
-            )));
+        let clone = self.ensure_clone(project)?;
+        Ok(self.destination_tip(&clone, project, &project.protected_destination))
+    }
+
+    /// The tip commit of `destination_ref` in the registered repository, or
+    /// `None` when the destination cannot be fetched or has no tip.
+    fn destination_tip(
+        &self,
+        clone: &Path,
+        project: &RegisteredProject,
+        destination_ref: &str,
+    ) -> Option<String> {
+        let clone_str = clone.to_str().unwrap_or_default();
+        let fetch = forge_git::run_in(
+            "git",
+            &["-C", clone_str, "fetch", &project.repository, destination_ref],
+            None,
+        );
+        if !fetch.exit_ok {
+            return None;
         }
-        for required in registered {
-            if !source_steps.iter().any(|s| s.id == required.id) {
-                return Err(ProtocolError::PolicyDenied(format!(
-                    "candidate ci.workflow would silently remove the required check {}",
-                    required.id
-                )));
-            }
-        }
-        Ok(source_steps)
+        let rev = forge_git::run_in(
+            "git",
+            &["-C", clone_str, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            None,
+        );
+        rev.exit_ok.then(|| rev.stdout.trim().to_string())
     }
 
     /// Verify the exact candidate object intended for the destination ref,
@@ -1021,35 +1014,7 @@ impl AttemptEngine {
         // the expected trunk the receipt binds. A destination that cannot be
         // fetched (no tip yet) leaves the binding empty; the gate's own CAS
         // against the live ref still applies.
-        let destination_oid = {
-            let fetch = forge_git::run_in(
-                "git",
-                &[
-                    "-C",
-                    clone_str,
-                    "fetch",
-                    &project.repository,
-                    &request.destination_ref,
-                ],
-                None,
-            );
-            if fetch.exit_ok {
-                let rev = forge_git::run_in(
-                    "git",
-                    &[
-                        "-C",
-                        clone_str,
-                        "rev-parse",
-                        "--verify",
-                        "FETCH_HEAD^{commit}",
-                    ],
-                    None,
-                );
-                rev.exit_ok.then(|| rev.stdout.trim().to_string())
-            } else {
-                None
-            }
-        };
+        let destination_oid = self.destination_tip(&clone, project, &request.destination_ref);
         Ok(CandidateBinding {
             destination_ref: request.destination_ref.clone(),
             staging_ref: request.staging_ref.clone(),
@@ -1805,7 +1770,6 @@ impl AttemptEngine {
         let manifest = self.resolve_manifest(
             project,
             spec,
-            &workspace,
             gate_eligible,
             build,
             candidate,

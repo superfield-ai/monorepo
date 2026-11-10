@@ -1,0 +1,103 @@
+//! The run steps of a gate flow file (`flowd-gate-steps-from-pinned-flow-file`).
+//!
+//! One flow file is the only list of a gate's steps. flowd reads it from the
+//! expected trunk object (after checking its digest against the pin) and
+//! `run-ci` reads it on a node with no v2 listener. Both call
+//! [`gate_steps_from_flow_text`], so the two paths cannot disagree about the
+//! step ids, their order, or their commands.
+//!
+//! A gate runs commands, so only `run:` steps are read. A `prompt:` step, a
+//! `wait:` step, an `if:` condition and a `branches:`/`default:` route each
+//! need an engine a gate does not have, so the file is refused by step name
+//! instead of being run with that step silently dropped or always taken.
+
+use crate::parse::parse_flow_yaml_named;
+use crate::types::StepKind;
+
+/// One step a gate runs, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateStep {
+    /// The step id from the file.
+    pub id: String,
+    /// The step's commands joined with ` && `, so the step stops at the first
+    /// command that fails, as a `run:` list does.
+    pub command: String,
+    /// `timeout-minutes:` in seconds, when the step sets one.
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Parse `text` (the bytes of the flow file at `path`) with the shared flow
+/// parser and return its run steps in file order.
+///
+/// Refuses, naming `path` and the step: a file the parser refuses, a file with
+/// no run step, a `prompt:` or `wait:` step, and a step with `if:`,
+/// `branches:` or `default:`.
+pub fn gate_steps_from_flow_text(text: &str, path: &str) -> Result<Vec<GateStep>, String> {
+    let flow = parse_flow_yaml_named(text, path)?;
+    let mut steps = Vec::new();
+    for step in &flow.steps {
+        match step.kind() {
+            StepKind::Run => {}
+            kind => {
+                return Err(format!(
+                    "{path}: step '{}' is a {kind} step; a gate flow file may hold only run steps",
+                    step.id
+                ))
+            }
+        }
+        if step.if_condition.is_some() || !step.branches.is_empty() || step.default.is_some() {
+            return Err(format!(
+                "{path}: step '{}' routes with if:/branches:/default:; a gate runs every step in file order",
+                step.id
+            ));
+        }
+        steps.push(GateStep {
+            id: step.id.clone(),
+            command: step.run.join(" && "),
+            timeout_seconds: step.timeout_minutes.map(|m| m.saturating_mul(60)),
+        });
+    }
+    if steps.is_empty() {
+        return Err(format!("{path}: the gate flow file has no run step"));
+    }
+    Ok(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_steps_come_back_in_file_order_with_their_commands() {
+        let text = "name: gate\nsteps:\n  - id: build\n    run: cargo build\n  - id: test\n    run:\n      - cargo test\n      - cargo doc\n    timeout-minutes: 15\n";
+        let steps = gate_steps_from_flow_text(text, "gate.yaml").unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                GateStep {
+                    id: "build".into(),
+                    command: "cargo build".into(),
+                    timeout_seconds: None
+                },
+                GateStep {
+                    id: "test".into(),
+                    command: "cargo test && cargo doc".into(),
+                    timeout_seconds: Some(900)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_step_is_refused_by_name() {
+        let text = "name: gate\nsteps:\n  - id: build\n    run: make\n  - id: ask\n    prompt: hello\n";
+        let err = gate_steps_from_flow_text(text, "gate.yaml").unwrap_err();
+        assert!(err.contains("'ask'") && err.contains("prompt"), "{err}");
+    }
+
+    #[test]
+    fn a_file_the_parser_refuses_is_refused() {
+        let err = gate_steps_from_flow_text("name: [", "gate.yaml").unwrap_err();
+        assert!(err.contains("gate.yaml"), "{err}");
+    }
+}

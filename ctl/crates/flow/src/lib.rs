@@ -2,6 +2,7 @@ pub mod conditions;
 pub mod convert;
 pub mod discovery;
 pub mod executor;
+pub mod gate;
 pub mod jobs;
 pub mod parse;
 #[cfg(test)]

@@ -272,11 +272,19 @@ pub enum ReceiptVerificationError {
     },
     #[error("manifest does not match the pinned merge policy: {0}")]
     PolicyPin(#[from] crate::policy_pin::PolicyPinError),
-    #[error("step command mismatch for step '{step_id}': receipt has '{receipt_command}', expected '{expected_command}'")]
-    StepCommandMismatch {
-        step_id: String,
-        receipt_command: String,
-        expected_command: String,
+    #[error(
+        "gate flow path mismatch: the manifest read '{receipt_path}', the registered project pins '{expected_path}'"
+    )]
+    FlowPathMismatch {
+        receipt_path: String,
+        expected_path: String,
+    },
+    #[error(
+        "gate flow digest mismatch: the manifest read a file with digest '{receipt_digest}', the registered project pins '{expected_digest}'"
+    )]
+    FlowDigestMismatch {
+        receipt_digest: String,
+        expected_digest: String,
     },
     #[error("step {step_id} failed or not succeeded: status {status:?}, exit code {exit_code:?}")]
     StepNotSucceeded {

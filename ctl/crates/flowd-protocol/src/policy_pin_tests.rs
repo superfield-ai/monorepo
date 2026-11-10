@@ -6,19 +6,11 @@ pub(crate) fn policy() -> PinnedPolicy {
         trunk_ref: "main".to_string(),
         trunk_oid: "67a3e0b2e2d6b0a68da561a34d5cfad5f9215014".to_string(),
         object_format: "sha1".to_string(),
-        workflow: "gate".to_string(),
-        steps: vec![
-            ManifestStep {
-                id: "build".to_string(),
-                command: "cargo build --workspace".to_string(),
-                timeout_seconds: None,
-            },
-            ManifestStep {
-                id: "test".to_string(),
-                command: "cargo test --workspace".to_string(),
-                timeout_seconds: Some(900),
-            },
-        ],
+        gate_flow: GateFlowPin {
+            name: "gate".to_string(),
+            path: ".forgectl/gate.yaml".to_string(),
+            digest: format!("sha256:{}", "ab".repeat(32)),
+        },
         image: "rust:1.80".to_string(),
         execution_profile: "ci-small".to_string(),
         network_rules: vec![],
@@ -37,9 +29,22 @@ pub(crate) fn manifest_for(p: &PinnedPolicy) -> ExecutionManifest {
         repository: "/srv/git/ctl.git".to_string(),
         source_oid: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string(),
         object_format: p.object_format.clone(),
-        workflow: p.workflow.clone(),
-        required_step_ids: p.steps.iter().map(|s| s.id.clone()).collect(),
-        steps: p.steps.clone(),
+        workflow: p.gate_flow.name.clone(),
+        required_step_ids: vec!["build".to_string(), "test".to_string()],
+        steps: vec![
+            ManifestStep {
+                id: "build".to_string(),
+                command: "cargo build --workspace".to_string(),
+                timeout_seconds: None,
+            },
+            ManifestStep {
+                id: "test".to_string(),
+                command: "cargo test --workspace".to_string(),
+                timeout_seconds: Some(900),
+            },
+        ],
+        flow_path: p.gate_flow.path.clone(),
+        flow_digest: p.gate_flow.digest.clone(),
         environment: p.secrets.clone(),
         network_rules: p.network_rules.clone(),
         execution_profile: p.execution_profile.clone(),
@@ -51,15 +56,15 @@ pub(crate) fn manifest_for(p: &PinnedPolicy) -> ExecutionManifest {
 }
 
 const GOLDEN_POLICY_CANONICAL: &str = concat!(
-    r#"{"execution_profile":"ci-small","image":"rust:1.80","network_rules":[],"#,
+    r#"{"execution_profile":"ci-small","gate_flow":{"digest":"sha256:"#,
+    r#"abababababababababababababababababababababababababababababababab","#,
+    r#""name":"gate","path":".forgectl/gate.yaml"},"image":"rust:1.80","network_rules":[],"#,
     r#""object_format":"sha1","policy_version":"v1","#,
     r#""secrets":[{"name":"registry-token","version_id":"v7"}],"#,
-    r#""steps":[{"command":"cargo build --workspace","id":"build","timeout_seconds":null},"#,
-    r#"{"command":"cargo test --workspace","id":"test","timeout_seconds":900}],"#,
-    r#""trunk_oid":"67a3e0b2e2d6b0a68da561a34d5cfad5f9215014","trunk_ref":"main","workflow":"gate"}"#,
+    r#""trunk_oid":"67a3e0b2e2d6b0a68da561a34d5cfad5f9215014","trunk_ref":"main"}"#,
 );
 const GOLDEN_POLICY_REVISION: &str =
-    "sha256:d9b1abd48d5ece5bc503e9958e32040e16e9c1930db6b2f7cc57dd7c0ac2f17e";
+    "sha256:6684a571ec30acc8e0079148292cf045e42a44b67e0d3bea11ca06a2f6690ed1";
 const GOLDEN_MANIFEST_DIGEST: &str =
     "sha256:47272e72d4a699cfd30e1b44c1ce7aec5cd85d6bf55f088c7c2e75f420fc3ad6";
 
@@ -82,6 +87,8 @@ fn manifest_records_every_pinned_input_in_its_bytes() {
         r#""source_oid":"4b825dc642cb6eb9a060e54bf8d69288fbee4904""#,
         r#""policy_revision":"sha256:"#,
         r#""steps":[{"command":"cargo build --workspace""#,
+        r#""flow_path":".forgectl/gate.yaml""#,
+        r#""flow_digest":"sha256:"#,
         r#""image":"rust:1.80""#,
         r#""execution_profile":"ci-small""#,
         r#""network_rules":[]"#,
@@ -100,8 +107,9 @@ fn every_pinned_field_moves_the_revision() {
     type Mut = Box<dyn Fn(&mut PinnedPolicy)>;
     let muts: Vec<Mut> = vec![
         Box::new(|p| p.trunk_oid.push('0')),
-        Box::new(|p| p.steps.remove(1).id.clear()),
-        Box::new(|p| p.steps[0].command.push('x')),
+        Box::new(|p| p.gate_flow.name.push('x')),
+        Box::new(|p| p.gate_flow.path.push('x')),
+        Box::new(|p| p.gate_flow.digest = format!("sha256:{}", "cd".repeat(32))),
         Box::new(|p| p.image.push('x')),
         Box::new(|p| p.execution_profile.push('x')),
         Box::new(|p| p.network_rules.push("egress".to_string())),
@@ -126,30 +134,30 @@ fn faithful_manifest_passes() {
 }
 
 #[test]
-fn manifest_that_deletes_the_gate_step_is_refused() {
+fn manifest_read_from_another_flow_file_or_digest_is_refused() {
     let p = policy();
-    let mut m = manifest_for(&p);
-    m.steps.retain(|s| s.id != "test");
-    m.required_step_ids.retain(|s| s != "test");
-    assert_eq!(
-        p.check_manifest(&m),
-        Err(PolicyPinError::StepMissing("test".to_string()))
-    );
-}
-
-#[test]
-fn manifest_that_alters_a_gate_command_is_refused() {
-    let p = policy();
-    let mut m = manifest_for(&p);
-    m.steps[1].command = "true".to_string();
+    let mut moved = manifest_for(&p);
+    moved.flow_path = "ci/other.yaml".to_string();
     assert!(matches!(
-        p.check_manifest(&m),
-        Err(PolicyPinError::StepAltered { step_id, .. }) if step_id == "test"
+        p.check_manifest(&moved),
+        Err(PolicyPinError::FlowPathMismatch { .. })
+    ));
+    let mut edited = manifest_for(&p);
+    edited.flow_digest = format!("sha256:{}", "cd".repeat(32));
+    assert!(matches!(
+        p.check_manifest(&edited),
+        Err(PolicyPinError::FlowDigestMismatch { .. })
+    ));
+    let mut unrecorded = manifest_for(&p);
+    unrecorded.flow_digest.clear();
+    assert!(matches!(
+        p.check_manifest(&unrecorded),
+        Err(PolicyPinError::FlowDigestMismatch { .. })
     ));
 }
 
 #[test]
-fn manifest_with_extra_or_reordered_steps_is_refused() {
+fn manifest_whose_steps_disagree_with_its_required_ids_is_refused() {
     let p = policy();
     let mut extra = manifest_for(&p);
     extra.steps.push(ManifestStep {
@@ -279,6 +287,8 @@ fn legacy_manifest_without_new_fields_keeps_its_bytes() {
     let legacy = ExecutionManifest::default();
     let canonical = legacy.canonical_json().unwrap();
     assert!(!canonical.contains("policy_revision"));
+    assert!(!canonical.contains("flow_path"));
+    assert!(!canonical.contains("flow_digest"));
     assert!(!canonical.contains("\"image\""));
     assert_eq!(ExecutionManifest::parse_strict(&canonical).unwrap(), legacy);
 }
