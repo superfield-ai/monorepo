@@ -1189,6 +1189,7 @@ fn preview_config(vendor: &str) -> RunConfig {
         cwd: None,
         target: None,
         context: None,
+        allow_unconfined: false,
     }
 }
 
@@ -1565,6 +1566,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             context_store,
             context_log,
             start,
+            no_sandbox,
         } => run_flow_auto(
             db,
             db_path,
@@ -1575,6 +1577,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 verbose,
                 start: Some(start.into_options()),
                 context: context_store.map(|store_dir| ContextSettings { store_dir, session_logs: context_log }),
+                allow_unconfined: no_sandbox,
                 ..AutoOptions::new(&vendor)
             },
         ),
@@ -1675,6 +1678,8 @@ struct AutoOptions<'a> {
     unanswered_verdict: Option<&'a std::cell::Cell<bool>>,
     /// Told the id of the execution this run started or resumed.
     started_exec: Option<&'a std::cell::RefCell<Option<String>>>,
+    /// The unconfined permit for `run:` steps with no container.
+    allow_unconfined: bool,
 }
 
 impl<'a> AutoOptions<'a> {
@@ -1691,6 +1696,7 @@ impl<'a> AutoOptions<'a> {
             context: None,
             unanswered_verdict: None,
             started_exec: None,
+            allow_unconfined: false,
         }
     }
 }
@@ -1773,6 +1779,7 @@ fn run_flow_auto(
         cwd: opts.cwd.clone(),
         target,
         context: opts.context.clone(),
+        allow_unconfined: opts.allow_unconfined,
     };
     match flow_engine::run_flow_to_completion(db, db_path, &exec_id, &exec_id, &cfg) {
         Ok(()) => {

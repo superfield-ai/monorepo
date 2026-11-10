@@ -15,15 +15,20 @@
 //!
 //! ## Where confinement happens
 //!
-//! [`run_commands`]/[`run_commands_env`] still run a step's commands
-//! directly, on the host, exactly as before — but only when the step is
-//! **unconfined** (`sandbox: None`), a case `flowd-switch-run-executor`
-//! deliberately leaves as it found it: `docs/technical/daemon.md` says an
-//! unconfined run step is not refused, but §6's sequence only ever describes
-//! the docker-spawn path, and neither that document nor this feature's own
-//! handoff notes say who runs a host-side step or as which uid once flowd
-//! exists. Until that is answered, [`RunExecutor::run_full_env_with_grants`]
-//! keeps the existing host-exec fallback for that case, unchanged.
+//! A run step with no container is **refused**, not run on the host. Owner
+//! decision 3 of `docs/technical/control-flow-design.md`, answered yes on 10
+//! November 2026. [`RunExecutor::run_full_env_with_grants`] is the one place
+//! every caller shares, so the refusal lives there: it returns a failed
+//! [`RunOutput`] that names the step and says to add `container: <image>`,
+//! before any command is spawned and before any socket is opened. The only way
+//! past it is the explicit permit [`RunLedgerContext::allow_unconfined`] (and
+//! `StepRequest::allow_unconfined`), off by default. Only `workctl`'s hidden
+//! `--debug-no-sandbox` flag sets it. `forgectl` has no such flag, so its
+//! executor always refuses.
+//!
+//! [`run_commands`]/[`run_commands_env`] are the low-level primitives. They
+//! still run commands directly when handed no sandbox, and they carry no
+//! policy of their own. `RunExecutor` is the layer that decides.
 //!
 //! A **confined** step (`sandbox: Some(cfg)`, from a step's own `container:`
 //! or the caller's image) no longer reaches [`run_commands_env`]'s confined
@@ -81,6 +86,12 @@ const FLOWD_CALLER_COMMAND: &str = "a forgectl/workctl run step";
 /// specially.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunLedgerContext<'a> {
+    /// The unconfined permit: run a step that has no container on the host.
+    /// Off by default, and only workctl's hidden `--debug-no-sandbox` turns it
+    /// on. It rides in this struct because every entry point to
+    /// [`RunExecutor::run_full_env_with_grants`] already takes one, so no
+    /// caller can reach the host-exec branch without naming it.
+    pub allow_unconfined: bool,
     pub project: &'a str,
     pub sha: &'a str,
     pub workflow_hash: &'a str,
@@ -88,6 +99,24 @@ pub struct RunLedgerContext<'a> {
     pub workflow_source: &'a str,
     /// The plan group the run was for; empty when unknown.
     pub group: &'a str,
+}
+
+/// What the unconfined refusal starts with. A caller that recorded a refused
+/// step recognises it again by this text ([`is_unconfined_refusal`]).
+pub const UNCONFINED_REFUSAL_PREFIX: &str = "refused: run step '";
+
+/// The refusal for a run step that has no container. Names the step and the
+/// line that fixes it.
+pub fn unconfined_refusal(step_id: &str) -> String {
+    format!(
+        "{UNCONFINED_REFUSAL_PREFIX}{step_id}' has no container, so it would run on the host \
+         with no confinement. Add `container: <image>` to the step."
+    )
+}
+
+/// True when `text` is [`unconfined_refusal`]'s text.
+pub fn is_unconfined_refusal(text: &str) -> bool {
+    text.starts_with(UNCONFINED_REFUSAL_PREFIX) && text.contains("has no container")
 }
 
 /// How much of a run step's captured output survives into its outcome.
@@ -845,12 +874,8 @@ impl StepExecutor for RunExecutor {
     }
 
     fn execute_supported(&self, request: &StepRequest<'_>) -> Result<StepOutcome, String> {
-        // `request.image` is the field `ci-exec` has carried since before this
-        // feature existed, specified for exactly this ("the confinement
-        // feature will wrap the spawn in") and consumed by nothing until now.
-        // A bare `run:` step in a flow that named no image keeps running
-        // unconfined, exactly as it did before — this only changes behaviour
-        // for a caller that opted in by naming one.
+        // A bare `run:` step in a flow that named no image is refused by
+        // `run_full_env_with_grants`, unless the request carries the permit.
         let sandbox = request.image.map(|image| SandboxConfig {
             image: image.to_string(),
             ..SandboxConfig::default()
@@ -863,7 +888,10 @@ impl StepExecutor for RunExecutor {
                 &[],
                 request.flowd_socket,
                 request.cache_root,
-                &RunLedgerContext::default(),
+                &RunLedgerContext {
+                    allow_unconfined: request.allow_unconfined,
+                    ..RunLedgerContext::default()
+                },
             )
             .outcome())
     }
@@ -928,9 +956,9 @@ impl RunExecutor {
     /// against its own grants, build the `SandboxConfig`, spawn the
     /// container, and return the finished run. An unconfined step
     /// (`sandbox_for_step` below resolves to `None`) never reaches flowd at
-    /// all: it keeps running through [`run_commands_env`]'s existing
-    /// host-exec path, per this module's doc comment on the carried-open
-    /// daemon.md question of who runs an unconfined step and as which uid.
+    /// all, and it never runs: it is refused by name, unless
+    /// `ledger.allow_unconfined` is set, in which case it runs on the host
+    /// through [`run_commands_env`].
     ///
     /// This is the one place — for both `forgectl ci-exec`/`ci-worker` and
     /// workctl's flow engine, which both fall through to this function —
@@ -1007,9 +1035,11 @@ impl RunExecutor {
         let run_dir = working_dir.as_deref().or(dir);
 
         let Some(step_sandbox) = step_sandbox else {
-            // Unconfined: the host-exec fallback this module's doc comment
-            // documents as carried, not resolved, by daemon.md. No socket is
-            // ever touched for this branch.
+            // No container. Refused unless the caller holds the permit, and
+            // no socket is touched either way.
+            if !ledger.allow_unconfined {
+                return capability_refusal(unconfined_refusal(&step.id));
+            }
             let (step_sandbox, cache_warning) = apply_cache_mounts(step, None, cache_root, run_dir);
             let mut output = run_commands_env(&commands, run_dir, step_sandbox.as_ref(), &env);
             if let Some(warning) = cache_warning {
@@ -1127,6 +1157,12 @@ impl RunExecutor {
         project: &str,
     ) -> DryRunVerdict {
         if step.capabilities.is_empty() && step.secrets.is_empty() {
+            if step.kind() == StepKind::Run && sandbox_for_step(step, sandbox).is_none() {
+                return DryRunVerdict::Refused {
+                    reason: unconfined_refusal(&step.id),
+                    fix: None,
+                };
+            }
             return DryRunVerdict::Unconfined;
         }
         let Some(step_sandbox) = sandbox_for_step(step, sandbox) else {

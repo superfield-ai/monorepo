@@ -225,6 +225,7 @@ steps:
                 verbose: false,
                 poll: Duration::from_millis(20),
                 stop,
+                allow_unconfined: false,
             };
             let db = Database::load(&self.store.path()).unwrap();
             tool_step::execute(&db, &self.store.path(), step, &ctx).map(|r| serde_json::from_str(&r).unwrap())
@@ -304,7 +305,7 @@ steps:
         let store = TempStore::new("wait-no-feature");
         let db = Database::new();
         let ctx = tool_step::ToolCtx {
-            exec_id: "e", visit: 1, cwd: None, feature: None, verbose: false, poll: Duration::from_millis(5), stop: &|| false,
+            exec_id: "e", visit: 1, cwd: None, feature: None, verbose: false, poll: Duration::from_millis(5), stop: &|| false, allow_unconfined: false,
         };
         let err = tool_step::execute(&db, &store.path(), &wait_step(1), &ctx).unwrap_err();
         assert!(err.contains("wait: ci needs a feature"), "{err}");

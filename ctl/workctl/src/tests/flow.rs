@@ -785,6 +785,7 @@ steps:
             cwd: None,
             target: None,
             context: None,
+            allow_unconfined: false,
         }
     }
 

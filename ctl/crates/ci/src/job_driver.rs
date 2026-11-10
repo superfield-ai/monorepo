@@ -107,6 +107,7 @@ impl JobStepExecutor for RunStepExecutor<'_> {
                 workflow_hash: self.workflow_hash,
                 workflow_source: "",
                 group: "",
+                allow_unconfined: false,
             },
         );
         StepResult {
