@@ -56,7 +56,7 @@
 # (`ctl-import-ci-lane`). forgectl runs it instead of `ci` when every path a
 # branch changes is under `ctl/`, and records `ctl` as the profile on the CI
 # result. It runs every check `fast` runs, so rustfmt, clippy and the dependency
-# audit are covered, then `cargo test` for ctl's 26 packages and nothing else: a
+# audit are covered, then `cargo test` for ctl's 24 packages and nothing else: a
 # ctl-only branch cannot reach another product's code. A diff that touches
 # ctl/** and anything else matches no profile and runs `ci`, which tests ctl's
 # packages too (ci/select-packages.sh lists them in the unfiltered set). A

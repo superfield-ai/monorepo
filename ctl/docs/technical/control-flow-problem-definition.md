@@ -83,7 +83,7 @@ Three observations fall out of the table.
 
 ## What the current language is, formally
 
-`crates/flow` executes a **macro-dataflow task graph**. A step reads all of
+`../crates/flow` executes a **macro-dataflow task graph**. A step reads all of
 its input before it starts (the templated prompt or command) and emits all
 of its output when it exits (`response`, `output` variable, exit code).
 Steps connect by `needs:` (a DAG) or by `goto`/`branches` (a routed chain).
@@ -146,7 +146,7 @@ the `plugin-loop-stopgap`, below.
 ### Two condition evaluators, one precedence bug
 
 The flow condition language (`==`, `&&`, `||`, `!`) was implemented twice,
-in `forge-core` and in `crates/flow/src/conditions.rs`, and both copies
+in `forge-core` and in `../crates/flow/src/conditions.rs`, and both copies
 parsed `==` before `&&`/`||` and before a leading `!`, so the documented
 compound example misparsed. `flow-condition-precedence` closed it; one copy
 now re-exports the other.
@@ -160,7 +160,7 @@ classification. A lookup table does that with no grammar at all.
 
 ### Two engines for one cycle
 
-`workctl` had a hand-rolled flow loop beside `crates/flow`'s
+`workctl` had a hand-rolled flow loop beside `../crates/flow`'s
 `run_to_completion`. The loop is retired (left commented out, by name, in
 `workctl/src/flow_engine.rs`). The dead `FlowExecutor` that `crates/flow/src/executor.rs` once held was deleted
 (design step 2), along with its scheduler, so `run_to_completion` is the one

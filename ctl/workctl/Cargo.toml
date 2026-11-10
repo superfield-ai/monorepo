@@ -12,7 +12,7 @@ path = "src/main.rs"
 # `uds-path-length-independent`: every Unix socket bind and connect.
 forge-uds = { path = "../crates/uds" }
 forge-core = { path = "../crates/core" }
-forge-flow = { path = "../crates/flow" }
+forge-flow = { path = "../../crates/flow" }
 # For `RunExecutor`: the deterministic half of the shared step engine. workctl
 # executes both kinds of step, so it composes forgectl's executor with the
 # vendor call rather than reimplementing `run:`.

@@ -2,7 +2,6 @@ pub mod conditions;
 pub mod convert;
 pub mod discovery;
 pub mod driver;
-pub mod executor;
 pub mod file_log;
 pub mod gate;
 pub mod jobs;
@@ -23,7 +22,6 @@ pub use forge_flow_model::{event_log, reduce, spend};
 
 pub use conditions::{check_condition, evaluate_condition};
 pub use driver::{Current, Driver, DriverError, Ended, PendingWork, RunReport, Start};
-pub use executor::{run_to_completion, FlowRunError, StepContext, StepReply, StepRunner};
 pub use file_log::FileLog;
 pub use forge_flow_model::job_sched::{
     Admission, ArtifactBinding, JobConclusion, JobReport, JobRunState, JobScheduler, JobState,
@@ -49,13 +47,13 @@ pub fn evaluate_condition_on(response: &Value, branches: &[FlowBranch]) -> Optio
 
 /// The branch picker over a whole outcome, so `success()`, `failure()` and
 /// `always()` work in a `branches:` condition here exactly as they do in
-/// `forge-core`'s router.
+/// `forge-flow-model`'s router.
 pub fn evaluate_condition_on_outcome(
     outcome: &StepOutcome,
     branches: &[FlowBranch],
 ) -> Option<String> {
     for branch in branches {
-        if forge_core::evaluate_condition_on_outcome(&branch.condition, outcome) {
+        if forge_flow_model::conditions::evaluate_condition_on_outcome(&branch.condition, outcome) {
             return Some(branch.goto.clone());
         }
     }

@@ -149,3 +149,45 @@ fn no_process_or_filesystem_use_in_the_shipped_source() {
         }
     }
 }
+
+#[test]
+fn the_crate_lives_in_the_shared_crates_directory() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let out = Command::new(cargo)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "metadata",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .expect("cargo metadata should run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let root = std::path::PathBuf::from(meta["workspace_root"].as_str().expect("workspace_root"));
+    let pkg = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "forge-flow-model")
+        .expect("forge-flow-model is a workspace package");
+    assert_eq!(
+        std::path::PathBuf::from(pkg["manifest_path"].as_str().unwrap()),
+        root.join("crates/flow-model/Cargo.toml")
+    );
+    assert_eq!(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        root.join("crates/flow-model")
+    );
+    for gone in ["crates/flow", "crates/flow-model"] {
+        // The old home, spelled in two pieces so the flow crate's source scan does not trip on it.
+        let old = root.join("ct").join(format!("l/{gone}"));
+        assert!(!old.exists(), "{} still exists", old.display());
+    }
+}

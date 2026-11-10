@@ -4,6 +4,13 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-10: Melt may link the flow crates `forge-flow-model` and `forge-flow` from the shared `crates/` directory
+
+Status: owner decision, 10 November 2026 (owner decision 1 of `ctl/docs/technical/control-flow-design.md`), for feature `flow-crates-move-to-shared-crates`. It changes direction for the 2026-10-30 melt-flow carrier entry: that entry bars an application binary from linking a ctl implementation crate, and the flow crates are no longer ctl crates.
+Choice: `forge-flow-model` and `forge-flow` live in the repository's `crates/` directory (`crates/flow-model` and `crates/flow`), beside `fastenv`. `scripts/product-deps.toml` lists product `flow` in Melt's allow row. A Melt crate may link them. The crates depend on no ctl crate, spawn no process and touch no persistence (`tests/boundary.rs` in each). A product worker can then run a flow file through the same driver ctl uses.
+Alternatives: two implementations of one format held together by shared test vectors (not chosen: it is what exists today, and it is the root of the design's finding F9); keeping the crates in ctl and linking them from Melt (refused: it breaks the harness rule and the 2026-10-30 entry).
+Consequence: no Melt crate links them yet. `melt-flow-product-worker-host` adds the first link and changes `melt-flow`'s `crate_links_no_ctl_implementation_crate` test. The harness binaries (`forgectl`, `workctl`, `flowd`) stay out of every product.
+
 ## 2026-11-05: the real run's inputs are produced on the host, and the run passes every step
 
 Status: engineering choice decided from canon, for feature `melt-native-typical-real-run-on-host`. It changes no direction: the legacy launcher stays the default and the native provider stays opt-in and experimental (2026-11-01 owner decision).

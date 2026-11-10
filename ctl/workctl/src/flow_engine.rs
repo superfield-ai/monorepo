@@ -36,7 +36,7 @@ use crate::vendor_policy;
 /// engine used to have no way to say it at all — every `db.save` in here was
 /// `let _ =`, so a lost halt, a lost advance and a clean step were the same
 /// event to everyone upstream.
-pub use forge_flow::FlowRunError as RunError;
+pub use forge_core::flow_run::FlowRunError as RunError;
 
 /// A purely technical stack-safety valve, not a product-level cycle limit:
 /// resolving a step's prompt (which may itself contain further `@skill:`

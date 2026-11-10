@@ -19,6 +19,11 @@
 # stay in "core".
 [crates]
 fastenv = "fastenv"
+# flow and flow-model hold the flow engine, the pure model and the driver. They are one product,
+# `flow`, with neutral crates ctl and Melt both link (owner decision 1 of ctl/docs/technical/control-flow-design.md,
+# 10 November 2026; feature flow-crates-move-to-shared-crates). The product links no other product's crate.
+flow = "flow"
+flow-model = "flow"
 nexum = "nexum"
 sharp = "sharp"
 
@@ -33,7 +38,11 @@ sharp = "sharp"
 # CCSD Postgres broker in front of melt-runtime's testpg (feature melt-test-brokered-testpg-helper). A consumer turns
 # the feature on in a dev-dependency only, as melt-pg, melt-cli and Platform do. With it off, melt-test links no ccsd
 # crate, so no melt library or binary links ccsd-core (`cargo tree -p melt-cli -e normal` names none).
-melt = ["wham", "anomaly", "ccsd", "fastenv", "studio"]
+# melt may link the flow crates, forge-flow and forge-flow-model (owner decision, 10 November 2026). No Melt crate does
+# yet: the first is melt-flow, in feature melt-flow-product-worker-host.
+melt = ["wham", "anomaly", "ccsd", "fastenv", "studio", "flow"]
+# ctl links the flow crates it moved out of ctl/crates (forge-flow and forge-flow-model). They link nothing of ctl.
+ctl = ["flow"]
 # fastenv emits one span per job step through anomaly's exporter, scrub, and trace
 # context (fastenv-job-telemetry). It reuses them and does not rewrite them.
 # fastenv links ccsd-protocol, and nothing else of ccsd, to decode the activation receipt

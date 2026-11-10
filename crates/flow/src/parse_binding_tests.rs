@@ -3,7 +3,7 @@
 // and each refusal names the step and the reason.
 
 use crate::parse::parse_flow_yaml_named;
-use forge_core::StepKind;
+use forge_flow_model::types::StepKind;
 
 fn parse(text: &str) -> Result<crate::Flow, String> {
     parse_flow_yaml_named(text, "wf.yml")

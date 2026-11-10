@@ -125,7 +125,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
 | `forge-ci` | `crates/ci` | CI suite, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
-| `forge-flow` | `crates/flow` | YAML flow definitions, step execution (control plane); branch conditions re-exported from `forge-core` |
+| `forge-flow` | `../crates/flow` (shared `crates/` directory) | YAML flow definitions, the driver and its ports (control plane); branch conditions re-exported from `forge-flow-model`. Depends on no ctl crate |
 | `forge-supervisor` | `crates/supervisor` | Generic subprocess supervision: spawn, backoff restart, tick timeout. No longer a `workctl` dependency as of `workctl-continuous-loop` — `workctl run` drives its own in-process loop now (see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) — but the crate is still a real, tested, self-contained utility, kept rather than deleted |
 | `forge-agent` | `crates/agent` | Spawns headless agent CLIs (Claude Code, Codex, …) and extracts replies |
 | `forgectl` | `src/lib.rs` | Forge CLI: features, groups, CI, selection, worktrees, tick |
@@ -772,7 +772,7 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 
 ## Flow control
 
-`forge-flow` provides YAML-based control flow for a flow's steps — and a flow's steps are no longer only inference. A step has one of **two kinds**, read off which key it sets (`FlowStep` in `crates/flow/src/types.rs`): a `prompt:` step, unchanged from before — sent to an inference agent, routed on the parsed reply — and a `run:` step, one or more shell commands, deterministic, the same step shape [CI and review](#ci-and-review) above runs through `forgectl ci-exec`/`RunExecutor`. A flow also runs in one of **two scheduling modes**: **routed**, today's model, where `goto`/`branches`/`default` pick one next step at a time off what the model just said, natural for agent flows; or **scheduled**, where steps declare `needs:` and the engine runs the resulting DAG, fanning independent steps out in parallel (and, across a fleet, via the `ci-worker` pull loop above). A flow mixing `needs:` with `goto`/`branches` is refused at registration — the two modes don't compose within one flow, though a routed flow may still call a scheduled one as a nested `@skill:` reference. Both modes are the same engine underneath: a routed flow is, formally, the scheduled flow where every step needs the one before it — `crates/flow/src/scheduler.rs`'s own module doc makes exactly this claim, over the one `forge_core::dag::ready_among` call. That claim described a `Scheduler` that was deleted; `Database::flow_advance` now calls `ready_among` directly.
+`forge-flow` provides YAML-based control flow for a flow's steps — and a flow's steps are no longer only inference. A step has one of **two kinds**, read off which key it sets (`FlowStep` in `../crates/flow/src/types.rs`): a `prompt:` step, unchanged from before — sent to an inference agent, routed on the parsed reply — and a `run:` step, one or more shell commands, deterministic, the same step shape [CI and review](#ci-and-review) above runs through `forgectl ci-exec`/`RunExecutor`. A flow also runs in one of **two scheduling modes**: **routed**, today's model, where `goto`/`branches`/`default` pick one next step at a time off what the model just said, natural for agent flows; or **scheduled**, where steps declare `needs:` and the engine runs the resulting DAG, fanning independent steps out in parallel (and, across a fleet, via the `ci-worker` pull loop above). A flow mixing `needs:` with `goto`/`branches` is refused at registration — the two modes don't compose within one flow, though a routed flow may still call a scheduled one as a nested `@skill:` reference. Both modes are the same engine underneath: a routed flow is, formally, the scheduled flow where every step needs the one before it — `../crates/flow/src/scheduler.rs`'s own module doc makes exactly this claim, over the one `forge_core::dag::ready_among` call. That claim described a `Scheduler` that was deleted; `Database::flow_advance` now calls `ready_among` directly.
 
 **Which binary runs which kind.** `workctl` drives the routed, prompt-carrying path end to end (`flow start`/`advance`/`auto`, below) and composes in `forge-ci`'s `RunExecutor` for any `run:` step it meets along the way, rather than reimplementing `run:` itself. `forgectl` runs the other side: `ci-exec`/`run-ci` execute a `run:` step and refuse a `prompt:` step by name — the inference-agnostic boundary this project has kept since `forge-core` was first split out survives a shared engine because it's enforced at the executor trait (`RunExecutor::supports`), not by which crate happens to link what.
 
@@ -1003,7 +1003,7 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 
 `workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt.
 
-Every workctl command that advances a flow calls the `forge-flow` driver (`crates/flow/src/driver.rs`), the one loop that performs a step through a port and records what came back. That covers `workctl flow auto`, `work`, `loop`, `loop --parallel` and `run`, and the executions a prompt nests with `@skill:`. `workctl/src/drive.rs` is the host: it supplies the three ports and calls the driver, and it holds no transition logic.
+Every workctl command that advances a flow calls the `forge-flow` driver (`../crates/flow/src/driver.rs`, in the shared `crates/` directory), the one loop that performs a step through a port and records what came back. That covers `workctl flow auto`, `work`, `loop`, `loop --parallel` and `run`, and the executions a prompt nests with `@skill:`. `workctl/src/drive.rs` is the host: it supplies the three ports and calls the driver, and it holds no transition logic.
 
 - `AgentPort` is the `PromptPort`. It walks the vendor policy, binds `{{feature.*}}`, `{{target.*}}` and `{{steps.<id>.output}}` (outputs last), adds the carry-forward, re-asks for a missing json verdict, redacts secrets, stores the reply, and imports a sandbox's work.
 - `ToolPort` is the `RunPort`. It runs a `run:` or `wait:` step through `tool_step`.
@@ -1019,13 +1019,13 @@ These are the workctl source files, tests excluded, that call `flow_advance(` ou
 
 The transition owner is `forge_flow_model::reduce::reduce`, one pure function from a flow, a state and an event to a new state and the commands to perform. It holds the routing, the strategies (`once`, `retry`, `fan-out`, `wait-until`), the budget check and the rule that a `Refused` step is never reissued. `Database::flow_advance_on` calls it and stores the `FlowState` it projects, so no host carries transition logic of its own. An execution's record in `forge-flow`'s own file log is an event log whose state is a fold through `reduce` (`forge_flow_model::event_log`, format in `technical/store-formats.md`). `Spend` and `Budget` are defined in `forge-flow-model` and re-exported by `forge-core`.
 
-`tests/control_flow_docs_match_code.rs` refuses this list when it drifts from the source. `crates/flow/src/executor.rs` still declares `run_to_completion` and `StepRunner`, and `FlowRunError`, which workctl uses as its `RunError`. No workctl command calls `run_to_completion` any more. The standalone second driver, the scheduled-flow wave runner, and the sequential job runner were removed, and `tests/flow_engine_names.rs` refuses their return.
+`tests/control_flow_docs_match_code.rs` refuses this list when it drifts from the source. `crates/core/src/flow_run.rs` (it left `forge-flow` so that crate names no `forge-core`) still declares `run_to_completion` and `StepRunner`, and `FlowRunError`, which workctl uses as its `RunError`. No workctl command calls `run_to_completion` any more. The standalone second driver, the scheduled-flow wave runner, and the sequential job runner were removed, and `tests/flow_engine_names.rs` refuses their return.
 
 ## Dependencies
 
 ### Workspace crates
 
-One row per ctl package in the root `Cargo.toml` workspace members list. The second column lists only the package's `[dependencies]` path edges to other workspace packages. Dev-dependencies, build-dependencies and third-party crates are left out. `tests/control_flow_docs_match_code.rs` refuses this table when it drifts from the manifests.
+One row per ctl package in the root `Cargo.toml` workspace members list, and one row for each of the two shared crates `forge-flow-model` and `forge-flow`, which live in the repository's `crates/` directory and which ctl links. The second column lists only the package's `[dependencies]` path edges to other workspace packages. Dev-dependencies, build-dependencies and third-party crates are left out. `tests/control_flow_docs_match_code.rs` refuses this table when it drifts from the manifests.
 
 | Crate | Internal deps |
 |---|---|
@@ -1035,7 +1035,7 @@ One row per ctl package in the root `Cargo.toml` workspace members list. The sec
 | `forge-core` | `forge-uds`, `forge-flowd-protocol`, `forge-flow-model` |
 | `forge-git` | none |
 | `forge-sandbox` | `forge-core`, `forge-uds` |
-| `forge-flow` | `forge-core`, `forge-flow-model` |
+| `forge-flow` | `forge-flow-model` |
 | `forge-agent` | `forge-uds`, `forge-core`, `forge-sandbox` |
 | `forge-oci` | none |
 | `forge-rustc-cache` | none |

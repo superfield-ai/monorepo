@@ -215,6 +215,40 @@ pub fn route_skipping(
     None
 }
 
+/// The general shape of `has_cycle` in `forge-core`: would adding an edge `feature_id ->
+/// dep` close a cycle, walking whatever `deps_of` says a node's existing
+/// out-edges are?
+///
+/// Parameterized on `deps_of` rather than a `HashMap` so a caller whose graph
+/// is not `HashMap<String, Feature>` — `forge-flow`'s `needs:` graph among
+/// them — reuses this walk instead of writing a second one. That second walk
+/// is a named prior mistake in this codebase already, for the condition
+/// evaluator (`docs/technical/statemachine-dsl-unification.md`'s
+/// "Consolidation" section): two copies of one graph algorithm drifted and
+/// both carried the same bug. `has_cycle` in `forge-core` itself is kept as a thin
+/// `HashMap`-shaped wrapper below so its many existing callers and tests are
+/// untouched; this is the version everyone new should call.
+pub fn has_cycle_via<K, D>(node_id: &K, dep: &K, deps_of: D) -> bool
+where
+    K: Eq + std::hash::Hash + Clone,
+    D: Fn(&K) -> Vec<K>,
+{
+    let mut stack = vec![dep.clone()];
+    let mut visited = HashSet::new();
+    while let Some(current) = stack.pop() {
+        if current == *node_id {
+            return true;
+        }
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        for d in deps_of(&current) {
+            stack.push(d);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

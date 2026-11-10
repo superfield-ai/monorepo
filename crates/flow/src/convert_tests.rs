@@ -6,10 +6,6 @@ use super::*;
 use crate::parse::parse_flow_yaml_named;
 use std::path::{Path, PathBuf};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn fixtures_dir(kind: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/convert_fixtures")
@@ -29,22 +25,18 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Every workflow the repository carries as a legacy fixture: the `flows/`
-/// directory at the repository root, plus the converter's own fixtures (which
-/// hold the former .github/workflows/ci.yml as `github_actions_ci.yml`).
+/// Every workflow the converter carries as a fixture, which includes the former
+/// .github/workflows/ci.yml as `github_actions_ci.yml`. The sweep over ctl's own `flows/`
+/// directory is the forgectl library test `repository_flows_parse`, so this crate reads no ctl path.
 fn all_fixtures() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    for d in [root().join("flows"), fixtures_dir("ok")] {
-        v.extend(files_in(&d));
-    }
-    v
+    files_in(&fixtures_dir("ok"))
 }
 
 #[test]
 fn every_workflow_fixture_converts_with_proven_equivalence() {
     let fixtures = all_fixtures();
     assert!(
-        fixtures.len() >= 6,
+        fixtures.len() >= 5,
         "the sweep must not pass by finding nothing: {fixtures:?}"
     );
     for f in fixtures {

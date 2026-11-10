@@ -62,38 +62,7 @@ pub fn volume_cover_mounts(uncovered_paths: &[String]) -> Vec<CacheMount> {
 /// The `name` prefix of a mount [`volume_cover_mounts`] made.
 pub const VOLUME_COVER_PREFIX: &str = "declared-volume-";
 
-/// A `cache:` list is well-formed: every mount has a name, at least one
-/// path, no path is blank, and no two mounts on the same step share a name
-/// (which would make them the same host directory under two different
-/// declarations, silently). This is a parse-time shape check, the same kind
-/// `crate::capability_names::validate_names` is for `capabilities:` —
-/// callers prefix the returned message with whatever "file"/"step" context
-/// they have, because a plan-config caller and a flow-parse caller each name
-/// that context differently.
-pub fn validate_mounts(mounts: &[CacheMount]) -> Result<(), String> {
-    let mut seen = std::collections::BTreeSet::new();
-    for mount in mounts {
-        if mount.name.is_empty() {
-            return Err("a cache mount has no 'name'".to_string());
-        }
-        if !seen.insert(mount.name.as_str()) {
-            return Err(format!(
-                "cache '{}' is declared more than once on the same step",
-                mount.name
-            ));
-        }
-        if mount.paths.is_empty() {
-            return Err(format!(
-                "cache '{}' declares no 'paths' to persist",
-                mount.name
-            ));
-        }
-        if mount.paths.iter().any(|p| p.trim().is_empty()) {
-            return Err(format!("cache '{}' declares an empty path", mount.name));
-        }
-    }
-    Ok(())
-}
+pub use forge_flow_model::cache::validate_mounts;
 
 /// Expand every `${{ hashFiles('a', 'b', …) }}` token in `template` into a
 /// hex digest of the named files' contents, read relative to `workdir`;

@@ -2242,7 +2242,6 @@ dependencies = [
 name = "forge-flow"
 version = "0.19.0"
 dependencies = [
- "forge-core",
  "forge-flow-model",
  "serde",
  "serde-saphyr",

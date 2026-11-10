@@ -590,7 +590,7 @@ different reason string.
 
 **Upgrade note — every node must upgrade past `flowd-secrets` before any
 project commits `secrets:`.** A `FlowStep`'s `secrets:` is parsed under
-`#[serde(deny_unknown_fields)]` (`crates/flow/src/parse.rs`'s `StepYaml`); a
+`#[serde(deny_unknown_fields)]` (`../crates/flow/src/parse.rs`'s `StepYaml`); a
 `CiStep`'s (`.forgectl.yaml`'s `ci.workflow[].secrets`) is checked the
 sibling way this file's own keys always are — `crate::config_keys`'s
 per-section inventory (`PROJECT_SECTIONS`), which refuses an unlisted key by

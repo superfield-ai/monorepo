@@ -10,12 +10,15 @@
 //! * [`event_log`]: the log as a value, one JSON line per record, state as a fold.
 //! * [`transitions`]: the pure step-to-step transition functions.
 //! * [`bindings`]: `{{steps.<id>.output}}`, a later prompt reading an earlier step's output.
+//! * [`capability_names`] and [`cache`]: the capability vocabulary and the `cache:` shape check.
 //! * [`json_reply`]: the one JSON object an `expect: json` reply carries.
 //!
 //! No process, vendor or persistence dependency may enter this crate. See
 //! `tests/boundary.rs`, which proves it from `cargo tree`.
 
 pub mod bindings;
+pub mod cache;
+pub mod capability_names;
 pub mod conditions;
 pub mod event_log;
 #[cfg(test)]

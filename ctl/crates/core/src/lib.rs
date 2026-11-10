@@ -37,6 +37,7 @@ pub mod evidence_reuse;
 pub mod executor_trust;
 pub mod exit;
 pub mod flake_audit;
+pub mod flow_run;
 pub mod flowd_layout;
 pub mod flowd_unit;
 pub mod job_evidence_gate;

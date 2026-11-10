@@ -52,19 +52,19 @@ PY
 }
 
 defeat "budget check removed from reduce" \
-  crates/flow-model/src/reduce.rs \
+  ../crates/flow-model/src/reduce.rs \
   '&& !budget_open(state)' \
   '&& false && !budget_open(state)' \
   forge-flow-model reduce::budget
 
 defeat "Refused treated as Failure in Retry" \
-  crates/flow-model/src/reduce.rs \
+  ../crates/flow-model/src/reduce.rs \
   'let concluded_failure = matches!(conclusion, StepConclusion::Failure);' \
   'let concluded_failure = conclusion.is_failure();' \
   forge-flow-model reduce::retry
 
 defeat "fold skipping one event kind" \
-  crates/flow-model/src/event_log.rs \
+  ../crates/flow-model/src/event_log.rs \
   '// fold-anchor' \
   'if matches!(&record.entry, Entry::Event(Event::StepFinished { .. })) { continue; }' \
   forge-flow-model fold_equals_state
