@@ -203,6 +203,7 @@ of state, and the answer is allowed to differ per kind.**
    | `timer` | `key`; `now` |
    | `child_finished` | `key`; `outcome` |
    | `feedback` | `note` |
+| `judged` | `reason` (a judge outside the engine, the spin check, found the execution stuck: it halts with `JudgedStalled`) |
 
    | `command` | Other keys |
    |---|---|

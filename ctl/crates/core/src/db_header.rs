@@ -38,7 +38,7 @@ use forge_flow_model::reduce::{reduce, Event as ModelEvent, ExecState, Verdict};
 use forge_flow_model::reduce::MAX_PERSISTED_STEP_RESPONSE_CHARS;
 
 /// A registered flow as the model reads it: its live steps.
-fn flow_of(registered: &RegisteredFlow) -> forge_flow_model::types::Flow {
+pub fn flow_of(registered: &RegisteredFlow) -> forge_flow_model::types::Flow {
     forge_flow_model::types::Flow {
         format_version: None,
         mode: None,

@@ -106,6 +106,9 @@ pub enum Event {
     ChildFinished { key: AttemptKey, outcome: String },
     /// Human feedback arrived. Recorded only: steering is a later feature.
     Feedback { note: String },
+    /// A judge outside the engine (the spin check) concluded the execution is
+    /// stuck. The execution halts with `JudgedStalled` and issues nothing more.
+    Judged { reason: String },
 }
 
 /// What the host is asked to do. Each one that can cost money, or that names
@@ -298,6 +301,11 @@ pub fn reduce(flow: &Flow, mut state: ExecState, event: Event) -> (ExecState, Ve
         }
         event @ (Event::ChildFinished { .. } | Event::Feedback { .. }) if state.started => {
             state.recorded.push(event);
+        }
+        Event::Judged { reason } if state.started && !state.flow.done => {
+            let reason = HaltReason::JudgedStalled { reason };
+            state.halted = Some(reason.clone());
+            cmds.push(Command::Halt { reason });
         }
         _ => {}
     }

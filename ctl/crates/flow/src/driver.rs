@@ -9,6 +9,8 @@
 //! * On start it replays the log. A finished step is not issued again. A step
 //!   issued with no reply is issued again under its original attempt key.
 //! * `Refused` ends the run and is never retried.
+//! * `Aborted` ends the run with an error that names the step and records
+//!   nothing for it.
 //! * `Pending` ends the run with an error that names the step. Waiting on a
 //!   handle is a later design step.
 //! * A `WaitUntil` timer is not set here. The driver never fires a timer event.
@@ -43,8 +45,10 @@ pub enum Ended {
     Done { outcome: Option<String> },
     /// A step was refused, by its port or before it started. A conclusion.
     Refused { step: String, reason: String },
-    /// The budget was spent.
+    /// The budget was spent, or a judge found the flow stuck.
     Halted(HaltReason),
+    /// The host's step limit was reached. The flow is not over.
+    StepLimit { max: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +71,9 @@ pub enum DriverError {
     Log(String),
     /// Nothing is in flight and the flow is not over.
     Stalled(String),
+    /// A port could not attempt `step`, or could not take its reply. Nothing
+    /// was recorded, so a later driver issues the step again.
+    Aborted { step: String, reason: String },
 }
 
 impl std::fmt::Display for DriverError {
@@ -78,6 +85,7 @@ impl std::fmt::Display for DriverError {
             ),
             DriverError::Log(why) => write!(f, "event log: {why}"),
             DriverError::Stalled(why) => write!(f, "flow stalled: {why}"),
+            DriverError::Aborted { step, reason } => write!(f, "step {step} aborted: {reason}"),
         }
     }
 }
@@ -89,6 +97,19 @@ pub struct Driver<'a> {
     prompt: &'a mut dyn PromptPort,
     run: Option<&'a mut dyn RunPort>,
     log: &'a mut dyn LogStore,
+    max_steps: Option<u32>,
+    /// The records appended so far, as the store holds them.
+    records: Vec<LogRecord>,
+    state: ExecState,
+    /// Commands performed by this driver. A replayed step is not counted.
+    performed: u32,
+}
+
+/// The command the driver would perform next.
+#[derive(Debug, Clone)]
+pub struct Current {
+    pub key: AttemptKey,
+    pub kind: StepKind,
 }
 
 impl<'a> Driver<'a> {
@@ -105,11 +126,44 @@ impl<'a> Driver<'a> {
             prompt,
             run,
             log,
+            max_steps: None,
+            records: Vec::new(),
+            state: ExecState::new(),
+            performed: 0,
         }
+    }
+
+    /// End the run with [`Ended::StepLimit`] once this driver has performed
+    /// `max` commands. A host's runaway guard: the driver decides nothing else
+    /// from it.
+    pub fn with_max_steps(mut self, max: u32) -> Self {
+        self.max_steps = Some(max);
+        self
+    }
+
+    /// The state after the last event this driver appended.
+    pub fn state(&self) -> &ExecState {
+        &self.state
     }
 
     /// Drive the flow until it ends. Safe to call again over the same log.
     pub fn run(&mut self, start: &Start) -> Result<RunReport, DriverError> {
+        let mut ended = self.begin(start)?;
+        while ended.is_none() {
+            ended = self.step()?;
+        }
+        Ok(RunReport {
+            state: self.state.clone(),
+            ended: ended.expect("the loop ends with a conclusion"),
+        })
+    }
+
+    /// Replay the log, or take the store's snapshot, and start a new execution
+    /// if there is neither. `Some` when the run is over before any step.
+    ///
+    /// `run` is `begin` and then `step` until it returns a conclusion. A host
+    /// that runs several executions at once calls the two itself.
+    pub fn begin(&mut self, start: &Start) -> Result<Option<Ended>, DriverError> {
         if self.run.is_none() {
             if let Some(step) = self
                 .flow
@@ -117,85 +171,126 @@ impl<'a> Driver<'a> {
                 .iter()
                 .find(|s| s.kind() != StepKind::Prompt)
             {
-                return Ok(RunReport {
-                    state: ExecState::new(),
-                    ended: Ended::Refused {
-                        step: step.id.clone(),
-                        reason: format!(
-                            "step {} needs a run port, and this host has none",
-                            step.id
-                        ),
-                    },
-                });
+                self.state = ExecState::new();
+                return Ok(Some(Ended::Refused {
+                    step: step.id.clone(),
+                    reason: format!("step {} needs a run port, and this host has none", step.id),
+                }));
             }
         }
-        let mut log = self.log.replay().map_err(DriverError::Log)?;
-        let mut state = fold(self.flow, &log);
-        if !state.started {
-            state = self.append(
-                &mut log,
-                state,
-                Event::Started {
-                    exec_id: start.exec_id.clone(),
-                    budget: start.budget,
-                    strategies: start.strategies.clone(),
-                    now: now_secs(),
-                },
-            )?;
-        }
-        loop {
-            if let Some(ended) = ended_of(&state) {
-                return Ok(RunReport { state, ended });
+        self.records = self.log.replay().map_err(DriverError::Log)?;
+        self.state = fold(self.flow, &self.records);
+        if !self.state.started && self.records.is_empty() {
+            if let Some(seeded) = self.log.seed() {
+                self.state = seeded;
             }
-            let Some(key) = state.in_flight.first().cloned() else {
-                return Err(DriverError::Stalled(
-                    "no step is in flight and the flow is not over".to_string(),
-                ));
-            };
-            let reply = self.perform(&state, &key);
-            let (verdict, text, spend, node) = match reply {
-                PortReply::Finished { reply, spend, node } => {
-                    (Verdict::Finished, reply, spend, node)
-                }
-                PortReply::Failed { reason } => (Verdict::Failed, reason, Spend::default(), None),
-                PortReply::Refused { reason } => (Verdict::Refused, reason, Spend::default(), None),
-                PortReply::Pending { handle, wake_after } => {
-                    return Err(DriverError::Pending {
-                        step: key.step_id,
-                        handle,
-                        wake_after,
-                    })
-                }
-            };
-            state = self.append(
-                &mut log,
-                state,
-                Event::StepFinished {
-                    key,
-                    verdict,
-                    reply: text,
-                    spend,
-                    node,
-                    now: now_secs(),
-                },
-            )?;
         }
+        if !self.state.started {
+            self.append(Event::Started {
+                exec_id: start.exec_id.clone(),
+                budget: start.budget,
+                strategies: start.strategies.clone(),
+                now: now_secs(),
+            })?;
+        }
+        self.log
+            .observe(&mut self.state)
+            .map_err(DriverError::Log)?;
+        Ok(ended_of(&self.state))
     }
 
-    /// Reduce `event`, then make the records it produced durable.
-    fn append(
-        &mut self,
-        log: &mut Vec<LogRecord>,
-        state: ExecState,
-        event: Event,
-    ) -> Result<ExecState, DriverError> {
-        let before = log.len();
-        let state = record(self.flow, state, log, event);
-        self.log.append(&log[before..]).map_err(DriverError::Log)?;
-        Ok(state)
+    /// The command in flight, if the run is not over.
+    pub fn current(&self) -> Option<Current> {
+        if ended_of(&self.state).is_some() {
+            return None;
+        }
+        let key = self.state.in_flight.first()?.clone();
+        let kind = self.flow.steps.iter().find(|s| s.id == key.step_id)?.kind();
+        Some(Current { key, kind })
     }
 
-    fn perform(&mut self, state: &ExecState, key: &AttemptKey) -> PortReply {
+    /// Perform the command in flight, record what came back, and report
+    /// whether the run is over. This is the one place a step is advanced.
+    pub fn step(&mut self) -> Result<Option<Ended>, DriverError> {
+        if let Some(ended) = ended_of(&self.state) {
+            return Ok(Some(ended));
+        }
+        if let Some(max) = self.max_steps {
+            if self.performed >= max {
+                return Ok(Some(Ended::StepLimit { max }));
+            }
+        }
+        let Some(key) = self.state.in_flight.first().cloned() else {
+            return Err(DriverError::Stalled(
+                "no step is in flight and the flow is not over".to_string(),
+            ));
+        };
+        let reply = self.perform(&key);
+        let (verdict, text, spend, node) = match reply {
+            PortReply::Finished { reply, spend, node } => (Verdict::Finished, reply, spend, node),
+            PortReply::Failed { reason } => (Verdict::Failed, reason, Spend::default(), None),
+            PortReply::Refused { reason } => (Verdict::Refused, reason, Spend::default(), None),
+            PortReply::Pending { handle, wake_after } => {
+                return Err(DriverError::Pending {
+                    step: key.step_id,
+                    handle,
+                    wake_after,
+                })
+            }
+            PortReply::Aborted { reason } => {
+                return Err(DriverError::Aborted {
+                    step: key.step_id,
+                    reason,
+                })
+            }
+        };
+        self.performed += 1;
+        self.log.refresh(&mut self.state);
+        self.append(Event::StepFinished {
+            key,
+            verdict,
+            reply: text,
+            spend,
+            node,
+            now: now_secs(),
+        })?;
+        self.log
+            .observe(&mut self.state)
+            .map_err(DriverError::Log)?;
+        if ended_of(&self.state).is_none() && self.last_was_prompt() {
+            if let Some(reason) = self.prompt.judge(&self.state) {
+                self.append(Event::Judged { reason })?;
+                self.log
+                    .observe(&mut self.state)
+                    .map_err(DriverError::Log)?;
+            }
+        }
+        Ok(ended_of(&self.state))
+    }
+
+    /// Whether the step just recorded was a prompt step: a deterministic `run`
+    /// step is never judged.
+    fn last_was_prompt(&self) -> bool {
+        self.state
+            .flow
+            .executed
+            .last()
+            .and_then(|e| self.flow.steps.iter().find(|s| s.id == e.step_id))
+            .is_some_and(|s| s.kind() == StepKind::Prompt)
+    }
+
+/// Reduce `event`, then make the records it produced durable.
+    fn append(&mut self, event: Event) -> Result<(), DriverError> {
+        let before = self.records.len();
+        let state = std::mem::replace(&mut self.state, ExecState::new());
+        self.state = record(self.flow, state, &mut self.records, event);
+        self.log
+            .append(&self.records[before..])
+            .map_err(DriverError::Log)
+    }
+
+    fn perform(&mut self, key: &AttemptKey) -> PortReply {
+        let state = &self.state;
         let Some(step) = self.flow.steps.iter().find(|s| s.id == key.step_id) else {
             return PortReply::Refused {
                 reason: format!("step {} is not in the flow", key.step_id),
@@ -203,7 +298,8 @@ impl<'a> Driver<'a> {
         };
         match step.kind() {
             StepKind::Prompt => {
-                let prompt = match render(&step.prompt, state) {
+                let late = self.prompt.binds_late();
+                let prompt = match render(&step.prompt, state, late) {
                     Ok(prompt) => prompt,
                     Err(why) => {
                         return PortReply::Refused {
@@ -236,10 +332,13 @@ impl<'a> Driver<'a> {
 
 /// The prompt with `${name}` variables replaced, then `{{steps.<id>.output}}`
 /// bound.
-fn render(prompt: &str, state: &ExecState) -> Result<String, String> {
+fn render(prompt: &str, state: &ExecState, late: bool) -> Result<String, String> {
     let mut text = prompt.to_string();
     for (name, value) in &state.flow.variables {
         text = text.replace(&format!("${{{name}}}"), value);
+    }
+    if late {
+        return Ok(text);
     }
     bindings::bind(&text, &state.flow.variables)
 }
