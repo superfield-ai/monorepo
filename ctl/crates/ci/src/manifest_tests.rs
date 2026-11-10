@@ -43,8 +43,8 @@ fn candidate(flow: Option<&str>) -> CandidateInputs {
 }
 
 // Golden digests: the pinned policy and the manifest built from it.
-const GOLDEN_REVISION: &str = "sha256:GOLDEN_REVISION_TO_BE_RECORDED";
-const GOLDEN_MANIFEST_DIGEST: &str = "sha256:GOLDEN_MANIFEST_TO_BE_RECORDED";
+const GOLDEN_REVISION: &str = "sha256:6efc9ec35fbe7a8d0ce93114f445c49aba42495a6cda16b869f6f66b2ee08279";
+const GOLDEN_MANIFEST_DIGEST: &str = "sha256:5e75736db2b5cae6a811564498ee230233c6bdaaa4d9d13916752bd48556f67f";
 
 #[test]
 fn golden_digests_are_stable_across_runs() {

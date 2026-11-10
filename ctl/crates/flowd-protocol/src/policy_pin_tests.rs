@@ -66,7 +66,7 @@ const GOLDEN_POLICY_CANONICAL: &str = concat!(
 const GOLDEN_POLICY_REVISION: &str =
     "sha256:6684a571ec30acc8e0079148292cf045e42a44b67e0d3bea11ca06a2f6690ed1";
 const GOLDEN_MANIFEST_DIGEST: &str =
-    "sha256:47272e72d4a699cfd30e1b44c1ce7aec5cd85d6bf55f088c7c2e75f420fc3ad6";
+    "sha256:88ce36d49b08bb4c64de8a708c48efd52e83d43baf2f3c19b54e944e57e98530";
 
 #[test]
 fn golden_policy_and_manifest_digests_are_stable() {
