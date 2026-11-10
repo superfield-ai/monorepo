@@ -105,7 +105,7 @@ pub fn run_once(db: &Database, args: &OnceArgs) -> CommandOutcome {
 
     // The log decides whether this is a fresh run or a resume, and a resume
     // must be of the same file.
-    let digest: String = forge_ci::job_driver::text_digest(&text)
+    let digest: String = forge_ci::fan_out_host::text_digest(&text)
         .chars()
         .take(DIGEST_CHARS)
         .collect();

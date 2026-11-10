@@ -1591,7 +1591,7 @@ fn run_ci_exec(
 }
 
 /// The job workflow arm of `ci-exec`: hands the file text to
-/// `forge_ci::job_driver` with a run directory keyed by sha and workflow hash,
+/// `forge_ci::fan_out_host` with a run directory keyed by sha and workflow hash,
 /// so a rerun of the same workflow at the same sha resumes it.
 #[allow(clippy::too_many_arguments)]
 fn run_ci_exec_jobs(
@@ -1609,7 +1609,7 @@ fn run_ci_exec_jobs(
     String,
     Result<forge_ci::exec::CiExecResult, String>,
 ) {
-    let hash = forge_ci::job_driver::text_digest(definition);
+    let hash = forge_ci::fan_out_host::text_digest(definition);
     let name = forge_flow::parse_job_workflow(definition, &args.step)
         .map(|g| g.name)
         .unwrap_or_else(|_| args.step.clone());
@@ -1622,7 +1622,7 @@ fn run_ci_exec_jobs(
             .collect::<String>(),
         &hash[..12]
     ));
-    let request = forge_ci::job_driver::JobWorkflowRequest {
+    let request = forge_ci::fan_out_host::JobWorkflowRequest {
         repo,
         sha: &args.sha,
         workflow: &name,
@@ -1638,7 +1638,7 @@ fn run_ci_exec_jobs(
         run_dir: &run_dir,
         now,
     };
-    let result = forge_ci::job_driver::run_job_workflow(&request);
+    let result = forge_ci::fan_out_host::run_job_workflow(&request);
     record_job_evidence(config, &request, &result);
     (name.clone(), result)
 }

@@ -17,7 +17,7 @@ pub(crate) mod disk_size;
 pub mod exec;
 pub mod flake_audit;
 pub mod gates;
-pub mod job_driver;
+pub mod fan_out_host;
 pub mod job_evidence_producer;
 pub mod job_evidence_writer;
 pub mod lazy_spawn;

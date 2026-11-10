@@ -1,6 +1,7 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
 mod ci_cancel;
+mod command_walk;
 mod registry_sync;
 pub use registry_sync::sync_registry;
 mod ledger_adopt;
@@ -1232,28 +1233,36 @@ fn run_ci_attempt(
         forge_core::flake_audit::ci_env_value(&db.flake_audits, feature_id, now_secs())
             .map(|v| vec![(forge_core::flake_audit::CI_ENV.to_string(), v)])
             .unwrap_or_default();
-    for command in commands_to_run.iter().filter(|_| job_ready && !v2_listener) {
-        let mut sandbox = with_override(sandbox.clone(), run_dir);
-        sandbox.docker_args.push("--name".to_string());
-        sandbox.docker_args.push(job_name.clone());
-        let one = forge_ci::run_ci_script_in_with_grants_env(
-            command,
-            run_dir,
-            Some(&sandbox),
-            &capabilities,
-            &flowd_socket,
-            Some(&ledger_ctx),
-            &cache,
-            Some(&cache_root),
-            &flake_env,
-        );
-        if scoped {
-            ci.stdout.push_str(&format!("== {} ==\n", command));
-        }
-        let green = one.green;
-        absorb_command_result(&mut ci, one);
-        if !green {
-            break;
+    if job_ready && !v2_listener {
+        // The walk is the driver's: the commands are the steps of one chain
+        // and the port below runs each (`command_walk`).
+        let mut run_one = |command: &str| {
+            let mut sandbox = with_override(sandbox.clone(), run_dir);
+            sandbox.docker_args.push("--name".to_string());
+            sandbox.docker_args.push(job_name.clone());
+            forge_ci::run_ci_script_in_with_grants_env(
+                command,
+                run_dir,
+                Some(&sandbox),
+                &capabilities,
+                &flowd_socket,
+                Some(&ledger_ctx),
+                &cache,
+                Some(&cache_root),
+                &flake_env,
+            )
+        };
+        let mut port = command_walk::V1Commands {
+            ci: &mut ci,
+            scoped,
+            run_one: &mut run_one,
+        };
+        let walked = command_walk::walk_commands(&commands_to_run, true, &mut port);
+        if let Err(why) = walked {
+            // The walk itself broke, so no verdict was reached: red, not green.
+            ci.stderr.push_str(&format!("{why}
+"));
+            ci.green = false;
         }
     }
     if checked_out_here {
@@ -1808,4 +1817,5 @@ mod tests {
     include!("tests/speculative_queue.rs");
     include!("tests/infrastructure_rerun.rs");
     include!("tests/evidence_reuse.rs");
+    include!("tests/run_ci_walk.rs");
 }

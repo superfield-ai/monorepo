@@ -1,5 +1,6 @@
-// `job_driver.rs`'s test module, `include!`d like `workflow_tests.rs`.
-// A fake step executor stands in for docker and flowd; git is real.
+// `fan_out_host.rs`'s test module, `include!`d like `workflow_tests.rs`.
+// A fake step port stands in for docker and flowd; git is real. The jobs run
+// through the forge-flow driver and the log is a real `events.jsonl`.
 use super::*;
 use std::collections::BTreeSet;
 
@@ -45,11 +46,7 @@ impl Env {
         Env { root, repo, sha }
     }
 
-    fn run(
-        &self,
-        text: &str,
-        exec: &mut dyn JobStepExecutor,
-    ) -> Result<CiExecResult, String> {
+    fn run(&self, text: &str, exec: &mut dyn StepRunPort) -> Result<CiExecResult, String> {
         let work = self.root.join("work");
         let slots = self.root.join("slots");
         let cache = self.root.join("cache");
@@ -97,12 +94,14 @@ struct Fake {
     /// What a consumer found at `out.txt` when its step ran.
     seen: BTreeMap<String, String>,
     fail_steps: BTreeSet<String>,
+    refuse_steps: BTreeSet<String>,
     panic_job: Option<String>,
     hooks: BTreeMap<String, Hook>,
 }
 
-impl JobStepExecutor for Fake {
-    fn run_step(&mut self, ctx: &StepContext<'_>, step: &FlowStep) -> StepResult {
+impl StepRunPort for Fake {
+    fn run(&mut self, ctx: &StepContext<'_>, call: &PortCall<'_>) -> (PortReply, RunCost) {
+        let step = call.step;
         if self.panic_job.as_deref() == Some(ctx.job) {
             panic!("simulated crash in {}", ctx.job);
         }
@@ -122,12 +121,22 @@ impl JobStepExecutor for Fake {
         if let Some(h) = self.hooks.get_mut(ctx.job) {
             h(ctx);
         }
-        let ok = !self.fail_steps.contains(&step.id);
-        StepResult {
-            success: ok,
-            detail: if ok { String::new() } else { "boom".into() },
-            cost: RunCost::default(),
-        }
+        let reply = if self.refuse_steps.contains(&step.id) {
+            PortReply::Refused {
+                reason: "declined on principle".into(),
+            }
+        } else if self.fail_steps.contains(&step.id) {
+            PortReply::Failed {
+                reason: "boom".into(),
+            }
+        } else {
+            PortReply::Finished {
+                reply: String::new(),
+                spend: Default::default(),
+                node: None,
+            }
+        };
+        (reply, RunCost::default())
     }
 }
 
@@ -215,22 +224,114 @@ fn ab_fake() -> Fake {
     f
 }
 
+const DIAMOND: &str = r#"
+format_version: 1
+mode: scheduled
+name: ci
+jobs:
+  a:
+    outputs: [out.txt]
+    steps:
+      - {id: a1, run: echo a}
+  b:
+    needs: [a]
+    inputs:
+      - {name: out.txt, from: a}
+    steps:
+      - {id: b1, run: echo b}
+  c:
+    needs: [a]
+    inputs:
+      - {name: out.txt, from: a}
+    steps:
+      - {id: c1, run: echo c}
+  d:
+    needs: [b, c]
+    steps:
+      - {id: d1, run: echo d}
+"#;
+
+const TWO_STEP: &str = r#"
+format_version: 1
+mode: scheduled
+name: ci
+jobs:
+  a:
+    steps:
+      - {id: a1, run: echo a}
+      - {id: a2, run: echo a2}
+"#;
+
+fn load_with(env: &Env, text: &str) -> JobRunState {
+    let run_dir = env.run_dir();
+    let work = env.root.join("work");
+    let slots = env.root.join("slots");
+    let cache = env.root.join("cache");
+    let req = JobWorkflowRequest {
+        repo: &env.repo,
+        sha: &env.sha,
+        workflow: "wf.yaml",
+        text,
+        workflow_hash: "hash1",
+        image: None,
+        flowd_socket: Path::new(""),
+        project: "",
+        cache_root: &cache,
+        work_root: &work,
+        slot_dir: &slots,
+        slots: 2,
+        run_dir: &run_dir,
+        now: 0,
+    };
+    load_run_state(&req).unwrap().1
+}
+
+fn log_records(env: &Env) -> Vec<forge_flow::event_log::LogRecord> {
+    FileLog::new(env.run_dir().join(EVENT_LOG)).replay().unwrap()
+}
+
 #[test]
-fn a_then_b_runs_in_order_in_distinct_workspaces_and_reservations() {
-    let env = Env::new("order");
+fn a_diamond_runs_in_ready_order_in_distinct_workspaces_and_reservations() {
+    let env = Env::new("diamond");
+    let mut fake = ab_fake();
+    let r = report(env.run(DIAMOND, &mut fake));
+    assert!(r.conclusion.is_success(), "{}", r.outcome);
+    assert_eq!(fake.jobs_run(), ["a", "b", "c", "d"]);
+    assert_eq!(fake.calls.len(), 4);
+    let dirs: BTreeSet<&PathBuf> = fake.calls.iter().map(|c| &c.2).collect();
+    let reservations: BTreeSet<&String> = fake.calls.iter().map(|c| &c.3).collect();
+    assert_eq!(dirs.len(), 4, "workspaces must differ");
+    assert_eq!(reservations.len(), 4, "reservations must differ");
+    assert_eq!(fake.seen.get("c").map(String::as_str), Some("payload"));
+    assert!(
+        fake.calls.iter().all(|c| !c.2.exists()),
+        "every workspace is removed when its job ends"
+    );
+}
+
+#[test]
+fn a_run_keeps_an_event_log_and_no_state_file() {
+    let env = Env::new("log");
     let mut fake = ab_fake();
     let r = report(env.run(AB, &mut fake));
     assert!(r.conclusion.is_success(), "{}", r.outcome);
-    assert_eq!(fake.jobs_run(), ["a", "b"]);
-    assert_eq!(fake.calls.len(), 2);
-    assert_ne!(fake.calls[0].2, fake.calls[1].2, "workspaces must differ");
-    assert_ne!(fake.calls[0].3, fake.calls[1].3, "reservations must differ");
-    assert_eq!(fake.seen.get("b").map(String::as_str), Some("payload"));
-    // The state file reads as a JobRunState with both jobs done.
-    let text = std::fs::read_to_string(env.run_dir().join(STATE_FILE)).unwrap();
-    let st: JobRunState = serde_json::from_str(&text).unwrap();
+    assert!(env.run_dir().join(EVENT_LOG).exists());
+    assert!(!env.run_dir().join(LEGACY_STATE_FILE).exists());
+    let st = load_with(&env, AB);
     assert!(st.states.values().all(|s| *s == JobState::Succeeded));
-    assert!(!env.run_dir().join(format!("{STATE_FILE}.tmp")).exists());
+    assert_eq!(st.attempts["a"], 1);
+    assert_eq!(st.attempts["b"], 1);
+    // a: enter, a1, collect. b: enter, b1. Each is one command and one reply.
+    let records = log_records(&env);
+    let commands = records
+        .iter()
+        .filter(|r| matches!(r.entry, forge_flow::event_log::Entry::Command(forge_flow::reduce::Command::RunStep { .. })))
+        .count();
+    let replies = records
+        .iter()
+        .filter(|r| matches!(r.entry, forge_flow::event_log::Entry::Event(forge_flow::reduce::Event::StepFinished { .. })))
+        .count();
+    assert_eq!((commands, replies), (5, 5));
 }
 
 #[test]
@@ -260,7 +361,7 @@ fn a_changed_stored_byte_fails_the_consumer_before_its_steps() {
 }
 
 #[test]
-fn a_crash_leaves_the_job_in_flight_and_the_restart_requeues_it_as_attempt_two() {
+fn a_crash_leaves_the_job_in_flight_and_the_restart_reruns_it_as_attempt_two() {
     let env = Env::new("restart");
     let mut first = ab_fake();
     first.panic_job = Some("b".into());
@@ -268,10 +369,12 @@ fn a_crash_leaves_the_job_in_flight_and_the_restart_requeues_it_as_attempt_two()
         let _ = env.run(AB, &mut first);
     }));
     assert!(crashed.is_err(), "the fake must have panicked");
-    let text = std::fs::read_to_string(env.run_dir().join(STATE_FILE)).unwrap();
-    let st: JobRunState = serde_json::from_str(&text).unwrap();
+    // The log holds a finished and an unfinished attempt. Folded, a is done
+    // and b is pending again with one attempt used.
+    let st = load_with(&env, AB);
     assert_eq!(st.states["a"], JobState::Succeeded);
-    assert_eq!(st.states["b"], JobState::Admitted { attempt: 1 });
+    assert_eq!(st.states["b"], JobState::Pending);
+    assert_eq!(st.attempts["b"], 1);
 
     let mut second = ab_fake();
     let r = report(env.run(AB, &mut second));
@@ -279,10 +382,12 @@ fn a_crash_leaves_the_job_in_flight_and_the_restart_requeues_it_as_attempt_two()
     assert_eq!(second.jobs_run(), ["b"], "a must not run again");
     assert_eq!(second.calls[0].1, 2, "b reruns as attempt 2");
     assert_eq!(second.seen.get("b").map(String::as_str), Some("payload"));
+    let st = load_with(&env, AB);
+    assert_eq!(st.attempts["b"], 2);
 }
 
 #[test]
-fn a_failed_job_cancels_its_dependents_but_cleanup_still_runs() {
+fn a_failed_job_blocks_its_dependents_but_cleanup_still_runs() {
     let env = Env::new("failure");
     let mut fake = Fake::default();
     fake.fail_steps.insert("a1".into());
@@ -293,11 +398,93 @@ fn a_failed_job_cancels_its_dependents_but_cleanup_still_runs() {
         !fake.step_ids.contains(&"a2".to_string()),
         "steps stop at the first failure"
     );
-    let text = std::fs::read_to_string(env.run_dir().join(STATE_FILE)).unwrap();
-    let st: JobRunState = serde_json::from_str(&text).unwrap();
+    let st = load_with(&env, FAILING);
     assert_eq!(st.states["b"], JobState::Blocked { by: "a".into() });
     assert!(!st.attempts.contains_key("b"), "b was never admitted");
     assert_eq!(r.outcome["result"], "Failure");
+}
+
+#[test]
+fn a_refused_step_ends_the_job_as_failed_with_the_refusal_and_is_asked_once() {
+    let env = Env::new("refused");
+    let mut fake = Fake::default();
+    fake.refuse_steps.insert("a1".into());
+    let r = report(env.run(TWO_STEP, &mut fake));
+    assert!(!r.conclusion.is_success());
+    assert_eq!(fake.step_ids, ["a1"], "the port is called once, and a2 never");
+    assert_eq!(r.outcome["notes"]["a#1"], "declined on principle");
+    let a = &r.outcome["jobs"][0];
+    assert_eq!(a["state"], "Failed { reason: \"job failed\" }");
+    assert_eq!(a["note"], "declined on principle");
+}
+
+#[test]
+fn a_run_directory_with_a_state_file_and_no_log_starts_over_and_drops_the_file() {
+    let env = Env::new("legacy");
+    std::fs::create_dir_all(env.run_dir()).unwrap();
+    let legacy = env.run_dir().join(LEGACY_STATE_FILE);
+    std::fs::write(
+        &legacy,
+        r#"{"sha":"x","workflow_hash":"y","states":{"a":"Succeeded","b":"Succeeded"},"attempts":{"a":1,"b":1},"artifacts":{}}"#,
+    )
+    .unwrap();
+    let mut fake = ab_fake();
+    let r = report(env.run(AB, &mut fake));
+    assert!(r.conclusion.is_success(), "{}", r.outcome);
+    assert_eq!(fake.jobs_run(), ["a", "b"], "nothing from the old file is trusted");
+    assert!(!legacy.exists(), "the old state file is removed");
+    assert!(env.run_dir().join(EVENT_LOG).exists());
+}
+
+#[test]
+fn a_log_from_another_workflow_is_refused_not_resumed() {
+    let env = Env::new("other");
+    let mut fake = ab_fake();
+    let _ = report(env.run(AB, &mut fake));
+    let work = env.root.join("work");
+    let slots = env.root.join("slots");
+    let cache = env.root.join("cache");
+    let run_dir = env.run_dir();
+    let req = JobWorkflowRequest {
+        repo: &env.repo,
+        sha: &env.sha,
+        workflow: "wf.yaml",
+        text: AB,
+        workflow_hash: "another-hash",
+        image: None,
+        flowd_socket: Path::new(""),
+        project: "",
+        cache_root: &cache,
+        work_root: &work,
+        slot_dir: &slots,
+        slots: 2,
+        run_dir: &run_dir,
+        now: 0,
+    };
+    let err = run_job_workflow_with(&req, &mut Fake::default()).unwrap_err();
+    assert!(err.contains("another run"), "{err}");
+}
+
+#[test]
+fn a_busy_node_runs_nothing_and_the_next_run_takes_the_next_attempt() {
+    let env = Env::new("busy");
+    let slots = env.root.join("slots");
+    let held: Vec<_> = (0..2)
+        .map(|_| match crate::slots::acquire_with_reservation(&slots, 2, None).unwrap() {
+            crate::slots::Acquired::Slot(s) => s,
+            crate::slots::Acquired::Busy { .. } => panic!("the node is idle"),
+        })
+        .collect();
+    let mut fake = ab_fake();
+    match env.run(AB, &mut fake).unwrap() {
+        CiExecResult::Busy { total } => assert_eq!(total, 2),
+        CiExecResult::Ran(r) => panic!("ran: {}", r.outcome),
+    }
+    assert!(fake.calls.is_empty());
+    drop(held);
+    let r = report(env.run(AB, &mut fake));
+    assert!(r.conclusion.is_success(), "{}", r.outcome);
+    assert_eq!(fake.calls[0].1, 2, "the refused admission used attempt one");
 }
 
 #[test]
@@ -315,8 +502,8 @@ fn only_a_versioned_scheduled_job_workflow_passes_the_gate() {
     assert!(!env.run_dir().exists(), "a refusal leaves no run directory");
 }
 
-// ---- golden capture (design step 13) ----
-// One fixed job workflow, sha, and clock, run through a fake executor. The
+// ---- golden (design step 13) ----
+// One fixed job workflow, sha, and clock, run through a fake step port. The
 // outcome JSON and the job evidence are compared to a fixture captured before
 // the driver became a fan-out host.
 
@@ -445,12 +632,9 @@ fn golden_json(passing: bool) -> serde_json::Value {
 }
 
 #[test]
-fn golden_capture() {
+fn the_outcome_and_the_evidence_equal_the_fixture_captured_before_the_change() {
     let got = serde_json::json!({ "green": golden_json(true), "red": golden_json(false) });
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/job_run_golden.json");
-    if std::env::var("JOB_RUN_GOLDEN_WRITE").is_ok() {
-        std::fs::write(&path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
-    }
     let want: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(got, want);
