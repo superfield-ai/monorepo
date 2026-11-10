@@ -483,3 +483,70 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes)
         .map_err(|e| format!("cannot write receipt key {}: {e}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEED: [u8; 32] = [7u8; 32];
+
+    #[test]
+    fn from_seed_is_deterministic_and_generate_is_not() {
+        let a = ReceiptKey::from_seed(&SEED, "k", "node").unwrap();
+        let b = ReceiptKey::from_seed(&SEED, "k", "node").unwrap();
+        assert_eq!(a.public_key_hex(), b.public_key_hex());
+        assert_eq!(a.sign_bytes(b"m"), b.sign_bytes(b"m"));
+        let g1 = ReceiptKey::generate("k", "node").unwrap();
+        let g2 = ReceiptKey::generate("k", "node").unwrap();
+        assert_ne!(g1.public_key_hex(), g2.public_key_hex());
+        assert_eq!(g1.key_id(), "k");
+        assert_eq!(g1.issuer(), "node");
+    }
+
+    #[test]
+    fn load_reads_a_raw_seed_and_a_hex_seed_and_refuses_junk() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("raw");
+        std::fs::write(&raw, SEED).unwrap();
+        let hex = dir.path().join("hex");
+        std::fs::write(&hex, hex_encode(&SEED)).unwrap();
+        let junk = dir.path().join("junk");
+        std::fs::write(&junk, b"nope").unwrap();
+        let want = ReceiptKey::from_seed(&SEED, "k", "n").unwrap().public_key_hex();
+        assert_eq!(ReceiptKey::load(&raw, "k", "n").unwrap().public_key_hex(), want);
+        assert_eq!(ReceiptKey::load(&hex, "k", "n").unwrap().public_key_hex(), want);
+        assert!(ReceiptKey::load(&junk, "k", "n").is_err());
+        assert!(ReceiptKey::load(&dir.path().join("absent"), "k", "n").is_err());
+    }
+
+    #[test]
+    fn load_existing_derives_the_key_id_and_never_creates_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt.key");
+        assert!(ReceiptKey::load_existing(&path, "n").is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, SEED).unwrap();
+        let key = ReceiptKey::load_existing(&path, "n").unwrap();
+        assert_eq!(key.key_id(), derive_key_id(key.public_key_bytes()));
+    }
+
+    #[test]
+    fn sign_attempt_refuses_a_failed_step_and_an_unconfirmed_cleanup() {
+        let key = ReceiptKey::from_seed(&SEED, "k", "n").unwrap();
+        let claim = CiStepClaim {
+            project_id: "p",
+            source_oid: "abc",
+            step_id: "ci",
+            execution_profile: "ci",
+            policy_version: "v1",
+            started_at: 1,
+            finished_at: 2,
+        };
+        let ok = sign_ci_step(&key, &claim, true, true, 3).unwrap();
+        assert_eq!(ok.signature.len(), 128);
+        let failed = sign_ci_step(&key, &claim, false, true, 3).unwrap_err();
+        assert!(failed.contains("not succeeded"), "{failed}");
+        let dirty = sign_ci_step(&key, &claim, true, false, 3).unwrap_err();
+        assert!(dirty.contains("cleanup is not confirmed"), "{dirty}");
+    }
+}

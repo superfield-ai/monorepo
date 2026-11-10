@@ -718,3 +718,12 @@ fn key_not_listed_as_retired_is_unaffected_and_revoked_still_wins() {
         Err(ReceiptVerificationError::KeyRevoked { .. })
     ));
 }
+
+/// `forge-ci-drops-flowd-server-link`: the key type forge-ci signs with is the
+/// one flowd verifies against, not a lookalike.
+#[test]
+fn the_flowd_key_type_is_the_forge_core_key_type() {
+    let key: forge_core::receipt_key::ReceiptKey = test_key();
+    let _same: ReceiptKey = key.clone();
+    assert_eq!(key.public_key_hex(), TEST_PUBLIC_KEY_HEX);
+}

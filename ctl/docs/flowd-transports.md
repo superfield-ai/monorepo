@@ -758,7 +758,8 @@ The receipt infrastructure is implemented across `crates/flowd-protocol` (types
 `ExecutionReceipt`, `ReceiptPayload`, `ReceiptStepResult`, `TrustedExecutor`,
 `RevokedKey`, constants `RECEIPT_SCHEMA = "flowd.execution-receipt.v1"`,
 `RECEIPT_ALGORITHM = "ed25519"`, `RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`),
-`crates/flowd/src/receipt.rs` (Ed25519 signing with `ring`, key distinctness
+`crates/core/src/receipt_key.rs` (the Ed25519 receipt key and CI-step signing with `ring`, so
+`forge-ci` signs without linking the server crate), `crates/flowd/src/receipt.rs` (re-exports that key, key distinctness
 auditing, canonical JCS payload signing, public manifest attachment without
 secrets, and gate verification matrix), and `crates/flowd/src/execution.rs` (attaching
 signed receipts to successful attempts). Project policies in `~/.config/flowd/policy.yaml`

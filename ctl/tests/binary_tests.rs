@@ -79,6 +79,8 @@ mod job_evidence_policy_command;
 mod lease_batch;
 #[path = "ledger_adoption.rs"]
 mod ledger_adoption;
+#[path = "link_boundary.rs"]
+mod link_boundary;
 #[path = "merge_feature.rs"]
 mod merge_feature;
 #[path = "merge_pending_push.rs"]
