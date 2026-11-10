@@ -58,6 +58,7 @@ steps:
                 timeout: 30,
                 feature: Some(&work_feature()),
                 cwd: Some(work),
+                allow_unconfined: true,
                 ..AutoOptions::new("fake")
             },
         );
@@ -81,7 +82,7 @@ steps:
         let mut db = Database::new();
         register_yaml(&mut db, "bind", &yaml);
         recording_vendor(&mut db, "fake", &witness);
-        let cfg = RunConfig { vendor_id: "fake".into(), max_steps: 10, timeout: 30, cwd: Some(store.dir().to_path_buf()), ..RunConfig::default() };
+        let cfg = RunConfig { vendor_id: "fake".into(), max_steps: 10, timeout: 30, cwd: Some(store.dir().to_path_buf()), allow_unconfined: true, ..RunConfig::default() };
         let exec_id = db.flow_start("bind").unwrap();
         flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &cfg).unwrap();
         assert_eq!(prompts_sent(&witness), vec!["Read <<LOG {{feature.id}} @skill:bind-other tail>>".to_string()]);
