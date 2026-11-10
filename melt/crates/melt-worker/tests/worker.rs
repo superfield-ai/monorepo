@@ -96,6 +96,9 @@ impl Api for QueueApi {
             })
             .map_err(map)
     }
+    fn park(&self, id: &str, token: &str, secs: u32) -> Result<(), ApiError> {
+        self.queue.park(id, token, secs).map_err(map)
+    }
     fn register(&self, agent_type: &str, id: &WorkerIdentity, slots: u32) -> Result<(), ApiError> {
         self.queue
             .register_worker(&melt_queue::registry::Registration {
@@ -931,4 +934,135 @@ fn a_second_incarnation_of_the_same_worker_id_is_refused_and_claims_nothing() {
     let report = worker.run(&Shutdown::new());
     assert!(report.registration_refused && !report.registered);
     assert_eq!(env.statuses(), [("r1".to_string(), "pending".to_string())]);
+}
+
+// Parked tasks (feature melt-worker-parked-outcome, docs/design/scheduler.md "Parked tasks").
+
+/// The id of the task enqueued with key `key`.
+fn task_id(env: &Env, key: &str) -> String {
+    env.admin()
+        .query(
+            "select id::text from task_queue where idempotency_key = $1",
+            &[Some(key)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap()
+}
+
+/// The audit statuses the worker recorded for one task, opened from the real audit log.
+fn audit_statuses(env: &Env, task: &str) -> Vec<String> {
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
+    let rows = c
+        .query(
+            "select action, justification, actor_id, resource_type, resource_id from audit_log
+             where resource_id = $1 order by 1",
+            &[Some(task)],
+        )
+        .unwrap()
+        .rows;
+    let log = env.audit();
+    rows.iter()
+        .map(|row| {
+            let text = log
+                .open_justification(
+                    row[1].as_deref().unwrap(),
+                    row[0].as_deref().unwrap(),
+                    row[2].as_deref().unwrap(),
+                    row[3].as_deref().unwrap(),
+                    row[4].as_deref().unwrap(),
+                )
+                .unwrap();
+            text.rsplit("status=").next().unwrap().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_parked_handler_releases_its_claim_and_is_woken_to_finish() {
+    let env = Env::new();
+    env.add("wait", "batch-1");
+    let id = task_id(&env, "batch-1");
+    let handler = Arc::new(|t: &Task| {
+        if t.attempt == 1 {
+            Outcome::Parked {
+                wake_after: Duration::from_secs(1),
+            }
+        } else {
+            Outcome::Done(b"batch result".to_vec())
+        }
+    });
+    let stop = Shutdown::new();
+    let worker = Worker::new(cfg(1), env.api(), handler);
+    let mut c = env.admin();
+    let watcher = stop_when(&stop, "the parked task woken and completed", move || {
+        count(
+            &mut c,
+            "select count(*)::text from task_queue where status = 'completed'",
+        ) == "1"
+    });
+    let report = worker.run(&stop);
+    assert_eq!(watcher.join().unwrap(), None);
+    assert_eq!(
+        (report.parked, report.completed, report.retried),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(
+        env.statuses(),
+        [("batch-1".to_string(), "completed".to_string())]
+    );
+    let mut statuses = audit_statuses(&env, &id);
+    statuses.sort();
+    assert_eq!(statuses, ["completed", "parked"]);
+}
+
+#[test]
+fn a_parked_task_does_not_hold_a_worker_slot() {
+    let env = Env::new();
+    // Claimed first: same priority, older.
+    env.add("wait", "slow-batch");
+    env.add("work", "quick");
+    let handler = Arc::new(|t: &Task| match t.job_type.as_str() {
+        "wait" if t.attempt == 1 => Outcome::Parked {
+            wake_after: Duration::from_secs(60),
+        },
+        _ => Outcome::Done(b"ok".to_vec()),
+    });
+    let stop = Shutdown::new();
+    let worker = Worker::new(cfg(1), env.api(), handler);
+    let mut c = env.admin();
+    let watcher = stop_when(&stop, "the second task completed", move || {
+        count(
+            &mut c,
+            "select count(*)::text from task_queue where status = 'completed'",
+        ) == "1"
+    });
+    let report = worker.run(&stop);
+    assert_eq!(watcher.join().unwrap(), None);
+    assert_eq!((report.parked, report.completed), (1, 1), "{report:?}");
+    assert_eq!(
+        env.statuses(),
+        [
+            ("slow-batch".to_string(), "pending".to_string()),
+            ("quick".to_string(), "completed".to_string()),
+        ]
+    );
+    let before_wake = count(
+        &mut env.admin(),
+        "select (q.completed_at < p.run_after and p.run_after > now())::text
+           from task_queue q, task_queue p
+          where q.idempotency_key = 'quick' and p.idempotency_key = 'slow-batch'",
+    );
+    assert_eq!(
+        before_wake, "true",
+        "the one slot ran the second task while the first waited for its wake time"
+    );
 }

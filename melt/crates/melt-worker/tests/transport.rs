@@ -1687,3 +1687,188 @@ fn applied_claim_with_lost_reply_is_recovered_by_the_resend() {
     assert_eq!(env.task_status(&task).0, "completed");
     server.shutdown();
 }
+
+/// Every column of one task row, so the test can show a refused call changed none of them.
+fn whole_task_row(env: &TestEnv, id: &str) -> String {
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
+    c.query(
+        "select row_to_json(t)::text from task_queue t where t.id = $1::uuid",
+        &[Some(id)],
+    )
+    .unwrap()
+    .rows[0][0]
+        .clone()
+        .unwrap()
+}
+
+/// `worker.park` over the real mTLS QUIC worker API is bound to the claim owner exactly as `worker.fail` is
+/// (feature melt-worker-parked-outcome).
+#[test]
+fn park_over_quic_is_bound_to_the_claim_owner() {
+    let mut env = TestEnv::new();
+    let cert_a = env.pki.issue("park-worker-a");
+    let cert_b = env.pki.issue("park-worker-b");
+    let scope = |w: &str, inc: &str| WorkerScope {
+        tenant: "tenant_a".into(),
+        agent_type: "coder".into(),
+        worker_id: w.into(),
+        incarnation: inc.into(),
+    };
+    let (scope_a, scope_b) = (scope("worker-a", "inc-a1"), scope("worker-b", "inc-b1"));
+    for (cert, s) in [(&cert_a, &scope_a), (&cert_b, &scope_b)] {
+        env.handler.enroll_worker(
+            cert.fingerprint.clone(),
+            WorkerBinding {
+                tenant: s.tenant.clone(),
+                agent_type: s.agent_type.clone(),
+                worker_id: s.worker_id.clone(),
+                incarnation: s.incarnation.clone(),
+            },
+        );
+    }
+    let connect = |cert: &CertBundle, s: &WorkerScope| {
+        QuicWorkerApi::connect(
+            env.addr(),
+            "localhost",
+            &cert.identity,
+            &env.pki.trust(),
+            s.clone(),
+        )
+        .unwrap()
+    };
+    let (api_a, api_b) = (connect(&cert_a, &scope_a), connect(&cert_b, &scope_b));
+    for (api, s) in [(&api_a, &scope_a), (&api_b, &scope_b)] {
+        let id = WorkerIdentity {
+            worker_id: s.worker_id.clone(),
+            incarnation: s.incarnation.clone(),
+        };
+        api.register("coder", &id, 1).unwrap();
+        api.report_activity(&melt_worker::ActivityReport {
+            agent_type: "coder".into(),
+            identity: id,
+            seq: 1,
+            state: melt_worker::Lifecycle::Accepting,
+            claim_ids: vec![],
+            free_slots: 1,
+        })
+        .unwrap();
+    }
+    let id_a = WorkerIdentity {
+        worker_id: "worker-a".into(),
+        incarnation: "inc-a1".into(),
+    };
+
+    // A stale token: worker A's first claim, which the sweep took back.
+    let task_id = env.enqueue("coder", "park-target");
+    let stale = api_a.claim_registered("coder", &id_a, 30).unwrap().unwrap();
+    let mut admin = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
+    admin
+        .batch_execute(&format!(
+            "update task_queue set claim_expires_at = now() - interval '1 second' where id = '{task_id}'"
+        ))
+        .unwrap();
+    let audit = AuditLog::new(
+        Pool::new(
+            opts(
+                &env.pg,
+                &env.pg.name("audit_w"),
+                "pw",
+                &env.pg.name("superfield_audit"),
+            ),
+            2,
+        ),
+        Arc::new(Kms::new(vec![(1, [7u8; 32])]).unwrap()),
+    );
+    assert_eq!(env.queue.sweep(&audit).unwrap().requeued, 1);
+    admin
+        .batch_execute(&format!(
+            "update task_queue set run_after = now() - interval '1 second' where id = '{task_id}'"
+        ))
+        .unwrap();
+    let live = api_a.claim_registered("coder", &id_a, 30).unwrap().unwrap();
+    assert_eq!(live.id, task_id);
+    assert_ne!(live.token, stale.token);
+
+    let body = |s: &WorkerScope, token: &str| {
+        json!({
+            "tenant": s.tenant,
+            "agent_type": s.agent_type,
+            "worker_id": s.worker_id,
+            "incarnation": s.incarnation,
+            "task_id": task_id,
+            "token": token,
+            "error": "refused",
+            "terminal": false,
+            "wake_after_secs": 60,
+        })
+    };
+    let row = whole_task_row(&env, &task_id);
+
+    // Worker B, enrolled and registered, with A's live token: refused as worker.fail is.
+    let (fail_b, _) = api_b
+        .raw_call("worker.fail", &body(&scope_b, &live.token))
+        .unwrap();
+    let (park_b, park_b_body) = api_b
+        .raw_call("worker.park", &body(&scope_b, &live.token))
+        .unwrap();
+    assert_ne!(fail_b, 200);
+    assert_eq!(park_b, fail_b, "another worker's park: {park_b_body}");
+    assert_eq!(
+        whole_task_row(&env, &task_id),
+        row,
+        "another worker's park changes nothing"
+    );
+
+    // Worker A with its stale token: refused as worker.fail is.
+    let (fail_stale, _) = api_a
+        .raw_call("worker.fail", &body(&scope_a, &stale.token))
+        .unwrap();
+    let (park_stale, park_stale_body) = api_a
+        .raw_call("worker.park", &body(&scope_a, &stale.token))
+        .unwrap();
+    assert_ne!(fail_stale, 200);
+    assert_eq!(
+        park_stale, fail_stale,
+        "a stale token's park: {park_stale_body}"
+    );
+    assert_eq!(
+        whole_task_row(&env, &task_id),
+        row,
+        "a stale token's park changes nothing"
+    );
+
+    // Worker A with its live token: parked.
+    let (ok, ok_body) = api_a
+        .raw_call("worker.park", &body(&scope_a, &live.token))
+        .unwrap();
+    assert_eq!(ok, 200, "{ok_body}");
+    assert_eq!(env.task_status(&task_id), ("pending".into(), None));
+    assert!(
+        api_a
+            .claim_registered("coder", &id_a, 30)
+            .unwrap()
+            .is_none(),
+        "the parked task waits for its wake time"
+    );
+
+    // The Api method speaks the same op: a second task parks through QuicWorkerApi::park.
+    let second = env.enqueue("coder", "park-through-api");
+    let claim = api_a.claim_registered("coder", &id_a, 30).unwrap().unwrap();
+    assert_eq!(claim.id, second);
+    api_a.park(&claim.id, &claim.token, 60).unwrap();
+    assert_eq!(env.task_status(&second), ("pending".into(), None));
+
+    env.server.shutdown();
+}

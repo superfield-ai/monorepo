@@ -37,6 +37,9 @@ pub const OP_HEARTBEAT: &str = "worker.heartbeat";
 pub const OP_SUBMITTING: &str = "worker.submitting";
 pub const OP_COMPLETE: &str = "worker.complete";
 pub const OP_FAIL: &str = "worker.fail";
+/// End a live claim with a park (melt-queue `Queue::park`). An API server that predates it answers
+/// `404 unsupported_op`, which maps to `ApiError::Unsupported`.
+pub const OP_PARK: &str = "worker.park";
 pub const OP_AUDIT: &str = "worker.audit";
 /// The streamed payload handoff. Body: `header_len:u32 | header JSON | payload bytes` (melt-queue `payload.rs`).
 pub const OP_PAYLOAD: &str = "worker.payload";
@@ -318,6 +321,22 @@ impl Api for QuicWorkerApi {
         } else {
             Ok(FailureDisposition::RetryScheduled)
         }
+    }
+
+    fn park(&self, task_id: &str, token: &str, wake_after_secs: u32) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_PARK,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": task_id,
+                "token": token,
+                "wake_after_secs": wake_after_secs,
+            }),
+        )?;
+        Ok(())
     }
 
     fn audit(&self, record: &AuditRecord) -> Result<(), ApiError> {

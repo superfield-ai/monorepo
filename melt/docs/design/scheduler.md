@@ -232,6 +232,21 @@ A handler may implement `Handler::handle_cancellable` to receive a `Cancel`. It 
 
 At the end of the grace the worker's `Report` names the live claims as `abandoned_claims`. They stay live until `finish_drain(forced)` or lease expiry hands them to the sweep. The worker reports no outcome for an abandoned task, even a result its handler returns after the cancellation: `submitting`, `complete` and `fail` are never sent, and the audit status is `abandoned`. A task whose handler returned before the grace ended is not abandoned, and its outcome is reported. Token-guarded transitions are unchanged.
 
+## Parked tasks
+
+A handler that waits on outside work, such as a model batch that ends hours later, returns `Outcome::Parked { wake_after }`. It does not hold a slot and heartbeat for hours, and it does not return `Retry`, which would use an attempt at every claim and end the task as `dead` after `max_attempts` (owner decision 4 of the control flow design, 10 November 2026).
+
+- **The worker.** It sends `worker.park` with `wake_after_secs` under the live claim token, then frees the slot at once. It counts the task in `Report.parked`, writes an audit record with status `parked`, and ends the task span with outcome `parked`. `wake_after` is rounded up to whole seconds, so the task never wakes early. A parked outcome that arrives after the claim was lost or after the drain abandoned the task is dropped like any other late outcome: no park is sent.
+- **The queue.** `Queue::park(id, token, wake_after_secs)` has the guard of `Queue::fail`: the token, a live lease, and a task in flight. It sets the task `pending` with `run_after` at now plus the delay, clears `claim_token`, `claim_expires_at` and `claimed_by`, and adds one to `parks`. The id, payload, idempotency key, `created_by` and `traceparent` stay. The delay is 0 to 86400 seconds. A handler that must wait longer parks again when it wakes. A refused park changes no column.
+- **The wake.** No new status and no timer. A parked task is `pending` with a future `run_after`, so the pending count and the wake hint skip it as they skip a delayed retry. Once `run_after` passes, the normal poll or wake path claims it, on any worker of the type.
+- **The budget and the fence.** `attempts` still counts every claim, so `Task::fence()` still rises across a park. The failure budget reads `attempts - parks`: `fail` and `sweep` kill a task when it reaches `max_attempts`, and the backoff is `2^(attempts - parks)` seconds, capped at 900. A task may park any number of times and keeps its full failure budget.
+- **The fallback.** An API server that does not offer `worker.park` answers `404 unsupported_op`, which the worker reads as `Unsupported`. The worker then reports a retryable failure whose text names `worker.park`, with audit status `park_unsupported`. It never parks in some weaker way. A wake delay above a day is reported the same way, with audit status `park_invalid`, never clamped.
+- **The transport.** `worker.park` is bound and authorized like `worker.fail`: the caller binding, then the claim owner check, then the token guard. Another enrolled worker gets `403 claim_owner_mismatch`, and a stale token `409 invalid_token`.
+
+The event log of the execution, not the queue row, is the authority on what the parked work was waiting for. The queue row is only the wake-up. It stores no handle.
+
+Tests: `crates/melt-queue/tests/queue.rs` (the seven park tests, with `defeat_run_a_park_that_counts_an_attempt_kills_a_waiting_task`), `crates/melt-worker/tests/worker.rs` (`a_parked_handler_releases_its_claim_and_is_woken_to_finish`, `a_parked_task_does_not_hold_a_worker_slot`), `crates/melt-worker/tests/transport.rs` (`park_over_quic_is_bound_to_the_claim_owner`), and the `melt-worker` unit tests `an_unsupported_park_is_reported_as_a_named_retry` and `a_late_parked_outcome_is_dropped_like_any_other`.
+
 ## Effects and retries
 
 Execution is at least once. The queue does not offer exactly-once effects. A handler can run again after any of these: the completion never reached the queue, the claim expired while the handler ran, or a forced drain requeued the task. The old handler may still be running when its successor starts.
@@ -352,6 +367,7 @@ Tests: `crates/melt-queue/tests/app_ops.rs`, on real Postgres and real mutual-TL
 | Worker payload read (`worker.payload_read`) | Built, tested over mTLS QUIC on Postgres, advisory | `403` for a foreign caller, `409 invalid_token` for a claim not live or another worker, `404 payload_not_found`, `413` over the bound, `422 payload_hash_mismatch`, all before any byte. A lost claim or a hash or length mismatch mid-stream resets the stream |
 | Worker telemetry (`worker.telemetry`)       | Built, tested over mTLS QUIC on Postgres, advisory | `401`/`403` for a foreign caller, `501 telemetry_unavailable` with no sink, `413 telemetry_batch_too_large`, `422 invalid_telemetry_row`, `429 telemetry_rate_limited`. A refused batch stores nothing. See `docs/design/telemetry.md`, "Workers" |
 | App ops (`register_app_op`)                 | Built, tested over mTLS QUIC on Postgres, advisory | `404 unsupported_op` unregistered, `401`/`403` for a foreign caller, `403 agent_type_not_allowed`, `409 invalid_token` for a claim not live or another worker's, all before the handler. A shadowing name is refused at registration |
+| Parked outcome (`worker.park`)              | Built, tested over mTLS QUIC on Postgres | `403 claim_owner_mismatch` for another worker, `409 invalid_token` for a stale token or a claim not live, `400 invalid` for a delay above 86400 seconds. A refused park changes nothing. An API server without the op gets a named retryable failure. See "Parked tasks" |
 | Exactly-once effects                        | Not offered                              | Tokens and heartbeats fence queue state only. Handlers may repeat and an old handler may keep running |
 
 ## Open decisions

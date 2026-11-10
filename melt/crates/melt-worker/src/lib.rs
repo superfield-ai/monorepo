@@ -20,5 +20,6 @@ pub use transport::{
 pub use worker::{
     current_trace, ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel,
     FailureDisposition, Handler, Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadRead,
-    PayloadReceipt, Shutdown, Task, Wake, Worker, WorkerIdentity, TASK_SPAN_NAME,
+    PayloadReceipt, Shutdown, Task, Wake, Worker, WorkerIdentity, MAX_PARK_SECS, PARK_UNSUPPORTED,
+    TASK_SPAN_NAME,
 };
