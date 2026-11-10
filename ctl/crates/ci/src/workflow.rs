@@ -258,13 +258,8 @@ pub fn run_ci_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, Str
         exit_code: None,
     };
     let mut events = forge_flow::MemLog::default();
-    let walked = forge_flow::run_commands(
-        request.workflow,
-        &flow_steps,
-        true,
-        &mut port,
-        &mut events,
-    );
+    let walked =
+        forge_flow::run_commands(request.workflow, &flow_steps, true, &mut port, &mut events);
     let WorkflowPort {
         cost: overall_cost,
         outcomes: step_outcomes,
@@ -376,10 +371,8 @@ impl forge_flow::RunPort for WorkflowPort<'_, '_> {
         overall.cpu_time_usec = add_known(overall.cpu_time_usec, output.cost.cpu_time_usec);
         overall.peak_memory_bytes =
             max_known(overall.peak_memory_bytes, output.cost.peak_memory_bytes);
-        overall.worktree_disk_bytes = add_known(
-            overall.worktree_disk_bytes,
-            output.cost.worktree_disk_bytes,
-        );
+        overall.worktree_disk_bytes =
+            add_known(overall.worktree_disk_bytes, output.cost.worktree_disk_bytes);
         overall.container_disk_bytes = add_known(
             overall.container_disk_bytes,
             output.cost.container_disk_bytes,
@@ -455,7 +448,10 @@ impl forge_flow::RunPort for WorkflowPort<'_, '_> {
             self.exit_code = output.exit_code;
             self.failed_step = Some(flow_step.id.clone());
             forge_flow::PortReply::Failed {
-                reason: format!("step '{}' failed (exit {:?})", flow_step.id, output.exit_code),
+                reason: format!(
+                    "step '{}' failed (exit {:?})",
+                    flow_step.id, output.exit_code
+                ),
             }
         }
     }
@@ -504,9 +500,9 @@ fn run_ci_workflow_v2(
         request.project, request.sha, request.workflow_hash
     );
 
-    let (execution_id, _prep_id, _manifest_digest, _step_ids) = match rt.block_on(
-        client.begin_execution(spec.clone(), begin_key, BeginExecutionOptions::default()),
-    ) {
+    let (execution_id, _prep_id, _manifest_digest, _step_ids) = match rt
+        .block_on(client.begin_execution(spec.clone(), begin_key, BeginExecutionOptions::default()))
+    {
         Ok(res) => res,
         Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
             return Ok(CiExecResult::Busy { total: 1 });
@@ -588,12 +584,17 @@ fn run_ci_workflow_v2(
     let start_time = now_secs();
     let flow_steps = walk_steps(request.steps);
     let mut events = forge_flow::MemLog::default();
-    let walked = forge_flow::run_commands(request.workflow, &flow_steps, true, &mut port, &mut events);
+    let walked =
+        forge_flow::run_commands(request.workflow, &flow_steps, true, &mut port, &mut events);
     if let Err(why) = walked {
         return Err(port.error.take().unwrap_or_else(|| why.to_string()));
     }
     let mut overall_success = port.failed_step.is_none();
-    let mut overall_exit_code = if overall_success { Some(0) } else { port.exit_code };
+    let mut overall_exit_code = if overall_success {
+        Some(0)
+    } else {
+        port.exit_code
+    };
     if overall_success && !port.final_terminal {
         overall_success = false;
         overall_exit_code = Some(-1);

@@ -129,7 +129,7 @@ impl Drop for Scratch {
 #[derive(Default)]
 struct Fake {
     /// (job, attempt, step), one per step the port was asked to run.
-    asked: Vec<(String, u32, String)>,
+    asked: Vec<Asked>,
     fail: Vec<&'static str>,
 }
 
@@ -160,12 +160,13 @@ fn identity(scratch: &Scratch) -> String {
     format!("{}:hash1", scratch.sha)
 }
 
+/// A job, its attempt, and a step.
+type Asked = (String, u32, String);
+
 /// For every `run_step` command in the log, the reply events recorded under
 /// the same key. Returns (job, attempt, step) of each command, and the
 /// replies per key.
-fn commands_and_replies(
-    scratch: &Scratch,
-) -> (Vec<(String, u32, String)>, BTreeMap<String, usize>) {
+fn commands_and_replies(scratch: &Scratch) -> (Vec<Asked>, BTreeMap<String, usize>) {
     let records = FileLog::new(scratch.run_dir().join(EVENT_LOG))
         .replay()
         .unwrap();
@@ -193,7 +194,7 @@ fn commands_and_replies(
     (commands, replies)
 }
 
-fn non_synthetic(all: &[(String, u32, String)]) -> Vec<(String, u32, String)> {
+fn non_synthetic(all: &[Asked]) -> Vec<Asked> {
     all.iter()
         .filter(|(_, _, step)| !forge_flow::fan_out::is_synthetic(step))
         .cloned()
@@ -261,11 +262,7 @@ fn a_resumed_run_keeps_the_first_attempt_in_the_log() {
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         struct Crash(Fake);
         impl StepRunPort for Crash {
-            fn run(
-                &mut self,
-                ctx: &StepContext<'_>,
-                call: &PortCall<'_>,
-            ) -> (PortReply, RunCost) {
+            fn run(&mut self, ctx: &StepContext<'_>, call: &PortCall<'_>) -> (PortReply, RunCost) {
                 if ctx.job == "c" {
                     panic!("simulated crash");
                 }
@@ -286,7 +283,10 @@ fn a_resumed_run_keeps_the_first_attempt_in_the_log() {
         .unwrap();
     assert_eq!(c["attempt"], 2, "the in-flight job reruns as attempt two");
     assert!(
-        second.asked.iter().all(|(job, _, _)| job != "a" && job != "b"),
+        second
+            .asked
+            .iter()
+            .all(|(job, _, _)| job != "a" && job != "b"),
         "finished jobs are not run again: {:?}",
         second.asked
     );

@@ -1260,8 +1260,10 @@ fn run_ci_attempt(
         let walked = command_walk::walk_commands(&commands_to_run, true, &mut port);
         if let Err(why) = walked {
             // The walk itself broke, so no verdict was reached: red, not green.
-            ci.stderr.push_str(&format!("{why}
-"));
+            ci.stderr.push_str(&format!(
+                "{why}
+"
+            ));
             ci.green = false;
         }
     }

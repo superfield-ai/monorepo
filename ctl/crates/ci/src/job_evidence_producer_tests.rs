@@ -79,7 +79,9 @@ fn run(fail: Option<&str>) -> (JobGraph, JobRunState) {
     let build_ok = fail != Some("build");
     state.attempts.insert("build".to_string(), 1);
     if build_ok {
-        state.states.insert("build".to_string(), JobState::Succeeded);
+        state
+            .states
+            .insert("build".to_string(), JobState::Succeeded);
         state.artifacts.insert(
             "build".to_string(),
             [("bin".to_string(), d)].into_iter().collect(),
@@ -102,12 +104,9 @@ fn run(fail: Option<&str>) -> (JobGraph, JobRunState) {
                 reason: "job failed".into(),
             },
         );
-        state.states.insert(
-            "test".to_string(),
-            JobState::Blocked {
-                by: "build".into(),
-            },
-        );
+        state
+            .states
+            .insert("test".to_string(), JobState::Blocked { by: "build".into() });
     }
     (graph, state)
 }

@@ -387,7 +387,8 @@ impl JobHost for CiJobHost<'_> {
         let (reply, cost) = self.port.run(&ctx, call);
         self.cost.wall_time_ms = add_known(self.cost.wall_time_ms, cost.wall_time_ms);
         self.cost.cpu_time_usec = add_known(self.cost.cpu_time_usec, cost.cpu_time_usec);
-        self.cost.peak_memory_bytes = max_known(self.cost.peak_memory_bytes, cost.peak_memory_bytes);
+        self.cost.peak_memory_bytes =
+            max_known(self.cost.peak_memory_bytes, cost.peak_memory_bytes);
         self.cost.disk_bytes = add_known(self.cost.disk_bytes, cost.disk_bytes);
         self.steps_run.push(serde_json::json!({
             "job": adm.job,
