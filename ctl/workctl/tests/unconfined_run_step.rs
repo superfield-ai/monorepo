@@ -77,7 +77,10 @@ impl Fixture {
     }
 
     fn setup(&self, args: &[&str]) {
-        let out = self.command(args).output().expect("workctl must be runnable");
+        let out = self
+            .command(args)
+            .output()
+            .expect("workctl must be runnable");
         assert!(
             out.status.success(),
             "workctl {:?} failed during setup:\n{}",
@@ -89,7 +92,9 @@ impl Fixture {
     fn flow_auto(&self, extra: &[&str]) -> Output {
         let mut args = vec!["flow", "auto", "bare", "--vendor", "echo"];
         args.extend_from_slice(extra);
-        self.command(&args).output().expect("workctl must be runnable")
+        self.command(&args)
+            .output()
+            .expect("workctl must be runnable")
     }
 }
 
@@ -115,7 +120,10 @@ fn flow_auto_refuses_a_run_step_with_no_container_and_runs_nothing() {
     assert!(!out.status.success(), "must exit non-zero:\n{all}");
     assert!(all.contains("write-marker"), "must name the step:\n{all}");
     assert!(all.contains("container:"), "must say how to fix it:\n{all}");
-    assert!(!fx.marker.exists(), "the refused step ran on the host:\n{all}");
+    assert!(
+        !fx.marker.exists(),
+        "the refused step ran on the host:\n{all}"
+    );
 }
 
 #[test]
@@ -123,7 +131,11 @@ fn flow_auto_with_the_debug_flag_runs_the_step_on_the_host() {
     let fx = Fixture::new("permitted");
     let out = fx.flow_auto(&["--debug-no-sandbox"]);
     assert!(out.status.success(), "{}", text(&out));
-    assert!(fx.marker.exists(), "the permitted step did not run:\n{}", text(&out));
+    assert!(
+        fx.marker.exists(),
+        "the permitted step did not run:\n{}",
+        text(&out)
+    );
 }
 
 #[test]
