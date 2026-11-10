@@ -14,7 +14,9 @@
 //! charged against the *root* execution) and an optional model-judged
 //! spin-check, not structural recursion limits.
 
-use forge_core::{Database, HaltReason};
+use forge_core::Database;
+#[cfg(test)]
+use forge_core::HaltReason;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

@@ -521,22 +521,22 @@ fn flow_loop_claim_names_every_advancing_file() {
 fn flow_loop_claim_missing_a_file_is_refused() {
     let advancing = flow_advancing_files();
     assert!(
-        advancing.contains("workctl/src/feature_flow.rs"),
-        "the fixture assumes feature_flow.rs advances a flow: {advancing:?}"
+        advancing.contains("workctl/src/harness.rs"),
+        "the fixture assumes harness.rs advances a flow: {advancing:?}"
     );
     let fixture = format!(
         "### Architecture\n\nOne loop advances a flow.\n\n{LIST_BEGIN}\n{}\n{LIST_END}\n",
         advancing
             .iter()
-            .filter(|f| !f.ends_with("feature_flow.rs"))
+            .filter(|f| !f.ends_with("harness.rs"))
             .map(|f| format!("- `{f}`: advances a flow."))
             .collect::<Vec<_>>()
             .join("\n")
     );
     let problems = flow_loop_mismatches(&fixture, &advancing);
     assert!(
-        problems.iter().any(|p| p.contains("feature_flow.rs")),
-        "a list without feature_flow.rs was not refused: {problems:?}"
+        problems.iter().any(|p| p.contains("harness.rs")),
+        "a list without harness.rs was not refused: {problems:?}"
     );
     let retired = format!("{fixture}\nThe hand-rolled loop is retired.\n");
     assert!(flow_loop_mismatches(&retired, &advancing)

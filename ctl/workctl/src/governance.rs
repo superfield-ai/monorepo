@@ -940,6 +940,7 @@ fn report_sandboxes(sandboxes: &vendor_policy::VendorSandboxes, config: &forge_c
 /// forge derives state from git and CI — deterministic checks — so a model
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
+#[cfg(test)]
 fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
     run_work_with(db, db_path, args, caller, StartOptions::default())
 }
@@ -1330,6 +1331,7 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 /// feature stalls: selected again and again with nothing the forge can observe
 /// having changed. Without that last check the loop would happily burn tokens
 /// re-attempting an impossible feature forever.
+#[cfg(test)]
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     run_loop_with(db, db_path, args, caller, StartOptions::default())
 }
