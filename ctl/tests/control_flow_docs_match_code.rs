@@ -278,7 +278,7 @@ fn dependencies_section_names_no_missing_crate() {
             names.extend(backticked(cell));
         }
         for name in names.into_iter().filter(|n| !known.contains(n)) {
-            problems.push(format!("row `{}` names `{name}`, which is neither a workspace member nor in Cargo.lock", row[0]));
+            problems.push(format!("row `{}` names `{name}`, which is neither a workspace member nor in Cargo.lock", crate_cell(&row[0])));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
