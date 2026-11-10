@@ -56,6 +56,7 @@ const EVENT_NAMES: &[&str] = &[
     "timer",
     "child_finished",
     "feedback",
+    "judged",
 ];
 const COMMAND_NAMES: &[&str] = &[
     "run_step",

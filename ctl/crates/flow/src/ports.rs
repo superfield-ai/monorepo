@@ -25,7 +25,7 @@
 //! must never claim an adoption it cannot prove.
 
 use forge_flow_model::event_log::LogRecord;
-use forge_flow_model::reduce::AttemptKey;
+use forge_flow_model::reduce::{AttemptKey, ExecState};
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
 
@@ -62,11 +62,32 @@ pub enum PortReply {
         handle: String,
         wake_after: Option<u64>,
     },
+    /// The step could not be attempted, or its reply cannot be taken. Nothing
+    /// is recorded for it, so the execution stays at the step and a later run
+    /// issues it again. The run ends with [`crate::DriverError::Aborted`]. A
+    /// host that must report its own error keeps it and reads it back.
+    Aborted { reason: String },
 }
 
 /// Performs a `prompt` step.
 pub trait PromptPort {
     fn prompt(&mut self, call: &PortCall<'_>) -> PortReply;
+
+    /// Whether the port binds `{{steps.<id>.output}}` itself, last. A port that
+    /// resolves other placeholders first (`@skill:`, `{{feature.*}}`) must bind
+    /// step outputs after them, so that an output holding `{{` or `@skill:`
+    /// reaches the agent as text. The driver then hands over the prompt with
+    /// its `${name}` variables replaced and its step outputs still unbound.
+    fn binds_late(&self) -> bool {
+        false
+    }
+
+    /// A judge that runs after a prompt step was recorded and the flow is still
+    /// running (workctl's spin check). `Some(reason)` halts the execution as
+    /// `JudgedStalled`. The default never judges.
+    fn judge(&mut self, _state: &ExecState) -> Option<String> {
+        None
+    }
 }
 
 /// Performs a `run` or `wait` step.
@@ -80,4 +101,23 @@ pub trait LogStore {
     fn replay(&mut self) -> Result<Vec<LogRecord>, String>;
     /// Make `records` durable. Each record's `seq` is its position in the log.
     fn append(&mut self, records: &[LogRecord]) -> Result<(), String>;
+
+    /// The state of an execution this store keeps as a snapshot and not as a
+    /// log. Asked only when [`LogStore::replay`] returned no records. `Some`
+    /// seeds the driver with that state and no `Started` event is appended, so
+    /// an execution recorded before the log existed finishes from where its
+    /// record says it stands. The default is `None`: an empty log is a new run.
+    fn seed(&mut self) -> Option<ExecState> {
+        None
+    }
+
+    /// Called before the driver reduces a reply, so a store that shares a
+    /// wallet between executions can bring `state.spend` up to date.
+    fn refresh(&mut self, _state: &mut ExecState) {}
+
+    /// Called after each durable change, with the state it produced. A store
+    /// that keeps a snapshot writes it here. An error ends the run.
+    fn observe(&mut self, _state: &mut ExecState) -> Result<(), String> {
+        Ok(())
+    }
 }

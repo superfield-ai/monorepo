@@ -137,4 +137,5 @@ mod tests {
     include!("tests/stacking.rs");
     include!("tests/unattended.rs");
     include!("tests/step_bindings.rs");
+    include!("tests/one_driver.rs");
 }

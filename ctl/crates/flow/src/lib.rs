@@ -22,7 +22,7 @@ pub(crate) use forge_flow_model::versioned;
 pub use forge_flow_model::{event_log, reduce, spend};
 
 pub use conditions::{check_condition, evaluate_condition};
-pub use driver::{Driver, DriverError, Ended, RunReport, Start};
+pub use driver::{Current, Driver, DriverError, Ended, RunReport, Start};
 pub use executor::{run_to_completion, FlowRunError, StepContext, StepReply, StepRunner};
 pub use file_log::FileLog;
 pub use forge_flow_model::job_sched::{
