@@ -57,7 +57,10 @@ fn ctl_member_dirs(root_manifest: &str) -> Vec<String> {
 fn quoted_value(text: &str, key: &str) -> Option<String> {
     let mut rest = text;
     while let Some(i) = rest.find(key) {
-        let before_ok = i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric() && rest.as_bytes()[i - 1] != b'-' && rest.as_bytes()[i - 1] != b'_';
+        let before_ok = i == 0
+            || !rest.as_bytes()[i - 1].is_ascii_alphanumeric()
+                && rest.as_bytes()[i - 1] != b'-'
+                && rest.as_bytes()[i - 1] != b'_';
         let after = rest[i + key.len()..].trim_start();
         if before_ok {
             if let Some(after) = after.strip_prefix('=') {
@@ -94,12 +97,18 @@ fn package_and_path_deps(manifest: &str, where_: &str) -> (String, BTreeSet<Stri
             continue;
         }
         if section == "[package]" && name.is_none() {
-            if let Some(v) = line.strip_prefix("name").map(str::trim_start).and_then(|l| l.strip_prefix('=')) {
+            if let Some(v) = line
+                .strip_prefix("name")
+                .map(str::trim_start)
+                .and_then(|l| l.strip_prefix('='))
+            {
                 name = Some(v.trim().trim_matches('"').to_string());
             }
         }
         if section == "[dependencies]" {
-            let Some((key, value)) = line.split_once('=') else { continue };
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
             let key = key.trim();
             assert!(
                 !key.contains('.'),
@@ -111,7 +120,10 @@ fn package_and_path_deps(manifest: &str, where_: &str) -> (String, BTreeSet<Stri
             }
         }
     }
-    (name.unwrap_or_else(|| panic!("{where_}: no [package] name")), deps)
+    (
+        name.unwrap_or_else(|| panic!("{where_}: no [package] name")),
+        deps,
+    )
 }
 
 /// Every ctl workspace package mapped to its workspace-internal
@@ -121,7 +133,8 @@ fn workspace_manifest_edges() -> BTreeMap<String, BTreeSet<String>> {
     let mut edges = BTreeMap::new();
     for dir in ctl_member_dirs(&read(&root.join("Cargo.toml"))) {
         let manifest_path = root.join(&dir).join("Cargo.toml");
-        let (name, deps) = package_and_path_deps(&read(&manifest_path), &manifest_path.display().to_string());
+        let (name, deps) =
+            package_and_path_deps(&read(&manifest_path), &manifest_path.display().to_string());
         edges.insert(name, deps);
     }
     edges
@@ -175,17 +188,28 @@ fn table_rows(text: &str) -> Vec<Vec<String>> {
         if !l.starts_with('|') || l.starts_with("|---") || l.starts_with("| ---") {
             continue;
         }
-        if lines.get(i + 1).is_some_and(|n| n.starts_with("|---") || n.starts_with("| ---")) {
+        if lines
+            .get(i + 1)
+            .is_some_and(|n| n.starts_with("|---") || n.starts_with("| ---"))
+        {
             continue;
         }
-        let cells = l.trim_matches('|').split('|').map(|c| c.trim().to_string()).collect();
+        let cells = l
+            .trim_matches('|')
+            .split('|')
+            .map(|c| c.trim().to_string())
+            .collect();
         rows.push(cells);
     }
     rows
 }
 
 fn backticked(text: &str) -> Vec<String> {
-    text.split('`').skip(1).step_by(2).map(str::to_string).collect()
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
 }
 
 /// A crate cell, `` `forge-core` `` or `clap (4)`, as a bare crate name.
@@ -196,12 +220,18 @@ fn crate_cell(cell: &str) -> String {
 
 /// Every way the "Workspace crates" table `section_text` disagrees with
 /// `manifests`. Empty when they agree.
-fn dependency_table_mismatches(section_text: &str, manifests: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+fn dependency_table_mismatches(
+    section_text: &str,
+    manifests: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen = BTreeMap::new();
     for row in table_rows(section_text) {
         let name = crate_cell(&row[0]);
-        let deps: BTreeSet<String> = row.get(1).map(|c| backticked(c).into_iter().collect()).unwrap_or_default();
+        let deps: BTreeSet<String> = row
+            .get(1)
+            .map(|c| backticked(c).into_iter().collect())
+            .unwrap_or_default();
         if seen.insert(name.clone(), deps).is_some() {
             problems.push(format!("`{name}` has more than one row"));
         }
@@ -212,10 +242,14 @@ fn dependency_table_mismatches(section_text: &str, manifests: &BTreeMap<String, 
             continue;
         };
         for extra in deps.difference(want) {
-            problems.push(format!("row `{name}` lists `{extra}`, which is not one of its [dependencies] path edges"));
+            problems.push(format!(
+                "row `{name}` lists `{extra}`, which is not one of its [dependencies] path edges"
+            ));
         }
         for missing in want.difference(deps) {
-            problems.push(format!("row `{name}` omits its [dependencies] edge to `{missing}`"));
+            problems.push(format!(
+                "row `{name}` omits its [dependencies] edge to `{missing}`"
+            ));
         }
     }
     for name in manifests.keys().filter(|n| !seen.contains_key(*n)) {
@@ -232,9 +266,17 @@ fn architecture() -> String {
 fn dependency_table_matches_workspace_manifests() {
     let doc = architecture();
     let manifests = workspace_manifest_edges();
-    assert!(manifests.len() > 20, "found only {} ctl packages; the members reader is broken", manifests.len());
+    assert!(
+        manifests.len() > 20,
+        "found only {} ctl packages; the members reader is broken",
+        manifests.len()
+    );
     let problems = dependency_table_mismatches(section(&doc, "### Workspace crates"), &manifests);
-    assert!(problems.is_empty(), "docs/architecture.md \"Workspace crates\" disagrees with the manifests:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "docs/architecture.md \"Workspace crates\" disagrees with the manifests:\n{}",
+        problems.join("\n")
+    );
 }
 
 /// The "Workspace crates" table as it stood before this feature.
@@ -258,11 +300,15 @@ fn stale_dependency_table_is_refused() {
     let problems = dependency_table_mismatches(STALE_TABLE, &workspace_manifest_edges());
     let all = problems.join("\n");
     assert!(
-        problems.iter().any(|p| p.contains("`forge-supervisor` is not a ctl workspace package")),
+        problems
+            .iter()
+            .any(|p| p.contains("`forge-supervisor` is not a ctl workspace package")),
         "the stale table's forge-supervisor row was not refused:\n{all}"
     );
     assert!(
-        problems.iter().any(|p| p.contains("row `forge-ci` omits its [dependencies] edge to `forge-flowd`")),
+        problems
+            .iter()
+            .any(|p| p.contains("row `forge-ci` omits its [dependencies] edge to `forge-flowd`")),
         "the stale table's missing forge-ci -> forge-flowd edge was not refused:\n{all}"
     );
 }
@@ -270,7 +316,10 @@ fn stale_dependency_table_is_refused() {
 #[test]
 fn dependencies_section_names_no_missing_crate() {
     let doc = architecture();
-    let known: BTreeSet<String> = workspace_manifest_edges().into_keys().chain(cargo_lock_names()).collect();
+    let known: BTreeSet<String> = workspace_manifest_edges()
+        .into_keys()
+        .chain(cargo_lock_names())
+        .collect();
     let mut problems = Vec::new();
     for row in table_rows(section(&doc, "## Dependencies")) {
         let mut names = vec![crate_cell(&row[0])];
@@ -278,7 +327,10 @@ fn dependencies_section_names_no_missing_crate() {
             names.extend(backticked(cell));
         }
         for name in names.into_iter().filter(|n| !known.contains(n)) {
-            problems.push(format!("row `{}` names `{name}`, which is neither a workspace member nor in Cargo.lock", crate_cell(&row[0])));
+            problems.push(format!(
+                "row `{}` names `{name}`, which is neither a workspace member nor in Cargo.lock",
+                crate_cell(&row[0])
+            ));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -314,7 +366,10 @@ fn strip_comments(src: &str) -> String {
                     i += 1;
                 }
             }
-        } else if b[i] == b'r' && (b.get(i + 1) == Some(&b'"') || b.get(i + 1) == Some(&b'#')) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+        } else if b[i] == b'r'
+            && (b.get(i + 1) == Some(&b'"') || b.get(i + 1) == Some(&b'#'))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
             let mut j = i + 1;
             let mut hashes = 0;
             while b.get(j) == Some(&b'#') {
@@ -328,7 +383,11 @@ fn strip_comments(src: &str) -> String {
             }
             let mut close = vec![b'"'];
             close.extend(std::iter::repeat(b'#').take(hashes));
-            let end = b[j + 1..].windows(close.len()).position(|w| w == close.as_slice()).map(|p| j + 1 + p + close.len()).unwrap_or(b.len());
+            let end = b[j + 1..]
+                .windows(close.len())
+                .position(|w| w == close.as_slice())
+                .map(|p| j + 1 + p + close.len())
+                .unwrap_or(b.len());
             out.extend_from_slice(&b[i..end]);
             i = end;
         } else if b[i] == b'"' {
@@ -356,7 +415,9 @@ fn strip_comments(src: &str) -> String {
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display())) {
+    for entry in
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
+    {
         let path = entry.expect("readable dir entry").path();
         if path.is_dir() {
             rust_files(&path, out);
@@ -378,11 +439,17 @@ fn flow_advancing_files() -> BTreeSet<String> {
         .filter(|p| {
             let rel = p.strip_prefix(&ctl).expect("under ctl/");
             let is_test = rel.components().any(|c| c.as_os_str() == "tests")
-                || p.file_stem().is_some_and(|s| s == "tests" || s.to_string_lossy().ends_with("_tests"));
+                || p.file_stem()
+                    .is_some_and(|s| s == "tests" || s.to_string_lossy().ends_with("_tests"));
             !is_test
         })
         .filter(|p| strip_comments(&read(p)).contains("flow_advance("))
-        .map(|p| p.strip_prefix(&ctl).expect("under ctl/").to_string_lossy().replace('\\', "/"))
+        .map(|p| {
+            p.strip_prefix(&ctl)
+                .expect("under ctl/")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
         .collect()
 }
 
@@ -392,8 +459,12 @@ const LIST_END: &str = "<!-- flow-advancing-files:end -->";
 /// The flow-control paragraph: the `### Architecture` section that ends where
 /// `## Dependencies` starts.
 fn flow_control_paragraph(doc: &str) -> &str {
-    let end = doc.find("\n## Dependencies\n").expect("docs/architecture.md has `## Dependencies`");
-    let start = doc[..end].rfind("\n### Architecture\n").expect("an `### Architecture` section precedes `## Dependencies`");
+    let end = doc
+        .find("\n## Dependencies\n")
+        .expect("docs/architecture.md has `## Dependencies`");
+    let start = doc[..end]
+        .rfind("\n### Architecture\n")
+        .expect("an `### Architecture` section precedes `## Dependencies`");
     &doc[start..end]
 }
 
@@ -411,15 +482,21 @@ fn flow_loop_mismatches(paragraph: &str, advancing: &BTreeSet<String>) -> Vec<St
             .filter_map(|l| backticked(l).into_iter().next())
             .collect(),
         _ => {
-            problems.push(format!("the paragraph has no `{LIST_BEGIN}` … `{LIST_END}` list"));
+            problems.push(format!(
+                "the paragraph has no `{LIST_BEGIN}` … `{LIST_END}` list"
+            ));
             BTreeSet::new()
         }
     };
     for missing in advancing.difference(&listed) {
-        problems.push(format!("`{missing}` calls flow_advance( and the list does not name it"));
+        problems.push(format!(
+            "`{missing}` calls flow_advance( and the list does not name it"
+        ));
     }
     for extra in listed.difference(advancing) {
-        problems.push(format!("the list names `{extra}`, which does not call flow_advance( outside a comment"));
+        problems.push(format!(
+            "the list names `{extra}`, which does not call flow_advance( outside a comment"
+        ));
     }
     problems
 }
@@ -429,15 +506,25 @@ fn flow_loop_claim_names_every_advancing_file() {
     assert_comment_stripper_keeps_code_and_drops_comments();
     let doc = architecture();
     let advancing = flow_advancing_files();
-    assert!(!advancing.is_empty(), "no workctl file calls flow_advance(; the file walk is broken");
+    assert!(
+        !advancing.is_empty(),
+        "no workctl file calls flow_advance(; the file walk is broken"
+    );
     let problems = flow_loop_mismatches(flow_control_paragraph(&doc), &advancing);
-    assert!(problems.is_empty(), "docs/architecture.md's flow-control paragraph disagrees with workctl/src:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "docs/architecture.md's flow-control paragraph disagrees with workctl/src:\n{}",
+        problems.join("\n")
+    );
 }
 
 #[test]
 fn flow_loop_claim_missing_a_file_is_refused() {
     let advancing = flow_advancing_files();
-    assert!(advancing.contains("workctl/src/feature_flow.rs"), "the fixture assumes feature_flow.rs advances a flow: {advancing:?}");
+    assert!(
+        advancing.contains("workctl/src/feature_flow.rs"),
+        "the fixture assumes feature_flow.rs advances a flow: {advancing:?}"
+    );
     let fixture = format!(
         "### Architecture\n\nOne loop advances a flow.\n\n{LIST_BEGIN}\n{}\n{LIST_END}\n",
         advancing
@@ -453,7 +540,9 @@ fn flow_loop_claim_missing_a_file_is_refused() {
         "a list without feature_flow.rs was not refused: {problems:?}"
     );
     let retired = format!("{fixture}\nThe hand-rolled loop is retired.\n");
-    assert!(flow_loop_mismatches(&retired, &advancing).iter().any(|p| p.contains("retired")));
+    assert!(flow_loop_mismatches(&retired, &advancing)
+        .iter()
+        .any(|p| p.contains("retired")));
 }
 
 /// The comment stripper `flow_advancing_files` relies on: a commented-out call
@@ -468,14 +557,26 @@ fn assert_comment_stripper_keeps_code_and_drops_comments() {
 // -------------------------------------------------------------------- flowd
 
 /// Every way the flowd bullet of `contract` disagrees with what flowd has.
-fn flowd_bullet_mismatches(contract: &str, has_triggers: bool, has_context_ops: bool) -> Vec<String> {
+fn flowd_bullet_mismatches(
+    contract: &str,
+    has_triggers: bool,
+    has_context_ops: bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let lines: Vec<&str> = contract.lines().collect();
-    let Some(from) = lines.iter().position(|l| l.trim_start().starts_with("- **flowd**")) else {
+    let Some(from) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("- **flowd**"))
+    else {
         return vec!["the contract has no `- **flowd**` bullet".to_string()];
     };
     let bullet = std::iter::once(lines[from])
-        .chain(lines[from + 1..].iter().copied().take_while(|l| !l.trim_start().starts_with("- ")))
+        .chain(
+            lines[from + 1..]
+                .iter()
+                .copied()
+                .take_while(|l| !l.trim_start().starts_with("- ")),
+        )
         .collect::<Vec<_>>()
         .join(" ")
         .split_whitespace()
@@ -483,7 +584,10 @@ fn flowd_bullet_mismatches(contract: &str, has_triggers: bool, has_context_ops: 
         .join(" ")
         .to_lowercase();
     if has_triggers && bullet.contains("no scheduling") {
-        problems.push("the flowd bullet says `no scheduling` while flowd runs a trigger scheduler".to_string());
+        problems.push(
+            "the flowd bullet says `no scheduling` while flowd runs a trigger scheduler"
+                .to_string(),
+        );
     }
     if has_triggers && !bullet.contains("ci trigger") {
         problems.push("the flowd bullet does not name CI triggers".to_string());
@@ -505,7 +609,11 @@ fn flowd_contract_states_triggers_and_context_operations() {
     let doc = read(&ctl.join("docs/technical/flowd.md"));
     let contract = section(&doc, "### Separation of concerns, as a contract");
     let problems = flowd_bullet_mismatches(contract, has_triggers, has_context_ops);
-    assert!(problems.is_empty(), "docs/technical/flowd.md flowd bullet:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "docs/technical/flowd.md flowd bullet:\n{}",
+        problems.join("\n")
+    );
 
     let stale = "### Separation of concerns, as a contract\n\n\
 - **flowd** owns operator policy and everything that must not exist inside\n  \
@@ -514,5 +622,8 @@ output scrubbing, gate-family execution, the gate audit log. Per-node.\n  \
 No plan model, no DAG, no scheduling.\n\
 - **forgectl** stays a stateless CLI over the plan model.\n";
     let refused = flowd_bullet_mismatches(stale, true, true);
-    assert!(refused.iter().any(|p| p.contains("no scheduling")), "the old flowd sentence was not refused: {refused:?}");
+    assert!(
+        refused.iter().any(|p| p.contains("no scheduling")),
+        "the old flowd sentence was not refused: {refused:?}"
+    );
 }
