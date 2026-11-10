@@ -4858,13 +4858,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "melt-example-agent-graph"
-version = "0.1.0"
-dependencies = [
- "melt-flow",
-]
-
-[[package]]
 name = "melt-example-web-reference"
 version = "0.1.0"
 dependencies = [
@@ -4897,14 +4890,22 @@ dependencies = [
 name = "melt-flow"
 version = "0.1.0"
 dependencies = [
- "fastenv",
- "melt-cred",
- "prost 0.13.5",
+ "anomaly",
+ "forge-flow",
+ "forge-flow-model",
+ "melt-core",
+ "melt-data",
+ "melt-http",
+ "melt-inference",
+ "melt-pg",
+ "melt-queue",
+ "melt-quic",
+ "melt-runtime",
+ "melt-test",
+ "melt-worker",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-stream",
- "tonic",
 ]
 
 [[package]]
@@ -7579,7 +7580,6 @@ dependencies = [
  "melt-cred",
  "melt-data",
  "melt-example-web-reference",
- "melt-flow",
  "melt-http",
  "melt-pg",
  "melt-queue",

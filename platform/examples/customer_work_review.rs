@@ -6,7 +6,6 @@
 //! run in `melt_runtime::runtime_review` and this example consumes that review through Melt.
 use melt_cred::binding::BindingIntent;
 use melt_cred::log_monitor::MonitorSource;
-use melt_flow::graph::{ActionIntent, GraphIntent};
 use melt_runtime::credential_start::CredentialMode;
 use melt_runtime::runtime_review::RuntimeReview;
 use std::convert::Infallible;
@@ -22,7 +21,8 @@ pub struct Inputs {
     pub runtime: RuntimeReview,
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
-    pub graph: GraphIntent,
+    /// The cancellation identity of the execution under review. It was the graph's before melt-flow's graph was removed.
+    pub cancellation_id: String,
     pub telemetry: TelemetryQueryIntent,
     pub catalog: CatalogIntent,
     pub engine: EnginePromotionIntent,
@@ -119,26 +119,12 @@ pub fn connect(inputs: Inputs) -> Review {
     if inputs.engine.rollback_engine != inputs.engine.current_engine {
         mismatched_bindings.push("engine promotion rollback target");
     }
-    for node in &inputs.graph.nodes {
-        if node
-            .needs
-            .iter()
-            .any(|id| !inputs.graph.nodes.iter().any(|n| &n.id == id))
-        {
-            mismatched_bindings.push("graph edge references missing node");
-        }
-        if let ActionIntent::Workload { deployment, .. } = &node.action {
-            if deployment != execution.scope.deployment_id.as_str() {
-                mismatched_bindings.push("graph workload/deployment scope");
-            }
-        }
-    }
     let connections = ConnectionDraft {
         request: admitted.scope.request,
         executor_operation: inputs.work.dispatch.operation_id.clone(),
         manifest_digest: admitted.manifest_digest.clone(),
         incarnation: incarnation.to_string(),
-        cancellation_id: inputs.graph.cancellation_id.clone(),
+        cancellation_id: inputs.cancellation_id.clone(),
     };
     // Plan: platform-hosting-ui-product-acceptance, platform-org-vm-acceptance,
     //       platform-runtime-vision-acceptance, platform-tasks-ci-acceptance
@@ -156,7 +142,7 @@ pub fn connect(inputs: Inputs) -> Review {
             Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op marks the request and its dispatch record canceled at once and asks the executor to stop once, best effort; no reconciler exists" },
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
             Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal records" },
-            Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "graph references are related, but effect ids, cycles, approvals and cancellation are not executed or verified" },
+            Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "no product flow is hosted for this execution (melt-flow is now the product worker host), and cancellation is not executed or verified" },
             Disconnected { owner_feature: "platform-ci-request-executor", reason: "installed protected flowd transport/receipt verification remains external; ctl implementation is never linked into this application" },
             Disconnected { owner_feature: "blueprint-tooling-to-bun-typescript", reason: "TypeScript parity port is an external process boundary; no interpreter or legacy CLI is invoked" },
             Disconnected { owner_feature: "fastenv-seam-services", reason: "review inputs do not create a running authenticated native service or passed profile" },

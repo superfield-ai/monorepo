@@ -1,0 +1,662 @@
+//! The product worker host against real components: a real `WorkerApiServer` over mutual-TLS QUIC, Postgres from
+//! `melt_runtime::testpg`, the real `melt-inference` client, and the model-service double (`melt_test::model`).
+//!
+//! - A two-step prompt flow ends `Done`, and the log the API server holds folds to the driver's final state.
+//! - A batch step parks the task after one submission. The woken task, on a new handler with a new client, adopts the
+//!   batch (one adopt span) and submits nothing. Defeat run: with adopt off the batch is submitted twice.
+//! - A flow with a run step is refused by step id before any model call or log append. Defeat run: with the check off
+//!   a prompt step reaches the model.
+//! - A model refusal ends the flow as refused, with one request for the step.
+//! - `flow.log.append` is idempotent on `(seq, event)`, refuses another event or another flow digest with 409, and
+//!   refuses a caller with no live claim with 409 `invalid_token`, storing nothing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anomaly::conventions::Resource;
+use anomaly::model::SpanRow;
+use forge_flow::parse_flow_yaml;
+use forge_flow_model::event_log::{decode_line, encode_line, fold, Entry, LogRecord};
+use forge_flow_model::reduce::Event;
+use melt_core::Redacted;
+use melt_data::init::{default_roles_for, run, InitPlan};
+use melt_flow::host::{FlowHandler, FlowSource};
+use melt_flow::log_store::{AppOps, OP_APPEND, OP_REPLAY};
+use melt_flow::prompt_port::{RequestBuilder, StepRequest};
+use melt_inference::{
+    ApiKey, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider, RetryPolicy,
+    StaticKey,
+};
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_queue::api::{WorkerApiHandler, WorkerApiServer, WorkerBinding};
+use melt_queue::{NewTask, Queue};
+use melt_quic::{Identity, Trust};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+use melt_test::model::{ModelDouble, Reply};
+use melt_worker::transport::{QuicWorkerApi, WorkerScope};
+use melt_worker::{Api, Handler, Outcome, Task};
+use serde_json::{json, Value};
+
+fn scratch(prefix: &str) -> PathBuf {
+    let parent = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("tmp")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = parent.join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn openssl(dir: &Path, args: &[&str]) {
+    let out = Command::new("openssl")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("openssl runs");
+    assert!(
+        out.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Pki {
+    dir: PathBuf,
+    ca: Vec<u8>,
+}
+
+impl Pki {
+    fn new(dir: &Path) -> Pki {
+        let dir = dir.join("pki");
+        std::fs::create_dir_all(&dir).unwrap();
+        openssl(
+            &dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=melt-flow-host-ca",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign",
+            ],
+        );
+        std::fs::write(
+            dir.join("ext.cnf"),
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        let ca = std::fs::read(dir.join("ca.pem")).unwrap();
+        Pki { dir, ca }
+    }
+
+    fn trust(&self) -> Trust {
+        Trust::from_ca_pem(&self.ca).unwrap()
+    }
+
+    fn issue(&self, name: &str) -> Identity {
+        let (key, csr, pem) = (
+            format!("{name}.key"),
+            format!("{name}.csr"),
+            format!("{name}.pem"),
+        );
+        openssl(
+            &self.dir,
+            &[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &key,
+                "-out",
+                &csr,
+                "-subj",
+                &format!("/CN={name}"),
+            ],
+        );
+        openssl(
+            &self.dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                &csr,
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                &pem,
+                "-days",
+                "2",
+                "-extfile",
+                "ext.cnf",
+            ],
+        );
+        Identity::from_pem(
+            &std::fs::read(self.dir.join(&pem)).unwrap(),
+            &std::fs::read(self.dir.join(&key)).unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+const TENANT: &str = "tenant_a";
+const AGENT: &str = "coder";
+const WORKER: &str = "worker-run";
+const JOB: &str = "flow";
+
+const RATES: Rates = Rates {
+    input_per_mtok: 3_000_000,
+    output_per_mtok: 15_000_000,
+    cache_read_per_mtok: 300_000,
+    cache_write_per_mtok: 3_750_000,
+};
+
+const TWO_PROMPTS: &str = "name: two
+steps:
+  - id: s1
+    prompt: first
+    default: s2
+  - id: s2
+    prompt: second
+";
+
+const BATCH_THEN_CALL: &str = "name: batch-then-call
+steps:
+  - id: b1
+    prompt: grade the document
+    default: s2
+  - id: s2
+    prompt: summarize the grade
+";
+
+const PROMPT_THEN_RUN: &str = "name: prompt-then-run
+steps:
+  - id: s1
+    prompt: first
+    default: build
+  - id: build
+    run: echo hi
+";
+
+const ONE_PROMPT: &str = "name: one
+steps:
+  - id: s1
+    prompt: only
+";
+
+fn binding(worker: &str) -> WorkerBinding {
+    WorkerBinding {
+        tenant: TENANT.into(),
+        agent_type: AGENT.into(),
+        worker_id: worker.into(),
+        incarnation: String::new(),
+    }
+}
+
+fn scope(worker: &str) -> WorkerScope {
+    WorkerScope {
+        tenant: TENANT.into(),
+        agent_type: AGENT.into(),
+        worker_id: worker.into(),
+        incarnation: String::new(),
+    }
+}
+
+fn admin(pg: &Scope) -> Connection {
+    Connection::connect(&opts(pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap()
+}
+
+struct Env {
+    pg: Scope,
+    dir: PathBuf,
+    queue: Queue,
+    server: WorkerApiServer,
+    api: Arc<QuicWorkerApi>,
+    rt: tokio::runtime::Runtime,
+    double: ModelDouble,
+    keys: std::cell::Cell<u32>,
+}
+
+impl Env {
+    fn new() -> Env {
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        let mut conn = admin(&pg);
+        melt_queue::apply(&mut conn).unwrap();
+        melt_flow::log_ops::apply(&mut conn, &pg.name("app_rw")).unwrap();
+        let app = || {
+            Pool::new(
+                opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+                4,
+            )
+        };
+        let handler = WorkerApiHandler::new(Arc::new(Queue::new(app())));
+        melt_flow::log_ops::register(&handler, app(), &[AGENT]).unwrap();
+        let dir = scratch("mf-host");
+        let pki = Pki::new(&dir);
+        let id = pki.issue(WORKER);
+        handler.enroll_worker(id.fingerprint(), binding(WORKER));
+        let server = WorkerApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &pki.issue("api-server"),
+            &pki.trust(),
+            Arc::clone(&handler),
+        )
+        .unwrap();
+        let api = Arc::new(
+            QuicWorkerApi::connect(
+                server.local_addr(),
+                "localhost",
+                &id,
+                &pki.trust(),
+                scope(WORKER),
+            )
+            .unwrap(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let double = rt.block_on(ModelDouble::start());
+        Env {
+            queue: Queue::new(app()),
+            pg,
+            dir,
+            server,
+            api,
+            rt,
+            double,
+            keys: std::cell::Cell::new(0),
+        }
+    }
+
+    /// A client at the double, and the spans it emits.
+    fn client(&self) -> (Arc<InferenceClient>, Arc<Mutex<Vec<SpanRow>>>) {
+        let spans: Arc<Mutex<Vec<SpanRow>>> = Arc::default();
+        let mut cfg = ClientConfig::new(
+            self.double.url(),
+            1_000_000_000,
+            RATES,
+            Resource::new("melt-flow-test", "0.1.0", "acme", "docs").with_deployment("dep-1"),
+        );
+        cfg.retry = RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(10),
+        };
+        let sink = Arc::clone(&spans);
+        cfg.on_span = Some(Arc::new(move |row| sink.lock().unwrap().push(row)));
+        let http = melt_http::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build();
+        let client = InferenceClient::new(
+            http,
+            ReferenceProvider::new(),
+            StaticKey(ApiKey::new("sk-test-key")),
+            cfg,
+        );
+        (Arc::new(client), spans)
+    }
+
+    /// The handler a product registers: `yaml` is the approved flow, and steps whose id starts with `b` are batches.
+    fn handler(&self, client: Arc<InferenceClient>, yaml: &'static str) -> FlowHandler {
+        let flow: Arc<FlowSource> =
+            Arc::new(move |_| parse_flow_yaml(yaml).map_err(|e| e.to_string()));
+        let build: Arc<RequestBuilder> = Arc::new(|step, prompt| {
+            let request = InferenceRequest::new("model-a", prompt, 64);
+            Ok(if step.id.starts_with('b') {
+                StepRequest::Batch(request)
+            } else {
+                StepRequest::Call(request)
+            })
+        });
+        FlowHandler::new(
+            Arc::clone(&self.api) as Arc<dyn AppOps>,
+            client,
+            flow,
+            build,
+        )
+        .with_wake_after(Duration::from_secs(1))
+    }
+
+    /// Enqueue one flow task and claim it as the worker.
+    fn claimed(&self) -> Task {
+        let n = self.keys.get() + 1;
+        self.keys.set(n);
+        self.queue
+            .enqueue(&NewTask::new(
+                AGENT,
+                JOB,
+                &json!({ "doc": "d1" }),
+                &format!("flow-{n}"),
+            ))
+            .unwrap();
+        self.claim().expect("the task is claimable")
+    }
+
+    fn claim(&self) -> Option<Task> {
+        for _ in 0..100 {
+            if let Some(task) = self.api.claim(AGENT, WORKER, 60).unwrap() {
+                return Some(task);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn rows(&self, task: &Task) -> i64 {
+        admin(&self.pg)
+            .query(
+                "select count(*)::text from flow_events where execution_id = $1",
+                &[Some(&task.id)],
+            )
+            .unwrap()
+            .rows[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn posts(&self, path: &str) -> usize {
+        self.double
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == path)
+            .count()
+    }
+
+    /// The log the API server holds for `task`, decoded.
+    fn replayed(&self, task: &Task) -> Vec<LogRecord> {
+        let (status, body) = self.api.app_op(OP_REPLAY, task, json!({})).unwrap();
+        assert_eq!(status, 200, "{body}");
+        body["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| decode_line(l.as_str().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// Let a parked batch end at the double.
+    fn end_batches(&self) {
+        self.double.with(|s| {
+            s.polls_before_end = 0;
+            for b in s.batches.values_mut() {
+                b.polls_left = 0;
+            }
+        });
+    }
+
+    /// Park the claimed task the way the worker does, and claim it again.
+    fn wake(&self, task: &Task) -> Task {
+        self.api.park(&task.id, &task.token, 0).unwrap();
+        let woken = self.claim().expect("a parked task wakes");
+        assert_eq!(woken.id, task.id);
+        woken
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.server.shutdown();
+        self.double.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = &self.rt;
+    }
+}
+
+fn batch_adopt_spans(spans: &Arc<Mutex<Vec<SpanRow>>>) -> usize {
+    spans
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.name == "melt.inference.batch.adopt")
+        .count()
+}
+
+fn stopped(text: &str, stop_reason: &str) -> Value {
+    json!({
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "model": "model-a",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": {"input_tokens": 7, "output_tokens": 3}
+    })
+}
+
+#[test]
+fn single_calls_finish_and_log_folds_to_state() {
+    let env = Env::new();
+    let (client, _) = env.client();
+    let handler = env.handler(client, TWO_PROMPTS);
+    let task = env.claimed();
+    let outcome = handler.handle(&task);
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(env.posts("/v1/messages"), 2, "one call per step");
+    let state = handler.last_state().expect("the run reached a conclusion");
+    assert!(state.closed);
+    let log = env.replayed(&task);
+    assert!(!log.is_empty());
+    let flow = parse_flow_yaml(TWO_PROMPTS).unwrap();
+    assert_eq!(fold(&flow, &log), state);
+}
+
+#[test]
+fn batch_step_parks_the_task() {
+    let env = Env::new();
+    env.double.with(|s| s.polls_before_end = 1000);
+    let (client, _) = env.client();
+    let handler = env.handler(client, BATCH_THEN_CALL);
+    let task = env.claimed();
+    let outcome = handler.handle(&task);
+    assert_eq!(
+        outcome,
+        Outcome::Parked {
+            wake_after: Duration::from_secs(1)
+        }
+    );
+    assert_eq!(env.posts("/v1/messages/batches"), 1);
+    assert_eq!(env.posts("/v1/messages"), 0, "the next step waits");
+}
+
+/// Run the batch flow to its park, end the batch at the double, and run the woken task on a new handler with a new
+/// client. Returns the second outcome, the number of batch submissions and the number of adopt spans.
+fn park_then_wake(defeat_adopt: bool) -> (Outcome, usize, usize) {
+    let env = Env::new();
+    env.double.with(|s| s.polls_before_end = 1000);
+    let (first_client, _) = env.client();
+    let first = env.handler(first_client, BATCH_THEN_CALL);
+    let task = env.claimed();
+    assert!(matches!(first.handle(&task), Outcome::Parked { .. }));
+    env.end_batches();
+    let woken = env.wake(&task);
+    let (second_client, spans) = env.client();
+    let mut second = env.handler(second_client, BATCH_THEN_CALL);
+    if defeat_adopt {
+        second = second.defeat_adopt_for_test();
+    }
+    let outcome = second.handle(&woken);
+    (
+        outcome,
+        env.posts("/v1/messages/batches"),
+        batch_adopt_spans(&spans),
+    )
+}
+
+#[test]
+fn replay_adopts_the_batch_and_submits_nothing() {
+    let (outcome, submissions, adopts) = park_then_wake(false);
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(submissions, 1, "the double counts one batch submission");
+    assert_eq!(adopts, 1, "one melt.inference.batch.adopt span");
+}
+
+#[test]
+fn defeat_run_without_adopt_the_batch_is_submitted_twice() {
+    // With the adopt path off the replay test's assertions fail: it expects one submission and one adopt span.
+    let (_, submissions, adopts) = park_then_wake(true);
+    assert_eq!(submissions, 2, "the reissue paid for the batch again");
+    assert_eq!(adopts, 0);
+}
+
+#[test]
+fn run_step_is_refused_by_name_before_any_step() {
+    let env = Env::new();
+    let (client, _) = env.client();
+    let handler = env.handler(client, PROMPT_THEN_RUN);
+    let task = env.claimed();
+    match handler.handle(&task) {
+        Outcome::Terminal(text) => {
+            assert!(text.contains("build"), "names the step: {text}");
+            assert!(text.contains("run"), "names the kind: {text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.double.count(), 0, "the model saw nothing");
+    assert_eq!(env.rows(&task), 0, "nothing was logged");
+}
+
+#[test]
+fn defeat_run_without_the_check_a_prompt_step_starts() {
+    let env = Env::new();
+    let (client, _) = env.client();
+    let handler = env
+        .handler(client, PROMPT_THEN_RUN)
+        .defeat_run_check_for_test();
+    let task = env.claimed();
+    let _ = handler.handle(&task);
+    // With the check off the run_step test's zero-request assertion fails: the first prompt step reached the model.
+    assert_eq!(env.double.count(), 1);
+    assert!(env.rows(&task) > 0);
+}
+
+#[test]
+fn model_refusal_is_a_conclusion_and_is_not_retried() {
+    let env = Env::new();
+    env.double.push(Reply::json(
+        200,
+        stopped("I can't help with that.", "refusal"),
+    ));
+    let (client, _) = env.client();
+    let handler = env.handler(client, ONE_PROMPT);
+    let task = env.claimed();
+    match handler.handle(&task) {
+        Outcome::Terminal(text) => assert!(text.contains("refused"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.posts("/v1/messages"), 1, "one request for the step");
+}
+
+fn event(seq: u64, exec: &str) -> String {
+    encode_line(&LogRecord {
+        seq,
+        entry: Entry::Event(Event::Started {
+            exec_id: exec.into(),
+            budget: None,
+            strategies: Default::default(),
+            now: 1,
+        }),
+    })
+}
+
+#[test]
+fn append_is_idempotent_and_bound_to_the_flow_digest() {
+    let env = Env::new();
+    let task = env.claimed();
+    let call = |digest: &str, lines: Vec<String>| {
+        env.api
+            .app_op(
+                OP_APPEND,
+                &task,
+                json!({ "flow_digest": digest, "records": lines }),
+            )
+            .unwrap()
+    };
+    let (status, body) = call("d1", vec![event(0, "x")]);
+    assert_eq!((status, body["stored"].as_u64()), (200, Some(1)), "{body}");
+    let (status, body) = call("d1", vec![event(0, "x")]);
+    assert_eq!((status, body["stored"].as_u64()), (200, Some(0)), "{body}");
+    assert_eq!(env.rows(&task), 1, "a repeated seq stores one row");
+    let (status, body) = call("d1", vec![event(0, "another")]);
+    assert_eq!((status, body["error"].as_str()), (409, Some("seq_conflict")));
+    let (status, body) = call("d2", vec![event(1, "x")]);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("flow_digest_mismatch"))
+    );
+    let (status, body) = call("d1", vec![event(5, "x")]);
+    assert_eq!((status, body["error"].as_str()), (409, Some("seq_gap")));
+    assert_eq!(env.rows(&task), 1, "no refusal stored a row");
+}
+
+#[test]
+fn append_needs_a_live_claim() {
+    let env = Env::new();
+    let task = env.claimed();
+    let stale = Task {
+        token: "not-the-claim".into(),
+        ..task.clone()
+    };
+    let (status, body) = env
+        .api
+        .app_op(
+            OP_APPEND,
+            &stale,
+            json!({ "flow_digest": "d1", "records": [event(0, "x")] }),
+        )
+        .unwrap();
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("invalid_token")),
+        "{body}"
+    );
+    assert_eq!(env.rows(&task), 0, "nothing was stored");
+}
