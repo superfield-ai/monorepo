@@ -79,6 +79,30 @@ enum FlowCommands {
         #[arg(long = "debug-no-sandbox", hide = true)]
         no_sandbox: bool,
     },
+    /// Run one flow file against an event log, with no registered flow and no
+    /// plan store write. Running it again with the same --log resumes.
+    Run {
+        /// The flow file
+        file: PathBuf,
+        /// Run the file once and exit with its conclusion (the only mode)
+        #[arg(long, required = true)]
+        once: bool,
+        /// The event log: created if absent, replayed if present
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        vendor: String,
+        /// Seconds before a vendor invocation is killed (0 waits forever)
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+        /// Print each prompt in full
+        #[arg(long)]
+        verbose: bool,
+        /// Debugging only: let a `run:` step with no `container:` run on the
+        /// host. Hidden from --help. Without it such a step is refused.
+        #[arg(long = "debug-no-sandbox", hide = true)]
+        no_sandbox: bool,
+    },
     /// Record a human verdict on whether a flow execution succeeded
     Feedback {
         /// Execution id
