@@ -962,10 +962,13 @@ fn developer_mutable_workspace_runs_are_labeled_non_gating() {
     let dev_workspace = root.join("runs").join("dev-workspace");
     std::fs::create_dir_all(&dev_workspace).unwrap();
     std::fs::write(dev_workspace.join("WIP.txt"), "wip").unwrap();
+    // The steps are the pinned gate file's even for a developer run, so the
+    // registered repository must have a trunk to read it from.
+    let (repo, _initial) = init_repo(&root, "ctl");
     let mut projects = HashMap::new();
     projects.insert(
         "ctl".to_string(),
-        project("ctl", "/never-used-repo", vec![manifest_step("a", "true")]),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]),
     );
     let h = harness(projects, root.join("repos"), root.join("runs"));
 
