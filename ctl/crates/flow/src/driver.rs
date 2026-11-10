@@ -11,8 +11,12 @@
 //! * `Refused` ends the run and is never retried.
 //! * `Aborted` ends the run with an error that names the step and records
 //!   nothing for it.
-//! * `Pending` ends the run with an error that names the step. Waiting on a
-//!   handle is a later design step.
+//! * `Pending` is logged as `StepPending`. The driver then runs whatever else is
+//!   in flight, and returns [`Ended::Waiting`] when every command left is
+//!   pending. On a later call it replays the log, issues a pending command
+//!   again under its original key with the recorded handle, and the port
+//!   adopts the work. A pending step whose budget is spent halts before its
+//!   port is called.
 //! * A `WaitUntil` timer is not set here. The driver never fires a timer event.
 //!
 //! The order is effect first, append second. A crash between the two leaves a
@@ -23,7 +27,7 @@ use crate::ports::{LogStore, PortCall, PortReply, PromptPort, RunPort};
 use forge_flow_model::bindings;
 use forge_flow_model::event_log::{fold, record, LogRecord};
 use forge_flow_model::reduce::{AttemptKey, Event, ExecState, Verdict};
-use forge_flow_model::spend::{Budget, Spend};
+use forge_flow_model::spend::{check_budget, Budget, Spend};
 use forge_flow_model::strategy::Strategy;
 use forge_flow_model::types::{Flow, HaltReason, StepConclusion, StepKind};
 use std::collections::BTreeMap;
@@ -49,6 +53,16 @@ pub enum Ended {
     Halted(HaltReason),
     /// The host's step limit was reached. The flow is not over.
     StepLimit { max: u32 },
+    /// Every command left in flight is pending on outside work. The flow is
+    /// not over. The host calls the driver again when it chooses to.
+    Waiting { pending: Vec<PendingWork> },
+}
+
+/// Outside work a port started and has not finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWork {
+    pub step: String,
+    pub handle: String,
 }
 
 #[derive(Debug, Clone)]
@@ -60,13 +74,6 @@ pub struct RunReport {
 /// A run that could not end in a conclusion.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriverError {
-    /// A port answered `Pending` for `step`. The log holds no finished event
-    /// for it, so a later driver issues it again under the same key.
-    Pending {
-        step: String,
-        handle: String,
-        wake_after: Option<u64>,
-    },
     /// The log could not be read or appended.
     Log(String),
     /// Nothing is in flight and the flow is not over.
@@ -79,10 +86,6 @@ pub enum DriverError {
 impl std::fmt::Display for DriverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DriverError::Pending { step, handle, .. } => write!(
-                f,
-                "step {step} is pending on handle {handle}, and this driver does not wait"
-            ),
             DriverError::Log(why) => write!(f, "event log: {why}"),
             DriverError::Stalled(why) => write!(f, "flow stalled: {why}"),
             DriverError::Aborted { step, reason } => write!(f, "step {step} aborted: {reason}"),
@@ -103,6 +106,9 @@ pub struct Driver<'a> {
     state: ExecState,
     /// Commands performed by this driver. A replayed step is not counted.
     performed: u32,
+    /// Commands whose port answered `Pending` during this driver's life. They
+    /// are not called again until a later driver replays the log.
+    waiting: Vec<AttemptKey>,
 }
 
 /// The command the driver would perform next.
@@ -130,6 +136,7 @@ impl<'a> Driver<'a> {
             records: Vec::new(),
             state: ExecState::new(),
             performed: 0,
+            waiting: Vec::new(),
         }
     }
 
@@ -193,10 +200,32 @@ impl<'a> Driver<'a> {
                 now: now_secs(),
             })?;
         }
+        self.halt_pending_over_budget();
         self.log
             .observe(&mut self.state)
             .map_err(DriverError::Log)?;
         Ok(ended_of(&self.state))
+    }
+
+    /// A resume with spent budget halts before it calls a port for a pending
+    /// step. The halt is derived from the replayed spend each time, like the
+    /// halt a seeded row gets, so it needs no record of its own.
+    fn halt_pending_over_budget(&mut self) {
+        if self.state.halted.is_some() || self.state.pending.is_empty() {
+            return;
+        }
+        if check_budget(self.state.budget.as_ref(), &self.state.spend).is_err() {
+            self.state.halted = Some(HaltReason::BudgetExhausted);
+        }
+    }
+
+    /// The command in flight that this driver would call a port for next. A
+    /// command that answered pending in this driver's life is skipped.
+    fn next_key(&self) -> Option<&AttemptKey> {
+        self.state
+            .in_flight
+            .iter()
+            .find(|k| !self.waiting.contains(k))
     }
 
     /// The command in flight, if the run is not over.
@@ -204,7 +233,7 @@ impl<'a> Driver<'a> {
         if ended_of(&self.state).is_some() {
             return None;
         }
-        let key = self.state.in_flight.first()?.clone();
+        let key = self.next_key()?.clone();
         let kind = self.flow.steps.iter().find(|s| s.id == key.step_id)?.kind();
         Some(Current { key, kind })
     }
@@ -220,22 +249,38 @@ impl<'a> Driver<'a> {
                 return Ok(Some(Ended::StepLimit { max }));
             }
         }
-        let Some(key) = self.state.in_flight.first().cloned() else {
-            return Err(DriverError::Stalled(
-                "no step is in flight and the flow is not over".to_string(),
-            ));
+        let Some(key) = self.next_key().cloned() else {
+            if self.state.in_flight.is_empty() {
+                return Err(DriverError::Stalled(
+                    "no step is in flight and the flow is not over".to_string(),
+                ));
+            }
+            return Ok(Some(self.waiting_report()));
         };
         let reply = self.perform(&key);
         let (verdict, text, spend, node) = match reply {
             PortReply::Finished { reply, spend, node } => (Verdict::Finished, reply, spend, node),
             PortReply::Failed { reason } => (Verdict::Failed, reason, Spend::default(), None),
             PortReply::Refused { reason } => (Verdict::Refused, reason, Spend::default(), None),
-            PortReply::Pending { handle, wake_after } => {
-                return Err(DriverError::Pending {
-                    step: key.step_id,
-                    handle,
-                    wake_after,
-                })
+            PortReply::Pending { handle } => {
+                self.performed += 1;
+                // Append before anything else. A handle already on the log is
+                // not appended again.
+                if self.state.handle_of(&key) != Some(handle.as_str()) {
+                    self.append(Event::StepPending {
+                        key: key.clone(),
+                        handle,
+                    })?;
+                    self.log
+                        .observe(&mut self.state)
+                        .map_err(DriverError::Log)?;
+                }
+                self.waiting.push(key);
+                return Ok(if self.next_key().is_none() {
+                    Some(self.waiting_report())
+                } else {
+                    None
+                });
             }
             PortReply::Aborted { reason } => {
                 return Err(DriverError::Aborted {
@@ -268,6 +313,20 @@ impl<'a> Driver<'a> {
         Ok(ended_of(&self.state))
     }
 
+    fn waiting_report(&self) -> Ended {
+        Ended::Waiting {
+            pending: self
+                .state
+                .pending
+                .iter()
+                .map(|p| PendingWork {
+                    step: p.key.step_id.clone(),
+                    handle: p.handle.clone(),
+                })
+                .collect(),
+        }
+    }
+
     /// Whether the step just recorded was a prompt step: a deterministic `run`
     /// step is never judged.
     fn last_was_prompt(&self) -> bool {
@@ -291,6 +350,8 @@ impl<'a> Driver<'a> {
 
     fn perform(&mut self, key: &AttemptKey) -> PortReply {
         let state = &self.state;
+        // defeat-anchor: reissue-handle
+        let handle = state.handle_of(key);
         let Some(step) = self.flow.steps.iter().find(|s| s.id == key.step_id) else {
             return PortReply::Refused {
                 reason: format!("step {} is not in the flow", key.step_id),
@@ -313,6 +374,7 @@ impl<'a> Driver<'a> {
                 self.prompt.prompt(&PortCall {
                     key,
                     step,
+                    handle,
                     prompt: &prompt,
                 })
             }
@@ -320,6 +382,7 @@ impl<'a> Driver<'a> {
                 Some(port) => port.run(&PortCall {
                     key,
                     step,
+                    handle,
                     prompt: "",
                 }),
                 None => PortReply::Refused {

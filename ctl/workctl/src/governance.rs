@@ -463,7 +463,7 @@ fn prepare_item(
             }
         }
         match driver.step() {
-            Err(forge_flow::DriverError::Pending { .. }) => Ok(Prep::Ready),
+            Ok(Some(forge_flow::Ended::Waiting { .. })) => Ok(Prep::Ready),
             Err(e) => Err(drive::failure_of(e, failure)),
             Ok(_) => Ok(Prep::Over),
         }

@@ -235,6 +235,7 @@ of state, and the answer is allowed to differ per kind.**
    | `child_finished` | `key`; `outcome` |
    | `feedback` | `note` |
 | `judged` | `reason` (a judge outside the engine, the spin check, found the execution stuck: it halts with `JudgedStalled`) |
+| `step_pending` | `key`; `handle` (a port started outside work for the in-flight command and has no answer yet; the step stays in flight, and a reissue carries the handle) |
 
    | `command` | Other keys |
    |---|---|

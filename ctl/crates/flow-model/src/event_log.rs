@@ -57,6 +57,7 @@ const EVENT_NAMES: &[&str] = &[
     "child_finished",
     "feedback",
     "judged",
+    "step_pending",
 ];
 const COMMAND_NAMES: &[&str] = &[
     "run_step",
@@ -137,6 +138,27 @@ pub fn in_flight(state: &ExecState) -> Vec<Command> {
         .in_flight
         .iter()
         .map(|key| Command::RunStep { key: key.clone() })
+        .collect()
+}
+
+/// A command to issue again after a restart, with the handle its port recorded
+/// when it answered pending. `handle` is `None` for work whose port never
+/// answered, and the port then finds the work by the attempt key alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reissue {
+    pub command: Command,
+    pub handle: Option<String>,
+}
+
+/// [`in_flight`] with each command's recorded handle.
+pub fn reissue(state: &ExecState) -> Vec<Reissue> {
+    state
+        .in_flight
+        .iter()
+        .map(|key| Reissue {
+            command: Command::RunStep { key: key.clone() },
+            handle: state.handle_of(key).map(str::to_string),
+        })
         .collect()
 }
 
