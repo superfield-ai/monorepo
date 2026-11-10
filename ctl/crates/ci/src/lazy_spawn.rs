@@ -145,6 +145,11 @@ pub struct SpawnInputs {
     pub config_path: Result<PathBuf, String>,
     /// How long to poll the fresh daemon's socket.
     pub poll_timeout: Duration,
+    /// Defeat-run switch, never set outside a test: skip the pre-exec step
+    /// that keeps the caller's descriptors out of the daemon. The tests prove
+    /// they fail with it set.
+    #[doc(hidden)]
+    pub inherit_fds_defeat_run: bool,
 }
 
 impl SpawnInputs {
@@ -173,6 +178,7 @@ impl SpawnInputs {
                 lookup("HOME").as_deref(),
             ),
             poll_timeout: spawn_poll_timeout(text("FLOWD_SPAWN_TIMEOUT_SECS").as_deref()),
+            inherit_fds_defeat_run: false,
         }
     }
 }
@@ -232,10 +238,11 @@ pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> 
         return SpawnOutcome::PolicyRefused(why);
     }
     let log = spawn_log_path(socket_path);
-    let mut child = match spawn_flowd_detached(binary, config_path, &log) {
-        Ok(child) => child,
-        Err(e) => return SpawnOutcome::SpawnFailed(e),
-    };
+    let mut child =
+        match spawn_flowd_detached(binary, config_path, &log, inputs.inherit_fds_defeat_run) {
+            Ok(child) => child,
+            Err(e) => return SpawnOutcome::SpawnFailed(e),
+        };
     match poll_until_reachable(socket_path, inputs.poll_timeout, &mut child) {
         Poll::Reachable => SpawnOutcome::Spawned,
         Poll::Exited(status) => SpawnOutcome::Exited {
@@ -441,7 +448,8 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Spawn `binary --config config_path` detached: stdin from `/dev/null`,
-/// stdout and stderr appended to `log`, and in its own process group so it
+/// stdout and stderr appended to `log`, no other inherited descriptor, and in
+/// its own session (and so its own process group) so it
 /// outlives the caller's own lifetime and is not signalled by whatever the
 /// caller's controlling terminal/job sends to the caller's process group
 /// (e.g. a Ctrl-C during the CLI command that triggered the spawn must not
@@ -456,6 +464,7 @@ fn spawn_flowd_detached(
     binary: &Path,
     config_path: &Path,
     log: &Path,
+    inherit_fds_defeat_run: bool,
 ) -> Result<std::process::Child, String> {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
@@ -484,13 +493,31 @@ fn spawn_flowd_detached(
         binary.display(),
         config_path.display()
     );
-    std::process::Command::new(binary)
+    let mut command = std::process::Command::new(binary);
+    command
         .arg("--config")
         .arg(config_path)
         .stdin(std::process::Stdio::null())
         .stdout(out)
-        .stderr(err)
-        .process_group(0)
+        .stderr(err);
+    // `flowd-tenant-isolation-and-merge-lock-leak`: a caller that holds a
+    // `flock(1)` lock passes its descriptor to every child. The daemon outlives
+    // the caller, so a descriptor it inherited would keep the caller's lock
+    // held. Everything above stderr is marked close-on-exec here (marking, not
+    // closing, so std's exec-error pipe still reports a failed exec), and
+    // `setsid` gives the daemon its own session and process group.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if !inherit_fds_defeat_run {
+                forge_core::inherited_fds::mark_inherited_fds_cloexec();
+            }
+            Ok(())
+        });
+    }
+    command
         .spawn()
         .map_err(|e| format!("{} could not be spawned ({e})", binary.display()))
 }
@@ -659,6 +686,7 @@ mod socket_match_tests {
             config_path: Ok(config),
             // Long: the exit must be noticed at once, not waited out.
             poll_timeout: std::time::Duration::from_secs(30),
+            inherit_fds_defeat_run: false,
         };
         let started = std::time::Instant::now();
         let outcome = ensure_flowd_reachable_with(&socket, &inputs);
@@ -737,6 +765,7 @@ mod socket_match_tests {
             endpoint: None,
             config_path: Ok(config.clone()),
             poll_timeout: std::time::Duration::from_millis(50),
+            inherit_fds_defeat_run: false,
         };
         let outcome = ensure_flowd_reachable_with(&dir.join("asked.sock"), &inputs);
         assert!(

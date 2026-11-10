@@ -1428,6 +1428,7 @@ mod private_home;
 mod private_home_tests;
 
 pub mod backend;
+pub mod bounded_lock;
 pub mod egress;
 pub mod egress_proxy;
 pub mod identity;

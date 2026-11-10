@@ -24,6 +24,12 @@ use crate::slots::Slot;
 /// its contents are empty, so it never parses as a reservation.
 const CAP_LOCK_FILE: &str = ".cpu-cap.lock";
 
+/// The longest a run waits for [`CAP_LOCK_FILE`]. The lock is held only while
+/// one cap is computed, so a wait this long means a stuck holder: the waiter
+/// refuses by name rather than stall behind another consumer's process
+/// (`flowd-tenant-isolation-and-merge-lock-leak`).
+pub const CAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The cap a run runs with, and the sandbox that carries it.
 #[derive(Debug)]
 pub struct Capped {
@@ -46,18 +52,37 @@ pub fn apply(
     floor_millicores: u64,
     sandbox: &SandboxConfig,
 ) -> Result<Capped, String> {
+    apply_waiting(slot, est, usable, floor_millicores, sandbox, CAP_LOCK_WAIT)
+}
+
+/// [`apply`] that waits at most `lock_wait` for the node-wide lock.
+pub fn apply_waiting(
+    slot: &mut Slot,
+    est: &JobEstimate,
+    usable: &UsableCapacity,
+    floor_millicores: u64,
+    sandbox: &SandboxConfig,
+    lock_wait: std::time::Duration,
+) -> Result<Capped, String> {
     let ceiling = ceiling_millicores(&sandbox.docker_args, usable.cores_millicores);
     let slot_dir = slot.path().parent().unwrap_or(slot.path()).to_path_buf();
     let millicores = {
         // Held until the reservation is written: a second run must read this
         // one's cap, not the estimate it started with.
-        let _lock = OpenOptions::new()
+        let lock_path = slot_dir.join(CAP_LOCK_FILE);
+        let lock = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(slot_dir.join(CAP_LOCK_FILE))
-            .and_then(|file| file.lock().map(|()| file))
+            .open(&lock_path)
             .map_err(|e| format!("cannot lock {}: {}", CAP_LOCK_FILE, e))?;
+        forge_sandbox::bounded_lock::lock_bounded(
+            &lock,
+            forge_sandbox::bounded_lock::LockMode::Exclusive,
+            lock_wait,
+            &lock_path,
+        )?;
+        let _lock = lock;
         let others = crate::capacity::running_reserved(&slot_dir, Some(slot.path()));
         let free = usable
             .cores_millicores
@@ -182,6 +207,47 @@ mod tests {
 
     fn est() -> JobEstimate {
         JobEstimate::pessimistic(&crate::capacity::Pessimistic::default())
+    }
+
+    /// A `.cpu-cap.lock` held by a stuck process makes a waiting run refuse by
+    /// name inside its bound, and take nothing.
+    #[test]
+    fn cpu_cap_lock_wait_is_bounded() {
+        let dir = scratch("bounded-lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(CAP_LOCK_FILE))
+            .unwrap();
+        holder.lock().unwrap();
+        let mut slot = take(&dir, 4);
+        let started = std::time::Instant::now();
+        let err = apply_waiting(
+            &mut slot,
+            &est(),
+            &usable(12_000),
+            1_000,
+            &sandbox(&["--cpus=4"]),
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{err}"
+        );
+        assert!(err.contains(".cpu-cap.lock"), "{err}");
+        assert!(err.contains("not released within"), "{err}");
+        drop(holder);
+        apply_waiting(
+            &mut slot,
+            &est(),
+            &usable(12_000),
+            1_000,
+            &sandbox(&["--cpus=4"]),
+            std::time::Duration::from_millis(200),
+        )
+        .expect("a released lock is taken at once");
     }
 
     #[test]

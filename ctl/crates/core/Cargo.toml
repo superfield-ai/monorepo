@@ -21,6 +21,9 @@ forge-flow-model = { path = "../../../crates/flow-model" }
 # (`executor-trust-receipts`); the same ring flowd already signs with.
 ring = "0.17"
 
+# `inherited_fds` (`flowd-tenant-isolation-and-merge-lock-leak`): close_range and fcntl.
+libc = "0.2"
+
 [dev-dependencies]
 forge-test-skip = { path = "../test-skip" }
 tempfile = "3"

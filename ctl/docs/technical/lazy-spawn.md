@@ -155,6 +155,22 @@ The client that triggered both spawns does not care which one won — it
 polls the socket path itself, not a PID, and connects to whichever process
 is actually answering.
 
+## 4a. No inherited descriptors, and tenant isolation (`flowd-tenant-isolation-and-merge-lock-leak`)
+
+One flowd serves several consumer repositories. One consumer must never hold or block another consumer's work.
+
+The leak this closes: a consumer ran `flock -w 900 <repo>/.git/superfield-merge.lock forgectl merge-feature`. `forgectl` lazily spawned flowd, and flowd inherited the lock as fd 3. `forgectl` exited, but an advisory lock lives as long as any descriptor on its open file description, so flowd kept the lock and every later merge in that repo timed out until flowd exited.
+
+The rules:
+
+- **The spawn passes only stdio.** `spawn_flowd_detached` runs a `pre_exec` hook that calls `setsid` (the daemon gets its own session and process group) and marks every descriptor above 2 close-on-exec (`close_range` with `CLOSE_RANGE_CLOEXEC`, a per-descriptor `fcntl` loop on older kernels). It marks rather than closes, so std's exec-error pipe still reports a failed exec. `crates/ci/tests/lazy_spawn.rs` holds the proof: `spawned_flowd_holds_no_inherited_fd` lists `/proc/<pid>/fd` and takes the lock with `LOCK_NB` once its holder exits. `defeat_run_without_the_fd_close_the_daemon_keeps_the_lock` switches the hook's close off (`SpawnInputs::inherit_fds_defeat_run`) and shows the same arrangement leaking.
+- **flowd closes what it was handed.** `main` calls `forge_core::inherited_fds::close_inherited_fds` before it opens anything, so a flowd started by something other than the lazy spawn holds no descriptor it did not open (`crates/flowd/tests/lazy_spawn.rs`, `startup_closes_inherited_fds`).
+- **A project's build share is bounded.** `MAX_BUILDS_PER_PROJECT` of the `MAX_CONCURRENT_BUILDS` slots is all one project may hold, so `begin_execution` for another project is not refused as `resource_exhausted` because of the first (`crates/flowd/tests/tenant_isolation.rs`, `one_project_cannot_take_every_build_slot`). A project past its share is refused by name.
+- **A node-wide lock wait ends.** The cpu-cap lock (`.cpu-cap.lock`, `forge_ci::cpu_cap`) and the image prune gate (`.prune.lock`, `forge_sandbox::images`) are taken with `forge_sandbox::bounded_lock::lock_bounded`: a lock still held past its bound refuses the waiter by naming the lock and the wait, never blocks forever.
+- **The two-repo proof.** `second_repo_merges_while_first_holds_its_lock` runs two scratch repos against one real flowd, with repo A holding its merge lock and a leaked copy open during the spawn. Repo B's gate and `run_step` finish within 5 s.
+
+Not covered: a per-project share of the CI slot directory (`slots.rs`) is not enforced yet, and the consumer-side `flock` call without `-o` is outside this repository.
+
 ## 5. What does not change
 
 - The wire protocol (`daemon.md` §4), the run-step sequence (§6), the gate

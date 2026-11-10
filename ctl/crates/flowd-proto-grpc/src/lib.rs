@@ -242,8 +242,79 @@ pub struct ServerSession {
 ///   `with_control_plane_budgets` overrides)
 /// - Watchers: 100 slots (bounded stream watchers)
 pub const MAX_CONCURRENT_BUILDS: usize = 10;
+/// The most of [`MAX_CONCURRENT_BUILDS`] one project may hold at once. One
+/// flowd serves several consumer repositories, so no single project may take
+/// every build slot: the rest stay free for the others
+/// (`flowd-tenant-isolation-and-merge-lock-leak`).
+pub const MAX_BUILDS_PER_PROJECT: usize = 7;
 pub const MAX_CONCURRENT_CONTROL: usize = 50;
 pub const MAX_CONCURRENT_WATCHERS: usize = 100;
+
+/// Build slots held per project, so one consumer cannot take all of
+/// [`MAX_CONCURRENT_BUILDS`].
+#[derive(Debug)]
+pub struct ProjectBuildShares {
+    share: usize,
+    held: std::sync::Mutex<HashMap<String, usize>>,
+}
+
+/// One project build slot. Dropping it returns the slot to the project's share.
+#[derive(Debug)]
+pub struct ProjectBuildPermit {
+    shares: Arc<ProjectBuildShares>,
+    project: String,
+}
+
+impl ProjectBuildShares {
+    pub fn new(share: usize) -> Arc<Self> {
+        Arc::new(ProjectBuildShares {
+            share,
+            held: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Take one slot of `project`'s share, or refuse by name when the project
+    /// already holds its whole share.
+    pub fn try_acquire(self: &Arc<Self>, project: &str) -> Result<ProjectBuildPermit, Status> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let count = held.entry(project.to_string()).or_insert(0);
+        if *count >= self.share {
+            return Err(Status::resource_exhausted(format!(
+                "per-project build share exhausted: project {project} already holds {} of \
+                 the {MAX_CONCURRENT_BUILDS} build slots",
+                self.share
+            )));
+        }
+        *count += 1;
+        Ok(ProjectBuildPermit {
+            shares: Arc::clone(self),
+            project: project.to_string(),
+        })
+    }
+
+    /// Slots `project` holds now.
+    pub fn held_by(&self, project: &str) -> usize {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(project).copied().unwrap_or(0)
+    }
+
+    /// The most slots one project may hold.
+    pub fn share(&self) -> usize {
+        self.share
+    }
+}
+
+impl Drop for ProjectBuildPermit {
+    fn drop(&mut self) {
+        let mut held = self.shares.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = held.get_mut(&self.project) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.project);
+            }
+        }
+    }
+}
 
 /// Open `WatchOperation` streams per session, decremented by
 /// [`WatcherGuard`] when a stream task ends.
@@ -281,6 +352,8 @@ pub struct FlowdService {
     /// build pool cannot starve reads/cancels and vice versa
     /// (`docs/technical/control-plane-budgets.md`).
     build_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Each project's share of the build slots.
+    project_builds: Arc<ProjectBuildShares>,
     /// `control_plane.max_concurrent_control` permits, its own counter.
     control_semaphore: Arc<tokio::sync::Semaphore>,
     watcher_semaphore: Arc<tokio::sync::Semaphore>,
@@ -310,6 +383,7 @@ impl FlowdService {
             execution: None,
             gate_backend: None,
             build_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS)),
+            project_builds: ProjectBuildShares::new(MAX_BUILDS_PER_PROJECT),
             control_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 budgets.max_concurrent_control as usize,
             )),
@@ -493,6 +567,10 @@ impl FlowdService {
 
     pub fn build_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.build_semaphore
+    }
+
+    pub fn project_builds(&self) -> &Arc<ProjectBuildShares> {
+        &self.project_builds
     }
 
     pub fn control_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
@@ -1176,6 +1254,9 @@ impl Flowd for FlowdService {
             .spec
             .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
             .into();
+        // A project's own share of the build slots: one consumer never takes
+        // every slot (`flowd-tenant-isolation-and-merge-lock-leak`).
+        let _project_permit = self.project_builds.try_acquire(&spec.project_id)?;
         let idempotency_key = inner.idempotency_key;
         let backend = self.execution_backend_required()?.clone();
 
