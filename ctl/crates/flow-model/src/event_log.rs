@@ -143,15 +143,14 @@ pub fn in_flight(state: &ExecState) -> Vec<Command> {
 /// command it issued. Returns the new state.
 pub fn record(flow: &Flow, state: ExecState, log: &mut Vec<LogRecord>, event: Event) -> ExecState {
     let (state, commands) = reduce(flow, state, event.clone());
-    let mut seq = log.len() as u64;
+    let first = log.len() as u64;
     log.push(LogRecord {
-        seq,
+        seq: first,
         entry: Entry::Event(event),
     });
-    for command in commands {
-        seq += 1;
+    for (offset, command) in commands.into_iter().enumerate() {
         log.push(LogRecord {
-            seq,
+            seq: first + 1 + offset as u64,
             entry: Entry::Command(command),
         });
     }
