@@ -647,6 +647,31 @@ fn sweep_dead_scratch_dirs_72c11e19() {
 
 #[cfg(test)]
 mod tests {
+    // These tests exercise the host primitive on purpose. A run step with no
+    // container is refused unless the caller holds the unconfined permit
+    // (`ctl-refuse-unconfined-run-step`), so the two helpers below, which shadow
+    // the public ones of the same name, hold it. `exec_tests.rs` tests the
+    // refusal itself.
+    fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
+        run_ci_script_in(command, None, sandbox)
+    }
+
+    fn run_ci_script_in(command: &str, dir: Option<&str>, sandbox: Option<&SandboxConfig>) -> CiResult {
+        run_ci_script_in_with_grants_env(
+            command,
+            dir,
+            sandbox,
+            &[],
+            Path::new(""),
+            Some(&exec::RunLedgerContext {
+                allow_unconfined: true,
+                ..exec::RunLedgerContext::default()
+            }),
+            &[],
+            None,
+            &[],
+        )
+    }
 
     /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
     /// no report, is a lost outcome — not green, not a failure.
@@ -1334,7 +1359,18 @@ mod tests {
             );
 
             let step = exec::ci_command_step(command, &[], &[]);
-            let through_the_step = exec::RunExecutor.run_full(&step, None, None);
+            let through_the_step = exec::RunExecutor.run_full_env_with_grants(
+                &step,
+                None,
+                None,
+                &[],
+                Path::new(""),
+                None,
+                &exec::RunLedgerContext {
+                    allow_unconfined: true,
+                    ..exec::RunLedgerContext::default()
+                },
+            );
             assert_eq!(
                 through_run_ci.green, through_the_step.success,
                 "the desugared step and run_ci_script disagree about {:?}",
