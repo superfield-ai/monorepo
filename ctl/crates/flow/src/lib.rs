@@ -1,10 +1,13 @@
 pub mod conditions;
 pub mod convert;
 pub mod discovery;
+pub mod driver;
 pub mod executor;
+pub mod file_log;
 pub mod gate;
 pub mod jobs;
 pub mod parse;
+pub mod ports;
 #[cfg(test)]
 mod parse_binding_tests;
 pub mod scheduler;
@@ -17,6 +20,9 @@ pub use forge_flow_model::expr;
 pub use forge_flow_model::json_reply;
 pub(crate) use forge_flow_model::versioned;
 
+pub use driver::{Driver, DriverError, Ended, RunReport, Start};
+pub use file_log::FileLog;
+pub use ports::{LogStore, PortCall, PortReply, PromptPort, RunPort};
 pub use conditions::{check_condition, evaluate_condition};
 pub use executor::{run_to_completion, FlowRunError, StepContext, StepReply, StepRunner};
 pub use forge_flow_model::job_sched::{
