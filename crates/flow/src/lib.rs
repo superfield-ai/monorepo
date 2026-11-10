@@ -2,6 +2,7 @@ pub mod conditions;
 pub mod convert;
 pub mod discovery;
 pub mod driver;
+pub mod fan_out;
 pub mod file_log;
 pub mod gate;
 pub mod jobs;
@@ -22,7 +23,9 @@ pub use forge_flow_model::{event_log, reduce, spend};
 
 pub use conditions::{check_condition, evaluate_condition};
 pub use driver::{Current, Driver, DriverError, Ended, PendingWork, RunReport, Start};
+pub use fan_out::{run_commands, run_jobs, Enter, FanOutEnd, JobHost, MemLog, NoPrompt};
 pub use file_log::FileLog;
+pub use forge_flow_model::fan_out::replay as replay_jobs;
 pub use forge_flow_model::job_sched::{
     Admission, ArtifactBinding, JobConclusion, JobReport, JobRunState, JobScheduler, JobState,
     WorkflowResult,

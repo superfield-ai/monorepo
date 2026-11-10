@@ -25,7 +25,7 @@
 //!
 //! ## v1 is sequential and single-slot — deliberately, not as an oversight
 //!
-//! [`ci_exec_workflow`] runs every step in `request.steps` strictly in file
+//! [`run_ci_workflow`] runs every step in `request.steps` strictly in file
 //! order, stopping at the first failure (the same fail-fast contract a
 //! single step's own `run:` list already carries — see
 //! [`crate::exec::run_commands`]'s doc comment), inside **one** worktree
@@ -117,13 +117,13 @@ pub struct CiExecWorkflow<'a> {
 /// (`CiStep::run` is always a command), so the `StepExecutor::supports` /
 /// `refusal` guard `ci_exec` checks first is structurally unreachable here
 /// and is not repeated — see this module's own report for that tension.
-pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, String> {
+pub fn run_ci_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, String> {
     if request.steps.is_empty() {
         return Err("ci.workflow has no steps to run".to_string());
     }
 
     if let Some(client_config) = request.flowd_client_config {
-        return ci_exec_workflow_v2(request, client_config);
+        return run_ci_workflow_v2(request, client_config);
     }
 
     // Same reasoning and the same guard position as `ci_exec`: an unconfined
@@ -241,20 +241,117 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         };
     let mut log_note = log_note;
 
-    let executor = RunExecutor;
-    let mut overall_success = true;
-    let mut overall_exit_code: Option<i32> = None;
-    let mut overall_cost = RunCost::default();
-    let mut step_outcomes: Vec<serde_json::Value> = Vec::new();
-    let mut failed_step: Option<String> = None;
+    // The walk is the driver's: one chain of run steps over the port below, and
+    // the reducer decides each next step. The port runs one step in the
+    // workflow's worktree and keeps what the report needs.
+    let flow_steps = walk_steps(request.steps);
+    let mut port = WorkflowPort {
+        request,
+        worktree: &worktree,
+        sandbox: &sandbox,
+        image: &image,
+        log: log.as_ref(),
+        log_note: &mut log_note,
+        cost: RunCost::default(),
+        outcomes: Vec::new(),
+        failed_step: None,
+        exit_code: None,
+    };
+    let mut events = forge_flow::MemLog::default();
+    let walked =
+        forge_flow::run_commands(request.workflow, &flow_steps, true, &mut port, &mut events);
+    let WorkflowPort {
+        cost: overall_cost,
+        outcomes: step_outcomes,
+        failed_step,
+        exit_code: failed_exit_code,
+        ..
+    } = port;
+    if let Err(why) = walked {
+        let _ = remove_worktree(repo, &worktree);
+        drop(slot);
+        return Err(why.to_string());
+    }
+    let overall_success = failed_step.is_none();
+    let overall_exit_code = if overall_success {
+        Some(0)
+    } else {
+        failed_exit_code
+    };
 
-    for ci_step in request.steps {
-        let flow_step = ci_workflow_step(ci_step);
+    let ended_all = now_secs();
+    // Before the slot is given back, so the node never reports a free slot
+    // whose worktree is still on disk — same ordering as `ci_exec`.
+    let (cleaned_up, cleanup_note) = remove_worktree(repo, &worktree);
+    drop(slot);
+
+    Ok(CiExecResult::Ran(Box::new(CiExecReport {
+        conclusion: if overall_success {
+            StepConclusion::Success
+        } else {
+            StepConclusion::Failure
+        },
+        exit_code: overall_exit_code,
+        outcome: serde_json::json!({
+            "success": overall_success,
+            "steps": step_outcomes,
+            "failed_step": failed_step,
+        }),
+        log: log.as_ref().map(|l| l.path().to_path_buf()),
+        log_note,
+        slot: slot_index,
+        duration_secs: ended_all.saturating_sub(request.now),
+        cost: overall_cost,
+        cleaned_up,
+        cleanup_note,
+    })))
+}
+
+/// The workflow's steps as the chain the driver walks. Each id leads with the
+/// step's position, so two steps with one name stay two steps.
+fn walk_steps(steps: &[CiStep]) -> Vec<FlowStep> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(at, step)| {
+            let mut flow = ci_workflow_step(step);
+            flow.id = format!("{at}:{}", step.name);
+            flow
+        })
+        .collect()
+}
+
+/// A walk step's name as the workflow wrote it.
+fn walk_name(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(_, name)| name)
+}
+
+/// The run port of `ci.workflow` on a node with no v2 listener: one step in
+/// the workflow's worktree, through [`RunExecutor`], and the record the report
+/// and the run log need for it.
+struct WorkflowPort<'a, 'b> {
+    request: &'a CiExecWorkflow<'a>,
+    worktree: &'a Path,
+    sandbox: &'a SandboxConfig,
+    image: &'a str,
+    log: Option<&'a crate::log::RunLog>,
+    log_note: &'b mut Option<String>,
+    cost: RunCost,
+    outcomes: Vec<serde_json::Value>,
+    failed_step: Option<String>,
+    exit_code: Option<i32>,
+}
+
+impl forge_flow::RunPort for WorkflowPort<'_, '_> {
+    fn run(&mut self, call: &forge_flow::PortCall<'_>) -> forge_flow::PortReply {
+        let request = self.request;
+        let mut flow_step = call.step.clone();
+        flow_step.id = walk_name(&flow_step.id).to_string();
         let started = now_secs();
-        let output = executor.run_full_env_with_grants(
+        let output = RunExecutor.run_full_env_with_grants(
             &flow_step,
-            Some(&worktree),
-            Some(&sandbox),
+            Some(self.worktree),
+            Some(self.sandbox),
             &[],
             request.flowd_socket,
             Some(request.cache_root),
@@ -269,28 +366,24 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         );
         let ended = now_secs();
 
-        overall_cost.wall_time_ms = add_known(overall_cost.wall_time_ms, output.cost.wall_time_ms);
-        overall_cost.cpu_time_usec =
-            add_known(overall_cost.cpu_time_usec, output.cost.cpu_time_usec);
-        overall_cost.peak_memory_bytes = max_known(
-            overall_cost.peak_memory_bytes,
-            output.cost.peak_memory_bytes,
-        );
-        overall_cost.worktree_disk_bytes = add_known(
-            overall_cost.worktree_disk_bytes,
-            output.cost.worktree_disk_bytes,
-        );
-        overall_cost.container_disk_bytes = add_known(
-            overall_cost.container_disk_bytes,
+        let overall = &mut self.cost;
+        overall.wall_time_ms = add_known(overall.wall_time_ms, output.cost.wall_time_ms);
+        overall.cpu_time_usec = add_known(overall.cpu_time_usec, output.cost.cpu_time_usec);
+        overall.peak_memory_bytes =
+            max_known(overall.peak_memory_bytes, output.cost.peak_memory_bytes);
+        overall.worktree_disk_bytes =
+            add_known(overall.worktree_disk_bytes, output.cost.worktree_disk_bytes);
+        overall.container_disk_bytes = add_known(
+            overall.container_disk_bytes,
             output.cost.container_disk_bytes,
         );
-        overall_cost.disk_bytes = add_known(overall_cost.disk_bytes, output.cost.disk_bytes);
+        overall.disk_bytes = add_known(overall.disk_bytes, output.cost.disk_bytes);
 
         let mut step_value = output.value();
         step_value["step"] = serde_json::json!(flow_step.id);
-        step_outcomes.push(step_value);
+        self.outcomes.push(step_value);
 
-        if let Some(log) = &log {
+        if let Some(log) = self.log {
             let mut trouble: Vec<String> = Vec::new();
             let mut note = |result: Result<(), String>| {
                 if let Err(why) = result {
@@ -326,7 +419,7 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
                         workflow: request.workflow.to_string(),
                         workflow_hash: request.workflow_hash.to_string(),
                         step: flow_step.id.clone(),
-                        image: image.clone(),
+                        image: self.image.to_string(),
                     },
                     conclusion: if output.success {
                         "success".to_string()
@@ -337,54 +430,36 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
                 },
             ));
             if let Some(why) = trouble.first() {
-                log_note = Some(format!("log incomplete: {}", why));
+                *self.log_note = Some(format!("log incomplete: {}", why));
             }
         }
 
-        if !output.success {
+        if output.success {
+            forge_flow::PortReply::Finished {
+                reply: String::new(),
+                spend: Default::default(),
+                node: None,
+            }
+        } else {
             // Fail-fast: the same sequential contract a single step's own
-            // `run:` list already carries. A later step never sees the
-            // worktree a failed earlier one left behind as if nothing had
-            // gone wrong.
-            overall_success = false;
-            overall_exit_code = output.exit_code;
-            failed_step = Some(flow_step.id.clone());
-            break;
+            // `run:` list already carries. The chain ends here, so a later step
+            // never sees the worktree a failed earlier one left behind as if
+            // nothing had gone wrong.
+            self.exit_code = output.exit_code;
+            self.failed_step = Some(flow_step.id.clone());
+            forge_flow::PortReply::Failed {
+                reason: format!(
+                    "step '{}' failed (exit {:?})",
+                    flow_step.id, output.exit_code
+                ),
+            }
         }
     }
-    if overall_success {
-        overall_exit_code = Some(0);
-    }
-
-    let ended_all = now_secs();
-    // Before the slot is given back, so the node never reports a free slot
-    // whose worktree is still on disk — same ordering as `ci_exec`.
-    let (cleaned_up, cleanup_note) = remove_worktree(repo, &worktree);
-    drop(slot);
-
-    Ok(CiExecResult::Ran(Box::new(CiExecReport {
-        conclusion: if overall_success {
-            StepConclusion::Success
-        } else {
-            StepConclusion::Failure
-        },
-        exit_code: overall_exit_code,
-        outcome: serde_json::json!({
-            "success": overall_success,
-            "steps": step_outcomes,
-            "failed_step": failed_step,
-        }),
-        log: log.as_ref().map(|l| l.path().to_path_buf()),
-        log_note,
-        slot: slot_index,
-        duration_secs: ended_all.saturating_sub(request.now),
-        cost: overall_cost,
-        cleaned_up,
-        cleanup_note,
-    })))
 }
 
-fn ci_exec_workflow_v2(
+/// `ci.workflow` on a node that names a flowd v2 listener: each step is one
+/// `submit_step` of one execution. The same chain, the same driver.
+fn run_ci_workflow_v2(
     request: &CiExecWorkflow<'_>,
     client_config: &forge_flowd_client::FlowdClientConfig,
 ) -> Result<CiExecResult, String> {
@@ -395,122 +470,158 @@ fn ci_exec_workflow_v2(
         .enable_all()
         .build()
         .map_err(|e| format!("failed to initialize tokio runtime: {e}"))?;
+    let client = rt
+        .block_on(GrpcFlowdClient::connect(client_config))
+        .map_err(|e| format!("flowd v2 connect failed: {e}"))?;
 
-    rt.block_on(async {
-        let client = GrpcFlowdClient::connect(client_config)
-            .await
-            .map_err(|e| format!("flowd v2 connect failed: {e}"))?;
+    let spec = ExecutionSpec {
+        project_id: request.project.to_string(),
+        workflow_digest: request.workflow_hash.to_string(),
+        source_oid: request.sha.to_string(),
+        execution_profile: "ci-unprivileged".to_string(),
+        commands: request.steps.iter().map(|s| s.run.clone()).collect(),
+        env: std::collections::HashMap::new(),
+        capabilities: request
+            .steps
+            .iter()
+            .flat_map(|s| s.capabilities.clone())
+            .collect(),
+        secrets: request
+            .steps
+            .iter()
+            .flat_map(|s| s.secrets.clone())
+            .collect(),
+        cache: Vec::new(),
+        ..Default::default()
+    };
 
-        let spec = ExecutionSpec {
-            project_id: request.project.to_string(),
-            workflow_digest: request.workflow_hash.to_string(),
-            source_oid: request.sha.to_string(),
-            execution_profile: "ci-unprivileged".to_string(),
-            commands: request.steps.iter().map(|s| s.run.clone()).collect(),
-            env: std::collections::HashMap::new(),
-            capabilities: request
-                .steps
-                .iter()
-                .flat_map(|s| s.capabilities.clone())
-                .collect(),
-            secrets: request
-                .steps
-                .iter()
-                .flat_map(|s| s.secrets.clone())
-                .collect(),
-            cache: Vec::new(),
-            ..Default::default()
-        };
+    let begin_key = format!(
+        "exec:{}:{}:{}",
+        request.project, request.sha, request.workflow_hash
+    );
 
-        let begin_key = format!(
-            "exec:{}:{}:{}",
-            request.project, request.sha, request.workflow_hash
-        );
+    let (execution_id, _prep_id, _manifest_digest, _step_ids) = match rt
+        .block_on(client.begin_execution(spec.clone(), begin_key, BeginExecutionOptions::default()))
+    {
+        Ok(res) => res,
+        Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
+            return Ok(CiExecResult::Busy { total: 1 });
+        }
+        Err(e) => {
+            return Err(format!("begin_execution failed: {e}"));
+        }
+    };
 
-        let (execution_id, _prep_id, _manifest_digest, _step_ids) = match client
-            .begin_execution(spec.clone(), begin_key, BeginExecutionOptions::default())
-            .await
-        {
-            Ok(res) => res,
-            Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
-                return Ok(CiExecResult::Busy { total: 1 });
-            }
-            Err(e) => {
-                return Err(format!("begin_execution failed: {e}"));
-            }
-        };
+    struct V2Port<'a> {
+        rt: &'a tokio::runtime::Runtime,
+        client: &'a GrpcFlowdClient,
+        spec: &'a ExecutionSpec,
+        execution_id: forge_flowd_protocol::OperationId,
+        outcomes: Vec<serde_json::Value>,
+        failed_step: Option<String>,
+        exit_code: Option<i32>,
+        final_terminal: bool,
+        error: Option<String>,
+    }
 
-        let mut overall_success = true;
-        let mut overall_exit_code = Some(0);
-        let mut step_outcomes = Vec::new();
-        let mut failed_step = None;
-        let mut final_terminal = false;
-        let start_time = now_secs();
-
-        for step in request.steps {
+    impl forge_flow::RunPort for V2Port<'_> {
+        fn run(&mut self, call: &forge_flow::PortCall<'_>) -> forge_flow::PortReply {
+            let name = walk_name(&call.step.id).to_string();
             let step_key = format!(
                 "step:{}:{}:{}",
-                execution_id,
-                step.name,
-                forge_flowd_protocol::jcs::digest(&step.run)
+                self.execution_id,
+                name,
+                forge_flowd_protocol::jcs::digest(call.step.run.first().map_or("", String::as_str))
             );
-
-            let sub = match client
-                .submit_step(spec.clone(), step_key, execution_id, step.name.clone())
-                .await
-            {
+            let sub = match self.rt.block_on(self.client.submit_step(
+                self.spec.clone(),
+                step_key,
+                self.execution_id,
+                name.clone(),
+            )) {
                 Ok(s) => s,
                 Err(e) => {
-                    return Err(format!("submit_step '{}' failed: {e}", step.name));
+                    let why = format!("submit_step '{}' failed: {e}", name);
+                    self.error = Some(why.clone());
+                    return forge_flow::PortReply::Aborted { reason: why };
                 }
             };
-
             let code = sub.exit_code.unwrap_or(0);
             let success = code == 0;
-            step_outcomes.push(serde_json::json!({
-                "step": step.name,
+            self.outcomes.push(serde_json::json!({
+                "step": name,
                 "exit_code": code,
                 "success": success,
             }));
-
-            final_terminal = sub.attempt_terminal;
-
-            if !success {
-                overall_success = false;
-                overall_exit_code = sub.exit_code;
-                failed_step = Some(step.name.clone());
-                break;
+            self.final_terminal = sub.attempt_terminal;
+            if success {
+                forge_flow::PortReply::Finished {
+                    reply: String::new(),
+                    spend: Default::default(),
+                    node: None,
+                }
+            } else {
+                self.exit_code = sub.exit_code;
+                self.failed_step = Some(name.clone());
+                forge_flow::PortReply::Failed {
+                    reason: format!("step '{name}' failed (exit {code})"),
+                }
             }
         }
+    }
 
-        if overall_success && !final_terminal {
-            overall_success = false;
-            overall_exit_code = Some(-1);
-        }
+    let mut port = V2Port {
+        rt: &rt,
+        client: &client,
+        spec: &spec,
+        execution_id,
+        outcomes: Vec::new(),
+        failed_step: None,
+        exit_code: Some(0),
+        final_terminal: false,
+        error: None,
+    };
+    let start_time = now_secs();
+    let flow_steps = walk_steps(request.steps);
+    let mut events = forge_flow::MemLog::default();
+    let walked =
+        forge_flow::run_commands(request.workflow, &flow_steps, true, &mut port, &mut events);
+    if let Err(why) = walked {
+        return Err(port.error.take().unwrap_or_else(|| why.to_string()));
+    }
+    let mut overall_success = port.failed_step.is_none();
+    let mut overall_exit_code = if overall_success {
+        Some(0)
+    } else {
+        port.exit_code
+    };
+    if overall_success && !port.final_terminal {
+        overall_success = false;
+        overall_exit_code = Some(-1);
+    }
 
-        let ended_all = now_secs();
+    let ended_all = now_secs();
 
-        Ok(CiExecResult::Ran(Box::new(CiExecReport {
-            conclusion: if overall_success {
-                StepConclusion::Success
-            } else {
-                StepConclusion::Failure
-            },
-            exit_code: overall_exit_code,
-            outcome: serde_json::json!({
-                "success": overall_success,
-                "steps": step_outcomes,
-                "failed_step": failed_step,
-            }),
-            log: None,
-            log_note: None,
-            slot: 0,
-            duration_secs: ended_all.saturating_sub(start_time),
-            cost: RunCost::default(),
-            cleaned_up: true,
-            cleanup_note: None,
-        })))
-    })
+    Ok(CiExecResult::Ran(Box::new(CiExecReport {
+        conclusion: if overall_success {
+            StepConclusion::Success
+        } else {
+            StepConclusion::Failure
+        },
+        exit_code: overall_exit_code,
+        outcome: serde_json::json!({
+            "success": overall_success,
+            "steps": port.outcomes,
+            "failed_step": port.failed_step,
+        }),
+        log: None,
+        log_note: None,
+        slot: 0,
+        duration_secs: ended_all.saturating_sub(start_time),
+        cost: RunCost::default(),
+        cleaned_up: true,
+        cleanup_note: None,
+    })))
 }
 
 /// Refuse a parsed workflow whose `format_version:` the executor does not

@@ -186,7 +186,10 @@ of state, and the answer is allowed to differ per kind.**
 6. **A flow execution's event log is JSONL: `events.jsonl`, one record per
    line.** The pure format lives in `forge-flow-model`'s `event_log` module
    (`encode_line`, `decode_line`, `fold`). The first host to write the file is
-   `workctl flow run --once`, through `forge-flow`'s `FileLog`. It appends each
+   `workctl flow run --once`, through `forge-flow`'s `FileLog`. forgectl CI
+   writes one too, in a job run directory: one log for the run, in sections, one
+   section per job attempt, each opened by a `started` event whose execution id
+   is `<commit>:<workflow hash>:<job>#<attempt>` (`forge_flow_model::fan_out`). It appends each
    record whole with a newline, and replay ignores a last line with no newline
    and cuts it off. Other hosts keep the `flow_executions` rows as the snapshot
    until they move onto the driver. The format is fixed now

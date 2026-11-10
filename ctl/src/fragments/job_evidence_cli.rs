@@ -49,7 +49,7 @@ fn print_job_evidence_rules(policy: &forge_core::executor_trust::TrustPolicy) {
 /// failed, and never changes the outcome of the run.
 fn record_job_evidence(
     config: &forge_core::config::Config,
-    request: &forge_ci::job_driver::JobWorkflowRequest<'_>,
+    request: &forge_ci::fan_out_host::JobWorkflowRequest<'_>,
     result: &Result<forge_ci::exec::CiExecResult, String>,
 ) {
     let Ok(forge_ci::exec::CiExecResult::Ran(report)) = result else {

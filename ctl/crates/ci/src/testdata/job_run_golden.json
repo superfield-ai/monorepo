@@ -1,0 +1,1145 @@
+{
+  "green": {
+    "conclusion_success": true,
+    "evidence": {
+      "execution_id": "run-1",
+      "graph": [
+        {
+          "job": "a",
+          "needs": [],
+          "outputs": [
+            "out.txt"
+          ],
+          "required": true
+        },
+        {
+          "job": "b",
+          "needs": [
+            "a"
+          ],
+          "outputs": [],
+          "required": true
+        },
+        {
+          "job": "c",
+          "needs": [
+            "a"
+          ],
+          "outputs": [],
+          "required": true
+        },
+        {
+          "job": "clean",
+          "needs": [
+            "d"
+          ],
+          "outputs": [],
+          "required": true
+        },
+        {
+          "job": "d",
+          "needs": [
+            "b",
+            "c"
+          ],
+          "outputs": [],
+          "required": true
+        }
+      ],
+      "graph_digest": "sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3",
+      "jobs": [
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {
+                "out.txt": "sha256:239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5"
+              },
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:3a82b90a43daf5fd7d35f00dfc5e528a1bdb61de94a1e3de222fc80a95b6cc4b",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "a",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {},
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:3a82b90a43daf5fd7d35f00dfc5e528a1bdb61de94a1e3de222fc80a95b6cc4b",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "b",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {},
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:3a82b90a43daf5fd7d35f00dfc5e528a1bdb61de94a1e3de222fc80a95b6cc4b",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "c",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {},
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:3a82b90a43daf5fd7d35f00dfc5e528a1bdb61de94a1e3de222fc80a95b6cc4b",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "clean",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {},
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/c#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:3a82b90a43daf5fd7d35f00dfc5e528a1bdb61de94a1e3de222fc80a95b6cc4b",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/d#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "d",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        }
+      ],
+      "manifest_digest": "sha256:3a82b90a43daf5fd7d35f00dfc5e528a1bdb61de94a1e3de222fc80a95b6cc4b",
+      "schema": "forge.job-evidence.v1",
+      "source_oid": "c0ffee0000000000000000000000000000000001",
+      "workflow_hash": "wfhash"
+    },
+    "exit_code": 0,
+    "outcome": {
+      "jobs": [
+        {
+          "attempt": 1,
+          "job": "a",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 1,
+          "job": "b",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 1,
+          "job": "c",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 1,
+          "job": "clean",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 1,
+          "job": "d",
+          "note": null,
+          "state": "Succeeded"
+        }
+      ],
+      "notes": {},
+      "result": "Success",
+      "steps": [
+        {
+          "job": "a",
+          "step": "a1",
+          "success": true
+        },
+        {
+          "job": "a",
+          "step": "a2",
+          "success": true
+        },
+        {
+          "job": "b",
+          "step": "b1",
+          "success": true
+        },
+        {
+          "job": "c",
+          "step": "c1",
+          "success": true
+        },
+        {
+          "job": "d",
+          "step": "d1",
+          "success": true
+        },
+        {
+          "job": "clean",
+          "step": "z1",
+          "success": true
+        }
+      ],
+      "success": true
+    }
+  },
+  "red": {
+    "conclusion_success": false,
+    "evidence": {
+      "execution_id": "run-1",
+      "graph": [
+        {
+          "job": "a",
+          "needs": [],
+          "outputs": [
+            "out.txt"
+          ],
+          "required": true
+        },
+        {
+          "job": "b",
+          "needs": [
+            "a"
+          ],
+          "outputs": [],
+          "required": true
+        },
+        {
+          "job": "c",
+          "needs": [
+            "a"
+          ],
+          "outputs": [],
+          "required": true
+        },
+        {
+          "job": "clean",
+          "needs": [
+            "d"
+          ],
+          "outputs": [],
+          "required": true
+        },
+        {
+          "job": "d",
+          "needs": [
+            "b",
+            "c"
+          ],
+          "outputs": [],
+          "required": true
+        }
+      ],
+      "graph_digest": "sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3",
+      "jobs": [
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {
+                "out.txt": "sha256:239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5"
+              },
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:7877ba483396968e0b1456422764bae5810476ab228ce55bf6efae5b009813b5",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "a",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {},
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:7877ba483396968e0b1456422764bae5810476ab228ce55bf6efae5b009813b5",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "b",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [],
+          "job": "c",
+          "outcome": "failed",
+          "reused": null,
+          "selected_attempt": null
+        },
+        {
+          "attempts": [
+            {
+              "attempt": 1,
+              "complete": true,
+              "outcome": "succeeded",
+              "producer_digests": {},
+              "receipt": {
+                "manifest": {
+                  "allowed_parameters": [],
+                  "build": null,
+                  "candidate": null,
+                  "defaults": {
+                    "lease_seconds": 600,
+                    "max_attempt_duration_seconds": 14400,
+                    "max_runtime_seconds": 3600
+                  },
+                  "environment": [],
+                  "execution_profile": "local",
+                  "format": 1,
+                  "gate_eligible": true,
+                  "mounts": [],
+                  "network_rules": [],
+                  "object_format": "sha1",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "repository": "",
+                  "required_step_ids": [
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                    "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1"
+                  ],
+                  "runtime_limits": {
+                    "cpu_millicores": null,
+                    "disk_bytes": null,
+                    "memory_bytes": null
+                  },
+                  "schema": "flowd.execution-manifest.v1",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "steps": [
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/a#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/b#1",
+                      "timeout_seconds": null
+                    },
+                    {
+                      "command": "",
+                      "id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1",
+                      "timeout_seconds": null
+                    }
+                  ],
+                  "workflow": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3"
+                },
+                "payload": {
+                  "algorithm": "ed25519",
+                  "attempt_id": "<redacted>",
+                  "build": null,
+                  "canon_version": 1,
+                  "cleanup_confirmed": true,
+                  "created_at": 150,
+                  "execution_id": "<redacted>",
+                  "execution_profile": "local",
+                  "expected_trunk_oid": "",
+                  "finished_at": 150,
+                  "install_profile": "protected",
+                  "issuer": "node",
+                  "key_id": "rk-golden",
+                  "manifest_digest": "sha256:7877ba483396968e0b1456422764bae5810476ab228ce55bf6efae5b009813b5",
+                  "manifest_format": 1,
+                  "manifest_schema": "flowd.execution-manifest.v1",
+                  "object_format": "sha1",
+                  "outcome": "succeeded",
+                  "platform": "linux/amd64",
+                  "policy_version": "",
+                  "project_id": "proj",
+                  "required_step_results": [
+                    {
+                      "exit_code": 0,
+                      "finished_at": 150,
+                      "started_at": 100,
+                      "status": "succeeded",
+                      "step_id": "job-evidence/sha256:6d554e04e3a8e2ce488b151651243b683fef53964b76a98561b56b7735447da3/clean#1"
+                    }
+                  ],
+                  "schema": "flowd.execution-receipt.v2",
+                  "source_oid": "c0ffee0000000000000000000000000000000001",
+                  "started_at": 100
+                },
+                "signature": "<redacted>"
+              }
+            }
+          ],
+          "job": "clean",
+          "outcome": "succeeded",
+          "reused": null,
+          "selected_attempt": 1
+        },
+        {
+          "attempts": [],
+          "job": "d",
+          "outcome": "skipped",
+          "reused": null,
+          "selected_attempt": null
+        }
+      ],
+      "manifest_digest": "sha256:7877ba483396968e0b1456422764bae5810476ab228ce55bf6efae5b009813b5",
+      "schema": "forge.job-evidence.v1",
+      "source_oid": "c0ffee0000000000000000000000000000000001",
+      "workflow_hash": "wfhash"
+    },
+    "exit_code": 1,
+    "outcome": {
+      "jobs": [
+        {
+          "attempt": 1,
+          "job": "a",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 1,
+          "job": "b",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 1,
+          "job": "c",
+          "note": "boom",
+          "state": "Failed { reason: \"job failed\" }"
+        },
+        {
+          "attempt": 1,
+          "job": "clean",
+          "note": null,
+          "state": "Succeeded"
+        },
+        {
+          "attempt": 0,
+          "job": "d",
+          "note": null,
+          "state": "Blocked { by: \"c\" }"
+        }
+      ],
+      "notes": {
+        "c#1": "boom"
+      },
+      "result": "Failure",
+      "steps": [
+        {
+          "job": "a",
+          "step": "a1",
+          "success": true
+        },
+        {
+          "job": "a",
+          "step": "a2",
+          "success": true
+        },
+        {
+          "job": "b",
+          "step": "b1",
+          "success": true
+        },
+        {
+          "job": "c",
+          "step": "c1",
+          "success": false
+        },
+        {
+          "job": "clean",
+          "step": "z1",
+          "success": true
+        }
+      ],
+      "success": false
+    }
+  }
+}
