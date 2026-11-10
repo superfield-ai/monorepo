@@ -33,10 +33,17 @@ pub fn serial() -> MutexGuard<'static, ()> {
 }
 
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    // ctl's own root. A crate under ctl/crates reaches it with `../..`. A test of the shared
+    // `crates/contextctl` includes this file too (`contextctl-library-for-products`), and there
+    // `../..` is the monorepo root, so ctl's root is `../../ctl`.
+    let up = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ctl = up.join("ctl");
+    let root = if ctl.join("scripts/install-flowd.sh").exists() {
+        ctl
+    } else {
+        up
+    };
+    root.canonicalize().unwrap()
 }
 
 /// The `flowd` binary `cargo test --workspace` built. Cargo exposes

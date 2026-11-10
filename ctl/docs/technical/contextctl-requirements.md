@@ -643,12 +643,12 @@ failed transformations, conflicts, and maintenance cost by domain.
 
 ## 13. Existing implementation and migration
 
-The current [contextctl crate](../../crates/contextctl/src/lib.rs) implements a
+The current [contextctl crate](../../../crates/contextctl/src/lib.rs) implements a
 deterministic assembler for caller-selected instruction files, task text,
 touchpoints, and tests from a git revision or working tree. It emits an ordered
 bundle and a manifest with digests, provenance, trust labels, omissions, and
 truncation. It estimates tokens, checks paths, and filters known secret patterns.
-Its [CLI](../../crates/contextctl/src/main.rs) exposes `assemble`, `cache-key`, and
+Its [CLI](../../../crates/contextctl/src/main.rs) exposes `assemble`, `cache-key`, and
 `policy-version`.
 
 It does not implement a persistent knowledge store, context channels, session

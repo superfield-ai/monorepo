@@ -47,7 +47,7 @@ forge_core::scratch_home_ctor!();
 // prefix, the accounts, the real installer, the real daemons and the §3
 // custody table. Included by path rather than copied, so one definition of
 // the protected deployment serves both features.
-#[path = "../../flowd/tests/protected_install_support/mod.rs"]
+#[path = "../../../ctl/crates/flowd/tests/protected_install_support/mod.rs"]
 mod protected_install_support;
 
 // The declared matrix, the deployment labels and the record of what ran.

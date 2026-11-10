@@ -24,6 +24,7 @@ mod assemble;
 pub mod capture;
 pub mod changes;
 pub mod channel;
+#[cfg(feature = "harness")]
 pub mod coding;
 pub mod compaction;
 pub mod company;
@@ -39,12 +40,15 @@ mod request;
 pub mod retrieval;
 pub mod schema;
 mod source;
+#[cfg(feature = "harness")]
+mod source_harness;
 pub mod store;
 pub mod support;
 pub mod template;
+#[cfg(feature = "harness")]
 pub mod workctl;
 
-pub use assemble::{assemble, cache_key, Assembled, Error};
+pub use assemble::{assemble, assemble_from, cache_key, Assembled, Error};
 pub use digest::sha256_hex;
 pub use manifest::{
     Bundle, BundleItem, Item, Manifest, OmitReason, Omitted, Provenance, SelectionReason,
@@ -52,6 +56,7 @@ pub use manifest::{
 };
 pub use policy::{default_secret_globs, glob_matches, PathDenied};
 pub use request::{AssembleRequest, Budget, InstructionRoot, Source, TaskSpec, TokenizerProfile};
+pub use source::{ContentSource, ReadOutcome};
 
 /// Version of the deterministic selection policy. Bump on any change to how
 /// items are chosen, ordered, truncated or classified.

@@ -26,6 +26,9 @@
 # diff that touches ctl/** and anything else matches no profile, runs `ci`, and
 # still runs ctl's tests. `forge-flow` and `forge-flow-model` live in the shared `crates/` directory
 # (`flow-crates-move-to-shared-crates`), so the unfiltered set holds them and the `ctl` lane does not.
+# `contextctl` lives in `crates/contextctl` too (`contextctl-library-for-products`), but it is still ctl's
+# package: ctl's binaries link it and its tests need ctl's environment, so the `ctl` lane holds it and the
+# unfiltered set holds it once.
 list_ci_packages() {
   cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
@@ -35,6 +38,8 @@ only = sys.argv[1] if len(sys.argv) > 1 else ""
 for p in meta["packages"]:
     rel = os.path.relpath(p["manifest_path"], root)
     top = rel.split(os.sep)[0]
+    if p["name"] == "contextctl" and os.path.dirname(rel) == os.path.join("crates", "contextctl"):
+        top = "ctl"
     if only and top != only:
         continue
     if top in ("platform", "melt", "ccsd", "anomaly", "ctl"):

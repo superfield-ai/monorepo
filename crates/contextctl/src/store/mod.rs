@@ -1533,7 +1533,7 @@ fn recover(root: &Path, salt: &[u8]) -> StoreResult<(State, u64)> {
     Ok((state, active))
 }
 
-/// Exclusive `flock` on `path`, held while the file is open.
+/// Exclusive advisory lock on `path` (`File::try_lock`), held while the file is open.
 fn lock_exclusive(path: &Path) -> StoreResult<File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -1541,14 +1541,10 @@ fn lock_exclusive(path: &Path) -> StoreResult<File> {
         .write(true)
         .truncate(false)
         .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: flock on an open descriptor we own.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(StoreError::Locked(path.to_path_buf()));
-        }
+    // The standard library's advisory lock (`flock` on unix), so this crate links no libc. Any
+    // refusal is `Locked`, as the `flock` call it replaces did.
+    if file.try_lock().is_err() {
+        return Err(StoreError::Locked(path.to_path_buf()));
     }
     Ok(file)
 }

@@ -2,6 +2,7 @@
 //! globs. Everything here is pure and deterministic.
 
 use std::fmt;
+#[cfg(feature = "harness")]
 use std::path::Path;
 
 /// Why a path was refused before any bytes were read.
@@ -140,7 +141,9 @@ fn component_match(pat: &[u8], text: &[u8]) -> bool {
 }
 
 /// Deny any path whose components include a symlink, or whose canonical
-/// location is outside the canonical root. `root` must already be canonical.
+/// location is outside the canonical root. `root` must already be canonical. Only the working-tree
+/// reader calls it, so it is behind the `harness` feature with that reader.
+#[cfg(feature = "harness")]
 pub fn check_on_disk(root: &Path, normalized: &str) -> Result<(), PathDenied> {
     let mut cursor = root.to_path_buf();
     for component in normalized.split('/') {

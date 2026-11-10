@@ -1,5 +1,5 @@
-//! Source readers: a committed revision read through `git`, or a working
-//! tree hashed into a snapshot digest.
+//! The harness readers of [`Source`](crate::request::Source): a committed revision read through `git`,
+//! and a working tree hashed into a snapshot digest. Behind the `harness` feature (`source.rs`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,13 +9,7 @@ use crate::digest::{sha256_hex, sha256_parts};
 use crate::manifest::Provenance;
 use crate::policy::{check_on_disk, PathDenied};
 use crate::request::Source;
-
-pub enum ReadOutcome {
-    Content(Vec<u8>),
-    Missing,
-    NotRegularFile,
-    Denied(PathDenied),
-}
+use crate::source::{ContentSource, ReadOutcome};
 
 struct TreeEntry {
     mode: String,
@@ -158,10 +152,19 @@ fn collect_regular_files(
     Ok(())
 }
 
-impl Opened {
+impl ContentSource for Opened {
+    fn provenance(&self) -> Provenance {
+        self.provenance.clone()
+    }
+    fn source_digest(&self) -> String {
+        self.source_digest.clone()
+    }
+    fn mutable(&self) -> bool {
+        self.mutable
+    }
     /// Read a normalized relative path. Symlinks and escapes are denied for
     /// both kinds; a committed symlink entry (mode 120000) is denied as well.
-    pub fn read(&self, normalized: &str) -> Result<ReadOutcome, String> {
+    fn read(&self, normalized: &str) -> Result<ReadOutcome, String> {
         match &self.kind {
             Kind::Commit { repo, tree } => match tree.get(normalized) {
                 None => Ok(ReadOutcome::Missing),

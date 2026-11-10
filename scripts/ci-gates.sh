@@ -16,7 +16,7 @@
 # need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
 # `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, ctl/, and
-# crates/fastenv, plus studio/chord-server-rs, that the change reaches (ci/select-packages.sh;
+# crates/fastenv (and crates/contextctl, ctl's package in the shared directory), plus studio/chord-server-rs, that the change reaches (ci/select-packages.sh;
 # every package for a change it cannot place, and for CI_FULL=1). chord-server-rs grades the pinned Chord
 # contract and its four frozen verdict vectors. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
@@ -617,6 +617,14 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     fi
     if [ "${#ctl_args[@]}" -gt 0 ] && { [ "$test_status" -eq 0 ] || [ "${#fail_fast_args[@]}" -gt 0 ]; }; then
       "${ctl_env[@]}" cargo test "${fail_fast_args[@]}" "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    fi
+    # contextctl's library-only build (`contextctl-library-for-products`): a product links it with default features
+    # off, so its unit tests and its boundary test (the dependency tree, the process scan) run without the harness.
+    # The default-features run above covers the rest.
+    if [[ " ${selected[*]} " == *" contextctl "* ]] && { [ "$test_status" -eq 0 ] || [ "${#fail_fast_args[@]}" -gt 0 ]; }; then
+      step "contextctl library-only tests"
+      "${ctl_env[@]}" cargo test "${fail_fast_args[@]}" -p contextctl --no-default-features --lib --test boundary \
+        "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"

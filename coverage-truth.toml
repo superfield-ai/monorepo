@@ -50,7 +50,7 @@
 #   crates/nexum/seed/schema.sql, to every database a test gets from melt testpg.
 #   Every other unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp, crates/nexum, crates/fastenv, crates/flow, and crates/flow-model through
+#   tests: crates/sharp, crates/nexum, crates/fastenv, crates/flow, crates/flow-model, and crates/contextctl through
 #   the `ci` package selector. Every other crate is 0. The older Forge crates
 #   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does
 #   not cover").
@@ -60,6 +60,15 @@ schema_version = 1
 generated_by = "scripts/check-coverage-truth.sh"
 
 # ── crates/* (3) ─────────────────────────────────────────────────────────────
+
+[[unit]]
+path = "crates/contextctl"
+kind = "crate"
+compiled_in_ci = true
+migrated_in_ci = false
+tests_executed_in_ci = 272
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "contextctl-library-for-products: contextctl (deterministic context assembly, the store port and the file store) moved here from ctl. `cargo test -p contextctl` runs its tests with default features, and the ci mode also runs `cargo test -p contextctl --no-default-features --lib --test boundary`, which holds the library-only dependency tree and the process scan."
 
 [[unit]]
 path = "crates/fastenv"

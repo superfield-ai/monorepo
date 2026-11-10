@@ -670,7 +670,7 @@ fn committed_captures() -> PathBuf {
     root().join("tests/real_run/captures")
 }
 
-const REPORT: &str = "../../docs/contextctl/continuation-coding-evaluation-real-run.md";
+const REPORT: &str = "../../ctl/docs/contextctl/continuation-coding-evaluation-real-run.md";
 
 /// The provenance the published report carries above the gate's own text.
 /// Everything under it is rendered, byte for byte, by the replay test.

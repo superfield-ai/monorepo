@@ -6,6 +6,7 @@ members = [
     "crates/fastenv",
     "crates/flow",
     "crates/flow-model",
+    "crates/contextctl",
     # Imported products. Each directory stays a product; see LICENSE.md.
     "anomaly/crates/*",
     "melt/crates/*",
@@ -32,7 +33,6 @@ members = [
     "ctl",
     "ctl/crates/agent",
     "ctl/crates/ci",
-    "ctl/crates/contextctl",
     "ctl/crates/contextctl-governance",
     "ctl/crates/contextctl-retention",
     "ctl/crates/core",

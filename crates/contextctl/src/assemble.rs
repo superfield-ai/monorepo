@@ -10,7 +10,7 @@ use crate::manifest::{
 };
 use crate::policy::{self, PathDenied};
 use crate::request::{AssembleRequest, Budget};
-use crate::source::{self, ReadOutcome};
+use crate::source::{self, ContentSource, ReadOutcome};
 use crate::POLICY_VERSION;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,14 +94,11 @@ struct Loaded {
 }
 
 /// Assemble a manifest and bundle. See the crate docs for the contract.
+///
+/// The content comes from `request.source`, which needs the `harness` feature: a committed revision
+/// is read through `git` and a working tree from the file system. A caller that links the library
+/// without it supplies the content through [`assemble_from`].
 pub fn assemble(request: &AssembleRequest) -> Result<Assembled, Error> {
-    let budget = &request.budget;
-    let mut globs: Vec<String> = policy::default_secret_globs()
-        .into_iter()
-        .map(String::from)
-        .collect();
-    globs.extend(request.deny_globs.iter().cloned());
-
     let mut snapshot_roots: BTreeSet<String> = BTreeSet::new();
     for root in &request.source_roots {
         snapshot_roots.insert(policy::normalize(root).unwrap_or_default());
@@ -113,7 +110,25 @@ pub fn assemble(request: &AssembleRequest) -> Result<Assembled, Error> {
     }
     let snapshot_roots: Vec<String> = snapshot_roots.into_iter().collect();
     let opened = source::open(&request.source, &snapshot_roots).map_err(Error::Source)?;
-    let data_trust = if opened.mutable {
+    assemble_from(request, &opened)
+}
+
+/// Assemble from content the caller supplies. `request.source` is not read: it still takes part in
+/// the request digest, and the cache key covers `content.source_digest()`. The selection, trust,
+/// budget and manifest are those of [`assemble`], byte for byte, for the same content.
+pub fn assemble_from(
+    request: &AssembleRequest,
+    content: &dyn ContentSource,
+) -> Result<Assembled, Error> {
+    let budget = &request.budget;
+    let mut globs: Vec<String> = policy::default_secret_globs()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    globs.extend(request.deny_globs.iter().cloned());
+
+    let opened = content;
+    let data_trust = if opened.mutable() {
         Trust::WorkingTreeMutable
     } else {
         Trust::RetrievedData
@@ -151,20 +166,14 @@ pub fn assemble(request: &AssembleRequest) -> Result<Assembled, Error> {
 
     for candidate in candidates {
         let is_instruction = matches!(candidate.reason, SelectionReason::InstructionRoot { .. });
-        let outcome = load(
-            &opened,
-            &candidate,
-            &request.source_roots,
-            &globs,
-            &mut seen,
-        );
+        let outcome = load(opened, &candidate, &request.source_roots, &globs, &mut seen);
         match outcome {
             Ok(content) => {
                 let loaded = Loaded {
                     path: policy::normalize(&candidate.path).unwrap_or(candidate.path),
                     reason: candidate.reason,
-                    provenance: opened.provenance.clone(),
-                    mutable: opened.mutable,
+                    provenance: opened.provenance(),
+                    mutable: opened.mutable(),
                     trust: if is_instruction {
                         Trust::Instruction
                     } else {
@@ -260,7 +269,7 @@ pub fn assemble(request: &AssembleRequest) -> Result<Assembled, Error> {
 
     let request_digest = sha256_hex(&serde_json::to_vec(request).expect("request serializes"));
     let key = cache_key(
-        &opened.source_digest,
+        &opened.source_digest(),
         &request.task.id,
         &request.task.revision,
         &request_digest,
@@ -272,8 +281,8 @@ pub fn assemble(request: &AssembleRequest) -> Result<Assembled, Error> {
         cache_key: key,
         task_id: request.task.id.clone(),
         task_revision: request.task.revision.clone(),
-        source_digest: opened.source_digest.clone(),
-        source: opened.provenance.clone(),
+        source_digest: opened.source_digest(),
+        source: opened.provenance(),
         token_counts_are_estimates: true,
         budget: BudgetReport {
             max_tokens: budget.max_tokens,
@@ -297,7 +306,7 @@ enum Omission {
 }
 
 fn load(
-    opened: &source::Opened,
+    opened: &dyn ContentSource,
     candidate: &Candidate,
     source_roots: &[String],
     globs: &[String],

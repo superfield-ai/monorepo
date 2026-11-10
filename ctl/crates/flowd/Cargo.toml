@@ -54,7 +54,7 @@ flowd-authority = { path = "../flowd-authority" }
 # `context_host` (`ctx-flowd-service`): the context domain service hosted in flowd
 # uses the engine's namespace store and capture streams. The engine crate
 # depends on neither flowd nor workctl.
-contextctl = { path = "../contextctl" }
+contextctl = { path = "../../../crates/contextctl" }
 # `execution-watchdog`: the client half of the independent watchdog process
 # (`crates/flowd-watchdog`); flowd never starts a runtime without its ack.
 flowd-watchdog = { path = "../flowd-watchdog" }
