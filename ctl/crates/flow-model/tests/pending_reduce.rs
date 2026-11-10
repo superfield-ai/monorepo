@@ -125,7 +125,11 @@ fn a_log_with_a_pending_record_folds_to_the_live_state_and_reissues_with_the_han
     assert_eq!(reissued[0].command, Command::RunStep { key: key("b", 1) });
     assert_eq!(reissued[0].handle.as_deref(), Some("hb"));
     assert_eq!(reissued[1].handle.as_deref(), Some("hc"));
-    assert_eq!(in_flight(&live).len(), 2, "in_flight still names the commands");
+    assert_eq!(
+        in_flight(&live).len(),
+        2,
+        "in_flight still names the commands"
+    );
 }
 
 #[test]

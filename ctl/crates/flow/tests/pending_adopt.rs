@@ -212,7 +212,10 @@ fn the_driver_logs_the_pending_step_and_returns_waiting() {
     let table = Shared::default();
     let mut port = Port::new(&table, &["s2"]);
     let ended = run_with(&flow, &mut port, &path, &start());
-    assert_eq!(waiting_on(&ended), vec![("s2".to_string(), "work-1".to_string())]);
+    assert_eq!(
+        waiting_on(&ended),
+        vec![("s2".to_string(), "work-1".to_string())]
+    );
     assert_eq!(table.borrow().starts, 1);
     let pendings: Vec<_> = events(&path)
         .into_iter()
@@ -251,7 +254,11 @@ fn a_second_driver_adopts_the_handle_and_the_flow_routes_on_the_reply() {
     assert_eq!(table.borrow().starts, 1);
     assert_eq!(calls_for(&table, "bad").len(), 1, "routed to bad");
     assert!(calls_for(&table, "good").is_empty());
-    assert_eq!(calls_for(&table, "s1").len(), 1, "a finished step is not reissued");
+    assert_eq!(
+        calls_for(&table, "s1").len(),
+        1,
+        "a finished step is not reissued"
+    );
 }
 
 /// A store that dies on the append that would hold `StepPending`.
@@ -341,11 +348,23 @@ fn a_pending_step_that_returns_failed_is_retried_under_a_new_key_and_may_start_n
         },
     );
     let ended = run_with(&flow, &mut Port::new(&table, &["s2"]), &path, &retrying());
-    assert_eq!(waiting_on(&ended), vec![("s2".to_string(), "work-2".to_string())]);
+    assert_eq!(
+        waiting_on(&ended),
+        vec![("s2".to_string(), "work-2".to_string())]
+    );
     let calls = calls_for(&table, "s2");
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1].0.attempt, 1);
-    assert_eq!(calls[2], (AttemptKey { attempt: 2, ..calls[1].0.clone() }, None));
+    assert_eq!(
+        calls[2],
+        (
+            AttemptKey {
+                attempt: 2,
+                ..calls[1].0.clone()
+            },
+            None
+        )
+    );
     assert_eq!(table.borrow().starts, 2, "new work under the new key");
 }
 
@@ -401,7 +420,10 @@ fn in_a_fan_out_the_driver_finishes_the_runnable_step_before_it_waits() {
     let path = log_path("fan");
     let table = Shared::default();
     let ended = run_with(&flow, &mut Port::new(&table, &["b"]), &path, &start());
-    assert_eq!(waiting_on(&ended), vec![("b".to_string(), "work-1".to_string())]);
+    assert_eq!(
+        waiting_on(&ended),
+        vec![("b".to_string(), "work-1".to_string())]
+    );
     // b sorts before c, and still c was finished before the driver waited.
     let order: Vec<String> = table
         .borrow()
@@ -439,5 +461,9 @@ fn a_port_that_ignores_the_handle_starts_work_twice() {
         &path,
         &start(),
     );
-    assert_eq!(table.borrow().starts, 2, "the counter sees the double start");
+    assert_eq!(
+        table.borrow().starts,
+        2,
+        "the counter sees the double start"
+    );
 }
