@@ -1490,3 +1490,277 @@ fn a_claim_waits_for_a_drain_in_progress_and_a_drain_waits_for_a_claim_in_progre
     claiming.batch_execute("commit").unwrap();
     assert_eq!(drain.join().unwrap().unwrap().owned_claims, [t1]);
 }
+
+// Parked tasks (feature melt-worker-parked-outcome, docs/design/scheduler.md "Parked tasks").
+
+const PARK_TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+/// One column of one task row, as text.
+fn column(env: &Env, id: &str, expr: &str) -> Option<String> {
+    env.admin()
+        .query(
+            &format!("select ({expr})::text from task_queue where id = $1::uuid"),
+            &[Some(id)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+}
+
+/// Every column of one task row, so a test can show a refused call changed none of them.
+fn whole_row(env: &Env, id: &str) -> String {
+    column(
+        env,
+        id,
+        "(select row_to_json(t) from task_queue t where t.id = task_queue.id)",
+    )
+    .unwrap()
+}
+
+/// Seconds from now until the task's `run_after`.
+fn wait_secs(env: &Env, id: &str) -> f64 {
+    column(env, id, "extract(epoch from run_after - now())::float8")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn add_with(q: &Queue, agent: &str, key: &str, max_attempts: u8) -> String {
+    let payload = json!({"doc_id": key});
+    let mut t = NewTask::new(agent, "wait", &payload, key)
+        .with_created_by(Some("user-7"))
+        .with_traceparent(Some(PARK_TRACEPARENT));
+    t.max_attempts = max_attempts;
+    q.enqueue(&t).unwrap().id
+}
+
+#[test]
+fn a_parked_task_keeps_its_identity_and_waits_for_its_wake_time() {
+    let env = Env::new();
+    let q = env.queue();
+    let id = add_with(&q, "parker", "batch-1", 5);
+    let identity = "id::text || '|' || payload::text || '|' || idempotency_key || '|' || created_by || '|' || traceparent";
+    let before = column(&env, &id, identity).unwrap();
+    let c = q.claim("parker", "w", 60).unwrap().unwrap();
+    q.start(&id, &c.token).unwrap();
+
+    q.park(&id, &c.token, 60).unwrap();
+    assert_eq!(env.status_of(&id), "pending");
+    let wait = wait_secs(&env, &id);
+    assert!(
+        (59.0..=61.0).contains(&wait),
+        "run_after is now plus 60 s, saw {wait}"
+    );
+    for col in ["claim_token", "claim_expires_at", "claimed_by"] {
+        assert_eq!(column(&env, &id, col), None, "{col} is cleared");
+    }
+    assert_eq!(
+        column(&env, &id, identity).unwrap(),
+        before,
+        "the task keeps its identity"
+    );
+    assert!(
+        q.claim("parker", "w", 60).unwrap().is_none(),
+        "no claim before the wake time"
+    );
+    assert!(q.complete(&id, &c.token).is_err(), "the old token is spent");
+
+    // A short park: refused before its wake time, claimed after it, still the same task.
+    let short = add_with(&q, "parker", "batch-2", 5);
+    let c = q.claim("parker", "w", 60).unwrap().unwrap();
+    assert_eq!(c.id, short);
+    q.park(&short, &c.token, 1).unwrap();
+    assert!(
+        q.claim("parker", "w", 60).unwrap().is_none(),
+        "no claim before the wake time"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let woken = loop {
+        if let Some(t) = q.claim("parker", "w2", 60).unwrap() {
+            break t;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parked task never woke"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(woken.id, short);
+    assert_eq!(woken.idempotency_key, "batch-2");
+    assert_eq!(woken.created_by.as_deref(), Some("user-7"));
+    assert_eq!(woken.traceparent.as_deref(), Some(PARK_TRACEPARENT));
+    assert_eq!(woken.payload, json!({"doc_id": "batch-2"}));
+}
+
+#[test]
+fn a_park_does_not_count_against_the_failure_budget() {
+    let env = Env::new();
+    let q = env.queue();
+
+    // max_attempts 1: three parks, then a completion.
+    let one = add_with(&q, "parker_one", "one", 1);
+    for _ in 0..3 {
+        let c = q.claim("parker_one", "w", 60).unwrap().unwrap();
+        q.park(&one, &c.token, 0).unwrap();
+        assert_eq!(env.status_of(&one), "pending");
+    }
+    let c = q.claim("parker_one", "w", 60).unwrap().unwrap();
+    q.start(&one, &c.token).unwrap();
+    q.submitting(&one, &c.token).unwrap();
+    q.complete(&one, &c.token).unwrap();
+    assert_eq!(env.status_of(&one), "completed");
+
+    // max_attempts 2: two parks, then two failures. Only the second failure kills it.
+    let two = add_with(&q, "parker_two", "two", 2);
+    for _ in 0..2 {
+        let c = q.claim("parker_two", "w", 60).unwrap().unwrap();
+        q.park(&two, &c.token, 0).unwrap();
+    }
+    let c = q.claim("parker_two", "w", 60).unwrap().unwrap();
+    assert!(
+        !q.fail(&two, &c.token, "first failure", false).unwrap(),
+        "one failure of two"
+    );
+    assert_eq!(env.status_of(&two), "pending");
+    env.sql(&format!(
+        "update task_queue set run_after = now() - interval '1 second' where id = '{two}'"
+    ));
+    let c = q.claim("parker_two", "w", 60).unwrap().unwrap();
+    assert!(
+        q.fail(&two, &c.token, "second failure", false).unwrap(),
+        "the second failure is the last"
+    );
+    assert_eq!(env.status_of(&two), "dead");
+}
+
+/// The defeat run. Its task has max_attempts 2, not 1: with max_attempts 1 a single failure ends a task whatever
+/// the parks, so only a budget of two shows the park's claim being charged (melt/docs/decisions.md, 2026-11-10).
+#[test]
+fn defeat_run_a_park_that_counts_an_attempt_kills_a_waiting_task() {
+    let env = Env::new();
+    let audit = env.audit();
+    for defeat in [false, true] {
+        for path in ["sweep", "fail"] {
+            let mut q = env.queue();
+            if defeat {
+                q.defeat_park_counter_for_test();
+            }
+            let agent = format!("defeat_{path}_{defeat}");
+            let id = add_with(&q, &agent, &agent, 2);
+            let c = q.claim(&agent, "w", 60).unwrap().unwrap();
+            q.park(&id, &c.token, 0).unwrap();
+            let c = q.claim(&agent, "w", 60).unwrap().unwrap();
+            assert_eq!(c.id, id);
+            if path == "sweep" {
+                env.sql(&format!(
+                    "update task_queue set claim_expires_at = now() - interval '1 second' where id = '{id}'"
+                ));
+                q.sweep(&audit).unwrap();
+            } else {
+                q.fail(&id, &c.token, "one retryable failure", false)
+                    .unwrap();
+            }
+            let want = if defeat { "dead" } else { "pending" };
+            assert_eq!(
+                env.status_of(&id),
+                want,
+                "defeat {defeat}, {path}: a park that counts an attempt kills a task with budget left"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_fence_still_rises_across_a_park() {
+    let env = Env::new();
+    let q = env.queue();
+    let id = add_with(&q, "parker", "fence", 5);
+    let before = q.claim("parker", "w", 60).unwrap().unwrap();
+    q.park(&id, &before.token, 0).unwrap();
+    let after = q.claim("parker", "w", 60).unwrap().unwrap();
+    assert_eq!(after.id, id);
+    assert!(
+        after.attempt > before.attempt,
+        "the claim after a park has a higher fence: {} then {}",
+        before.attempt,
+        after.attempt
+    );
+    assert_ne!(after.token, before.token);
+}
+
+#[test]
+fn a_park_is_refused_without_a_live_claim_or_with_a_bad_delay() {
+    let env = Env::new();
+    let q = env.queue();
+    let id = add_with(&q, "parker", "refused", 5);
+    let c = q.claim("parker", "w", 60).unwrap().unwrap();
+
+    let row = whole_row(&env, &id);
+    assert!(matches!(
+        q.park(&id, "550e8400-e29b-41d4-a716-446655440000", 10),
+        Err(QueueError::InvalidTransition(_))
+    ));
+    assert_eq!(whole_row(&env, &id), row, "a wrong token changes nothing");
+    assert!(matches!(
+        q.park(&id, &c.token, 86_401),
+        Err(QueueError::Invalid(_))
+    ));
+    assert_eq!(
+        whole_row(&env, &id),
+        row,
+        "a delay above a day changes nothing"
+    );
+    q.park(&id, &c.token, 86_400).unwrap();
+    assert_eq!(env.status_of(&id), "pending", "a day is allowed");
+
+    let expired = add_with(&q, "parker_expired", "expired", 5);
+    let c = q.claim("parker_expired", "w", 60).unwrap().unwrap();
+    env.sql(&format!(
+        "update task_queue set claim_expires_at = now() - interval '1 second' where id = '{expired}'"
+    ));
+    let row = whole_row(&env, &expired);
+    assert!(matches!(
+        q.park(&expired, &c.token, 10),
+        Err(QueueError::InvalidTransition(_))
+    ));
+    assert_eq!(
+        whole_row(&env, &expired),
+        row,
+        "an expired claim changes nothing"
+    );
+
+    let done = add_with(&q, "parker_done", "done", 5);
+    let c = q.claim("parker_done", "w", 60).unwrap().unwrap();
+    q.start(&done, &c.token).unwrap();
+    q.submitting(&done, &c.token).unwrap();
+    q.complete(&done, &c.token).unwrap();
+    let row = whole_row(&env, &done);
+    assert!(matches!(
+        q.park(&done, &c.token, 10),
+        Err(QueueError::InvalidTransition(_))
+    ));
+    assert_eq!(
+        whole_row(&env, &done),
+        row,
+        "a completed task changes nothing"
+    );
+}
+
+#[test]
+fn parks_do_not_lengthen_the_retry_backoff() {
+    let env = Env::new();
+    let q = env.queue();
+    let id = add_with(&q, "parker", "backoff", 3);
+    for _ in 0..10 {
+        let c = q.claim("parker", "w", 60).unwrap().unwrap();
+        q.park(&id, &c.token, 0).unwrap();
+    }
+    let c = q.claim("parker", "w", 60).unwrap().unwrap();
+    assert_eq!(c.attempt, 11);
+    assert!(!q.fail(&id, &c.token, "first real failure", false).unwrap());
+    let wait = wait_secs(&env, &id);
+    assert!(
+        wait > 0.0 && wait <= 3.0,
+        "the first failure after ten parks backs off as a first failure, 2 s: saw {wait}"
+    );
+}

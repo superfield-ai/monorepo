@@ -15,6 +15,9 @@
 //! - Inserting a pending task notifies the channel for its agent type. Polling stays the source of truth (TQ-P-005, TQ-X-004).
 //! - A recurring schedule is a `cron_schedules` row a person writes. The API server's sweep fires it with that
 //!   person's `created_by` on the task, once per window (schedules.rs, TQ-P-006, TQ-D-010).
+//! - A claimed task may park: its claim ends, it waits as `pending` until its wake time, and the park does not use
+//!   its failure budget. The queue counts parks in `parks`, apart from `attempts`, because `attempts` is also the
+//!   claim fence and must keep rising ([`Queue::park`]).
 //! - A worker's large output streams to the API server under its live claim token (`worker.payload`). The row
 //!   never holds it: the app's sink does (payload.rs, [`Queue::payload_claim_live`]).
 
@@ -82,6 +85,11 @@ pub const QUEUE_DDL: &[&str] = &[
     "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS traceparent TEXT",
     schedules::SCHEDULE_DDL,
     schedules::SCHEDULE_INDEX_DDL,
+    // How many claims of this task ended in a park (`Queue::park`). `attempts` still counts every claim, so it
+    // stays the fence. `attempts - parks` is the number of claims that used the failure budget: the dead check and
+    // the backoff of `fail` and `sweep` read it. Added, not created, so a database that already holds task_queue
+    // gains it on the next apply, at 0 for every row.
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS parks INTEGER NOT NULL DEFAULT 0 CHECK (parks >= 0)",
 ];
 
 /// Layer-two DDL. Run as the admin in the app database. The app role gets the default table privileges from
@@ -110,6 +118,8 @@ pub const PAYLOAD_DENYLIST: &[&str] = &[
     "authorization",
 ];
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+/// The longest wake delay [`Queue::park`] accepts: one day. A handler that must wait longer parks again when it wakes.
+pub const MAX_PARK_SECS: u32 = 86_400;
 const MAX_DEPTH: usize = 16;
 
 #[derive(Debug)]
@@ -476,6 +486,8 @@ pub struct Queue {
     wait: Duration,
     sweep_hooks: schedules::SweepHooks,
     defeats: EnqueueDefeats,
+    /// [`Queue::defeat_park_counter_for_test`]: a park leaves `parks` as it is. False on every real path.
+    defeat_park_counter: bool,
 }
 
 impl Queue {
@@ -486,7 +498,15 @@ impl Queue {
             wait: Duration::from_secs(5),
             sweep_hooks: schedules::SweepHooks::default(),
             defeats: EnqueueDefeats::default(),
+            defeat_park_counter: false,
         }
+    }
+
+    /// Defeat testing only: a park releases the claim but does not count itself in `parks`, so the claim it ended
+    /// counts against the failure budget, as a retry's does. A test that expects a parked task to keep its full
+    /// budget must then fail.
+    pub fn defeat_park_counter_for_test(&mut self) {
+        self.defeat_park_counter = true;
     }
 
     /// Defeat testing only: every enqueue leaves `created_by` out of its insert, so a test that expects the
@@ -758,6 +778,7 @@ impl Queue {
 
     /// Report a failure. A `terminal` failure (a client error that retrying cannot fix) goes straight to `dead`.
     /// Otherwise the task returns to `pending` after a backoff until its attempts run out, then goes to `dead`.
+    /// A claim that ended in a park does not count: the budget and the backoff read `attempts - parks`.
     /// Returns true if the task is now dead.
     pub fn fail(
         &self,
@@ -772,9 +793,9 @@ impl Queue {
         let error: String = error.chars().filter(|c| *c != '\0').take(2000).collect();
         let r = self.pool.get(self.wait)?.query(
             "update task_queue set
-                 status = case when $4::boolean or attempts >= max_attempts then 'dead' else 'pending' end,
-                 run_after = case when $4::boolean or attempts >= max_attempts then run_after
-                                  else now() + make_interval(secs => least(power(2, attempts), 900)::int) end,
+                 status = case when $4::boolean or attempts - parks >= max_attempts then 'dead' else 'pending' end,
+                 run_after = case when $4::boolean or attempts - parks >= max_attempts then run_after
+                                  else now() + make_interval(secs => least(power(2, attempts - parks), 900)::int) end,
                  last_error = $3, claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
              where id = $1::uuid and claim_token = $2::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at > now()
              returning (status = 'dead')::text",
@@ -785,6 +806,40 @@ impl Queue {
             None => Err(QueueError::InvalidTransition(
                 "wrong token, expired claim, or the task is not in flight",
             )),
+        }
+    }
+
+    /// End a live claim with a park: the task goes back to `pending` with `run_after` at now plus `wake_after_secs`,
+    /// so no worker can claim it before then, and the normal poll or wake path claims it after. Its id, payload,
+    /// idempotency key, `created_by` and `traceparent` stay as they are. The park counts in `parks`, so it does not
+    /// use the failure budget, and the next claim still raises `attempts`, the fence. The guard is that of
+    /// [`Queue::fail`]: a wrong token, an expired claim or a task not in flight is refused with
+    /// [`QueueError::InvalidTransition`], and a delay above [`MAX_PARK_SECS`] with [`QueueError::Invalid`]. A refused
+    /// park changes nothing.
+    pub fn park(&self, id: &str, token: &str, wake_after_secs: u32) -> Result<(), QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
+        if wake_after_secs > MAX_PARK_SECS {
+            return Err(QueueError::Invalid(format!(
+                "a park waits 0 to {MAX_PARK_SECS} seconds"
+            )));
+        }
+        let secs = wake_after_secs.to_string();
+        let counted = if self.defeat_park_counter { "0" } else { "1" };
+        let r = self.pool.get(self.wait)?.query(
+            "update task_queue set status = 'pending', run_after = now() + make_interval(secs => $3::int),
+                 parks = parks + $4::int,
+                 claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
+             where id = $1::uuid and claim_token = $2::uuid and status in ('claimed', 'running', 'submitting')
+               and claim_expires_at > now()",
+            &[Some(id), Some(token), Some(&secs), Some(counted)],
+        )?;
+        if r.affected() == Some(1) {
+            Ok(())
+        } else {
+            Err(QueueError::InvalidTransition(
+                "wrong token, expired claim, or the task is not in flight",
+            ))
         }
     }
 
@@ -804,8 +859,8 @@ impl Queue {
             // The guarded update is the source of truth: a heartbeat or completion that won the race changes no row.
             let changed = c.query(
                 "update task_queue set
-                     status = case when attempts >= max_attempts then 'dead' else 'pending' end,
-                     run_after = case when attempts >= max_attempts then run_after else now() + make_interval(secs => least(power(2, attempts), 900)::int) end,
+                     status = case when attempts - parks >= max_attempts then 'dead' else 'pending' end,
+                     run_after = case when attempts - parks >= max_attempts then run_after else now() + make_interval(secs => least(power(2, attempts - parks), 900)::int) end,
                      last_error = 'claim expired', claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
                  where id = $1::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at < now()
                  returning status",
