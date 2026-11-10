@@ -1052,7 +1052,7 @@ One row per ctl package in the root `Cargo.toml` workspace members list, and one
 | `flowd-watchdog` | `forge-uds` |
 | `forge-flowd-proto-grpc` | `forge-flowd-protocol`, `flowd-authority` |
 | `forge-flowd-client` | `forge-uds`, `forge-flowd-protocol`, `forge-flowd-proto-grpc` |
-| `forge-flowd` | `forge-uds`, `forge-oci`, `forge-core`, `forge-sandbox`, `forge-git`, `forge-flowd-protocol`, `forge-flow`, `flowd-authority`, `contextctl`, `flowd-watchdog`, `forge-flowd-proto-grpc` |
+| `forge-flowd` | `forge-uds`, `forge-oci`, `forge-core`, `forge-sandbox`, `forge-git`, `forge-flowd-protocol`, `forge-flow`, `forge-flow-model`, `flowd-authority`, `contextctl`, `flowd-watchdog`, `forge-flowd-proto-grpc` |
 | `forge-ci` | `forge-uds`, `forge-core`, `forge-flow`, `forge-git`, `forge-rustc-cache`, `forge-sandbox`, `forge-flowd-protocol`, `forge-flowd-client` |
 | `forge-workflow` | `forge-core`, `forge-git`, `forge-ci`, `forge-flow`, `forge-sandbox`, `forge-flowd-protocol` |
 | `forgectl` | `forge-uds`, `forge-core`, `forge-git`, `forge-ci`, `forge-sandbox`, `forge-rustc-cache`, `forge-workflow`, `forge-flow`, `forge-flowd-protocol`, `forge-flowd-client`, `ctl-compat` |

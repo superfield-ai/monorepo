@@ -1,0 +1,250 @@
+{
+  "execution_id": "00000000-0000-4000-8000-000000000001",
+  "preparation_operation_id": "00000000-0000-4000-8000-00000000ffff",
+  "session_id": "session-1",
+  "project_id": "ctl",
+  "status": "succeeded",
+  "intent_digest": "sha256:a51f6fd935614a5109569e6c406cf1e8be9a0494f1e38deae9b34b149abde0f8",
+  "manifest": {
+    "format": 1,
+    "schema": "flowd.execution-manifest.v1",
+    "project_id": "ctl",
+    "repository": "golden://repo",
+    "source_oid": "aae43db935a06fb6c57dcc980a97d7842570689c",
+    "object_format": "sha1",
+    "workflow": "gate",
+    "gate_eligible": true,
+    "required_step_ids": [
+      "a",
+      "b",
+      "c"
+    ],
+    "steps": [
+      {
+        "id": "a",
+        "command": "pass-a",
+        "timeout_seconds": null
+      },
+      {
+        "id": "b",
+        "command": "pass-b",
+        "timeout_seconds": null
+      },
+      {
+        "id": "c",
+        "command": "pass-c",
+        "timeout_seconds": null
+      }
+    ],
+    "defaults": {
+      "max_runtime_seconds": 600,
+      "lease_seconds": 60,
+      "max_attempt_duration_seconds": 3600
+    },
+    "allowed_parameters": [],
+    "environment": [],
+    "mounts": [],
+    "network_rules": [],
+    "execution_profile": "ci-unprivileged",
+    "runtime_limits": {
+      "cpu_millicores": null,
+      "memory_bytes": null,
+      "disk_bytes": null
+    },
+    "policy_version": "1",
+    "build": null,
+    "candidate": null,
+    "flow_path": ".forgectl/gate.yaml",
+    "flow_digest": "sha256:30fdaca87c36d6879b52eb8a7ea67616330dcc9bfb4994390b6859ce54ddc3d9"
+  },
+  "manifest_digest": "sha256:25b883d293d46ccc90c7429b5974640902e62b04552cc3df1361b7bb91b5c590",
+  "workspace": "<RUN_ROOT>/attempts/00000000-0000-4000-8000-000000000001",
+  "slot": 1,
+  "steps": [
+    {
+      "step_id": "a",
+      "command": "pass-a",
+      "status": "succeeded",
+      "exit_code": 0,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    },
+    {
+      "step_id": "b",
+      "command": "pass-b",
+      "status": "succeeded",
+      "exit_code": 0,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    },
+    {
+      "step_id": "c",
+      "command": "pass-c",
+      "status": "succeeded",
+      "exit_code": 0,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    }
+  ],
+  "created_at": 1000,
+  "updated_at": 1000,
+  "started_at": 1000,
+  "finished_at": 1000,
+  "failure_reason": null,
+  "lease_until": 1060,
+  "absolute_deadline": 2800,
+  "active_watchdog_id": null,
+  "output_bytes": 9,
+  "degraded": false,
+  "receipt": {
+    "payload": {
+      "schema": "flowd.execution-receipt.v2",
+      "algorithm": "ed25519",
+      "canon_version": 1,
+      "issuer": "golden-node",
+      "key_id": "golden-key",
+      "project_id": "ctl",
+      "source_oid": "aae43db935a06fb6c57dcc980a97d7842570689c",
+      "object_format": "sha1",
+      "expected_trunk_oid": "",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "manifest_digest": "sha256:25b883d293d46ccc90c7429b5974640902e62b04552cc3df1361b7bb91b5c590",
+      "manifest_format": 1,
+      "manifest_schema": "flowd.execution-manifest.v1",
+      "policy_version": "1",
+      "required_step_results": [
+        {
+          "step_id": "a",
+          "status": "succeeded",
+          "exit_code": 0,
+          "started_at": 1000,
+          "finished_at": 1000
+        },
+        {
+          "step_id": "b",
+          "status": "succeeded",
+          "exit_code": 0,
+          "started_at": 1000,
+          "finished_at": 1000
+        },
+        {
+          "step_id": "c",
+          "status": "succeeded",
+          "exit_code": 0,
+          "started_at": 1000,
+          "finished_at": 1000
+        }
+      ],
+      "build": null,
+      "platform": "linux/amd64",
+      "execution_profile": "ci-unprivileged",
+      "install_profile": "developer",
+      "created_at": 1000,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "outcome": "succeeded",
+      "cleanup_confirmed": true
+    },
+    "signature": "c22b68e3ed4f56066c70c81ae9e22da6d7dcfdb725b2486b51ce541809f4a0d1fe638ae4b78ceaab42353aeb99dc6ff756b0c32b5a0c6d79981e6220cdc14b07",
+    "manifest": {
+      "format": 1,
+      "schema": "flowd.execution-manifest.v1",
+      "project_id": "ctl",
+      "repository": "golden://repo",
+      "source_oid": "aae43db935a06fb6c57dcc980a97d7842570689c",
+      "object_format": "sha1",
+      "workflow": "gate",
+      "gate_eligible": true,
+      "required_step_ids": [
+        "a",
+        "b",
+        "c"
+      ],
+      "steps": [
+        {
+          "id": "a",
+          "command": "pass-a",
+          "timeout_seconds": null
+        },
+        {
+          "id": "b",
+          "command": "pass-b",
+          "timeout_seconds": null
+        },
+        {
+          "id": "c",
+          "command": "pass-c",
+          "timeout_seconds": null
+        }
+      ],
+      "defaults": {
+        "max_runtime_seconds": 600,
+        "lease_seconds": 60,
+        "max_attempt_duration_seconds": 3600
+      },
+      "allowed_parameters": [],
+      "environment": [],
+      "mounts": [],
+      "network_rules": [],
+      "execution_profile": "ci-unprivileged",
+      "runtime_limits": {
+        "cpu_millicores": null,
+        "memory_bytes": null,
+        "disk_bytes": null
+      },
+      "policy_version": "1",
+      "build": null,
+      "candidate": null,
+      "flow_path": ".forgectl/gate.yaml",
+      "flow_digest": "sha256:30fdaca87c36d6879b52eb8a7ea67616330dcc9bfb4994390b6859ce54ddc3d9"
+    }
+  },
+  "profile": "developer",
+  "execution_profile": "ci-unprivileged",
+  "lifecycle": {
+    "state": "succeeded"
+  },
+  "lifecycle_history": [
+    {
+      "state": "preparing"
+    },
+    {
+      "state": "ready",
+      "next_step": 0
+    },
+    {
+      "state": "running",
+      "step": 0
+    },
+    {
+      "state": "ready",
+      "next_step": 1
+    },
+    {
+      "state": "running",
+      "step": 1
+    },
+    {
+      "state": "ready",
+      "next_step": 2
+    },
+    {
+      "state": "running",
+      "step": 2
+    },
+    {
+      "state": "finalizing"
+    },
+    {
+      "state": "succeeded"
+    }
+  ],
+  "runtime_name": "flowd-pid-<PID>-00000000-0000-4000-8000-000000000001"
+}

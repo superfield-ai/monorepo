@@ -125,6 +125,42 @@ something has drifted.
   admission, leases and budgets, which refuse fan-out (the flowd transport
   paper's amendment of 2026-10-09, `crates/flowd-authority/src/context_ops/mod.rs:1-3`,
   hosted by `crates/flowd/src/context_host.rs`).
+  **The gate lane runs on the shared flow driver** (design step 14 of
+  `control-flow-design.md`, `flowd-gate-lane-on-the-flow-driver`). `AttemptEngine` no longer chooses the
+  next gate step, ends an attempt on a failed step, or decides that the last
+  step starts finalization. It builds the attempt's flow from the manifest it
+  resolved at `BeginExecution` (the gate file pinned by path and digest, read
+  from trunk, never from the candidate), asks `forge_flow::Driver` for the one
+  command in flight through its `step` entry, and reads what the reducer
+  concluded. flowd supplies the driver's two ports. `GateRunPort` is the
+  confined spawn, sandbox, secret delivery, watchdog and output scrubbing that
+  `submit_step` had. `GateLog` is the attempt's event log,
+  `attempts/<execution_id>.events.jsonl` in the durable store, beside the
+  `AttemptRecord`, which is written as a projection of it. Grants, the session
+  and lease checks, the lifecycle states (`Preparing`, `Stopping`,
+  `Reconciling`, `Finalizing`), receipts and the audit log stay flowd's. A
+  caller still sends only a pin and never its own scope. The driver sees steps,
+  not authority.
+
+  The gate attempt is client paced and synchronous, so the port never answers
+  `Pending`. A step blocks its `SubmitStep` call until it ends. A port that
+  cannot attempt a step, or cannot report it, answers `Aborted`: nothing is
+  logged, the step stays in flight, and the attempt goes to `Reconciling` with
+  its slot held. A refusal (the secret or identity check) is a `Refused`
+  conclusion and is never retried.
+
+  After a restart, `reconcile` replays each live attempt's log. A step that was
+  running is issued again under its attempt key, and the port adopts it by the
+  persisted runtime name. It never starts the step a second time, and nothing
+  the port answers can pass the attempt. A live record with no log was written
+  before this lane ran on the driver. It is stopped with `StopCause::Interrupted`
+  and its slot is freed, because the log, not a lifecycle field, is what says
+  what was in flight. A terminal record with no log is returned unchanged. A
+  `Ready` record the log does not agree with is not continued. A result the log
+  holds that the record lacks (a crash between the two writes) is not used to
+  pass the attempt. The step takes the lost-step path and the attempt cannot pass.
+  A stop that comes from authority alone (a deadline, a lease, a cancel between
+  steps) is in the record and the audit log, not in the step log.
 - **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
   and `replan` remain local — they are the agent's legitimate work, and
   since 4 November 2026 forgectl gates none of them and reshaping a plan an agent can already

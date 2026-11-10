@@ -1,0 +1,12 @@
+{
+  "files": {
+    "cancelled_attempt.record.json": "sha256:67a409cc81caf31efdaaf425e78a54123069de9d8936ec487a09d186d7aa281f",
+    "failing_second_step.record.json": "sha256:c873809c2b0384b5dfefa61581123e18ab56ce0290901ed526766766630fd9d3",
+    "output_limit_stop.record.json": "sha256:e7f3158a4991778573e1a0bfb40a68c1772a75928059f4c8f41378bd96e6755f",
+    "passing_three_steps.receipt.txt": "sha256:db57b43d407c7ec3b75c8e958474e8487e0746a7ddc82251a3a8fa78b220bab9",
+    "passing_three_steps.record.json": "sha256:91a5a872d5c9025b64b4e5e6f2eba74e1ab9fd9b54dc40b4506a1b99a565fe6d"
+  },
+  "parent_commit": "8d3a95693caa67cf7895021766eb28bbd91f7526",
+  "recorded_with": "RECORD_GOLDEN=1",
+  "seal": "sha256:3adb2f71ec21047a03a908ea09b4e249d8877d2d429c36914d3859a454c3e795"
+}
