@@ -50,7 +50,7 @@
 #   crates/nexum/seed/schema.sql, to every database a test gets from melt testpg.
 #   Every other unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp, crates/nexum, and crates/fastenv through
+#   tests: crates/sharp, crates/nexum, crates/fastenv, crates/flow, and crates/flow-model through
 #   the `ci` package selector. Every other crate is 0. The older Forge crates
 #   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does
 #   not cover").
@@ -69,6 +69,24 @@ migrated_in_ci = false
 tests_executed_in_ci = 42
 executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
 note = "fastenv-ci-regression-coverage: runnable unit and contract/integration tests run under `cargo test -p fastenv` in CI. Tests needing an unshared namespace or grant-host launcher are declared by name in ci/not-run-in-ci.tsv and ci/skips.tsv, and an empty test report is refused."
+
+[[unit]]
+path = "crates/flow"
+kind = "crate"
+compiled_in_ci = true
+migrated_in_ci = false
+tests_executed_in_ci = 128
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "flow-crates-move-to-shared-crates: forge-flow (the flow parser, the driver and its ports) moved here from ctl. `cargo test -p forge-flow` runs its unit tests, the driver and pending-adopt tests, and tests/boundary.rs, which holds its dependency list and source scan."
+
+[[unit]]
+path = "crates/flow-model"
+kind = "crate"
+compiled_in_ci = true
+migrated_in_ci = false
+tests_executed_in_ci = 130
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "flow-crates-move-to-shared-crates: forge-flow-model (the pure reduce, event log and flow types) moved here from ctl. `cargo test -p forge-flow-model` runs its unit tests and tests/boundary.rs, which holds its dependency allowlist."
 
 [[unit]]
 path = "crates/nexum"

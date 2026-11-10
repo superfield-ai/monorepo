@@ -278,10 +278,10 @@ fn defeat_a_source_naming_std_process_command_is_refused() {
 
 #[test]
 fn defeat_a_source_holding_a_ctl_path_is_refused_even_in_a_test_only_file() {
-    let text = ["let p = Path::new(\"", "../../", "ctl/flows\");"].concat();
+    let text = ["let p = Path::new(\"", "../../", "ct", "l/flows\");"].concat();
     let refusal = source_refusal("src/convert_tests.rs", &text, false).unwrap_err();
     assert!(refusal.contains("path into the ctl"), "{refusal}");
-    let bare = ["//! see ", "ctl/docs/x.md"].concat();
+    let bare = ["//! see ", "ct", "l/docs/x.md"].concat();
     assert!(source_refusal("src/lib.rs", &bare, true).is_err());
     // Names that merely end in ctl are not paths into it.
     assert!(source_refusal("src/lib.rs", "workctl/src and forgectl/flowd", true).is_ok());
