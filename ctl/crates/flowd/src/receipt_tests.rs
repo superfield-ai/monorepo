@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::TrustConfig;
 use forge_flowd_protocol::{
-    AncestryRule, AttemptState, AttemptStatus, AttemptStep, CandidateBinding, ManifestStep,
+    AncestryRule, AttemptRecord, ExecutionManifest, ReceiptPayload, AttemptState, AttemptStatus, AttemptStep, CandidateBinding, ManifestStep,
     OperationId, RegisteredWorkflow, RevokedKey, TrustedExecutor,
 };
 
@@ -151,11 +151,11 @@ fn golden_signature_vector_is_pinned() {
 fn verify_strict_rejects_bad_lengths_and_wrong_messages() {
     let key = test_key();
     let msg = b"flowd.execution-receipt.v2\0{}";
-    let sig = key.key_pair.sign(msg);
-    verify_strict(key.public_key_bytes(), msg, sig.as_ref()).unwrap();
-    assert!(verify_strict(&key.public_key_bytes()[..31], msg, sig.as_ref()).is_err());
-    assert!(verify_strict(key.public_key_bytes(), msg, &sig.as_ref()[..63]).is_err());
-    assert!(verify_strict(key.public_key_bytes(), b"other", sig.as_ref()).is_err());
+    let sig = hex_decode(&key.sign_bytes(msg)).unwrap();
+    verify_strict(key.public_key_bytes(), msg, &sig[..]).unwrap();
+    assert!(verify_strict(&key.public_key_bytes()[..31], msg, &sig[..]).is_err());
+    assert!(verify_strict(key.public_key_bytes(), msg, &sig[..63]).is_err());
+    assert!(verify_strict(key.public_key_bytes(), b"other", &sig[..]).is_err());
 }
 
 #[test]
@@ -717,4 +717,13 @@ fn key_not_listed_as_retired_is_unaffected_and_revoked_still_wins() {
         gate_with_trust(&receipt, &revoked, &policy),
         Err(ReceiptVerificationError::KeyRevoked { .. })
     ));
+}
+
+/// `forge-ci-drops-flowd-server-link`: the key type forge-ci signs with is the
+/// one flowd verifies against, not a lookalike.
+#[test]
+fn the_flowd_key_type_is_the_forge_core_key_type() {
+    let key: forge_core::receipt_key::ReceiptKey = test_key();
+    let _same: ReceiptKey = key.clone();
+    assert_eq!(key.public_key_hex(), TEST_PUBLIC_KEY_HEX);
 }

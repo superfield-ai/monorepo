@@ -50,7 +50,7 @@ pub(crate) fn ci_step_record(
     // The node's receipt key, then the code repository and its trunk ref (the
     // latter two are read only for a policy that pins a manifest).
     (receipt_key, repo, trunk_ref): (
-        Option<&forge_flowd::receipt::ReceiptKey>,
+        Option<&forge_core::receipt_key::ReceiptKey>,
         &std::path::Path,
         &str,
     ),

@@ -306,10 +306,9 @@ fn stale_dependency_table_is_refused() {
         "the stale table's forge-supervisor row was not refused:\n{all}"
     );
     assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("row `forge-ci` omits its [dependencies] edge to `forge-flowd`")),
-        "the stale table's missing forge-ci -> forge-flowd edge was not refused:\n{all}"
+        problems.iter().any(|p| p
+            .contains("row `forge-ci` omits its [dependencies] edge to `forge-flowd-protocol`")),
+        "the stale table's missing forge-ci -> forge-flowd-protocol edge was not refused:\n{all}"
     );
 }
 

@@ -1533,6 +1533,12 @@ pub enum Response {
     Error(ProtocolError),
 }
 
+/// The stderr line prefix flowd adds to a run it stopped on purpose
+/// (`forge_ci::run_was_stopped`); re-exported by `forge_flowd::run_cancel`.
+pub const RUN_STOPPED_PREFIX: &str = "flowd: run stopped: ";
+/// The marker for a run over its output limit; re-exported by `forge_flowd::output`.
+pub const OUTPUT_LIMIT_EXCEEDED: &str = "OUTPUT_LIMIT_EXCEEDED";
+
 #[cfg(test)]
 mod tests {
     use super::*;
