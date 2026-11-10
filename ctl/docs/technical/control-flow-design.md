@@ -1,7 +1,7 @@
 # Control flow design: one reducer, thin drivers, flowd as authority
 
-**Status: proposal, 2026-11-10.** Nothing here is decided until the owner
-answers [Owner decisions](#owner-decisions). This document is the design that
+**Status: adopted 2026-11-10.** The owner settled the four
+[Owner decisions](#owner-decisions) on 2026-11-10. This document is the design that
 [`control-flow-problem-definition.md`](control-flow-problem-definition.md)
 asks for. It keeps that document's requirements R1 to R12 and its solution
 shape: one pure `reduce`, closed strategies, and an event log. It adds one use
@@ -164,9 +164,12 @@ the wake-up.
 flowd keeps its written role: grants, secrets, confined spawn, gates, and the
 audit log. Three things change.
 
-- **Pins, not copies.** A registered project names a flow file by path and
-  digest in a registered source object. flowd resolves the file itself and
-  reads the steps with the shared parser. `gate_workflow` step lists and the
+- **Pins, not copies.** A registered project names its gate flow file by
+  path. flowd reads that file from the trunk commit the candidate is measured
+  against, never from the candidate's own tree, and reads the steps with the
+  shared parser. It records the file's path and digest in the manifest. A
+  change to the gate file takes effect once it merges, with no operator
+  re-pin (owner decision 2). `gate_workflow` step lists and the
   step lists of application registrations go away. The rule of zero
   caller-asserted scope is kept: a caller still sends only a pin (R7).
 - **One CI gate source.** The flow file in the repository is the only list of
@@ -265,12 +268,14 @@ Steps 1 to 5 change no design. They make the code match the documents. Steps
 
 ## Owner decisions
 
-| # | Decision | Why the owner must decide |
-|---|---|---|
-| 1 | `forge-flow-model` and `forge-flow` move to the shared `crates/` directory, and Melt may link them | It touches Melt's decision of 2026-10-30 and ctl's rule that the harness links no product |
-| 2 | flowd's policy names a flow file by digest and no longer holds step lists | It changes `flowd-transports.md` 7.1 and 7.1.1 and every operator's `policy.yaml` |
-| 3 | An unconfined `run` step is refused outside `--debug-no-sandbox` | It ends a behaviour that `crates/ci/src/exec.rs:12-26` left open on purpose |
-| 4 | `melt-worker` gains a parked outcome | It changes the worker contract |
+Settled by the owner on 2026-11-10.
+
+| # | Decision | Answer | Basis |
+|---|---|---|---|
+| 1 | `forge-flow-model` and `forge-flow` move to the shared `crates/` directory, and Melt may link them | Yes | `docs/engineering-strategy.md` lets Melt link listed Superfield libraries and bars only the harness binaries from products. Out of `ctl/`, the two crates are libraries, not harness. |
+| 2 | Where a gate's steps come from, and how a change to them takes effect | The gate flow file on trunk. A merged change takes effect with no operator re-pin | Owner answer. A candidate is still gated by trunk's file, never its own, which keeps the rule of `policy-pinned-manifest` that a change cannot erase its own gate. |
+| 3 | An unconfined `run` step is refused outside `--debug-no-sandbox` | Yes | `universal-isolation.md`, `flowd.md`, and `architecture.md` already say a run step is never unconfined. |
+| 4 | `melt-worker` gains a parked outcome | Yes | Melt puts slow work on the queue and runs sparse workers. A worker blocked for hours breaks both. The change is additive. |
 
 ## Open questions
 
