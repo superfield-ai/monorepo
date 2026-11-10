@@ -329,6 +329,39 @@ fn a_hold_asked_for_during_a_prune_waits_for_the_prune() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `flowd-tenant-isolation-and-merge-lock-leak`: a gate that stays locked (a
+/// prune that never ends, or a leaked descriptor) makes a waiting hold refuse
+/// by name inside its bound instead of blocking forever.
+#[test]
+fn hold_waits_for_prune_are_bounded() {
+    let dir = scratch("bounded");
+    let holds = ImageHolds::at(dir.join("holds"));
+    std::fs::create_dir_all(holds.dir()).unwrap();
+    let gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(holds.dir().join(".prune.lock"))
+        .unwrap();
+    gate.lock().unwrap();
+    let started = std::time::Instant::now();
+    let err = holds
+        .hold_waiting("forge-sandbox/aaaa", std::time::Duration::from_millis(200))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{err}"
+    );
+    assert!(err.contains(".prune.lock"), "{err}");
+    assert!(err.contains("not released within"), "{err}");
+    drop(gate);
+    holds
+        .hold_waiting("forge-sandbox/aaaa", std::time::Duration::from_millis(200))
+        .expect("a released gate is taken at once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const CHILD_DIR_ENV: &str = "FORGE_IMAGE_HOLD_TEST_CHILD_DIR";
 const CHILD_READY: &str = "IMAGE-HOLD-CHILD-READY";
 

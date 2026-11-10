@@ -25,6 +25,11 @@ fn default_config_path() -> Result<PathBuf, String> {
 }
 
 fn main() -> ExitCode {
+    // `flowd-tenant-isolation-and-merge-lock-leak`: a parent's `flock(1)` lock
+    // is an inherited descriptor. flowd serves several consumers and outlives
+    // the process that started it, so it must hold nothing it did not open.
+    // First thing, before this process opens a descriptor of its own.
+    forge_core::inherited_fds::close_inherited_fds();
     let startup_start = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
 

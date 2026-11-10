@@ -357,6 +357,157 @@ fn external_authority_endpoint_never_auto_spawns() {
     );
 }
 
+/// `flowd-tenant-isolation-and-merge-lock-leak`: what a lock-holding caller
+/// leaks into a daemon it lazily spawns.
+///
+/// The holder takes `flock(LOCK_EX)` on a file through a descriptor that is
+/// NOT close-on-exec, exactly as `flock(1)` does for the command it runs.
+/// Serialised with a mutex: the defeat run below deliberately lets a spawned
+/// daemon inherit descriptors, and one test's leaked copy must not land in the
+/// other test's daemon.
+static FD_LEAK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct SpawnedUnderLock {
+    pid: i32,
+    lock_path: PathBuf,
+    holder: Option<std::fs::File>,
+}
+
+impl Drop for SpawnedUnderLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn spawn_under_lock(name: &str, defeat_run: bool) -> SpawnedUnderLock {
+    use std::os::unix::io::AsRawFd;
+    let mut env = blank_flowd_bin_and_path();
+    let dir = scratch_dir(name);
+    env.set("FLOWD_BIN", Some(fixture_binary(&dir)));
+    let socket_path = dir.join("flowd.sock");
+    let marker = dir.join("spawn-marker");
+    let config_path = fixture_config(&dir, &socket_path, 60, Some(&marker));
+    env.set("FLOWD_CONFIG", Some(&config_path));
+
+    let lock_path = dir.join("superfield-merge.lock");
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    unsafe {
+        // `flock(1)` leaves its descriptor inheritable.
+        assert_eq!(libc::fcntl(holder.as_raw_fd(), libc::F_SETFD, 0), 0);
+        assert_eq!(libc::flock(holder.as_raw_fd(), libc::LOCK_EX), 0);
+    }
+
+    let mut inputs = env.inputs();
+    inputs.inherit_fds_defeat_run = defeat_run;
+    let outcome = ensure_flowd_reachable_with(&socket_path, &inputs);
+    assert!(matches!(outcome, SpawnOutcome::Spawned), "{outcome:?}");
+    let pid: i32 = std::fs::read_to_string(&marker)
+        .expect("the fixture writes its pid to the marker at startup")
+        .trim()
+        .parse()
+        .unwrap();
+    SpawnedUnderLock {
+        pid,
+        lock_path,
+        holder: Some(holder),
+    }
+}
+
+/// Every descriptor of `pid` above 2 with where it points.
+fn open_fds_above_stderr(pid: i32) -> Vec<(i32, String)> {
+    let mut fds = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+    {
+        let fd: i32 = entry.file_name().to_string_lossy().parse().unwrap();
+        if fd > 2 {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                fds.push((fd, target.display().to_string()));
+            }
+        }
+    }
+    fds
+}
+
+/// `flock(LOCK_EX | LOCK_NB)` on `path` through a fresh open file description:
+/// whether the lock is free right now.
+fn lock_is_free(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let probe = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// The lazy spawn hands the daemon only stdio. The caller's non-CLOEXEC lock
+/// descriptor is not among the daemon's descriptors, and the lock is free the
+/// moment its holder lets go, while the daemon is still running.
+#[test]
+fn spawned_flowd_holds_no_inherited_fd() {
+    let _serial = FD_LEAK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spawned = spawn_under_lock("no-inherited-fd", false);
+    let lock = std::fs::canonicalize(&spawned.lock_path).unwrap();
+
+    let fds = open_fds_above_stderr(spawned.pid);
+    for (fd, target) in &fds {
+        assert!(
+            target.starts_with("socket:") || target.starts_with("anon_inode:"),
+            "fd {fd} of the spawned daemon is inherited, not its own: {target}"
+        );
+        assert_ne!(
+            std::path::Path::new(target),
+            lock,
+            "fd {fd} of the spawned daemon points at the caller's lock file"
+        );
+    }
+
+    assert!(
+        !lock_is_free(&spawned.lock_path),
+        "the holder still holds the lock before it exits"
+    );
+    drop(spawned.holder.take());
+    assert!(
+        std::path::Path::new(&format!("/proc/{}", spawned.pid)).exists(),
+        "the spawned daemon is still running"
+    );
+    assert!(
+        lock_is_free(&spawned.lock_path),
+        "the lock must be free once its holder exits, with the daemon still running"
+    );
+}
+
+/// Defeat run for [`spawned_flowd_holds_no_inherited_fd`]: with the pre-exec
+/// step that keeps the caller's descriptors out of the daemon switched off,
+/// the same arrangement leaks the lock file into the daemon and the lock stays
+/// held after its holder is gone. This is what the test above would see
+/// without the fix.
+#[test]
+fn defeat_run_without_the_fd_close_the_daemon_keeps_the_lock() {
+    let _serial = FD_LEAK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spawned = spawn_under_lock("defeat-fd-close", true);
+    let lock = std::fs::canonicalize(&spawned.lock_path).unwrap();
+
+    let leaked = open_fds_above_stderr(spawned.pid)
+        .into_iter()
+        .any(|(_, target)| std::path::Path::new(&target) == lock);
+    assert!(
+        leaked,
+        "without the close, the daemon inherits the lock file"
+    );
+
+    drop(spawned.holder.take());
+    assert!(
+        !lock_is_free(&spawned.lock_path),
+        "without the close, the daemon's copy keeps the lock held after its holder exits"
+    );
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_61369d38() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

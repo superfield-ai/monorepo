@@ -198,6 +198,11 @@ const GATE_FILE: &str = ".prune.lock";
 /// Every hold file ends in this.
 const HOLD_SUFFIX: &str = ".hold";
 
+/// The longest a hold or a prune waits for the gate. A prune removes tags one
+/// by one, so the bound is generous, and a gate held past it is refused by name
+/// (`flowd-tenant-isolation-and-merge-lock-leak`).
+pub const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 static NEXT_HOLD: AtomicU64 = AtomicU64::new(0);
 
 /// The directory where holds live. Every process that resolves or prunes
@@ -277,9 +282,18 @@ impl ImageHolds {
     /// Hold `tag` until the returned [`ImageHold`] drops or this process
     /// ends. Waits while a prune is removing tags.
     pub fn hold(&self, tag: &str) -> Result<ImageHold, String> {
+        self.hold_waiting(tag, GATE_WAIT)
+    }
+
+    /// [`Self::hold`] that waits at most `wait` for a prune to finish.
+    pub fn hold_waiting(&self, tag: &str, wait: std::time::Duration) -> Result<ImageHold, String> {
         let gate = self.gate()?;
-        gate.lock_shared()
-            .map_err(|e| format!("cannot lock {}: {e}", self.dir.join(GATE_FILE).display()))?;
+        crate::bounded_lock::lock_bounded(
+            &gate,
+            crate::bounded_lock::LockMode::Shared,
+            wait,
+            &self.dir.join(GATE_FILE),
+        )?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -314,8 +328,12 @@ impl ImageHolds {
     /// gate stays locked until the returned file drops.
     fn held_tags(&self) -> Result<(File, Vec<String>), String> {
         let gate = self.gate()?;
-        gate.lock()
-            .map_err(|e| format!("cannot lock {}: {e}", self.dir.join(GATE_FILE).display()))?;
+        crate::bounded_lock::lock_bounded(
+            &gate,
+            crate::bounded_lock::LockMode::Exclusive,
+            GATE_WAIT,
+            &self.dir.join(GATE_FILE),
+        )?;
         let entries = std::fs::read_dir(&self.dir)
             .map_err(|e| format!("cannot read {}: {e}", self.dir.display()))?;
         let mut held = Vec::new();

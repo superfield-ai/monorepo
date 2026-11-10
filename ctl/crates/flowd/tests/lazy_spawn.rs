@@ -26,6 +26,8 @@
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
 
+mod real_flowd_support;
+
 use forge_core::bound::wire;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -270,6 +272,7 @@ fn spawn_inputs(binary: Option<PathBuf>, config_path: PathBuf, poll_secs: u64) -
         endpoint: None,
         config_path: Ok(config_path),
         poll_timeout: Duration::from_secs(poll_secs),
+        inherit_fds_defeat_run: false,
     }
 }
 
@@ -493,6 +496,59 @@ fn every_spawn_failure_reason_is_reported_and_the_refusal_wording_is_unchanged()
     assert!(
         refusal.contains("flowd is not running or not reachable at"),
         "{refusal}"
+    );
+}
+
+/// `flowd-tenant-isolation-and-merge-lock-leak`: the real `flowd`, started
+/// with a flocked descriptor (fd 7) open, closes it at startup. After its
+/// socket answers, no descriptor of the daemon points at the file, and the
+/// lock is free once the holder lets go.
+#[test]
+fn startup_closes_inherited_fds() {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let _lock = real_flowd_support::lock_against_concurrent_reconcile_orphans_tests();
+    let install = real_flowd_support::build_scratch_install("closes-fds");
+    let lock_path = install.dir.join("superfield-merge.lock");
+    let holder = real_flowd_support::hold_lock_inheritable(&lock_path);
+    let source = holder.as_raw_fd();
+
+    let mut command = std::process::Command::new(real_flowd_support::flowd_binary());
+    command
+        .arg("--config")
+        .arg(&install.config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    unsafe {
+        command.pre_exec(move || {
+            // fd 7 is inherited without close-on-exec: `dup2` clears the flag.
+            if libc::dup2(source, 7) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("spawn the real flowd binary");
+    let pid = child.id();
+    if !real_flowd_support::wait_for_socket(&install.socket_path, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "flowd never bound its socket.\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _reaper = Reaper(child);
+
+    assert!(
+        real_flowd_support::fds_pointing_at(pid, &lock_path).is_empty(),
+        "flowd holds a descriptor on the caller's lock file after its socket answered"
+    );
+    drop(holder);
+    assert!(
+        real_flowd_support::lock_is_free(&lock_path),
+        "the lock must be free once the caller lets go, with flowd still running"
     );
 }
 

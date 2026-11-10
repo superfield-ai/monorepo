@@ -10,6 +10,7 @@ pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;
 pub mod ci_backend;
+pub mod inherited_fds;
 pub mod lanes;
 // `{{steps.<id>.output}}` binding, shared with the parser and the harness.
 pub use forge_flow_model::bindings;
