@@ -192,6 +192,37 @@ of state, and the answer is allowed to differ per kind.**
    until they move onto the driver. The format is fixed now
    so that the log is stable when the first host writes it.
 
+   **Decision (10 November 2026, `workctl-loops-on-the-flow-driver`): workctl's
+   record stays the row, and the driver is seeded from it.** This settles open
+   question 2 of the control flow design, running executions at the cut-over.
+   `workctl flow auto`, `work`, `loop`, `loop --parallel` and `run` advance on
+   the driver through `RowLog`, a `LogStore` whose log is the execution's
+   `flow_executions` row. An execution that was in flight when the new build
+   started is not copied into an `events.jsonl`, and it does not finish on the
+   old loop, because the old loop is deleted. The driver asks the store for a
+   seed when the log is empty. `RowLog` answers with `ExecState::adopt`: the row's
+   current step in flight under the next attempt number, the row's budget, spend
+   and halt carried over. No `started` event is appended, and the driver writes
+   every step back to the same row. Reasons, from canon: (1) the row is the only
+   record `status`, the execution map, resumable workers and the round judge
+   read, and a second record that could disagree with it is the way a step is
+   advanced twice or stranded; (2) a replay of the row into events cannot be
+   exact, because the row keeps each reply cut to 4000 characters and a replay
+   that reduced a cut `expect: json` reply could route differently; (3)
+   `flow_advance` already projects `reduce` onto the row through the same
+   `adopt` call, and parity tests hold both to one result; (4) the file log is
+   still the host of `workctl flow run --once`, which has no row, so nothing in
+   step 7 changes. The cost is that workctl has no log to replay after a
+   SIGKILL. That is the behaviour step 7 documents for the vendor and run
+   ports: neither honours the attempt key, the vendor policy walk recovers a
+   reply it already recorded, and `tool_step` reuses a run outcome it already
+   recorded. Moving workctl's record from the row to the log is a later step, and
+   it would add one event that carries a row (an `adopted` event) rather than
+   replay one. `one_driver` covers the cut-over: an execution recorded two steps
+   in by the old loop finishes exactly once, and
+   `ctl/scripts/defeat-one-driver.sh` makes the driver start it over to show the
+   test fails.
+
    One line is one JSON object with no newline inside it. Every line has `seq`,
    its position from 0, and exactly one of `event` or `command`, which names the
    record's kind.

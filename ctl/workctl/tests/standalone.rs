@@ -317,6 +317,69 @@ fn work_no_worktree_without_sync_works_with_no_forgectl_anywhere() {
     );
 }
 
+/// `workctl-loops-on-the-flow-driver`: the budget flag reaches an execution
+/// that `work` starts, the execution halts before its second paid step, the
+/// command fails, and the halt is on record.
+#[test]
+fn work_with_a_token_budget_halts_and_says_so_in_status() {
+    let fx = Fixture::new("work-budget");
+    let agent = fx.root.join("agent.sh");
+    std::fs::write(&agent, "#!/bin/sh\necho x >> \"$0.calls\"\necho '{\"result\": \"ok\", \"tokens\": 50}'\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fx.workctl_setup(&[
+        "vendor",
+        "register",
+        "metered",
+        "--binary",
+        agent.to_str().unwrap(),
+        "--args={prompt}",
+        "--prompt-via",
+        "arg",
+        "--output",
+        "json",
+        "--usage-tokens-field",
+        "tokens",
+    ]);
+    let flow = fx.root.join("loops.yaml");
+    std::fs::write(
+        &flow,
+        "name: loops\nsteps:\n  - id: a\n    prompt: \"a\"\n    expect: text\n    default: b\n  - id: b\n    prompt: \"b\"\n    expect: text\n    default: a\n",
+    )
+    .unwrap();
+    fx.workctl_setup(&["flow", "register", "loops", "--file", flow.to_str().unwrap()]);
+    fx.add_feature("demo");
+
+    let out = fx.workctl_no_forge(&[
+        "work",
+        "--vendor",
+        "metered",
+        "--flow",
+        "loops",
+        "--no-worktree",
+        "--debug-no-sandbox",
+        "--budget-tokens",
+        "1",
+    ]);
+    assert!(
+        !out.status.success(),
+        "a halted feature is a failed round:\nstdout:\n{}\nstderr:\n{}",
+        stdout_of(&out),
+        stderr_of(&out)
+    );
+    let calls = std::fs::read_to_string(format!("{}.calls", agent.display())).unwrap_or_default();
+    assert_eq!(calls.lines().count(), 1, "the second paid step never ran:\n{}", stdout_of(&out));
+
+    let status = fx.workctl_no_forge(&["status", "--json"]);
+    let text = stdout_of(&status);
+    assert!(
+        text.contains("halted: budget exhausted"),
+        "status reports the halt as budget exhausted:\n{text}"
+    );
+}
+
 // --- Commands that do need forgectl (criteria 2 and 4) ---
 
 /// One assertion, reused by every forge-requiring scenario below: refused

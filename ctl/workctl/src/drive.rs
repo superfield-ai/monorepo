@@ -224,6 +224,8 @@ impl LogStore for RowLog<'_, '_> {
             return Ok(());
         };
         let step_recorded = exec.state.executed.len() != state.flow.executed.len();
+        #[cfg(test)]
+        count_recorded(job, state.flow.executed.len().saturating_sub(exec.state.executed.len()));
         if exec.state != state.flow {
             exec.state = state.flow.clone();
             changed = true;
@@ -279,6 +281,32 @@ impl LogStore for RowLog<'_, '_> {
         }));
         Err(message)
     }
+}
+
+/// Test hook: how many steps each execution was recorded through this driver.
+/// `one_driver.rs` compares it with the steps the execution holds, so a loop
+/// that advances an execution anywhere else is caught.
+#[cfg(test)]
+static COUNTED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn count_recorded(job: &Job<'_>, steps: usize) {
+    if steps == 0 {
+        return;
+    }
+    let key = format!("{}#{}", job.db_path.display(), job.exec_id);
+    let mut counted = COUNTED.lock().unwrap();
+    match counted.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, n)) => *n += steps,
+        None => counted.push((key, steps)),
+    }
+}
+
+/// The steps the driver recorded for `exec_id` of the store at `db_path`.
+#[cfg(test)]
+pub fn counted(db_path: &Path, exec_id: &str) -> usize {
+    let key = format!("{}#{}", db_path.display(), exec_id);
+    COUNTED.lock().unwrap().iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
 }
 
 // --- RunPort ---

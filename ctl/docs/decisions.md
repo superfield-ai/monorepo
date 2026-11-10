@@ -3,6 +3,19 @@
 Entries record a build that a library could have covered, and the step of "Buy versus build"
 (`docs/engineering-strategy.md`, section 3) that decided it. Newest first.
 
+## 10 November 2026: workctl executions stay rows, and the driver is seeded from them (`workctl-loops-on-the-flow-driver`)
+
+- **Question.** Design open question 2: does a `flow_executions` row in flight at the cut-over migrate to an event log,
+  or finish on the old loop?
+- **Decision.** Neither. The row stays the record. `RowLog`, a `LogStore` over the row, seeds the driver with
+  `ExecState::adopt` when the log is empty, so an in-flight execution finishes on the new driver, once, from the step its
+  row stands on. No library and no new format. The full reasons are in `technical/store-formats.md`, decision 6.
+- **Hard rule met.** The execution is not stranded, because its current step is in flight. It is not advanced twice,
+  because one loop advances it and one record holds the result. `one_driver` has the test, and
+  `scripts/defeat-one-driver.sh` has the defeat run.
+- **Not claimed.** The vendor CLI port and the run executor port do not honour the attempt key. A SIGKILL between the
+  effect and the row save still reissues that one step, as step 7 states.
+
 ## 31 October 2026: the fastenv wire adapter speaks the frames and adds no library (`ctl-native-ci-wire-adapter`)
 
 - **Question.** Should ctl link fastenv's client (`fastenv::backend::WireBackend`) or melt-runtime to reach the native
