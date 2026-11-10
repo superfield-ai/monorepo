@@ -292,7 +292,7 @@ pub(crate) use crate::config_sections::{current_config_version, default_grep_hor
 // data-and-enum extraction with no behaviour moved, made purely to stay under
 // this workspace's per-file navigation ceiling (`tests/source_layout.rs`).
 use crate::config_keys::{
-    check_layer_keys, no_empty_entries, quoted_list, validate_branch, validate_env_pointer, Which,
+    check_layer_keys, no_empty_entries, validate_branch, validate_env_pointer, Which,
 };
 
 // --- Reading a file ---
@@ -356,27 +356,13 @@ impl ProjectConfig {
                 ));
             }
         }
-        for step in &self.ci.workflow {
-            if step.name.is_empty() || step.run.is_empty() {
-                return Err(format!(
-                    "{} declares a CI step with an empty 'name' or 'run'. A step with no \
-                     name cannot be required and a step with nothing to run cannot go \
-                     green, so both halves are mandatory.",
-                    file
-                ));
-            }
-            capability_names::validate_names(&step.capabilities, file, Some(&step.name))?;
-            crate::cache::validate_mounts(&step.cache)
-                .map_err(|why| format!("{} ci.workflow step '{}': {}", file, step.name, why))?;
-        }
+        validate_workflow_ref(&self.ci.workflow, file)?;
         if !self.ci.command.is_empty() && !self.ci.workflow.is_empty() {
             return Err(format!(
                 "{} sets both 'ci.command' and 'ci.workflow', which are two answers to \
-                 one question: '{}' as the single step, or the named steps {}. Keep one \
-                 of them.",
-                file,
-                self.ci.command,
-                quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
+                 one question: '{}' as the single step, or the run steps of the flow file \
+                 '{}'. Keep one of them.",
+                file, self.ci.command, self.ci.workflow
             ));
         }
         capability_names::validate_names(&self.ci.capabilities, file, None)?;
@@ -385,7 +371,9 @@ impl ProjectConfig {
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
-            let declared_in_workflow = self.ci.workflow.iter().any(|step| &step.name == check);
+            // The step ids live in the flow file, which this parse does not
+            // read, so a project that names one cannot be checked here.
+            let declared_in_workflow = !self.ci.workflow.is_empty();
             // `"ci"` is satisfiable without any `ci.workflow` step: it is the
             // literal name `run_ci` (`crates/workflow/src/lib.rs`) writes a
             // result under for a plain `ci.command` run — see
@@ -401,16 +389,9 @@ impl ProjectConfig {
                      nothing can never go green.",
                     file,
                     check,
-                    if self.ci.workflow.is_empty() && self.ci.command.is_empty() {
-                        "no step in 'ci.workflow' declares that name, 'ci.workflow' declares \
-                         no steps at all, and 'ci.command' is not set either."
+                    if self.ci.command.is_empty() {
+                        "'ci.workflow' names no flow file and 'ci.command' is not set either."
                             .to_string()
-                    } else if !self.ci.workflow.is_empty() {
-                        format!(
-                            "no step in 'ci.workflow' declares that name. The declared steps \
-                             are {}.",
-                            quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
-                        )
                     } else {
                         format!(
                             "'ci.command' is set, and the only check name a plain \
@@ -651,7 +632,8 @@ pub struct Config {
     pub ci_prefetch: Resolved<Vec<crate::ci_prefetch::PrefetchEntry>>,
     /// `ci.profiles` (`ci-docs-only-profile`); empty means no light profile.
     pub ci_profiles: Resolved<Vec<crate::ci_profile::CiProfile>>,
-    pub ci_workflow: Resolved<Vec<CiStep>>,
+    /// `ci.workflow`: the repository path of the gate flow file. Empty is unset.
+    pub ci_workflow: Resolved<String>,
     pub required_checks: Resolved<Vec<String>>,
     /// Image `run-ci`/`ci-exec` confine the CI command in. Empty means "fall
     /// back to `sandbox_image`" — see [`Config::effective_ci_image`], the one
@@ -755,7 +737,7 @@ impl Default for Config {
             ci_cache: Resolved::default_of(Vec::new()),
             ci_prefetch: Resolved::default_of(Vec::new()),
             ci_profiles: Resolved::default_of(Vec::new()),
-            ci_workflow: Resolved::default_of(Vec::new()),
+            ci_workflow: Resolved::default_of(String::new()),
             required_checks: Resolved::default_of(Vec::new()),
             ci_image: Resolved::default_of(String::new()),
             ci_env: Resolved::default_of(Vec::new()),
@@ -871,8 +853,8 @@ impl Config {
     /// satisfy a lookup built here. Use [`Self::ci_cost_workflow_hash`]
     /// wherever a hash is compared against a `run-ci` result.
     ///
-    /// Hashes `ci_command`, `ci_capabilities`, named `ci.workflow` step
-    /// `name`/`run`/`capabilities`/`secrets`, `ci_env`, and `ci_docker_args`.
+    /// Hashes `ci_command`, `ci_capabilities`, the `ci.workflow` path,
+    /// `ci_env`, and `ci_docker_args`.
     /// Excludes `required_checks` and `ci_image`/`sandbox_image` (see
     /// [`Self::effective_ci_image`]).
     #[deprecated(
@@ -887,22 +869,8 @@ impl Config {
             bytes.extend(capability.as_bytes());
             bytes.push(0);
         }
-        for step in &self.ci_workflow.value {
-            bytes.extend(step.name.as_bytes());
-            bytes.push(0);
-            bytes.extend(step.run.as_bytes());
-            bytes.push(0);
-            for capability in &step.capabilities {
-                bytes.extend(capability.as_bytes());
-                bytes.push(0);
-            }
-            bytes.push(0);
-            for secret in &step.secrets {
-                bytes.extend(secret.as_bytes());
-                bytes.push(0);
-            }
-            bytes.push(0);
-        }
+        bytes.extend(self.ci_workflow.value.as_bytes());
+        bytes.push(0);
         bytes.push(0);
         for e in &self.ci_env.value {
             bytes.extend(e.as_bytes());
@@ -977,6 +945,24 @@ impl Config {
         }
         fnv1a_hex(&encoded)
     }
+}
+
+/// `ci.workflow` names a file inside the repository: relative, and never
+/// leaving it.
+fn validate_workflow_ref(path: &str, file: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    if path.trim() != path
+        || path.starts_with('/')
+        || path.split('/').any(|part| part.is_empty() || part == "..")
+    {
+        return Err(format!(
+            "{file} sets 'ci.workflow' to {path:?}, which is not a repository-relative path to \
+             a flow file, such as `.forgectl/gate.yaml`."
+        ));
+    }
+    Ok(())
 }
 
 /// FNV-1a, 64-bit, rendered as 16 lowercase hex digits.

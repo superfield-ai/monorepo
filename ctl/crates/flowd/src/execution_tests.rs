@@ -11,6 +11,7 @@
 // on any host, so no test silently skips when Docker is absent.
 
 use super::*;
+use forge_flowd_protocol::ManifestStep;
 use forge_flowd_proto_grpc::DurableStore;
 use std::collections::HashSet;
 use std::path::Path;
@@ -72,17 +73,40 @@ fn manifest_step(id: &str, command: &str) -> ManifestStep {
     }
 }
 
+/// The path of the gate flow file every fixture project pins.
+const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+/// Write `text` at `GATE_FLOW_PATH` in the repository at `repo` and commit it
+/// on the checked-out branch (`main` for every fixture repository), so the
+/// destination's tip holds the gate file the project pins. A directory that
+/// is not a git repository is left alone: the project then pins a digest no
+/// repository will ever match.
+fn commit_gate_flow(repo: &Path, text: &str) {
+    if !repo.join(".git").exists() {
+        return;
+    }
+    std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+    std::fs::write(repo.join(GATE_FLOW_PATH), text).unwrap();
+    git(repo, &["add", GATE_FLOW_PATH]);
+    git(repo, &["commit", "-m", "gate flow", "--allow-empty"]);
+}
+
+/// A registered project that pins a gate flow file with `steps`, which is
+/// committed to the repository's trunk (`main`). The steps live only in that
+/// file: the project holds a path and a digest.
 fn project(project_id: &str, repository: &str, steps: Vec<ManifestStep>) -> RegisteredProject {
+    let pairs: Vec<(&str, &str)> = steps
+        .iter()
+        .map(|s| (s.id.as_str(), s.command.as_str()))
+        .collect();
+    let (text, gate_flow) = forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, &pairs);
+    commit_gate_flow(Path::new(repository), &text);
     RegisteredProject {
         project_id: project_id.to_string(),
         repository: repository.to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/heads/staging/merge".to_string()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-            name: "gate".to_string(),
-            steps,
-        },
-        policy_adoption: None,
+        gate_flow,
         execution_profile: "ci-unprivileged".to_string(),
         image: "ci-image:latest".to_string(),
         builder_image: "docker:27".to_string(),
@@ -156,7 +180,7 @@ impl ScriptStepRunner {
     }
 }
 
-impl StepRunner for ScriptStepRunner {
+impl AttemptStepRuntime for ScriptStepRunner {
     fn run(
         &self,
         command: &str,
@@ -317,7 +341,7 @@ fn harness(projects: HashMap<String, RegisteredProject>, repos_root: PathBuf, ru
     let clock = Arc::new(AtomicU64::new(1000));
     let clock_handle = Arc::clone(&clock);
     let engine = AttemptEngine::new(projects, durable, repos_root, run_root.clone())
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_runtime_supervisor(
             Arc::clone(&supervisor) as Arc<dyn crate::attempt_state::RuntimeSupervisor>
         )
@@ -760,7 +784,7 @@ fn cancelling_a_running_step_never_releases_its_workspace_or_slot_before_the_ste
         started: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
     }
-    impl StepRunner for BlockingRunner {
+    impl AttemptStepRuntime for BlockingRunner {
         fn run(
             &self,
             _command: &str,
@@ -938,10 +962,13 @@ fn developer_mutable_workspace_runs_are_labeled_non_gating() {
     let dev_workspace = root.join("runs").join("dev-workspace");
     std::fs::create_dir_all(&dev_workspace).unwrap();
     std::fs::write(dev_workspace.join("WIP.txt"), "wip").unwrap();
+    // The steps are the pinned gate file's even for a developer run, so the
+    // registered repository must have a trunk to read it from.
+    let (repo, _initial) = init_repo(&root, "ctl");
     let mut projects = HashMap::new();
     projects.insert(
         "ctl".to_string(),
-        project("ctl", "/never-used-repo", vec![manifest_step("a", "true")]),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]),
     );
     let h = harness(projects, root.join("repos"), root.join("runs"));
 
@@ -962,116 +989,47 @@ fn developer_mutable_workspace_runs_are_labeled_non_gating() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-// --- policy adoption ---------------------------------------------------------
+// --- a candidate cannot change the gate steps ----------------------------------
 
-fn repo_with_ci_workflow(root: &Path, name: &str, workflow_yaml: &str) -> (PathBuf, String) {
-    let (repo, _oid) = init_repo(root, name);
-    let config = format!(
-        "ci:\n  workflow:\n{}\n",
-        workflow_yaml
-    );
-    std::fs::write(repo.join(".forgectl.yaml"), config).unwrap();
-    git(&repo, &["add", ".forgectl.yaml"]);
-    git(&repo, &["commit", "-m", "add ci workflow"]);
-    let oid = git(&repo, &["rev-parse", "HEAD"]);
-    (repo, oid)
-}
-
+/// Policy adoption is retired (`flowd-gate-steps-from-pinned-flow-file`): a
+/// candidate's own `.forgectl.yaml` and gate file never contribute steps. The
+/// steps are the pinned file's, read from trunk, whatever the candidate holds.
 #[test]
-fn candidate_workflow_changes_cannot_silently_remove_required_checks() {
-    let root = scratch_root("adoption");
-    let (repo, oid) = repo_with_ci_workflow(
-        &root,
-        "ctl",
-        "    - name: build\n      run: \"echo built\"\n    - name: test\n      run: \"echo tested\"\n",
-    );
-    let mut projects = HashMap::new();
-    let mut p = project(
+fn a_candidates_own_ci_workflow_and_gate_file_cannot_change_the_gate_steps() {
+    let root = scratch_root("no-adoption");
+    let (repo, _initial) = init_repo(&root, "ctl");
+    let p = project(
         "ctl",
         repo.to_str().unwrap(),
-        vec![manifest_step("build", "echo registered-build"), manifest_step("test", "echo registered-test")],
+        vec![
+            manifest_step("build", "echo registered-build"),
+            manifest_step("test", "echo registered-test"),
+        ],
     );
-    p.policy_adoption = Some(forge_flowd_protocol::PolicyAdoptionRule {
-        adopt_source_workflow: true,
-        min_required_steps: 2,
-    });
+    // A candidate that rewrites the gate file to a single weaker step and
+    // names it in its own project file.
+    git(&repo, &["checkout", "-q", "-B", "cand", "main"]);
+    std::fs::write(repo.join(".forgectl.yaml"), "ci:\n  workflow: .forgectl/gate.yaml\n").unwrap();
+    std::fs::write(
+        repo.join(GATE_FLOW_PATH),
+        "name: gate\nsteps:\n  - id: build\n    run: echo sneaky\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "weaken the gate"]);
+    let cand = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let mut projects = HashMap::new();
     projects.insert("ctl".to_string(), p);
     let h = harness(projects, root.join("repos"), root.join("runs"));
-
-    // Adoption applies: the resolved commands come from the verified
-    // source, not from the caller and not from the registry.
     let outcome = h
         .engine
-        .begin(
-            &begin_intent("ctl", &oid, vec!["echo built".to_string(), "echo tested".to_string()]),
-            OperationId::new(),
-            OperationId::new(),
-        )
-        .expect("begin with adopted source workflow");
+        .begin(&begin_intent("ctl", &cand, vec![]), OperationId::new(), OperationId::new())
+        .expect("begin with a candidate that rewrote the gate file");
     let record = h.engine.get_attempt(outcome.execution_id).unwrap();
-    assert_eq!(record.manifest.steps[0].command, "echo built");
-    assert_eq!(record.manifest.steps[1].command, "echo tested");
-
-    // A candidate that drops the required `test` check is refused: policy
-    // adoption can add tests, never remove required checks.
-    let (repo2, oid2) = repo_with_ci_workflow(
-        &root,
-        "ctl2",
-        "    - name: build\n      run: \"echo built\"\n",
-    );
-    let mut projects2 = HashMap::new();
-    let mut p2 = project(
-        "ctl2",
-        repo2.to_str().unwrap(),
-        vec![manifest_step("build", "x"), manifest_step("test", "y")],
-    );
-    p2.policy_adoption = Some(forge_flowd_protocol::PolicyAdoptionRule {
-        adopt_source_workflow: true,
-        min_required_steps: 1,
-    });
-    projects2.insert("ctl2".to_string(), p2);
-    let h2 = harness(projects2, root.join("repos2"), root.join("runs2"));
-    let err = h2
-        .engine
-        .begin(
-            &begin_intent("ctl2", &oid2, vec![]),
-            OperationId::new(),
-            OperationId::new(),
-        )
-        .unwrap_err();
-    assert!(matches!(err, ProtocolError::PolicyDenied(_)), "{:?}", err);
-    assert!(
-        err.to_string().contains("required check test"),
-        "{}",
-        err
-    );
-
-    // Without an explicit adoption rule the registered gate definition is
-    // the only source of steps: the candidate's ci.workflow is ignored.
-    let (repo3, oid3) = repo_with_ci_workflow(
-        &root,
-        "ctl3",
-        "    - name: sneaky\n      run: \"echo sneaky\"\n",
-    );
-    let mut projects3 = HashMap::new();
-    let p3 = project(
-        "ctl3",
-        repo3.to_str().unwrap(),
-        vec![manifest_step("build", "echo registered")],
-    );
-    projects3.insert("ctl3".to_string(), p3);
-    let h3 = harness(projects3, root.join("repos3"), root.join("runs3"));
-    let outcome = h3
-        .engine
-        .begin(
-            &begin_intent("ctl3", &oid3, vec![]),
-            OperationId::new(),
-            OperationId::new(),
-        )
-        .expect("begin without adoption rule");
-    let record = h3.engine.get_attempt(outcome.execution_id).unwrap();
-    assert_eq!(record.manifest.required_step_ids, vec!["build"]);
-    assert_eq!(record.manifest.steps[0].command, "echo registered");
+    assert_eq!(record.manifest.required_step_ids, vec!["build", "test"]);
+    assert_eq!(record.manifest.steps[0].command, "echo registered-build");
+    assert_eq!(record.manifest.steps[1].command, "echo registered-test");
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1249,7 +1207,7 @@ fn builder_records_recipe_context_base_image_entrypoint_and_platform() {
     // confined builder would.
     h.runner
         .answer("docker build", "FLOWD_BUILD_DIGEST=sha256:0123456789abcdef\n");
-    let engine = h.engine.with_step_runner(Arc::clone(&h.runner) as Arc<dyn StepRunner>);
+    let engine = h.engine.with_step_runner(Arc::clone(&h.runner) as Arc<dyn AttemptStepRuntime>);
     let outcome = engine
         .begin(
             &begin_intent("ctl", &oid, vec![]),
@@ -1314,7 +1272,7 @@ fn builder_refuses_when_docker_is_unavailable() {
     );
     let runner = Arc::new(ScriptStepRunner::new());
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| false));
     let err = engine
         .begin(
@@ -1346,7 +1304,7 @@ fn builder_refuses_when_provenance_cannot_be_established() {
     );
     let runner = Arc::new(ScriptStepRunner::new());
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| true));
     // The builder runs but never reports its result digest: provenance
     // cannot be established, so preparation refuses.
@@ -1381,7 +1339,7 @@ fn builder_refuses_a_recipe_without_a_base_image() {
     );
     let runner = Arc::new(ScriptStepRunner::new());
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| true));
     let err = engine
         .begin(
@@ -1462,7 +1420,7 @@ fn reconcile_marks_interrupted_attempts_reconciling_and_holds_their_slot() {
     let clock = Arc::new(AtomicU64::new(2000));
     let clock_handle = Arc::clone(&clock);
     let engine_a = AttemptEngine::new(projects.clone(), Arc::clone(&durable), root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_clock(Arc::new(move || clock_handle.load(Ordering::SeqCst)));
     let outcome = engine_a
         .begin(
@@ -1476,7 +1434,7 @@ fn reconcile_marks_interrupted_attempts_reconciling_and_holds_their_slot() {
     // A fresh engine over the same durable store re-reserves the slot and
     // marks the interrupted attempt Reconciling.
     let engine_b = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_clock(Arc::new(|| 2001));
     let reconciled = engine_b.reconcile().expect("reconcile");
     assert_eq!(reconciled, 1);
@@ -1738,15 +1696,11 @@ fn validate_registered_projects_refuses_invalid_registry_entries() {
         repository: "/srv/git/ctl.git".to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec![],
-        gate_workflow: crate::config::RegisteredWorkflowYaml {
+        gate_flow: forge_flowd_protocol::GateFlowPin {
             name: "gate".to_string(),
-            steps: vec![crate::config::ManifestStepYaml {
-                id: "build".to_string(),
-                command: "true".to_string(),
-                timeout_seconds: None,
-            }],
+            path: ".forgectl/gate.yaml".to_string(),
+            digest: format!("sha256:{}", "ab".repeat(32)),
         },
-        policy_adoption: None,
         execution_profile: "ci-unprivileged".to_string(),
         image: "ci:1".to_string(),
         builder_image: "docker:27".to_string(),
@@ -1778,9 +1732,14 @@ fn validate_registered_projects_refuses_invalid_registry_entries() {
     assert!(err.contains("empty project_id"), "{}", err);
     entry.project_id = "ctl".to_string();
 
-    entry.gate_workflow.steps.clear();
+    entry.gate_flow.digest = "sha256:abc".to_string();
     let err = validate_registered_projects(std::slice::from_ref(&entry)).unwrap_err();
-    assert!(err.contains("no steps"), "{}", err);
+    assert!(err.contains("gate_flow.digest"), "{}", err);
+    entry.gate_flow.digest = format!("sha256:{}", "ab".repeat(32));
+
+    entry.gate_flow.path = "../outside.yaml".to_string();
+    let err = validate_registered_projects(std::slice::from_ref(&entry)).unwrap_err();
+    assert!(err.contains("gate_flow.path"), "{}", err);
 }
 
 #[test]
@@ -1791,13 +1750,10 @@ projects:
     repository: /srv/git/ctl.git
     protected_destination: refs/heads/main
     allowed_staging_refs: [refs/heads/staging/merge]
-    gate_workflow:
+    gate_flow:
       name: gate
-      steps:
-        - id: build
-          command: "cargo build --release"
-        - id: test
-          command: "cargo test --workspace"
+      path: .forgectl/gate.yaml
+      digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
     execution_profile: ci-unprivileged
     image: "dockerfile:ci/Dockerfile"
     builder_image: "ci:test-suite"
@@ -1810,7 +1766,7 @@ projects:
 "#;
     let config: crate::config::PolicyConfig = serde_saphyr::from_str(yaml).unwrap();
     assert_eq!(config.projects.len(), 1);
-    assert_eq!(config.projects[0].gate_workflow.steps.len(), 2);
+    assert_eq!(config.projects[0].gate_flow.path, ".forgectl/gate.yaml");
     assert_eq!(config.projects[0].builder_platform, "linux/amd64");
     let registry = validate_registered_projects(&config.projects).expect("valid");
     let p = &registry["ctl"];
@@ -1850,7 +1806,7 @@ fn attempt_succeeded_signs_and_attaches_execution_receipt() {
     std::fs::create_dir_all(&run_root).unwrap();
 
     let engine = AttemptEngine::new(projects, durable, repos_root, run_root)
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_docker_probe(Arc::new(|| true))
         .with_clock(Arc::new(|| 1000))
         .with_receipt_key(Arc::new(key));

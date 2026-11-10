@@ -2,9 +2,10 @@
 //! (`policy-pinned-manifest`).
 //!
 //! A [`PinnedPolicy`] is read from the *expected trunk* object, never from
-//! the candidate. It names the gate steps, the image, the execution
-//! profile, the network policy and the secret version ids a gate attempt is
-//! allowed to use. Its [`PinnedPolicy::revision`] is the digest recorded in
+//! the candidate. It names the gate flow file by path and digest (it holds
+//! no step list: the steps are read from that file), the image, the
+//! execution profile, the network policy and the secret version ids a gate
+//! attempt is allowed to use. Its [`PinnedPolicy::revision`] is the digest recorded in
 //! [`crate::ExecutionManifest::policy_revision`], and therefore (through the
 //! manifest digest a receipt signs) in every receipt.
 //!
@@ -18,7 +19,7 @@
 //! trunk object, and carries that pin into the signed manifest. Both read
 //! policy from trunk; neither trusts the candidate's copy.
 
-use crate::{jcs, ExecutionManifest, ManifestStep, SecretReference};
+use crate::{jcs, ExecutionManifest, GateFlowPin, ManifestStep, SecretReference};
 use serde::{Deserialize, Serialize};
 
 /// Approved, trunk-pinned policy for one project's gate.
@@ -31,9 +32,9 @@ pub struct PinnedPolicy {
     pub trunk_oid: String,
     /// `"sha1"` or `"sha256"`.
     pub object_format: String,
-    pub workflow: String,
-    /// Every step here is required, in order.
-    pub steps: Vec<ManifestStep>,
+    /// The gate flow file, pinned by path and digest. There is no step list
+    /// here: a pinned policy that carried one would be a second copy.
+    pub gate_flow: GateFlowPin,
     pub image: String,
     pub execution_profile: String,
     pub network_rules: Vec<String>,
@@ -51,15 +52,11 @@ pub enum PolicyPinError {
     RevisionMismatch { expected: String, got: String },
     #[error("manifest is not gate eligible")]
     NotGateEligible,
-    #[error("gate step {0} required by policy is missing from the manifest")]
-    StepMissing(String),
-    #[error("gate step {step_id} was altered: policy runs {expected:?}, manifest runs {got:?}")]
-    StepAltered {
-        step_id: String,
-        expected: String,
-        got: String,
-    },
-    #[error("manifest steps {got:?} are not exactly the pinned steps {expected:?}")]
+    #[error("manifest flow path {got:?} is not the pinned gate flow path {expected:?}")]
+    FlowPathMismatch { expected: String, got: String },
+    #[error("manifest flow digest {got:?} is not the pinned gate flow digest {expected}")]
+    FlowDigestMismatch { expected: String, got: String },
+    #[error("manifest steps {got:?} are not the required step ids {expected:?}")]
     StepSequence {
         expected: Vec<String>,
         got: Vec<String>,
@@ -88,7 +85,7 @@ impl PinnedPolicy {
     }
 
     /// Check a manifest against this policy. The manifest must carry this
-    /// policy's revision and run exactly the pinned steps.
+    /// policy's revision and name exactly the pinned gate flow file and digest.
     pub fn check_manifest(&self, manifest: &ExecutionManifest) -> Result<(), PolicyPinError> {
         let expected = self.revision()?;
         if manifest.policy_revision != expected {
@@ -100,24 +97,25 @@ impl PinnedPolicy {
         if !manifest.gate_eligible {
             return Err(PolicyPinError::NotGateEligible);
         }
-        for want in &self.steps {
-            let Some(got) = manifest.steps.iter().find(|s| s.id == want.id) else {
-                return Err(PolicyPinError::StepMissing(want.id.clone()));
-            };
-            if got.command != want.command || got.timeout_seconds != want.timeout_seconds {
-                return Err(PolicyPinError::StepAltered {
-                    step_id: want.id.clone(),
-                    expected: want.command.clone(),
-                    got: got.command.clone(),
-                });
-            }
+        if manifest.flow_path != self.gate_flow.path {
+            return Err(PolicyPinError::FlowPathMismatch {
+                expected: self.gate_flow.path.clone(),
+                got: manifest.flow_path.clone(),
+            });
         }
+        if manifest.flow_digest != self.gate_flow.digest {
+            return Err(PolicyPinError::FlowDigestMismatch {
+                expected: self.gate_flow.digest.clone(),
+                got: manifest.flow_digest.clone(),
+            });
+        }
+        // The steps come from the pinned file, so the policy cannot compare
+        // them: the digest does. What stays checkable is that the manifest is
+        // consistent with itself.
         let ids = |steps: &[ManifestStep]| steps.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
-        if ids(&self.steps) != ids(&manifest.steps)
-            || ids(&self.steps) != manifest.required_step_ids
-        {
+        if ids(&manifest.steps) != manifest.required_step_ids {
             return Err(PolicyPinError::StepSequence {
-                expected: ids(&self.steps),
+                expected: manifest.required_step_ids.clone(),
                 got: ids(&manifest.steps),
             });
         }
@@ -138,7 +136,7 @@ impl PinnedPolicy {
             &self.execution_profile,
             &manifest.execution_profile,
         )?;
-        field("workflow", &self.workflow, &manifest.workflow)?;
+        field("workflow", &self.gate_flow.name, &manifest.workflow)?;
         field(
             "policy_version",
             &self.policy_version,

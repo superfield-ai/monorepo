@@ -1,0 +1,117 @@
+{
+  "execution_id": "00000000-0000-4000-8000-000000000004",
+  "preparation_operation_id": "00000000-0000-4000-8000-00000000ffff",
+  "session_id": "session-1",
+  "project_id": "ctl",
+  "status": "cancelled",
+  "intent_digest": "sha256:b19640b4b25b9621ad323592429261289f5ce3b04cebd3652ec8061fc9f8dd68",
+  "manifest": {
+    "format": 1,
+    "schema": "flowd.execution-manifest.v1",
+    "project_id": "ctl",
+    "repository": "golden://repo",
+    "source_oid": "396ad052460590428091b81b05944abda32afdff",
+    "object_format": "sha1",
+    "workflow": "gate",
+    "gate_eligible": true,
+    "required_step_ids": [
+      "a",
+      "b"
+    ],
+    "steps": [
+      {
+        "id": "a",
+        "command": "hold-a",
+        "timeout_seconds": null
+      },
+      {
+        "id": "b",
+        "command": "pass-b",
+        "timeout_seconds": null
+      }
+    ],
+    "defaults": {
+      "max_runtime_seconds": 600,
+      "lease_seconds": 60,
+      "max_attempt_duration_seconds": 3600
+    },
+    "allowed_parameters": [],
+    "environment": [],
+    "mounts": [],
+    "network_rules": [],
+    "execution_profile": "ci-unprivileged",
+    "runtime_limits": {
+      "cpu_millicores": null,
+      "memory_bytes": null,
+      "disk_bytes": null
+    },
+    "policy_version": "1",
+    "build": null,
+    "candidate": null,
+    "flow_path": ".forgectl/gate.yaml",
+    "flow_digest": "sha256:8d9fbd3cb5b05668054f5ddda37f04e26b2bda0070848c0bd325bfc66895cf28"
+  },
+  "manifest_digest": "sha256:0c419da4cd8895c6415d23fae0537b53fd3fca1c3585103164b98d0cc75ff386",
+  "workspace": "<RUN_ROOT>/attempts/00000000-0000-4000-8000-000000000004",
+  "slot": 1,
+  "steps": [
+    {
+      "step_id": "a",
+      "command": "hold-a",
+      "status": "failed",
+      "exit_code": null,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    },
+    {
+      "step_id": "b",
+      "command": "pass-b",
+      "status": "skipped",
+      "exit_code": null,
+      "started_at": null,
+      "finished_at": null,
+      "failed_command": null,
+      "operation_id": null
+    }
+  ],
+  "created_at": 1000,
+  "updated_at": 1000,
+  "started_at": 1000,
+  "finished_at": 1000,
+  "failure_reason": "cancelled by CancelExecution; invalidated for passing evidence",
+  "lease_until": 1060,
+  "absolute_deadline": 2800,
+  "active_watchdog_id": null,
+  "output_bytes": 0,
+  "degraded": false,
+  "receipt": null,
+  "profile": "developer",
+  "execution_profile": "ci-unprivileged",
+  "stop_cause": "cancelled",
+  "lifecycle": {
+    "state": "cancelled"
+  },
+  "lifecycle_history": [
+    {
+      "state": "preparing"
+    },
+    {
+      "state": "ready",
+      "next_step": 0
+    },
+    {
+      "state": "running",
+      "step": 0
+    },
+    {
+      "state": "stopping",
+      "cause": "cancelled"
+    },
+    {
+      "state": "cancelled"
+    }
+  ],
+  "runtime_name": "flowd-pid-<PID>-00000000-0000-4000-8000-000000000004"
+}

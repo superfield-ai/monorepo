@@ -30,6 +30,7 @@ pub mod egress_enforcement;
 pub mod egress_policy;
 pub mod egress_wiring;
 pub mod execution;
+pub mod flow_pin;
 pub mod gate;
 #[cfg(test)]
 mod gate_gap_tests;

@@ -423,6 +423,10 @@ fn defeat_run_without_the_caller_binding_the_wrong_worker_case_fails() {
 fn an_app_op_cannot_shadow_a_built_in_op_or_take_a_reserved_or_invalid_name() {
     let env = Env::new();
     let noop = || -> Arc<melt_queue::api::AppOpFn> { Arc::new(|_: &AppOpCall| (200, json!({}))) };
+    assert!(
+        BUILT_IN_OPS.contains(&"worker.park"),
+        "worker.park is a built-in op, so no app op may take its name"
+    );
     for name in BUILT_IN_OPS
         .iter()
         .copied()

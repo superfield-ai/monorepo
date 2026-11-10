@@ -59,6 +59,8 @@ mod evidence_reuse_cli;
 mod external_dependency_merge_gate;
 #[path = "flake_audit_command.rs"]
 mod flake_audit_command;
+#[path = "flow_engine_names.rs"]
+mod flow_engine_names;
 #[path = "flowd_v2_platform_qualification.rs"]
 mod flowd_v2_platform_qualification;
 #[path = "flowd_v2_retire_uid_authority.rs"]
@@ -77,6 +79,8 @@ mod job_evidence_policy_command;
 mod lease_batch;
 #[path = "ledger_adoption.rs"]
 mod ledger_adoption;
+#[path = "link_boundary.rs"]
+mod link_boundary;
 #[path = "merge_feature.rs"]
 mod merge_feature;
 #[path = "merge_pending_push.rs"]

@@ -10,6 +10,7 @@
 
 use super::{write_atomic, DurableError, DurableStore};
 use forge_flowd_protocol::{AttemptRecord, OperationId};
+use std::path::PathBuf;
 
 impl DurableStore {
     /// Durably write (or update) one attempt record.
@@ -20,6 +21,17 @@ impl DurableStore {
         let data = serde_json::to_vec_pretty(record)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
         write_atomic(&path, &data).map_err(DurableError::Io)
+    }
+
+    /// The path of one attempt's event log, `<storage_dir>/attempts/<execution_id>.events.jsonl`
+    /// (`flowd-gate-lane-on-the-flow-driver`). The log is one JSON record per line, the format
+    /// of `forge_flow::FileLog`. The record next to it is a projection of it. The attempts
+    /// directory is created. The `.events.jsonl` extension keeps [`DurableStore::list_attempts`]
+    /// from reading it as a record.
+    pub fn attempt_log_path(&self, execution_id: &OperationId) -> Result<PathBuf, DurableError> {
+        let dir = self.storage_dir.join("attempts");
+        std::fs::create_dir_all(&dir).map_err(DurableError::Io)?;
+        Ok(dir.join(format!("{}.events.jsonl", execution_id)))
     }
 
     /// Load one attempt record, if it exists.

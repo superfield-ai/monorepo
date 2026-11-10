@@ -7,7 +7,7 @@ halves of the store should be JSONL. Every number below is reproducible with
 
 ## The question
 
-The store holds four kinds of state, and two of them are machine-written facts:
+The store holds these kinds of state, and two of them are machine-written facts:
 
 | Kind | Today | Committed? | Written by |
 |---|---|---|---|
@@ -15,6 +15,8 @@ The store holds four kinds of state, and two of them are machine-written facts:
 | Derived cache — `<P>.git/forgectl/derived.json` | JSON, whole file | no | `forgectl` only |
 | Node-local runtime — `<P>.git/forgectl/local.json` | JSON, whole file | no | `forgectl` only |
 | CI logs — `<state>/<repo>/logs/ci/<Y>/<M>/<D>/<run>.jsonl` | JSONL, one event per line | no | `forgectl` only |
+| Flow execution log — `events.jsonl` (decision 6) | JSONL, one record per line | no | the flow driver |
+| flowd gate attempt log — `attempts/<execution_id>.events.jsonl` in flowd's durable store | JSONL, the same record format | no | flowd, through the flow driver |
 
 The proposal on the table was JSONL for the machine-written halves, on two
 arguments: that CI result records keyed by `(sha, workflow, image)` could merge
@@ -181,6 +183,81 @@ of state, and the answer is allowed to differ per kind.**
    the feature that first makes results shared state, rather than as a feature
    of its own: it is a constraint on how that work stores its records, not work
    that stands alone.
+
+6. **A flow execution's event log is JSONL: `events.jsonl`, one record per
+   line.** The pure format lives in `forge-flow-model`'s `event_log` module
+   (`encode_line`, `decode_line`, `fold`). The first host to write the file is
+   `workctl flow run --once`, through `forge-flow`'s `FileLog`. forgectl CI
+   writes one too, in a job run directory: one log for the run, in sections, one
+   section per job attempt, each opened by a `started` event whose execution id
+   is `<commit>:<workflow hash>:<job>#<attempt>` (`forge_flow_model::fan_out`). It appends each
+   record whole with a newline, and replay ignores a last line with no newline
+   and cuts it off. Other hosts keep the `flow_executions` rows as the snapshot
+   until they move onto the driver. The format is fixed now
+   so that the log is stable when the first host writes it.
+
+   **Decision (10 November 2026, `workctl-loops-on-the-flow-driver`): workctl's
+   record stays the row, and the driver is seeded from it.** This settles open
+   question 2 of the control flow design, running executions at the cut-over.
+   `workctl flow auto`, `work`, `loop`, `loop --parallel` and `run` advance on
+   the driver through `RowLog`, a `LogStore` whose log is the execution's
+   `flow_executions` row. An execution that was in flight when the new build
+   started is not copied into an `events.jsonl`, and it does not finish on the
+   old loop, because the old loop is deleted. The driver asks the store for a
+   seed when the log is empty. `RowLog` answers with `ExecState::adopt`: the row's
+   current step in flight under the next attempt number, the row's budget, spend
+   and halt carried over. No `started` event is appended, and the driver writes
+   every step back to the same row. Reasons, from canon: (1) the row is the only
+   record `status`, the execution map, resumable workers and the round judge
+   read, and a second record that could disagree with it is the way a step is
+   advanced twice or stranded; (2) a replay of the row into events cannot be
+   exact, because the row keeps each reply cut to 4000 characters and a replay
+   that reduced a cut `expect: json` reply could route differently; (3)
+   `flow_advance` already projects `reduce` onto the row through the same
+   `adopt` call, and parity tests hold both to one result; (4) the file log is
+   still the host of `workctl flow run --once`, which has no row, so nothing in
+   step 7 changes. The cost is that workctl has no log to replay after a
+   SIGKILL. That is the behaviour step 7 documents for the vendor and run
+   ports: neither honours the attempt key, the vendor policy walk recovers a
+   reply it already recorded, and `tool_step` reuses a run outcome it already
+   recorded. Moving workctl's record from the row to the log is a later step, and
+   it would add one event that carries a row (an `adopted` event) rather than
+   replay one. `one_driver` covers the cut-over: an execution recorded two steps
+   in by the old loop finishes exactly once, and
+   `ctl/scripts/defeat-one-driver.sh` makes the driver start it over to show the
+   test fails.
+
+   One line is one JSON object with no newline inside it. Every line has `seq`,
+   its position from 0, and exactly one of `event` or `command`, which names the
+   record's kind.
+
+   | `event` | Other keys |
+   |---|---|
+   | `started` | `exec_id`; `budget` (`max_tokens`, `max_usd`, each nullable); `strategies` (step id to `{"strategy": "once" \| "retry" \| "fan_out" \| "wait_until"}`, `retry` also has `max_attempts`); `now` |
+   | `step_finished` | `key`; `verdict` (`finished`, `failed`, `refused`); `reply`; `spend` (`tokens`, `usd`); `node`; `now` |
+   | `timer` | `key`; `now` |
+   | `child_finished` | `key`; `outcome` |
+   | `feedback` | `note` |
+| `judged` | `reason` (a judge outside the engine, the spin check, found the execution stuck: it halts with `JudgedStalled`) |
+| `step_pending` | `key`; `handle` (a port started outside work for the in-flight command and has no answer yet; the step stays in flight, and a reissue carries the handle) |
+
+   | `command` | Other keys |
+   |---|---|
+   | `run_step` | `key` |
+   | `kill` | `key` |
+   | `start_child` | `key`; `flow_id` |
+   | `set_timer` | `key`; `minutes` |
+   | `halt` | `reason` (`"BudgetExhausted"` or `{"JudgedStalled": {"reason": …}}`) |
+   | `done` | `outcome` (nullable) |
+
+   `key` is the attempt key: `{"exec_id", "step_id", "attempt"}`. The attempt
+   number starts at 1 and only rises, so replay reissues a command under the key
+   it first carried. State is a fold of the `event` lines through `reduce`. A
+   fold ignores `command` lines, because `reduce` derives them again from the
+   events, so a log cut between an event and its commands still replays. A line
+   that names an event or a command this build does not know is refused by that
+   name, and the log is not half-read. A reader ignores keys it does not know,
+   per implementer rule 4. Floats decode to the exact value they encoded.
 
 ## Checked against the five implementer rules
 

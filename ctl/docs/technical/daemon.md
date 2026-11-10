@@ -590,7 +590,7 @@ different reason string.
 
 **Upgrade note — every node must upgrade past `flowd-secrets` before any
 project commits `secrets:`.** A `FlowStep`'s `secrets:` is parsed under
-`#[serde(deny_unknown_fields)]` (`crates/flow/src/parse.rs`'s `StepYaml`); a
+`#[serde(deny_unknown_fields)]` (`../crates/flow/src/parse.rs`'s `StepYaml`); a
 `CiStep`'s (`.forgectl.yaml`'s `ci.workflow[].secrets`) is checked the
 sibling way this file's own keys always are — `crate::config_keys`'s
 per-section inventory (`PROJECT_SECTIONS`), which refuses an unlisted key by
@@ -662,6 +662,14 @@ resolve → capacity/slot → worktree → log → spawn. After
 via `RunExecutor::run_full_env_with_grants`):
 
 1. Kind support — `RunExecutor::supports` still refuses `prompt` steps.
+   Confinement — a `run` step with no container (no `container:` on the
+   step and no image from the caller) is refused here, by name, before any
+   socket is opened and before any command runs. There is no host-exec
+   fallback. The one exception is the explicit unconfined permit, which only
+   `workctl`'s hidden `--debug-no-sandbox` sets on `work`, `loop`, and
+   `flow auto` (`ctl-refuse-unconfined-run-step`, owner decision 3 of
+   `technical/control-flow-design.md`, 10 November 2026). `forgectl` has no
+   such flag.
 2. Capacity/slot — the caller's node-local slot accounting is unchanged.
 3. Worktree — the caller creates it (git is the caller's), and passes the
    path as `workdir`.
@@ -1136,12 +1144,10 @@ does flowd compute the hash, so a trunk sha the caller's repo does not hold is
 never read for config.
 
 **Receipt finding (`gate-hash-from-trunk-config`).** The execution receipt's
-manifest does not bind `ci.command`. Its steps come from the registered gate
-workflow. The one exception is `policy_adoption.adopt_source_workflow` on a
-gate-eligible run: the manifest then takes its steps from the candidate's
-`ci.workflow`, which is a different field. The trunk-config hash check is the
-only binding of `ci.command`, so the protected-node narrowing to the developer
-profile does not apply.
+manifest does not bind `ci.command`. Its steps come from the gate flow file the
+registered project pins by path and digest (`flowd-transports.md` 7.1), read
+from trunk. The trunk-config hash check is the only binding of `ci.command`, so
+the protected-node narrowing to the developer profile does not apply.
 
 **Bootstrapping the first CI config.** The gate is pinned to trunk's CI
 definition, so a new repository has nothing to pin to. `forgectl bootstrap-ci

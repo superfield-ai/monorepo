@@ -36,7 +36,7 @@ struct LocalRunner {
     calls: Mutex<usize>,
 }
 
-impl forge_flowd::execution::StepRunner for LocalRunner {
+impl forge_flowd::execution::AttemptStepRuntime for LocalRunner {
     fn run(
         &self,
         command: &str,
@@ -83,6 +83,15 @@ fn scratch_root(name: &str) -> PathBuf {
     dir
 }
 
+/// The gate flow file the fixture repository commits on trunk, and the pin
+/// the registered project holds for it (`flowd-gate-steps-from-pinned-flow-file`).
+const GATE_STEPS: &[(&str, &str)] = &[("test", "echo testing")];
+const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+fn gate_flow() -> (String, forge_flowd_protocol::GateFlowPin) {
+    forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, GATE_STEPS)
+}
+
 fn init_repo(root: &Path) -> (PathBuf, String) {
     let repo = root.join("ctl");
     std::fs::create_dir_all(&repo).unwrap();
@@ -101,8 +110,10 @@ fn init_repo(root: &Path) -> (PathBuf, String) {
         .current_dir(&repo)
         .output();
     std::fs::write(repo.join("README.md"), "# ctl\n").unwrap();
+    std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+    std::fs::write(repo.join(GATE_FLOW_PATH), gate_flow().0).unwrap();
     let _ = std::process::Command::new("git")
-        .args(["add", "README.md"])
+        .args(["add", "README.md", GATE_FLOW_PATH])
         .current_dir(&repo)
         .output();
     let _ = std::process::Command::new("git")
@@ -134,15 +145,7 @@ async fn start_test_server(
         repository: repo_dir.to_str().unwrap().to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/heads/staging/merge".to_string()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-            name: "gate".to_string(),
-            steps: vec![forge_flowd_protocol::ManifestStep {
-                id: "test".to_string(),
-                command: "echo testing".to_string(),
-                timeout_seconds: None,
-            }],
-        },
-        policy_adoption: None,
+        gate_flow: gate_flow().1,
         execution_profile: "ci-unprivileged".to_string(),
         image: "ci-image:latest".to_string(),
         builder_image: "docker:27".to_string(),
@@ -184,7 +187,7 @@ async fn start_test_server(
             scratch.join("repos"),
             scratch.join("runs"),
         )
-        .with_step_runner(runner as Arc<dyn forge_flowd::execution::StepRunner>),
+        .with_step_runner(runner as Arc<dyn forge_flowd::execution::AttemptStepRuntime>),
     );
 
     let svc = FlowdService::new(installation).with_execution_backend(engine);

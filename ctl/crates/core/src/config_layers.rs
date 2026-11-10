@@ -150,7 +150,7 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
         &project.ci.profiles,
         Layer::Project,
     );
-    set_list(
+    set_str(
         &mut config.ci_workflow,
         &project.ci.workflow,
         Layer::Project,

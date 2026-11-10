@@ -260,6 +260,68 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
     let _ = child.wait();
 }
 
+/// `flowd-gate-steps-from-pinned-flow-file`: a reload of policy.yaml with the
+/// new project shape (`gate_flow` with a digest) is accepted on the next
+/// request, and a reload that carries the retired step list (`gate_workflow`)
+/// is refused: flowd cannot load that file, so the gate treats it as no policy.
+#[test]
+fn a_reload_with_the_new_project_shape_succeeds_and_one_with_the_old_shape_is_refused() {
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
+    let install = build_scratch_install("shape");
+    let mut child = std::process::Command::new(flowd_binary())
+        .arg("--config")
+        .arg(&install.config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the real flowd binary");
+    if !wait_for_socket(&install.socket_path, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "flowd never bound its socket.\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let gate = format!(
+        "gate:\n  - uid: {uid}\n    project: \"*\"\n    commands: [set-ci]\n    features: [\"*\"]\n",
+        uid = own_uid(),
+    );
+    let project_head = "projects:\n  - project_id: ctl\n    repository: ctl\n    protected_destination: refs/heads/main\n";
+    let project_tail = "    image: ci:1\n    builder_image: docker:27\n    policy_version: \"1\"\n";
+
+    // The new shape loads: the request is granted.
+    let new_shape = format!(
+        "{gate}{project_head}    gate_flow:\n      name: gate\n      path: .forgectl/gate.yaml\n      digest: \"sha256:{}\"\n{project_tail}",
+        "ab".repeat(32)
+    );
+    std::fs::write(&install.policy_path, new_shape).unwrap();
+    match send_gate(&install.socket_path, "set-ci", "f1") {
+        wire::GateResponse::Done { .. } => {}
+        other => {
+            let _ = child.kill();
+            panic!("expected Done under the new policy shape, got {other:?}");
+        }
+    }
+
+    // The old shape does not load: the same request is now refused.
+    let old_shape = format!(
+        "{gate}{project_head}    gate_workflow:\n      name: gate\n      steps:\n        - id: ci\n          command: make\n{project_tail}"
+    );
+    std::fs::write(&install.policy_path, old_shape).unwrap();
+    match send_gate(&install.socket_path, "set-ci", "f1") {
+        wire::GateResponse::Refused { .. } => {}
+        other => {
+            let _ = child.kill();
+            panic!("expected Refused under the retired policy shape, got {other:?}");
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// `grant-inventory-live`: `flowd grants list` against a real running flowd's
 /// live socket, table and `--json`, matching the configured grants. The
 /// secret values never appear in either rendering.

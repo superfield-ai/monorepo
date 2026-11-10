@@ -25,6 +25,7 @@ use forge_sandbox::{
 };
 
 mod flow_engine;
+mod drive;
 use flow_engine::RunConfig;
 
 mod eval_cmd;
@@ -32,6 +33,7 @@ mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
 mod tool_step;
+mod flow_run_once;
 mod stacking;
 mod trunk_merge;
 use trunk_merge::{find_worktree, merge_trunk_before_sync, TrunkConflicts};
@@ -205,6 +207,8 @@ enum Commands {
         /// Show the selection and the resolved prompt without running the agent
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        governance: GovernArgs,
     },
     /// Work the plan autonomously: select, run an agent, sync, repeat
     Loop {
@@ -246,6 +250,8 @@ enum Commands {
         timeout: u64,
         #[arg(long)]
         verbose: bool,
+        #[command(flatten)]
+        governance: GovernArgs,
     },
     /// Supervise workctl's own agent loop continuously: WAIT on no ready
     /// work instead of exiting, retry a transient infra failure with capped
@@ -443,6 +449,41 @@ impl StartArgs {
             apply_to: self.apply_to,
             apply_var: Some(self.apply_var),
             apply_draft: self.draft,
+        }
+    }
+}
+
+/// The budget and spin-check flags of `workctl work` and `workctl loop`. They
+/// apply to every execution the command starts.
+#[derive(clap::Args)]
+struct GovernArgs {
+    /// Halt an execution once this many tokens have been spent, before the
+    /// next paid step
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    /// Halt an execution once this many dollars have been spent
+    #[arg(long)]
+    budget_usd: Option<f64>,
+    /// Vendor consulted periodically to judge whether an execution is still
+    /// making progress. A soft, model-judged signal.
+    #[arg(long)]
+    spin_check_vendor: Option<String>,
+    #[arg(long, default_value = "5")]
+    spin_check_every: u32,
+}
+
+impl GovernArgs {
+    fn into_options(self) -> StartOptions {
+        StartOptions {
+            budget: (self.budget_tokens.is_some() || self.budget_usd.is_some()).then_some(Budget {
+                max_tokens: self.budget_tokens,
+                max_usd: self.budget_usd,
+            }),
+            spin_check: self.spin_check_vendor.map(|vendor_id| SpinCheckConfig {
+                vendor_id,
+                every_n_steps: self.spin_check_every,
+            }),
+            ..StartOptions::default()
         }
     }
 }
@@ -662,9 +703,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             timeout,
             verbose,
             dry_run,
+            governance,
         } => {
             let caller = caller_identity(db);
-            run_work(
+            run_work_with(
             db,
             db_path,
             WorkArgs {
@@ -681,6 +723,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 dry_run,
             },
             &caller,
+            governance.into_options(),
         )
         },
         Commands::Loop {
@@ -696,9 +739,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             max_steps,
             timeout,
             verbose,
+            governance,
         } => {
             let caller = caller_identity(db);
-            run_loop(
+            run_loop_with(
             db,
             db_path,
             LoopArgs {
@@ -716,6 +760,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 verbose,
             },
             &caller,
+            governance.into_options(),
         )
         },
         Commands::Run {
@@ -1189,6 +1234,7 @@ fn preview_config(vendor: &str) -> RunConfig {
         cwd: None,
         target: None,
         context: None,
+        allow_unconfined: false,
     }
 }
 
@@ -1565,6 +1611,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             context_store,
             context_log,
             start,
+            no_sandbox,
         } => run_flow_auto(
             db,
             db_path,
@@ -1575,7 +1622,28 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 verbose,
                 start: Some(start.into_options()),
                 context: context_store.map(|store_dir| ContextSettings { store_dir, session_logs: context_log }),
+                allow_unconfined: no_sandbox,
                 ..AutoOptions::new(&vendor)
+            },
+        ),
+
+        FlowCommands::Run {
+            file,
+            once: _,
+            log,
+            vendor,
+            timeout,
+            verbose,
+            no_sandbox,
+        } => flow_run_once::run_once(
+            db,
+            &flow_run_once::OnceArgs {
+                file,
+                log,
+                vendor,
+                timeout,
+                verbose,
+                allow_unconfined: no_sandbox,
             },
         ),
 
@@ -1663,8 +1731,7 @@ struct AutoOptions<'a> {
     cwd: Option<PathBuf>,
     /// Governance/rewrite-target settings applied when a *new* execution is
     /// started (ignored when resuming one, since those are already set).
-    /// `None` for feature-bound runs (`work`/`loop`) — those flags are only
-    /// exposed on the plain `flow start`/`flow auto` CLI paths.
+    /// `workctl work` and `workctl loop` carry the budget and spin-check flags too.
     start: Option<StartOptions>,
     /// The context namespace each prompt step is pinned and captured in. `None`
     /// is off, which is the default (`flow auto --context-store` sets it).
@@ -1675,6 +1742,8 @@ struct AutoOptions<'a> {
     unanswered_verdict: Option<&'a std::cell::Cell<bool>>,
     /// Told the id of the execution this run started or resumed.
     started_exec: Option<&'a std::cell::RefCell<Option<String>>>,
+    /// The unconfined permit for `run:` steps with no container.
+    allow_unconfined: bool,
 }
 
 impl<'a> AutoOptions<'a> {
@@ -1691,6 +1760,7 @@ impl<'a> AutoOptions<'a> {
             context: None,
             unanswered_verdict: None,
             started_exec: None,
+            allow_unconfined: false,
         }
     }
 }
@@ -1773,6 +1843,7 @@ fn run_flow_auto(
         cwd: opts.cwd.clone(),
         target,
         context: opts.context.clone(),
+        allow_unconfined: opts.allow_unconfined,
     };
     match flow_engine::run_flow_to_completion(db, db_path, &exec_id, &exec_id, &cfg) {
         Ok(()) => {

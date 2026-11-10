@@ -174,7 +174,7 @@ fn uncertainty_states_hold_the_slot_and_never_pass() {
 /// A runner that reports it lost the step (the fake "runtime killed
 /// mid-step" hook): the engine must not guess an outcome.
 struct LostRunner;
-impl StepRunner for LostRunner {
+impl AttemptStepRuntime for LostRunner {
     fn run(
         &self,
         _command: &str,

@@ -15,9 +15,9 @@ pub mod cpu_cap;
 pub mod daemon_version;
 pub(crate) mod disk_size;
 pub mod exec;
+pub mod fan_out_host;
 pub mod flake_audit;
 pub mod gates;
-pub mod job_driver;
 pub mod job_evidence_producer;
 pub mod job_evidence_writer;
 pub mod lazy_spawn;
@@ -268,11 +268,11 @@ pub fn outcome_was_interrupted(
 /// Did flowd stop the run on purpose: an operator's `forgectl ci cancel`, a
 /// revocation, or the output budget? Such a run is still not a verdict, but
 /// it is no infrastructure failure either, and running it again would undo
-/// the stop. flowd writes [`forge_flowd::run_cancel::RUN_STOPPED_PREFIX`] or
-/// [`forge_flowd::output::OUTPUT_LIMIT_EXCEEDED`] into the run's stderr.
+/// the stop. flowd writes [`forge_flowd_protocol::RUN_STOPPED_PREFIX`] or
+/// [`forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED`] into the run's stderr.
 pub fn run_was_stopped(stderr: &str) -> bool {
-    stderr.contains(forge_flowd::run_cancel::RUN_STOPPED_PREFIX)
-        || stderr.contains(forge_flowd::output::OUTPUT_LIMIT_EXCEEDED)
+    stderr.contains(forge_flowd_protocol::RUN_STOPPED_PREFIX)
+        || stderr.contains(forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED)
 }
 
 /// `ctl-sandbox-build-prunes-live-run-tags`: the `forge-sandbox/*` tag docker
@@ -647,6 +647,35 @@ fn sweep_dead_scratch_dirs_72c11e19() {
 
 #[cfg(test)]
 mod tests {
+    // These tests exercise the host primitive on purpose. A run step with no
+    // container is refused unless the caller holds the unconfined permit
+    // (`ctl-refuse-unconfined-run-step`), so the two helpers below, which shadow
+    // the public ones of the same name, hold it. `exec_tests.rs` tests the
+    // refusal itself.
+    fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
+        run_ci_script_in(command, None, sandbox)
+    }
+
+    fn run_ci_script_in(
+        command: &str,
+        dir: Option<&str>,
+        sandbox: Option<&SandboxConfig>,
+    ) -> CiResult {
+        run_ci_script_in_with_grants_env(
+            command,
+            dir,
+            sandbox,
+            &[],
+            Path::new(""),
+            Some(&exec::RunLedgerContext {
+                allow_unconfined: true,
+                ..exec::RunLedgerContext::default()
+            }),
+            &[],
+            None,
+            &[],
+        )
+    }
 
     /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
     /// no report, is a lost outcome — not green, not a failure.
@@ -968,7 +997,7 @@ mod tests {
     fn a_run_flowd_stopped_on_purpose_is_lost_with_no_class() {
         let line = format!(
             "{}cancelled by uid 1000 (forgectl ci cancel)",
-            forge_flowd::run_cancel::RUN_STOPPED_PREFIX
+            forge_flowd_protocol::RUN_STOPPED_PREFIX
         );
         let stopped = run_ci_script(&format!("echo '{line}' >&2; exit 137"), None);
         assert!(!stopped.green && stopped.interrupted, "{stopped:?}");
@@ -977,7 +1006,7 @@ mod tests {
         let over = run_ci_script(
             &format!(
                 "echo '{}: retained output exceeded' >&2; exit 137",
-                forge_flowd::output::OUTPUT_LIMIT_EXCEEDED
+                forge_flowd_protocol::OUTPUT_LIMIT_EXCEEDED
             ),
             None,
         );
@@ -1334,7 +1363,18 @@ mod tests {
             );
 
             let step = exec::ci_command_step(command, &[], &[]);
-            let through_the_step = exec::RunExecutor.run_full(&step, None, None);
+            let through_the_step = exec::RunExecutor.run_full_env_with_grants(
+                &step,
+                None,
+                None,
+                &[],
+                Path::new(""),
+                None,
+                &exec::RunLedgerContext {
+                    allow_unconfined: true,
+                    ..exec::RunLedgerContext::default()
+                },
+            );
             assert_eq!(
                 through_run_ci.green, through_the_step.success,
                 "the desugared step and run_ci_script disagree about {:?}",

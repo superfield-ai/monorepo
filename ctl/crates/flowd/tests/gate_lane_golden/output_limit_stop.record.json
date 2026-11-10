@@ -1,0 +1,141 @@
+{
+  "execution_id": "00000000-0000-4000-8000-000000000003",
+  "preparation_operation_id": "00000000-0000-4000-8000-00000000ffff",
+  "session_id": "session-1",
+  "project_id": "ctl",
+  "status": "failed",
+  "intent_digest": "sha256:f12235ffb5b68f5a828301d3784e55268ac6bc121dd70d9162755dd3fe5cc210",
+  "manifest": {
+    "format": 1,
+    "schema": "flowd.execution-manifest.v1",
+    "project_id": "ctl",
+    "repository": "golden://repo",
+    "source_oid": "7984a208c00156aacfe341823ca71099a0cdb9c6",
+    "object_format": "sha1",
+    "workflow": "gate",
+    "gate_eligible": true,
+    "required_step_ids": [
+      "a",
+      "b",
+      "c"
+    ],
+    "steps": [
+      {
+        "id": "a",
+        "command": "pass-a",
+        "timeout_seconds": null
+      },
+      {
+        "id": "b",
+        "command": "limit-b",
+        "timeout_seconds": null
+      },
+      {
+        "id": "c",
+        "command": "pass-c",
+        "timeout_seconds": null
+      }
+    ],
+    "defaults": {
+      "max_runtime_seconds": 600,
+      "lease_seconds": 60,
+      "max_attempt_duration_seconds": 3600
+    },
+    "allowed_parameters": [],
+    "environment": [],
+    "mounts": [],
+    "network_rules": [],
+    "execution_profile": "ci-unprivileged",
+    "runtime_limits": {
+      "cpu_millicores": null,
+      "memory_bytes": null,
+      "disk_bytes": null
+    },
+    "policy_version": "1",
+    "build": null,
+    "candidate": null,
+    "flow_path": ".forgectl/gate.yaml",
+    "flow_digest": "sha256:c57a732402b6269d694420f098fdb2e5a7236b18fd9c1fc65271c163c20704f7"
+  },
+  "manifest_digest": "sha256:ca635d74fdf2e9be4daee0ce854dabadde3ed69375d630f8c1f8e91c96d0280f",
+  "workspace": "<RUN_ROOT>/attempts/00000000-0000-4000-8000-000000000003",
+  "slot": 1,
+  "steps": [
+    {
+      "step_id": "a",
+      "command": "pass-a",
+      "status": "succeeded",
+      "exit_code": 0,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    },
+    {
+      "step_id": "b",
+      "command": "limit-b",
+      "status": "failed",
+      "exit_code": null,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    },
+    {
+      "step_id": "c",
+      "command": "pass-c",
+      "status": "skipped",
+      "exit_code": null,
+      "started_at": null,
+      "finished_at": null,
+      "failed_command": null,
+      "operation_id": null
+    }
+  ],
+  "created_at": 1000,
+  "updated_at": 1000,
+  "started_at": 1000,
+  "finished_at": 1000,
+  "failure_reason": "OUTPUT_LIMIT_EXCEEDED: exceeded profile ci-unprivileged retained output limit of 52428800 bytes",
+  "lease_until": 1060,
+  "absolute_deadline": 2800,
+  "active_watchdog_id": null,
+  "output_bytes": 4,
+  "degraded": false,
+  "receipt": null,
+  "profile": "developer",
+  "execution_profile": "ci-unprivileged",
+  "stop_cause": "output_limit_exceeded",
+  "lifecycle": {
+    "state": "failed"
+  },
+  "lifecycle_history": [
+    {
+      "state": "preparing"
+    },
+    {
+      "state": "ready",
+      "next_step": 0
+    },
+    {
+      "state": "running",
+      "step": 0
+    },
+    {
+      "state": "ready",
+      "next_step": 1
+    },
+    {
+      "state": "running",
+      "step": 1
+    },
+    {
+      "state": "stopping",
+      "cause": "output_limit_exceeded"
+    },
+    {
+      "state": "failed"
+    }
+  ],
+  "runtime_name": "flowd-pid-<PID>-00000000-0000-4000-8000-000000000003"
+}

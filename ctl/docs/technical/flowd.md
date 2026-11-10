@@ -116,7 +116,51 @@ something has drifted.
 - **flowd** owns operator policy and everything that must not exist inside
   the agent's uid: grant resolution, secret delivery, container spawn,
   output scrubbing, gate-family execution, the gate audit log. Per-node.
-  No plan model, no DAG, no scheduling.
+  No plan model and no feature DAG. flowd does schedule two kinds of work.
+  It owns CI triggers: its trigger scheduler starts a project's `schedule:`
+  profiles on the clock and its `on_tag:` profiles when flowd pushes a
+  matching release tag (operator ruling of 2026-10-19,
+  `crates/flowd/src/triggers.rs:1-5`, started at `crates/flowd/src/main.rs:1040`).
+  It runs context operations: bounded, sequential, namespaced plans with
+  admission, leases and budgets, which refuse fan-out (the flowd transport
+  paper's amendment of 2026-10-09, `crates/flowd-authority/src/context_ops/mod.rs:1-3`,
+  hosted by `crates/flowd/src/context_host.rs`).
+  **The gate lane runs on the shared flow driver** (design step 14 of
+  `control-flow-design.md`, `flowd-gate-lane-on-the-flow-driver`). `AttemptEngine` no longer chooses the
+  next gate step, ends an attempt on a failed step, or decides that the last
+  step starts finalization. It builds the attempt's flow from the manifest it
+  resolved at `BeginExecution` (the gate file pinned by path and digest, read
+  from trunk, never from the candidate), asks `forge_flow::Driver` for the one
+  command in flight through its `step` entry, and reads what the reducer
+  concluded. flowd supplies the driver's two ports. `GateRunPort` is the
+  confined spawn, sandbox, secret delivery, watchdog and output scrubbing that
+  `submit_step` had. `GateLog` is the attempt's event log,
+  `attempts/<execution_id>.events.jsonl` in the durable store, beside the
+  `AttemptRecord`, which is written as a projection of it. Grants, the session
+  and lease checks, the lifecycle states (`Preparing`, `Stopping`,
+  `Reconciling`, `Finalizing`), receipts and the audit log stay flowd's. A
+  caller still sends only a pin and never its own scope. The driver sees steps,
+  not authority.
+
+  The gate attempt is client paced and synchronous, so the port never answers
+  `Pending`. A step blocks its `SubmitStep` call until it ends. A port that
+  cannot attempt a step, or cannot report it, answers `Aborted`: nothing is
+  logged, the step stays in flight, and the attempt goes to `Reconciling` with
+  its slot held. A refusal (the secret or identity check) is a `Refused`
+  conclusion and is never retried.
+
+  After a restart, `reconcile` replays each live attempt's log. A step that was
+  running is issued again under its attempt key, and the port adopts it by the
+  persisted runtime name. It never starts the step a second time, and nothing
+  the port answers can pass the attempt. A live record with no log was written
+  before this lane ran on the driver. It is stopped with `StopCause::Interrupted`
+  and its slot is freed, because the log, not a lifecycle field, is what says
+  what was in flight. A terminal record with no log is returned unchanged. A
+  `Ready` record the log does not agree with is not continued. A result the log
+  holds that the record lacks (a crash between the two writes) is not used to
+  pass the attempt. The step takes the lost-step path and the attempt cannot pass.
+  A stop that comes from authority alone (a deadline, a lease, a cancel between
+  steps) is in the record and the audit log, not in the step log.
 - **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
   and `replan` remain local — they are the agent's legitimate work, and
   since 4 November 2026 forgectl gates none of them and reshaping a plan an agent can already
@@ -818,10 +862,11 @@ same zero-cost `capability_refusal` shape as today, now naming whichever of
 capability/secret was missing.
 
 A new module, `crates/ci/src/workflow.rs`, closes the first named gap: it
-walks `CiSection.workflow: Vec<CiStep>`, builds one `BoundRequest` per step,
-and runs each through the existing `RunExecutor` — the same enforcement
-point `ci_command`-desugared single steps already go through, not a
-parallel path. **v1 executes `ci.workflow` steps strictly sequentially,
+runs `CiSection.workflow: Vec<CiStep>` as one chain of run steps on the
+forge-flow driver (the one engine for CI since design step 13, see
+`architecture.md`), builds one `BoundRequest` per step, and runs each through
+the existing `RunExecutor` — the same enforcement point
+`ci_command`-desugared single steps already go through, not a parallel path. **v1 executes `ci.workflow` steps strictly sequentially,
 inside one `ci_exec` invocation, holding one worktree/slot for the whole
 workflow's duration.** This is a real, stated architectural choice, not an
 oversight: `CiStep` carries no `needs:` today, and true DAG fan-out for
@@ -949,7 +994,7 @@ a later one landing to be correct on its own.
 | **Standalone `forge-flowd` crate** (the design this document started from) | *Reopened 2026-09-03: a daemon must be its own binary, so `crates/flowd` now exists — see the revision section.* Original reasoning: Its own first migration step was a verbatim port with no behavior change — evidence the abstraction wasn't earning a new compilation unit. Both named gaps close entirely inside `crates/core`/`crates/ci`; a third crate adds a sync burden across three crates for a boundary the sealed type gets for free with a private constructor. Superseded by extending `bound.rs` in place, above. |
 | **Per-node standalone daemon / supervisor with a status socket** | *Reversed in part 2026-09-03: the daemon is adopted (see the revision section); the status socket is still rejected.* Original reasoning: Directly contradicts multimaster-forge.md's explicit "no daemon, no API" stance and its stated preference for pull-based, isomorphic nodes over any central or per-node service surface. Its docker-label-plus-`docker ps`-reconciliation idea for `worker.rs`'s slot-peek race is genuinely worth having — kept on the shelf as a separately scoped fix (see [Open questions](#open-questions-and-risks)), deliberately decoupled from this decision. |
 | **"Embedded flowd" (module + optional in-process supervisor relocating `worker.rs`'s loop)** | The resolution logic is what this proposal keeps; the optional supervisor wasn't justified by either named gap and is exactly the kind of feature that drifts toward daemon shape over time. Its explicit written non-goal — never let the optional supervisor grow a status socket "just for observability" — is adopted here as a standing guard regardless. |
-| **Journal / `JournalingRunner` (decorator over `StepRunner`, `ExecutionRecord`/replay)** | Solves execution-outcome durability, a different problem (that's `workctl-resumable-workers`' problem, not this one). If a journaling capability is ever built, it should coordinate with that specced feature up front rather than land independently — noted, not built here. |
+| **Journal / `JournalingRunner` (decorator over `AttemptStepRuntime`, `ExecutionRecord`/replay)** | Solves execution-outcome durability, a different problem (that's `workctl-resumable-workers`' problem, not this one). If a journaling capability is ever built, it should coordinate with that specced feature up front rather than land independently — noted, not built here. |
 | **Reuse forgectl's env-var capability gate for secret/capability grants** | Already rejected for capabilities, for a reason that applies identically to secrets: that gate reads the *current process's own* environment, reachable by a step running inside the very container it's meant to bound. Never reconsidered. |
 
 ## Open questions and risks

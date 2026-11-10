@@ -58,6 +58,20 @@ fn steps() -> Vec<(String, String)> {
     ]
 }
 
+/// Where the seed commits the gate flow file, and the pin the policy holds
+/// for it (`flowd-gate-steps-from-pinned-flow-file`): the steps live only in
+/// the file, and the policy names it by path and digest.
+const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+fn gate_flow() -> (String, forge_flowd_protocol::GateFlowPin) {
+    let steps = steps();
+    let pairs: Vec<(&str, &str)> = steps
+        .iter()
+        .map(|(id, command)| (id.as_str(), command.as_str()))
+        .collect();
+    forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, &pairs)
+}
+
 /// AC5: every §3 path has its owner and mode, flowd starts as the flowd
 /// account without systemd and reports the protected qualification line,
 /// and the socket it creates is worker-group only.
@@ -361,7 +375,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
     install.write_policy(&[sup::ProjectSpec {
         project_id: "ctl".into(),
         repository: repos.bare.clone(),
-        steps: steps(),
+        gate_flow: gate_flow().1,
         trusted_executor: None,
     }]);
     let operator = install.bootstrap_token();
@@ -689,7 +703,7 @@ async fn a_conditional_push_lands_through_the_protected_gate_and_refuses_develop
     install.write_policy(&[sup::ProjectSpec {
         project_id: "ctl".into(),
         repository: repos.bare.clone(),
-        steps: steps(),
+        gate_flow: gate_flow().1,
         trusted_executor: Some((peer_key.key_id().to_string(), peer_key.public_key_hex())),
     }]);
     let operator = install.bootstrap_token();
@@ -1021,7 +1035,12 @@ impl Repos {
         sup::git(&seed, &["init", "-q", "-b", "main"]);
         sup::write_file(&seed.join("README.md"), "# ctl\n");
         sup::write_file(&seed.join(".forgectl.yaml"), TRUNK_CONFIG);
-        sup::git(&seed, &["add", "README.md", ".forgectl.yaml"]);
+        std::fs::create_dir_all(seed.join(".forgectl")).unwrap();
+        sup::write_file(&seed.join(GATE_FLOW_PATH), &gate_flow().0);
+        sup::git(
+            &seed,
+            &["add", "README.md", ".forgectl.yaml", GATE_FLOW_PATH],
+        );
         sup::git(&seed, &["commit", "-q", "-m", "initial"]);
         sup::git(
             &seed,
@@ -1112,7 +1131,7 @@ impl Repos {
 /// verifies; the commands belong to the peer).
 struct PeerRunner;
 
-impl forge_flowd::execution::StepRunner for PeerRunner {
+impl forge_flowd::execution::AttemptStepRuntime for PeerRunner {
     fn run(
         &self,
         _command: &str,
@@ -1174,18 +1193,7 @@ async fn peer_receipt(
         repository: mirror.display().to_string(),
         protected_destination: "refs/heads/main".into(),
         allowed_staging_refs: vec!["refs/heads/staging/*".into()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-            name: "gate".into(),
-            steps: steps()
-                .into_iter()
-                .map(|(id, command)| forge_flowd_protocol::ManifestStep {
-                    id,
-                    command,
-                    timeout_seconds: None,
-                })
-                .collect(),
-        },
-        policy_adoption: None,
+        gate_flow: gate_flow().1,
         execution_profile: forge_flowd::profile_limits::DEFAULT_PROFILE_NAME.into(),
         image: sup::STEP_IMAGE.into(),
         builder_image: sup::STEP_IMAGE.into(),

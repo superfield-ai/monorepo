@@ -33,11 +33,9 @@ the importer still reports several Actions constructs — `strategy`/`matrix`
 mapping them, even though a *native* `run:` step written directly against the
 flow YAML already has `timeout-minutes`/`env`/`container`/`working-directory`
 fields of its own; closing that gap is the importer catching up to what the
-step type can already express, not new step-type work. What is honestly still
-wholly unbuilt: phase 1's own leftover, deleting the dead `FlowExecutor`
-struct (see the diagram at the end of
-[Flow control](../architecture.md#flow-control) in the main document); and
-phase 6, moving flow definitions out of the database and into files under
+step type can already express, not new step-type work. Phase 1's own leftover, the dead
+`FlowExecutor` struct, is deleted now. What is honestly still
+wholly unbuilt is phase 6, moving flow definitions out of the database and into files under
 `.forgectl/flows/` — `workctl flow register` still copies YAML into the plan
 store's local sidecar, as it always did. Questions that gated later work are
 answered under [Decisions at adoption](#decisions-at-adoption).
@@ -81,7 +79,7 @@ Three implementations of one idea, two of them unused or stale:
 | Where | What | Status |
 |---|---|---|
 | `forge_core::Database::flow_*` + `workctl/src/flow_engine.rs` | the production path: persisted `FlowExecution`, `flow_start`/`flow_advance`, nested `@skill:` runs, budget, spin-check, versioning, feedback, `--apply-to` | live |
-| `crates/flow` (`FlowExecutor`, `parse_flow_yaml`, `conditions.rs`) | the parser is used; `FlowExecutor` is still dead code. The second condition evaluator is gone — `conditions.rs` re-exports `forge-core`'s | half-consolidated |
+| `../crates/flow` (shared `crates/` directory since 10 November 2026; `FlowExecutor`, `parse_flow_yaml`, `conditions.rs`) | the parser is used; `FlowExecutor` was deleted. The second condition evaluator is gone — `conditions.rs` re-exports `forge-flow-model`'s | half-consolidated |
 | `forge-ci` + `ci_command` string | CI is one shell string, run on the branch, exit code → green | live, but not a state machine at all |
 
 The condition language *was* implemented twice, and both copies shared the same
@@ -331,7 +329,7 @@ One engine means deleting two of the three implementations:
   pointing the way it already did. `forge-flow` keeps the YAML surface, and
   `parse_flow_yaml` refuses a branch condition the evaluator cannot read.
 - `forge-flow` still becomes the canonical crate for the rest: types, parser,
-  the pure state-machine step function; the dead `FlowExecutor` goes. Whether
+  the pure state-machine step function; the dead `FlowExecutor` was deleted. Whether
   the evaluator then follows it across, or `forge-core` keeps depending on
   `forge-flow` the other way round, is a question for the phase that moves the
   step function — not one this phase had to answer.
@@ -353,7 +351,7 @@ Each phase is independently useful and leaves the tree green.
    with `forge-flow` re-exporting it, for the reason under Consolidation above.
    Closed `flow-condition-precedence` and the duplicate-evaluator half of
    `remove-duplicate-stale-core-methods`. The rest of the phase — removing the
-   dead `FlowExecutor` — is still open. No schema change.
+   dead `FlowExecutor` — is done (deleted). No schema change.
 2. **Outcome model + `run` steps.** `RunExecutor` in `forge-ci`; `forgectl ci-exec`
    runs a single `run` step; `ci_command` desugars to a one-step flow. `if:`,
    `success()/failure()/always()`, per-step status/conclusion on the record.

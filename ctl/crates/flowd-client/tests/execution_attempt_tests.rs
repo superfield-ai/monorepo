@@ -9,14 +9,14 @@ forge_core::scratch_home_ctor!();
 // a local-process runner (no Docker required on the host, so nothing here
 // skips).
 
-use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
+use forge_flowd::execution::{AttemptEngine, AttemptStepRuntime, StepRun};
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient,
 };
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, ManifestDefaults, ManifestStep, OperationId,
-    ProtocolError, RegisteredProject, SessionConstraints,
+    BearerToken, Endpoint, ExecutionSpec, ManifestDefaults, OperationId, ProtocolError,
+    RegisteredProject, SessionConstraints,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,7 +57,7 @@ struct LocalRunner {
     calls: Mutex<usize>,
 }
 
-impl StepRunner for LocalRunner {
+impl AttemptStepRuntime for LocalRunner {
     fn run(
         &self,
         command: &str,
@@ -169,6 +169,15 @@ fn scratch_root(name: &str) -> PathBuf {
     dir
 }
 
+/// The gate flow file every fixture repository commits on trunk, and the pin
+/// the registered project holds for it (`flowd-gate-steps-from-pinned-flow-file`).
+const GATE_STEPS: &[(&str, &str)] = &[("build", "echo building"), ("test", "echo testing")];
+const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+fn gate_flow() -> (String, forge_flowd_protocol::GateFlowPin) {
+    forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, GATE_STEPS)
+}
+
 fn init_repo(root: &Path) -> (PathBuf, String) {
     let repo = root.join("ctl");
     std::fs::create_dir_all(&repo).unwrap();
@@ -176,7 +185,9 @@ fn init_repo(root: &Path) -> (PathBuf, String) {
     git(&repo, &["config", "user.email", "test@flowd"]);
     git(&repo, &["config", "user.name", "flowd test"]);
     std::fs::write(repo.join("README.md"), "# ctl\n").unwrap();
-    git(&repo, &["add", "README.md"]);
+    std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+    std::fs::write(repo.join(GATE_FLOW_PATH), gate_flow().0).unwrap();
+    git(&repo, &["add", "README.md", GATE_FLOW_PATH]);
     git(&repo, &["commit", "-m", "initial"]);
     let oid = git(&repo, &["rev-parse", "HEAD"]);
     (repo, oid)
@@ -188,22 +199,7 @@ fn registered_project(project_id: &str, repository: &str) -> RegisteredProject {
         repository: repository.to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/heads/staging/merge".to_string()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-            name: "gate".to_string(),
-            steps: vec![
-                ManifestStep {
-                    id: "build".to_string(),
-                    command: "echo building".to_string(),
-                    timeout_seconds: None,
-                },
-                ManifestStep {
-                    id: "test".to_string(),
-                    command: "echo testing".to_string(),
-                    timeout_seconds: None,
-                },
-            ],
-        },
-        policy_adoption: None,
+        gate_flow: gate_flow().1,
         execution_profile: "ci-unprivileged".to_string(),
         image: "ci-image:latest".to_string(),
         builder_image: "docker:27".to_string(),
@@ -268,7 +264,7 @@ async fn begin_submit_get_cancel_roundtrip_over_the_wire() {
     let runner = Arc::new(LocalRunner::default());
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-            .with_step_runner(runner as Arc<dyn StepRunner>),
+            .with_step_runner(runner as Arc<dyn AttemptStepRuntime>),
     );
     let harness = start_server(
         Arc::clone(&engine),
@@ -429,7 +425,7 @@ async fn second_begin_for_the_same_project_is_resource_exhausted() {
     );
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-            .with_step_runner(Arc::new(LocalRunner::default()) as Arc<dyn StepRunner>),
+            .with_step_runner(Arc::new(LocalRunner::default()) as Arc<dyn AttemptStepRuntime>),
     );
     let harness = start_server(
         engine,

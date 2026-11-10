@@ -16,13 +16,14 @@ serde_json = "1"
 serde-saphyr = "1"
 forge-flowd-protocol = { path = "../flowd-protocol" }
 # The pure flow model (types, conditions, transitions) shared with forge-flow.
-forge-flow-model = { path = "../flow-model" }
+forge-flow-model = { path = "../../../crates/flow-model" }
 # Ed25519 verification of executor receipts at the merge gate
 # (`executor-trust-receipts`); the same ring flowd already signs with.
 ring = "0.17"
 
 [dev-dependencies]
 forge-test-skip = { path = "../test-skip" }
+tempfile = "3"
 # Test fixtures classify worktrees with the real git queries; production
 # forge-core never links forge-git (it spawns no processes).
 forge-git = { path = "../git" }

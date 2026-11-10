@@ -590,7 +590,7 @@ performs on the step's behalf.
 `crate::cache::CacheMount` (`crates/core/src/cache.rs`) is the declaration:
 a `name` (disambiguates two caches on one step), an optional `key` template,
 and the container-side `paths` to persist. It is a field on `FlowStep`
-(`crates/core/src/types.rs`, `crates/flow/src/types.rs`) and on `CiStep`/
+(`crates/core/src/types.rs`, `../crates/flow/src/types.rs`) and on `CiStep`/
 `CiSection` (`crates/core/src/config.rs`, as `cache:`/`ci.cache`) — the same
 two surfaces `capabilities:`/`ci.capabilities` already reach, following
 `ci-command-network-grant`'s own lesson that a mechanism which only reaches

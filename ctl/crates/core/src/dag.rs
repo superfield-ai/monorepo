@@ -5,39 +5,7 @@ use crate::model::FeatureStatus;
 use crate::rank::OrderingKey;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
-/// The general shape of [`has_cycle`]: would adding an edge `feature_id ->
-/// dep` close a cycle, walking whatever `deps_of` says a node's existing
-/// out-edges are?
-///
-/// Parameterized on `deps_of` rather than a `HashMap` so a caller whose graph
-/// is not `HashMap<String, Feature>` — [`forge_flow`]'s `needs:` graph among
-/// them — reuses this walk instead of writing a second one. That second walk
-/// is a named prior mistake in this codebase already, for the condition
-/// evaluator (`docs/technical/statemachine-dsl-unification.md`'s
-/// "Consolidation" section): two copies of one graph algorithm drifted and
-/// both carried the same bug. [`has_cycle`] itself is kept as a thin
-/// `HashMap`-shaped wrapper below so its many existing callers and tests are
-/// untouched; this is the version everyone new should call.
-pub fn has_cycle_via<K, D>(node_id: &K, dep: &K, deps_of: D) -> bool
-where
-    K: Eq + std::hash::Hash + Clone,
-    D: Fn(&K) -> Vec<K>,
-{
-    let mut stack = vec![dep.clone()];
-    let mut visited = HashSet::new();
-    while let Some(current) = stack.pop() {
-        if current == *node_id {
-            return true;
-        }
-        if !visited.insert(current.clone()) {
-            continue;
-        }
-        for d in deps_of(&current) {
-            stack.push(d);
-        }
-    }
-    false
-}
+pub use forge_flow_model::transitions::has_cycle_via;
 
 pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &str) -> bool {
     has_cycle_via(&feature_id.to_string(), &dep.to_string(), |id| {

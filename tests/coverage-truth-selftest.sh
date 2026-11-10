@@ -122,7 +122,7 @@ done
 # ── A dropped test step must be caught ───────────────────────────────────────
 # check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
 # cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
-# manifest is untouched). The control keeps the sharp, nexum, and fastenv selectors and must pass. It
+# manifest is untouched). The control keeps the sharp, nexum, fastenv, and flow selectors and must pass. It
 # names clippy, not cargo check, because clippy --all-targets is what compiles every crate in the
 # real gates. The guard drops sharp's, so the crates/sharp row over-claims and must be rejected.
 SYNTH_KEEP="$TMPDIR/gates-keep.sh"
@@ -131,11 +131,13 @@ SYNTH_KEEP="$TMPDIR/gates-keep.sh"
   echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
   echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
+  echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
+  echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
 } > "$SYNTH_KEEP"
 if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "ok    [dropped-step:control] synthetic gates with the sharp, nexum, and fastenv selectors pass"
+  echo "ok    [dropped-step:control] synthetic gates with the sharp, nexum, fastenv, and flow selectors pass"
 else
-  echo "FAIL  [dropped-step:control] synthetic gates with the three selectors should pass but FAILED" >&2
+  echo "FAIL  [dropped-step:control] synthetic gates with every selector should pass but FAILED" >&2
   fail=1
 fi
 
@@ -145,6 +147,8 @@ SYNTH_DROP="$TMPDIR/gates-drop.sh"
   echo '# os.path.join("crates", "sharp") in a comment does not count'
   echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
+  echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
+  echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
 } > "$SYNTH_DROP"
 if CI_GATES_OVERRIDE="$SYNTH_DROP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
   echo "FAIL  [dropped-step] the gates no longer run sharp's tests but the check PASSED (silent over-claim)" >&2
@@ -160,6 +164,8 @@ SYNTH_NEXUM="$TMPDIR/gates-nexum-dropped.sh"
   echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
+  echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
+  echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
 } > "$SYNTH_NEXUM"
 if CI_GATES_OVERRIDE="$SYNTH_NEXUM" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
   echo "FAIL  [nexum-dropped] the gates no longer run nexum's tests but the check PASSED" >&2

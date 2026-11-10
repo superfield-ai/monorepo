@@ -62,7 +62,7 @@ id = "RUSTSEC-2024-0449"
 crate = "unsafe-libyaml"
 reason = """Unmaintained, not vulnerable. It came in with ctl (ctl-import-land-workspace), \
 through serde_yaml 0.9. forge-ci reads CI manifests with it (ctl/crates/ci/src/manifest.rs), and \
-forgectl lints workflow files with it (ctl/src/fragments/workflow_lint.rs). ctl/crates/flow \
+forgectl lints workflow files with it (ctl/src/fragments/workflow_lint.rs). crates/flow \
 already moved to serde-saphyr. serde_yaml is deprecated too. The fix is a move to a maintained \
 YAML crate, which is a ctl change of its own. ctl's own gate ran plain cargo audit, which does not fail on an \
 unmaintained warning, so it never had to review this."""

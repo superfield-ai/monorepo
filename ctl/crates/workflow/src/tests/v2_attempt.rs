@@ -10,10 +10,10 @@ mod v2 {
     use super::*;
     use forge_core::executor_trust::{merge_blockers_at, set_bindings, trust_executor};
     use forge_core::plan::results::{read_step_result, write_step_result, ResultKey, WORKFLOW_NAME};
-    use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
+    use forge_flowd::execution::{AttemptEngine, StepRun, AttemptStepRuntime};
     use forge_flowd::receipt::ReceiptKey;
     use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
-    use forge_flowd_protocol::{InstallProfile, ManifestDefaults, ManifestStep, TrustedExecutor};
+    use forge_flowd_protocol::{InstallProfile, ManifestDefaults, TrustedExecutor};
     use std::sync::Arc;
 
     const INSTALLATION: &str = "inst-v2";
@@ -28,7 +28,7 @@ mod v2 {
     /// Docker needed on the flowd side.
     struct LocalRunner;
 
-    impl StepRunner for LocalRunner {
+    impl AttemptStepRuntime for LocalRunner {
         fn run(
             &self,
             command: &str,
@@ -59,6 +59,22 @@ mod v2 {
         }
     }
 
+    const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+    /// Write the gate flow file with `steps` and commit it on `main` (an empty
+    /// commit when it has not changed), then return the pin flowd's policy
+    /// holds for it.
+    fn commit_gate_flow(repo: &Path, steps: &[(&str, &str)]) -> forge_flowd_protocol::GateFlowPin {
+        let (text, pin) = forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, steps);
+        std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+        std::fs::write(repo.join(GATE_FLOW_PATH), text).unwrap();
+        sh(
+            repo,
+            &format!("git add {GATE_FLOW_PATH} && git commit -qm gate-flow --allow-empty"),
+        );
+        pin
+    }
+
     /// A flowd v2 listener on a loopback port. The runtime serving it lives as
     /// long as this value.
     struct Flowd {
@@ -86,22 +102,17 @@ mod v2 {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&scratch).unwrap();
+        // The gate's one step lives in the project's flow file, committed to
+        // trunk; flowd's policy pins it by path and digest. The judged step is
+        // the one named `ci`: a project that registers another id can never
+        // satisfy it.
+        let gate_flow = commit_gate_flow(repo, &[("ci", step_command)]);
         let registered = forge_flowd_protocol::RegisteredProject {
             project_id: project.to_string(),
             repository: repo.display().to_string(),
             protected_destination: "refs/heads/main".to_string(),
             allowed_staging_refs: vec!["refs/heads/staging/merge".to_string()],
-            gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
-                name: "gate".to_string(),
-                // The gate judges the step named `ci`: a project that
-                // registers another id can never satisfy it.
-                steps: vec![ManifestStep {
-                    id: "ci".to_string(),
-                    command: step_command.to_string(),
-                    timeout_seconds: None,
-                }],
-            },
-            policy_adoption: None,
+            gate_flow,
             execution_profile: "ci-unprivileged".to_string(),
             image: "ci-image:latest".to_string(),
             builder_image: "docker:27".to_string(),
@@ -136,7 +147,7 @@ mod v2 {
         );
         let engine = Arc::new(
             AttemptEngine::new(projects, durable, scratch.join("repos"), scratch.join("runs"))
-                .with_step_runner(Arc::new(LocalRunner) as Arc<dyn StepRunner>)
+                .with_step_runner(Arc::new(LocalRunner) as Arc<dyn AttemptStepRuntime>)
                 .with_install_profile(profile)
                 .with_receipt_key(key),
         );
@@ -198,6 +209,8 @@ mod v2 {
         set_ci_command(db, "exit 0");
         let mut config = db.config().clone();
         config.store_path = Some(store.to_path_buf());
+        // A project gated through a v2 listener names its gate flow file.
+        config.ci_workflow = resolved(GATE_FLOW_PATH.to_string());
         if let Some(flowd) = flowd {
             config.flowd_endpoint = resolved(format!("https://127.0.0.1:{}", flowd.port));
             config.flowd_installation = resolved(INSTALLATION.to_string());
@@ -467,5 +480,102 @@ mod v2 {
         assert!(!forge_ci::v2_attempt::v2_listener_configured(&config));
         config.flowd_endpoint = resolved("https://127.0.0.1:7443".to_string());
         assert!(forge_ci::v2_attempt::v2_listener_configured(&config));
+    }
+
+    /// A project that sets `ci.command` and no `ci.workflow` path has no gate
+    /// file for flowd to read: with a v2 listener configured, `run-ci` is
+    /// refused by name before any attempt begins. The endpoint is dead, so a
+    /// run that reached BeginExecution would come back interrupted, not as
+    /// this error.
+    #[test]
+    fn run_ci_on_a_v2_node_refuses_a_project_with_only_ci_command() {
+        let _guard = lock_cwd();
+        let w = world("forge-workflow-v2-command-only");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&w.repo).unwrap();
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        configure(&mut db, &w.store, None);
+        let mut config = db.config().clone();
+        config.ci_workflow = resolved(String::new());
+        config.ci_command = resolved("cargo test".to_string());
+        config.flowd_endpoint = resolved("https://127.0.0.1:1".to_string());
+        config.flowd_installation = resolved(INSTALLATION.to_string());
+        db.set_config(config);
+        let outcome = run_ci(&mut db, "x");
+        std::env::set_current_dir(&previous).unwrap();
+        let err = outcome.expect_err("a v2 node refuses a project with no ci.workflow path");
+        assert!(err.contains("ci.workflow"), "{err}");
+        assert!(err.contains("v2 listener"), "{err}");
+        assert!(
+            db.features["x"].ci_output.is_none(),
+            "nothing ran and nothing was recorded"
+        );
+        let _ = std::fs::remove_dir_all(w.repo.parent().unwrap());
+    }
+
+    /// One fixture repository with one flow file gives the same ordered step
+    /// ids and commands on both paths: the steps `run-ci` runs with no v2
+    /// listener, and the manifest flowd resolves with that commit as trunk and
+    /// the file's digest pinned.
+    #[test]
+    fn both_run_ci_paths_read_one_flow_file() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-flow-parity");
+        let pin = commit_gate_flow(
+            &repo,
+            &[("build", "echo building"), ("test", "echo testing && true")],
+        );
+        let sha = forge_git::run_in("git", &["rev-parse", "main"], Some(repo.to_str().unwrap()))
+            .stdout
+            .trim()
+            .to_string();
+
+        let run_ci_steps =
+            gate_flow_steps_at(Some(repo.to_str().unwrap()), &sha, GATE_FLOW_PATH).unwrap();
+        let flowd_manifest_steps = forge_flowd::flow_pin::resolve(&repo, Some(&sha), &pin)
+            .expect("flowd resolves the pinned file at that commit as trunk");
+
+        let a: Vec<(String, String)> = run_ci_steps
+            .iter()
+            .map(|s| (s.id.clone(), s.command.clone()))
+            .collect();
+        let b: Vec<(String, String)> = flowd_manifest_steps
+            .steps
+            .iter()
+            .map(|s| (s.id.clone(), s.command.clone()))
+            .collect();
+        assert_eq!(
+            a,
+            vec![
+                ("build".to_string(), "echo building".to_string()),
+                ("test".to_string(), "echo testing && true".to_string())
+            ]
+        );
+        assert_eq!(a, b, "both paths run the same ordered ids and commands");
+        assert_eq!(flowd_manifest_steps.digest, pin.digest);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// With no v2 listener, `run-ci` reads the flow file at the commit under
+    /// test, so a file that is not there is refused by name before anything
+    /// runs.
+    #[test]
+    fn run_ci_with_no_v2_listener_refuses_a_gate_flow_file_it_cannot_read() {
+        let _guard = lock_cwd();
+        let w = world("forge-workflow-flow-missing");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&w.repo).unwrap();
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        configure(&mut db, &w.store, None);
+        let mut config = db.config().clone();
+        config.ci_workflow = resolved("ci/not-there.yaml".to_string());
+        db.set_config(config);
+        let outcome = run_ci(&mut db, "x");
+        std::env::set_current_dir(&previous).unwrap();
+        let err = outcome.expect_err("an unreadable gate flow file is a refusal");
+        assert!(err.contains("ci/not-there.yaml"), "{err}");
+        let _ = std::fs::remove_dir_all(w.repo.parent().unwrap());
     }
 }

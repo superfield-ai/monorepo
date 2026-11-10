@@ -25,15 +25,11 @@ fn project(key: &crate::receipt::ReceiptKey) -> proto::RegisteredProject {
         repository: "/nonexistent/caller".to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/staging/*".to_string()],
-        gate_workflow: proto::RegisteredWorkflow {
+        gate_flow: forge_flowd_protocol::GateFlowPin {
             name: "ci".to_string(),
-            steps: vec![proto::ManifestStep {
-                id: "ci".to_string(),
-                command: "cargo test".to_string(),
-                timeout_seconds: Some(600),
-            }],
+            path: ".forgectl/gate.yaml".to_string(),
+            digest: format!("sha256:{}", "ab".repeat(32)),
         },
-        policy_adoption: None,
         execution_profile: "ci-unprivileged".to_string(),
         image: "rust:1.80".to_string(),
         builder_image: "docker:cli".to_string(),
@@ -74,6 +70,14 @@ fn receipt(
         object_format: "sha1".to_string(),
         gate_eligible: true,
         required_step_ids: vec!["ci".to_string()],
+        steps: vec![proto::ManifestStep {
+            id: "ci".to_string(),
+            command: "cargo test".to_string(),
+            timeout_seconds: Some(600),
+        }],
+        workflow: "ci".to_string(),
+        flow_path: ".forgectl/gate.yaml".to_string(),
+        flow_digest: format!("sha256:{}", "ab".repeat(32)),
         execution_profile: "ci-unprivileged".to_string(),
         policy_version: "v1".to_string(),
         ..proto::ExecutionManifest::default()

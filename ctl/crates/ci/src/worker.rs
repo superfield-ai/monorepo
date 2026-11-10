@@ -95,7 +95,7 @@ pub struct WorkerRequest<'a> {
     /// This node's receipt key, when it holds one. With an executor trust
     /// policy in the plan store, a successful and cleanly finished step gets
     /// a receipt signed with it; with none the result carries no receipt.
-    pub receipt_key: Option<&'a forge_flowd::receipt::ReceiptKey>,
+    pub receipt_key: Option<&'a forge_core::receipt_key::ReceiptKey>,
     pub ack_timeout_secs: u64,
     pub lease_secs: u64,
     /// State dir for capacity observation (same as `config.state_dir`).
@@ -448,7 +448,7 @@ fn unix_now() -> u64 {
 /// case records `receipt: None`, the shape written before receipts existed.
 pub(crate) fn ran_record(
     plan_store: &Path,
-    receipt_key: Option<&forge_flowd::receipt::ReceiptKey>,
+    receipt_key: Option<&forge_core::receipt_key::ReceiptKey>,
     job: &ci_queue::QueuedJob,
     now: u64,
     report: &crate::exec::CiExecReport,

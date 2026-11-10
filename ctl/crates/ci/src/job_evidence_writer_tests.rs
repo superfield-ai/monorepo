@@ -1,16 +1,16 @@
 //! End to end for the writer: a real scheduler run through
-//! `run_job_workflow_with` with a fake step executor, the writer, then the
+//! `run_job_workflow_with` with a fake step port, the writer, then the
 //! merge gate's verdict on what was written.
 
 use super::*;
 use crate::exec::CiExecResult;
 use crate::exec::RunCost;
-use crate::job_driver::{run_job_workflow_with, JobStepExecutor, StepContext, StepResult};
+use crate::fan_out_host::{run_job_workflow_with, StepContext, StepRunPort};
 use forge_core::executor_trust::{
     merge_blockers_at, set_bindings, trust_executor, JOB_EVIDENCE_REFUSED,
 };
 use forge_core::plan::results::{read_step_result, WORKFLOW_NAME};
-use forge_core::FlowStep;
+use forge_flow::{PortCall, PortReply};
 use forge_flowd_protocol::TrustedExecutor;
 use std::path::PathBuf;
 
@@ -35,17 +35,23 @@ struct Fake {
     fail: Option<&'static str>,
 }
 
-impl JobStepExecutor for Fake {
-    fn run_step(&mut self, ctx: &StepContext<'_>, _step: &FlowStep) -> StepResult {
+impl StepRunPort for Fake {
+    fn run(&mut self, ctx: &StepContext<'_>, _call: &PortCall<'_>) -> (PortReply, RunCost) {
         if ctx.job == "a" {
             std::fs::write(ctx.dir.join("out.txt"), "x").unwrap();
         }
-        let ok = self.fail != Some(ctx.job);
-        StepResult {
-            success: ok,
-            detail: if ok { String::new() } else { "boom".into() },
-            cost: RunCost::default(),
-        }
+        let reply = if self.fail != Some(ctx.job) {
+            PortReply::Finished {
+                reply: String::new(),
+                spend: Default::default(),
+                node: None,
+            }
+        } else {
+            PortReply::Failed {
+                reason: "boom".into(),
+            }
+        };
+        (reply, RunCost::default())
     }
 }
 

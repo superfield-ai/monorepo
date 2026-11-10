@@ -13,6 +13,8 @@ builds = ["forge-rustc-cache"]
 forge-core = { path = "../core" }
 forge-git = { path = "../git" }
 forge-ci = { path = "../ci" }
+# `gate_flow_steps_at`: the flow file parser flowd shares (`forge_flow::gate`).
+forge-flow = { path = "../../../crates/flow" }
 # For `refuse_without_docker`: `run_ci` checks Docker is present and refuses by
 # name before a worktree exists or a log is opened — see `ci-runs-unconfined`.
 forge-sandbox = { path = "../sandbox" }
@@ -20,13 +22,13 @@ forge-sandbox = { path = "../sandbox" }
 # `json!` at the three call sites that emit one.
 serde_json = "1"
 
-# The receipt key and `sign_ci_step`: the one signing path a CI result's
-# executor receipt is made with (`executor-trust-receipts-producer`).
-forge-flowd = { path = "../flowd" }
 # The receipt type a v2 attempt hands back (`forgectl-run-ci-uses-v2-execution-attempts`).
 forge-flowd-protocol = { path = "../flowd-protocol" }
 
 [dev-dependencies]
+# The in-process flowd the tests resolve against. Dev-only: the server crate is
+# never a normal dependency (`technical/flowd.md`: workctl never links it).
+forge-flowd = { path = "../flowd" }
 forge-test-skip = { path = "../test-skip" }
 # Hashing the prefetch fixture (`flowd-ci-prefetch-step`).
 sha2 = "0.10"

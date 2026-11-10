@@ -30,7 +30,7 @@ pub const CANCELLED_PREFIX: &str = "cancelled";
 /// operator cancel or a revocation) from one lost to infrastructure, and
 /// does not run it again (`forge_ci::run_was_stopped`,
 /// `ci-infrastructure-failure-classes-and-per-check-outcomes`).
-pub const RUN_STOPPED_PREFIX: &str = "flowd: run stopped: ";
+pub use forge_flowd_protocol::RUN_STOPPED_PREFIX;
 
 /// Is a ledger line's `stopped_by` an operator cancel?
 pub fn is_cancelled(stopped_by: Option<&str>) -> bool {

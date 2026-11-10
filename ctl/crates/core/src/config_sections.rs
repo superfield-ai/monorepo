@@ -127,17 +127,24 @@ pub struct CiSection {
     /// (`flowd-ci-prefetch-step`, [`crate::ci_prefetch`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<crate::ci_prefetch::PrefetchEntry>,
-    /// Named steps, for when one command is not enough. Executed by
-    /// `forge_ci::workflow::ci_exec_workflow` (`crates/ci/src/workflow.rs`):
-    /// each step runs through the same `RunExecutor` seam `ci.command`'s
-    /// single desugared step already goes through, so a step's
-    /// `capabilities:`/`cache:` are for real, not merely parsed. v1 runs
-    /// every step strictly sequentially, holding one worktree and one
-    /// capacity slot for the whole list rather than one per step — a
-    /// stated interim restriction (`CiStep` carries no `needs:` yet), not a
-    /// second scheduling mode; see that module's doc comment.
-    #[serde(default)]
-    pub workflow: Vec<CiStep>,
+    /// The gate flow file: a repository-relative path, such as
+    /// `.forgectl/gate.yaml`. Its `run:` steps are the gate's only step
+    /// list (`flowd-gate-steps-from-pinned-flow-file`). A node with a flowd v2
+    /// listener lets flowd read the file from the trunk object and check it
+    /// against the digest an operator pinned. A node with no v2 listener
+    /// runs the same steps from the commit under test through
+    /// `forge_flow::gate`, the parser flowd uses, so both paths give the
+    /// same ordered ids and commands.
+    ///
+    /// Empty means unset. The inline list of steps this key once held is
+    /// refused (`deserialize_workflow_ref`): it was a second copy of the
+    /// step list.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_workflow_ref",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub workflow: String,
     /// Which step names must be green before a merge. Every name here must
     /// either name a declared `ci.workflow` step, or be the literal `"ci"`
     /// while `ci.command` is set — `"ci"` (`forge_core::plan::results::WORKFLOW_NAME`)
@@ -244,6 +251,30 @@ pub struct CiSection {
     pub pessimistic_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pessimistic_disk_bytes: Option<u64>,
+}
+
+/// `ci.workflow` is a path to the gate flow file. An empty list is the
+/// unset value an older file wrote, and still reads as unset. A non-empty
+/// inline list is refused with the form to use instead.
+fn deserialize_workflow_ref<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Form {
+        Path(String),
+        Inline(Vec<serde::de::IgnoredAny>),
+    }
+    match Form::deserialize(deserializer)? {
+        Form::Path(path) => Ok(path),
+        Form::Inline(steps) if steps.is_empty() => Ok(String::new()),
+        Form::Inline(_) => Err(serde::de::Error::custom(
+            "'ci.workflow' is a path to a flow file now, such as `workflow: .forgectl/gate.yaml`, \
+             not an inline list of steps: the flow file's `run:` steps are the gate's only step \
+             list. Move the steps into the file and name it here",
+        )),
+    }
 }
 
 /// One named CI step.

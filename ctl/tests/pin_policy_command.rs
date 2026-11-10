@@ -10,13 +10,38 @@ use crate::support;
 const TRUNK_YAML: &str = "\
 ci:
   image: rust:1.80
-  workflow:
-    - name: build
-      run: cargo build --workspace
-    - name: test
-      run: cargo test --workspace
-      secrets: [registry-token]
+  workflow: .forgectl/gate.yaml
 ";
+
+const GATE_FLOW: &str = "\
+name: gate
+steps:
+  - id: build
+    run: cargo build --workspace
+  - id: test
+    run: cargo test --workspace
+    secrets: [registry-token]
+";
+
+/// `sha256:` and the hex digest of `text`, from the system `sha256sum` so the
+/// expectation is not computed by the code under test.
+fn sha256_of(text: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new("sha256sum")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("sha256sum");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let hex = String::from_utf8(out.stdout).unwrap();
+    format!("sha256:{}", hex.split_whitespace().next().unwrap())
+}
 
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("fctl-pin-{}-{}", name, std::process::id()));
@@ -40,7 +65,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A throwaway repo whose trunk (`main`) commits `TRUNK_YAML`.
+/// A throwaway repo whose trunk (`main`) commits `TRUNK_YAML` and the gate
+/// flow file it names.
 fn repo_with_trunk(root: &Path) -> PathBuf {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -48,6 +74,8 @@ fn repo_with_trunk(root: &Path) -> PathBuf {
     git(&repo, &["config", "user.email", "t@example.com"]);
     git(&repo, &["config", "user.name", "t"]);
     std::fs::write(repo.join(".forgectl.yaml"), TRUNK_YAML).unwrap();
+    std::fs::create_dir_all(repo.join(".forgectl")).unwrap();
+    std::fs::write(repo.join(".forgectl/gate.yaml"), GATE_FLOW).unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-m", "trunk policy"]);
     repo
@@ -80,7 +108,7 @@ fn pin(root: &Path, repo: &Path, extra: &[&str]) -> Output {
 /// load it through flowd's own policy loader.
 fn load_through_flowd(root: &Path, block: &str) -> forge_flowd::config::RegisteredProjectYaml {
     let mut text = String::from(
-        "projects:\n  - project_id: ctl\n    repository: ctl\n    protected_destination: refs/heads/main\n    gate_workflow:\n      name: gate\n      steps: []\n    image: x\n    builder_image: y\n    policy_version: v1\n",
+        "projects:\n  - project_id: ctl\n    repository: ctl\n    protected_destination: refs/heads/main\n    gate_flow:\n      name: gate\n      path: .forgectl/gate.yaml\n      digest: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n    image: x\n    builder_image: y\n    policy_version: v1\n",
     );
     for line in block.lines() {
         text.push_str("    ");
@@ -105,6 +133,12 @@ fn emits_trunk_policy_that_round_trips_through_the_flowd_loader() {
     );
     let block = String::from_utf8(out.stdout).unwrap();
     assert!(block.starts_with("pinned_policy:"), "{block}");
+    // The block pins the gate file and holds no step list.
+    assert!(block.contains("gate_flow:"), "{block}");
+    assert!(
+        !block.contains("steps:") && !block.contains("command:"),
+        "{block}"
+    );
 
     let entry = load_through_flowd(&root, &block);
     let policy = entry.pinned_policy.expect("pinned_policy parsed");
@@ -112,7 +146,9 @@ fn emits_trunk_policy_that_round_trips_through_the_flowd_loader() {
     assert_eq!(policy.trunk_oid, trunk_oid);
     assert_eq!(policy.trunk_ref, "main");
     assert_eq!(policy.image, "rust:1.80");
-    assert_eq!(policy.steps.len(), 2);
+    assert_eq!(policy.gate_flow.name, "gate");
+    assert_eq!(policy.gate_flow.path, ".forgectl/gate.yaml");
+    assert_eq!(policy.gate_flow.digest, sha256_of(GATE_FLOW));
     assert_eq!(policy.secrets[0].version_id.as_deref(), Some("v7"));
 
     // The revision flowd computes equals the one the library computes from
@@ -135,11 +171,8 @@ fn reads_the_trunk_ref_not_the_working_tree() {
     let root = scratch("trunk-only");
     let repo = repo_with_trunk(&root);
     // An uncommitted edit to the working tree must not reach the policy.
-    std::fs::write(
-        repo.join(".forgectl.yaml"),
-        TRUNK_YAML.replace("cargo build --workspace", "true"),
-    )
-    .unwrap();
+    let edited = GATE_FLOW.replace("cargo build --workspace", "true");
+    std::fs::write(repo.join(".forgectl/gate.yaml"), &edited).unwrap();
     let out = pin(&root, &repo, &[]);
     assert!(
         out.status.success(),
@@ -147,19 +180,41 @@ fn reads_the_trunk_ref_not_the_working_tree() {
         String::from_utf8_lossy(&out.stderr)
     );
     let block = String::from_utf8(out.stdout).unwrap();
-    assert!(block.contains("cargo build --workspace"), "{block}");
-    assert!(!block.contains("command: 'true'") && !block.contains("command: true"));
+    assert!(
+        block.contains(&sha256_of(GATE_FLOW)),
+        "the digest is trunk's file, not the edited working tree: {block}"
+    );
+    assert!(!block.contains(&sha256_of(&edited)));
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn candidate_that_alters_a_gate_step_is_refused() {
+fn a_trunk_whose_ci_workflow_names_no_file_is_refused() {
+    let root = scratch("no-flow");
+    let repo = repo_with_trunk(&root);
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  image: rust:1.80\n  command: cargo test\n",
+    )
+    .unwrap();
+    git(&repo, &["commit", "-am", "back to ci.command only"]);
+    let out = pin(&root, &repo, &[]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "no policy is printed on refusal");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ci.workflow"), "{err}");
+    assert!(err.contains("names no gate flow file"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn candidate_that_edits_the_gate_file_is_refused() {
     let root = scratch("altered");
     let repo = repo_with_trunk(&root);
     git(&repo, &["checkout", "-b", "cand"]);
     std::fs::write(
-        repo.join(".forgectl.yaml"),
-        TRUNK_YAML.replace("cargo build --workspace", "true"),
+        repo.join(".forgectl/gate.yaml"),
+        GATE_FLOW.replace("cargo build --workspace", "true"),
     )
     .unwrap();
     git(&repo, &["commit", "-am", "weaken the gate"]);
@@ -169,38 +224,30 @@ fn candidate_that_alters_a_gate_step_is_refused() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty(), "no policy is printed on refusal");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("alters the gate step build"), "{err}");
+    assert!(
+        err.contains("alters the gate flow file .forgectl/gate.yaml"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&sha256_of(GATE_FLOW)),
+        "names the pinned digest: {err}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn candidate_that_removes_a_step_or_asks_for_an_unapproved_secret_is_refused() {
+fn candidate_that_removes_the_gate_file_is_refused() {
     let root = scratch("removed");
     let repo = repo_with_trunk(&root);
     git(&repo, &["checkout", "-b", "cand"]);
-    std::fs::write(
-        repo.join(".forgectl.yaml"),
-        "ci:\n  image: rust:1.80\n  workflow:\n    - name: build\n      run: cargo build --workspace\n",
-    )
-    .unwrap();
-    git(&repo, &["commit", "-am", "drop test"]);
+    git(&repo, &["rm", "-q", ".forgectl/gate.yaml"]);
+    git(&repo, &["commit", "-m", "drop the gate file"]);
     let removed = git(&repo, &["rev-parse", "HEAD"]);
-    std::fs::write(
-        repo.join(".forgectl.yaml"),
-        TRUNK_YAML.replace("[registry-token]", "[registry-token, prod-key]"),
-    )
-    .unwrap();
-    git(&repo, &["commit", "-am", "extra secret"]);
-    let secret = git(&repo, &["rev-parse", "HEAD"]);
     git(&repo, &["checkout", "main"]);
 
     let out = pin(&root, &repo, &["--candidate", &removed]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("removes the gate step test"));
-
-    let out = pin(&root, &repo, &["--candidate", &secret]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("asks for secret prod-key"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no gate flow file"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

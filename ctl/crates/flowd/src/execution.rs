@@ -57,9 +57,9 @@ use forge_flowd_proto_grpc::DurableStore;
 use forge_flowd_protocol::{
     AttemptRecord, AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus,
     BeginExecutionIntent, BeginExecutionOutcome, BuildProvenance, CandidateBinding,
-    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec, ManifestStep,
-    OperationId, ProtocolError, RegisteredProject, SecretReference, StepSubmissionOutcome,
-    StopCause, SubmitStepIntent,
+    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec, OperationId,
+    ProtocolError, RegisteredProject, SecretReference, StepSubmissionOutcome, StopCause,
+    SubmitStepIntent,
 };
 
 use crate::attempt_state::RuntimeSupervisor;
@@ -68,7 +68,7 @@ use crate::profile_limits::{ExecutionProfile, ExecutionProfiles, RuntimeCapabili
 /// How one manifest step is executed. The production runner confines the
 /// step in the attempt's image; tests inject a local-process runner so the
 /// attempt state machine is exercised on hosts without Docker.
-pub trait StepRunner: Send + Sync {
+pub trait AttemptStepRuntime: Send + Sync {
     fn run(
         &self,
         command: &str,
@@ -106,7 +106,7 @@ pub struct StepRun {
 #[derive(Debug, Default)]
 pub struct ConfinedStepRunner;
 
-impl StepRunner for ConfinedStepRunner {
+impl AttemptStepRuntime for ConfinedStepRunner {
     fn run(
         &self,
         command: &str,
@@ -179,7 +179,7 @@ pub struct AttemptEngine {
     /// this, cancellation could free a slot and delete a workspace while a
     /// submitted step was still running in it.
     attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
-    step_runner: Arc<dyn StepRunner>,
+    step_runner: Arc<dyn AttemptStepRuntime>,
     pub(crate) docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
@@ -211,6 +211,12 @@ pub struct AttemptEngine {
     profiles: ExecutionProfiles,
     /// Where manifest cache mounts live; `None` mounts no cache.
     cache_root: Option<PathBuf>,
+    /// Every call the gate run port received (tests).
+    #[cfg(test)]
+    pub(crate) gate_port_calls: std::sync::atomic::AtomicUsize,
+    /// A defense a test takes away (tests).
+    #[cfg(test)]
+    pub(crate) gate_hooks: Mutex<GateHooks>,
 }
 
 fn now_secs() -> u64 {
@@ -222,6 +228,7 @@ fn now_secs() -> u64 {
 
 include!("execution_validation.rs");
 include!("execution_cancel.rs");
+include!("gate_lane_ports.rs");
 
 impl AttemptEngine {
     /// Build an engine over `projects` (from policy.yaml) with the durable
@@ -261,6 +268,10 @@ impl AttemptEngine {
             install_profile: forge_flowd_protocol::InstallProfile::default(),
             profiles: ExecutionProfiles::default(),
             cache_root: None,
+            #[cfg(test)]
+            gate_port_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            gate_hooks: Mutex::new(GateHooks::default()),
         }
     }
 
@@ -317,7 +328,7 @@ impl AttemptEngine {
     }
 
     /// Inject a step runner (tests). The default is [`ConfinedStepRunner`].
-    pub fn with_step_runner(mut self, runner: Arc<dyn StepRunner>) -> Self {
+    pub fn with_step_runner(mut self, runner: Arc<dyn AttemptStepRuntime>) -> Self {
         self.step_runner = runner;
         self
     }
@@ -763,23 +774,27 @@ impl AttemptEngine {
         Ok(env)
     }
 
-    /// Resolve the execution manifest from registered policy and the
-    /// verified source (under an explicit adoption rule, and never
-    /// removing a required check), then compare the caller's expectations
-    /// against it.
+    /// Resolve the execution manifest from registered policy and the pinned
+    /// gate flow file read from the expected trunk object (never from the
+    /// candidate), then compare the caller's expectations against it.
     #[allow(clippy::too_many_arguments)]
     fn resolve_manifest(
         &self,
         project: &RegisteredProject,
         spec: &ExecutionSpec,
-        workspace: &str,
         gate_eligible: bool,
         build: Option<BuildProvenance>,
         candidate: Option<CandidateBinding>,
         source_oid: &str,
         object_format: &str,
     ) -> Result<ExecutionManifest, ProtocolError> {
-        let steps = self.resolve_steps(project, workspace, gate_eligible)?;
+        let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
+        let flow = crate::flow_pin::resolve(
+            &self.clone_path(&project.project_id),
+            trunk_oid.as_deref(),
+            &project.gate_flow,
+        )?;
+        let steps = flow.steps;
         let required_step_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
 
         let manifest = ExecutionManifest {
@@ -787,7 +802,7 @@ impl AttemptEngine {
             repository: project.repository.clone(),
             source_oid: source_oid.to_string(),
             object_format: object_format.to_string(),
-            workflow: project.gate_workflow.name.clone(),
+            workflow: project.gate_flow.name.clone(),
             gate_eligible,
             required_step_ids,
             steps,
@@ -829,6 +844,8 @@ impl AttemptEngine {
                 .as_ref()
                 .map(|a| a.application.clone())
                 .unwrap_or_default(),
+            flow_path: project.gate_flow.path.clone(),
+            flow_digest: flow.digest,
             ..ExecutionManifest::default()
         };
 
@@ -872,70 +889,69 @@ impl AttemptEngine {
         Ok(manifest)
     }
 
-    /// Resolve the ordered step list. Without an explicit policy-adoption
-    /// rule the registered gate workflow is the only source of steps and
-    /// commands. With one, the verified source's `ci.workflow` may
-    /// contribute, but it can never silently remove a required check.
-    fn resolve_steps(
+    /// The trunk object the pinned gate flow file is read from. Never the
+    /// candidate's tree.
+    ///
+    /// * A merge candidate: the destination's tip that candidate verification
+    ///   recorded (`CandidateBinding::destination_oid`).
+    /// * An application graph attempt: the registered source object, which the
+    ///   operator named in `policy.yaml` (`application.source_oids`).
+    /// * Any other attempt: the tip of the project's protected destination,
+    ///   fetched here from the registered repository.
+    ///
+    /// `None` when there is none (a destination with no tip). The caller
+    /// refuses that by name, because there is no trunk file to read.
+    fn expected_trunk(
         &self,
         project: &RegisteredProject,
-        workspace: &str,
-        gate_eligible: bool,
-    ) -> Result<Vec<ManifestStep>, ProtocolError> {
-        // An approved trunk-pinned policy is the only source of steps: the
-        // candidate's `ci.workflow` cannot add, remove or alter any.
-        if let Some(pinned) = &project.pinned_policy {
-            return Ok(pinned.steps.clone());
+        spec: &ExecutionSpec,
+        candidate: Option<&CandidateBinding>,
+    ) -> Result<Option<String>, ProtocolError> {
+        if project.application.is_some() {
+            return Ok(Some(spec.source_oid.to_ascii_lowercase()));
         }
-        let registered = &project.gate_workflow.steps;
-        let adopt = project
-            .policy_adoption
-            .as_ref()
-            .is_some_and(|a| a.adopt_source_workflow && gate_eligible);
-        if !adopt {
-            return Ok(registered.clone());
+        if let Some(binding) = candidate {
+            return Ok(binding.destination_oid.clone());
         }
-        let config = forge_core::config::ProjectConfig::load(Path::new(workspace))
-            .map_err(|e| {
-                ProtocolError::ExecutionFailed(format!(
-                    "cannot read candidate .forgectl.yaml for policy adoption: {}",
-                    e
-                ))
-            })?
-            .ok_or_else(|| {
-                ProtocolError::PolicyDenied(
-                    "policy adoption is enabled but the candidate has no .forgectl.yaml with \
-                     ci.workflow"
-                        .to_string(),
-                )
-            })?;
-        let source_steps: Vec<ManifestStep> = config
-            .ci
-            .workflow
-            .iter()
-            .map(|step| ManifestStep {
-                id: step.name.clone(),
-                command: step.run.clone(),
-                timeout_seconds: None,
-            })
-            .collect();
-        let rule = project.policy_adoption.as_ref().unwrap();
-        if source_steps.len() < rule.min_required_steps {
-            return Err(ProtocolError::PolicyDenied(format!(
-                "candidate ci.workflow has {} steps but policy adoption requires at least {}",
-                source_steps.len(),
-                rule.min_required_steps
-            )));
+        let clone = self.ensure_clone(project)?;
+        Ok(self.destination_tip(&clone, project, &project.protected_destination))
+    }
+
+    /// The tip commit of `destination_ref` in the registered repository, or
+    /// `None` when the destination cannot be fetched or has no tip.
+    fn destination_tip(
+        &self,
+        clone: &Path,
+        project: &RegisteredProject,
+        destination_ref: &str,
+    ) -> Option<String> {
+        let clone_str = clone.to_str().unwrap_or_default();
+        let fetch = forge_git::run_in(
+            "git",
+            &[
+                "-C",
+                clone_str,
+                "fetch",
+                &project.repository,
+                destination_ref,
+            ],
+            None,
+        );
+        if !fetch.exit_ok {
+            return None;
         }
-        for required in registered {
-            if !source_steps.iter().any(|s| s.id == required.id) {
-                return Err(ProtocolError::PolicyDenied(format!(
-                    "candidate ci.workflow would silently remove the required check {}",
-                    required.id
-                )));
-            }
-        }
-        Ok(source_steps)
+        let rev = forge_git::run_in(
+            "git",
+            &[
+                "-C",
+                clone_str,
+                "rev-parse",
+                "--verify",
+                "FETCH_HEAD^{commit}",
+            ],
+            None,
+        );
+        rev.exit_ok.then(|| rev.stdout.trim().to_string())
     }
 
     /// Verify the exact candidate object intended for the destination ref,
@@ -1021,35 +1037,7 @@ impl AttemptEngine {
         // the expected trunk the receipt binds. A destination that cannot be
         // fetched (no tip yet) leaves the binding empty; the gate's own CAS
         // against the live ref still applies.
-        let destination_oid = {
-            let fetch = forge_git::run_in(
-                "git",
-                &[
-                    "-C",
-                    clone_str,
-                    "fetch",
-                    &project.repository,
-                    &request.destination_ref,
-                ],
-                None,
-            );
-            if fetch.exit_ok {
-                let rev = forge_git::run_in(
-                    "git",
-                    &[
-                        "-C",
-                        clone_str,
-                        "rev-parse",
-                        "--verify",
-                        "FETCH_HEAD^{commit}",
-                    ],
-                    None,
-                );
-                rev.exit_ok.then(|| rev.stdout.trim().to_string())
-            } else {
-                None
-            }
-        };
+        let destination_oid = self.destination_tip(&clone, project, &request.destination_ref);
         Ok(CandidateBinding {
             destination_ref: request.destination_ref.clone(),
             staging_ref: request.staging_ref.clone(),
@@ -1375,16 +1363,38 @@ impl ExecutionBackend for AttemptEngine {
         }
 
         // Only the next manifest step is accepted — never an arbitrary
-        // replacement command, never a skipped one.
-        let next_index = record.next_step_index().ok_or_else(|| {
-            ProtocolError::StalePrecondition("the attempt has no pending steps".to_string())
-        })?;
-        let expected = record.steps[next_index].step_id.clone();
+        // replacement command, never a skipped one. The reducer says which
+        // step is next, from a replay of the attempt's event log; flowd keeps
+        // no step-choosing code of its own (`gate_lane_ports.rs`).
+        let flow = gate_flow(&record).map_err(ProtocolError::ExecutionFailed)?;
+        let expected = self
+            .gate_next_step(&flow, intent.execution_id)?
+            .ok_or_else(|| {
+                ProtocolError::StalePrecondition("the attempt has no pending steps".to_string())
+            })?;
         if intent.step_id != expected {
             return Err(ProtocolError::StalePrecondition(format!(
                 "only the next manifest step is accepted: expected {}, got {}",
                 expected, intent.step_id
             )));
+        }
+        let next_index = record
+            .steps
+            .iter()
+            .position(|s| s.step_id == expected)
+            .ok_or_else(|| {
+                ProtocolError::StalePrecondition(format!(
+                    "the event log names step {expected}, and the record has no such step"
+                ))
+            })?;
+        // The record is a projection of the log. A `Ready` record that stands
+        // at another step than the log's is not continued.
+        if let AttemptState::Ready { next_step } = state {
+            if next_step != next_index {
+                return Err(ProtocolError::StalePrecondition(format!(
+                    "the record expects step index {next_step}, and the event log is at step {expected}"
+                )));
+            }
         }
         // A resumable Reconciling attempt (nothing was running when the
         // daemon restarted) continues from Ready(next).
@@ -1400,202 +1410,81 @@ impl ExecutionBackend for AttemptEngine {
 
         let project = self.project(&record.project_id)?;
         let step = record.steps[next_index].clone();
-        record.steps[next_index].operation_id = intent.operation_id;
-
         let profile = self.profile_for(&record.execution_profile);
-        let output_budget = crate::profile_limits::output_budget(&profile, self.max_output_bytes);
-        let mut sandbox = self.step_sandbox(project, &record.manifest);
-        // `ci-cache-target-sweep`: the step's holder files live in this guard,
-        // which is dropped when this function returns, on every exit path. A
-        // finished step leaves its cargo targets sweepable at once.
-        let _step_custody = match self.cache_root.as_deref() {
-            Some(root) => {
-                let (mounts, warnings, custody) = crate::secret_delivery::cache_mount_args(
-                    root,
-                    &project.project_id,
-                    &record.execution_profile,
-                    !record.manifest.environment.is_empty(),
-                    &intent.step_id,
-                    &record.manifest.mounts,
-                    Path::new(&record.workspace),
-                );
-                sandbox.docker_args.extend(mounts);
-                for warning in warnings {
-                    eprintln!("flowd: warning: {warning}");
-                }
-                custody
-            }
-            None => forge_core::cache::EphemeralDirs::default(),
+
+        // One command through the shared driver. The port is the confined
+        // spawn; the log is the durable record of the sequence.
+        let (driven, result) = {
+            let mut port = GateRunPort::new(self, &mut record, project, now)
+                .with_operation(intent.operation_id);
+            let driven = self.drive_gate_step(&flow, intent.execution_id, &mut port);
+            (driven, port.take_result())
         };
-        // The container is created `--name <persisted runtime name>` with
-        // the attempt labels; a record from before names existed gets its
-        // name now, durable (with Running below) before the runtime is
-        // touched (`runtime-name-reconcile`).
-        let runtime_name = record
-            .runtime_name
-            .get_or_insert_with(|| crate::runtime_identity::runtime_name_here(record.execution_id))
-            .clone();
-        sandbox
-            .docker_args
-            .extend(crate::runtime_identity::docker_args(
-                &runtime_name,
-                record.execution_id,
-            ));
-        // `secret-identity-delivery`: resolve, then check identity, ownership
-        // and the network+secrets permission before anything is delivered.
-        let prepared = self
-            .secret_env(project, &record.manifest)
-            .and_then(|secrets| {
-                crate::secret_delivery::prepare_step(
-                    &profile,
-                    &self.run_root,
-                    record.execution_id,
-                    Path::new(&record.workspace),
-                    &mut sandbox,
-                    secrets,
-                    crate::secret_delivery::authority_identity(),
-                )
-            });
-        let (env, secret_values) = match prepared {
-            Ok(p) => (p.env, p.secret_values),
-            Err(why) => {
-                self.remove_secret_dir(record.execution_id);
+
+        // The driver could not record the step, or the port could not report
+        // it: the step may or may not have run. Reconcile; never guess.
+        let ended = match driven.ended {
+            Ok(ended) => ended,
+            Err(error) => {
+                return match result {
+                    Some(GateStepResult::Errored(e)) => Err(e),
+                    Some(GateStepResult::Lost(why)) => {
+                        self.step_outcome_lost(&mut record, &step.step_id, &why, now)
+                    }
+                    _ => {
+                        self.step_outcome_lost(&mut record, &step.step_id, &error.to_string(), now)
+                    }
+                }
+            }
+        };
+
+        let run = match result {
+            // Refused before anything ran: the same stop and the same text as
+            // when flowd checked these itself.
+            Some(GateStepResult::Refused(why)) => {
                 self.stop(&mut record, StopCause::StepFailed, Some(why.clone()), now)?;
                 return Err(ProtocolError::ExecutionFailed(why));
             }
-        };
-        let label = format!("flowd.execution={}", record.execution_id);
-
-        let step_timeout = record
-            .manifest
-            .steps
-            .get(next_index)
-            .and_then(|s| s.timeout_seconds)
-            .unwrap_or(record.manifest.defaults.max_runtime_seconds);
-        let step_deadline = now
-            .saturating_add(step_timeout)
-            .min(record.absolute_deadline.unwrap_or(u64::MAX));
-
-        // `execution-watchdog`: the lease is renewed to the step deadline
-        // (within the armed horizon) before the container exists. A
-        // refusal — expired, unknown, unreachable — means no independent
-        // bound would cover this step, so it is not started.
-        if let Err(why) = self
-            .attempt_watchdog
-            .renew(&record.execution_id.to_string(), step_deadline)
-        {
-            let why = format!("step {} not started: {why}", step.step_id);
-            self.stop(&mut record, StopCause::Interrupted, Some(why.clone()), now)?;
-            return Err(ProtocolError::ExecutionFailed(why));
-        }
-
-        // Running(step) is durable before the runtime is touched.
-        record.steps[next_index].status = AttemptStepStatus::Running;
-        record.steps[next_index].started_at = Some(now);
-        self.advance(&mut record, AttemptState::Running { step: next_index }, now)?;
-        let wd = self
-            .watchdog_manager
-            .arm(
-                record.execution_id,
-                crate::watchdog::WatchdogRuntimeKind::DockerContainer,
-                label.clone(),
-                step_deadline,
-                now,
-            )
-            .map_err(ProtocolError::ExecutionFailed)?;
-        record.active_watchdog_id = Some(wd.watchdog_id.clone());
-        self.save(&record)?;
-
-        let run = self.step_runner.run(
-            &step.command,
-            Path::new(&record.workspace),
-            &sandbox,
-            &env,
-            &label,
-            output_budget,
-        );
-
-        let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
-        record.active_watchdog_id = None;
-        if self.take_cancel_request(record.execution_id) {
-            return self.finish_cancelled_step(&mut record, next_index, &step.step_id, now);
-        }
-        // Secret files go only once the runtime is confirmed gone; otherwise
-        // they stay until the confirmed-terminal release removes them.
-        if self.supervisor.probe(&record) == crate::attempt_state::RuntimeProbe::Absent {
-            self.remove_secret_dir(record.execution_id);
-        }
-
-        // A runner that could not report is an uncertain runtime: the step
-        // may or may not have run. Reconcile; never guess.
-        let run = match run {
-            Ok(r) => r,
-            Err(why) => {
-                record.failure_reason =
-                    Some(format!("step {} outcome lost: {}", step.step_id, why));
-                let next = AttemptState::Reconciling {
-                    since: now,
-                    budget_seconds: self.reconcile_budget_seconds,
-                    resumable: false,
-                    cause: Some(StopCause::Interrupted),
-                };
-                self.advance(&mut record, next, now)?;
-                self.reconcile_uncertain(&mut record, now)?;
-                return Err(ProtocolError::UnknownOutcome(format!(
-                    "step {} outcome could not be established: {}; attempt is {}",
-                    step.step_id,
-                    why,
-                    record.state()
-                )));
+            Some(GateStepResult::NotStarted(why)) => {
+                self.stop(&mut record, StopCause::Interrupted, Some(why.clone()), now)?;
+                return Err(ProtocolError::ExecutionFailed(why));
+            }
+            Some(GateStepResult::Cancelled) => {
+                return self.finish_cancelled_step(&mut record, next_index, &step.step_id, now);
+            }
+            Some(GateStepResult::OutputLimit(msg)) => {
+                record.steps[next_index].status = AttemptStepStatus::Failed;
+                self.stop(
+                    &mut record,
+                    StopCause::OutputLimitExceeded,
+                    Some(msg.clone()),
+                    now,
+                )?;
+                return Err(ProtocolError::ExecutionFailed(msg));
+            }
+            Some(GateStepResult::Ran(run)) => run,
+            // `Waiting`, an adoption, or no result at all is not a step that
+            // ran to an end in this call.
+            _ => {
+                return self.step_outcome_lost(
+                    &mut record,
+                    &step.step_id,
+                    "the driver returned without a recorded result",
+                    now,
+                )
             }
         };
 
-        // Continuous scrubbing of output
-        let secret_values: Vec<String> = secret_values
-            .into_iter()
-            .filter(|v| !v.is_empty())
-            .collect();
-        let mut scrubber = crate::output::SecretScrubber::from_strings(&secret_values);
-        let run = {
-            let mut r = run;
-            let s_out = scrubber.scrub_chunk(r.stdout.as_bytes());
-            let s_err = scrubber.scrub_chunk(r.stderr.as_bytes());
-            let rem = scrubber.finish();
-            let mut all_scrubbed = s_out;
-            all_scrubbed.extend_from_slice(&s_err);
-            all_scrubbed.extend_from_slice(&rem);
-            r.stdout = String::from_utf8_lossy(&all_scrubbed).to_string();
-            r
-        };
-
-        let step_bytes = (run.stdout.len() + run.stderr.len()) as u64;
-        record.output_bytes = record.output_bytes.saturating_add(step_bytes);
-        record.steps[next_index].finished_at = Some(now);
-        record.steps[next_index].exit_code = run.exit_code;
-        record.steps[next_index].failed_command = run.failed_command.clone();
-
-        // Output exhaustion: execution was stopped; the explicit
-        // `output_limit_exceeded` failure is recorded only once termination
-        // is confirmed (`stop`), and the terminal reason is bounded on its
-        // own (`terminal_reason`), separately from the output budget.
-        if run.output_exhausted || record.output_bytes > output_budget {
-            let msg = format!(
-                "{}: exceeded profile {} retained output limit of {} bytes",
-                crate::output::OUTPUT_LIMIT_EXCEEDED,
-                profile.name,
-                output_budget
-            );
-            record.steps[next_index].status = AttemptStepStatus::Failed;
-            self.stop(
-                &mut record,
-                StopCause::OutputLimitExceeded,
-                Some(msg.clone()),
-                now,
-            )?;
-            return Err(ProtocolError::ExecutionFailed(msg));
-        }
-
-        let step_status = if run.exit_code == Some(0) {
+        // What the reducer concluded for the step is what the attempt does.
+        let passed = driven
+            .state
+            .flow
+            .executed
+            .iter()
+            .rev()
+            .find(|e| e.step_id == step.step_id)
+            .is_some_and(|e| e.conclusion == forge_flow_model::types::StepConclusion::Success);
+        let step_status = if passed {
             AttemptStepStatus::Succeeded
         } else {
             AttemptStepStatus::Failed
@@ -1604,38 +1493,63 @@ impl ExecutionBackend for AttemptEngine {
         // Each completed step extends the lease.
         record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
 
-        if step_status == AttemptStepStatus::Succeeded && next_index + 1 == record.steps.len() {
-            // Final required-step success starts finalization; only a
-            // complete sequential attempt can pass.
-            self.advance(&mut record, AttemptState::Finalizing, now)?;
-            self.finalize(&mut record, now)?;
-        } else if step_status == AttemptStepStatus::Succeeded {
-            self.advance(
-                &mut record,
-                AttemptState::Ready {
-                    next_step: next_index + 1,
-                },
-                now,
-            )?;
-        } else {
-            // A failed step ends the whole attempt; a retry is a new
-            // attempt with a fresh workspace.
-            let reason = format!(
-                "step {} failed (exit {}){}",
-                step.step_id,
-                run.exit_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".to_string()),
-                run.failed_command
-                    .as_ref()
-                    .map(|c| format!(": command failed: {}", c))
-                    .unwrap_or_default()
-            );
-            let reason = match crate::profile_limits::annotate_exit(run.exit_code, &profile) {
-                Some(limit) => format!("{reason}; {limit}"),
-                None => reason,
-            };
-            self.stop(&mut record, StopCause::StepFailed, Some(reason), now)?;
+        match (&ended, passed) {
+            (None, true) => {
+                // The reducer issued the next step. It must be the manifest's
+                // next one; anything else is a log this record cannot follow.
+                let next = driven.next.as_ref().map(|c| c.key.step_id.clone());
+                let next_at = next
+                    .as_deref()
+                    .and_then(|id| record.steps.iter().position(|s| s.step_id == id));
+                match next_at {
+                    Some(at) if at == next_index + 1 => {
+                        self.advance(&mut record, AttemptState::Ready { next_step: at }, now)?;
+                    }
+                    _ => {
+                        let why = format!(
+                            "the reducer issued {} after step {}, which is not the manifest's next step",
+                            next.as_deref().unwrap_or("nothing"),
+                            step.step_id
+                        );
+                        self.stop(&mut record, StopCause::Interrupted, Some(why.clone()), now)?;
+                        return Err(ProtocolError::ExecutionFailed(why));
+                    }
+                }
+            }
+            (Some(Ended::Done { .. }), true) if next_index + 1 == record.steps.len() => {
+                // Final required-step success starts finalization; only a
+                // complete sequential attempt can pass.
+                self.advance(&mut record, AttemptState::Finalizing, now)?;
+                self.finalize(&mut record, now)?;
+            }
+            (Some(Ended::Done { .. } | Ended::Refused { .. }), false) => {
+                // A failed step ends the whole attempt; a retry is a new
+                // attempt with a fresh workspace.
+                let reason = format!(
+                    "step {} failed (exit {}){}",
+                    step.step_id,
+                    run.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    run.failed_command
+                        .as_ref()
+                        .map(|c| format!(": command failed: {}", c))
+                        .unwrap_or_default()
+                );
+                let reason = match crate::profile_limits::annotate_exit(run.exit_code, &profile) {
+                    Some(limit) => format!("{reason}; {limit}"),
+                    None => reason,
+                };
+                self.stop(&mut record, StopCause::StepFailed, Some(reason), now)?;
+            }
+            _ => {
+                let why = format!(
+                    "the reducer ended the attempt unexpectedly after step {}",
+                    step.step_id
+                );
+                self.stop(&mut record, StopCause::Interrupted, Some(why.clone()), now)?;
+                return Err(ProtocolError::ExecutionFailed(why));
+            }
         }
 
         // Settle the step's own durable operation.
@@ -1805,7 +1719,6 @@ impl AttemptEngine {
         let manifest = self.resolve_manifest(
             project,
             spec,
-            &workspace,
             gate_eligible,
             build,
             candidate,
@@ -1873,6 +1786,9 @@ impl AttemptEngine {
             // is created (`runtime-name-reconcile`).
             runtime_name: Some(crate::runtime_identity::runtime_name_here(execution_id)),
         };
+        // The attempt's first event, before the record: the reducer issues the
+        // first step. A record with no log is stopped at reconcile.
+        self.start_gate_log(&record)?;
         self.save(&record)?;
 
         // Preparation succeeded; the attempt accepts the first required
@@ -1915,4 +1831,6 @@ mod tests {
     include!("secret_identity_tests.rs");
     include!("secret_identity_wiring_tests.rs");
     include!("pinned_policy_wiring_tests.rs");
+    include!("flow_pin_tests.rs");
+    include!("gate_lane_ports_tests.rs");
 }

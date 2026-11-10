@@ -74,6 +74,9 @@ pub const OP_HEARTBEAT: &str = "worker.heartbeat";
 pub const OP_SUBMITTING: &str = "worker.submitting";
 pub const OP_COMPLETE: &str = "worker.complete";
 pub const OP_FAIL: &str = "worker.fail";
+/// End a live claim with a park ([`Queue::park`]): the task waits as `pending` until its wake time and keeps its
+/// failure budget. Bound and authorized as `worker.fail` is.
+pub const OP_PARK: &str = "worker.park";
 pub const OP_AUDIT: &str = "worker.audit";
 /// The streamed payload handoff (`crate::payload`). Never served by the buffered path.
 pub const OP_PAYLOAD: &str = "worker.payload";
@@ -103,6 +106,7 @@ pub const BUILT_IN_OPS: &[&str] = &[
     OP_SUBMITTING,
     OP_COMPLETE,
     OP_FAIL,
+    OP_PARK,
     OP_AUDIT,
     OP_PAYLOAD,
     OP_PAYLOAD_READ,
@@ -813,6 +817,7 @@ impl WorkerApiHandler {
             OP_SUBMITTING => self.handle_submitting(&peer, &scope, &req),
             OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
             OP_FAIL => self.handle_fail(&peer, &scope, &req),
+            OP_PARK => self.handle_park(&peer, &scope, &req),
             OP_AUDIT => self.handle_audit(&peer, &scope, &req),
             OP_TELEMETRY => self.handle_telemetry(&peer, &scope, &req),
             OP_ENROLL => self.handle_enroll(&peer, &scope, &req),
@@ -1575,6 +1580,31 @@ impl WorkerApiHandler {
         }
         match self.queue.fail(&task_id, &token, &error, terminal) {
             Ok(dead) => json_response(200, json!({ "dead": dead })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    /// Serve one `worker.park`: the same caller binding and claim owner check as `worker.fail`, then the token
+    /// guard of [`Queue::park`]. `wake_after_secs` must be a whole number of seconds, 0 to
+    /// [`crate::MAX_PARK_SECS`].
+    fn handle_park(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        let Some(wake_after_secs) = req
+            .get("wake_after_secs")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "wake_after_secs must be u32" }),
+            );
+        };
+        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+            return resp;
+        }
+        match self.queue.park(&task_id, &token, wake_after_secs) {
+            Ok(()) => json_response(200, json!({ "parked": true })),
             Err(e) => map_queue_error(e),
         }
     }

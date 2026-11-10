@@ -593,15 +593,11 @@ fn merge_feature_for_project_requiring_receipt_refuses_when_no_receipt_found() {
             repository: caller_repo.display().to_string(),
             protected_destination: "refs/heads/main".to_string(),
             allowed_staging_refs: vec!["refs/staging/*".to_string()],
-            gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
+            gate_flow: forge_flowd_protocol::GateFlowPin {
                 name: "ci".to_string(),
-                steps: vec![forge_flowd_protocol::ManifestStep {
-                    id: "ci".to_string(),
-                    command: "cargo test".to_string(),
-                    timeout_seconds: Some(600),
-                }],
+                path: ".forgectl/gate.yaml".to_string(),
+                digest: format!("sha256:{}", "ab".repeat(32)),
             },
-            policy_adoption: None,
             execution_profile: "ci-unprivileged".to_string(),
             image: "rust:1.80".to_string(),
             builder_image: "docker:cli".to_string(),
@@ -735,6 +731,14 @@ fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
         object_format: "sha1".to_string(),
         gate_eligible: true,
         required_step_ids: vec!["ci".to_string()],
+        steps: vec![forge_flowd_protocol::ManifestStep {
+            id: "ci".to_string(),
+            command: "cargo test".to_string(),
+            timeout_seconds: Some(600),
+        }],
+        workflow: "ci".to_string(),
+        flow_path: ".forgectl/gate.yaml".to_string(),
+        flow_digest: format!("sha256:{}", "ab".repeat(32)),
         execution_profile: "ci-unprivileged".to_string(),
         policy_version: "v1".to_string(),
         ..forge_flowd_protocol::ExecutionManifest::default()
@@ -784,15 +788,11 @@ fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
         repository: caller_repo.display().to_string(),
         protected_destination: "refs/heads/main".to_string(),
         allowed_staging_refs: vec!["refs/staging/*".to_string()],
-        gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
+        gate_flow: forge_flowd_protocol::GateFlowPin {
             name: "ci".to_string(),
-            steps: vec![forge_flowd_protocol::ManifestStep {
-                id: "ci".to_string(),
-                command: "cargo test".to_string(),
-                timeout_seconds: Some(600),
-            }],
+            path: ".forgectl/gate.yaml".to_string(),
+            digest: format!("sha256:{}", "ab".repeat(32)),
         },
-        policy_adoption: None,
         execution_profile: "ci-unprivileged".to_string(),
         image: "rust:1.80".to_string(),
         builder_image: "docker:cli".to_string(),

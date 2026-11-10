@@ -10,7 +10,7 @@ use forge_core::plan::results::{
     read_step_result, write_step_result, ResultKey, StepResultFile, RESULT_FORMAT_VERSION,
 };
 use forge_core::StepConclusion;
-use forge_flow::{parse_job_workflow, run_jobs_sequential, Admission, JobReport, JobScheduler};
+use forge_flow::parse_job_workflow;
 use forge_flowd_protocol::TrustedExecutor;
 use std::path::PathBuf;
 
@@ -69,22 +69,46 @@ fn trust(store: &Path, key: &ReceiptKey) {
     .unwrap();
 }
 
-/// Run the graph with `fail` as a job that fails, return graph and state.
+/// The state a finished run leaves, with `fail` as a job that fails. The run
+/// itself is covered by `fan_out_host`'s tests. Here the producer is given the
+/// state those runs end in: build, then test, with test blocked or run.
 fn run(fail: Option<&str>) -> (JobGraph, JobRunState) {
     let graph = parse_job_workflow(TWO_JOBS, "ci.yml").unwrap();
-    let mut s = JobScheduler::new(graph.clone());
+    let mut state = JobRunState::default();
     let d = digest();
-    let mut runner = |a: &Admission| {
-        if Some(a.job.as_str()) == fail {
-            JobReport::failure()
-        } else if a.job == "build" {
-            JobReport::success(&[("bin", &d)])
-        } else {
-            JobReport::success(&[])
-        }
-    };
-    run_jobs_sequential(&mut s, &mut runner).unwrap();
-    (graph, s.state().clone())
+    let build_ok = fail != Some("build");
+    state.attempts.insert("build".to_string(), 1);
+    if build_ok {
+        state
+            .states
+            .insert("build".to_string(), JobState::Succeeded);
+        state.artifacts.insert(
+            "build".to_string(),
+            [("bin".to_string(), d)].into_iter().collect(),
+        );
+        state.attempts.insert("test".to_string(), 1);
+        state.states.insert(
+            "test".to_string(),
+            if fail == Some("test") {
+                JobState::Failed {
+                    reason: "job failed".into(),
+                }
+            } else {
+                JobState::Succeeded
+            },
+        );
+    } else {
+        state.states.insert(
+            "build".to_string(),
+            JobState::Failed {
+                reason: "job failed".into(),
+            },
+        );
+        state
+            .states
+            .insert("test".to_string(), JobState::Blocked { by: "build".into() });
+    }
+    (graph, state)
 }
 
 fn finished(execution_id: &str) -> FinishedRun<'_> {

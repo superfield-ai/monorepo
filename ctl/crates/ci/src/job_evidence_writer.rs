@@ -9,13 +9,13 @@
 //! did. An unreadable policy writes nothing (the gate fails closed on it).
 //! Signing stays in the producer. Only step `ci` is written.
 
-use crate::job_driver::{load_run_state, JobWorkflowRequest};
+use crate::fan_out_host::{load_run_state, JobWorkflowRequest};
 use crate::job_evidence_producer::{job_evidence_for_run, FinishedRun};
 use forge_core::plan::results::{
     write_step_result, ResultKey, StepResultFile, RESULT_FORMAT_VERSION,
 };
+use forge_core::receipt_key::ReceiptKey;
 use forge_core::StepConclusion;
-use forge_flowd::receipt::ReceiptKey;
 use std::path::Path;
 
 /// The step name the gate looks for.

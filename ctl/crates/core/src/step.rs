@@ -47,7 +47,7 @@ pub struct StepRequest<'a> {
     /// operator's grants but where to ask. Defaults to a path that cannot
     /// exist (see [`UNCONFIGURED_FLOWD_SOCKET`]) — a step declaring no
     /// `capabilities:` and running unconfined never touches this field
-    /// (`forge_ci::exec::RunExecutor`'s host-exec fallback), and a step that
+    /// (`forge_ci::exec::RunExecutor` refuses it), and a step that
     /// does need a container is refused by the same "socket unreachable"
     /// path a real, unresponsive flowd would produce, rather than silently
     /// resolving nothing.
@@ -58,6 +58,10 @@ pub struct StepRequest<'a> {
     /// `crate::cache::prepare_mounts`'s "never fails" contract), the same
     /// graceful-miss rule a bad key already gets.
     pub cache_root: Option<&'a Path>,
+    /// The unconfined permit. A run step with no container and no `image` is
+    /// refused unless this is true. Off by default, and only workctl's hidden
+    /// `--debug-no-sandbox` sets it.
+    pub allow_unconfined: bool,
 }
 
 impl<'a> StepRequest<'a> {
@@ -68,6 +72,7 @@ impl<'a> StepRequest<'a> {
             image: None,
             flowd_socket: Path::new(UNCONFIGURED_FLOWD_SOCKET),
             cache_root: None,
+            allow_unconfined: false,
         }
     }
 
@@ -83,6 +88,11 @@ impl<'a> StepRequest<'a> {
 
     pub fn with_flowd_socket(mut self, socket: &'a Path) -> Self {
         self.flowd_socket = socket;
+        self
+    }
+
+    pub fn allow_unconfined(mut self, allow: bool) -> Self {
+        self.allow_unconfined = allow;
         self
     }
 

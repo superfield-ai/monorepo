@@ -2227,6 +2227,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2241,7 +2242,6 @@ dependencies = [
 name = "forge-flow"
 version = "0.19.0"
 dependencies = [
- "forge-core",
  "forge-flow-model",
  "serde",
  "serde-saphyr",
@@ -2265,6 +2265,7 @@ dependencies = [
  "flowd-watchdog",
  "forge-ci",
  "forge-core",
+ "forge-flow",
  "forge-flow-model",
  "forge-flowd-client",
  "forge-flowd-proto-grpc",
@@ -2404,6 +2405,7 @@ version = "0.19.0"
 dependencies = [
  "forge-ci",
  "forge-core",
+ "forge-flow",
  "forge-flowd",
  "forge-flowd-client",
  "forge-flowd-proto-grpc",
@@ -4856,13 +4858,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "melt-example-agent-graph"
-version = "0.1.0"
-dependencies = [
- "melt-flow",
-]
-
-[[package]]
 name = "melt-example-web-reference"
 version = "0.1.0"
 dependencies = [
@@ -4895,14 +4890,22 @@ dependencies = [
 name = "melt-flow"
 version = "0.1.0"
 dependencies = [
- "fastenv",
- "melt-cred",
- "prost 0.13.5",
+ "anomaly",
+ "forge-flow",
+ "forge-flow-model",
+ "melt-core",
+ "melt-data",
+ "melt-http",
+ "melt-inference",
+ "melt-pg",
+ "melt-queue",
+ "melt-quic",
+ "melt-runtime",
+ "melt-test",
+ "melt-worker",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-stream",
- "tonic",
 ]
 
 [[package]]
@@ -7577,7 +7580,6 @@ dependencies = [
  "melt-cred",
  "melt-data",
  "melt-example-web-reference",
- "melt-flow",
  "melt-http",
  "melt-pg",
  "melt-queue",

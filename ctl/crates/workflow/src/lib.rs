@@ -1,6 +1,7 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
 mod ci_cancel;
+mod command_walk;
 mod registry_sync;
 pub use registry_sync::sync_registry;
 mod ledger_adopt;
@@ -50,7 +51,7 @@ pub(crate) fn ci_step_record(
     // The node's receipt key, then the code repository and its trunk ref (the
     // latter two are read only for a policy that pins a manifest).
     (receipt_key, repo, trunk_ref): (
-        Option<&forge_flowd::receipt::ReceiptKey>,
+        Option<&forge_core::receipt_key::ReceiptKey>,
         &std::path::Path,
         &str,
     ),
@@ -304,6 +305,42 @@ fn resolve_ci_command_in(db: &Database, worktree: Option<&str>) -> Result<String
         }
     }
     Ok(fallback)
+}
+
+/// The gate flow file `ci.workflow` names, resolved the same worktree-aware
+/// way [`resolve_ci_command_in`] resolves the command: the feature's own
+/// `.forgectl.yaml` wins, then the caller's resolved answer. Empty means the
+/// project names no flow file.
+fn resolve_ci_workflow_in(db: &Database, worktree: Option<&str>) -> Result<String, String> {
+    if let Some(dir) = worktree {
+        if let Some(project) = forge_core::config::ProjectConfig::load(std::path::Path::new(dir))? {
+            if !project.ci.workflow.is_empty() {
+                return Ok(project.ci.workflow);
+            }
+        }
+    }
+    Ok(db.config().ci_workflow.value.clone())
+}
+
+/// The run steps of the gate flow file `path` as committed at `rev` in the
+/// repository at `repo` (`None` is the current directory), read with the
+/// parser flowd uses (`forge_flow::gate`). A node with no v2 listener runs
+/// these in order; a node with one lets flowd resolve the same file from
+/// trunk, so the two paths give the same ordered ids and commands
+/// (`flowd-gate-steps-from-pinned-flow-file`).
+pub fn gate_flow_steps_at(
+    repo: Option<&str>,
+    rev: &str,
+    path: &str,
+) -> Result<Vec<forge_flow::gate::GateStep>, String> {
+    let out = forge_git::run_in("git", &["show", &format!("{rev}:{path}")], repo);
+    if !out.exit_ok {
+        return Err(format!(
+            "ci.workflow names the gate flow file {path}, and it cannot be read at {rev}: {}",
+            out.stderr.trim()
+        ));
+    }
+    forge_flow::gate::gate_steps_from_flow_text(&out.stdout, path)
 }
 
 /// Refuse a run whose checkout holds uncommitted tracked changes, naming
@@ -579,8 +616,23 @@ fn run_ci_attempt(
     // Per-group commands come from the manifest at trunk, never from the
     // candidate's own `.forgectl.yaml` (`path-scoped-ci`).
     let group_commands = scope::pinned_group_commands(db, &trunk);
-    if ci_command.is_empty() && group_commands.is_empty() {
+    let ci_workflow = resolve_ci_workflow_in(db, worktree.as_deref())?;
+    if ci_command.is_empty() && group_commands.is_empty() && ci_workflow.is_empty() {
         return Err("no ci_command configured (use set-ci-command)".to_string());
+    }
+    // `flowd-gate-steps-from-pinned-flow-file`: a gate judged through a v2
+    // listener has one step list, the flow file `ci.workflow` names, and
+    // flowd resolves its steps from trunk. A project that sets only
+    // `ci.command` has no file for flowd to read, so the run is refused
+    // before an attempt begins.
+    let v2_listener = forge_ci::v2_attempt::v2_listener_configured(db.config());
+    if v2_listener && ci_workflow.is_empty() {
+        return Err(format!(
+            "{feature_id}: refused: this node names a flowd v2 listener, which resolves a gate's \
+             steps from the flow file `ci.workflow` names in .forgectl.yaml, and this project \
+             sets no `ci.workflow` (`ci.command` alone is for a node with no v2 listener). Set \
+             `ci.workflow` to the gate flow file's path"
+        ));
     }
 
     if !forge_git::git_branch_exists(&branch) {
@@ -708,10 +760,24 @@ fn run_ci_attempt(
             forge_core::ci_profile::select_ci_profile(&profiles, &changed).cloned()
         }
     };
+    // A node with no v2 listener runs the flow file's run steps in order, read
+    // at the commit under test with flowd's own parser. A scoped selection or
+    // a docs profile still names what it runs.
+    let flow_commands: Option<Vec<String>> =
+        if scoped || profile.is_some() || ci_workflow.is_empty() || v2_listener {
+            None
+        } else {
+            let rev = branch_sha.clone().unwrap_or_else(|| branch.clone());
+            let steps = gate_flow_steps_at(worktree.as_deref(), &rev, &ci_workflow)
+                .map_err(|why| format!("{feature_id}: refused: {why}"))?;
+            Some(steps.into_iter().map(|s| s.command).collect())
+        };
     let commands_to_run: Vec<String> = if scoped {
         selection.iter().map(|s| s.command.clone()).collect()
     } else if let Some(p) = &profile {
         vec![p.command.clone()]
+    } else if let Some(commands) = flow_commands {
+        commands
     } else {
         vec![ci_command.clone()]
     };
@@ -1042,6 +1108,7 @@ fn run_ci_attempt(
         workflow_hash: &workflow_hash,
         workflow_source: &workflow_source,
         group: &group,
+        allow_unconfined: false,
     };
     // `export-live-ci-run`: the plan says a run is in flight before the
     // command spawns, so a dashboard reading `forgectl export` can show it.
@@ -1119,7 +1186,6 @@ fn run_ci_attempt(
     // flowd signed for it is the result's receipt. flowd resolves the steps
     // from the project it registered, so `commands_to_run` does not apply.
     // Only a node with no v2 listener takes the v1 `run_step` loop below.
-    let v2_listener = forge_ci::v2_attempt::v2_listener_configured(db.config());
     let mut v2_receipt: Option<forge_flowd_protocol::ExecutionReceipt> = None;
     if v2_listener && job_ready {
         let client_config = forge_ci::v2_attempt::client_config(db.config());
@@ -1167,28 +1233,38 @@ fn run_ci_attempt(
         forge_core::flake_audit::ci_env_value(&db.flake_audits, feature_id, now_secs())
             .map(|v| vec![(forge_core::flake_audit::CI_ENV.to_string(), v)])
             .unwrap_or_default();
-    for command in commands_to_run.iter().filter(|_| job_ready && !v2_listener) {
-        let mut sandbox = with_override(sandbox.clone(), run_dir);
-        sandbox.docker_args.push("--name".to_string());
-        sandbox.docker_args.push(job_name.clone());
-        let one = forge_ci::run_ci_script_in_with_grants_env(
-            command,
-            run_dir,
-            Some(&sandbox),
-            &capabilities,
-            &flowd_socket,
-            Some(&ledger_ctx),
-            &cache,
-            Some(&cache_root),
-            &flake_env,
-        );
-        if scoped {
-            ci.stdout.push_str(&format!("== {} ==\n", command));
-        }
-        let green = one.green;
-        absorb_command_result(&mut ci, one);
-        if !green {
-            break;
+    if job_ready && !v2_listener {
+        // The walk is the driver's: the commands are the steps of one chain
+        // and the port below runs each (`command_walk`).
+        let mut run_one = |command: &str| {
+            let mut sandbox = with_override(sandbox.clone(), run_dir);
+            sandbox.docker_args.push("--name".to_string());
+            sandbox.docker_args.push(job_name.clone());
+            forge_ci::run_ci_script_in_with_grants_env(
+                command,
+                run_dir,
+                Some(&sandbox),
+                &capabilities,
+                &flowd_socket,
+                Some(&ledger_ctx),
+                &cache,
+                Some(&cache_root),
+                &flake_env,
+            )
+        };
+        let mut port = command_walk::V1Commands {
+            ci: &mut ci,
+            scoped,
+            run_one: &mut run_one,
+        };
+        let walked = command_walk::walk_commands(&commands_to_run, true, &mut port);
+        if let Err(why) = walked {
+            // The walk itself broke, so no verdict was reached: red, not green.
+            ci.stderr.push_str(&format!(
+                "{why}
+"
+            ));
+            ci.green = false;
         }
     }
     if checked_out_here {
@@ -1743,4 +1819,5 @@ mod tests {
     include!("tests/speculative_queue.rs");
     include!("tests/infrastructure_rerun.rs");
     include!("tests/evidence_reuse.rs");
+    include!("tests/run_ci_walk.rs");
 }

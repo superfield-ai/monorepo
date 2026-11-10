@@ -6,12 +6,12 @@
 //! exactly as before, unless every one of these holds: the plan store has an
 //! executor trust policy, the step succeeded, its cleanup is confirmed and
 //! this node holds a receipt key. Signing goes through
-//! `forge_flowd::receipt::sign_ci_step`, which uses `ReceiptKey::sign_attempt`.
+//! `forge_core::receipt_key::sign_ci_step`, which uses `ReceiptKey::sign_attempt`.
 //! Nothing here verifies: verification stays at the merge gate.
 
 use crate::manifest::{build_manifest_for_commit, pin_policy_from_trunk, PinSpec};
 use forge_core::executor_trust;
-use forge_flowd::receipt::{sign_ci_manifest, sign_ci_step, CiStepClaim, ReceiptKey};
+use forge_core::receipt_key::{sign_ci_manifest, sign_ci_step, CiStepClaim, ReceiptKey};
 use forge_flowd_protocol::ExecutionReceipt;
 use std::path::Path;
 
@@ -109,7 +109,7 @@ pub fn repo_trunk_ref(repo: &Path) -> String {
 /// This node's receipt key for a producer, from `FORGECTL_RECEIPT_KEY`.
 /// `None` when the node has no key; no key is ever generated here.
 pub fn node_key(issuer: &str) -> Option<ReceiptKey> {
-    forge_flowd::receipt::node_receipt_key(issuer)
+    forge_core::receipt_key::node_receipt_key(issuer)
 }
 
 #[cfg(test)]

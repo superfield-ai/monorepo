@@ -735,14 +735,6 @@ pub fn follow_up_reply(
 /// object. It asks for the verdict alone, so the turn stays cheap.
 pub const JSON_VERDICT_REASK: &str = "Your reply held no JSON object. Reply now with only the JSON verdict object for the step you just finished, and nothing else.";
 
-/// Whether the step `exec_id` is waiting on runs an `expect: json` step.
-pub fn awaiting_json(db: &Database, exec_id: &str) -> bool {
-    db.flow_executions
-        .get(exec_id)
-        .and_then(|e| db.flow_get(&e.flow_id).and_then(|f| f.steps.iter().find(|s| s.id == e.state.current_step)))
-        .is_some_and(|s| matches!(s.expect, FlowExpect::Json))
-}
-
 /// Give an `expect: json` reply that holds no JSON object one short turn in
 /// the session that wrote it, and use that turn's reply in its place.
 ///

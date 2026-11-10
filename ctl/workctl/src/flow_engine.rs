@@ -14,12 +14,13 @@
 //! charged against the *root* execution) and an optional model-judged
 //! spin-check, not structural recursion limits.
 
-use forge_core::{Database, FlowStep, HaltReason, Spend};
+use forge_core::Database;
+#[cfg(test)]
+use forge_core::HaltReason;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::{capture_after_step, continue_before_step, pin_before_step, ContextSettings, StepCapture};
-use crate::redact_secrets;
+use crate::ContextSettings;
 use crate::vendor_policy;
 
 /// A hard failure that aborts the run. `CouldNotAdvance` is distinguished
@@ -35,7 +36,7 @@ use crate::vendor_policy;
 /// engine used to have no way to say it at all — every `db.save` in here was
 /// `let _ =`, so a lost halt, a lost advance and a clean step were the same
 /// event to everyone upstream.
-pub use forge_flow::FlowRunError as RunError;
+pub use forge_core::flow_run::FlowRunError as RunError;
 
 /// A purely technical stack-safety valve, not a product-level cycle limit:
 /// resolving a step's prompt (which may itself contain further `@skill:`
@@ -84,66 +85,11 @@ pub struct RunConfig {
     /// Set only by `flow auto --context-store`: each prompt step is pinned to
     /// its context before the agent runs and captured after it. `None` is off.
     pub context: Option<ContextSettings>,
+    /// The unconfined permit for `run:` steps with no container. Set only by
+    /// the hidden `--debug-no-sandbox` of `work`, `loop`, and `flow auto`.
+    pub allow_unconfined: bool,
 }
 
-/* Historical local helpers retained below only as migration notes. The
- * executable loop now lives in forge-flow. */
-/*
-/// The step `step_id` names, when it is a `run:` step.
-///
-/// `None` for a prompt step, which is what sends the loop down the vendor path.
-/// Read off the *registered* flow rather than the YAML, because that is the
-/// copy the execution is walking, and cloned because the loop needs `db`
-/// mutably a few lines later.
-fn run_step_at(db: &Database, flow_id: &str, step_id: &str) -> Option<FlowStep> {
-    let step = db
-        .flow_get(flow_id)?
-        .steps
-        .iter()
-        .find(|s| s.id == step_id)?;
-    match step.kind() {
-        forge_core::StepKind::Run => Some(step.clone()),
-        forge_core::StepKind::Prompt => None,
-    }
-}
-
-/// Record a run step's outcome and get it onto disk.
-///
-/// Separate from the vendor path's version of the same two calls because the
-/// two have different things to say when they fail: a run step cost no spend,
-/// so there is nothing in memory that has to survive an advance that did not
-/// happen, and nothing to save.
-fn advance_run_step(
-    db: &mut Database,
-    db_path: &Path,
-    exec_id: &str,
-    step_number: u32,
-    reply: &str,
-) -> Result<(), RunError> {
-    if let Err(e) = db.flow_advance(exec_id, reply) {
-        return Err(RunError::CouldNotAdvance(format!(
-            "[{}] could not advance: {}. A `run:` step's reply is its outcome object, so a step \
-             written `expect: text` cannot take one.",
-            exec_id, e
-        )));
-    }
-    if let Err(save) = db.save(db_path) {
-        return Err(RunError::NotSaved {
-            message: format!(
-                "[{}] step {} ran, but its result did not reach {}: {}. Re-running this \
-                 execution would run the step's commands a second time.",
-                exec_id,
-                step_number,
-                db_path.display(),
-                save
-            ),
-            code: db.last_save_outcome().failure_exit_code(),
-        });
-    }
-    Ok(())
-}
-
-*/
 /// Drive one execution (root or nested) to completion or halt.
 ///
 /// `root_exec_id` is whichever execution's budget/spend this run's vendor
@@ -163,416 +109,31 @@ pub fn run_flow_to_completion(
     run_shared_at_depth(db, db_path, exec_id, root_exec_id, cfg, 0)
 }
 
-/// The only workctl-specific part of running a flow: produce a reply for a
-/// step. The loop which budgets, records spend, routes, advances and saves is
-/// `forge_flow::run_to_completion`.
-struct WorkctlPromptExecutor<'a> {
-    cfg: &'a RunConfig,
-    depth: u32,
-}
-
-impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
-    fn run_step(
-        &mut self,
-        context: forge_flow::StepContext<'_>,
-        step: &FlowStep,
-        raw_prompt: &str,
-    ) -> Result<forge_flow::StepReply, RunError> {
-        let forge_flow::StepContext { db, db_path, exec_id, root_exec_id, step_number } = context;
-        // The exactly-once ordinal: how many steps this execution has already
-        // recorded, which survives a restart where the loop's own
-        // `step_number` starts over at one.
-        let visit = db.flow_executions.get(exec_id).map(|e| e.state.executed.len() as u32 + 1).unwrap_or(step_number);
-        if step.kind() != forge_core::StepKind::Prompt {
-            // `run:` and `wait:` steps are tool actions, executed once and
-            // recorded before the flow advances (`tool_step`). A `wait:` step
-            // here has no feature to watch and says so.
-            let ctx = crate::tool_step::ToolCtx {
-                exec_id,
-                visit,
-                cwd: self.cfg.cwd.as_deref(),
-                feature: None,
-                verbose: self.cfg.verbose,
-                poll: crate::tool_step::WAIT_POLL,
-                stop: &|| forge_agent::current_runtime_cancel().is_some_and(|c| c.is_requested()),
-            };
-            let reply = crate::tool_step::execute(db, db_path, step, &ctx).map_err(RunError::Other)?;
-            return Ok(forge_flow::StepReply {
-                reply,
-                spend: Spend::default(),
-                advance_error: "A `run:` or `wait:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
-                rerun_warning: "Its outcome is recorded, so re-running this execution reuses it rather than running the commands a second time.".to_string(),
-                spin_check: false,
-            });
-        }
-        let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
-        let spec = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
-        // A flow that declares `worktree: read-only`: each of its vendors runs
-        // under the read-only wrapper prepared for it, never under the author's
-        // writable one, and never unconfined.
-        let read_only = crate::read_only_flow::flow_is_read_only(db, &flow_id);
-        let sandboxes = if read_only {
-            Some(crate::read_only_flow::read_only_view(self.cfg.sandbox.as_ref()))
-        } else {
-            self.cfg.sandbox.clone()
-        };
-        let resolved = vendor_policy::resolve_policy(db, &spec)
-            .map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?
-            .with_sandboxes(sandboxes);
-        if read_only {
-            let cwd = self.cfg.cwd.as_deref().ok_or_else(|| RunError::Other(format!(
-                "[{}] step {}: flow {} is read-only and needs the feature worktree; run it with `workctl work`", exec_id, step.id, flow_id
-            )))?;
-            for vendor in resolved.policy.vendor_ids() {
-                let wrapper = vendor_policy::sandbox_of(resolved.sandboxes.as_ref(), vendor).map_err(|_| RunError::Other(format!(
-                    "[{}] step {}: flow {} is read-only, and vendor {} has no read-only sandbox prepared for this run. A read-only flow never runs under a writable or missing sandbox.", exec_id, step.id, flow_id, vendor
-                )))?;
-                if !wrapper.as_deref().is_some_and(|argv| crate::mounts_worktree_read_only(argv, cwd)) {
-                    return Err(RunError::Other(format!(
-                        "[{}] step {}: flow {} is read-only, but vendor {}'s sandbox does not mount the worktree read-only. Refusing to run the flow.", exec_id, step.id, flow_id, vendor
-                    )));
-                }
-            }
-            crate::begin_read_only_run(cwd).map_err(|e| RunError::Other(format!("[{}] step {}: {}", exec_id, step.id, e)))?;
-        }
-        // Pinned before the agent runs. A pin or a continuation that cannot be
-        // taken refuses the step, so the agent never runs on context it was not
-        // shown. The workspace is the one the agent works in: its `cwd`, else
-        // this process's. The continuation is what the earlier captures hold
-        // that no checkpoint covers yet, handed on and then checkpointed.
-        let context = match &self.cfg.context {
-            Some(settings) => {
-                let root = match &self.cfg.cwd {
-                    Some(cwd) => cwd.clone(),
-                    None => std::env::current_dir().map_err(|e| RunError::Other(format!("[{}] step {}: no workspace to pin: {}", exec_id, step.id, e)))?,
-                };
-                let pinned = pin_before_step(settings, &root, &step.id).map_err(|e| RunError::Other(format!(
-                    "[{}] step {}: its context could not be pinned, so the step was not run: {}", exec_id, step.id, e
-                )))?;
-                let continuation = continue_before_step(settings, &root).map_err(|e| RunError::Other(format!(
-                    "[{}] step {}: its continuation could not be composed, so the step was not run: {}", exec_id, step.id, e
-                )))?;
-                Some((settings, root, pinned, continuation))
-            }
-            None => None,
-        };
-        let prompt = resolve_flow_references_at_depth(db, db_path, raw_prompt, root_exec_id, self.cfg, self.depth)?;
-        let prompt = interpolate_target(&prompt, self.cfg.target.as_ref())?;
-        let prompt = crate::bind_step_outputs(db, exec_id, &prompt).map_err(RunError::Other)?;
-        // Handed in front of the prompt, redacted like a reply: a session log
-        // may hold a secret the vendor never printed. Limits are printed, never
-        // folded into the text.
-        let prompt = match context.as_ref().and_then(|(_, _, _, continuation)| continuation.as_ref()) {
-            Some(continuation) => {
-                for limit in &continuation.limits { println!("[{}] context limit: {}", exec_id, limit); }
-                if continuation.text.is_empty() { prompt } else {
-                    format!("{}\n\n{}", redact_secrets(&continuation.text, &db.sandbox.env), prompt)
-                }
-            }
-            None => prompt,
-        };
-        if self.cfg.verbose { println!("\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n", exec_id, step_number, step.id, prompt); }
-        else { println!("\n=== [{}] step {}: {} ===", exec_id, step_number, step.id); }
-        // The policy above carries the per-vendor sandboxes, so the step's own
-        // options leave the sandbox unset.
-        let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: None };
-        let request = forge_agent::policy::FailoverRequest {
-            exec_id: exec_id.to_string(),
-            step_id: step.id.clone(),
-            step_number: visit,
-            prompt,
-            required_capabilities: vendor_policy::required_capabilities(step),
-        };
-        let call = vendor_policy::invoke_step(db_path, &resolved, &opts, &request);
-        let call = vendor_policy::json_verdict_reask(&resolved, &opts, matches!(step.expect, forge_core::FlowExpect::Json), call);
-        let (reply, cost_usd, tokens, duration, vendor_id, recovered) = match call {
-            vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration, .. } => {
-                if recovered { println!("[{}] reply recovered from the invocation record ({}), not re-asked", exec_id, vendor_id); }
-                (reply, cost_usd, tokens, duration, vendor_id, recovered)
-            }
-            vendor_policy::StepCall::Exhausted { message, .. } => {
-                return Err(RunError::Other(format!("[{}] {} Resume with `workctl flow auto {} --vendor {}`", exec_id, message, exec_id, spec)));
-            }
-            vendor_policy::StepCall::Engineering { message } => {
-                return Err(RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, message, exec_id, spec)));
-            }
-        };
-        let reply = redact_secrets(&reply, &db.sandbox.env);
-        if read_only {
-            if let Some(cwd) = self.cfg.cwd.as_deref() {
-                let attempts = crate::take_read_only_audit(cwd);
-                if !attempts.is_empty() {
-                    println!("[{}] read-only flow {}: {} write attempt(s) discarded", exec_id, flow_id, attempts.len());
-                }
-            }
-        }
-        // Captured after redaction, so a secret the vendor echoed never reaches
-        // the context store.
-        if let Some((settings, root, pinned, handed)) = &context {
-            let outcome = format!("reply; recovered={}; duration_ms={}", recovered, duration.as_millis());
-            let limits = capture_after_step(settings, root, &StepCapture { vendor: &vendor_id, step_id: &step.id, pinned, handed: handed.as_ref(), reply: &reply, outcome: &outcome }).map_err(|e| RunError::Other(format!(
-                "[{}] step {}: its context could not be captured: {}", exec_id, step.id, e
-            )))?;
-            // Coverage limits are printed, never folded into the reply: a cut or
-            // unreadable log is visible to whoever reads the run.
-            for limit in &limits { println!("[{}] context limit: {}", exec_id, limit); }
-        }
-        let stored = crate::reply_store::store_current(db, db_path, crate::reply_store::ReplyOwner::Flow(&flow_id), exec_id, &reply, None);
-        if self.cfg.verbose { println!("--- reply ({:.1}s){} ---\n{}", duration.as_secs_f64(), stored, reply); }
-        else { println!("reply ({:.1}s): {}{}", duration.as_secs_f64(), crate::first_line(&reply, 100), stored); }
-        // The advance reads only the JSON object of an `expect: json` reply, so
-        // say what else the vendor wrote rather than dropping it silently.
-        if matches!(step.expect, forge_core::FlowExpect::Json) {
-            if let Ok(parsed) = forge_flow::json_reply::parse_json_reply(&reply) {
-                if !parsed.surrounding.is_empty() {
-                    println!("[{}] step {}: text outside the JSON object, not used: {}", exec_id, step.id, crate::first_line(&parsed.surrounding, 100));
-                }
-            }
-        }
-        Ok(forge_flow::StepReply {
-            reply,
-            spend: Spend { tokens, usd: cost_usd },
-            advance_error: "The vendor's reply may not match what the step expects (e.g. non-JSON for an `expect: json` step). Inspect it with --verbose.".to_string(),
-            rerun_warning: "Re-running this execution would repeat the step and pay for it twice.".to_string(),
-            spin_check: true,
-        })
-    }
-
-    fn after_advance(&mut self, db: &mut Database, db_path: &Path, exec_id: &str) -> Result<(), RunError> {
-        maybe_spin_check(db, db_path, exec_id, self.cfg)
-    }
-
-    fn max_steps_reached(&mut self, exec_id: &str, max_steps: u32) {
-        println!("[{}] stopped at the --max-steps limit of {}. Resume with:", exec_id, max_steps);
-        println!("  workctl flow auto {} --vendor {}", exec_id, self.cfg.vendor_id);
-    }
-}
-
 fn run_shared_at_depth(
     db: &mut Database, db_path: &Path, exec_id: &str, root_exec_id: &str, cfg: &RunConfig, depth: u32,
 ) -> Result<(), RunError> {
-    let mut runner = WorkctlPromptExecutor { cfg, depth };
-    forge_flow::run_to_completion(db, db_path, exec_id, root_exec_id, cfg.max_steps, &mut runner)
-}
-
-/* Retired local execution loop (kept only in history by the source-level
- * diff; it is intentionally absent from the compiled module). */
-/*
-    let mut steps: u32 = 0;
-    loop {
-        let (done, flow_id, step_name) = {
-            let exec = db
-                .flow_executions
-                .get(exec_id)
-                .ok_or_else(|| format!("execution {} not found", exec_id))?;
-            (
-                exec.state.done || exec.halted.is_some(),
-                exec.flow_id.clone(),
-                exec.state.current_step.clone(),
-            )
-        };
-        if done {
-            break;
-        }
-        if steps >= cfg.max_steps {
-            println!(
-                "[{}] stopped at the --max-steps limit of {}. Resume with:",
-                exec_id, cfg.max_steps
-            );
-            println!("  workctl flow auto {} --vendor {}", exec_id, cfg.vendor_id);
-            break;
-        }
-        if let Err(e) = db.flow_check_budget(root_exec_id) {
-            println!("[{}] halted: {}", exec_id, e);
-            db.flow_set_halted(exec_id, HaltReason::BudgetExhausted);
-            // The halt marker is the only record that the budget stopped this
-            // run. Discarding the save left the execution looking merely
-            // paused, so the next `flow auto` picked it straight back up and
-            // spent past a budget it had already exhausted.
-            if let Err(save) = db.save(db_path) {
-                return Err(RunError::NotSaved {
-                    message: format!(
-                        "[{}] halted on budget, but the halt did not reach {}: {}. \
-                         Until it does, resuming this execution will spend past its budget.",
-                        exec_id,
-                        db_path.display(),
-                        save
-                    ),
-                    code: db.last_save_outcome().failure_exit_code(),
-                });
+    let job = crate::drive::Job {
+        db_path,
+        cfg,
+        exec_id,
+        root_exec_id,
+        depth,
+        feature: None,
+        style: crate::drive::Style::Plain,
+        save: true,
+        unanswered: None,
+    };
+    match crate::drive::drive(db, &job) {
+        crate::drive::Driven::Over(ended) => {
+            if let forge_flow::Ended::StepLimit { max } = ended {
+                println!("[{}] stopped at the --max-steps limit of {}. Resume with:", exec_id, max);
+                println!("  workctl flow auto {} --vendor {}", exec_id, cfg.vendor_id);
             }
-            break;
+            Ok(())
         }
-        steps += 1;
-
-        // A `run:` step is deterministic and needs no model, so it is answered
-        // here and the vendor below is never resolved for it. This is workctl's
-        // half of the boundary in `docs/architecture.md`: forgectl executes
-        // this kind and refuses the other, and workctl executes both by
-        // composing that same executor with the vendor call. `StepExecutor::
-        // execute` is what decides, so neither binary carries a second opinion
-        // about which kinds it runs.
-        if let Some(step) = run_step_at(db, &flow_id, &step_name) {
-            println!(
-                "\n=== [{}] step {}: {} (run) ===",
-                exec_id, steps, step_name
-            );
-            let outcome = RunExecutor
-                .execute(&StepRequest::new(&step).in_dir(cfg.cwd.as_deref()))
-                .map_err(RunError::Other)?;
-            let reply = serde_json::to_string(&outcome.value).map_err(|e| {
-                RunError::Other(format!(
-                    "[{}] step {}: its outcome would not serialise: {}",
-                    exec_id, step_name, e
-                ))
-            })?;
-            if cfg.verbose {
-                println!("--- outcome ---\n{}", reply);
-            } else {
-                println!("outcome: {}", crate::first_line(&reply, 100));
-            }
-            advance_run_step(db, db_path, exec_id, steps, &reply)?;
-            // Past the spin check on purpose: it spends a model call to judge
-            // whether an execution is progressing, and a step whose commands
-            // just ran and were recorded is not the case it exists to catch.
-            continue;
-        }
-
-        let vendor_id = db
-            .flow_get(&flow_id)
-            .and_then(|f| f.vendor.clone())
-            .unwrap_or_else(|| cfg.vendor_id.clone());
-        let Some(vendor) = db.vendor_get(&vendor_id).cloned() else {
-            return Err(RunError::Other(format!(
-                "vendor not found: {} (flow {})",
-                vendor_id, flow_id
-            )));
-        };
-
-        let raw_prompt = db.flow_current_prompt(exec_id)?;
-        let prompt =
-            resolve_flow_references_at_depth(db, db_path, &raw_prompt, root_exec_id, cfg, depth)?;
-        let prompt = interpolate_target(&prompt, cfg.target.as_ref())?;
-
-        if cfg.verbose {
-            println!(
-                "\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n",
-                exec_id, steps, step_name, prompt
-            );
-        } else {
-            println!("\n=== [{}] step {}: {} ===", exec_id, steps, step_name);
-        }
-
-        // The sandbox of the vendor that runs this step, which the flow's own
-        // `vendor:` field may have chosen rather than the command line.
-        let sandbox = vendor_policy::sandbox_of(cfg.sandbox.as_ref(), &vendor_id)
-            .map_err(|e| RunError::Other(format!("[{}] {}", exec_id, e)))?;
-        let invoke_opts = forge_agent::InvokeOptions {
-            timeout: Duration::from_secs(cfg.timeout),
-            cwd: cfg.cwd.clone(),
-            sandbox,
-        };
-        let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts);
-        // Even on a vendor error or a timeout: the container may still have
-        // committed before it died, and those objects only exist in its own
-        // scratch store until they are fetched out of it.
-        let imported = crate::import_after_sandboxed_run(&invoke_opts);
-        let run = run
-            .map_err(|e| RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, e, exec_id, vendor_id)))?;
-        if run.timed_out {
-            return Err(RunError::Other(format!("[{}] vendor timed out after {}s and was killed. Resume with `workctl flow auto {} --vendor {}`", exec_id, cfg.timeout, exec_id, vendor_id)));
-        }
-        // Checked after the vendor's own verdict, because a vendor that died
-        // explains an import that found nothing usable. On its own, though, a
-        // refused import ends the run: the commits the agent made are in a
-        // scratch directory the next sandboxed run rebuilds over the top of,
-        // the worktree does not contain them, and every step after this one
-        // would be prompted against work that is not there.
-        imported.map_err(|e| {
-            RunError::Other(format!(
-                "[{}] the sandbox's work did not come back: {}. Nothing after this step \
-                 would have seen it.",
-                exec_id, e
-            ))
-        })?;
-
-        let redact_names = db.sandbox.env.clone();
-        let reply = redact_secrets(&run.reply, &redact_names);
-        if cfg.verbose {
-            println!(
-                "--- reply ({:.1}s) ---\n{}",
-                run.duration.as_secs_f64(),
-                reply
-            );
-        } else {
-            println!(
-                "reply ({:.1}s): {}",
-                run.duration.as_secs_f64(),
-                crate::first_line(&reply, 100)
-            );
-        }
-
-        let delta = Spend {
-            tokens: run.tokens_used.unwrap_or(0),
-            usd: run.cost_usd.unwrap_or(0.0),
-        };
-        if delta.tokens > 0 || delta.usd > 0.0 {
-            db.flow_record_spend(root_exec_id, delta);
-        }
-
-        if let Err(e) = db.flow_advance(exec_id, &reply) {
-            // The step did not advance, but the spend it cost was recorded a
-            // few lines above and has to survive. Saying "could not advance"
-            // while that record is still only in memory is the claim this
-            // arm's own documentation makes and could not back.
-            if let Err(save) = db.save(db_path) {
-                return Err(RunError::NotSaved {
-                    message: format!(
-                        "[{}] could not advance: {} — and the spend it cost did not reach {}: {}",
-                        exec_id,
-                        e,
-                        db_path.display(),
-                        save
-                    ),
-                    code: db.last_save_outcome().failure_exit_code(),
-                });
-            }
-            return Err(RunError::CouldNotAdvance(format!(
-                "[{}] could not advance: {}. The vendor's reply may not match what the step expects \
-                 (e.g. non-JSON for an `expect: json` step). Inspect it with --verbose.", exec_id, e)));
-        }
-        // Every step is paid for whether or not its record survives, so a save
-        // that failed here ends the run rather than buying the next step on
-        // top of a transcript nobody can resume from.
-        if let Err(save) = db.save(db_path) {
-            return Err(RunError::NotSaved {
-                message: format!(
-                    "[{}] step {} ran, but its result did not reach {}: {}. \
-                     Re-running this execution would repeat the step and pay for it twice.",
-                    exec_id,
-                    steps,
-                    db_path.display(),
-                    save
-                ),
-                code: db.last_save_outcome().failure_exit_code(),
-            });
-        }
-
-        // Only judge a still-running execution. Checking after the advance
-        // that finishes it would ask the judge to read a now-static,
-        // completed transcript — a plausible "not progressing" verdict on a
-        // run that actually succeeded, retroactively marking it halted.
-        let still_running = db
-            .flow_executions
-            .get(exec_id)
-            .map(|e| !e.state.done)
-            .unwrap_or(false);
-        if still_running {
-            maybe_spin_check(db, db_path, exec_id, cfg)?;
-        }
+        crate::drive::Driven::Failed(failure) => Err(failure.into_run_error(db, db_path, exec_id)),
     }
-    Ok(())
-*/
+}
 
 /// Scan `prompt` for `@skill:<id>` tokens and, for each, run flow `<id>` to
 /// completion and splice in its output. Recursive: the nested flow's own
@@ -593,7 +154,7 @@ pub fn resolve_flow_references(
     resolve_flow_references_at_depth(db, db_path, prompt, root_exec_id, cfg, 0)
 }
 
-fn resolve_flow_references_at_depth(
+pub(crate) fn resolve_flow_references_at_depth(
     db: &mut Database,
     db_path: &Path,
     prompt: &str,
@@ -715,7 +276,7 @@ fn substitute_skill_tokens(
 /// hard error before the agent is spawned, same rule as feature placeholders:
 /// a literal `{{target.raw_yaml}}` reaching a vendor would silently produce
 /// nonsense work.
-fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<String, RunError> {
+pub(crate) fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<String, RunError> {
     if !prompt.contains("{{target.") {
         return Ok(prompt.to_string());
     }
@@ -768,31 +329,51 @@ fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<St
 /// a halt it could not write down, and the only way to reach that from
 /// `run_flow_to_completion` is a store that accepts the step save and then
 /// refuses the halt save a moment later.
+#[cfg(test)]
 pub(crate) fn maybe_spin_check(
     db: &mut Database,
     db_path: &Path,
     exec_id: &str,
     cfg: &RunConfig,
 ) -> Result<(), RunError> {
-    let Some(exec) = db.flow_executions.get(exec_id) else {
+    let Some(reason) = spin_verdict(db, exec_id, cfg) else {
         return Ok(());
     };
-    let Some(spin) = exec.spin_check.clone() else {
-        return Ok(());
-    };
+    db.flow_set_halted(exec_id, HaltReason::JudgedStalled { reason });
+    if let Err(save) = db.save(db_path) {
+        return Err(RunError::NotSaved {
+            message: format!(
+                "[{}] halted by the spin-check, but the halt did not reach {}: {}. \
+                 Until it does, the next run resumes an execution already judged stuck.",
+                exec_id,
+                db_path.display(),
+                save
+            ),
+            code: db.last_save_outcome().failure_exit_code(),
+        });
+    }
+    Ok(())
+}
+
+/// The spin check's judgement of `exec_id`: `Some(reason)` when the judge found
+/// the execution stuck. It writes nothing. The driver records the halt, so a
+/// halt reaches the record the same way for every loop.
+pub(crate) fn spin_verdict(db: &Database, exec_id: &str, cfg: &RunConfig) -> Option<String> {
+    let exec = db.flow_executions.get(exec_id)?;
+    let spin = exec.spin_check.clone()?;
     if spin.every_n_steps == 0 {
-        return Ok(());
+        return None;
     }
     let done_steps = exec.state.executed.len() as u32;
     if done_steps == 0 || !done_steps.is_multiple_of(spin.every_n_steps) {
-        return Ok(());
+        return None;
     }
     let Some(vendor) = db.vendor_get(&spin.vendor_id).cloned() else {
         println!(
             "[{}] spin-check vendor {} not found; skipping check",
             exec_id, spin.vendor_id
         );
-        return Ok(());
+        return None;
     };
 
     let window_start = exec.state.executed.len().saturating_sub(5);
@@ -818,11 +399,11 @@ pub(crate) fn maybe_spin_check(
         Ok(run) if !run.timed_out => run,
         Ok(_) => {
             println!("[{}] spin-check vendor timed out; continuing", exec_id);
-            return Ok(());
+            return None;
         }
         Err(e) => {
             println!("[{}] spin-check vendor error ({}); continuing", exec_id, e);
-            return Ok(());
+            return None;
         }
     };
     let Ok(verdict) = serde_json::from_str::<serde_json::Value>(run.reply.trim()) else {
@@ -830,32 +411,20 @@ pub(crate) fn maybe_spin_check(
             "[{}] spin-check reply was not valid JSON; continuing",
             exec_id
         );
-        return Ok(());
+        return None;
     };
     let progressing = verdict
         .get("progressing")
         .and_then(|p| p.as_bool())
         .unwrap_or(true);
-    if !progressing {
-        let reason = verdict
-            .get("reason")
-            .and_then(|r| r.as_str())
-            .unwrap_or("judged not progressing")
-            .to_string();
-        println!("[{}] halted by spin-check: {}", exec_id, reason);
-        db.flow_set_halted(exec_id, HaltReason::JudgedStalled { reason });
-        if let Err(save) = db.save(db_path) {
-            return Err(RunError::NotSaved {
-                message: format!(
-                    "[{}] halted by the spin-check, but the halt did not reach {}: {}. \
-                     Until it does, the next run resumes an execution already judged stuck.",
-                    exec_id,
-                    db_path.display(),
-                    save
-                ),
-                code: db.last_save_outcome().failure_exit_code(),
-            });
-        }
+    if progressing {
+        return None;
     }
-    Ok(())
+    let reason = verdict
+        .get("reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("judged not progressing")
+        .to_string();
+    println!("[{}] halted by spin-check: {}", exec_id, reason);
+    Some(reason)
 }

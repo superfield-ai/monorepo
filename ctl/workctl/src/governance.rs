@@ -72,6 +72,21 @@ fn run_batch(
     caller: &str,
     execs: &ExecutionStore,
 ) -> BatchReport {
+    run_batch_with(db, db_path, args, feature_ids, caller, execs, &StartOptions::default())
+}
+
+/// [`run_batch`] with the governance settings a new execution starts with: the
+/// budget and the spin check of `workctl loop`. A resumed execution keeps the
+/// ones it was started with.
+fn run_batch_with(
+    db: &mut Database,
+    db_path: &Path,
+    args: &LoopArgs,
+    feature_ids: &[String],
+    caller: &str,
+    execs: &ExecutionStore,
+    start: &StartOptions,
+) -> BatchReport {
     let resolved = match vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         Ok(r) => r,
         Err(e) => {
@@ -150,7 +165,7 @@ fn run_batch(
         // a label: the resumed round below drives the *same* execution.
         let exec_id = match resumable_exec_id(db, execs, id, &args.flow) {
             Some(exec_id) => exec_id,
-            None => match db.flow_start(&args.flow) {
+            None => match db.flow_start_with_options(&args.flow, start.clone()) {
                 Ok(exec_id) => exec_id,
                 Err(e) => {
                     eprintln!("[batch] skipping {}: {}", id, e);
@@ -209,7 +224,6 @@ fn run_batch(
         }
     }
 
-    let redact_names = db.sandbox.env.clone();
     if let Err(e) = db.save(db_path) {
         // Stop, exactly as `run_work` does with the same event. The comment on
         // the claim loop in `run_loop` says unclaimed features are features a
@@ -243,122 +257,16 @@ fn run_batch(
         // whose claim is no longer ours (taken by someone else, or lapsed).
         failures += renew_claims_or_stop(db, db_path, &mut items, caller, execs);
 
-        // Build this round's prompts serially.
-        let mut round: Vec<(usize, forge_agent::policy::FailoverRequest)> = Vec::new();
-        for (idx, item) in items.iter_mut().enumerate() {
-            if item.finished {
-                continue;
-            }
-            if db
-                .flow_executions
-                .get(&item.exec_id)
-                .map(|e| e.state.done)
-                .unwrap_or(true)
-            {
-                item.finished = true;
-                if note_visit_limit(db, &item.exec_id, &item.feature.id) {
-                    item.failed = true;
-                    failures += 1;
-                }
-                continue;
-            }
-            if item.steps >= args.max_steps {
-                println!("[batch] {} hit the step budget", item.feature.id);
-                item.finished = true;
-                continue;
-            }
-            // `run:` and `wait:` steps are executed here, in turn, and never
-            // sent to a vendor; the round holds only the model calls.
-            while let Some(tool) = current_tool_step(db, &item.exec_id) {
-                if advance_tool_step(db, db_path, &item.exec_id, &tool, item.cwd.as_deref(), &item.feature, args.verbose).is_err() {
-                    item.finished = true;
-                    item.failed = true;
-                    failures += 1;
-                    break;
-                }
-            }
-            if item.finished || db.flow_executions.get(&item.exec_id).map(|e| e.state.done).unwrap_or(true) {
-                if !item.finished && note_visit_limit(db, &item.exec_id, &item.feature.id) {
-                    item.failed = true;
-                    failures += 1;
-                }
-                item.finished = true;
-                continue;
-            }
-            let prompt = match db.flow_current_prompt(&item.exec_id) {
-                Ok(p) => {
-                    let cfg = RunConfig {
-                        vendor_id: args.vendor.clone(),
-                        sandbox: item.sandbox.clone(),
-                        timeout: args.timeout,
-                        verbose: args.verbose,
-                        max_steps: args.max_steps,
-                        cwd: item.cwd.clone(),
-                        target: None,
-                        context: None,
-                    };
-                    match flow_engine::resolve_flow_references(db, db_path, &p, &item.exec_id, &cfg)
-                    {
-                        Ok(resolved) => resolved,
-                        Err(e) => {
-                            eprintln!("[batch] {}: {}", item.feature.id, e);
-                            item.finished = true;
-                            item.failed = true;
-                            failures += 1;
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[batch] {}: {}", item.feature.id, e);
-                    item.finished = true;
-                    item.failed = true;
-                    failures += 1;
-                    continue;
-                }
-            };
-            let ctx = PromptContext::new(db, db_path, &item.feature);
-            match interpolate_feature(&prompt, Some(&ctx)).and_then(|p| bind_step_outputs(db, &item.exec_id, &p)) {
-                Ok(p) => {
-                    let p = round_outcome::with_carry_forward(db, db_path, &item.exec_id, &item.feature, p);
-                    if args.verbose {
-                        println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
-                    }
-                    item.steps += 1;
-                    // The exactly-once request: the execution's recorded
-                    // step count is the visit ordinal (it survives a
-                    // restart; `item.steps` does not), and an `expect: json`
-                    // step asks the policy for a vendor that serves json.
-                    let (step_id, visit, required) = db
-                        .flow_executions
-                        .get(&item.exec_id)
-                        .map(|e| {
-                            let step = db
-                                .flow_get(&e.flow_id)
-                                .and_then(|f| f.steps.iter().find(|s| s.id == e.state.current_step));
-                            (
-                                e.state.current_step.clone(),
-                                e.state.executed.len() as u32 + 1,
-                                step.map(vendor_policy::required_capabilities).unwrap_or_default(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    round.push((
-                        idx,
-                        forge_agent::policy::FailoverRequest {
-                            exec_id: item.exec_id.clone(),
-                            step_id,
-                            step_number: visit,
-                            prompt: p,
-                            required_capabilities: required,
-                        },
-                    ));
-                }
-                Err(e) => {
-                    eprintln!("[batch] {}: {}", item.feature.id, e);
-                    item.finished = true;
-                    item.failed = true;
-                    failures += 1;
+        // Build this round's prompts serially. Each item's driver performs its
+        // `run:` and `wait:` steps here, in turn, and stops at the next model
+        // call, which is left for the threads below.
+        let slots: Vec<std::cell::RefCell<drive::BatchSlot>> = items.iter().map(|_| Default::default()).collect();
+        let mut round: Vec<usize> = Vec::new();
+        {
+            let cell = std::cell::RefCell::new(&mut *db);
+            for idx in 0..items.len() {
+                if prepare_item(&cell, db_path, args, &mut items[idx], &slots[idx], &mut failures) {
+                    round.push(idx);
                 }
             }
         }
@@ -370,116 +278,30 @@ fn run_batch(
         // full policy walk (failover, breaker, invocation records) on its
         // own thread. The sandbox import is left to the serial loop below
         // (`import_after: false`), for the reason given there.
+        let jobs: Vec<(usize, drive::InvokeJob)> = round
+            .iter()
+            .filter_map(|idx| slots[*idx].borrow().job().map(|job| (*idx, job)))
+            .collect();
         let replies: Vec<(usize, vendor_policy::StepCall)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = round
-                .iter()
-                .map(|(idx, request)| {
-                    // The policy carries this feature's sandboxes, one per vendor.
-                    let resolved = resolved.clone().with_sandboxes(items[*idx].sandbox.clone());
-                    let opts = forge_agent::InvokeOptions {
-                        timeout: Duration::from_secs(args.timeout),
-                        cwd: items[*idx].cwd.clone(),
-                        sandbox: None,
-                    };
-                    let idx = *idx;
-                    let request = request.clone();
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(idx, job)| {
                     // The stop token is thread-local; hand it to this thread.
                     let cancel = forge_agent::current_runtime_cancel();
                     scope.spawn(move || forge_agent::with_runtime_cancel_opt(cancel, || {
-                        (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false))
+                        (idx, vendor_policy::invoke_step_opts(db_path, &job.resolved, &job.opts, &job.request, false))
                     }))
                 })
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
 
-        // Apply replies serially.
-        for (idx, result) in replies {
-            let id = items[idx].feature.id.clone();
-            let exec_id = items[idx].exec_id.clone();
-            // Serial on purpose, unlike the agent calls above: the import
-            // writes packs and moves refs in one shared repository, and this
-            // loop is where the batch already does its shared-state work.
-            let mut import_failed = None;
-            if vendor_policy::any_sandboxed(items[idx].sandbox.as_ref()) {
-                if let Some(cwd) = items[idx].cwd.clone() {
-                    if let Err(e) = import_sandbox_work(&cwd) {
-                        import_failed = Some(e);
-                    }
-                }
-            }
-            if let Some(e) = import_failed {
-                // This feature is done for this run: its work never left the
-                // container, so advancing the flow would prompt the next step
-                // against a worktree that does not contain it.
-                eprintln!("[batch] {} sandbox work did not come back: {}", id, e);
-                items[idx].finished = true;
-                items[idx].failed = true;
-                failures += 1;
-                continue;
-            }
-            // Serial, after the import above: a follow-up turn imports its work too.
-            let item_resolved = resolved.clone().with_sandboxes(items[idx].sandbox.clone());
-            let item_opts = forge_agent::InvokeOptions {
-                timeout: Duration::from_secs(args.timeout),
-                cwd: items[idx].cwd.clone(),
-                sandbox: None,
-            };
-            let expect_json = vendor_policy::awaiting_json(db, &exec_id);
-            let result = vendor_policy::json_verdict_reask(&item_resolved, &item_opts, expect_json, result);
-            let (reply, duration, cost_usd, tokens) = match result {
-                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, cost_usd, tokens, .. } => {
-                    if recovered {
-                        println!("[batch] {} reply recovered from the invocation record ({}), not re-asked", id, vendor_id);
-                    }
-                    (reply, duration, cost_usd, tokens)
-                }
-                vendor_policy::StepCall::Exhausted { message, .. } => {
-                    eprintln!("[batch] {} {}", id, message);
-                    items[idx].finished = true;
-                    items[idx].failed = true;
-                    failures += 1;
-                    continue;
-                }
-                vendor_policy::StepCall::Engineering { message } => {
-                    eprintln!("[batch] {} vendor error: {}", id, message);
-                    items[idx].finished = true;
-                    items[idx].failed = true;
-                    failures += 1;
-                    continue;
-                }
-            };
-            let reply = redact_secrets(&reply, &redact_names);
-            let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply, Some((cost_usd, tokens, duration)));
-            if args.verbose {
-                println!(
-                    "[batch] --- reply from {} ({:.1}s){} ---\n{}",
-                    id,
-                    duration.as_secs_f64(),
-                    stored,
-                    reply
-                );
-            } else {
-                println!(
-                    "[batch] {} ({:.1}s): {}{}",
-                    id,
-                    duration.as_secs_f64(),
-                    first_line(&reply, 80),
-                    stored
-                );
-            }
-            match db.flow_advance(&exec_id, &reply) {
-                Ok(Some(next)) => println!("[batch] {} -> {}", id, next),
-                Ok(None) => {
-                    println!("[batch] {} -> done", id);
-                    items[idx].finished = true;
-                }
-                Err(e) => {
-                    eprintln!("[batch] {} could not advance: {}", id, e);
-                    items[idx].finished = true;
-                    items[idx].failed = true;
-                    failures += 1;
-                }
+        // Apply replies serially, each through its own driver.
+        {
+            let cell = std::cell::RefCell::new(&mut *db);
+            for (idx, call) in replies {
+                slots[idx].borrow_mut().set_call(call);
+                apply_item(&cell, db_path, args, &mut items[idx], &slots[idx], &mut failures);
             }
         }
         // Persist after each round, and stop when it did not land: the manual
@@ -535,6 +357,200 @@ fn run_batch(
         syncable,
         no_progress,
         outcome: outcome_for(failures),
+    }
+}
+
+/// What one item's serial preparation found.
+enum Prep {
+    /// The execution is over, or halted, before any model call.
+    Over,
+    /// A model call is waiting in the slot.
+    Ready,
+}
+
+fn batch_config(args: &LoopArgs, item: &BatchItem) -> RunConfig {
+    RunConfig {
+        vendor_id: args.vendor.clone(),
+        sandbox: item.sandbox.clone(),
+        timeout: args.timeout,
+        verbose: args.verbose,
+        max_steps: args.max_steps,
+        cwd: item.cwd.clone(),
+        target: None,
+        context: None,
+        allow_unconfined: args.allow_unsandboxed,
+    }
+}
+
+/// Say why an item's step could not be taken, the way the batch always has.
+fn report_batch_failure(id: &str, failure: &drive::Failure) {
+    match failure {
+        drive::Failure::Error(e) => eprintln!("[batch] {}: {}", id, e),
+        drive::Failure::NotSaved { message, .. } => eprintln!("[batch] {}: {}", id, message),
+        drive::Failure::Tool(e) => eprintln!("Error: {}", e),
+        // Said where it happened, before the import was given up on.
+        drive::Failure::Import(_) => {}
+        drive::Failure::Exhausted { message, .. } => eprintln!("[batch] {} {}", id, message),
+        drive::Failure::Engineering { message, .. } => eprintln!("[batch] {} vendor error: {}", id, message),
+        drive::Failure::NoAdvance { error, .. } => eprintln!("[batch] {} could not advance: {}", id, error),
+    }
+}
+
+/// An item whose execution ended or halted. A halt is a failed round, so the
+/// feature is not synced.
+fn settle_item(db: &Database, item: &mut BatchItem, failures: &mut usize) {
+    let exec = db.flow_executions.get(&item.exec_id);
+    if let Some(reason) = exec.and_then(|e| e.halted.as_ref()) {
+        eprintln!("[batch] {} halted: {:?}", item.feature.id, reason);
+        item.failed = true;
+        *failures += 1;
+    } else if exec.is_none_or(|e| e.state.done) && note_visit_limit(db, &item.exec_id, &item.feature.id) {
+        item.failed = true;
+        *failures += 1;
+    }
+    item.finished = true;
+}
+
+/// Serial preparation of one item: perform its `run:` and `wait:` steps through
+/// its driver, and build the next model call. True when a call is ready.
+fn prepare_item(
+    cell: &std::cell::RefCell<&mut Database>,
+    db_path: &Path,
+    args: &LoopArgs,
+    item: &mut BatchItem,
+    slot: &std::cell::RefCell<drive::BatchSlot>,
+    failures: &mut usize,
+) -> bool {
+    if item.finished {
+        return false;
+    }
+    if cell.borrow().flow_executions.get(&item.exec_id).is_none_or(|e| e.state.done) {
+        settle_item(&cell.borrow(), item, failures);
+        return false;
+    }
+    if item.steps >= args.max_steps {
+        println!("[batch] {} hit the step budget", item.feature.id);
+        item.finished = true;
+        return false;
+    }
+    let cfg = batch_config(args, item);
+    let job = drive::Job {
+        db_path,
+        cfg: &cfg,
+        exec_id: &item.exec_id,
+        root_exec_id: &item.exec_id,
+        depth: 0,
+        feature: Some(&item.feature),
+        style: drive::Style::Batch,
+        save: false,
+        unanswered: None,
+    };
+    let start = forge_flow::Start { exec_id: item.exec_id.clone(), ..Default::default() };
+    slot.borrow_mut().phase = drive::Phase::Collect;
+    let prepared = drive::with_driver(cell, &job, Some(slot), |driver, failure| {
+        if let Err(e) = driver.begin(&start) {
+            return Err(drive::failure_of(e, failure));
+        }
+        loop {
+            match driver.current() {
+                None => return Ok(Prep::Over),
+                Some(current) if current.kind == forge_core::StepKind::Prompt => break,
+                Some(_) => {
+                    if let Err(e) = driver.step() {
+                        return Err(drive::failure_of(e, failure));
+                    }
+                }
+            }
+        }
+        match driver.step() {
+            Ok(Some(forge_flow::Ended::Waiting { .. })) => Ok(Prep::Ready),
+            Err(e) => Err(drive::failure_of(e, failure)),
+            Ok(_) => Ok(Prep::Over),
+        }
+    });
+    match prepared {
+        Ok(Ok(Prep::Ready)) if slot.borrow().has_request() => {
+            item.steps += 1;
+            true
+        }
+        Ok(Ok(_)) => {
+            settle_item(&cell.borrow(), item, failures);
+            false
+        }
+        Ok(Err(failure)) => {
+            report_batch_failure(&item.feature.id, &failure);
+            item.finished = true;
+            item.failed = true;
+            *failures += 1;
+            false
+        }
+        Err(why) => {
+            eprintln!("[batch] {}: {}", item.feature.id, why);
+            item.finished = true;
+            item.failed = true;
+            *failures += 1;
+            false
+        }
+    }
+}
+
+/// Serial application of one item's model reply: the driver finishes the
+/// reply, records it, and routes.
+fn apply_item(
+    cell: &std::cell::RefCell<&mut Database>,
+    db_path: &Path,
+    args: &LoopArgs,
+    item: &mut BatchItem,
+    slot: &std::cell::RefCell<drive::BatchSlot>,
+    failures: &mut usize,
+) {
+    let cfg = batch_config(args, item);
+    let job = drive::Job {
+        db_path,
+        cfg: &cfg,
+        exec_id: &item.exec_id,
+        root_exec_id: &item.exec_id,
+        depth: 0,
+        feature: Some(&item.feature),
+        style: drive::Style::Batch,
+        save: false,
+        unanswered: None,
+    };
+    let start = forge_flow::Start { exec_id: item.exec_id.clone(), ..Default::default() };
+    let id = item.feature.id.clone();
+    let applied = drive::with_driver(cell, &job, Some(slot), |driver, failure| {
+        if let Err(e) = driver.begin(&start) {
+            return Err(drive::failure_of(e, failure));
+        }
+        match driver.step() {
+            Ok(over) => {
+                let flow = &driver.state().flow;
+                if flow.done {
+                    println!("[batch] {} -> done", id);
+                } else {
+                    println!("[batch] {} -> {}", id, flow.current_step);
+                }
+                Ok(over)
+            }
+            Err(e) => Err(drive::failure_of(e, failure)),
+        }
+    });
+    match applied {
+        Ok(Ok(Some(forge_flow::Ended::Done { .. }))) => item.finished = true,
+        Ok(Ok(Some(_))) => settle_item(&cell.borrow(), item, failures),
+        Ok(Ok(None)) => {}
+        Ok(Err(failure)) => {
+            report_batch_failure(&id, &failure);
+            item.finished = true;
+            item.failed = true;
+            *failures += 1;
+        }
+        Err(why) => {
+            eprintln!("[batch] {}: {}", id, why);
+            item.finished = true;
+            item.failed = true;
+            *failures += 1;
+        }
     }
 }
 
@@ -924,7 +940,15 @@ fn report_sandboxes(sandboxes: &vendor_policy::VendorSandboxes, config: &forge_c
 /// forge derives state from git and CI — deterministic checks — so a model
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
+#[cfg(test)]
 fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
+    run_work_with(db, db_path, args, caller, StartOptions::default())
+}
+
+/// [`run_work`] with the governance settings the execution it starts gets: the
+/// budget and the spin check of `workctl work`. An execution it resumes keeps
+/// the ones it was started with.
+fn run_work_with(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str, start: StartOptions) -> CommandOutcome {
     if let Err(e) = vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         println!("{}", e);
         return CommandOutcome::refused();
@@ -1130,12 +1154,29 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
                 cwd: worktree.clone(),
                 unanswered_verdict: Some(&unanswered),
                 started_exec: Some(&started),
+                allow_unconfined: args.allow_unsandboxed,
+                start: Some(start),
                 ..AutoOptions::new(&args.vendor)
             },
         )
     });
     if stop.signalled {
         return stopped_by_sigterm(db, db_path, &execs, &feature.id, stop);
+    }
+    // An execution the driver halted (its budget, or the spin check) is a failed
+    // round, and it is kept on the books: its record names the execution and
+    // marks it stalled, so `workctl status` shows the halt and the next dispatch
+    // finds the halted execution rather than starting one with no budget.
+    let halted_exec = started
+        .borrow()
+        .clone()
+        .filter(|id| db.flow_executions.get(id).is_some_and(|e| e.halted.is_some()));
+    if let Some(exec_id) = &halted_exec {
+        if let Ok(Some(mut record)) = execs.get(&feature.id) {
+            record.exec_id = exec_id.clone();
+            record.stalled = true;
+            let _ = execs.record_started(record);
+        }
     }
     if args.sync && (completed.succeeded() || unanswered.get()) {
         let exec_id = started.borrow().clone().unwrap_or_default();
@@ -1168,9 +1209,11 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         release_claim_and_save(db, db_path, &feature.id);
     }
 
-    if let Err(e) = execs.release(&feature.id) {
-        eprintln!("Could not release execution reservation for {}: {e}", feature.id);
-        return CommandOutcome::failed();
+    if halted_exec.is_none() {
+        if let Err(e) = execs.release(&feature.id) {
+            eprintln!("Could not release execution reservation for {}: {e}", feature.id);
+            return CommandOutcome::failed();
+        }
     }
 
     completed
@@ -1288,7 +1331,13 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 /// feature stalls: selected again and again with nothing the forge can observe
 /// having changed. Without that last check the loop would happily burn tokens
 /// re-attempting an impossible feature forever.
+#[cfg(test)]
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
+    run_loop_with(db, db_path, args, caller, StartOptions::default())
+}
+
+/// [`run_loop`] with the governance settings every execution it starts gets.
+fn run_loop_with(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str, start: StartOptions) -> CommandOutcome {
     let args_ref = &args;
     let execs = ExecutionStore::at(db_path);
     if let Err(e) = vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
@@ -1474,7 +1523,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         // `loop --max-iterations 1` reporting success after a round in which
         // every agent failed to spawn — the only thing that could ever make
         // this command non-zero was a feature stalling `--max-stalls` times.
-        let round = run_batch(db, db_path, args_ref, &batch, caller, &execs);
+        let round = run_batch_with(db, db_path, args_ref, &batch, caller, &execs, &start);
         trouble = trouble.then(round.outcome);
         // A save this round could not make is not something the next round
         // recovers from: it is the same store, and the next round would buy

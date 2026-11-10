@@ -123,6 +123,40 @@ def check(root):
     return errors
 
 
+def defeat_selftest():
+    """Defeat run: the real manifests and allow list pass. With "flow" deleted from the ctl allow row
+    the lint must exit non-zero and name forge-flow or forge-flow-model."""
+    import shutil
+    import subprocess
+
+    repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    with tempfile.TemporaryDirectory() as tmp:
+        for manifest in manifests(repo):
+            dest = os.path.join(tmp, os.path.relpath(manifest, repo))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(manifest, dest)
+        allow_copy = os.path.join(tmp, "scripts", "product-deps.toml")
+        os.makedirs(os.path.dirname(allow_copy), exist_ok=True)
+        shutil.copyfile(os.path.join(repo, "scripts", "product-deps.toml"), allow_copy)
+        me = os.path.realpath(__file__)
+
+        def run():
+            return subprocess.run([sys.executable, me, "--root", tmp], capture_output=True, text=True)
+
+        done = run()
+        assert done.returncode == 0, "the repository's manifests must pass on the copy:\n" + done.stdout
+        with open(allow_copy) as fh:
+            lines = fh.read().splitlines(keepends=True)
+        hits = [i for i, line in enumerate(lines) if line.startswith("ctl") and "=" in line and '"flow"' in line]
+        assert len(hits) == 1, "the ctl allow row must name flow exactly once"
+        lines[hits[0]] = 'ctl = []\n'
+        with open(allow_copy, "w") as fh:
+            fh.writelines(lines)
+        done = run()
+        assert done.returncode != 0, "ctl without the flow entry must fail the lint"
+        assert "forge-flow" in done.stdout, "the failure must name forge-flow or forge-flow-model:\n" + done.stdout
+
+
 def selftest():
     with tempfile.TemporaryDirectory() as tmp:
         def write(rel, text):
@@ -186,6 +220,22 @@ def selftest():
         write("Cargo.toml", '[workspace]\n[workspace.dependencies]\nx={path="../outside"}\n')
         errs = check(tmp)
         assert len(errs) == 1 and "outside the repository" in errs[0], "a workspace path outside the repository must fail"
+
+        # A top-level product links a crate under crates/ (flow-crates-move-to-shared-crates): one error
+        # without the allow row, none with it.
+        write("Cargo.toml", '[workspace]\n')
+        write("crates/sharp/Cargo.toml", '[package]\nname="sharp"\n')
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
+        write("crates/engine/Cargo.toml", '[package]\nname="engine"\n')
+        write("tool/crates/t/Cargo.toml", '[package]\nname="t"\n[dependencies]\nengine={path="../../../crates/engine"}\n')
+        engine_map = '[crates]\nalpha-db="core"\nalpha-cli="core"\nsharp="sharp"\nfastenv="fastenv"\nengine="engine"\n'
+        write("scripts/product-deps.toml", '[allow]\nmelt=["wham"]\n' + engine_map)
+        errs = check(tmp)
+        assert len(errs) == 1 and "product 'tool' links 'engine' from product 'engine'" in errs[0], \
+            f"a top-level product linking a crates/ product with no allow row must fail: {errs}"
+        write("scripts/product-deps.toml", '[allow]\nmelt=["wham"]\ntool=["engine"]\n' + engine_map)
+        assert check(tmp) == [], "the same link with an allow row must pass"
+    defeat_selftest()
     print("SELFTEST PASS  same-product and listed links pass; unlisted, target-specific, inherited, "
           "and unmapped-crate links fail.")
 
