@@ -4,8 +4,8 @@
 //! three ports). This crate holds no transition logic. It supplies the ports a product worker needs
 //! (`docs/design/flow.md`):
 //!
-//! * [`prompt_port::InferencePromptPort`]: a prompt step is a model call, or a batch that parks the task, through
-//!   `melt-inference`. A reissued batch step adopts the recorded batch and submits nothing.
+//! * [`prompt_port::InferencePromptPort`]: a prompt step is a model call, or a batch (one item or many, keyed by
+//!   custom id) that parks the task, through `melt-inference`. A reissued batch step adopts the recorded batch and submits nothing.
 //! * [`log_store::AppOpLogStore`]: the event log in the product's Postgres, through the queue API's app ops. The
 //!   worker holds no database credentials. `log_ops` (feature `api-server`) is the API server half.
 //! * No run port. A flow with a `run` step is refused by step id before any step starts.
