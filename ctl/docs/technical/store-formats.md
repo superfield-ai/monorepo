@@ -7,7 +7,7 @@ halves of the store should be JSONL. Every number below is reproducible with
 
 ## The question
 
-The store holds four kinds of state, and two of them are machine-written facts:
+The store holds these kinds of state, and two of them are machine-written facts:
 
 | Kind | Today | Committed? | Written by |
 |---|---|---|---|
@@ -15,6 +15,7 @@ The store holds four kinds of state, and two of them are machine-written facts:
 | Derived cache — `<P>.git/forgectl/derived.json` | JSON, whole file | no | `forgectl` only |
 | Node-local runtime — `<P>.git/forgectl/local.json` | JSON, whole file | no | `forgectl` only |
 | CI logs — `<state>/<repo>/logs/ci/<Y>/<M>/<D>/<run>.jsonl` | JSONL, one event per line | no | `forgectl` only |
+| Flow execution log — `events.jsonl` (decision 6) | JSONL, one record per line | no | the flow driver |
 
 The proposal on the table was JSONL for the machine-written halves, on two
 arguments: that CI result records keyed by `(sha, workflow, image)` could merge
@@ -181,6 +182,43 @@ of state, and the answer is allowed to differ per kind.**
    the feature that first makes results shared state, rather than as a feature
    of its own: it is a constraint on how that work stores its records, not work
    that stands alone.
+
+6. **A flow execution's event log is JSONL: `events.jsonl`, one record per
+   line.** The pure format lives in `forge-flow-model`'s `event_log` module
+   (`encode_line`, `decode_line`, `fold`). No host writes the file yet: holding
+   the log is the job of the log store that a later feature adds, and the
+   `flow_executions` rows keep the snapshot until then. The format is fixed now
+   so that the log is stable when the first host writes it.
+
+   One line is one JSON object with no newline inside it. Every line has `seq`,
+   its position from 0, and exactly one of `event` or `command`, which names the
+   record's kind.
+
+   | `event` | Other keys |
+   |---|---|
+   | `started` | `exec_id`; `budget` (`max_tokens`, `max_usd`, each nullable); `strategies` (step id to `{"strategy": "once" \| "retry" \| "fan_out" \| "wait_until"}`, `retry` also has `max_attempts`); `now` |
+   | `step_finished` | `key`; `verdict` (`finished`, `failed`, `refused`); `reply`; `spend` (`tokens`, `usd`); `node`; `now` |
+   | `timer` | `key`; `now` |
+   | `child_finished` | `key`; `outcome` |
+   | `feedback` | `note` |
+
+   | `command` | Other keys |
+   |---|---|
+   | `run_step` | `key` |
+   | `kill` | `key` |
+   | `start_child` | `key`; `flow_id` |
+   | `set_timer` | `key`; `minutes` |
+   | `halt` | `reason` (`"BudgetExhausted"` or `{"JudgedStalled": {"reason": …}}`) |
+   | `done` | `outcome` (nullable) |
+
+   `key` is the attempt key: `{"exec_id", "step_id", "attempt"}`. The attempt
+   number starts at 1 and only rises, so replay reissues a command under the key
+   it first carried. State is a fold of the `event` lines through `reduce`. A
+   fold ignores `command` lines, because `reduce` derives them again from the
+   events, so a log cut between an event and its commands still replays. A line
+   that names an event or a command this build does not know is refused by that
+   name, and the log is not half-read. A reader ignores keys it does not know,
+   per implementer rule 4. Floats decode to the exact value they encoded.
 
 ## Checked against the five implementer rules
 

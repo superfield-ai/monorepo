@@ -1473,7 +1473,9 @@ impl Database {
                 .iter()
                 .map(|s| (s.id.clone(), s.needs.clone()))
                 .collect();
-            let ready = crate::dag::ready_among(&needs, &HashSet::new());
+            let mut ready = crate::dag::ready_among(&needs, &HashSet::new());
+            // `ready_among` iterates a hash map: sort, or the first step is luck.
+            ready.sort();
             ready.into_iter().next().ok_or_else(|| {
                 format!(
                     "flow {} is a scheduled flow but no step is ready \
@@ -1568,26 +1570,7 @@ impl Database {
         let Some(exec) = self.flow_executions.get(root_exec_id) else {
             return Err(format!("execution {} not found", root_exec_id));
         };
-        let Some(budget) = exec.budget else {
-            return Ok(());
-        };
-        if let Some(max_tokens) = budget.max_tokens {
-            if exec.spend.tokens >= max_tokens {
-                return Err(format!(
-                    "budget exhausted: {} of {} tokens used",
-                    exec.spend.tokens, max_tokens
-                ));
-            }
-        }
-        if let Some(max_usd) = budget.max_usd {
-            if exec.spend.usd >= max_usd {
-                return Err(format!(
-                    "budget exhausted: ${:.4} of ${:.4} used",
-                    exec.spend.usd, max_usd
-                ));
-            }
-        }
-        Ok(())
+        forge_flow_model::spend::check_budget(exec.budget.as_ref(), &exec.spend)
     }
 
     pub fn flow_record_spend(&mut self, root_exec_id: &str, delta: Spend) {
@@ -1670,131 +1653,47 @@ impl Database {
             return Err(format!("flow halted ({:?}); cannot advance", reason));
         }
 
-        let flow = self
+        let registered = self
             .flows
             .get(&exec.flow_id)
             .ok_or_else(|| format!("flow {} not found", exec.flow_id))?;
-        let step = flow
+        let step = registered
             .steps
             .iter()
             .find(|s| s.id == exec.state.current_step)
             .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
 
-        let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => {
-                Some(forge_flow_model::json_reply::parse_json_reply(response)?.value)
-            }
-            crate::types::FlowExpect::Text => None,
-        };
-
-        // Capture output variable
-        let mut variables = Vec::new();
-        if let Some(ref output_name) = step.output {
-            let value = if let Some(ref json) = parsed {
-                json.as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-                    serde_json::to_string(json).unwrap_or_else(|_| response.to_string())
-                })
-            } else {
-                response.to_string()
-            };
-            exec.state
-                .variables
-                .insert(output_name.clone(), value.clone());
-            variables.push(crate::types::FlowVariable {
-                name: output_name.clone(),
-                value,
-            });
+        // A reply that is not the JSON the step expects is refused here, before
+        // anything is recorded: the caller can fix the reply and advance again.
+        if step.expect == crate::types::FlowExpect::Json {
+            forge_flow_model::json_reply::parse_json_reply(response)?;
         }
 
-        // `{{steps.<id>.output}}`: kept whole for any step a prompt of this
-        // flow reads, because the persisted reply below is truncated.
-        if flow.steps.iter().any(|s| {
-            forge_flow_model::bindings::references(&s.prompt)
-                .is_ok_and(|ids| ids.contains(&step.id))
-        }) {
-            exec.state.variables.insert(
-                forge_flow_model::bindings::output_key(&step.id),
-                forge_flow_model::bindings::output_of(step.kind(), parsed.as_ref(), response),
-            );
-        }
-
-        // The object routing reads. A prompt step's outcome *is* its parsed
-        // reply, which is what keeps today's branches meaning exactly what
-        // they meant before outcomes existed; a text step gets the `{text}`
-        // shape the DSL document specifies, which is the first time a text
-        // step has been routable by anything but `default` at all.
-        //
-        // A run step is the one case where the two levels come apart: its
-        // reply is the outcome object the executor produced, so the conclusion
-        // is the exit status recorded inside it and not the fact that a reply
-        // arrived at all. See `StepOutcome::run`.
-        let outcome = match (step.kind(), parsed.as_ref()) {
-            (crate::types::StepKind::Run | crate::types::StepKind::Wait, Some(json)) => {
-                crate::types::StepOutcome::run(json.clone())
-            }
-            (_, Some(json)) => crate::types::StepOutcome::success(json.clone()),
-            (_, None) => crate::types::StepOutcome::text(response),
-        };
-
-        // A step became current when the step before it finished, so that is
-        // its start — exactly true for a routed flow, and `None` for the first
-        // step of an execution, whose start nothing observed.
-        let started_at = exec.state.executed.last().and_then(|e| e.finished_at);
-
-        // Record execution. Truncated for persistence, not for use: the
-        // untruncated value was already captured into `exec.state.variables`
-        // above, for anything that interpolates it into a later prompt.
-        exec.state.executed.push(crate::types::FlowExecutedStep {
-            step_id: step.id.clone(),
-            response: truncate_chars(response, MAX_PERSISTED_STEP_RESPONSE_CHARS),
-            parsed: parsed
-                .as_ref()
-                .map(|v| truncate_chars(&v.to_string(), MAX_PERSISTED_STEP_RESPONSE_CHARS)),
-            variables,
-            status: crate::types::StepStatus::Completed,
-            conclusion: outcome.conclusion.clone(),
-            started_at,
-            finished_at: (now > 0).then_some(now),
-            node: node.map(|n| n.to_string()),
-        });
-
-        // Route to next step. Scheduled and routed flows dispatch
-        // differently: a scheduled flow uses the DAG scheduler (needs graph +
-        // `ready_among`); a routed flow follows `branches`/`default` via
-        // `route_skipping`.
-        let result = if flow.is_scheduled() {
-            forge_flow_model::transitions::advance_scheduled(
-                &mut exec.state,
-                &flow.steps,
-                &outcome,
-                node,
+        // Transition logic lives in `reduce`, once. This ledger only stores the
+        // snapshot it projects: the execution's current step stands in flight,
+        // the reply finishes it, and the new `FlowState` is what is kept.
+        let flow = flow_of(registered);
+        let state = ExecState::adopt(exec_id, exec.state.clone());
+        let key = state
+            .in_flight
+            .first()
+            .cloned()
+            .ok_or_else(|| "flow already done".to_string())?;
+        let (reduced, _commands) = reduce(
+            &flow,
+            state,
+            ModelEvent::StepFinished {
+                key,
+                verdict: Verdict::Finished,
+                reply: response.to_string(),
+                spend: Spend::default(),
+                node: node.map(|n| n.to_string()),
                 now,
-            )
-        } else {
-            // `default` is the fallthrough for a routed step whose branches
-            // all declined; a text step has no value to compare and so takes
-            // `default`, then its first branch, as it always has.
-            let next_id = if parsed.is_some() {
-                crate::dag::evaluate_branches_on_outcome(&outcome, &step.branches)
-                    .or_else(|| step.default.as_ref().cloned())
-            } else {
-                step.default
-                    .as_ref()
-                    .cloned()
-                    .or_else(|| step.branches.first().map(|b| b.goto.clone()))
-            };
-
-            let flow_steps = flow.steps.clone();
-            forge_flow_model::transitions::route_skipping(
-                &mut exec.state,
-                &flow_steps,
-                next_id,
-                &outcome,
-                node,
-                now,
-            )
-        };
-        Ok(result)
+            },
+        );
+        // defeat-anchor: flow-advance-result
+        exec.state = reduced.flow;
+        Ok((!exec.state.done).then(|| exec.state.current_step.clone()))
     }
 
     pub fn flow_list_executions(

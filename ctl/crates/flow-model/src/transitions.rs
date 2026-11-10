@@ -59,15 +59,48 @@ pub fn advance_scheduled(
     node: Option<&str>,
     now: u64,
 ) -> Option<String> {
+    let runnable = ready_to_run(state, steps, upstream, node, now, &HashSet::new());
+    match runnable.into_iter().next() {
+        Some(first) => {
+            state.current_step = first.clone();
+            Some(first)
+        }
+        None => {
+            state.done = true;
+            None
+        }
+    }
+}
+
+/// Every step of a scheduled flow that is ready and should run now, sorted by
+/// step id. A ready step whose `if:` is false is recorded as skipped and left
+/// out. A ready step named in `in_flight` was already issued: it is neither
+/// skipped nor returned, so a second finish cannot cancel or reissue it.
+///
+/// Does not touch `current_step` or `done`: the caller knows whether other
+/// steps are still in flight.
+pub fn ready_to_run(
+    state: &mut FlowState,
+    steps: &[FlowStep],
+    upstream: &StepOutcome,
+    node: Option<&str>,
+    now: u64,
+    in_flight: &HashSet<String>,
+) -> Vec<String> {
     let executed_set: HashSet<String> = state.executed.iter().map(|e| e.step_id.clone()).collect();
     let needs: HashMap<String, Vec<String>> = steps
         .iter()
         .map(|s| (s.id.clone(), s.needs.clone()))
         .collect();
-    let ready = ready_among(&needs, &executed_set);
+    let mut ready = ready_among(&needs, &executed_set);
+    ready.sort();
 
+    let mut runnable = Vec::new();
     // Walk ready steps, skipping any whose `if:` condition is false.
     for step_id in &ready {
+        if in_flight.contains(step_id) {
+            continue;
+        }
         let step = match steps.iter().find(|s| s.id == *step_id) {
             Some(s) => s,
             None => continue,
@@ -88,12 +121,9 @@ pub fn advance_scheduled(
                 continue;
             }
         }
-        state.current_step = step.id.clone();
-        return Some(state.current_step.clone());
+        runnable.push(step.id.clone());
     }
-
-    state.done = true;
-    None
+    runnable
 }
 
 /// How many times `step_id` has run in this execution. A step recorded as
