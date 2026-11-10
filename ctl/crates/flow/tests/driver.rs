@@ -424,7 +424,7 @@ fn the_driver_resumes_over_a_file_log() {
     let mut prompt = FakePrompt::scripted("s2", vec![pending()]);
     Driver::new(&flow, &mut prompt, None, &mut FileLog::new(&path))
         .run(&start())
-        .unwrap_err();
+        .unwrap();
     let report = Driver::new(&flow, &mut prompt, None, &mut FileLog::new(&path))
         .run(&start())
         .unwrap();
