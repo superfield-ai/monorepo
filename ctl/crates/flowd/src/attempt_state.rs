@@ -60,7 +60,7 @@ use forge_flowd_protocol::{
     ProtocolError, StopCause,
 };
 
-use crate::execution::AttemptEngine;
+use crate::execution::{AttemptEngine, LogView};
 use crate::runtime_identity::RuntimeInspection;
 
 /// How long an attempt may sit in `Reconciling` with no conclusion before
@@ -650,66 +650,17 @@ impl AttemptEngine {
         Ok(reconciled)
     }
 
-    fn adopt(
+    /// A record that says `Running(step)` after a restart: settle it from what
+    /// the runtime's persisted name shows. Nothing is run again.
+    fn settle_running_after_restart(
         &self,
         record: &mut AttemptRecord,
+        step: usize,
+        inspection: RuntimeInspection,
         now: u64,
         docker_available: bool,
-        watchdog_degraded: bool,
     ) -> Result<(), ProtocolError> {
-        if watchdog_degraded {
-            record.degraded = true;
-            self.set_degraded(true);
-        }
-        if let Some(deadline) = record.absolute_deadline {
-            if now >= deadline && !record.state().is_uncertain() {
-                self.stop(
-                    record,
-                    StopCause::DeadlineExceeded,
-                    Some(format!(
-                        "attempt deadline expired at {deadline}; terminated during reconciliation"
-                    )),
-                    now,
-                )?;
-                return Ok(());
-            }
-        }
-        // The persisted runtime name is what a restart asks Docker about
-        // (`runtime-name-reconcile`): running, exited, or absent.
-        let inspection = if docker_available {
-            self.supervisor.inspect(record)
-        } else {
-            RuntimeInspection::Undeterminable
-        };
-        match record.state() {
-            AttemptState::Preparing => {
-                let (cause, reason) = match inspection {
-                    // Nothing was created: whether the start happened is
-                    // uncertain, and it is never re-run.
-                    RuntimeInspection::Absent => (
-                        StopCause::StartUncertain,
-                        "preparation interrupted by a daemon restart; no container with the \
-                         attempt's runtime name exists, so the start is uncertain and is not \
-                         re-run (a retry is a new attempt)",
-                    ),
-                    _ => (
-                        StopCause::Interrupted,
-                        "preparation interrupted by a daemon restart",
-                    ),
-                };
-                self.stop(record, cause, Some(reason.into()), now)?;
-            }
-            AttemptState::Ready { .. } => {
-                // Resumable only when nothing is unaccounted for: a runtime
-                // the watchdog could not confirm gone keeps the slot.
-                let next = if watchdog_degraded {
-                    self.reconciling(now, false, Some(StopCause::Interrupted))
-                } else {
-                    self.reconciling(now, true, None)
-                };
-                self.advance(record, next, now)?;
-            }
-            AttemptState::Running { step } => match inspection {
+        match inspection {
                 RuntimeInspection::Exited(code) => {
                     // The container finished while no daemon was watching:
                     // record its exit, then leave through Stopping.
@@ -751,7 +702,130 @@ impl AttemptEngine {
                         self.reconcile_uncertain(record, now)?;
                     }
                 }
-            },
+            }
+        Ok(())
+    }
+
+    fn adopt(
+        &self,
+        record: &mut AttemptRecord,
+        now: u64,
+        docker_available: bool,
+        watchdog_degraded: bool,
+    ) -> Result<(), ProtocolError> {
+        if watchdog_degraded {
+            record.degraded = true;
+            self.set_degraded(true);
+        }
+        if let Some(deadline) = record.absolute_deadline {
+            if now >= deadline && !record.state().is_uncertain() {
+                self.stop(
+                    record,
+                    StopCause::DeadlineExceeded,
+                    Some(format!(
+                        "attempt deadline expired at {deadline}; terminated during reconciliation"
+                    )),
+                    now,
+                )?;
+                return Ok(());
+            }
+        }
+        // The record is a projection of the attempt's event log
+        // (`flowd-gate-lane-on-the-flow-driver`). A live record with no log
+        // was written before the gate lane ran on the driver: it is stopped,
+        // its slot is freed once its runtime is confirmed gone, and a retry is
+        // a new attempt. A `Ready` record the log does not agree with is not
+        // continued either.
+        let mut log_agrees = false;
+        if matches!(
+            record.state(),
+            AttemptState::Ready { .. }
+                | AttemptState::Running { .. }
+                | AttemptState::Finalizing
+                | AttemptState::Reconciling { resumable: true, .. }
+        ) {
+            match self.gate_log_view(record) {
+                LogView::Missing => {
+                    self.stop(
+                        record,
+                        StopCause::Interrupted,
+                        Some(
+                            "interrupted at startup: the attempt has no event log (it was recorded \
+                             before the gate lane ran on the flow driver); a retry is a new attempt"
+                                .into(),
+                        ),
+                        now,
+                    )?;
+                    return Ok(());
+                }
+                LogView::Disagrees(why)
+                    if matches!(
+                        record.state(),
+                        AttemptState::Ready { .. } | AttemptState::Reconciling { .. }
+                    ) =>
+                {
+                    self.stop(
+                        record,
+                        StopCause::Interrupted,
+                        Some(format!("interrupted at startup: {why}")),
+                        now,
+                    )?;
+                    return Ok(());
+                }
+                LogView::Disagrees(_) => {}
+                LogView::Agrees => log_agrees = true,
+            }
+        }
+        // The persisted runtime name is what a restart asks Docker about
+        // (`runtime-name-reconcile`): running, exited, or absent.
+        let inspection = if docker_available {
+            self.supervisor.inspect(record)
+        } else {
+            RuntimeInspection::Undeterminable
+        };
+        match record.state() {
+            AttemptState::Preparing => {
+                let (cause, reason) = match inspection {
+                    // Nothing was created: whether the start happened is
+                    // uncertain, and it is never re-run.
+                    RuntimeInspection::Absent => (
+                        StopCause::StartUncertain,
+                        "preparation interrupted by a daemon restart; no container with the \
+                         attempt's runtime name exists, so the start is uncertain and is not \
+                         re-run (a retry is a new attempt)",
+                    ),
+                    _ => (
+                        StopCause::Interrupted,
+                        "preparation interrupted by a daemon restart",
+                    ),
+                };
+                self.stop(record, cause, Some(reason.into()), now)?;
+            }
+            AttemptState::Ready { .. } => {
+                // Resumable only when nothing is unaccounted for: a runtime
+                // the watchdog could not confirm gone keeps the slot.
+                let next = if watchdog_degraded {
+                    self.reconciling(now, false, Some(StopCause::Interrupted))
+                } else {
+                    self.reconciling(now, true, None)
+                };
+                self.advance(record, next, now)?;
+            }
+            AttemptState::Running { step } => {
+                // The step is issued again under its attempt key and the port
+                // adopts it by its runtime name: nothing is run a second time.
+                // A log that does not agree with the record is not followed.
+                if log_agrees {
+                    self.reissue_gate_step(record, inspection, now);
+                }
+                self.settle_running_after_restart(
+                    record,
+                    step,
+                    inspection,
+                    now,
+                    docker_available,
+                )?;
+            }
             AttemptState::Finalizing => {
                 record.degraded = !docker_available;
                 let next = self.reconciling(now, false, Some(StopCause::Interrupted));
