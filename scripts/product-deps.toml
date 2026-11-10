@@ -38,8 +38,8 @@ sharp = "sharp"
 # CCSD Postgres broker in front of melt-runtime's testpg (feature melt-test-brokered-testpg-helper). A consumer turns
 # the feature on in a dev-dependency only, as melt-pg, melt-cli and Platform do. With it off, melt-test links no ccsd
 # crate, so no melt library or binary links ccsd-core (`cargo tree -p melt-cli -e normal` names none).
-# melt may link the flow crates, forge-flow and forge-flow-model (owner decision, 10 November 2026). No Melt crate does
-# yet: the first is melt-flow, in feature melt-flow-product-worker-host.
+# melt may link the flow crates, forge-flow and forge-flow-model (owner decision, 10 November 2026). melt-flow is the
+# first to do so (feature melt-flow-product-worker-host). The allow row below already names product flow, so it is unchanged.
 melt = ["wham", "anomaly", "ccsd", "fastenv", "studio", "flow"]
 # ctl links the flow crates it moved out of ctl/crates (forge-flow and forge-flow-model). They link nothing of ctl.
 ctl = ["flow"]

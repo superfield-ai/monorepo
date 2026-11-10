@@ -89,7 +89,7 @@ Well-known utilities near cryptography are bought under step 5, never rewritten:
 
 
 Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first rule. It is mostly macros. Diesel, SeaORM, and other ORMs are refused under step 6. Each brings a schema model. `tokio-postgres` and `postgres` do not fit `melt-pg`'s blocking text API. They ask for binary results for every column. Their `&str` parameter binds only to text types. They run each connection as a background task. `postgres` also builds a tokio runtime for each connection. Every caller of `melt-pg` would have to change.
-`melt-core`, `melt-flow`, `melt-seed-includes`, and `examples/agent-graph` have no external dependency.
+`melt-core` and `melt-seed-includes` have no external dependency. `melt-flow` links no external crate beyond `serde_json`, `sha2`, and `tokio`: the engine is the shared `forge-flow-model` and `forge-flow` (decision 2026-11-10 in `decisions.md`), and the model client is `melt-inference`.
 
 ## Through studio
 
@@ -122,7 +122,7 @@ Crates that arrive through wham are wham's to justify. melt lists them so the lo
 
 | Crate | Used by | Reason |
 |---|---|---|
-| `tonic`, `prost`, `tokio` (`rt-multi-thread`, `net`, `time`), `tokio-stream` (tests only) | `melt-flow` | The gRPC carrier for flowd's execution-attempt protocol and the protobuf codec for its messages. Steps 4 and 5: a wire protocol bound to a public spec, inert plumbing (`docs/decisions.md`, 2026-10-30). The stubs are generated outside the build and committed. `tonic-build` runs only in a throwaway generator and never ships. `tokio-stream` turns a listener into the incoming stream of the in-process test peer. |
+| `tokio` (`rt`, `rt-multi-thread`, `net`, `time`) | `melt-flow` | One small runtime that drives the async `InferenceClient` from the worker's blocking handler threads. It is already in the tree through `melt-inference`. `tonic`, `prost`, and `tokio-stream` left the tree on 10 November 2026 with the flowd carrier. |
 | `prost` | `anomaly`, through `melt-telemetry` | The protobuf codec for OTLP. It is a stable codec bound to a public spec. Step 4 buys it. prost-build generates the OTLP messages from the OpenTelemetry project's .proto files. The protos are vendored and pinned. The generated code is committed and checked against its pins in CI. The metrics protos (`metrics.proto`, `metrics_service.proto`, same pinned commit) are generated the same way and add no crate. prost-build runs only in anomaly's own generator workspace, `anomaly/tools/gen-otlp-proto`. It never ships. |
 | `serde` (`derive`), `serde_json`, `hex`, `base64` | `anomaly` | The OTLP JSON mapping of those messages: camelCase keys, hex ids, and base64 bytes. It is inert computation. Step 5 buys it. No OTLP JSON is built by hand. |
 | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-proto` | none, refused | Step 4 refuses them. The SDK is application-layer software that changes on the vendor's strategy. `opentelemetry-proto` always links the SDK, even with only its message features on. anomaly generates the same messages from the protos instead. |
