@@ -656,7 +656,11 @@ mod tests {
         run_ci_script_in(command, None, sandbox)
     }
 
-    fn run_ci_script_in(command: &str, dir: Option<&str>, sandbox: Option<&SandboxConfig>) -> CiResult {
+    fn run_ci_script_in(
+        command: &str,
+        dir: Option<&str>,
+        sandbox: Option<&SandboxConfig>,
+    ) -> CiResult {
         run_ci_script_in_with_grants_env(
             command,
             dir,
