@@ -76,9 +76,31 @@ mod tests {
             max_tokens: Some(10),
             max_usd: Some(1.0),
         };
-        assert!(b.check(&Spend { tokens: 9, usd: 0.5 }).is_ok());
-        assert!(b.check(&Spend { tokens: 10, usd: 0.0 }).is_err());
-        assert!(b.check(&Spend { tokens: 0, usd: 1.0 }).is_err());
-        assert!(check_budget(None, &Spend { tokens: 99, usd: 99.0 }).is_ok());
+        assert!(b
+            .check(&Spend {
+                tokens: 9,
+                usd: 0.5
+            })
+            .is_ok());
+        assert!(b
+            .check(&Spend {
+                tokens: 10,
+                usd: 0.0
+            })
+            .is_err());
+        assert!(b
+            .check(&Spend {
+                tokens: 0,
+                usd: 1.0
+            })
+            .is_err());
+        assert!(check_budget(
+            None,
+            &Spend {
+                tokens: 99,
+                usd: 99.0
+            }
+        )
+        .is_ok());
     }
 }

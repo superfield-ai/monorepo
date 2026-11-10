@@ -1,13 +1,11 @@
 //! Tests of the event log: the line format, the fold, and `in_flight`.
 
-use crate::event_log::{
-    decode_line, encode_line, fold, in_flight, Entry, LogError, LogRecord,
-};
+use crate::event_log::{decode_line, encode_line, fold, in_flight, Entry, LogError, LogRecord};
 use crate::reduce::{AttemptKey, Command, Event, ExecState, Verdict};
 use crate::reduce_tests::{needing, routed, scheduled, step, waiting, Run};
 use crate::spend::{Budget, Spend};
 use crate::strategy::Strategy;
-use crate::types::{HaltReason, Flow};
+use crate::types::{Flow, HaltReason};
 use std::collections::BTreeMap;
 
 fn key(step: &str, attempt: u32) -> AttemptKey {
@@ -125,7 +123,10 @@ mod event_log {
                 decode_line(line),
                 Err(LogError::UnknownEvent("teleported".to_string()))
             );
-            assert!(decode_line(line).unwrap_err().to_string().contains("teleported"));
+            assert!(decode_line(line)
+                .unwrap_err()
+                .to_string()
+                .contains("teleported"));
         }
 
         #[test]
@@ -174,7 +175,8 @@ mod event_log {
 
         #[test]
         fn a_replayed_log_is_reissued_under_the_original_key() {
-            let strategies = BTreeMap::from([("a".to_string(), Strategy::Retry { max_attempts: 3 })]);
+            let strategies =
+                BTreeMap::from([("a".to_string(), Strategy::Retry { max_attempts: 3 })]);
             let (mut run, _) = Run::start_with(
                 crate::reduce_tests::flow_of(vec![step("a")]),
                 None,

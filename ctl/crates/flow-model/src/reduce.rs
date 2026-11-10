@@ -481,9 +481,11 @@ fn conclude(
         }
         // `{{steps.<id>.output}}`: kept whole for any step a prompt of this
         // flow reads, because the persisted reply below is truncated.
-        if flow.steps.iter().any(|s| {
-            crate::bindings::references(&s.prompt).is_ok_and(|ids| ids.contains(&step.id))
-        }) {
+        if flow
+            .steps
+            .iter()
+            .any(|s| crate::bindings::references(&s.prompt).is_ok_and(|ids| ids.contains(&step.id)))
+        {
             state.flow.variables.insert(
                 crate::bindings::output_key(&step.id),
                 crate::bindings::output_of(step.kind(), parsed.as_ref(), &response),
@@ -535,14 +537,7 @@ fn conclude(
                 .cloned()
                 .or_else(|| step.branches.first().map(|b| b.goto.clone()))
         };
-        match route_skipping(
-            &mut state.flow,
-            &flow.steps,
-            next_id,
-            &outcome,
-            node,
-            now,
-        ) {
+        match route_skipping(&mut state.flow, &flow.steps, next_id, &outcome, node, now) {
             Some(next) => cmds.extend(issue(flow, state, &[next])),
             None => state.flow.done = true,
         }
@@ -552,11 +547,13 @@ fn conclude(
 
 /// What a usable reply concludes. A prompt step concludes on having answered,
 /// a run or wait step on the verdict inside its reply.
-fn conclusion_of(step: &FlowStep, parsed: Option<&serde_json::Value>, _reply: &str) -> StepConclusion {
+fn conclusion_of(
+    step: &FlowStep,
+    parsed: Option<&serde_json::Value>,
+    _reply: &str,
+) -> StepConclusion {
     match (step.kind(), parsed) {
-        (StepKind::Run | StepKind::Wait, Some(json)) => {
-            StepOutcome::run(json.clone()).conclusion
-        }
+        (StepKind::Run | StepKind::Wait, Some(json)) => StepOutcome::run(json.clone()).conclusion,
         _ => StepConclusion::Success,
     }
 }

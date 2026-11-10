@@ -141,12 +141,7 @@ pub fn in_flight(state: &ExecState) -> Vec<Command> {
 
 /// Reduce `event` and append the records it produced: the event, then each
 /// command it issued. Returns the new state.
-pub fn record(
-    flow: &Flow,
-    state: ExecState,
-    log: &mut Vec<LogRecord>,
-    event: Event,
-) -> ExecState {
+pub fn record(flow: &Flow, state: ExecState, log: &mut Vec<LogRecord>, event: Event) -> ExecState {
     let (state, commands) = reduce(flow, state, event.clone());
     let mut seq = log.len() as u64;
     log.push(LogRecord {
@@ -178,4 +173,3 @@ pub fn trailing_commands(log: &[LogRecord]) -> Vec<Command> {
         })
         .collect()
 }
-

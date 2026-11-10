@@ -17,6 +17,9 @@
 
 pub mod bindings;
 pub mod conditions;
+pub mod event_log;
+#[cfg(test)]
+mod event_log_tests;
 pub mod expr;
 pub mod job_sched;
 #[cfg(test)]
@@ -24,9 +27,6 @@ mod job_sched_tests;
 pub mod jobs;
 #[cfg(test)]
 mod jobs_tests;
-pub mod event_log;
-#[cfg(test)]
-mod event_log_tests;
 pub mod json_reply;
 pub mod reduce;
 #[cfg(test)]
