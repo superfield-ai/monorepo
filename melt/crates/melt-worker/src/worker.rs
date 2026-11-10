@@ -1390,7 +1390,9 @@ fn park<A: Api>(
     let Some(secs) = u32::try_from(secs).ok().filter(|s| *s <= MAX_PARK_SECS) else {
         // Never clamped: a shorter park than asked would wake the handler early without saying so.
         return retry(
-            format!("parked outcome asked for {secs} seconds, above the {MAX_PARK_SECS} a park allows"),
+            format!(
+                "parked outcome asked for {secs} seconds, above the {MAX_PARK_SECS} a park allows"
+            ),
             "park_invalid",
         );
     };
@@ -1781,7 +1783,10 @@ mod tests {
         assert_eq!((report.parked, report.retried), (0, 1), "{report:?}");
         let calls = api.0.calls();
         assert_eq!(
-            calls.iter().filter(|c| c.starts_with("fail terminal=false")).count(),
+            calls
+                .iter()
+                .filter(|c| c.starts_with("fail terminal=false"))
+                .count(),
             1,
             "{calls:?}"
         );
@@ -1811,7 +1816,9 @@ mod tests {
         );
         assert!(matches!(result, Processed::Abandoned));
         assert!(
-            !api.calls().iter().any(|c| c.starts_with("park") || c.starts_with("fail")),
+            !api.calls()
+                .iter()
+                .any(|c| c.starts_with("park") || c.starts_with("fail")),
             "{:?}",
             api.calls()
         );
@@ -1838,7 +1845,9 @@ mod tests {
         );
         assert!(matches!(result, Processed::LostClaim));
         assert!(
-            !api.calls().iter().any(|c| c.starts_with("park") || c.starts_with("fail")),
+            !api.calls()
+                .iter()
+                .any(|c| c.starts_with("park") || c.starts_with("fail")),
             "{:?}",
             api.calls()
         );
