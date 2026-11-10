@@ -1310,6 +1310,11 @@ pub enum Commands {
     /// Read the approved gate policy from a trunk ref and print the
     /// `pinned_policy:` YAML block a flowd project entry takes
     /// (`policy-pinned-manifest-wiring`). Never reads the working tree.
+    ///
+    /// The block's `gate_flow` holds the name, path and sha256 digest of the
+    /// flow file trunk's `ci.workflow` names, and no step list. Copy it to the
+    /// project's `gate_flow` in flowd's policy.yaml: a change to the gate file
+    /// takes effect only when an operator pins the new digest.
     PinPolicy {
         /// Repository to read the policy from. Defaults to the working directory.
         #[arg(long)]
@@ -1331,8 +1336,8 @@ pub enum Commands {
         #[arg(long = "secret")]
         secrets: Vec<String>,
         /// A candidate commit to check against the pinned policy: the
-        /// command refuses when it removes or alters a gate step or asks for
-        /// an unapproved secret.
+        /// command refuses when its copy of the gate flow file is missing or
+        /// has another digest.
         #[arg(long)]
         candidate: Option<String>,
         /// Project id used when building the candidate manifest.

@@ -86,6 +86,15 @@ const PROJECT: &str = "ctl";
 const STEP_BUILD: (&str, &str) = ("build", "echo building");
 const STEP_TEST: (&str, &str) = ("test", "sleep 300");
 
+/// The gate flow file the seed commits to trunk and the pin the policy holds
+/// for it (`flowd-gate-steps-from-pinned-flow-file`): the steps live only in
+/// the file.
+const GATE_FLOW_PATH: &str = ".forgectl/gate.yaml";
+
+fn gate_flow() -> (String, forge_flowd_protocol::GateFlowPin) {
+    forge_flowd_protocol::GateFlowPin::render("gate", GATE_FLOW_PATH, &[STEP_BUILD, STEP_TEST])
+}
+
 /// The `.forgectl.yaml` the project's seed commit carries. The gate is not
 /// exercised here; the file exists because a registered project is expected
 /// to have one.
@@ -362,10 +371,7 @@ impl Deployment {
         install.write_policy(&[sup::ProjectSpec {
             project_id: PROJECT.into(),
             repository: bare.clone(),
-            steps: vec![
-                (STEP_BUILD.0.to_string(), STEP_BUILD.1.to_string()),
-                (STEP_TEST.0.to_string(), STEP_TEST.1.to_string()),
-            ],
+            gate_flow: gate_flow().1,
             trusted_executor: None,
         }]);
         // The worker account runs the adapter from the install's own bin
@@ -563,6 +569,8 @@ fn seed_project(install: &Install) -> (PathBuf, String) {
     sup::git(&seed, &["init", "-q", "-b", "main"]);
     sup::write_file(&seed.join("README.md"), "# ctx-e2e\n");
     sup::write_file(&seed.join(".forgectl.yaml"), TRUNK_CONFIG);
+    std::fs::create_dir_all(seed.join(".forgectl")).expect("create the gate flow directory");
+    sup::write_file(&seed.join(GATE_FLOW_PATH), &gate_flow().0);
     sup::git(&seed, &["add", "-A"]);
     sup::git(&seed, &["commit", "-q", "-m", "initial"]);
     sup::git(

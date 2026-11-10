@@ -1144,12 +1144,10 @@ does flowd compute the hash, so a trunk sha the caller's repo does not hold is
 never read for config.
 
 **Receipt finding (`gate-hash-from-trunk-config`).** The execution receipt's
-manifest does not bind `ci.command`. Its steps come from the registered gate
-workflow. The one exception is `policy_adoption.adopt_source_workflow` on a
-gate-eligible run: the manifest then takes its steps from the candidate's
-`ci.workflow`, which is a different field. The trunk-config hash check is the
-only binding of `ci.command`, so the protected-node narrowing to the developer
-profile does not apply.
+manifest does not bind `ci.command`. Its steps come from the gate flow file the
+registered project pins by path and digest (`flowd-transports.md` 7.1), read
+from trunk. The trunk-config hash check is the only binding of `ci.command`, so
+the protected-node narrowing to the developer profile does not apply.
 
 **Bootstrapping the first CI config.** The gate is pinned to trunk's CI
 definition, so a new repository has nothing to pin to. `forgectl bootstrap-ci

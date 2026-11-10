@@ -33,8 +33,7 @@
     }
 
     /// A project file with every key set, and each value deliberately awkward:
-    /// two workflow steps rather than one, a required check that names the
-    /// second of them, a relative plan path, a protocol version that is not
+    /// a gate flow file path, a required check that names one of its steps, a relative plan path, a protocol version that is not
     /// the default. A round trip over this is what proves the keys nothing
     /// consumes yet are still carried rather than quietly dropped.
     fn populated_project() -> ProjectConfig {
@@ -50,28 +49,7 @@
             ],
             ci: CiSection {
                 command: String::new(),
-                workflow: vec![
-                    CiStep {
-                        name: "lint".to_string(),
-                        run: "cargo clippy --workspace".to_string(),
-                        capabilities: Vec::new(),
-                        secrets: Vec::new(),
-                        cache: Vec::new(),
-                    },
-                    CiStep {
-                        name: "test".to_string(),
-                        run: "cargo test --workspace".to_string(),
-                        capabilities: vec!["network".to_string()],
-                        secrets: vec!["registry-token".to_string()],
-                        cache: vec![crate::cache::CacheMount {
-                            name: "registry".to_string(),
-                            key: "v1".to_string(),
-                            paths: vec!["/cache".to_string()],
-                            ephemeral: false,
-                            read_only: false,
-                        }],
-                    },
-                ],
+                workflow: ".forgectl/gate.yaml".to_string(),
                 required_checks: vec!["test".to_string()],
                 image: "ci:1".to_string(),
                 env: vec!["CI_TOKEN".to_string()],
@@ -292,98 +270,28 @@
 
     #[test]
     #[allow(deprecated)]
-    fn workflow_hash_changes_with_the_named_steps() {
+    fn workflow_hash_changes_with_the_gate_flow_path() {
         let mut config = Config::default();
         let base = config.ci_workflow_hash();
         config.ci_workflow = Resolved {
-            value: vec![CiStep {
-                name: "test".to_string(),
-                run: "cargo test".to_string(),
-                capabilities: Vec::new(),
-                secrets: Vec::new(),
-                cache: Vec::new(),
-            }],
+            value: ".forgectl/gate.yaml".to_string(),
             layer: Layer::Project,
         };
-        assert_ne!(
-            base,
-            config.ci_workflow_hash(),
-            "adding a named step must change the hash"
-        );
-    }
-
-    /// `flowd-secrets` criterion 7, pinned directly against the method: a
-    /// named `ci.workflow` step's own `capabilities`/`secrets` were not
-    /// folded into `ci_workflow_hash()` before this feature — only
-    /// `name`/`run` were — so a step whose confinement or secret request
-    /// changed used to hash identically to the looser/tighter version of
-    /// itself, meaning a merge gate would accept a stale green run for a
-    /// step that now asks for more (or less) than what actually ran.
-    #[test]
-    #[allow(deprecated)]
-    fn workflow_hash_changes_when_a_named_steps_capabilities_or_secrets_change() {
-        let base_step = CiStep {
-            name: "push".to_string(),
-            run: "make push".to_string(),
-            capabilities: Vec::new(),
-            secrets: Vec::new(),
-            cache: Vec::new(),
+        let named = config.ci_workflow_hash();
+        assert_ne!(base, named, "naming a gate flow file must change the hash");
+        config.ci_workflow = Resolved {
+            value: "ci/other.yaml".to_string(),
+            layer: Layer::Project,
         };
-        let base_config = Config {
+        assert_ne!(named, config.ci_workflow_hash(), "another file is another gate");
+        let same = Config {
             ci_workflow: Resolved {
-                value: vec![base_step.clone()],
+                value: "ci/other.yaml".to_string(),
                 layer: Layer::Project,
             },
             ..Config::default()
         };
-        let base_hash = base_config.ci_workflow_hash();
-
-        let with_capability = Config {
-            ci_workflow: Resolved {
-                value: vec![CiStep {
-                    capabilities: vec!["network".to_string()],
-                    ..base_step.clone()
-                }],
-                layer: Layer::Project,
-            },
-            ..Config::default()
-        };
-        assert_ne!(
-            base_hash,
-            with_capability.ci_workflow_hash(),
-            "a named step's own capabilities: must change the hash"
-        );
-
-        let with_secret = Config {
-            ci_workflow: Resolved {
-                value: vec![CiStep {
-                    secrets: vec!["registry-token".to_string()],
-                    ..base_step.clone()
-                }],
-                layer: Layer::Project,
-            },
-            ..Config::default()
-        };
-        assert_ne!(
-            base_hash,
-            with_secret.ci_workflow_hash(),
-            "a named step's own secrets: must change the hash"
-        );
-        assert_ne!(
-            with_capability.ci_workflow_hash(),
-            with_secret.ci_workflow_hash(),
-            "a capability and a secret must not collide onto the same hash"
-        );
-
-        // Unchanged again: the same step, re-hashed, agrees with itself.
-        let same_again = Config {
-            ci_workflow: Resolved {
-                value: vec![base_step],
-                layer: Layer::Project,
-            },
-            ..Config::default()
-        };
-        assert_eq!(base_hash, same_again.ci_workflow_hash());
+        assert_eq!(config.ci_workflow_hash(), same.ci_workflow_hash());
     }
 
     /// `required_checks` is *which* results gate a merge, not what any one of
@@ -797,17 +705,17 @@
         assert!(err.contains("'node.keypath'"), "{}", err);
     }
 
-    /// A list of mappings is walked too: a workflow step is the one place a
-    /// third level of keys exists.
+    /// A list of mappings is walked too: a group entry is a place a nested
+    /// level of keys exists.
     #[test]
-    fn a_typo_inside_a_workflow_step_is_refused() {
+    fn a_typo_inside_a_group_entry_is_refused() {
         let err = ProjectConfig::parse(
-            "ci:\n  workflow:\n    - name: 'test'\n      run: 'make'\n      shel: 'bash'\n",
+            "ci:\n  groups:\n    - group: 'test'\n      command: 'make'\n      shel: 'bash'\n",
         )
         .unwrap_err();
-        assert!(err.contains("'ci.workflow[].shel'"), "{}", err);
+        assert!(err.contains("'ci.groups[].shel'"), "{}", err);
         assert!(
-            err.contains("The keys under 'ci.workflow[]' are:"),
+            err.contains("The keys under 'ci.groups[]' are:"),
             "{}",
             err
         );
@@ -907,7 +815,6 @@
              command: ''\n  \
              capabilities: []\n  \
              cache: []\n  \
-             workflow: []\n  \
              required_checks: []\n  \
              image: ''\n  \
              env: []\n  \
@@ -921,7 +828,7 @@
     #[test]
     fn a_command_and_a_workflow_are_two_answers_to_one_question() {
         let err = ProjectConfig::parse(
-            "ci:\n  command: 'make'\n  workflow:\n    - name: 'test'\n      run: 'make test'\n",
+            "ci:\n  command: 'make'\n  workflow: .forgectl/gate.yaml\n",
         )
         .unwrap_err();
         assert!(err.contains("'ci.command'"), "{}", err);
@@ -930,18 +837,53 @@
     }
 
     #[test]
-    fn a_required_check_must_name_a_declared_step() {
-        let err = ProjectConfig::parse(
-            "ci:\n  workflow:\n    - name: 'test'\n      run: 'make test'\n  \
-             required_checks:\n    - 'lint'\n",
-        )
-        .unwrap_err();
+    fn a_required_check_needs_a_command_or_a_gate_flow_file() {
+        let err = ProjectConfig::parse("ci:\n  required_checks:\n    - 'lint'\n").unwrap_err();
         assert!(err.contains("'lint'"), "{}", err);
         assert!(
-            err.contains("'test'"),
-            "the declared steps must be listed: {}",
+            err.contains("'ci.workflow' names no flow file"),
+            "the message must say where a step comes from: {}",
             err
         );
+        // The step ids live in the flow file, which a parse does not read, so
+        // a project that names a flow file can require any of its steps.
+        let ok = ProjectConfig::parse(
+            "ci:\n  workflow: .forgectl/gate.yaml\n  required_checks:\n    - 'lint'\n",
+        )
+        .unwrap();
+        assert_eq!(ok.ci.required_checks, vec!["lint".to_string()]);
+    }
+
+    /// `flowd-gate-steps-from-pinned-flow-file`: `ci.workflow` is the path of
+    /// the gate flow file. An empty list is the old unset value and still
+    /// reads as unset. A non-empty inline list is refused, and the message
+    /// names the form to use.
+    #[test]
+    fn ci_workflow_is_a_path_an_empty_list_is_unset_and_an_inline_list_is_refused() {
+        let path = ProjectConfig::parse("ci:\n  workflow: .forgectl/gate.yaml\n").unwrap();
+        assert_eq!(path.ci.workflow, ".forgectl/gate.yaml");
+
+        let empty = ProjectConfig::parse("ci:\n  workflow: []\n").unwrap();
+        assert_eq!(empty.ci.workflow, "");
+        let absent = ProjectConfig::parse("ci:\n  command: make\n").unwrap();
+        assert_eq!(absent.ci.workflow, "");
+
+        let err = ProjectConfig::parse(
+            "ci:\n  workflow:\n    - name: 'test'\n      run: 'make test'\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("'ci.workflow'"), "{}", err);
+        assert!(err.contains("path to a flow file"), "{}", err);
+        assert!(err.contains(".forgectl/gate.yaml"), "{}", err);
+
+        for bad in ["/abs/gate.yaml", "../gate.yaml", "a//b.yaml", "dir/"] {
+            let err = ProjectConfig::parse(&format!("ci:\n  workflow: '{bad}'\n")).unwrap_err();
+            assert!(err.contains("repository-relative"), "{bad}: {err}");
+        }
+
+        // A path round-trips, and unset is not rendered.
+        let rendered = path.render().unwrap();
+        assert_eq!(ProjectConfig::parse(&rendered).unwrap().ci.workflow, path.ci.workflow);
     }
 
     /// `ci-results-keyed-by-config` review finding (blocker): a plain
@@ -1389,7 +1331,7 @@ fn a_declared_ci_sandbox_refuses_privilege_at_load() {
     assert_eq!(ok.ci.require, "docker");
     for (yaml, name) in [
         ("ci:\n  command: 'true'\n  sandbox: [docker]\n  capabilities: ['nested_containers']\n", "nested_containers"),
-        ("ci:\n  require: docker\n  workflow:\n    - name: a\n      run: 'true'\n      capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  require: docker\n  command: 'true'\n  capabilities: ['nested_containers']\n", "nested_containers"),
         ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--privileged']\n", "--privileged"),
         ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--cap-add=SYS_ADMIN']\n", "--cap-add"),
         ("ci:\n  command: 'true'\n  sandbox: [podman]\n", "podman"),
