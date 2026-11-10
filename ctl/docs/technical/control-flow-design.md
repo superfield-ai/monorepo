@@ -31,14 +31,14 @@ that the code contradicts.
 
 | # | Finding | Evidence | Docs say |
 |---|---|---|---|
-| F1 | One CI gate has two step lists. flowd v2 reads `gate_workflow` from its `policy.yaml`. v1 reads `ci.workflow` from `.forgectl.yaml`. `run-ci` picks one by whether a v2 listener is configured. | `crates/flowd/src/config.rs:506`, `crates/core/src/config.rs:654`, `crates/workflow/src/lib.rs:1117-1170` | One definition per gate |
-| F2 | Three loops advance a flow: `run_to_completion`, the `workctl work` loop, and the parallel batch loop. Only the first checks the budget and the spin check. | `crates/flow/src/executor.rs:288`, `workctl/src/feature_flow.rs:45,176,250`, `workctl/src/governance.rs:240,471` | `architecture.md:986`: the hand-rolled loop is retired |
+| F1 | One CI gate has four step sources. flowd v2 reads `gate_workflow` from its `policy.yaml`, or `pinned_policy.steps`, or an adopted policy. With no v2 listener, `run-ci` runs `.forgectl.yaml`'s `ci.command`. `run-ci` picks by whether a v2 listener is configured. | `crates/flowd/src/config.rs:506`, `crates/flowd-protocol/src/policy_pin.rs:36`, `crates/flowd/src/execution.rs:891-930`, `crates/core/src/config.rs:654`, `crates/workflow/src/lib.rs:711-717,1117-1170,1358-1362` | One definition per gate |
+| F2 | Three loops advance a flow: `run_to_completion`, the `workctl work` loop, and the parallel batch loop, which `workctl run` also uses. Only the first checks the budget and the spin check, and only it records spend. | `crates/flow/src/executor.rs:288,354`, `workctl/src/feature_flow.rs:45,176,250`, `workctl/src/governance.rs:240,371,471`, `workctl/src/continuous.rs:461` | `architecture.md:986`: the hand-rolled loop is retired |
 | F3 | An unconfined `run:` step runs on the host, in the caller's process, with no flowd. Observed with workctl 0.19.0 and no flowd running: exit 0 in 1 ms. | `crates/ci/src/exec.rs:12-26,1010-1014` | `technical/flowd.md:127`: never falls back to an in-process path. `architecture.md:1384`: never run unconfined |
 | F4 | flowd schedules triggers, holds ordered step lists for gates and applications, and runs context operations. | `crates/flowd/src/triggers.rs:1-5`, `flowd-transports.md` 7.1.1, `crates/flowd-authority/src/context_ops/runtime.rs` | `technical/flowd.md:119`: no plan model, no DAG, no scheduling |
-| F5 | Two traits are named `StepRunner` and two are named `StepExecutor`, with unrelated meanings. | `crates/flow/src/executor.rs:263`, `crates/flowd/src/execution.rs:71`, `crates/core/src/step.rs:96`, `crates/flowd-authority/src/context_ops/executor.rs:392` | — |
-| F6 | workctl links flowd's server crate, through `forge-ci`. | `crates/ci/Cargo.toml:38` | `technical/flowd.md:134`: workctl never links flowd's server side |
-| F7 | Dead engine paths stay in the public API: `FlowExecutor`, `run_scheduled`, `run_jobs_sequential`. | test-only callers | `statemachine-dsl-unification.md`: `FlowExecutor` removal is open |
-| F8 | The driver needs a whole `forge_core::Database`. A caller cannot run a flow file once against its own store. | `crates/flow/src/executor.rs:288-291` | R3: no dependency on persistence |
+| F5 | Two traits and a struct are named `StepRunner`. Three traits are named `StepExecutor`. Their meanings are unrelated. | `crates/flow/src/executor.rs:263`, `crates/flowd/src/execution.rs:71`, `crates/flowd-authority/src/context_ops/executor.rs:392,601`, `crates/core/src/step.rs:96`, `melt/crates/melt-flow/src/runtime.rs:8` | — |
+| F6 | workctl links flowd's server crate through `forge-ci`. forgectl links it through `forge-workflow` too. | `crates/ci/Cargo.toml:38`, `crates/workflow/Cargo.toml:25` | `technical/flowd.md:134`: workctl never links flowd's server side |
+| F7 | Dead engine paths stay in the public API: `FlowExecutor`, `Scheduler`, `run_scheduled`, `run_jobs_sequential`, `JobRunner`, and `ci_exec_workflow`. | test-only callers. `crates/flow/src/jobs/mod.rs:150`, `crates/ci/src/workflow.rs:120` | `statemachine-dsl-unification.md`: `FlowExecutor` removal is open |
+| F8 | The driver needs a whole `forge_core::Database`, and `forge-flow` depends on `forge-core` for parse and executor helpers too. A caller cannot run a flow file once against its own store. | `crates/flow/src/executor.rs:3,239,288-291`, `crates/flow/src/parse.rs:429-435,465,707`, `crates/flow/Cargo.toml:10` | R3: no dependency on persistence |
 | F9 | `melt-flow` is a second graph engine with its own Rust format, a file journal, and no link to `melt-queue`, `melt-worker`, or `melt-inference`. No crate uses it but its example. | `melt/crates/melt-flow/src/graph.rs`, `journal.rs` | `melt/docs/plan.md:93` names a `docs/design/flow.md` that does not exist |
 | F10 | No engine can express a step that submits outside work and resumes when it ends, hours later. | `melt/crates/melt-worker/src/worker.rs:471` has no parked outcome | Use-case table: "wait until condition" |
 
@@ -92,6 +92,9 @@ fn reduce(flow: &Flow, state: ExecState, event: Event) -> (ExecState, Vec<Comman
 - Strategies are closed Rust (R2). The first set is `once`, `retry`,
   `fan-out`, and `wait-until`. `race`, `pipeline`, and `supervise` follow as
   separate features.
+- **Attempt key.** Every command carries an attempt key: execution id, step id, and attempt number. The log records it. Replay reissues under it (R5).
+- **Strategy selection.** Assumption: a flow's strategy follows from its shape. `needs:` selects `fan-out`, a `wait` step selects `wait-until`, and a plain sequence is `once`. `retry` is set from Rust, not from the file, until a strategy key is designed under open question 3 of the problem definition.
+- **Log format.** The log is `events.jsonl`, one event per line, entered in `store-formats.md` by the feature that adds it.
 - Spend is one type, in this crate. Every command that can cost money carries
   the budget check. No host can skip it.
 - Routing is a table lookup (R1). This design adds no use of the `${{ }}`
@@ -111,8 +114,17 @@ event, reduce, persist. It talks to the world through three ports.
 
 - The driver takes the three ports. It does not take a `forge_core::Database`
   (F8).
-- A port returns `Finished`, `Refused`, `Failed`, or `Pending { handle }`.
-  `Refused` is a conclusion and is never retried (R8).
+- A port returns `Finished`, `Refused`, `Failed`, or `Pending { handle, wake_after }`.
+  `Refused` is a conclusion and is never retried (R8). `wake_after` is the
+  port's hint for when to look again.
+- **Reissue means adopt, never rerun.** On replay the driver reissues an
+  in-flight command under its attempt key. The port adopts work it already
+  started under that key. A port that cannot prove a step never started
+  reports an unknown outcome. It never starts the step a second time. This is
+  flowd's existing rule for gate steps (`flowd-transports.md`, "2026-09-14 Amendment: Atomic File-per-Object Checkpointing Store over SQLite").
+- **Two entry points.** `run` drives a flow until it ends or waits. `step`
+  performs one command and returns. A client-paced host, such as flowd's gate
+  lane, and a host that runs several executions at once use `step`.
 - Credentials, telemetry, and approval are not ports. Each host handles them
   inside its own port implementations.
 - The colliding trait names (F5) are retired. `PromptPort` and `RunPort`
@@ -131,6 +143,10 @@ transition logic.
 | flowd gate lane | its own confined spawn, its durable store | the step sequencing inside `AttemptEngine` |
 | product worker | model API client, the product's database through its queue API | `melt-flow`'s runner and `GraphIntent` |
 
+The product worker host's `PromptPort` is the product's model client. It must
+accept the attempt key as an idempotency key, so a crash does not pay for the
+same model call twice.
+
 The product worker host has no `RunPort`. A flow with a `run` step is refused
 by name before any step starts. So a product never runs a shell, which a
 distroless image does not have, and the question of an unconfined run never
@@ -138,7 +154,9 @@ reaches a product.
 
 When a step is pending, the driver returns `Waiting` to the host. The product
 worker host ends its queue task with a parked outcome, and the queue wakes it
-later. The event log is the authority on the execution. The queue row is only
+at `wake_after`. A park does not use up the task's failure budget. The queue
+counts parks apart from attempts, because the attempt count is also the
+claim fence and must keep rising. The event log is the authority on the execution. The queue row is only
 the wake-up.
 
 ### 4. flowd
@@ -163,7 +181,8 @@ audit log. Three things change.
 The host-side fallback (F3) is removed. A `run` step with no container is
 refused by name in workctl and forgectl, as `technical/flowd.md` already
 says. The hidden `--debug-no-sandbox` flag keeps the old behaviour for a
-person at a terminal. Unattended commands refuse the flag, as they do today.
+person at a terminal. `workctl flow auto` and `flow run --once` gain the
+flag. forgectl needs none, because its callers always pass an image. Unattended commands refuse the flag, as they do today.
 
 ### 6. Where the two crates live
 
@@ -172,7 +191,10 @@ implementation crate. ctl says the harness links no product. A1 needs a
 product worker to link the engine and the driver.
 
 The design moves `forge-flow-model` and `forge-flow` to the shared `crates/`
-directory at the repository root, beside `fastenv`. They become neutral
+directory at the repository root, beside `fastenv`. Before the move,
+`forge-flow` drops its last `forge-core` uses (F8). After it, CI package
+selection and the product dependency allow list name the new paths, and
+`melt-flow`'s test that bans `forge*` dependencies is changed. They become neutral
 crates that ctl and Melt both link. If the owner refuses, the fallback is two
 implementations of one format, held together by shared test vectors. That
 fallback is what exists today, and it is the root of F9.
@@ -203,7 +225,10 @@ fallback is what exists today, and it is the root of F9.
 - `gate_workflow` and application step lists in flowd's `policy.yaml`.
 - `forge-ci`'s dependency on the `forge-flowd` server crate.
 - `job_driver` and the `ci.workflow` walk, as engines.
-- `melt-flow`'s `GraphIntent`, runner, file journal, and `HumanApproval`.
+- `melt-flow`'s `GraphIntent`, runner, file journal, `HumanApproval`, and its
+  `flowd`, `runtime`, `lease_broker`, `fixture`, and `pb` modules. This
+  supersedes Melt's decision of 2026-10-30 to carry flowd's protocol in
+  `melt-flow`.
 
 ## Order of work
 
@@ -215,17 +240,17 @@ Steps 1 to 5 change no design. They make the code match the documents. Steps
 | 1 | Correct `technical/flowd.md`, `architecture.md:986`, and the dependency table at `architecture.md:990-1003` | — |
 | 2 | Delete the dead engine paths (F7) and rename the colliding traits (F5) | — |
 | 3 | Refuse an unconfined `run` step outside `--debug-no-sandbox` (F3) | — |
-| 4 | Remove `forge-ci`'s link to the `forge-flowd` server crate (F6) | — |
+| 4 | Remove `forge-ci`'s and `forge-workflow`'s links to the `forge-flowd` server crate (F6) | — |
 | 5 | flowd resolves gate steps from a pinned flow file. One CI gate source (F1) | — |
-| 6 | Extract `reduce`, events, commands, and the event log into `forge-flow-model` | 2 |
+| 6 | Extract `reduce`, events, commands, attempt keys, and the event log into `forge-flow-model` | 2 |
 | 7 | The driver takes three ports and no `Database`. Add `workctl flow run --once` | 6 |
 | 8 | Put `workctl work`, `loop`, and the batch loop on the driver | 7 |
 | 9 | Pending replies: `StepPending`, and adoption on replay (A2) | 7 |
-| 10 | Move the two crates to the shared `crates/` directory | 7, owner decision 1 |
+| 10 | Cut `forge-flow`'s last `forge-core` uses, then move the two crates to the shared `crates/` directory | 7, 9, owner decision 1 |
 | 11 | `melt-worker` gains a parked outcome | owner decision 4 |
 | 12 | `melt-flow` becomes the product worker host | 9, 10, 11 |
-| 13 | Put forgectl CI on the `fan-out` strategy | 8 |
-| 14 | Put flowd's gate lane on the driver | 5, 7 |
+| 13 | Put forgectl CI on the `fan-out` strategy, including `run-ci`'s own command walk | 5, 7 |
+| 14 | Put flowd's gate lane on the driver through its `step` entry | 2, 5, 7 |
 
 ## Not in this design
 
@@ -256,7 +281,12 @@ Steps 1 to 5 change no design. They make the code match the documents. Steps
    to an event log, or does it finish on the old loop?
 3. Runbooks. A Melt runbook is a workctl flow today, and its promotion is
    checked twice. Does the `OperatorReported` event remove the second check?
-4. The six open questions of the problem definition still stand.
+4. CI requeues an in-flight job as a new attempt (`crates/flow-model/src/job_sched.rs:23-26`).
+   R5 reissues under the old key. Assumption: CI keeps its requeue rule,
+   because a CI job is safe to rerun from the top (use-case table).
+5. A project gated by flowd v2 loses `ci.command` as a step source. Is any
+   project still relying on it?
+6. The six open questions of the problem definition still stand.
 
 ## See also
 
