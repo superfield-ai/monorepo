@@ -11,7 +11,7 @@ struct KillableRunner {
     killed: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl StepRunner for KillableRunner {
+impl AttemptStepRuntime for KillableRunner {
     fn run(
         &self,
         _command: &str,
@@ -199,7 +199,7 @@ struct SlowTeardownRunner {
     teardown_done: std::sync::Mutex<mpsc::Receiver<()>>,
 }
 
-impl StepRunner for SlowTeardownRunner {
+impl AttemptStepRuntime for SlowTeardownRunner {
     fn run(
         &self,
         _command: &str,

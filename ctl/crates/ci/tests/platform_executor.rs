@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use forge_ci::platform_executor::{serve, Adapter};
-use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
+use forge_flowd::execution::{AttemptEngine, AttemptStepRuntime, StepRun};
 use forge_flowd::receipt::ReceiptKey;
 use forge_flowd_client::{BeginExecutionOptions, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
@@ -39,7 +39,7 @@ struct LocalRunner {
     runs: Arc<AtomicUsize>,
 }
 
-impl StepRunner for LocalRunner {
+impl AttemptStepRuntime for LocalRunner {
     fn run(
         &self,
         command: &str,
@@ -176,7 +176,7 @@ async fn world(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
             .with_step_runner(Arc::new(LocalRunner {
                 runs: Arc::clone(&runs),
-            }) as Arc<dyn StepRunner>)
+            }) as Arc<dyn AttemptStepRuntime>)
             // The registered image is not a `dockerfile:` spec, so no builder runs and no docker is needed.
             .with_docker_probe(Arc::new(|| true))
             .with_install_profile(profile)

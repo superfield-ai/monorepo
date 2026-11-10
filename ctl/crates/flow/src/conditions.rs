@@ -120,7 +120,7 @@ mod tests {
         }
     }
 
-    /// And through the branch picker `FlowExecutor` routes with, since that,
+    /// And through the branch picker a routed flow uses, since that,
     /// not the bare predicate, is what a flow's behaviour is made of. A row
     /// that is true must select its branch over the fallthrough that follows
     /// it, and a row that is false must fall through.

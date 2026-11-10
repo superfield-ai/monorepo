@@ -175,7 +175,7 @@ impl Bench {
             &["-c", script],
             &self.dir.join("scratch"),
         )));
-        let mut runner = StepRunner::new(&self.rt, &self.store, &self.policy);
+        let mut runner = ContextStepRunner::new(&self.rt, &self.store, &self.policy);
         runner.grace = Duration::from_secs(10);
         runner.run_step(
             adm.operation_id,

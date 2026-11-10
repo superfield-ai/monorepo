@@ -74,7 +74,7 @@ async fn app_harness(name: &str) -> AppHarness {
             root.join("repos"),
             root.join("runs"),
         )
-        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn AttemptStepRuntime>)
         .with_runtime_supervisor(
             Arc::new(FakeSupervisor::new()) as Arc<dyn crate::attempt_state::RuntimeSupervisor>
         )

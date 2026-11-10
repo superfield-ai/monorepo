@@ -3,7 +3,7 @@
 //!
 //! The runtime ([`super::runtime`]) leases a step to an executor and accepts
 //! its report. This module is the part in between that enforces what the plan
-//! declared, for any executor adapter behind the [`StepExecutor`] trait:
+//! declared, for any executor adapter behind the [`ContextStepExecutor`] trait:
 //!
 //! - **Budgets.** Input bytes are checked before the executor runs at all, so
 //!   an oversize input spends nothing. Wall time is a deadline the runner
@@ -389,7 +389,7 @@ pub enum ExecFailure {
 }
 
 /// An executor adapter: a confined command, a model call, an external agent.
-pub trait StepExecutor: Send + Sync {
+pub trait ContextStepExecutor: Send + Sync {
     /// The capability the plan step names (`executor_capability`).
     fn capability(&self) -> &str;
     /// What an attestation from this executor is worth.
@@ -598,7 +598,7 @@ pub enum StepRun {
     Cancelled { usage: Usage },
 }
 
-pub struct StepRunner<'a> {
+pub struct ContextStepRunner<'a> {
     pub runtime: &'a ContextOperationRuntime,
     pub store: &'a CandidateStore,
     pub policy: &'a GrantPolicy,
@@ -610,13 +610,13 @@ pub struct StepRunner<'a> {
     pub grace: Duration,
 }
 
-impl<'a> StepRunner<'a> {
+impl<'a> ContextStepRunner<'a> {
     pub fn new(
         runtime: &'a ContextOperationRuntime,
         store: &'a CandidateStore,
         policy: &'a GrantPolicy,
     ) -> Self {
-        StepRunner {
+        ContextStepRunner {
             runtime,
             store,
             policy,
@@ -634,7 +634,7 @@ impl<'a> StepRunner<'a> {
         &self,
         id: OperationId,
         lease: &Lease,
-        executor: Arc<dyn StepExecutor>,
+        executor: Arc<dyn ContextStepExecutor>,
         inputs: Vec<StepInput>,
         requested: &Grants,
         cancel: &CancelToken,

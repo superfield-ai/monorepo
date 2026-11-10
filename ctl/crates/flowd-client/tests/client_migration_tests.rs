@@ -2,7 +2,7 @@
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
 
-use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
+use forge_flowd::execution::{AttemptEngine, AttemptStepRuntime, StepRun};
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient,
 };
@@ -58,7 +58,7 @@ struct TestRunner {
     pub last_command: Mutex<Option<String>>,
 }
 
-impl StepRunner for TestRunner {
+impl AttemptStepRuntime for TestRunner {
     fn run(
         &self,
         command: &str,
@@ -211,7 +211,7 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
     let runner = Arc::new(TestRunner::default());
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-            .with_step_runner(runner as Arc<dyn StepRunner>),
+            .with_step_runner(runner as Arc<dyn AttemptStepRuntime>),
     );
 
     let session_store = SessionStore::new("test-inst");

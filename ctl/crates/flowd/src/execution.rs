@@ -68,7 +68,7 @@ use crate::profile_limits::{ExecutionProfile, ExecutionProfiles, RuntimeCapabili
 /// How one manifest step is executed. The production runner confines the
 /// step in the attempt's image; tests inject a local-process runner so the
 /// attempt state machine is exercised on hosts without Docker.
-pub trait StepRunner: Send + Sync {
+pub trait AttemptStepRuntime: Send + Sync {
     fn run(
         &self,
         command: &str,
@@ -106,7 +106,7 @@ pub struct StepRun {
 #[derive(Debug, Default)]
 pub struct ConfinedStepRunner;
 
-impl StepRunner for ConfinedStepRunner {
+impl AttemptStepRuntime for ConfinedStepRunner {
     fn run(
         &self,
         command: &str,
@@ -179,7 +179,7 @@ pub struct AttemptEngine {
     /// this, cancellation could free a slot and delete a workspace while a
     /// submitted step was still running in it.
     attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
-    step_runner: Arc<dyn StepRunner>,
+    step_runner: Arc<dyn AttemptStepRuntime>,
     pub(crate) docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
@@ -317,7 +317,7 @@ impl AttemptEngine {
     }
 
     /// Inject a step runner (tests). The default is [`ConfinedStepRunner`].
-    pub fn with_step_runner(mut self, runner: Arc<dyn StepRunner>) -> Self {
+    pub fn with_step_runner(mut self, runner: Arc<dyn AttemptStepRuntime>) -> Self {
         self.step_runner = runner;
         self
     }

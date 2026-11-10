@@ -12,7 +12,6 @@
 //! The scheduling rules themselves live in `forge_flow_model::job_sched`.
 
 use crate::parse::{job_steps, StepYaml, StringOrMany, SUPPORTED_FORMAT_VERSIONS};
-use forge_flow_model::job_sched::{Admission, JobReport, JobScheduler, WorkflowResult};
 use forge_flow_model::jobs::{ArtifactInput, JobGraph, JobSpec, JobWorkflow};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -142,41 +141,6 @@ pub fn parse_job_workflow(yaml: &str, path: &str) -> Result<JobGraph, String> {
     JobWorkflow { name: f.name, jobs }
         .expand()
         .map_err(|e| format!("{path}: {e}"))
-}
-
-/// Runs one admitted job attempt. The reference driver below calls it for one
-/// job at a time. The real driver (`forge-ci`) sends the same `Admission` to
-/// flowd, which admits that one attempt and does not choose a node.
-pub trait JobRunner {
-    fn run(&mut self, admission: &Admission) -> JobReport;
-}
-
-impl<F: FnMut(&Admission) -> JobReport> JobRunner for F {
-    fn run(&mut self, a: &Admission) -> JobReport {
-        self(a)
-    }
-}
-
-/// Drive a scheduler to completion one job at a time in ready order, returning
-/// the order jobs ran and the result. Deterministic. Concurrency is a driver
-/// choice and never changes the rules.
-pub fn run_jobs_sequential(
-    scheduler: &mut JobScheduler,
-    runner: &mut dyn JobRunner,
-) -> Result<(Vec<String>, WorkflowResult), String> {
-    let mut order = Vec::new();
-    while let Some(next) = scheduler.ready().into_iter().next() {
-        let admission = scheduler.admit(&next).expect("ready jobs admit");
-        let report = runner.run(&admission);
-        scheduler
-            .report(&next, admission.attempt, report)
-            .expect("the attempt just admitted is in flight");
-        order.push(next);
-    }
-    let result = scheduler.result().ok_or_else(|| {
-        "jobs are still in flight or unreachable: requeue or report them first".to_string()
-    })?;
-    Ok((order, result))
 }
 
 #[cfg(test)]

@@ -270,7 +270,7 @@ impl ExecutionProfiles {
 }
 
 /// What the step runtime can enforce. Asked of the runtime itself
-/// ([`crate::execution::StepRunner::capabilities`]): Docker is probed once
+/// ([`crate::execution::AttemptStepRuntime::capabilities`]): Docker is probed once
 /// at startup; a fake runner answers for itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeCapabilities {

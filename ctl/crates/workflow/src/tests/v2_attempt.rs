@@ -10,7 +10,7 @@ mod v2 {
     use super::*;
     use forge_core::executor_trust::{merge_blockers_at, set_bindings, trust_executor};
     use forge_core::plan::results::{read_step_result, write_step_result, ResultKey, WORKFLOW_NAME};
-    use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
+    use forge_flowd::execution::{AttemptEngine, StepRun, AttemptStepRuntime};
     use forge_flowd::receipt::ReceiptKey;
     use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
     use forge_flowd_protocol::{InstallProfile, ManifestDefaults, ManifestStep, TrustedExecutor};
@@ -28,7 +28,7 @@ mod v2 {
     /// Docker needed on the flowd side.
     struct LocalRunner;
 
-    impl StepRunner for LocalRunner {
+    impl AttemptStepRuntime for LocalRunner {
         fn run(
             &self,
             command: &str,
@@ -136,7 +136,7 @@ mod v2 {
         );
         let engine = Arc::new(
             AttemptEngine::new(projects, durable, scratch.join("repos"), scratch.join("runs"))
-                .with_step_runner(Arc::new(LocalRunner) as Arc<dyn StepRunner>)
+                .with_step_runner(Arc::new(LocalRunner) as Arc<dyn AttemptStepRuntime>)
                 .with_install_profile(profile)
                 .with_receipt_key(key),
         );

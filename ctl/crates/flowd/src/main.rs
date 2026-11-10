@@ -259,7 +259,7 @@ fn main() -> ExitCode {
         }
     };
     {
-        use forge_flowd::execution::StepRunner;
+        use forge_flowd::execution::AttemptStepRuntime;
         let capabilities = forge_flowd::execution::ConfinedStepRunner.capabilities();
         eprintln!(
             "flowd: execution profiles {}; runtime enforces pids-limit={} storage-quota={} ({})",
