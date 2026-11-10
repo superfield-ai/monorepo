@@ -10,8 +10,8 @@ repository.workspace = true
 # crates. tests/boundary.rs holds that line. The API-server half (`log_ops`) is behind `api-server`.
 [dependencies]
 # The shared flow engine (owner decision 1 of ctl/docs/technical/control-flow-design.md, melt/docs/decisions.md).
-forge-flow = { path = "../../../crates/flow" }
-forge-flow-model = { path = "../../../crates/flow-model" }
+forge-flow = { version = "0.19.0", path = "../../../crates/flow" }
+forge-flow-model = { version = "0.19.0", path = "../../../crates/flow-model" }
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 melt-inference = { version = "=0.1.0", path = "../melt-inference" }
 serde_json = "1"
