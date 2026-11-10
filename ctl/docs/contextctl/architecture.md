@@ -1363,7 +1363,7 @@ the arrows stay. Nothing below exists yet except the assembler.
 ### 15.1 The library and the `harness` feature
 
 Status: decided 10 November 2026 (owner decision 1 of
-[the control flow design](../technical/control-flow-design.md) applied to this crate; feature
+the control flow design (`control-flow-design.md`) applied to this crate; feature
 `contextctl-library-for-products`). `contextctl` lives in the shared `crates/contextctl` directory, not
 under `ctl/crates`, so a product worker may link its library (`scripts/product-deps.toml`,
 [`melt/docs/decisions.md`](../../../melt/docs/decisions.md)). The crate keeps its name, its API and its

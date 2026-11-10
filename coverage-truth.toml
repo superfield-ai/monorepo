@@ -66,7 +66,7 @@ path = "crates/contextctl"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 0
+tests_executed_in_ci = 272
 executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
 note = "contextctl-library-for-products: contextctl (deterministic context assembly, the store port and the file store) moved here from ctl. `cargo test -p contextctl` runs its tests with default features, and the ci mode also runs `cargo test -p contextctl --no-default-features --lib --test boundary`, which holds the library-only dependency tree and the process scan."
 
