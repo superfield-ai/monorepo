@@ -1,0 +1,141 @@
+{
+  "execution_id": "00000000-0000-4000-8000-000000000002",
+  "preparation_operation_id": "00000000-0000-4000-8000-00000000ffff",
+  "session_id": "session-1",
+  "project_id": "ctl",
+  "status": "failed",
+  "intent_digest": "sha256:81cbe2bad99cdb2cef4f854785cfd25be6730a9cfd21a0bd523b62284717b592",
+  "manifest": {
+    "format": 1,
+    "schema": "flowd.execution-manifest.v1",
+    "project_id": "ctl",
+    "repository": "golden://repo",
+    "source_oid": "a151c078f5ae02ac85789887ac8c4779a819013f",
+    "object_format": "sha1",
+    "workflow": "gate",
+    "gate_eligible": true,
+    "required_step_ids": [
+      "a",
+      "b",
+      "c"
+    ],
+    "steps": [
+      {
+        "id": "a",
+        "command": "pass-a",
+        "timeout_seconds": null
+      },
+      {
+        "id": "b",
+        "command": "fail-b",
+        "timeout_seconds": null
+      },
+      {
+        "id": "c",
+        "command": "pass-c",
+        "timeout_seconds": null
+      }
+    ],
+    "defaults": {
+      "max_runtime_seconds": 600,
+      "lease_seconds": 60,
+      "max_attempt_duration_seconds": 3600
+    },
+    "allowed_parameters": [],
+    "environment": [],
+    "mounts": [],
+    "network_rules": [],
+    "execution_profile": "ci-unprivileged",
+    "runtime_limits": {
+      "cpu_millicores": null,
+      "memory_bytes": null,
+      "disk_bytes": null
+    },
+    "policy_version": "1",
+    "build": null,
+    "candidate": null,
+    "flow_path": ".forgectl/gate.yaml",
+    "flow_digest": "sha256:f12b151bd9955d2063f146f442396df29fa44d85ba199dabcea7791b779ed7a7"
+  },
+  "manifest_digest": "sha256:00b50b53d26274a270750bedef29cf7f9b9ecf51e8cc7e80480103939b6de76d",
+  "workspace": "<RUN_ROOT>/attempts/00000000-0000-4000-8000-000000000002",
+  "slot": 1,
+  "steps": [
+    {
+      "step_id": "a",
+      "command": "pass-a",
+      "status": "succeeded",
+      "exit_code": 0,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": null,
+      "operation_id": null
+    },
+    {
+      "step_id": "b",
+      "command": "fail-b",
+      "status": "failed",
+      "exit_code": 1,
+      "started_at": 1000,
+      "finished_at": 1000,
+      "failed_command": "fail-b",
+      "operation_id": null
+    },
+    {
+      "step_id": "c",
+      "command": "pass-c",
+      "status": "skipped",
+      "exit_code": null,
+      "started_at": null,
+      "finished_at": null,
+      "failed_command": null,
+      "operation_id": null
+    }
+  ],
+  "created_at": 1000,
+  "updated_at": 1000,
+  "started_at": 1000,
+  "finished_at": 1000,
+  "failure_reason": "step b failed (exit 1): command failed: fail-b",
+  "lease_until": 1060,
+  "absolute_deadline": 2800,
+  "active_watchdog_id": null,
+  "output_bytes": 3,
+  "degraded": false,
+  "receipt": null,
+  "profile": "developer",
+  "execution_profile": "ci-unprivileged",
+  "stop_cause": "step_failed",
+  "lifecycle": {
+    "state": "failed"
+  },
+  "lifecycle_history": [
+    {
+      "state": "preparing"
+    },
+    {
+      "state": "ready",
+      "next_step": 0
+    },
+    {
+      "state": "running",
+      "step": 0
+    },
+    {
+      "state": "ready",
+      "next_step": 1
+    },
+    {
+      "state": "running",
+      "step": 1
+    },
+    {
+      "state": "stopping",
+      "cause": "step_failed"
+    },
+    {
+      "state": "failed"
+    }
+  ],
+  "runtime_name": "flowd-pid-<PID>-00000000-0000-4000-8000-000000000002"
+}

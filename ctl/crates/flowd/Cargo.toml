@@ -46,6 +46,8 @@ libc = "0.2"
 forge-flowd-protocol = { path = "../flowd-protocol" }
 # `flow_pin`: the shared flow parser and its gate-step reader, the same code `run-ci` uses.
 forge-flow = { path = "../../../crates/flow" }
+# `gate_lane_ports`: the pure reducer's types and `command_flow`, which chains the gate's steps.
+forge-flow-model = { path = "../../../crates/flow-model" }
 # `context_executor` (`ctx-executor-budgets`): the confined-command adapter for the
 # authority crate's transport-neutral `StepExecutor` boundary.
 flowd-authority = { path = "../flowd-authority" }
@@ -72,8 +74,6 @@ httparse = "1.10"
 [dev-dependencies]
 forge-test-skip = { path = "../test-skip" }
 tempfile = "3"
-# `tests/context_executor_confined.rs` names step conclusions from the pure flow model.
-forge-flow-model = { path = "../../../crates/flow-model" }
 # `tests/protected_install_container.rs` drives the installed daemon over
 # its real TLS endpoint with the production client (`clean-vm-install-test`).
 # No cycle: the client depends on this crate only as a dev-dependency.

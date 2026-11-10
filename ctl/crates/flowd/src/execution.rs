@@ -1892,4 +1892,5 @@ mod tests {
     include!("secret_identity_wiring_tests.rs");
     include!("pinned_policy_wiring_tests.rs");
     include!("flow_pin_tests.rs");
+    include!("gate_lane_ports_tests.rs");
 }
