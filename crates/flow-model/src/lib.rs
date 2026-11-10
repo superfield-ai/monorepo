@@ -26,6 +26,8 @@ pub mod event_log;
 mod event_log_tests;
 pub mod expr;
 pub mod fan_out;
+#[cfg(test)]
+mod fan_out_tests;
 pub mod job_sched;
 #[cfg(test)]
 mod job_sched_tests;

@@ -10,6 +10,10 @@
 //! `forge_flow::run_jobs` with a direct call of the port. The log then holds
 //! no command and no reply for the step, and the first test fails.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_ci::exec::{CiExecResult, RunCost};
 use forge_ci::fan_out_host::{
     run_job_workflow_with, JobWorkflowRequest, StepContext, StepRunPort, EVENT_LOG,
