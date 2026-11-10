@@ -1,16 +1,16 @@
-//! Branch conditions, evaluated by `forge-core`.
+//! Branch conditions, evaluated by `forge-flow-model`.
 //!
 //! This module used to hold a second, near-identical copy of
-//! `forge_core::conditions`, and the duplication is what let a precedence bug
+//! `forge_flow_model::conditions`, and the duplication is what let a precedence bug
 //! survive in both: `==` was tested before the `&&`/`||` split and before the
 //! leading `!` was stripped, so every compound condition — the documented way
 //! to write a branch — read as one equality against the literal rest of the
 //! line. A fix or a test on either copy said nothing about the other, and the
-//! copy the production path calls is the one in `forge-core`.
+//! copy the production path calls is the one in `forge-flow-model`.
 //!
 //! What is left is the re-export, so that `forge_flow::evaluate_condition` and
 //! [`crate::evaluate_condition_on`] keep meaning the same thing they always
-//! did, and the tests below, which replay `forge-core`'s truth table through
+//! did, and the tests below, which replay `forge-flow-model`'s truth table through
 //! this crate's own surfaces. Those two replays go through a `pub use` and a
 //! short `for` loop, so they are one check that the deleted copy is really
 //! gone rather than merely unused — not a second independent reading of the
@@ -21,13 +21,13 @@
 //! surface: [`crate::parse_flow_yaml`] is where a branch the evaluator cannot
 //! read gets refused, while it is still a file somebody is editing.
 
-pub use forge_core::{check_condition, evaluate_condition};
+pub use forge_flow_model::conditions::{check_condition, evaluate_condition};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::FlowBranch;
-    use forge_core::CONDITION_TRUTH_TABLE;
+    use forge_flow_model::conditions::CONDITION_TRUTH_TABLE;
     use serde_json::json;
 
     #[test]
@@ -104,7 +104,7 @@ mod tests {
         assert!(!evaluate_condition("!.ok == true", &json!({"ok": true})));
     }
 
-    /// Whatever `forge-core` answers, this crate answers — the assertion that
+    /// Whatever `forge-flow-model` answers, this crate answers — the assertion that
     /// the deleted copy is really gone rather than merely unused.
     #[test]
     fn the_truth_table_holds_through_this_crates_re_export() {

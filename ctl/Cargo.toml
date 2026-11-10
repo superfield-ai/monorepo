@@ -47,7 +47,7 @@ forge-ci = { path = "crates/ci" }
 forge-sandbox = { path = "crates/sandbox" }
 forge-rustc-cache = { path = "crates/rustc-cache" }
 forge-workflow = { path = "crates/workflow" }
-forge-flow = { path = "crates/flow" }
+forge-flow = { path = "../crates/flow" }
 forge-flowd-protocol = { path = "crates/flowd-protocol" }
 forge-flowd-client = { path = "crates/flowd-client" }
 ctl-compat = { path = "crates/ctl-compat" }

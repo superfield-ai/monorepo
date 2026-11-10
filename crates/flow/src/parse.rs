@@ -86,17 +86,17 @@ pub struct StepYaml {
     container: Option<String>,
     /// `capabilities:` — container capabilities this step requests beyond
     /// the default confined sandbox; see
-    /// `forge_core::capability_names`'s module doc for what a request
+    /// `forge_flow_model::capability_names`'s module doc for what a request
     /// does and does not grant by itself.
     #[serde(default)]
     capabilities: StringOrMany,
     /// `secrets:` — named secrets this step requests be delivered into its
-    /// container; see `forge_core::FlowStep::secrets`'s doc for the
+    /// container; see `crate::types::FlowStep::secrets`'s doc for the
     /// mechanism and why it is refused on a prompt step, no exception.
     #[serde(default)]
     secrets: StringOrMany,
     /// `cache:` — named build/dependency caches this step wants
-    /// restored/saved; see `forge_core::cache`'s module doc for the
+    /// restored/saved; see `forge_flow_model::cache`'s module doc for the
     /// mechanism.
     #[serde(default)]
     cache: Vec<CacheMountYaml>,
@@ -106,7 +106,7 @@ pub struct StepYaml {
     /// the CI result for the feature's current sha. Needs `timeout-minutes:`.
     #[serde(default)]
     wait: Option<String>,
-    /// `max_visits:` — see [`forge_core::FlowStep::max_visits`].
+    /// `max_visits:` — see [`crate::types::FlowStep::max_visits`].
     #[serde(default)]
     max_visits: Option<u32>,
     /// `max_visits_outcome:` — the name recorded when `max_visits` ends the flow.
@@ -114,7 +114,7 @@ pub struct StepYaml {
     max_visits_outcome: Option<String>,
 }
 
-/// One `cache:` entry, exactly [`forge_core::CacheMount`]'s shape on the
+/// One `cache:` entry, exactly [`crate::types::CacheMount`]'s shape on the
 /// wire — a separate YAML-facing type only because `#[serde(deny_unknown_fields)]`
 /// belongs at the parse surface (catching a typo'd key) and not on the type
 /// every other crate constructs and passes around.
@@ -130,9 +130,9 @@ pub struct CacheMountYaml {
     pub ephemeral: bool,
 }
 
-impl From<CacheMountYaml> for forge_core::CacheMount {
+impl From<CacheMountYaml> for crate::types::CacheMount {
     fn from(raw: CacheMountYaml) -> Self {
-        forge_core::CacheMount {
+        crate::types::CacheMount {
             name: raw.name,
             key: raw.key,
             paths: raw.paths,
@@ -332,10 +332,10 @@ pub struct BranchYaml {
 /// defaults to `json`, because its reply is the outcome object the executor
 /// produced — `{success, exit_code, …}` — and reading that as opaque text
 /// would make it unroutable by anything but `default:`.
-fn default_expect(kind: forge_core::StepKind) -> &'static str {
+fn default_expect(kind: crate::types::StepKind) -> &'static str {
     match kind {
-        forge_core::StepKind::Prompt => "text",
-        forge_core::StepKind::Run | forge_core::StepKind::Wait => "json",
+        crate::types::StepKind::Prompt => "text",
+        crate::types::StepKind::Run | crate::types::StepKind::Wait => "json",
     }
 }
 
@@ -406,18 +406,18 @@ impl TryFrom<FlowYaml> for Flow {
                     step_action(&s.id, s.prompt, s.run, s.uses)?
                 };
                 let kind = if s.wait.is_some() {
-                    forge_core::StepKind::Wait
+                    crate::types::StepKind::Wait
                 } else if run.is_empty() {
-                    forge_core::StepKind::Prompt
+                    crate::types::StepKind::Prompt
                 } else {
-                    forge_core::StepKind::Run
+                    crate::types::StepKind::Run
                 };
                 let expect = match s.expect {
                     Some(ref written) => FlowExpect::from_str(written)?,
                     None => FlowExpect::from_str(default_expect(kind))?,
                 };
                 let capabilities = s.capabilities.into_values();
-                if !capabilities.is_empty() && kind != forge_core::StepKind::Run {
+                if !capabilities.is_empty() && kind != crate::types::StepKind::Run {
                     return Err(format!(
                         "Step '{}' declares capabilities: on a prompt step — capabilities \
                          are for the container a run: step is confined in, and a prompt step \
@@ -426,18 +426,18 @@ impl TryFrom<FlowYaml> for Flow {
                     ));
                 }
                 for name in &capabilities {
-                    if !forge_core::capability_names::is_known_capability(name) {
+                    if !forge_flow_model::capability_names::is_known_capability(name) {
                         return Err(format!(
                             "Step '{}' declares capability '{}', which forgectl does not know \
                              (known: {}).",
                             s.id,
                             name,
-                            forge_core::capability_names::known_capability_names()
+                            forge_flow_model::capability_names::known_capability_names()
                         ));
                     }
                 }
                 let secrets = s.secrets.into_values();
-                if !secrets.is_empty() && kind != forge_core::StepKind::Run {
+                if !secrets.is_empty() && kind != crate::types::StepKind::Run {
                     return Err(format!(
                         "Step '{}' declares secrets: on a prompt step — secrets are delivered \
                          into the container a run: step is confined in, and a prompt step has no \
@@ -448,13 +448,13 @@ impl TryFrom<FlowYaml> for Flow {
                     ));
                 }
                 // Secret *names* are not a closed vocabulary the way
-                // capability names are (`forge_core::FlowStep::secrets`'s
+                // capability names are (`crate::types::FlowStep::secrets`'s
                 // doc comment) — flowd's own `secret_grants` match is the
                 // only place an unknown name is ever refused, so there is no
                 // equivalent `is_known_capability`-style check here.
-                let cache: Vec<forge_core::CacheMount> =
+                let cache: Vec<crate::types::CacheMount> =
                     s.cache.into_iter().map(Into::into).collect();
-                if !cache.is_empty() && kind != forge_core::StepKind::Run {
+                if !cache.is_empty() && kind != crate::types::StepKind::Run {
                     return Err(format!(
                         "Step '{}' declares cache: on a prompt step — a cache mount is for the \
                          container a run: step is confined in, and a prompt step has no \
@@ -462,7 +462,7 @@ impl TryFrom<FlowYaml> for Flow {
                         s.id
                     ));
                 }
-                forge_core::cache::validate_mounts(&cache)
+                forge_flow_model::cache::validate_mounts(&cache)
                     .map_err(|why| format!("Step '{}': {}", s.id, why))?;
                 Ok::<FlowStep, String>(FlowStep {
                     id: s.id,
@@ -699,12 +699,12 @@ pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String
     }
 
     // Cycle check for a scheduled flow's `needs:` graph, reusing
-    // `forge_core::dag::has_cycle_via` rather than a second graph walk — the
+    // `forge_flow_model::transitions::has_cycle_via` rather than a second graph walk — the
     // named prior mistake (`docs/technical/statemachine-dsl-unification.md`
     // §8) was exactly two copies of one graph algorithm drifting apart.
     for step in &parsed.steps {
         for need in step.needs.values() {
-            if forge_core::has_cycle_via(&step.id, &need, |id| {
+            if forge_flow_model::transitions::has_cycle_via(&step.id, &need, |id| {
                 parsed
                     .steps
                     .iter()
@@ -860,11 +860,11 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
     let versioned = format_version.is_some();
     for (step, source) in original_steps.into_iter().zip(parsed.steps) {
         let mut step = step;
-        if step.kind() != forge_core::StepKind::Run
+        if step.kind() != crate::types::StepKind::Run
             && (!source.env.is_empty()
                 || source.working_directory.is_some()
                 || source.shell.is_some()
-                || (source.timeout_minutes.is_some() && step.kind() != forge_core::StepKind::Wait)
+                || (source.timeout_minutes.is_some() && step.kind() != crate::types::StepKind::Wait)
                 || source.container.is_some()
                 || !source.capabilities.is_empty()
                 || !source.secrets.is_empty()
@@ -1004,7 +1004,7 @@ fn substitute_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) {
     step.cache = step
         .cache
         .iter()
-        .map(|c| forge_core::CacheMount {
+        .map(|c| crate::types::CacheMount {
             name: replace(&c.name),
             key: replace(&c.key),
             paths: c.paths.iter().map(|p| replace(p)).collect(),

@@ -36,7 +36,7 @@ forge-git = { path = "../git" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # config.yaml/policy.yaml are YAML, parsed the same way the rest of the repo
-# parses YAML (crates/flow/src/parse.rs) — serde_yaml is archived upstream.
+# parses YAML (the shared crates/flow/src/parse.rs) — serde_yaml is archived upstream.
 serde-saphyr = "1"
 # `SO_PEERCRED` (crates/flowd/src/peercred.rs): std's `UnixStream::peer_cred`
 # is unstable (`peer_credentials_unix_socket`, rust-lang/rust#42839), so this
@@ -45,7 +45,7 @@ serde-saphyr = "1"
 libc = "0.2"
 forge-flowd-protocol = { path = "../flowd-protocol" }
 # `flow_pin`: the shared flow parser and its gate-step reader, the same code `run-ci` uses.
-forge-flow = { path = "../flow" }
+forge-flow = { path = "../../../crates/flow" }
 # `context_executor` (`ctx-executor-budgets`): the confined-command adapter for the
 # authority crate's transport-neutral `StepExecutor` boundary.
 flowd-authority = { path = "../flowd-authority" }
@@ -73,7 +73,7 @@ httparse = "1.10"
 forge-test-skip = { path = "../test-skip" }
 tempfile = "3"
 # `tests/context_executor_confined.rs` names step conclusions from the pure flow model.
-forge-flow-model = { path = "../flow-model" }
+forge-flow-model = { path = "../../../crates/flow-model" }
 # `tests/protected_install_container.rs` drives the installed daemon over
 # its real TLS endpoint with the production client (`clean-vm-install-test`).
 # No cycle: the client depends on this crate only as a dev-dependency.

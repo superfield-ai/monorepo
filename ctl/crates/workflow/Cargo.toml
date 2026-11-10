@@ -14,7 +14,7 @@ forge-core = { path = "../core" }
 forge-git = { path = "../git" }
 forge-ci = { path = "../ci" }
 # `gate_flow_steps_at`: the flow file parser flowd shares (`forge_flow::gate`).
-forge-flow = { path = "../flow" }
+forge-flow = { path = "../../../crates/flow" }
 # For `refuse_without_docker`: `run_ci` checks Docker is present and refuses by
 # name before a worktree exists or a log is opened — see `ci-runs-unconfined`.
 forge-sandbox = { path = "../sandbox" }

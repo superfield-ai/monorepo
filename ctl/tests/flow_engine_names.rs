@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const DELETED: [&str; 3] = ["FlowExecutor", "run_scheduled", "run_jobs_sequential"];
 
 const MIN_FILES: usize = 100;
-const STEP_RUNNER_HOME: &str = "crates/flow/src/executor.rs";
+const STEP_RUNNER_HOME: &str = "crates/core/src/flow_run.rs";
 const STEP_EXECUTOR_HOME: &str = "crates/core/src/step.rs";
 
 fn ctl_root() -> PathBuf {

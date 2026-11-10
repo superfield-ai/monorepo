@@ -1,4 +1,9 @@
-use forge_core::{Database, FlowStep as RegisteredFlowStep, HaltReason, Spend};
+//! The `Database`-bound step loop. It left `forge-flow` (design step 10) so that crate needs no
+//! `forge-core`: a loop over a whole `Database` is the ledger's, not the neutral engine's.
+//! `forge_flow::Driver` is the engine now. This loop stays declared once for `StepRunner` and for
+//! `FlowRunError`, which workctl uses as its `RunError`.
+
+use crate::{Database, FlowStep as RegisteredFlowStep, HaltReason, Spend};
 use std::path::Path;
 
 /// The outcome an embedding supplies after executing the current step.  The
@@ -38,7 +43,7 @@ impl FlowRunError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::NotSaved { code, .. } => *code,
-            Self::CouldNotAdvance(_) | Self::Other(_) => forge_core::exit::EXIT_FAILED,
+            Self::CouldNotAdvance(_) | Self::Other(_) => crate::exit::EXIT_FAILED,
         }
     }
 }

@@ -11,7 +11,7 @@ forge-core = { path = "../core" }
 # For the flow surface a `run` step is written on: `ci-exec` is handed a step
 # definition in the same YAML dialect flows use, and `ci_command` desugars into
 # a `Flow` of exactly one step.
-forge-flow = { path = "../flow" }
+forge-flow = { path = "../../../crates/flow" }
 forge-git = { path = "../git" }
 # For `host_store`: the user's compile store path, the same function
 # `forgectl cache enable` uses for host builds (`superfield-shared-compile-cache`).

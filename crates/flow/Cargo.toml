@@ -5,11 +5,8 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-# For the one condition evaluator. This crate used to carry its own copy, which
-# is how the same precedence bug came to exist twice and be fixed in neither —
-# see `src/conditions.rs`.
-forge-core = { path = "../core" }
-# The pure flow model (types, typed expressions, transitions) shared with core.
+# The pure flow model (types, typed expressions, transitions) shared with core. This crate names no
+# forge-core: `tests/boundary.rs` holds the dependency list.
 forge-flow-model = { path = "../flow-model" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

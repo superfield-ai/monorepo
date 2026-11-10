@@ -4,6 +4,8 @@ members = [
     "crates/sharp",
     "crates/nexum",
     "crates/fastenv",
+    "crates/flow",
+    "crates/flow-model",
     # Imported products. Each directory stays a product; see LICENSE.md.
     "anomaly/crates/*",
     "melt/crates/*",
@@ -37,8 +39,6 @@ members = [
     "ctl/crates/core",
     "ctl/crates/ctl-compat",
     "ctl/crates/eval",
-    "ctl/crates/flow",
-    "ctl/crates/flow-model",
     "ctl/crates/flowd",
     "ctl/crates/flowd-authority",
     "ctl/crates/flowd-client",
