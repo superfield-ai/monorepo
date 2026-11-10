@@ -23,7 +23,7 @@ use forge_core::exit::{CommandOutcome, EXIT_FAILED, EXIT_REFUSED};
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::{Database, RegisteredVendor, StepConclusion, StepKind};
 use forge_flow::{
-    parse_flow_yaml_named, Driver, DriverError, Ended, FileLog, LogStore, PortCall, PortReply,
+    parse_flow_yaml_named, Driver, Ended, FileLog, LogStore, PortCall, PortReply,
     PromptPort, RunPort, Start,
 };
 use forge_flow::event_log::{Entry, LogRecord};
@@ -155,6 +155,10 @@ pub fn run_once(db: &Database, args: &OnceArgs) -> CommandOutcome {
                 eprintln!("[{exec_id}] stopped at the step limit of {max}");
                 CommandOutcome::failed()
             }
+            waiting @ Ended::Waiting { .. } => {
+                eprintln!("[{exec_id}] {}", crate::drive::refuse_waiting(&waiting));
+                CommandOutcome::failed()
+            }
             Ended::Done { .. } => {
                 let last = report.state.flow.executed.last();
                 let failed = last.is_some_and(|step| {
@@ -182,10 +186,6 @@ pub fn run_once(db: &Database, args: &OnceArgs) -> CommandOutcome {
                 CommandOutcome::ok()
             }
         },
-        Err(error @ DriverError::Pending { .. }) => {
-            eprintln!("[{exec_id}] {error}");
-            CommandOutcome::failed()
-        }
         Err(error) => {
             eprintln!("[{exec_id}] {error}");
             CommandOutcome::failed()

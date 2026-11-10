@@ -109,7 +109,48 @@ pub enum Event {
     /// A judge outside the engine (the spin check) concluded the execution is
     /// stuck. The execution halts with `JudgedStalled` and issues nothing more.
     Judged { reason: String },
+    /// A port started outside work for the in-flight command under `key` and
+    /// has no answer yet. `handle` is the port's opaque name for that work.
+    /// The step stays in flight and nothing is issued. A reissue after a
+    /// restart carries the handle, and the port adopts the work.
+    StepPending { key: AttemptKey, handle: String },
 }
+
+/// A handle recorded for an in-flight command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingStep {
+    pub key: AttemptKey,
+    pub handle: String,
+}
+
+/// Why [`reduce_checked`] refused an event, by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReduceError {
+    /// `StepPending` named a step that has nothing in flight.
+    PendingNotInFlight { step_id: String },
+    /// `StepPending` named a step that is in flight under another attempt key.
+    PendingKeyMismatch {
+        given: AttemptKey,
+        in_flight: Vec<AttemptKey>,
+    },
+}
+
+impl std::fmt::Display for ReduceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReduceError::PendingNotInFlight { step_id } => {
+                write!(f, "StepPending refused: step {step_id} is not in flight")
+            }
+            ReduceError::PendingKeyMismatch { given, .. } => write!(
+                f,
+                "StepPending refused: step {} is in flight, but not as attempt {}",
+                given.step_id, given.attempt
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReduceError {}
 
 /// What the host is asked to do. Each one that can cost money, or that names
 /// work, carries the attempt key.
@@ -164,6 +205,10 @@ pub struct ExecState {
     pub closed: bool,
     /// Events recorded with no behaviour yet (`ChildFinished`, `Feedback`).
     pub recorded: Vec<Event>,
+    /// Handles of in-flight commands whose port answered pending, sorted by
+    /// key. An entry leaves when its command concludes.
+    #[serde(default)]
+    pub pending: Vec<PendingStep>,
 }
 
 impl Default for ExecState {
@@ -194,7 +239,16 @@ impl ExecState {
             halted: None,
             closed: false,
             recorded: Vec::new(),
+            pending: Vec::new(),
         }
+    }
+
+    /// The handle recorded for the in-flight command under `key`, if any.
+    pub fn handle_of(&self, key: &AttemptKey) -> Option<&str> {
+        self.pending
+            .iter()
+            .find(|p| &p.key == key)
+            .map(|p| p.handle.as_str())
     }
 
     /// The state of an execution that a snapshot (`FlowState`) describes: its
@@ -307,10 +361,49 @@ pub fn reduce(flow: &Flow, mut state: ExecState, event: Event) -> (ExecState, Ve
             state.halted = Some(reason.clone());
             cmds.push(Command::Halt { reason });
         }
+        Event::StepPending { key, handle } if state.in_flight.contains(&key) => {
+            state.pending.retain(|p| p.key != key);
+            let at = state
+                .pending
+                .binary_search_by(|p| p.key.cmp(&key))
+                .unwrap_or_else(|e| e);
+            state.pending.insert(at, PendingStep { key, handle });
+        }
         _ => {}
     }
     close(&mut state, &mut cmds);
     (state, cmds)
+}
+
+/// [`reduce`], except that a `StepPending` it would ignore is refused by name.
+/// [`reduce`] stays total: it changes nothing for such an event. A host that
+/// wants to know why asks here.
+pub fn reduce_checked(
+    flow: &Flow,
+    state: ExecState,
+    event: Event,
+) -> Result<(ExecState, Vec<Command>), ReduceError> {
+    if let Event::StepPending { key, .. } = &event {
+        if !state.in_flight.contains(key) {
+            let in_flight: Vec<AttemptKey> = state
+                .in_flight
+                .iter()
+                .filter(|k| k.step_id == key.step_id)
+                .cloned()
+                .collect();
+            return Err(if in_flight.is_empty() {
+                ReduceError::PendingNotInFlight {
+                    step_id: key.step_id.clone(),
+                }
+            } else {
+                ReduceError::PendingKeyMismatch {
+                    given: key.clone(),
+                    in_flight,
+                }
+            });
+        }
+    }
+    Ok(reduce(flow, state, event))
 }
 
 /// Emit `Done` once, when the flow is over and nothing is still in flight.
@@ -425,6 +518,7 @@ fn conclude(
         return Vec::new();
     };
     state.in_flight.remove(at);
+    state.pending.retain(|p| &p.key != key);
     state.spend = state.spend.plus(spend);
     let Some(step) = step_of(flow, &key.step_id) else {
         return Vec::new();

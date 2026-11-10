@@ -210,20 +210,22 @@ fn a_failed_reply_under_retry_is_issued_again_under_a_distinct_attempt_key() {
 fn pending() -> PortReply {
     PortReply::Pending {
         handle: "h1".to_string(),
-        wake_after: Some(30),
     }
 }
 
 #[test]
-fn a_pending_reply_ends_the_run_with_an_error_naming_the_step_and_logs_no_finish() {
+fn a_pending_reply_ends_the_run_waiting_on_the_step_and_logs_no_finish() {
     let flow = flow(THREE);
     let mut prompt = FakePrompt::scripted("s2", vec![pending()]);
     let mut log = MemLog::default();
-    let error = Driver::new(&flow, &mut prompt, None, &mut log)
+    let report = Driver::new(&flow, &mut prompt, None, &mut log)
         .run(&start())
-        .unwrap_err();
-    assert!(matches!(&error, DriverError::Pending { step, .. } if step == "s2"));
-    assert!(error.to_string().contains("s2"), "{error}");
+        .unwrap();
+    assert!(
+        matches!(&report.ended, Ended::Waiting { pending } if pending.len() == 1 && pending[0].step == "s2" && pending[0].handle == "h1"),
+        "{:?}",
+        report.ended
+    );
     assert_eq!(finished_steps(&log.records), vec!["s1".to_string()]);
 }
 
@@ -234,7 +236,7 @@ fn a_second_driver_skips_a_finished_step_and_reissues_the_in_flight_one_under_it
     let mut log = MemLog::default();
     Driver::new(&flow, &mut prompt, None, &mut log)
         .run(&start())
-        .unwrap_err();
+        .unwrap();
     // The key the log recorded when it issued step two.
     let logged: Vec<&AttemptKey> = log
         .records
@@ -267,7 +269,7 @@ fn defeat_run_a_log_that_replays_nothing_issues_step_one_a_second_time() {
     let mut log = LossyLog::default();
     Driver::new(&flow, &mut prompt, None, &mut log)
         .run(&start())
-        .unwrap_err();
+        .unwrap();
     Driver::new(&flow, &mut prompt, None, &mut log)
         .run(&start())
         .unwrap();

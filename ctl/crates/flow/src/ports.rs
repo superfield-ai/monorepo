@@ -23,6 +23,16 @@
 //!
 //! A port that cannot honour the key must say so in its own documentation. It
 //! must never claim an adoption it cannot prove.
+//!
+//! # Adopting pending work
+//!
+//! A port that answers [`PortReply::Pending`] takes on a duty. The driver
+//! appends `StepPending` after the port returns, so a crash in between leaves
+//! the command in flight with no handle. Then the reissue carries the key and
+//! `handle: None`, and the port must find the work it started under that key.
+//! After the append the reissue carries the key and the handle. In both cases
+//! the port starts no second piece of outside work and spends nothing a second
+//! time. A port that cannot look up work by key must not answer `Pending`.
 
 use forge_flow_model::event_log::LogRecord;
 use forge_flow_model::reduce::{AttemptKey, ExecState};
@@ -36,6 +46,11 @@ pub struct PortCall<'a> {
     /// key the first issue carried.
     pub key: &'a AttemptKey,
     pub step: &'a FlowStep,
+    /// The handle this port gave when it last answered `Pending` for this key.
+    /// `None` on a first issue, and on a reissue of a command whose pending
+    /// answer was never logged. See "Adopting pending work" in the module
+    /// documentation.
+    pub handle: Option<&'a str>,
     /// The prompt with its variables and step outputs bound. Empty for a `run`
     /// or `wait` step.
     pub prompt: &'a str,
@@ -55,13 +70,13 @@ pub enum PortReply {
     Refused { reason: String },
     /// The step ran and failed.
     Failed { reason: String },
-    /// The work started and has no answer yet. `wake_after` is the port's hint
-    /// for when to look again. The driver does not wait: it ends the run with
-    /// an error that names the step (waiting is design step 9).
-    Pending {
-        handle: String,
-        wake_after: Option<u64>,
-    },
+    /// The work started and has no answer yet. `handle` is the port's opaque
+    /// name for that work. The driver logs it, runs whatever else can run, and
+    /// returns [`crate::Ended::Waiting`] to its host. The host chooses when to
+    /// call the driver again, so there is no wake time. The next call issues
+    /// the command again under the same key with the handle, and the port
+    /// answers `Finished`, `Refused`, `Failed`, or `Pending` again.
+    Pending { handle: String },
     /// The step could not be attempted, or its reply cannot be taken. Nothing
     /// is recorded for it, so the execution stays at the step and a later run
     /// issues it again. The run ends with [`crate::DriverError::Aborted`]. A

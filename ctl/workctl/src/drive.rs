@@ -466,7 +466,6 @@ impl PromptPort for AgentPort<'_, '_> {
             self.slot.expect("collect has a slot").borrow_mut().prepared = Some(prepared);
             return PortReply::Pending {
                 handle: "batch".to_string(),
-                wake_after: None,
             };
         }
         let vendor_call = vendor_policy::invoke_step(
@@ -748,6 +747,21 @@ pub fn with_driver<R>(
     Ok(f(&mut driver, &failure))
 }
 
+/// The message of a host that does not wait. No workctl port answers pending
+/// outside the batch's collect phase, which handles its own `Waiting`.
+pub fn refuse_waiting(ended: &Ended) -> String {
+    match ended {
+        Ended::Waiting { pending } => {
+            let names: Vec<String> = pending
+                .iter()
+                .map(|p| format!("{} (handle {})", p.step, p.handle))
+                .collect();
+            format!("steps pending: {}; this host does not wait", names.join(", "))
+        }
+        other => format!("unexpected end: {other:?}"),
+    }
+}
+
 /// Why a driver call returned an error, as a failure the host can report.
 pub fn failure_of(error: DriverError, failure: &RefCell<Option<Failure>>) -> Failure {
     failure
@@ -771,6 +785,9 @@ pub fn drive(db: &mut Database, job: &Job<'_>) -> Driven {
         };
         while ended.is_none() {
             match driver.step() {
+                Ok(Some(waiting @ Ended::Waiting { .. })) => {
+                    return Driven::Failed(Failure::Error(RunError::Other(refuse_waiting(&waiting))))
+                }
                 Ok(over) => {
                     if job.style == Style::Feature {
                         let flow = &driver.state().flow;
