@@ -225,6 +225,7 @@ fn current_tool_step(db: &Database, exec_id: &str) -> Option<forge_core::FlowSte
 /// Execute a `run:` or `wait:` step, advance the execution on its outcome and
 /// save. `Err` carries the outcome the calling loop ends with, after the
 /// failure was printed.
+#[allow(clippy::too_many_arguments)]
 fn advance_tool_step(
     db: &mut Database,
     db_path: &Path,
