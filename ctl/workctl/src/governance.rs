@@ -1162,6 +1162,21 @@ fn run_work_with(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str
     if stop.signalled {
         return stopped_by_sigterm(db, db_path, &execs, &feature.id, stop);
     }
+    // An execution the driver halted (its budget, or the spin check) is a failed
+    // round, and it is kept on the books: its record names the execution and
+    // marks it stalled, so `workctl status` shows the halt and the next dispatch
+    // finds the halted execution rather than starting one with no budget.
+    let halted_exec = started
+        .borrow()
+        .clone()
+        .filter(|id| db.flow_executions.get(id).is_some_and(|e| e.halted.is_some()));
+    if let Some(exec_id) = &halted_exec {
+        if let Ok(Some(mut record)) = execs.get(&feature.id) {
+            record.exec_id = exec_id.clone();
+            record.stalled = true;
+            let _ = execs.record_started(record);
+        }
+    }
     if args.sync && (completed.succeeded() || unanswered.get()) {
         let exec_id = started.borrow().clone().unwrap_or_default();
         let outcome = round_outcome::judge(db, &exec_id, worktree.as_deref(), &feature.branch_name, head_before.as_deref());
@@ -1193,9 +1208,11 @@ fn run_work_with(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str
         release_claim_and_save(db, db_path, &feature.id);
     }
 
-    if let Err(e) = execs.release(&feature.id) {
-        eprintln!("Could not release execution reservation for {}: {e}", feature.id);
-        return CommandOutcome::failed();
+    if halted_exec.is_none() {
+        if let Err(e) = execs.release(&feature.id) {
+            eprintln!("Could not release execution reservation for {}: {e}", feature.id);
+            return CommandOutcome::failed();
+        }
     }
 
     completed

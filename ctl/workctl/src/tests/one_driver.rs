@@ -8,6 +8,8 @@
     // directly, and the budget test, the spin-check test, the spend test and the
     // one-advance-site test below must fail. A second defeat there makes the
     // driver start a recorded execution over, and the in-flight test must fail.
+    mod one_driver {
+        use super::*;
 
     /// A vendor that counts its calls in `witness`, answers `ok` and reports
     /// `tokens` tokens spent per call.
@@ -317,4 +319,5 @@
         assert_eq!(calls_of(&witness), 1);
         let steps: Vec<_> = db.flow_executions[&exec_id].state.executed.iter().map(|e| e.step_id.clone()).collect();
         assert_eq!(steps, ["a", "b"]);
+    }
     }
