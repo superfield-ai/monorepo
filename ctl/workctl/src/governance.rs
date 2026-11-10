@@ -270,7 +270,7 @@ fn run_batch(
             // `run:` and `wait:` steps are executed here, in turn, and never
             // sent to a vendor; the round holds only the model calls.
             while let Some(tool) = current_tool_step(db, &item.exec_id) {
-                if advance_tool_step(db, db_path, &item.exec_id, &tool, item.cwd.as_deref(), &item.feature, args.verbose).is_err() {
+                if advance_tool_step(db, db_path, &item.exec_id, &tool, item.cwd.as_deref(), &item.feature, args.verbose, args.allow_unsandboxed).is_err() {
                     item.finished = true;
                     item.failed = true;
                     failures += 1;
@@ -296,6 +296,7 @@ fn run_batch(
                         cwd: item.cwd.clone(),
                         target: None,
                         context: None,
+                        allow_unconfined: args.allow_unsandboxed,
                     };
                     match flow_engine::resolve_flow_references(db, db_path, &p, &item.exec_id, &cfg)
                     {
@@ -1130,6 +1131,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
                 cwd: worktree.clone(),
                 unanswered_verdict: Some(&unanswered),
                 started_exec: Some(&started),
+                allow_unconfined: args.allow_unsandboxed,
                 ..AutoOptions::new(&args.vendor)
             },
         )

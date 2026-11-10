@@ -662,6 +662,14 @@ resolve → capacity/slot → worktree → log → spawn. After
 via `RunExecutor::run_full_env_with_grants`):
 
 1. Kind support — `RunExecutor::supports` still refuses `prompt` steps.
+   Confinement — a `run` step with no container (no `container:` on the
+   step and no image from the caller) is refused here, by name, before any
+   socket is opened and before any command runs. There is no host-exec
+   fallback. The one exception is the explicit unconfined permit, which only
+   `workctl`'s hidden `--debug-no-sandbox` sets on `work`, `loop`, and
+   `flow auto` (`ctl-refuse-unconfined-run-step`, owner decision 3 of
+   `technical/control-flow-design.md`, 10 November 2026). `forgectl` has no
+   such flag.
 2. Capacity/slot — the caller's node-local slot accounting is unchanged.
 3. Worktree — the caller creates it (git is the caller's), and passes the
    path as `workdir`.

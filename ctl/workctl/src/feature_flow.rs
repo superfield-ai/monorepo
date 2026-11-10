@@ -21,6 +21,7 @@ fn run_flow_auto_with_feature(
         cwd: opts.cwd.clone(),
         target: None,
         context: opts.context.clone(),
+        allow_unconfined: opts.allow_unconfined,
     };
 
     // The flow's own `vendor:` field decides the vendor for this execution's
@@ -70,7 +71,7 @@ fn run_flow_auto_with_feature(
         // A `run:` or `wait:` step is not a model call: `tool_step` executes
         // it once and the flow advances on its outcome object.
         if let Some(tool) = current_tool_step(db, exec_id) {
-            if let Err(outcome) = advance_tool_step(db, db_path, exec_id, &tool, opts.cwd.as_deref(), feature, verbose) {
+            if let Err(outcome) = advance_tool_step(db, db_path, exec_id, &tool, opts.cwd.as_deref(), feature, verbose, opts.allow_unconfined) {
                 return outcome;
             }
             continue;
@@ -232,6 +233,7 @@ fn advance_tool_step(
     cwd: Option<&Path>,
     feature: &Feature,
     verbose: bool,
+    allow_unconfined: bool,
 ) -> Result<(), CommandOutcome> {
     let visit = db.flow_executions.get(exec_id).map(|e| e.state.executed.len() as u32 + 1).unwrap_or(1);
     let ctx = tool_step::ToolCtx {
@@ -242,6 +244,7 @@ fn advance_tool_step(
         verbose,
         poll: tool_step::WAIT_POLL,
         stop: &|| forge_agent::current_runtime_cancel().is_some_and(|c| c.is_requested()),
+        allow_unconfined,
     };
     let reply = tool_step::execute(db, db_path, step, &ctx).map_err(|e| {
         eprintln!("Error: {}", e);

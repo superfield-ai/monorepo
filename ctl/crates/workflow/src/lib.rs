@@ -1042,6 +1042,7 @@ fn run_ci_attempt(
         workflow_hash: &workflow_hash,
         workflow_source: &workflow_source,
         group: &group,
+        allow_unconfined: false,
     };
     // `export-live-ci-run`: the plan says a run is in flight before the
     // command spawns, so a dashboard reading `forgectl export` can show it.

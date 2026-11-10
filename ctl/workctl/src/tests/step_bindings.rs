@@ -58,6 +58,7 @@ steps:
                 timeout: 30,
                 feature: Some(&work_feature()),
                 cwd: Some(work),
+                allow_unconfined: true,
                 ..AutoOptions::new("fake")
             },
         );
@@ -81,7 +82,7 @@ steps:
         let mut db = Database::new();
         register_yaml(&mut db, "bind", &yaml);
         recording_vendor(&mut db, "fake", &witness);
-        let cfg = RunConfig { vendor_id: "fake".into(), max_steps: 10, timeout: 30, cwd: Some(store.dir().to_path_buf()), ..RunConfig::default() };
+        let cfg = RunConfig { vendor_id: "fake".into(), max_steps: 10, timeout: 30, cwd: Some(store.dir().to_path_buf()), allow_unconfined: true, ..RunConfig::default() };
         let exec_id = db.flow_start("bind").unwrap();
         flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &cfg).unwrap();
         assert_eq!(prompts_sent(&witness), vec!["Read <<LOG {{feature.id}} @skill:bind-other tail>>".to_string()]);
@@ -225,6 +226,7 @@ steps:
                 verbose: false,
                 poll: Duration::from_millis(20),
                 stop,
+                allow_unconfined: false,
             };
             let db = Database::load(&self.store.path()).unwrap();
             tool_step::execute(&db, &self.store.path(), step, &ctx).map(|r| serde_json::from_str(&r).unwrap())
@@ -299,12 +301,48 @@ steps:
         assert_eq!(fx.wait(&step, 1, &|| true).unwrap()["result"], "green");
     }
 
+    /// `ctl-refuse-unconfined-run-step`: a run step with no container is
+    /// refused and the refusal is recorded once under the step's key. The
+    /// second visit returns the recorded refusal and does not run the step. Only
+    /// the permit lets a later run past it.
+    #[test]
+    fn a_refused_run_step_is_recorded_once_and_never_run_a_second_time() {
+        let store = TempStore::new("refused-run-step");
+        let db_path = store.path();
+        let db = Database::new();
+        db.save(&db_path).unwrap();
+        let marker = store.dir().join("MARKER");
+        let step = FlowStep { id: "bare".into(), run: vec![format!("touch {}", marker.display())], ..FlowStep::default() };
+        let ctx = |allow: bool| tool_step::ToolCtx {
+            exec_id: "exec-1", visit: 1, cwd: Some(store.dir()), feature: None, verbose: false,
+            poll: Duration::from_millis(5), stop: &|| false, allow_unconfined: allow,
+        };
+        let request = vendor_policy::run_step_request("exec-1", &step, 1);
+
+        let first = tool_step::execute(&db, &db_path, &step, &ctx(false)).unwrap_err();
+        assert!(first.contains("'bare'") && first.contains("container:"), "{first}");
+        assert!(!marker.exists(), "the refused step ran on the host");
+        let recorded = vendor_policy::recover_run_step(&db_path, &request).expect("the refusal was recorded");
+        assert!(recorded.contains("has no container"), "{recorded}");
+
+        // A second visit: the same refusal, from the record. Nothing runs.
+        let second = tool_step::execute(&db, &db_path, &step, &ctx(false)).unwrap_err();
+        assert!(second.contains("'bare'"), "{second}");
+        assert!(!marker.exists(), "the refused step ran on the second visit");
+        assert_eq!(vendor_policy::recover_run_step(&db_path, &request).as_deref(), Some(recorded.as_str()), "recorded once, unchanged");
+
+        // The permit is the one way past a recorded refusal.
+        let reply = tool_step::execute(&db, &db_path, &step, &ctx(true)).unwrap();
+        assert!(marker.exists(), "the permitted step did not run");
+        assert!(reply.contains("\"success\":true"), "{reply}");
+    }
+
     #[test]
     fn a_wait_without_a_feature_is_refused_by_name() {
         let store = TempStore::new("wait-no-feature");
         let db = Database::new();
         let ctx = tool_step::ToolCtx {
-            exec_id: "e", visit: 1, cwd: None, feature: None, verbose: false, poll: Duration::from_millis(5), stop: &|| false,
+            exec_id: "e", visit: 1, cwd: None, feature: None, verbose: false, poll: Duration::from_millis(5), stop: &|| false, allow_unconfined: false,
         };
         let err = tool_step::execute(&db, &store.path(), &wait_step(1), &ctx).unwrap_err();
         assert!(err.contains("wait: ci needs a feature"), "{err}");

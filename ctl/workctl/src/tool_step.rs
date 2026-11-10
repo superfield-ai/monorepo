@@ -34,6 +34,10 @@ pub struct ToolCtx<'a> {
     pub poll: Duration,
     /// Asked between polls: true ends the wait without a result.
     pub stop: &'a dyn Fn() -> bool,
+    /// The unconfined permit: a `run:` step with no container may run on the
+    /// host. False unless the person at the terminal passed the hidden
+    /// `--debug-no-sandbox` to `work`, `loop`, or `flow auto`.
+    pub allow_unconfined: bool,
 }
 
 /// Run a `run:` or `wait:` step and return its reply, the outcome object as JSON.
@@ -52,14 +56,28 @@ fn run_commands(db: &Database, db_path: &Path, step: &FlowStep, ctx: &ToolCtx) -
     // never the commands.
     let request = vendor_policy::run_step_request(ctx.exec_id, step, ctx.visit);
     if let Some(reply) = vendor_policy::recover_run_step(db_path, &request) {
-        println!("outcome (recovered, not re-run): {}", crate::first_line(&reply, 100));
-        return Ok(reply);
+        match unconfined_refusal_in(&reply) {
+            // A refused step stays refused: it is not run on a second visit.
+            // Only the permit lets a later run past a recorded refusal, and
+            // then the step runs and its outcome replaces the refusal.
+            Some(refusal) if !ctx.allow_unconfined => {
+                println!("outcome (recovered, refused, not re-run): {}", crate::first_line(&refusal, 100));
+                return Err(format!("[{}] {}", ctx.exec_id, refusal));
+            }
+            Some(_) => {}
+            None => {
+                println!("outcome (recovered, not re-run): {}", crate::first_line(&reply, 100));
+                return Ok(reply);
+            }
+        }
     }
-    // Where this node's flowd listens: a step declaring no `capabilities:` and
-    // no `container:` never touches flowd at all (the host-exec fallback,
-    // `crates/ci/src/exec.rs`'s module doc).
+    // Where this node's flowd listens. A step with no `container:` never
+    // touches flowd: the executor refuses it before any socket is opened,
+    // unless the permit is set (`crates/ci/src/exec.rs`'s module doc).
     let flowd_socket = db.config().flowd_socket.value.clone();
-    let outcome = RunExecutor.execute(&StepRequest::new(step).in_dir(ctx.cwd).with_flowd_socket(&flowd_socket))?;
+    let outcome = RunExecutor.execute(
+        &StepRequest::new(step).in_dir(ctx.cwd).with_flowd_socket(&flowd_socket).allow_unconfined(ctx.allow_unconfined),
+    )?;
     let reply = serde_json::to_string(&outcome.value)
         .map_err(|e| format!("[{}] step {}: its outcome would not serialise: {}", ctx.exec_id, step.id, e))?;
     if ctx.verbose {
@@ -72,7 +90,22 @@ fn run_commands(db: &Database, db_path: &Path, step: &FlowStep, ctx: &ToolCtx) -
     vendor_policy::record_run_step(db_path, &request, &reply, crate::now_secs()).map_err(|e| {
         format!("[{}] step {} ran, but its outcome could not be recorded for exactly-once recovery: {}", ctx.exec_id, step.id, e)
     })?;
+    // A refusal is a conclusion (R8), recorded above so it is not retried. It
+    // also ends the run with an error, so the flow does not route on it and the
+    // process exits non-zero.
+    if let Some(refusal) = unconfined_refusal_in(&reply) {
+        return Err(format!("[{}] {}", ctx.exec_id, refusal));
+    }
     Ok(reply)
+}
+
+/// The unconfined refusal text inside a recorded `run:` outcome, if that is
+/// what the outcome is.
+fn unconfined_refusal_in(reply: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(reply).ok()?;
+    let stderr = value.get("stderr")?.as_str()?;
+    (value.get("success") == Some(&serde_json::Value::Bool(false)) && forge_ci::exec::is_unconfined_refusal(stderr))
+        .then(|| stderr.to_string())
 }
 
 /// The CI verdict a feature carries for `sha`, if there is one to read.

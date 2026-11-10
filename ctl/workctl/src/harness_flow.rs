@@ -74,6 +74,10 @@ enum FlowCommands {
         context_log: Vec<std::path::PathBuf>,
         #[command(flatten)]
         start: StartArgs,
+        /// Debugging only: let a `run:` step with no `container:` run on the
+        /// host. Hidden from --help. Without it such a step is refused.
+        #[arg(long = "debug-no-sandbox", hide = true)]
+        no_sandbox: bool,
     },
     /// Record a human verdict on whether a flow execution succeeded
     Feedback {

@@ -943,16 +943,11 @@ pub(crate) fn resolve_run_step_for(
     }
 
     let Some(sandbox) = request.sandbox.clone() else {
-        // Not this feature's problem to run: an unconfined step with no
-        // capabilities requested (the "sandbox: null, nothing requested"
-        // case daemon.md §4 says is not refused) never reaches flowd at all
-        // in this feature's own client (`RunExecutor`'s host-exec fallback,
-        // `crates/ci/src/exec.rs`'s module doc) — but another caller could
-        // still send one, and this is what it means for flowd to be asked
-        // to run nothing confined: there is nothing here for flowd to do
-        // that would not either duplicate the caller's own host-exec path
-        // (wrong uid: flowd is not the caller) or silently do nothing while
-        // claiming success. Refused, naming why, rather than guessed at.
+        // flowd runs confined steps only. `RunExecutor` refuses an unconfined
+        // step itself and never sends one (`crates/ci/src/exec.rs`, module
+        // doc), unless the debug permit is set, in which case the step runs in
+        // the caller's own process and never reaches flowd. Another caller
+        // could still send one: it is refused here, naming why.
         return RunStepResponse::Refused {
             reason: "sandbox is null: flowd only runs confined steps; an unconfined step is \
                      the caller's own host-exec path, not a request flowd answers"
