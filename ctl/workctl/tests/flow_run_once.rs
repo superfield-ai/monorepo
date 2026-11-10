@@ -82,7 +82,11 @@ esac
             "--output",
             "text",
         ]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         fx
     }
 
@@ -129,6 +133,24 @@ esac
     }
 }
 
+/// Every file under `path` with its bytes, in path order. The plan store is a
+/// folder of files.
+fn snapshot(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        if next.is_dir() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+        } else {
+            found.push((next.clone(), std::fs::read(&next).unwrap()));
+        }
+    }
+    found.sort();
+    found
+}
+
 fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -147,7 +169,9 @@ fn a_two_step_flow_runs_once_per_step_and_logs_one_finished_event_per_step() {
     let flow = fx.file("two.yaml", TWO_STEPS);
     let log = fx.root.join("events.jsonl");
     // The setup above wrote the store. From here its bytes must not move.
-    let store_before = std::fs::read(&fx.db).unwrap();
+    let store_before = snapshot(&fx.db);
+    assert!(!store_before.is_empty());
+    fx.file("go", "");
 
     let out = fx.run_once(&flow, &log);
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
@@ -155,7 +179,7 @@ fn a_two_step_flow_runs_once_per_step_and_logs_one_finished_event_per_step() {
     assert_eq!(fx.count("two"), 1);
     assert_eq!(finished_events(&log), 2);
 
-    assert_eq!(std::fs::read(&fx.db).unwrap(), store_before, "the plan store changed");
+    assert_eq!(snapshot(&fx.db), store_before, "the plan store changed");
     let listed = fx.workctl(&["flow", "list"]);
     assert!(
         !String::from_utf8_lossy(&listed.stdout).contains("twostep"),
@@ -171,7 +195,10 @@ fn a_two_step_flow_runs_once_per_step_and_logs_one_finished_event_per_step() {
 #[test]
 fn a_vendor_that_exits_non_zero_makes_the_command_exit_1() {
     let fx = Fixture::new("fail");
-    let flow = fx.file("fail.yaml", "name: f\nsteps:\n  - id: only\n    prompt: \"please fail\"\n");
+    let flow = fx.file(
+        "fail.yaml",
+        "name: f\nsteps:\n  - id: only\n    prompt: \"please fail\"\n",
+    );
     let out = fx.run_once(&flow, &fx.root.join("events.jsonl"));
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
     assert_eq!(fx.count("fail"), 1);
@@ -198,7 +225,12 @@ fn kill_then_run_again(fx: &Fixture, same_log: bool) -> Output {
     let flow = fx.file("two.yaml", TWO_STEPS);
     let log = fx.root.join("events.jsonl");
     let mut child = fx
-        .command(&fx.run_args(&flow, &log).iter().map(String::as_str).collect::<Vec<_>>())
+        .command(
+            &fx.run_args(&flow, &log)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -213,11 +245,18 @@ fn kill_then_run_again(fx: &Fixture, same_log: bool) -> Output {
     child.wait().unwrap();
     // The vendor script outlives its parent. Stop it by the pid it wrote.
     let pid = std::fs::read_to_string(fx.root.join("pid")).unwrap();
-    let status = Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+    let status = Command::new("kill")
+        .args(["-9", pid.trim()])
+        .status()
+        .unwrap();
     assert!(status.success());
     std::fs::write(fx.root.join("go"), "").unwrap();
 
-    let second = if same_log { log } else { fx.root.join("fresh.jsonl") };
+    let second = if same_log {
+        log
+    } else {
+        fx.root.join("fresh.jsonl")
+    };
     fx.run_once(&flow, &second)
 }
 
@@ -243,10 +282,14 @@ fn an_edited_flow_file_over_the_same_log_is_refused_with_exit_6_and_runs_no_step
     let fx = Fixture::new("edited");
     let flow = fx.file("two.yaml", TWO_STEPS);
     let log = fx.root.join("events.jsonl");
+    fx.file("go", "");
     assert_eq!(fx.run_once(&flow, &log).status.code(), Some(0));
     let log_before = std::fs::read(&log).unwrap();
 
-    fx.file("two.yaml", &TWO_STEPS.replace("step two", "step two, edited"));
+    fx.file(
+        "two.yaml",
+        &TWO_STEPS.replace("step two", "step two, edited"),
+    );
     let out = fx.run_once(&flow, &log);
     assert_eq!(out.status.code(), Some(6), "{}", stderr_of(&out));
     assert_eq!((fx.count("one"), fx.count("two")), (1, 1));

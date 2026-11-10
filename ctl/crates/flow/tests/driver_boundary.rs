@@ -19,7 +19,11 @@ fn the_driver_ports_and_file_log_name_no_forge_core_path() {
     for file in ["driver.rs", "ports.rs", "file_log.rs"] {
         let text = std::fs::read_to_string(src.join(file)).unwrap();
         let found = forge_core_violations(&text);
-        assert!(found.is_empty(), "{file} names forge_core:\n{}", found.join("\n"));
+        assert!(
+            found.is_empty(),
+            "{file} names forge_core:\n{}",
+            found.join("\n")
+        );
     }
 }
 

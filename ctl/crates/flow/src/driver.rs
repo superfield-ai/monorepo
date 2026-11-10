@@ -111,7 +111,12 @@ impl<'a> Driver<'a> {
     /// Drive the flow until it ends. Safe to call again over the same log.
     pub fn run(&mut self, start: &Start) -> Result<RunReport, DriverError> {
         if self.run.is_none() {
-            if let Some(step) = self.flow.steps.iter().find(|s| s.kind() != StepKind::Prompt) {
+            if let Some(step) = self
+                .flow
+                .steps
+                .iter()
+                .find(|s| s.kind() != StepKind::Prompt)
+            {
                 return Ok(RunReport {
                     state: ExecState::new(),
                     ended: Ended::Refused {
@@ -149,12 +154,12 @@ impl<'a> Driver<'a> {
             };
             let reply = self.perform(&state, &key);
             let (verdict, text, spend, node) = match reply {
-                PortReply::Finished { reply, spend, node } => (Verdict::Finished, reply, spend, node),
+                PortReply::Finished { reply, spend, node } => {
+                    (Verdict::Finished, reply, spend, node)
+                }
                 PortReply::Failed { reason } => (Verdict::Failed, reason, Spend::default(), None),
                 PortReply::Refused { reason } => (Verdict::Refused, reason, Spend::default(), None),
-                PortReply::Pending {
-                    handle, wake_after
-                } => {
+                PortReply::Pending { handle, wake_after } => {
                     return Err(DriverError::Pending {
                         step: key.step_id,
                         handle,
@@ -202,7 +207,10 @@ impl<'a> Driver<'a> {
                     Ok(prompt) => prompt,
                     Err(why) => {
                         return PortReply::Refused {
-                            reason: format!("step {}: its prompt could not be built: {why}", step.id),
+                            reason: format!(
+                                "step {}: its prompt could not be built: {why}",
+                                step.id
+                            ),
                         }
                     }
                 };

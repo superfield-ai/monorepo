@@ -293,7 +293,8 @@ fn a_host_with_no_run_port_refuses_a_run_step_by_name_and_calls_no_port() {
 #[test]
 fn a_run_step_goes_to_the_run_port() {
     let flow = flow(WITH_RUN);
-    let (mut prompt, mut run, mut log) = (FakePrompt::default(), FakeRun::default(), MemLog::default());
+    let (mut prompt, mut run, mut log) =
+        (FakePrompt::default(), FakeRun::default(), MemLog::default());
     let report = Driver::new(&flow, &mut prompt, Some(&mut run), &mut log)
         .run(&start())
         .unwrap();
@@ -379,7 +380,10 @@ fn the_file_log_replays_what_was_appended_in_order_after_reopening_and_ignores_a
 
     // A crash mid-line leaves a torn last line.
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     file.write_all(b"{\"event\":\"step_fin").unwrap();
     drop(file);
     let mut torn = FileLog::new(&path);

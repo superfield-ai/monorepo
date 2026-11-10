@@ -7,9 +7,9 @@ pub mod file_log;
 pub mod gate;
 pub mod jobs;
 pub mod parse;
-pub mod ports;
 #[cfg(test)]
 mod parse_binding_tests;
+pub mod ports;
 pub mod scheduler;
 pub mod types;
 
@@ -18,14 +18,13 @@ pub mod types;
 // own `crate::expr` / `crate::versioned` paths resolving.
 pub use forge_flow_model::expr;
 pub use forge_flow_model::json_reply;
-pub use forge_flow_model::{event_log, reduce, spend};
 pub(crate) use forge_flow_model::versioned;
+pub use forge_flow_model::{event_log, reduce, spend};
 
-pub use driver::{Driver, DriverError, Ended, RunReport, Start};
-pub use file_log::FileLog;
-pub use ports::{LogStore, PortCall, PortReply, PromptPort, RunPort};
 pub use conditions::{check_condition, evaluate_condition};
+pub use driver::{Driver, DriverError, Ended, RunReport, Start};
 pub use executor::{run_to_completion, FlowRunError, StepContext, StepReply, StepRunner};
+pub use file_log::FileLog;
 pub use forge_flow_model::job_sched::{
     Admission, ArtifactBinding, JobConclusion, JobReport, JobRunState, JobScheduler, JobState,
     WorkflowResult,
@@ -35,6 +34,7 @@ pub use forge_flow_model::jobs::{
 };
 pub use jobs::{is_job_workflow, parse_job_workflow};
 pub use parse::{action_shim, parse_flow_yaml, parse_flow_yaml_named, SUPPORTED_FORMAT_VERSIONS};
+pub use ports::{LogStore, PortCall, PortReply, PromptPort, RunPort};
 pub use scheduler::{labels_satisfied, unsatisfiable_steps};
 pub use types::{
     Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger, FlowVariable, RegisteredFlow,
