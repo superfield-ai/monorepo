@@ -1,0 +1,78 @@
+# Flow: the product worker host
+
+Status: built by `melt-flow-product-worker-host`, 10 November 2026. This is design step 12 of `ctl/docs/technical/control-flow-design.md`, the fourth use case, "a product flow on a task queue". The decision is the entry of 10 November 2026 in `docs/decisions.md`.
+
+Code: `crates/melt-flow/src/host.rs`, `prompt_port.rs`, `log_store.rs`, and `log_ops.rs` (feature `api-server`). Tests: `crates/melt-flow/tests/host_flow.rs`, `tests/boundary.rs`, and the compile-fail doctests in `src/lib.rs`.
+
+Evidence is advisory: a developer host with the rootless Postgres of `melt-runtime::testpg`, a real API server over mutual-TLS QUIC, the real `melt-inference` client, and the model-service double. No protected profile has run it, and no real model account has been called.
+
+## What it is
+
+A product registers a `melt_flow::host::FlowHandler` for a job type. One queue task runs one execution of one flow. The engine is shared with ctl: `forge-flow-model` holds the events and `reduce`, and `forge-flow` holds the driver. `melt-flow` holds no transition logic. It supplies the driver's three ports and decides when to call it.
+
+| Port | Melt's implementation | Where it runs |
+|---|---|---|
+| `PromptPort` | `prompt_port::InferencePromptPort`, over `melt_inference::InferenceClient` | the worker |
+| `LogStore` | `log_store::AppOpLogStore`, over the app ops `flow.log.append` and `flow.log.replay` | the worker, reaching the API server |
+| `RunPort` | none | a flow with a `run` or `wait` step is refused |
+
+A worker has no database credentials. The ops run in the API server (`log_ops::register`), which owns the `flow_events` table. The default dependency tree of `melt-flow` links no database crate, no tonic and no prost, both flow crates, and no crate under `ctl/`. `tests/boundary.rs` holds that.
+
+## One task, one execution
+
+The task is the execution. Its id is the execution id. The queue API reads the id from the live claim it proves for every app op, never from the request body. A worker that lost its claim gets `409 invalid_token` and stores nothing.
+
+1. The handler asks the product's `FlowSource` for the approved flow. A flow with a `run` or `wait` step is refused as `Outcome::Terminal` that names the step and its kind. This runs before the log is read and before any model call.
+2. The driver replays the log. A finished step is not issued again. A step issued with no reply is issued again under its original attempt key.
+3. The driver performs the command in flight, appends the event through `flow.log.append`, and reduces. Every event is durable before the next command is issued.
+4. The run ends in one of these ways.
+
+| Driver ended | Task outcome |
+|---|---|
+| `Done` | `Outcome::Done` |
+| `Refused` (the model declined, or a step was refused) | `Outcome::Terminal`, not retried |
+| `Halted` (budget spent, or judged stalled) | `Outcome::Terminal` |
+| `Waiting` (a batch is pending) | `Outcome::Parked`, woken after the product's `wake_after` |
+| a port aborted, the log could not be reached, the step limit | `Outcome::Retry` |
+| the log was begun by another flow | `Outcome::Terminal` |
+
+A park does not use up the task's failure budget (`scheduler.md`, "Parked tasks"). The queue row stores no handle. The event log is the authority on what the task waits for.
+
+## Model calls
+
+The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call` or `StepRequest::Batch` with the `InferenceRequest`. A flow file carries no model detail.
+
+* A call answers `Finished`, `Refused`, or `Failed` in the task. A completion with `StopReason::Refused` is `Refused`: a conclusion, never retried. Spend is the usage tokens and the settled cost, and the driver's budget check reads it.
+* A batch is a one-item batch. The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
+* On the wake the driver reissues the step under its original attempt key with the logged handle. The port adopts the batch (`adopt_batch`), polls it, and answers `Pending` again with the same handle if it has not ended. When it has ended the port fetches the results and answers `Finished`, `Refused`, or `Failed`. It never submits a second batch for a step whose handle is on the log. A process keeps the handle it already holds, so a wake in the same process takes no new reservation.
+* A request error that a retry cannot fix fails the step. A cap refusal, rate limit, 5xx, timeout, or transport failure aborts the step: nothing is recorded and the task retries.
+
+## What the attempt key does not cover
+
+* A single call has no idempotency key at the provider. A crash between the reply and the log append pays for the call again (design open question 1, out of scope).
+* A crash between a batch submission and the `StepPending` append leaves a reissue with no handle, and the port submits again. The window is one append.
+* The spend ledger of `melt-inference` is in memory. A restart loses it, and adoption re-registers a batch's reservation.
+
+## The log
+
+`log_ops::apply` creates `flow_events (tenant, execution_id, seq, flow_digest, record, recorded_at)` with primary key `(tenant, execution_id, seq)` and grants the app role select and insert. It is an idempotent administrator step, run with the product's schema, never at startup.
+
+`flow.log.append` takes `flow_digest` and `records` (one `encode_line` string each), in one transaction under an advisory lock on the execution.
+
+| Case | Answer |
+|---|---|
+| a `seq` already stored with the same event | `200`, nothing stored |
+| a `seq` already stored with another event | `409 seq_conflict` |
+| a `seq` past the next one | `409 seq_gap` |
+| a digest other than the execution's | `409 flow_digest_mismatch` |
+| no live claim | `409 invalid_token`, before the op runs |
+
+`flow.log.replay` answers the digest and every record in order. The worker refuses a replay whose digest is not its flow's, so a flow edited while the task is parked is never folded over another flow's log.
+
+## What stays with the product
+
+Flow versions, drafts, and approval of a version. The `FlowSource` returns only an approved flow. Idempotency for a single call. A durable spend ledger. Any shell, container step, or flowd client: a product worker links none.
+
+## Removed
+
+The graph runner that `melt-flow` held before this step is gone: `GraphIntent`, the runner, the file journal, `HumanApproval`, and the flowd wire client, runtime adapter, lease broker, fixtures, and generated messages. It was a second graph engine (finding F9 of the control flow design).

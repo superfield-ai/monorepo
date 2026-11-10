@@ -4,12 +4,27 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-10: melt-flow becomes the product worker host, and the flowd carrier entry of 2026-10-30 is superseded
+
+Status: engineering choice inside the owner decisions of 10 November 2026 (owner decisions 1 and 4 of `ctl/docs/technical/control-flow-design.md`), for feature `melt-flow-product-worker-host`. It supersedes the 2026-10-30 entry "melt-flow buys tonic and prost for the flowd carrier, and sends a pin, never a scope".
+Choice: `melt-flow` no longer holds a graph engine. `GraphIntent`, the runner, the file journal, `HumanApproval`, and the `flowd`, `runtime`, `lease_broker`, `fixture`, and `pb` modules are removed, with `proto/flowd.proto`, their four test files, and `examples/agent-graph`. The adapters of the removed runner's ports go with it: the product host has no run port and no flowd. `melt-flow` now implements the shared driver's three ports over Melt's queue and inference client. The worker side (`host`, `prompt_port`, `log_store`) links `forge-flow`, `forge-flow-model`, `melt-worker` and `melt-inference`, and no database. The API server side (`log_ops`, feature `api-server`) serves `flow.log.append` and `flow.log.replay` over a `flow_events` table.
+Engineering choices:
+- The task is the execution. The execution id is the proven task id, taken by the queue API from the live claim, never from the request body. A claim is therefore the only authority to append, and an old claim stores nothing.
+- A batch handle is the `BatchRecord` as JSON. The driver logs it as `StepPending`, and a reissue carries it, so `adopt_batch` needs no second store. A process keeps the handles it already holds, so a wake in the same process does not take a new reservation each time it looks.
+- Each step that asks for a batch submits a one-item batch. The host's request builder chooses single call or batch per step. A flow file stays free of model details.
+- The log is bound to the flow's digest (SHA-256 of its JSON). A flow edited while an execution is parked is refused as terminal. It is never folded over a log another flow wrote.
+- A port error that a retry cannot fix fails the step. One a retry may fix (cap, rate limit, 5xx, transport) aborts: nothing is recorded and the task retries under the queue's failure budget. A park does not use that budget.
+- `flow_events` is created by `log_ops::apply`, an idempotent administrator step in the product's schema run, never at startup (the database migration policy in `docs/engineering-strategy.md`).
+- `platform/examples/customer_work_review.rs` named `GraphIntent` for a cancellation id and a workload scope check. It keeps the cancellation id as its own input and drops the graph. It is compile-only and never ran.
+Alternatives: keeping the runner beside the host (refused: it is the second engine of finding F9); a file or SQLite journal in the worker (refused: Postgres is Melt's only store and a worker holds no database credentials); a new queue table for the log (refused: the queue API's app ops already prove the claim).
+Consequence: behaviour removed on purpose: acyclic `Workload` graphs, the approval pin, lease-scoped credentials per node, and the flowd gRPC client no longer exist in Melt. Flow versions and approval of a version stay with the product. A single model call is not idempotent across a crash (design open question 1).
+
 ## 2026-11-10: Melt may link the flow crates `forge-flow-model` and `forge-flow` from the shared `crates/` directory
 
 Status: owner decision, 10 November 2026 (owner decision 1 of `ctl/docs/technical/control-flow-design.md`), for feature `flow-crates-move-to-shared-crates`. It changes direction for the 2026-10-30 melt-flow carrier entry: that entry bars an application binary from linking a ctl implementation crate, and the flow crates are no longer ctl crates.
 Choice: `forge-flow-model` and `forge-flow` live in the repository's `crates/` directory (`crates/flow-model` and `crates/flow`), beside `fastenv`. `scripts/product-deps.toml` lists product `flow` in Melt's allow row. A Melt crate may link them. The crates depend on no ctl crate, spawn no process and touch no persistence (`tests/boundary.rs` in each). A product worker can then run a flow file through the same driver ctl uses.
 Alternatives: two implementations of one format held together by shared test vectors (not chosen: it is what exists today, and it is the root of the design's finding F9); keeping the crates in ctl and linking them from Melt (refused: it breaks the harness rule and the 2026-10-30 entry).
-Consequence: no Melt crate links them yet. `melt-flow-product-worker-host` adds the first link and changes `melt-flow`'s `crate_links_no_ctl_implementation_crate` test. The harness binaries (`forgectl`, `workctl`, `flowd`) stay out of every product.
+Consequence: `melt-flow` is the first Melt crate to link them (feature `melt-flow-product-worker-host`, entry above), and its `tests/boundary.rs` replaces the `crate_links_no_ctl_implementation_crate` test. The harness binaries (`forgectl`, `workctl`, `flowd`) stay out of every product.
 
 ## 2026-11-05: the real run's inputs are produced on the host, and the run passes every step
 
@@ -837,6 +852,8 @@ Alternatives: a chrono-tz style timezone database (a new dependency for a case n
 Reason: one path to a worker keeps the claim, drain and epoch contracts unchanged. The legacy launcher default and the controller's refusal of `TriggerConfig::Event` are unchanged. Evidence is advisory. See `docs/design/scheduler.md`, "Event sources", for what is not built.
 
 ## 2026-10-30: melt-flow buys tonic and prost for the flowd carrier, and sends a pin, never a scope
+
+Superseded on 10 November 2026 by the entry "melt-flow becomes the product worker host" above: the carrier, `tonic`, and `prost` are removed from `melt-flow`.
 
 Choice: `melt-flow` speaks flowd's execution-attempt protocol (`BeginExecution`, per-step `SubmitRun`, `CancelExecution`, `GetExecution`) over gRPC with `tonic` 0.12 (transport, codegen, prost, tls) and `prost` 0.13, plus `tokio`. Messages and the client and server stubs are generated from `crates/melt-flow/proto/flowd.proto` by `tonic-build` outside the build and committed in `src/pb/flowd.v2.rs`, the way `anomaly` handles OTLP. There is no build script and no `protoc` at build time. The proto is an excerpt of ctl's `flowd.proto`: the message and enum definitions are copied verbatim with the same field numbers, and only the five calls melt-flow makes are kept. A test pins its hash. No ctl crate is linked, and a test reads the `Cargo.toml` dependency names. Regenerate by running `tonic-build` 0.12 with `build_client` and `build_server` on the excerpt, then update the pin.
 Alternatives: write HTTP/2 framing and protobuf by hand (rejected, step 5: correctness is the whole risk); link ctl's `forge-flowd-proto-grpc` (rejected: no application binary links a ctl implementation crate); HTTP and JSON (rejected by `ctl/docs/flowd-transports.md` 4.6, which chose gRPC).
