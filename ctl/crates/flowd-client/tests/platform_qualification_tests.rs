@@ -36,7 +36,7 @@ struct LocalRunner {
     calls: Mutex<usize>,
 }
 
-impl forge_flowd::execution::StepRunner for LocalRunner {
+impl forge_flowd::execution::AttemptStepRuntime for LocalRunner {
     fn run(
         &self,
         command: &str,
@@ -184,7 +184,7 @@ async fn start_test_server(
             scratch.join("repos"),
             scratch.join("runs"),
         )
-        .with_step_runner(runner as Arc<dyn forge_flowd::execution::StepRunner>),
+        .with_step_runner(runner as Arc<dyn forge_flowd::execution::AttemptStepRuntime>),
     );
 
     let svc = FlowdService::new(installation).with_execution_backend(engine);

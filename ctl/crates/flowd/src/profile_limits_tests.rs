@@ -12,7 +12,7 @@ use crate::profile_limits::{
 /// A runner whose runtime cannot enforce any hard limit.
 struct NoHardLimitsRunner(Arc<ScriptStepRunner>);
 
-impl StepRunner for NoHardLimitsRunner {
+impl AttemptStepRuntime for NoHardLimitsRunner {
     fn run(
         &self,
         command: &str,
@@ -190,7 +190,7 @@ fn a_runtime_that_cannot_enforce_a_hard_limit_refuses_the_profile_not_the_limit(
     let (projects, oid) = one_project(&root, "ci-small");
     let mut h = harness(projects, root.join("repos"), root.join("runs"));
     let weak_runtime = Arc::new(NoHardLimitsRunner(Arc::clone(&h.runner)));
-    h.engine = h.engine.with_step_runner(weak_runtime as Arc<dyn StepRunner>);
+    h.engine = h.engine.with_step_runner(weak_runtime as Arc<dyn AttemptStepRuntime>);
 
     let err = h
         .engine
@@ -399,7 +399,7 @@ fn a_runtime_reported_exhaustion_is_an_output_failure_even_when_retained_bytes_f
     let (projects, oid) = one_project(&root, "ci-small");
     let mut h = harness(projects, root.join("repos"), root.join("runs"));
     struct FlagRunner;
-    impl StepRunner for FlagRunner {
+    impl AttemptStepRuntime for FlagRunner {
         fn run(
             &self,
             _: &str,

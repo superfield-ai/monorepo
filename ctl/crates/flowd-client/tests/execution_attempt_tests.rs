@@ -9,7 +9,7 @@ forge_core::scratch_home_ctor!();
 // a local-process runner (no Docker required on the host, so nothing here
 // skips).
 
-use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
+use forge_flowd::execution::{AttemptEngine, AttemptStepRuntime, StepRun};
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient,
 };
@@ -57,7 +57,7 @@ struct LocalRunner {
     calls: Mutex<usize>,
 }
 
-impl StepRunner for LocalRunner {
+impl AttemptStepRuntime for LocalRunner {
     fn run(
         &self,
         command: &str,
@@ -268,7 +268,7 @@ async fn begin_submit_get_cancel_roundtrip_over_the_wire() {
     let runner = Arc::new(LocalRunner::default());
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-            .with_step_runner(runner as Arc<dyn StepRunner>),
+            .with_step_runner(runner as Arc<dyn AttemptStepRuntime>),
     );
     let harness = start_server(
         Arc::clone(&engine),
@@ -429,7 +429,7 @@ async fn second_begin_for_the_same_project_is_resource_exhausted() {
     );
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
-            .with_step_runner(Arc::new(LocalRunner::default()) as Arc<dyn StepRunner>),
+            .with_step_runner(Arc::new(LocalRunner::default()) as Arc<dyn AttemptStepRuntime>),
     );
     let harness = start_server(
         engine,

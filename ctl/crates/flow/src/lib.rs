@@ -17,9 +17,7 @@ pub use forge_flow_model::json_reply;
 pub(crate) use forge_flow_model::versioned;
 
 pub use conditions::{check_condition, evaluate_condition};
-pub use executor::{
-    run_to_completion, FlowExecutor, FlowRunError, StepContext, StepReply, StepRunner,
-};
+pub use executor::{run_to_completion, FlowRunError, StepContext, StepReply, StepRunner};
 pub use forge_flow_model::job_sched::{
     Admission, ArtifactBinding, JobConclusion, JobReport, JobRunState, JobScheduler, JobState,
     WorkflowResult,
@@ -27,13 +25,12 @@ pub use forge_flow_model::job_sched::{
 pub use forge_flow_model::jobs::{
     expand_matrix, ArtifactInput, ExpandedJob, JobGraph, JobSpec, JobWorkflow, MATRIX_CAP,
 };
-pub use jobs::{is_job_workflow, parse_job_workflow, run_jobs_sequential, JobRunner};
+pub use jobs::{is_job_workflow, parse_job_workflow};
 pub use parse::{action_shim, parse_flow_yaml, parse_flow_yaml_named, SUPPORTED_FORMAT_VERSIONS};
-pub use scheduler::{labels_satisfied, run_scheduled, unsatisfiable_steps, Scheduler};
+pub use scheduler::{labels_satisfied, unsatisfiable_steps};
 pub use types::{
-    Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowMode, FlowState, FlowStep, FlowTrigger,
-    FlowVariable, RegisteredFlow, StepConclusion, StepKind, StepOutcome, StepStatus,
-    WorktreeAccess,
+    Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger, FlowVariable, RegisteredFlow,
+    StepConclusion, StepKind, StepOutcome, StepStatus, WorktreeAccess,
 };
 
 use serde_json::Value;

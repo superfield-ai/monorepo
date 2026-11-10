@@ -51,7 +51,7 @@ struct PeekRunner {
     seen: Mutex<Vec<(u32, String, PathBuf)>>,
 }
 
-impl StepRunner for PeekRunner {
+impl AttemptStepRuntime for PeekRunner {
     fn run(
         &self,
         command: &str,
@@ -84,7 +84,7 @@ fn file_delivery_is_read_only_ephemeral_and_removed_after_confirmed_termination(
     h.engine = h
         .engine
         .with_execution_profiles(profiles)
-        .with_step_runner(Arc::clone(&peek) as Arc<dyn StepRunner>);
+        .with_step_runner(Arc::clone(&peek) as Arc<dyn AttemptStepRuntime>);
     let exec = started(&h, &oid);
     // The step fails and the runtime cannot be confirmed gone.
     h.runner.fail("echo ok");

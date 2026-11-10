@@ -146,8 +146,8 @@ impl Bench {
         }
     }
 
-    fn runner(&self) -> StepRunner<'_> {
-        let mut r = StepRunner::new(&self.rt, &self.store, &self.policy);
+    fn runner(&self) -> ContextStepRunner<'_> {
+        let mut r = ContextStepRunner::new(&self.rt, &self.store, &self.policy);
         r.grace = Duration::from_millis(200);
         r
     }
@@ -228,7 +228,7 @@ impl Fake {
     }
 }
 
-impl StepExecutor for Fake {
+impl ContextStepExecutor for Fake {
     fn capability(&self) -> &str {
         self.capability
     }

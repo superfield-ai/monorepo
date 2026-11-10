@@ -121,7 +121,7 @@ fn definition() -> OperationDefinition {
 
 struct Echo(&'static [u8]);
 
-impl StepExecutor for Echo {
+impl ContextStepExecutor for Echo {
     fn capability(&self) -> &str {
         CAPABILITY
     }
@@ -188,7 +188,7 @@ impl Bench {
             .runtime
             .lease(adm.operation_id, "exec", 600, NOW)
             .unwrap();
-        let run = StepRunner::new(&self.runtime, &self.candidates, &self.policy)
+        let run = ContextStepRunner::new(&self.runtime, &self.candidates, &self.policy)
             .run_step(
                 adm.operation_id,
                 &lease,

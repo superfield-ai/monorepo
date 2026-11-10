@@ -18,8 +18,8 @@
 //! above is the evidence that the command could read only the envelope.
 
 use flowd_authority::context_ops::executor::{
-    redact, BudgetExceeded, BudgetKind, CancelToken, ExecFailure, InputTrust, Meter, StepExecutor,
-    StepRequest,
+    redact, BudgetExceeded, BudgetKind, CancelToken, ContextStepExecutor, ExecFailure, InputTrust,
+    Meter, StepRequest,
 };
 use forge_core::SandboxConfig;
 use forge_sandbox::{confine_retained_in, StableMount};
@@ -184,7 +184,7 @@ fn clean_up(client: &Path, name: &str, within: Duration) -> Result<(), ExecFailu
         .map_err(|e| ExecFailure::Failed(format!("cleanup failed: {e}")))
 }
 
-impl StepExecutor for ConfinedCommandExecutor {
+impl ContextStepExecutor for ConfinedCommandExecutor {
     fn capability(&self) -> &str {
         &self.capability
     }
