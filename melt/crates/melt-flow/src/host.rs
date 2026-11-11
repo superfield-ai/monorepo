@@ -285,7 +285,8 @@ mod tests {
     #[test]
     fn defeat_run_a_capped_reply_is_not_the_whole_reply() {
         let long = "y".repeat(MAX_PERSISTED_STEP_RESPONSE_CHARS + 1);
-        let capped = forge_flow_model::reduce::truncate_chars(&long, MAX_PERSISTED_STEP_RESPONSE_CHARS);
+        let capped =
+            forge_flow_model::reduce::truncate_chars(&long, MAX_PERSISTED_STEP_RESPONSE_CHARS);
         assert_ne!(capped, long);
     }
 }

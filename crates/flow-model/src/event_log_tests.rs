@@ -1,6 +1,8 @@
 //! Tests of the event log: the line format, the fold, and `in_flight`.
 
-use crate::event_log::{decode_line, encode_line, fold, in_flight, step_replies, Entry, LogError, LogRecord};
+use crate::event_log::{
+    decode_line, encode_line, fold, in_flight, step_replies, Entry, LogError, LogRecord,
+};
 use crate::reduce::{AttemptKey, Command, Event, ExecState, Verdict};
 use crate::reduce_tests::{needing, routed, scheduled, step, waiting, Run};
 use crate::spend::{Budget, Spend};
