@@ -420,14 +420,14 @@ fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
     let mut micros = 0u64;
     for item in items {
         micros = micros.saturating_add(item.cost_micros);
-        let entry = match item.outcome {
+        let mut entry = match item.outcome {
             Ok(done) => {
                 tokens = tokens.saturating_add(usage_tokens(&done));
-                json!({"status": "succeeded", "text": done.text})
+                json!({"status": "succeeded", "text": done.text, "usage": usage_json(&done)})
             }
             Err(ItemError::Refused(done)) => {
                 tokens = tokens.saturating_add(usage_tokens(&done));
-                json!({"status": "refused", "text": done.text})
+                json!({"status": "refused", "text": done.text, "usage": usage_json(&done)})
             }
             Err(ItemError::Errored { error_type }) => {
                 json!({"status": "errored", "error_type": error_type})
@@ -437,6 +437,8 @@ fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
             Err(ItemError::Missing) => json!({"status": "missing"}),
             Err(ItemError::Malformed) => json!({"status": "malformed"}),
         };
+        // The settled cost of this item, whatever its outcome: these sum to the reply's Spend.
+        entry["cost_micros"] = json!(item.cost_micros);
         let id = item
             .custom_id
             .strip_prefix(&prefix)
@@ -451,6 +453,16 @@ fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
         },
         node: None,
     }
+}
+
+/// The tokens one item used, as the provider reported them.
+fn usage_json(done: &Completion) -> Value {
+    json!({
+        "input": done.usage.input_tokens,
+        "output": done.usage.output_tokens,
+        "cache_read": done.usage.cache_read_input_tokens,
+        "cache_write": done.usage.cache_creation_input_tokens,
+    })
 }
 
 fn usage_tokens(done: &Completion) -> u64 {
