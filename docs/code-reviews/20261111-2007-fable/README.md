@@ -112,6 +112,50 @@ The 2 November review found guarantees lost at handoffs. All twenty of its remed
 7. Decide the fate of the orphans: Nexum, most of Sharp, Wham, the TypeScript Studio, `evals/`. Chapter 1 has the line counts.
 8. Rewrite or retire `docs/prd.md`. It describes an on-prem appliance whose code was removed on 2 November 2026.
 
+## Plan features
+
+Every remediation is filed in the forgectl plan (11 November 2026), in rank order below. Lower rank runs first. Features are in the group `fable-review-remediation`. The five ctl and CI features are in `consumer-findings`, as the root `AGENTS.md` requires for harness defects. Each carries criteria, a test plan with a defeat run, and a handoff that names files and lines. Three are scouts that end in an owner decision.
+
+| Rank | Plan feature                                               | Findings                                    |
+| ---- | ---------------------------------------------------------- | ------------------------------------------- |
+| 50   | `melt-http-one-path-normalization`                         | MELT-N-1                                    |
+| 60   | `platform-remove-caller-as-executor-routes`                | PLAT-N-1                                    |
+| 70   | `plan-refile-untracked-strategy-items`                     | PLAN-1                                      |
+| 80   | `loop-compile-store-read-only-for-hand-runs`               | CTL-N-1, CTL-N-2, CTL-N-14                  |
+| 85   | `ci-selector-includes-working-tree-and-runtime-readers`    | CTL-N-3, CTL-N-4                            |
+| 90   | `forgectl-build-output-release-path-safety`                | CTL-N-9 to CTL-N-13                         |
+| 100  | `melt-http-bearer-auth-checks-revocation`                  | MELT-N-2, MELT-N-7                          |
+| 110  | `melt-quic-bounded-handshake-and-preauth-buffer`           | MELT-N-4, MELT-N-5                          |
+| 150  | `orphan-code-keep-or-delete-decisions`                     | SUITE-11, the orphan list                   |
+| 160  | `docs-reconcile-canonical-documents-with-code`             | every stale document line                   |
+| 170  | `github-close-stale-issues-and-plan-issue`                 | the 24 open issues                          |
+| 190  | `fastenv-one-verb-reader-for-gate-and-server`              | FENV-N-1, FENV-N-8, FENV-N-10               |
+| 192  | `fastenv-every-release-confirms-cleanup`                   | FENV-N-2, FENV-N-9                          |
+| 194  | `fastenv-egress-slots-survive-and-revoke`                  | FENV-N-3, FENV-N-4, FENV-N-5                |
+| 200  | `platform-billing-fails-closed-with-reserved-admission`    | PLAT-N-3, PLAT-N-5                          |
+| 205  | `platform-recovery-key-rotation-one-transaction`           | PLAT-N-2, PLAT-N-9                          |
+| 210  | `anomaly-receiver-token-before-body`                       | MELT-N-3                                    |
+| 215  | `platform-request-storage-released-and-bounded`            | PLAT-N-4, PLAT-N-10, PLAT-N-14              |
+| 220  | `platform-onboarding-rate-limit-and-purge`                 | PLAT-N-6, PLAT-N-12                         |
+| 225  | `platform-backup-covers-snapshots-and-artifacts`           | PLAT-N-17                                   |
+| 230  | `platform-edge-hygiene-and-dead-surface`                   | PLAT-N-8, N-11, N-13, N-15, N-16            |
+| 235  | `web-reference-server-bound-chord-role`                    | SUITE-4                                     |
+| 240  | `fastenv-volume-open-and-disk-limit-hardening`             | FENV-N-6, FENV-N-7, FENV-N-11               |
+| 245  | `ccsd-key-store-quota-delete-and-durability`               | CCSD-N-1                                    |
+| 250  | `ccsd-proxy-slot-release-and-timeouts`                     | CCSD-N-3, CCSD-N-4                          |
+| 255  | `ccsd-monitor-tail-policy-signature-and-wipes`             | CCSD-N-2, CCSD-N-5 to CCSD-N-8              |
+| 300  | `melt-queue-tenant-scope-scout`                            | MELT-N-6                                    |
+| 320  | `melt-protocol-dead-surface-removal`                       | MELT-N-9, MELT-N-10, the Melt deletion list |
+| 330  | `platform-anti-sybil-signals-scout`                        | PLAT-N-7                                    |
+| 400  | `forgectl-gate-authority-not-caller-chosen`                | CTL-N-5, CTL-N-6                            |
+| 410  | `flowd-v2-gate-carries-session-and-drops-dead-transports`  | CTL-N-7, CTL-N-8                            |
+| 500  | `blueprint-engine-fails-closed-and-bounds-rule-disclosure` | SUITE-7, SUITE-8                            |
+| 600  | `chord-rs-schema-gate-frame-limits-and-one-contract`       | SUITE-5, SUITE-6, SUITE-12, SUITE-13        |
+| 610  | `studio-token-gate-origin-and-baseline`                    | SUITE-1, SUITE-2, SUITE-3, SUITE-15         |
+| 700  | `sharp-land-gate-policy-from-trunk-and-no-build-scripts`   | SUITE-9, SUITE-10                           |
+
+Dependencies: the bearer feature waits on the path feature. The Studio and Sharp features wait on the orphan decision.
+
 ## Method and limits
 
 Six reviewers each read one area and wrote one chapter. The lead reviewer reread the cited lines of seven of the nine P1 findings. The index marks which.
@@ -119,6 +163,6 @@ Six reviewers each read one area and wrote one chapter. The lead reviewer reread
 - Nothing was built, run or deployed. Every finding is a source trace.
 - No finding was reproduced with a request or a test.
 - Not read: `platform/src/surfaces.rs`, `platform/src/task_executor.rs`, most of `platform/src/deploy_executor.rs`, `platform/src/bin/sf/`, `ctl/workctl`, `crates/contextctl`, and flowd's merge, push and receipt paths. Each chapter ends with its own list.
-- No plan feature was filed. No GitHub issue was changed. No code was changed.
+- No GitHub issue was changed. No code was changed.
 
 In one sentence: the code does not yet meet the strategic goals, and the first fix is the trailing-slash token mint in Platform's edge.
