@@ -323,7 +323,7 @@ fn check_per_item(reply: PortReply) -> Result<(), String> {
         return Err(format!("{} entries in {text}", map.len()));
     }
     let want = json!({
-        "a-ok": {"status": "succeeded", "text": "answer a-ok"},
+        "a-ok": {"status": "succeeded", "text": format!("answer {}", w("a-ok"))},
         "b-refused": {"status": "refused", "text": "I cannot help with that."},
         "c-err": {"status": "errored", "error_type": "overloaded_error"},
         "d-missing": {"status": "missing"},
