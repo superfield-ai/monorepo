@@ -20,7 +20,7 @@
 
 **Baseline:** 28 September 2026, design revised 2 October 2026. Documentation and six Rust crate stubs exist; all milestones below are **not started**. The High findings of the [adversarial design review](code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026) are closed in the design documents named in its disposition; each still carries the executable gate listed there. This file is the repository's engineering plan. It does not imply GitHub issues, assigned owners, or committed delivery dates. Each milestone needs an implementation owner when scheduled.
 
-<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: decision pending: milestones M2 to M6 in the table below have no open plan feature; each gets an open feature with criteria and a defeat run, or a dated strike line with the owner's reason in docs/engineering-strategy.md. -->
+Milestones M2 to M6 are open plan features since 11 November 2026: `ccsd-m2-working-execution-path`, `ccsd-m3-team-authorization`, `ccsd-m4-detection-and-lifecycle`, `ccsd-m5-hardened-deployment` and `ccsd-m6-extensions` (`docs/engineering-strategy.md`, section 5, "Untracked strategy items, refiled 11 November 2026").
 
 | Milestone | Dependencies | Deliverables | Completion evidence |
 |---|---|---|---|

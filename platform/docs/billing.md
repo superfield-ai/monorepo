@@ -81,9 +81,7 @@ Every billable operation records a usage event with tenant, service, unit, quant
 
 Until the amount owed is paid, every billable service keeps answering `402`. Nothing else is decided yet for an advance that is never repaid.
 
-The payment method is whatever the billing page's payment provider accepts. Choosing that provider is a separate decision.
-
-<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: decision pending: the real payment provider below is "still to be chosen" with no open plan feature; record one outcome: an open feature with criteria and a defeat run, or a dated strike with the owner's reason in the strategy. -->
+The payment method is whatever the billing page's payment provider accepts. Choosing that provider is a separate decision. It is open plan feature `platform-real-payment-provider`, which waits on the owner's choice (refiled 11 November 2026).
 
 <!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "The real provider is still to be chosen" below is stale against the plan (platform-payment-provider-decision is wontfix, no customer can pay); state the provider outcome the plan records. -->
 

@@ -101,6 +101,13 @@ fn link_enabled() -> bool {
     std::env::var("FORGE_RUSTC_CACHE_RESTORE").as_deref() != Ok("copy")
 }
 
+/// True when `name` is one plain file name, so joined to a directory it
+/// names a file in that directory. `..`, an absolute path, or any separator
+/// would let a store entry write or delete a file outside the out-dir.
+pub fn plain_output_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
 /// The file in `entry` holding output `name`: compressed or raw.
 fn stored_name(entry: &Path, name: &str) -> Option<PathBuf> {
     let z = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
@@ -150,12 +157,14 @@ impl Store {
         let dir = self.entry_dir(key);
         let text = std::fs::read_to_string(dir.join(META)).ok()?;
         let meta: Meta = serde_json::from_str(&text).ok()?;
-        // SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: treat the entry as absent unless every
-        // name in meta.outputs is one plain file name (no separator, not "..", not absolute), e.g. a helper
-        // `fn plain_output_name(name: &str) -> bool`. Chosen design: lookup returns None for such an entry, the
-        // compile runs, and Store::insert (its rename fails, lookup is None) replaces the own-store entry with a
-        // good one. A read-only store entry is never removed. The restore_from and run.rs guards stay as
-        // defence in depth only; they are unreachable for this entry once lookup refuses it.
+        // `loop-compile-store-read-only-for-hand-runs`: an entry is data a
+        // writer of the store chose. An output name joined to the out-dir
+        // must stay in it, so an entry naming anything but one plain file is
+        // absent: the compile runs, and `insert` replaces it in the own
+        // store. A read-only store's entry is never removed.
+        if !meta.outputs.iter().all(|o| plain_output_name(o)) {
+            return None;
+        }
         if meta.outputs.iter().all(|o| stored_name(&dir, o).is_some()) {
             Some((meta, dir))
         } else {
@@ -306,8 +315,14 @@ fn restore_from(
     out_dir: &Path,
     allow_hardlink: bool,
 ) -> std::io::Result<Restored> {
-    // SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: refuse with ErrorKind::InvalidData before the
-    // join when `name` is not one plain file name; today '../x' writes outside out_dir and '/tmp/x' is deleted here.
+    // Defence in depth behind `Store::lookup`: never join a name that could
+    // leave the out-dir (`../x` would write outside it, `/abs/x` be deleted).
+    if !plain_output_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("store output name {name:?} is not one plain file name"),
+        ));
+    }
     let to = out_dir.join(name);
     let _ = std::fs::remove_file(&to);
     let compressed = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
@@ -352,4 +367,42 @@ fn restore_from(
     // write at all.
     let _ = std::fs::File::open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     Ok(how)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_plain_file_name_is_an_output_name() {
+        for good in ["libfoo-1a2b.rlib", "foo-1a2b.d", ".hidden", "a..b"] {
+            assert!(plain_output_name(good), "{good}");
+        }
+        for bad in ["", ".", "..", "../x", "/tmp/x", "a/b", "deps/../../x"] {
+            assert!(!plain_output_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn restore_refuses_a_parent_or_absolute_name_and_touches_nothing() {
+        let dir = std::env::temp_dir().join(format!("forge-rc-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (entry, out) = (dir.join("store/entries/ab/abkey"), dir.join("t/out"));
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        // The files an unchecked join would reach through each name.
+        std::fs::write(dir.join("store/entries/ab/x"), b"planted").unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        for name in ["../x", victim.to_str().unwrap()] {
+            let e = restore(&entry, name, &out).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{name}");
+        }
+        assert!(
+            !dir.join("t/x").exists(),
+            "a restore wrote outside the out-dir"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
