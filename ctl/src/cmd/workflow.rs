@@ -761,9 +761,16 @@ pub(super) fn execute(
             // so a store without one (every single-node and node-less
             // checkout) takes exactly the path it always did.
             if let Some(store) = db.config().store_path.clone() {
-                // SCOUT(forgectl-build-output-release-path-safety) EDIT: claim_owner::read returns a Result; an
-                // unreadable record must refuse the claim here, not take the no-owner path.
-                if forge_core::claim_owner::read(&store).is_some() {
+                let configured = match forge_core::claim_owner::read(&store) {
+                    Ok(rec) => rec.is_some(),
+                    Err(why) => {
+                        println!(
+                            "Refused {id}: claim owner record is unreadable: {why}. Not claimed."
+                        );
+                        return CommandOutcome::refused();
+                    }
+                };
+                if configured {
                     let key_path = db.config().node_key_path.value.clone();
                     let Some(self_node) = node_id_or_refuse(&key_path) else {
                         return CommandOutcome::refused();

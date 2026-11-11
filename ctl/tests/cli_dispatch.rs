@@ -248,12 +248,25 @@ fn cmd_set_branch_resets_draft() {
     assert!(!db.features["a"].draft);
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: add
-// `fn a_four_character_branch_sha_lists_and_shows_without_a_panic()`: set `branch_sha = Some("abcd")` directly on the
-// feature (as a hand-edited derived.json sidecar would), run ListFeatures and ShowFeature through execute_command,
-// and assert both return without a panic. execute_command prints to the real stdout, so the printed "abcd" cannot be
-// asserted here; a binary-driven test (e.g. near an_archived_id_reports_its_derived_state_like_an_active_one in
-// ctl/tests/plan_archive.rs) may add that assertion.
+/// CTL-N-11. A hand-edited derived.json sidecar can hold a sha shorter than
+/// the eight bytes list-features and show-feature print. It prints as is.
+#[test]
+fn a_four_character_branch_sha_lists_and_shows_without_a_panic() {
+    let mut db = Database::new();
+    let mut a = make_feature("a");
+    a.branch_sha = Some("abcd".to_string());
+    db.add_feature(a);
+    let _ = execute_command(&mut db, Commands::ListFeatures, None, 0);
+    let _ = execute_command(
+        &mut db,
+        Commands::ShowFeature {
+            id: "a".to_string(),
+        },
+        None,
+        0,
+    );
+}
+
 #[test]
 fn cmd_set_ci_partial_update() {
     let mut db = Database::new();

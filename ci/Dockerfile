@@ -76,12 +76,20 @@ ENV CDP_CHROME_BIN=/usr/bin/chromium
 # --frozen-lockfile installs below fail.
 # ci/check-bun-lockfile-version.sh fails the gate on such a lock before any image
 # build (`ci-image-bun-lockfile-version`).
+# bun comes from its pinned release zip, checked against the sha256 that
+# release publishes in SHASUMS256.txt, as ci/agent-sandbox/Dockerfile does
+# (CTL-N-13). Bump BUN_VERSION with ci/bun.version, and BUN_SHA256 with it.
+ARG BUN_VERSION=1.4.4
+ARG BUN_SHA256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
 COPY ci/bun.version /opt/bun/bun.version
-# SCOUT(forgectl-build-output-release-path-safety) EDIT: replace this `curl https://bun.sh/install | bash` with the
-# pinned download ci/agent-sandbox/Dockerfile uses: ARG BUN_VERSION and BUN_SHA256, fetch the release zip,
-# `sha256sum -c`, unzip and install, then keep the bun --version check against ci/bun.version (CTL-N-13).
-RUN curl -fsSL https://bun.sh/install \
-        | BUN_INSTALL=/usr/local bash -s "bun-v$(cat /opt/bun/bun.version)" \
+RUN test "$(cat /opt/bun/bun.version)" = "${BUN_VERSION}" \
+    && curl -fsSL -o /opt/bun/bun.zip \
+        "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip" \
+    && echo "${BUN_SHA256}  /opt/bun/bun.zip" | sha256sum -c - \
+    && unzip -q /opt/bun/bun.zip -d /opt/bun \
+    && install -m 0755 /opt/bun/bun-linux-x64/bun /usr/local/bin/bun \
+    && ln -s /usr/local/bin/bun /usr/local/bin/bunx \
+    && rm -rf /opt/bun/bun.zip /opt/bun/bun-linux-x64 \
     && test "$(bun --version)" = "$(cat /opt/bun/bun.version)"
 
 # Sharp's tsserver bridge (crates/sharp/ts-bridge) imports `typescript`. The CI

@@ -1,7 +1,7 @@
 use super::*;
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: this helper does not change; its return value is the
-// build_root the seven tests below (each marked) pass to register and release.
+/// A fresh, canonical scratch dir. The tests use it as the build root they
+/// pass to register and release.
 fn scratch(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-scratch")
@@ -35,17 +35,15 @@ fn state(id: &str) -> FeatureState {
     }
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn only_the_merged_features_dir_is_freed() {
     let root = scratch("two");
     let ledger = root.join(LEDGER_FILE);
     let merged = make_dir(&root, "merged");
     let active = make_dir(&root, "active");
-    register(&ledger, rec("merged-f", &merged)).unwrap();
-    register(&ledger, rec("active-f", &active)).unwrap();
-    let lines = release(&ledger, None, &[], &state, &|_| false, false).unwrap();
+    register(&ledger, &root, rec("merged-f", &merged)).unwrap();
+    register(&ledger, &root, rec("active-f", &active)).unwrap();
+    let lines = release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
     assert!(!merged.exists(), "merged feature's dir must be freed");
     assert!(active.exists(), "in-progress feature's dir must stay");
     assert!(lines.iter().any(|l| l.dir == merged && l.outcome == Outcome::Freed));
@@ -55,58 +53,59 @@ fn only_the_merged_features_dir_is_freed() {
     assert_eq!(left[0].dir, active);
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn abandoned_feature_is_freed_and_unknown_feature_is_kept() {
     let root = scratch("abandoned");
     let ledger = root.join(LEDGER_FILE);
     let a = make_dir(&root, "a");
     let u = make_dir(&root, "u");
-    register(&ledger, rec("abandoned-f", &a)).unwrap();
-    register(&ledger, rec("not-in-plan", &u)).unwrap();
-    release(&ledger, None, &[], &state, &|_| false, false).unwrap();
+    register(&ledger, &root, rec("abandoned-f", &a)).unwrap();
+    register(&ledger, &root, rec("not-in-plan", &u)).unwrap();
+    release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
     assert!(!a.exists());
     assert!(u.exists());
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn defeat_open_file_under_the_dir_refuses_release() {
     let root = scratch("open");
     let ledger = root.join(LEDGER_FILE);
     let merged = make_dir(&root, "merged");
-    register(&ledger, rec("merged-f", &merged)).unwrap();
+    register(&ledger, &root, rec("merged-f", &merged)).unwrap();
     // This process holds a file open under the dir: the real /proc check sees it.
     let held = std::fs::File::open(merged.join("debug/artifact")).unwrap();
-    let lines = release(&ledger, None, &[], &state, &dir_in_use, false).unwrap();
+    let lines = release(&ledger, &root, None, &[], &state, &dir_in_use, false).unwrap();
     assert!(merged.exists(), "an open file must stop the release");
     assert_eq!(lines[0].outcome, Outcome::KeptInUse);
     assert_eq!(read_ledger(&ledger).unwrap().len(), 1, "record stays");
     drop(held);
-    let lines = release(&ledger, None, &[], &state, &dir_in_use, false).unwrap();
+    let lines = release(&ledger, &root, None, &[], &state, &dir_in_use, false).unwrap();
     assert_eq!(lines[0].outcome, Outcome::Freed);
     assert!(!merged.exists());
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn defeat_deleted_record_leaves_dir_and_reports_unowned() {
     let root = scratch("unowned");
     let ledger = root.join(LEDGER_FILE);
     let merged = make_dir(&root, "merged");
-    register(&ledger, rec("merged-f", &merged)).unwrap();
+    register(&ledger, &root, rec("merged-f", &merged)).unwrap();
     std::fs::write(&ledger, "").unwrap(); // the record is deleted
-    let lines = release(&ledger, None, std::slice::from_ref(&merged), &state, &|_| false, false).unwrap();
+    let lines = release(
+        &ledger,
+        &root,
+        None,
+        std::slice::from_ref(&merged),
+        &state,
+        &|_| false,
+        false,
+    )
+    .unwrap();
     assert!(merged.exists(), "no record means no ownership, so no delete");
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].outcome, Outcome::Unowned);
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn age_never_frees() {
     let root = scratch("age");
@@ -114,59 +113,132 @@ fn age_never_frees() {
     let d = make_dir(&root, "old");
     let mut r = rec("active-f", &d);
     r.created = 0;
-    register(&ledger, r).unwrap();
-    release(&ledger, None, &[], &state, &|_| false, false).unwrap();
+    register(&ledger, &root, r).unwrap();
+    release(&ledger, &root, None, &[], &state, &|_| false, false).unwrap();
     assert!(d.exists());
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn dry_run_changes_nothing_and_feature_filter_limits_scope() {
     let root = scratch("dry");
     let ledger = root.join(LEDGER_FILE);
     let m = make_dir(&root, "m");
-    register(&ledger, rec("merged-f", &m)).unwrap();
-    let lines = release(&ledger, None, &[], &state, &|_| false, true).unwrap();
+    register(&ledger, &root, rec("merged-f", &m)).unwrap();
+    let lines = release(&ledger, &root, None, &[], &state, &|_| false, true).unwrap();
     assert_eq!(lines[0].outcome, Outcome::Freed);
     assert!(m.exists());
     assert_eq!(read_ledger(&ledger).unwrap().len(), 1);
-    let lines = release(&ledger, Some("other"), &[], &state, &|_| false, false).unwrap();
+    let lines = release(&ledger, &root, Some("other"), &[], &state, &|_| false, false).unwrap();
     assert!(lines.is_empty());
     assert!(m.exists());
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
-// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn register_refuses_relative_path_and_replaces_same_dir() {
     let root = scratch("reg");
     let ledger = root.join(LEDGER_FILE);
-    assert!(register(&ledger, rec("f", Path::new("relative/target"))).is_err());
+    assert!(register(&ledger, &root, rec("f", Path::new("relative/target"))).is_err());
     let d = make_dir(&root, "d");
-    register(&ledger, rec("f1", &d)).unwrap();
-    register(&ledger, rec("f2", &d)).unwrap();
+    register(&ledger, &root, rec("f1", &d)).unwrap();
+    register(&ledger, &root, rec("f2", &d)).unwrap();
     let r = read_ledger(&ledger).unwrap();
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].feature, "f2");
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) TEST: add
-// `fn a_record_naming_home_tmp_dotdot_documents_is_refused_at_register_and_release()` ($HOME/tmp/../Documents and a
-// symlink into it: register errs; a hand-appended ledger line is Refused by release and the target survives), and
-// `fn two_parallel_registers_keep_both_records()` (threads registering different dirs; read_ledger holds both).
-// The tests above build records under scratch(name) (CARGO_MANIFEST_DIR/../../target/test-scratch, canonicalised);
-// that scratch root is the build root they pass to register and release.
-// SCOUT(forgectl-build-output-release-path-safety) TEST: refuses_a_dir_that_holds_home calls unsafe_path directly;
-// rewrite its five assertions against the new `unsafe_path(dir: &Path, build_root: &Path) -> Option<String>` and a
-// scratch build root.
+/// CTL-N-9. The build root is `<scratch>/home/tmp/monorepo-ci-user`, shaped
+/// like the real `$HOME/tmp/monorepo-ci-user`. `<scratch>/home/Documents` is
+/// the victim. A lexical compare accepts `<build root>/../../Documents`.
+/// Defeat run: drop the canonicalise in `checked_dir` and this test sees the
+/// victim deleted.
 #[test]
-fn refuses_a_dir_that_holds_home() {
-    // Calls the guard directly: a regression must not delete a real parent of home.
-    let home = Path::new("/home/someone");
-    assert!(unsafe_path(Path::new("/home"), Some(home)).is_some());
-    assert!(unsafe_path(home, Some(home)).is_some());
-    assert!(unsafe_path(Path::new("/"), None).is_some());
-    assert!(unsafe_path(Path::new("rel"), None).is_some());
-    assert!(unsafe_path(Path::new("/home/someone/tmp/t"), Some(home)).is_none());
+fn a_record_naming_home_tmp_dotdot_documents_is_refused_at_register_and_release() {
+    let s = scratch("dotdot");
+    let home = s.join("home");
+    let build_root = home.join("tmp/monorepo-ci-user");
+    std::fs::create_dir_all(&build_root).unwrap();
+    let victim = make_dir(&home, "Documents");
+    let ledger = s.join(LEDGER_FILE);
+
+    // $HOME/tmp/../Documents, the same through the build root, and a symlink
+    // under the build root that points at the victim.
+    let via_tmp = home.join("tmp/../Documents");
+    let via_root = build_root.join("../../Documents");
+    let link = build_root.join("link");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+    // Any process can append a ledger line. Release must refuse each one.
+    let mut text = String::new();
+    for p in [&via_root, &via_tmp, &link] {
+        text.push_str(&serde_json::to_string(&rec("merged-f", p)).unwrap());
+        text.push('\n');
+    }
+    std::fs::write(&ledger, text).unwrap();
+    let lines = release(&ledger, &build_root, None, &[], &state, &|_| false, false).unwrap();
+    assert!(victim.join("debug/artifact").exists(), "the victim survives");
+    assert!(link.exists(), "the symlink is not followed or removed");
+    assert_eq!(lines.len(), 3);
+    for l in &lines {
+        assert!(matches!(l.outcome, Outcome::Refused(_)), "{l:?}");
+    }
+    assert_eq!(read_ledger(&ledger).unwrap().len(), 3, "refused records stay");
+
+    // Register refuses the same paths and writes nothing.
+    std::fs::write(&ledger, "").unwrap();
+    for p in [&via_tmp, &via_root] {
+        let err = register(&ledger, &build_root, rec("merged-f", p)).unwrap_err();
+        assert!(err.contains("not under the build root"), "{err}");
+    }
+    let err = register(&ledger, &build_root, rec("merged-f", &link)).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    // The root itself is not a dir under it.
+    assert!(register(&ledger, &build_root, rec("merged-f", &build_root)).is_err());
+    assert!(read_ledger(&ledger).unwrap().is_empty(), "nothing was registered");
+}
+
+/// CTL-N-10. Every register holds the ledger lock from read to rename, so no
+/// record is lost to a concurrent writer.
+#[test]
+fn two_parallel_registers_keep_both_records() {
+    let root = scratch("parallel");
+    let ledger = root.join(LEDGER_FILE);
+    let n = 16;
+    let dirs: Vec<PathBuf> = (0..n).map(|i| make_dir(&root, &format!("d{i}"))).collect();
+    std::thread::scope(|s| {
+        for (i, d) in dirs.iter().enumerate() {
+            let ledger = &ledger;
+            let root = &root;
+            s.spawn(move || register(ledger, root, rec(&format!("f{i}"), d)).unwrap());
+        }
+    });
+    let got: BTreeSet<PathBuf> = read_ledger(&ledger)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.dir)
+        .collect();
+    assert_eq!(got, dirs.into_iter().collect::<BTreeSet<_>>());
+    // No temporary file is left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn refuses_a_dir_that_is_not_strictly_under_the_build_root() {
+    // Calls the guard directly: a regression must not delete a parent of the root.
+    let s = scratch("guard");
+    let root = s.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let child = make_dir(&root, "child");
+    assert!(unsafe_path(&s, &root).is_some(), "the root's parent");
+    assert!(unsafe_path(&root, &root).is_some(), "the root itself");
+    assert!(unsafe_path(Path::new("/"), &root).is_some());
+    assert!(unsafe_path(Path::new("rel"), &root).is_some());
+    assert!(unsafe_path(&root.join("child/../.."), &root).is_some());
+    assert!(unsafe_path(&root.join("child/debug/artifact"), &root).is_some(), "a file");
+    assert!(unsafe_path(&child, &root).is_none());
+    assert!(unsafe_path(&root.join("child/../child"), &root).is_none());
 }

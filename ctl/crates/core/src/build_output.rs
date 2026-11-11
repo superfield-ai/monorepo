@@ -9,10 +9,21 @@
 //! file open under it. A dir with no record is never touched: it is reported
 //! as unowned. A feature missing from the plan is not "merged", so it is kept.
 //!
+//! Every path is guarded by [`checked_dir`] (CTL-N-9): it must canonicalise to
+//! an existing directory, not a symlink, strictly under the one build root the
+//! caller passes. [`register`] refuses anything else and stores the canonical
+//! path. [`release`] checks again right before it deletes, since any process
+//! can append a ledger line. Every ledger edit holds an exclusive `flock` on
+//! `<ledger>.lock` from read to rename, and writes a unique temporary file
+//! (CTL-N-10).
+//!
 //! forge-core spawns no processes: the open-file check reads `/proc`.
 
 use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The ledger file name, inside `<worktrees root>/<repo>/`.
 pub const LEDGER_FILE: &str = "build-outputs.jsonl";
@@ -51,9 +62,9 @@ pub enum Outcome {
     Unowned,
     /// The record named a dir that no longer exists. The record is dropped.
     AlreadyGone,
-    // SCOUT(forgectl-build-output-release-path-safety) DOC: reword this doc comment to the new guard: the path is not strictly
-    // under the canonical build root, or is a symlink. Also add that guard to the module doc at the top of this file.
-    /// The path is not safe to free (relative, or holds `$HOME`).
+    /// The path is not safe to free: it is relative, a symlink, not a
+    /// directory, or does not canonicalise to a path strictly under the
+    /// build root. Or the delete itself failed.
     Refused(String),
 }
 
@@ -89,23 +100,110 @@ fn write_ledger(path: &Path, records: &[OwnerRecord]) -> Result<(), String> {
         text.push_str(&serde_json::to_string(r).map_err(|e| e.to_string())?);
         text.push('\n');
     }
-    // SCOUT(forgectl-build-output-release-path-safety) EDIT: every writer uses the one fixed name
-    // build-outputs.jsonl.tmp (CTL-N-10); use a unique temporary (pid plus a counter, or tempfile in the same dir).
-    let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    // A unique temporary per writer: pid, a process-wide counter, and the
+    // clock. A fixed name lets two writers clobber each other's file.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| LEDGER_FILE.to_string());
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.{nanos}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
 }
 
-/// Register a dir for a feature. Registering the same dir again replaces its record.
-pub fn register(ledger: &Path, record: OwnerRecord) -> Result<(), String> {
-    // SCOUT(forgectl-build-output-release-path-safety) EDIT: take the one build root (e.g.
-    // `register(ledger, build_root: &Path, record)`), canonicalise record.dir, and refuse it unless it is an existing
-    // directory, not a symlink, strictly under the canonical $HOME/tmp/monorepo-ci-user; store the canonical path.
-    if !record.dir.is_absolute() {
-        return Err(format!("{} is not an absolute path", record.dir.display()));
+/// How long a ledger edit waits for the writer ahead of it.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// Hold an exclusive `flock` on `<ledger>.lock` until the returned file drops.
+/// The kernel releases it on exit or crash, so there is no stale-lock code.
+fn lock_ledger(ledger: &Path) -> Result<File, String> {
+    if let Some(parent) = ledger.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    // SCOUT(forgectl-build-output-release-path-safety) EDIT: this read-modify-write runs with no lock (CTL-N-10); hold
-    // an exclusive flock on a ledger lock file (as the plan store's write lock does) from this read to the rename.
+    let lock_path = ledger.with_extension("jsonl.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "{} is still locked after {}s; another build-output edit is stuck",
+                    lock_path.display(),
+                    LOCK_WAIT.as_secs()
+                ))
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", lock_path.display()))
+            }
+        }
+    }
+}
+
+/// The canonical form of `dir`, when it is safe to own and free: absolute,
+/// not a symlink, an existing directory, and strictly under the canonical
+/// `build_root`. A lexical check is not enough: `$HOME/tmp/..` passes a
+/// component compare and names `$HOME` (CTL-N-9).
+pub fn checked_dir(dir: &Path, build_root: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err(format!("{} is not an absolute path", dir.display()));
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink", dir.display()));
+    }
+    let canonical = std::fs::canonicalize(dir)
+        .map_err(|e| format!("{} does not canonicalise: {e}", dir.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("{} is not a directory", canonical.display()));
+    }
+    let root = std::fs::canonicalize(build_root).map_err(|e| {
+        format!(
+            "the build root {} does not canonicalise: {e}",
+            build_root.display()
+        )
+    })?;
+    if canonical == root || !canonical.starts_with(&root) {
+        return Err(format!(
+            "{} (canonical {}) is not under the build root {}",
+            dir.display(),
+            canonical.display(),
+            root.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Register a dir for a feature. The dir must pass [`checked_dir`] against
+/// `build_root`. The canonical path is stored. Registering the same dir again
+/// replaces its record.
+pub fn register(ledger: &Path, build_root: &Path, mut record: OwnerRecord) -> Result<(), String> {
+    record.dir = checked_dir(&record.dir, build_root)?;
+    let _lock = lock_ledger(ledger)?;
     let mut records = read_ledger(ledger)?;
     records.retain(|r| r.dir != record.dir);
     records.push(record);
@@ -153,19 +251,9 @@ pub fn dir_in_use(dir: &Path) -> bool {
     false
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) EDIT: this compares components without canonicalising, so
-// $HOME/tmp/.. passes (CTL-N-9); canonicalise `dir`, refuse a symlink, and refuse anything not strictly under the
-// canonical build root; the same check serves register and release.
-fn unsafe_path(dir: &Path, home: Option<&Path>) -> Option<String> {
-    if !dir.is_absolute() || dir.parent().is_none() {
-        return Some(format!("{} is not a safe absolute path", dir.display()));
-    }
-    if let Some(h) = home {
-        if h.starts_with(dir) {
-            return Some(format!("{} holds the home directory", dir.display()));
-        }
-    }
-    None
+/// Why `dir` is unsafe to free, or `None` when [`checked_dir`] accepts it.
+fn unsafe_path(dir: &Path, build_root: &Path) -> Option<String> {
+    checked_dir(dir, build_root).err()
 }
 
 /// Release the outputs of `feature` (or of every feature, when `None`), and
@@ -176,17 +264,15 @@ fn unsafe_path(dir: &Path, home: Option<&Path>) -> Option<String> {
 /// `dry_run` reports what would be freed and changes nothing.
 pub fn release(
     ledger: &Path,
+    build_root: &Path,
     feature: Option<&str>,
     also_check: &[PathBuf],
     state: &dyn Fn(&str) -> FeatureState,
     in_use: &dyn Fn(&Path) -> bool,
     dry_run: bool,
 ) -> Result<Vec<Line>, String> {
-    // SCOUT(forgectl-build-output-release-path-safety) EDIT: release also rewrites the ledger at the end; take the same
-    // ledger lock as register for the whole read-to-write span. Add a `build_root: &Path` parameter (after `ledger`)
-    // for the re-check before deleting; it replaces the HOME lookup below.
+    let _lock = lock_ledger(ledger)?;
     let records = read_ledger(ledger)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut lines = Vec::new();
     let mut keep = Vec::new();
     let mut known: BTreeSet<PathBuf> = BTreeSet::new();
@@ -203,8 +289,11 @@ pub fn release(
                 outcome,
             })
         };
-        if let Some(why) = unsafe_path(&r.dir, home.as_deref()) {
-            line(Outcome::Refused(why));
+        if !r.dir.is_absolute() {
+            line(Outcome::Refused(format!(
+                "{} is not an absolute path",
+                r.dir.display()
+            )));
             keep.push(r.clone());
             continue;
         }
@@ -221,11 +310,18 @@ pub fn release(
             }
             FeatureState::Finished => {}
         }
-        if !r.dir.exists() {
+        if std::fs::symlink_metadata(&r.dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
             line(Outcome::AlreadyGone);
             if dry_run {
                 keep.push(r.clone());
             }
+            continue;
+        }
+        if let Some(why) = unsafe_path(&r.dir, build_root) {
+            line(Outcome::Refused(why));
+            keep.push(r.clone());
             continue;
         }
         if in_use(&r.dir) {
@@ -238,9 +334,18 @@ pub fn release(
             keep.push(r.clone());
             continue;
         }
-        // SCOUT(forgectl-build-output-release-path-safety) EDIT: re-check right before deleting: canonicalise r.dir again,
-        // refuse a symlink or a path outside the build root (a ledger line can be appended by any process), then remove.
-        match std::fs::remove_dir_all(&r.dir) {
+        // Re-check right before the delete, and delete only the canonical
+        // path the check returns: a ledger line can be appended by any
+        // process, and the tree can change between the checks above and here.
+        let target = match checked_dir(&r.dir, build_root) {
+            Ok(t) => t,
+            Err(why) => {
+                line(Outcome::Refused(why));
+                keep.push(r.clone());
+                continue;
+            }
+        };
+        match std::fs::remove_dir_all(&target) {
             Ok(()) => line(Outcome::Freed),
             Err(e) => {
                 line(Outcome::Refused(format!("remove failed: {e}")));
@@ -249,7 +354,8 @@ pub fn release(
         }
     }
     for d in also_check {
-        if !known.contains(d) {
+        let canonical = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        if !known.contains(d) && !known.contains(&canonical) {
             lines.push(Line {
                 dir: d.clone(),
                 feature: None,
