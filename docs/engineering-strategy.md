@@ -514,9 +514,9 @@ Nothing in forgectl gates plan edits. Any process that can run forgectl can add,
 
 `gate` is different and stays. flowd's policy file decides the gate-family commands (`set-ci`, `merge-feature`, `adopt-merged`, `release-tag`, `set-default-branch`, `import`, and `pr merge`). A refusal exits 3 and names the policy file. flowd's policy on this host grants `gate` to the developer.
 
-Until a ctl release with this change is on `PATH`, the installed forgectl still enforces the old families. Run plan edits with `FORGECTL_CAPS=spec,plan,replan` until `forgectl --version` shows that release. Then drop the variable.
+The ctl release with this change is on `PATH` (forgectl 0.20.0). Run plan edits with no capability variable. Setting `FORGECTL_CAPS` does nothing.
 
-The prompts repository's `tracker.sh owner-check` reads `forgectl show-capabilities` and fails closed once the command is gone. Its fix lands before the ctl release reaches `PATH` (`forgectl-remove-capabilities` handoff).
+Any external script that reads `forgectl show-capabilities` now fails, because the command is gone. This repository records no fix for such scripts.
 
 ## 5. Sequence
 

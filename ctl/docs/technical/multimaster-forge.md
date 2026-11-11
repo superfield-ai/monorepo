@@ -616,7 +616,9 @@ numbers interleave with the DSL document's; the combined order is under
    `ci-worker`; results keyed by (sha, workflow, image); required checks.
 8. **Docs.** `architecture.md` persistence, concurrency, capabilities
    (identity is separate from capability: a known node can still be denied
-   `replan`), sandboxing; plugin skill for the multi-node loop.
+   a gate-family command by flowd's policy; the `spec`/`plan`/`replan`
+   families were removed on 4 November 2026, see `capability-grants.md`),
+   sandboxing; plugin skill for the multi-node loop.
 
 ## Combined roadmap
 

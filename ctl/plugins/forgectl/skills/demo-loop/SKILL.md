@@ -107,7 +107,7 @@ For direct control instead of conversational flow, this plugin provides:
 | `next` | Pick the next feature, or show a specific one |
 | `add` | Create a feature with a full spec |
 | `spec` | Add or update a feature's spec fields |
-| `replan` | Inspect or reorganize the DAG (mostly needs `replan`) |
+| `replan` | Inspect or reorganize the DAG (not gated; see the `replan` skill) |
 | `capture` | Commit stray trunk work onto a branch and into the ledger |
 | `done` | Commit the branch, sync, check merge-readiness, merge |
 | `backup` | Manual push of the trunk, or of a named branch (the normal path is automatic) |
