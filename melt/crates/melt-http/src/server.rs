@@ -23,8 +23,8 @@ use tokio::task::JoinSet;
 
 use crate::middleware::{new_ctx, observe};
 use crate::{
-    empty, text, BoxFuture, Handler, Middleware, Next, Request, Response, Router, SpanObserver,
-    StatusCode, TlsConfig,
+    empty, is_canonical_path, refusal, text, BoxFuture, Handler, Middleware, Next, Request,
+    Response, Router, SpanObserver, StatusCode, TlsConfig,
 };
 
 #[derive(Debug)]
@@ -337,9 +337,14 @@ where
         }
         async move {
             let (head, body) = req.into_parts();
-            // SCOUT(melt-http-one-path-normalization) ADD: fix the path's one canonical form here, before the health
-            // match, every middleware and the router read it. Proposed `fn canonical_path(path: &str) -> Option<&str>`:
-            // a trailing slash, an empty segment or a `.`/`..` segment gets 404 (or a redirect) by one documented rule.
+            // The one path rule: a path that is not canonical gets 404 here, before the health match, every
+            // middleware and the router read it. So all of them read the same string (docs/design/http.md).
+            if !is_canonical_path(head.uri.path()) {
+                return Ok::<_, std::convert::Infallible>(refusal(
+                    StatusCode::NOT_FOUND,
+                    "not found",
+                ));
+            }
             if head.method == http::Method::GET {
                 match head.uri.path() {
                     "/healthz" => return Ok::<_, std::convert::Infallible>(health(true)),

@@ -279,6 +279,28 @@ async fn forbid_restricted_answers_403_json_to_a_valid_restricted_session_and_40
     srv.stop().await;
 }
 
+/// Feature `melt-http-one-path-normalization`: `/orders/` and `/me/` are not canonical, so the one path rule answers
+/// 404 before the session layer reads them, with or without a session, and no handler runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_canonical_path_is_refused_before_session_auth() {
+    let env = Env::new().await;
+    let sessions = env.sessions();
+    let restricted = sessions.issue_restricted("alice").unwrap().token;
+    let (srv, reached) = serve(
+        sessions.clone(),
+        session_auth_with(sessions.clone(), named()),
+    )
+    .await;
+    for path in ["/orders/", "/me/", "//me", "/./me"] {
+        for cookie in [Some(restricted.as_str()), None] {
+            let r = call(srv.addr, "GET", path, cookie).await;
+            assert_eq!(r.status, 404, "{path}: {}", r.body);
+        }
+    }
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+    srv.stop().await;
+}
+
 /// The defeat run of feature `melt-auth-password-routes-consumer-gaps`: let `session_auth_with` accept a restricted
 /// session on a route it does not name, or let plain `session_auth` accept one, and this test fails.
 #[tokio::test(flavor = "multi_thread")]
@@ -295,10 +317,7 @@ async fn defeat_run_a_restricted_session_reaching_an_ordinary_route_is_refused()
         ),
     ] {
         let (srv, reached) = serve(sessions.clone(), layer).await;
-        // SCOUT(melt-http-one-path-normalization) TEST: `/orders/` and `/me/` are now non-canonical and get the one
-        // path rule's 404 (or redirect), not the session layer's 401/403. Split them out of this loop into a proposed
-        // test `a_non_canonical_path_is_refused_before_session_auth`, and keep `/orders` and `/ME` here.
-        for path in ["/orders", "/orders/", "/me/", "/ME"] {
+        for path in ["/orders", "/ME"] {
             let r = call(srv.addr, "GET", path, Some(&restricted)).await;
             assert_eq!(r.status, want, "{path}: {}", r.body);
         }

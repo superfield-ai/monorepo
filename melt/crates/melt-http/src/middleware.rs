@@ -159,9 +159,7 @@ pub(crate) fn observe(inner: Handler, observer: Option<SpanObserver>) -> Handler
         let observer = observer.clone();
         let start = Instant::now();
         let method = req.head.method.to_string();
-        // SCOUT(melt-http-one-path-normalization) EDIT: a second reading of the raw path. Read the canonical
-        // `Request::path` so Span.path matches what the router and every other middleware saw.
-        let path = req.head.uri.path().to_string();
+        let path = req.path().to_string();
         let ctx = req.ctx.clone();
         Box::pin(async move {
             let mut res = inner(req).await;
@@ -334,8 +332,8 @@ impl SessionAuthOptions {
 pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -> Middleware {
     let options = Arc::new(options);
     Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
-        // SCOUT(melt-http-one-path-normalization) EDIT: this and the restricted-route check below compare
-        // `req.path()` exactly. Keep them on the canonical path so a public or restricted entry means the route matched.
+        // This and the restricted-route check below compare `req.path()` exactly. It is the canonical path the
+        // router matches, so a public or restricted entry means that route.
         if options.public.iter().any(|p| p == req.path()) {
             return next.run(req);
         }
