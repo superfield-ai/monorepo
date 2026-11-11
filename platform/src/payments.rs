@@ -1168,9 +1168,6 @@ mod tests {
             .is_err());
     }
 
-    // SCOUT(plan-refile-untracked-strategy-items) TEST: this guard reads platform/docs/billing.md; the refiled
-    // payment-provider outcome recorded there must name no vendor, or the vendor list here changes with the chosen
-    // provider.
     #[test]
     fn no_vendor_is_named_outside_the_mock() {
         // Built from parts, so this test does not name them either.
