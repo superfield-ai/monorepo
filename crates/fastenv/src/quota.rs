@@ -41,6 +41,8 @@ use rustix::fd::{FromRawFd, OwnedFd};
 use rustix::ioctl::{Getter, Opcode, Setter};
 use serde::{Deserialize, Serialize};
 
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: library code importing `registry`; a delete or
+// feature flag of that module (lib.rs marker) forces this import and its uses to change.
 use crate::registry::QuotaMode;
 
 // ---------------------------------------------------------------------------

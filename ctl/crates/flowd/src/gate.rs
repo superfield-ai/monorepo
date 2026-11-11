@@ -61,6 +61,12 @@ impl GateContext {
     }
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the session id must reach the audit calls inside. Prefer a
+// sibling (e.g. resolve_gate_for_session taking the session, with resolve_gate passing None): changing this
+// signature changes about 30 callers (server.rs, release.rs, gate_gap_tests.rs, gate_trust_tests.rs,
+// gate_trunk_tests.rs, gate_pending_push_tests.rs, gate/tests.rs, server/release_tests.rs).
+// The session id reaches the inner audit calls on `request` itself (see the note above audit()), so no audit call here
+// or in release_gate.rs gains an argument.
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
 /// picking up after the peer check the caller (`server::handle_connection`)
 /// already performed. `uid`/`pid` are `SO_PEERCRED`'s, for the audit line;
@@ -138,6 +144,11 @@ pub fn resolve_gate(
     if request.command == "merge-feature" && !is_no_push_merge {
         resolve_merge_feature(&request, ctx, log_root, uid, pid, policy_entry, now)
     } else {
+        // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: for set-ci, set-default-branch,
+        // import, adopt-merged and a no-push merge flowd's whole answer is `done` and the caller writes the plan, so
+        // a stub socket answering `done` is indistinguishable (CTL-N-5). This arm stays: merge-feature --no-push
+        // still sends a gate request (ctl/src/cmd/completion.rs:465). Only the set-ci, set-default-branch, import and
+        // adopt-merged cases stop reaching it under the ctl-side option; under a root-owned-socket option nothing here changes.
         // §7.1's table, second row: "Policy + audit only; returns `done`.
         // The caller performs the local write." — nothing else for flowd
         // to do for `set-ci`/`set-default-branch`/`import`,
@@ -835,6 +846,12 @@ pub fn attempt_profile_admissible(
     crate::profile_limits::gate_evidence_check(&ctx.execution_profiles, name)
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: a v2 gate's audit line must name the session and
+// its uid, never uid 0. The uid already arrives as `uid` once the v2 handler passes the session's uid to resolve_gate.
+// Keep this signature: read the session id from the request, from a new server-only field on GateRequest
+// (#[serde(skip)], so a client cannot send it) that the v2 handler sets after admission; the 24 GateRequest literals
+// gain `admitted_session_id: None`. Then none of the 19 audit( calls (16 in this file, 3 in release_gate.rs) change.
+// If a parameter is added here instead, every one of those 19 calls changes.
 pub(crate) fn audit(
     log_root: &Path,
     uid: u32,
@@ -844,6 +861,7 @@ pub(crate) fn audit(
     detail: &str,
     policy_entry: Option<usize>,
 ) {
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: this literal gains the new `session_id` field.
     let line = GateAuditLine {
         ts: crate::ledger::now_ts(),
         uid,
@@ -921,6 +939,9 @@ impl GateEngine {
 }
 
 impl forge_flowd_protocol::GateBackend for GateEngine {
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: take the admitted session, e.g.
+    // `fn perform_gate(&self, session: &GateSession, action: &GateAction)` with GateSession { session_id, uid, project },
+    // and build every GateRequest's `project` from session.project, refusing an args.project that differs (CTL-N-7).
     fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError> {
         let ctx = (self.context_provider)();
         let now = std::time::SystemTime::now()
@@ -933,6 +954,7 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "set-ci".to_string(),
+                // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the fixed project "ctl" becomes the session's bound project.
                 project: "ctl".to_string(),
                 feature_id: feature_id.clone(),
                 repo: "".to_string(),
@@ -943,6 +965,8 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "merge-feature".to_string(),
+                // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the project comes from the caller's
+                // own args here; use the session's project and refuse an args.project that names another one.
                 project: args
                     .get("project")
                     .and_then(|v| v.as_str())
@@ -961,6 +985,7 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "set-default-branch".to_string(),
+                // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the fixed project "ctl" becomes the session's bound project.
                 project: "ctl".to_string(),
                 feature_id: "".to_string(),
                 repo: "".to_string(),
@@ -971,6 +996,7 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "release-tag".to_string(),
+                // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: same as merge-feature: session's project, refuse a different args.project.
                 project: args
                     .get("project")
                     .and_then(|v| v.as_str())
@@ -989,6 +1015,7 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "adopt-merged".to_string(),
+                // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: same as merge-feature: session's project, refuse a different args.project.
                 project: args
                     .get("project")
                     .and_then(|v| v.as_str())
@@ -1003,6 +1030,7 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "import".to_string(),
+                // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the fixed project "ctl" becomes the session's bound project.
                 project: "ctl".to_string(),
                 feature_id: "".to_string(),
                 repo: "".to_string(),
@@ -1011,6 +1039,8 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
             },
         };
 
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: uid 0 and pid 0 make every v2 gate match
+        // and audit as root; pass the session's uid (and its session id for the audit line) instead.
         let response = resolve_gate(req, &ctx, &self.log_root, 0, 0, now);
         match response {
             forge_core::bound::wire::GateResponse::Done { output } => {

@@ -517,6 +517,11 @@ impl HoldLauncher for RelayHold {
             status: status_r,
             wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
             output: None,
+            // SCOUT(fastenv-every-release-confirms-cleanup) TEST: this launcher reports a real agent
+            // pid, so the delete route of kill_relay_agent would leave the daemon unable to kill it
+            // (the agent has PDEATHSIG, but the cleanup is no longer asserted). The pidfd route
+            // changes the Held.relay_agent type, so this field and the SIGKILL of `a` above change.
+            // Check the agent-gone test further down.
             relay_agent,
         })
     }
@@ -831,6 +836,7 @@ fn grant() -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
         delegate: false,
     }
 }
@@ -1651,6 +1657,13 @@ fn a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused(
     let _ = dir;
 }
 
+// SCOUT(fastenv-egress-slots-survive-and-revoke) TEST: add three relay tests here:
+// `a_first_outbound_connection_at_31_seconds_after_prepare_succeeds` (defeat run: restore the
+// 30 second return and it fails), `a_destination_reset_ends_the_pump_thread` (the destination
+// answers with a TCP reset while the job keeps its end open; the relay thread count returns to its
+// earlier value), and `a_revoke_during_connect_lets_no_byte_flow` (revoke while the declared
+// destination delays its accept; no byte reaches either side afterwards). None exists today: every
+// connection in this file opens at once.
 /// Revocation closes a pair that is already carrying bytes, and refuses every
 /// open after it. Expiry does the same without anyone acting.
 #[test]

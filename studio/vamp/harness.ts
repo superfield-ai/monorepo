@@ -372,6 +372,8 @@ export class Harness {
     actor: string;
     role: string;
     seed?: string;
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: add `vouch?: string;` to this argument type (and `vouch` to the
+    // destructured names above) so studio.ts can open the agent actor with its minted vouch secret.
     token?: string;
   } & ActorOptionSlots): Promise<Actor> {
     if (!session || !actor || !role) {
@@ -407,6 +409,8 @@ export class Harness {
     // the default actor URL is unchanged; the runtime reads them and the store forwards
     // them on the join frame.
     if (seed) params.set('seed', seed);
+    // SCOUT(studio-token-gate-origin-and-baseline) ADD: accept `vouch?: string` and carry it to the join frame without
+    // placing it in the URL query (SUITE-1/SUITE-15); likewise move `token` out of the query into the fragment.
     if (token) params.set('token', token);
     const url = `${this.baseUrl}${this.clientPath}?${params.toString()}`;
 

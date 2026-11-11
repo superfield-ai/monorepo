@@ -50,6 +50,9 @@ fn lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) EDIT: a third traceparent parser (trims, rejects a fifth segment). Have it
+// call `melt_quic::TraceContext::parse` (or one shared helper) and keep the conversion to the melt-inference
+// `TraceContext`, or record in the handoff why it stays.
 /// The parent a worker hands the client, from a W3C version 00 `traceparent` such as a queue task's. Anything else,
 /// including an all-zero trace or span id, is `None`, and the client then starts a new trace.
 pub fn parent_from_traceparent(traceparent: &str) -> Option<TraceContext> {

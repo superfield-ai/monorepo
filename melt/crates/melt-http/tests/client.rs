@@ -181,6 +181,7 @@ async fn a_call_made_inside_a_handler_joins_the_callers_trace() {
     down.stop().await;
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` takes an `Authenticator`; build one here.
 #[tokio::test]
 async fn bearer_token_is_attached_and_can_be_replaced() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");

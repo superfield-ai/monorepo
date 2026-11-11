@@ -10,6 +10,8 @@ The design of record is [`docs/git-backed-design.md`](docs/git-backed-design.md)
 
 ## What is built and what is specified only
 
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: only `sharp symbol-selection` has a consumer (ci/select-packages.sh); the owner records keep (consumer and milestone), flag, or delete for the rest (land, merge, mono, task, episode, hooks; about 14,900 lines) in docs/engineering-strategy.md, and a delete is filed as its own feature. -->
+
 Built, with tests, in this crate:
 
 - every verb of the §10 table except `watch` and `mono land`: reading, changesets, projections and dilemmas, the gate and `land`, the operation log and `undo`, tasks on episode refs, `admit`, transport, and the monorepo projection over local members;
@@ -32,6 +34,8 @@ Specified only, with no code behind it:
 cargo build -p sharp --bin sharp            # target/debug/sharp
 cargo install --path crates/sharp           # ~/.cargo/bin/sharp
 ```
+
+<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, the next paragraph must say the gate command and pre-merge hooks come from the target (trunk) tip's `.sharp/policy.toml` and `.sharp/hooks`, never from the candidate, and that semantic merge starts rust-analyzer with build scripts and proc macros off. -->
 
 Sharp has no runtime dependency. The gate (§7) runs whatever the tree asks for: `cargo check` when the tree holds `Cargo.toml`, `tsc --noEmit` for `tsconfig.json`, `go vet` for `go.mod`, or the command in `.sharp/policy.toml`. Language servers (`rust-analyzer`, the tsserver bridge) are optional and found at run time.
 

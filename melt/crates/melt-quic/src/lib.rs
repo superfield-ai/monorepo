@@ -42,8 +42,14 @@ pub use peer::Peer;
 pub use quinn::{RecvStream, SendStream};
 pub use server::{Call, Responder, ResponseWriter, Server, ServerConnection};
 
+// SCOUT(melt-protocol-dead-surface-removal) DOC: the ALPN already fixes the protocol version, so the frame version
+// byte in frame.rs repeats it. If the byte goes, change the "Frame layout" block in the module doc above to drop
+// `version:u8 (1)` from both frames; keep the ALPN as the one version marker.
 /// The ALPN protocol id. A peer that does not offer it cannot connect.
 pub const ALPN: &[u8] = b"melt-quic/1";
+// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: the module doc above says a blocking server buffers an
+// ordinary call up to this cap. State the bound per not-yet-authorized connection (streams times cap) and the
+// fingerprint check that now runs before any body is buffered.
 /// Largest body `read_body` and `Connection::call` accept unless the caller gives another limit.
 pub const DEFAULT_MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest piece of a streamed body a handler or a client holds at once.

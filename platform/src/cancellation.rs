@@ -12,6 +12,9 @@
 //!   executor reports it stopped, then `cleanup_pending` until that report's inventory lists no child and no
 //!   credential grant. Only then is it `interrupted`. A request no executor ever held is `canceled`. An operation
 //!   the executor accepted and then lost leaves the request `unknown`, never `canceled`.
+// SCOUT(platform-remove-caller-as-executor-routes) EDIT: with the caller result routes gone, only the dispatcher
+// records a result; drop 'or the API', and 'no path publishes a result or artifact' now holds because no caller route
+// exists.
 //! - The first terminal outcome wins. A result the dispatcher or the API records before the cancel keeps the
 //!   request, and the cancel answers `409 already_terminal`. After the cancel, no path publishes a result or
 //!   artifact for the request and nothing bills it.
@@ -171,6 +174,13 @@ fn request_locked(
         ],
     )
     .map_err(dave::pg)?;
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: when `state` is "canceled" (nothing downstream), set
+    // `expires_at` on this request and on its `source_snapshots` row here, so retention cleanup releases the
+    // snapshot directory and its pin ref.
+    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: when `state` is "canceled" (not downstream),
+    // release the request's admission reservation (its usage identity) here, in this transaction, whether or not a
+    // dispatch row exists, exactly once. A queued request with no dispatch row yet (the dispatch sweep creates rows
+    // lazily) skips the `dispatch_status.is_some()` branch below and would keep its reservation.
     c.query(
         "update service_requests set status = $2 where request_id = $1::uuid",
         &[Some(request_id), Some(state)],
@@ -186,6 +196,8 @@ fn request_locked(
         )
         .map_err(dave::pg)?;
     } else if dispatch_status.is_some() {
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: a canceled pending dispatch never runs; its
+        // admission reservation is released by the cancel-record marker above, not again here.
         c.query(
             "update service_request_dispatches
              set status = 'canceled', last_error = 'canceled', claim_token = null, claim_expires_at = null,
@@ -261,6 +273,8 @@ pub fn reconcile(
         .map_err(dave::pg)?;
     let Some(row) = r.rows.first() else {
         // A dispatch record moved to canceling without its cancellation row. Nothing can confirm more than this.
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: if this ends the request, release its admission
+        // reservation (usage identity) in this transaction.
         c.query(
             "update service_request_dispatches
              set status = 'canceled', last_error = 'cancel_record_missing', claim_token = null,
@@ -472,6 +486,10 @@ fn finish(
         if moved.rows.is_empty() {
             return Ok(());
         }
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: the cancel ends here (canceled, interrupted,
+        // unknown): release the request's admission reservation (usage identity) in this transaction, exactly once.
+        // SCOUT(platform-request-storage-released-and-bounded) EDIT: a cancel that ends (`canceled`, `interrupted`,
+        // `unknown`) sets `expires_at` on the request and its snapshot in this same transaction, so cleanup releases them.
         c.query(
             "update service_requests set status = $2 where request_id = $1::uuid",
             &[Some(request_id), Some(state)],

@@ -16,6 +16,8 @@ use crate::{Error, Identity, Peer, RequestHead, Result, Trust, ALPN};
 /// Reset code sent when a stream breaks the frame layout, for example a missing trace context.
 const RESET_PROTOCOL: u32 = 1;
 
+// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: add the handshake-result receiver field here (handshakes
+// run in spawned tasks with a deadline), and set it where `bind` builds `Ok(Server { endpoint })`.
 pub struct Server {
     endpoint: quinn::Endpoint,
 }
@@ -38,14 +40,21 @@ impl Server {
             QuicServerConfig::try_from(Arc::new(tls)).map_err(|e| Error::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
         let mut transport = quinn::TransportConfig::default();
+        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: 128 streams times a 16 MiB buffered body is
+        // 2 GiB per connection before any handler authorizes the peer (MELT-N-5). Bound and document what a
+        // not-yet-authorized peer can hold (streams times the pre-authorization body cap, and a connection cap).
         transport.max_concurrent_bidi_streams(128u32.into());
         transport.max_concurrent_uni_streams(0u32.into());
+        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: a handshake deadline shorter than this 30 s idle
+        // timeout (proposed `pub const HANDSHAKE_TIMEOUT: Duration`), applied to each spawned handshake in `accept`.
         transport.max_idle_timeout(Some(
             Duration::from_secs(30).try_into().expect("idle timeout"),
         ));
         cfg.transport_config(Arc::new(transport));
         let endpoint =
             quinn::Endpoint::server(cfg, addr).map_err(|e| Error::Config(e.to_string()))?;
+        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: build the handshake-result channel and spawn
+        // the accept pump here when `Server` gains its receiver field; `serve` then reads that receiver.
         Ok(Server { endpoint })
     }
 
@@ -55,6 +64,9 @@ impl Server {
             .expect("bound endpoint has an address")
     }
 
+    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this awaits each handshake inline, so one stalled
+    // ClientHello blocks every new connection (MELT-N-4). Spawn a task per `Incoming` with the handshake deadline and
+    // hand finished connections to `accept` through a channel (the `Server` struct gains its receiver).
     /// The next connection whose handshake succeeds. A peer that fails mutual TLS never appears here.
     pub async fn accept(&self) -> Option<ServerConnection> {
         loop {

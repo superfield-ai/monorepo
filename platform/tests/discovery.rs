@@ -172,6 +172,9 @@ fn only_the_versioned_document_is_open_and_other_methods_and_paths_fail() {
         )),
         401
     );
+    // SCOUT(melt-http-one-path-normalization) TEST: `/.well-known/` has a trailing slash, so the one canonical-path
+    // rule may refuse it (404 or redirect) before the auth layer; change this 401 to the rule's documented answer.
+    // Keep the `/extra` case above at 401, it is canonical.
     assert_eq!(status(&request(p, "GET", "/.well-known/", None)), 401);
 
     // The origin document never promises claims, because the origin cannot know whether a database is

@@ -127,6 +127,8 @@ impl CustomerEdge {
         let mut builder = http::Request::builder()
             .method(head.method.clone())
             .uri(format!("http://{}{target}", up.addr));
+        // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: also skip client-sent `x-forwarded-*` and `forwarded`
+        // headers here; `builder.header` appends, so today the client's forged value stays ahead of the edge's own.
         for (name, value) in head.headers.iter() {
             if !hop_by_hop(name.as_str()) && name != header::HOST {
                 builder = builder.header(name, value);

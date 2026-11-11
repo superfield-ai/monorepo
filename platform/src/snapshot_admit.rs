@@ -126,6 +126,9 @@ pub fn admit(
     let entries = preflight(&listing, limits)?;
     drop(listing);
 
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: every admission writes a fresh snapshot directory (up
+    // to the 25 MiB `max_bytes`) and a pin ref, with no per-tenant bound; if the quota path is chosen, check the
+    // tenant's live snapshot bytes plus this preflight's total against a tenant cap here, before `build`.
     let snapshot_id = uuid::Uuid::new_v4().to_string();
     let snap_base = root.join("snapshots").join(tenant);
     let snap_dir = snap_base.join(&snapshot_id);

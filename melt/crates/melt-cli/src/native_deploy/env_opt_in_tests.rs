@@ -431,6 +431,7 @@ fn fastenv(dir: &Path) -> Fastenv {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted (melt builds fastenv's Grant).
         delegate: false,
     };
     let token = auth
@@ -628,6 +629,8 @@ fn core(dir: &Path, fe: &Fastenv, profile: Profile) -> Core {
         Daemon::bind(DaemonConfig {
             socket_path: socket.clone(),
             allowed_uids: BTreeSet::from([me()]),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add `key_store_dir: None` if DaemonConfig gains the
+            // field.
             frame_deadline: Duration::from_secs(5),
         })
         .unwrap()

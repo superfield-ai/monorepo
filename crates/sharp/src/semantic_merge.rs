@@ -507,6 +507,10 @@ async fn start_ra_client(
         workspace_root: root.to_path_buf(),
         timeout_ms: opts.ra_timeout_ms,
     })?;
+    // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: this starts rust-analyzer with no options, so
+    // the merged code's build scripts and proc macros run on the host (SUITE-10); start it with the same hardening
+    // options symbol_graph.rs sets (buildScripts off, procMacro off, checkOnSave false, cachePriming off), ideally by
+    // making them RustAnalyzerClient::new's default.
     client.start().await?;
     Ok(client)
 }

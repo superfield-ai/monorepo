@@ -123,6 +123,13 @@ pub fn capability_registry(capabilities_json: &Value) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: validate `spec` against the full chord/schema.json
+// with a real JSON Schema validator (compiled once, passed in beside the registries) so additionalProperties, the banned
+// control-flow keys such as `script`, and prop value types fail as `schema`; keep the version-skew and unknown-component
+// or unknown-capability kinds on top (SUITE-5). Every caller (server.rs validate_handler, vamp.rs run_checks) changes with it.
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: new signature
+// `pub fn validate_spec(spec: &Value, schema: &Validator, known_components: &BTreeSet<String>, known_capabilities: &BTreeSet<String>) -> Observation`;
+// the server.rs caller, the vamp.rs caller and the tests in this module change with it.
 /// Validate a parsed domain spec against the frozen `chord/` contract and
 /// return the [`Observation`] a conformant implementation must produce.
 ///
@@ -268,6 +275,9 @@ mod tests {
         })
     }
 
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: every validate_spec call in this module passes the
+    // compiled schema once the signature changes; add `reject_on_script_key`, `reject_on_extra_property` and
+    // `reject_on_bad_prop_type` beside these.
     #[test]
     fn accept_on_valid_spec() {
         let components = component_registry(&schema_json());

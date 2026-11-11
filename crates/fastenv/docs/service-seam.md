@@ -53,6 +53,8 @@ fastenv server speaks version 1.
 
 ## Transport
 
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: fastenv serve no longer binds this version 0 socket by default; say it is opt-in (or gone), ungated and has no line bound, and drop "The default is <root>/service/fastenv.sock". -->
+
 `fastenv serve [--socket PATH]` listens on a unix socket. The default is
 `<root>/service/fastenv.sock`. The socket is mode 0600, so only the owner
 connects. A connection carries any number of requests. Each request is one
@@ -300,6 +302,8 @@ Evidence is the unit and integration tests of `fastenv-backend-trait`
 They run against a test double and the migration provider. No fastenv server and
 no container ran for them.
 
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: in the "Socket grant (socket_grant.rs)" row below, replace "Not wired to fastenv serve" and "delegation" with the new state: the version 0 socket is not bound by default, and delegation is deleted or names its caller. -->
+
 | Part                                                               | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Version negotiation, unknown version and field refusal             | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -415,6 +419,8 @@ independent processes while the connection creator remains alive. It ran no
 container, no namespace launcher and no `fastenv serve`. It is developer-host
 (advisory) evidence.
 
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: in the rules below, the "Delegation" and "revoke_token" sentences go if those verbs are deleted, and the "Requests" read list must drop list, adopt, diff and du and point to the one verb table (verb, read or mutation, charge). The `grant-wider-than-parent` and `delegation-not-granted` reasons in the error table further down (the "Delegation or budget rules" row) go with delegate_token too. -->
+
 Rules as implemented:
 
 - A token is `fgt1.<service generation>.<hex claims>.<hex HMAC-SHA256>`. The key
@@ -487,6 +493,9 @@ Rules as implemented:
   record. `end_job` and `retire_incarnation` revoke by job and by incarnation.
   An incarnation the journal shows as exited, failed or removed ends its tokens
   on the next request, whether or not anyone called `retire_incarnation`.
+
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: delete the Delegation and revoke_token sentences in the bullet below if those verbs go. -->
+
 - Delegation is the `delegate_token` request. The parent needs `delegate` in its
   grant, which is false by default. A child grant that is not a subset of its
   parent is refused (`grant-wider-than-parent`). It is never clamped. A child
@@ -496,6 +505,9 @@ Rules as implemented:
 - Budget: `mutation_budget` counts admitted mutations. A mutation is charged to
   the token and every ancestor under one lock, or to none. A charge is not
   refunded when the operation later fails.
+
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: in the bullet below drop list, adopt, diff and du from the read list and point to the one verb table (verb, read or mutation, charge); drop the version 0 fork-ownership sentences too if fork leaves the gate table. -->
+
 - Requests: every operation named in the grant is checked, reads (`status`,
   `list`, `adopt`, `events`, `logs`, `diff`, `du`) the same as mutations. A
   scope is `(deployment_id, service_id)`. Image, endpoint, mount, tier, profile
@@ -524,6 +536,8 @@ refusals in the safe direction, and the owner has not ruled on the spelling:
 | `operation-not-granted`, `scope-denied`, `scope-required`, `not-granted`                                                        | The grant lacks the operation, the scope, a scope on the request, or a named item |
 | `grant-wider-than-parent`, `delegation-not-granted`, `ttl-invalid`, `budget-exhausted`                                          | Delegation or budget rules                                                        |
 | `host-hook-refused`, `host-path-refused`, `host-account-unauthorized`, `reserved-attribute`, `unsupported-tier`, `not-enrolled` | The refused-outright list, an unenrolled principal, or a foreign host account     |
+
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: the first bullet below must say the ungated version 0 seam is no longer bound by fastenv serve by default (or is deleted). -->
 
 Not implemented by this feature, and not claimed:
 
@@ -1133,6 +1147,8 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
   launcher does not list `relay`.
 - `ns::FEATURES` now lists `pinned-root`. That is the launcher feature this build needs, so a stale installed
   launcher is detected and the grant-host test reports "not run" naming it.
+
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: drop "also opens ... beside the existing fork and exec seam. Without both flags nothing changes" in the paragraph below; fastenv serve binds no version 0 socket by default. -->
 
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
 (`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
@@ -1856,6 +1872,8 @@ What each operation does:
 - `operation` returns the stored operation of a request ID under the presenting
   principal. A request the principal never made is `not_found`, never success.
 
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: replace "the gate reads the operation from body.op or from query" with: one function names the verb of a line, the gate and the server both use it, and a line carrying both query and body.op is refused. -->
+
 Authority. Every request line presents a `fgt1` job token and is bound to the
 kernel's `SCM_CREDENTIALS` for the process that wrote that line, pinned through
 a pidfd (`socket_grant`). The principal, the scope, the image, the tier, the
@@ -1948,6 +1966,9 @@ Not implemented by this feature, and not claimed:
 - Volumes, the per-grant caps on log retention, connections and network
   buffers, and limit-event delivery. `prepare` takes the workload reservation
   and nothing else.
+
+<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: the bullet below "fastenv serve still serves version 0 only" must change: fastenv serve binds no version 0 socket by default and serves version 1 with --wire-socket. -->
+
 - No operator command issues a token, and `fastenv serve` still serves version 0
   only. `service::serve_v1` takes a `Server` a caller built, and the only
   callers are the tests above.
@@ -3073,6 +3094,8 @@ run was refused 48 times, then `slots-exhausted`, and read `unhealthy`. Melt's g
 `a_probe_that_finds_nothing_accepting_spends_no_pair` (100 probes on 4 pairs,
 then ready) and its defeat run on any host.
 
+<!-- SCOUT(fastenv-egress-slots-survive-and-revoke) DOC: add to the paragraph below that a revoke also covers a slot that is mid-connect (the flag is read again once the pair goes live), that an egress slot waits for the job's open for the job's whole life (no 30 second bound), and that the pump ends when either side hangs up or resets. Record the 31 second reproduction result here. -->
+
 **Expiry and revocation close pairs, not only the next open.** Every open
 checks the grant's expiry and its revocation first. `Relay::revoke` shuts down
 every daemon-side end of a pair that is carrying bytes, so revocation reaches
@@ -3630,6 +3653,9 @@ Feature `fastenv-agent-job-mounts-and-exit`. Code: `crates/fastenv/src/wire_serv
 
 - **Agent volumes mount into a job.** A spec volume whose name starts with `ctl-agent-` is routed to the agent store only, never to the operator's `Config::volumes`. `plan_mounts` finds it under the presenting principal's own store (`tree_dir`) and binds its `tree/` at the spec's path, read-only exactly when the spec says so. The grant names the volume first: the gate refuses a `create` whose `volumes[].name` is not in the grant's `mounts`. A volume of another principal, a volume nobody made, a name under a daemon without `Config::agent_volumes` and a `tree` that is a symlink are each refused at `prepare` as `mount-refused: <name>: unknown-volume`. Nothing is charged and no code runs.
 - **Not enforced.** Two live jobs of one principal that name the same writable agent volume are not fenced against each other. ctl creates each turn's volumes under names it never reuses. Operator volumes keep their exclusive-writer fence.
+
+<!-- SCOUT(fastenv-every-release-confirms-cleanup) DOC: in the bullet below, release and detach now follow confirm_cleanup; on Pending the charge, volumes and deadline stay and the incarnation is unresolved. Rewrite "The cgroup directory stays for remove" to match the agent_inventory fix chosen in agent_wire.rs (inventory_of_dir marker). The table rows naming detach_volumes for remove and abandon_prepared further up cannot carry a marker. -->
+
 - **A job's own exit is recorded.** After `activate` a thread takes the job's reaper and blocks until the launcher's process ends. When the incarnation is still `running` it moves it to `exited` with `exit: {code: N}` (a signal death is code 128 plus the signal), kills what the entrypoint left by cgroup, closes the relay, releases the charge and detaches volumes. The data stays. The cgroup directory stays for `remove`, so `agent_inventory` answers `exited` and `agent_output` answers the ended stream without a `stop`. A job `stop` is ending is recorded by `stop`. A stop after a self exit is refused by the journal as an incarnation state, and `remove` follows an exited job directly.
 
 **What ran.** `wire_agent_job.rs`: a job that writes into the worktree copy and the login home and exits 3, with the principal's trees bound read-write, the files on disk, the exit recorded and both frames answering; a read-only bind; a volume the grant does not name; a volume of another principal and an absent one; a daemon without the volume frames; the earlier three-frame test now ending by itself and removed without a stop. Defeat run `defeat_run_recording_the_exit_only_through_stop_leaves_a_self_exit_running`: with the supervisor off the job stays `running` with no exit.
@@ -3876,6 +3902,9 @@ What it does:
 - **Descendants are narrowed in place where that is possible, deepest first.** Cgroup ceilings are lowered and the scope's spawner replaces its pinned policy with `Order::Narrow` (launcher feature `nest-narrow`; `ParentAuthority::narrow`). Approvals made against the old version are then stale at the spawner (`stale-policy`), and a wider request is refused at the spawner on the narrower pinned ceilings, so layer 2 is narrowed too, not only the host's layer 1.
 - **What cannot be narrowed in place is ended.** A scope that holds a grant whose access the new boundary removes or lowers, a delegable bind its parent grant no longer allows, or a depth past the new maximum, is ended with its subtree and observed empty by the kernel's recursive view. A narrowing the runtime cannot do is escalated to the same ending and never skipped: a cgroup driver that cannot lower a ceiling, or a spawner whose launcher does not list `nest-narrow`. Usage already above a new ceiling is not a narrowing: that scope is ended and observed.
 - **Mediated authority that cannot be narrowed in place is revoked for the scopes whose policy changed.** A signed token, a relay grant, a prepared credential record and a controller lease are withdrawn for the narrowed, the ended and the tightened scope, and the owner issues new ones under the new version. Each plane then reads the authority back. The four planes are named `child-tokens`, `relays`, `credentials` and `controller-expiry`. A request that requires a plane which is not wired is refused as unsupported (`PlaneUnsupported`), and a transaction that recorded a plane stays pending if a restart no longer wires it.
+
+<!-- SCOUT(fastenv-egress-slots-survive-and-revoke) DOC: this bullet must say the relays plane reports clean only when the relay is revoked and no pair is live (live_pairs is zero), not on the revoked flag alone. -->
+
 - **Verification reads the enforcing parts, not the enforcing call.** The spawner's pinned version comes from a ping, the ceilings and usage come from the cgroup files, a scope that was ended must be `Closed` in the tree and recursively empty in the kernel's view, and each plane reports the authority it still sees. Anything not observed is pending with the residual named, the fence up and the previous policy in force. A retry (`Tightener::retry`) runs the same transaction again.
 - **A restart keeps the fence and says what is left.** `Tightener::recover` re-fences every unresolved transaction first, then ends every open scope (the runtime adopts nothing), then commits only what it observes. A scope that cannot be observed ended leaves the transaction pending with that scope in the residual list. The commit and the release of the fence are separate durable records, so a crash between them leaves a committed policy with the fence still up until recovery releases it.
 
@@ -4291,6 +4320,8 @@ This contract reflects the confirmed canonical owner requirements. Mechanism
 feasibility is prototyped under bounded tasks without weakening security invariants.
 
 ### CCSD baseline
+
+<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: list `KeyDelete` (owner delete) and the per-UID quota with the key operations below, or scripts/check-runtime-contract.sh fails. -->
 
 CCSD implements four operations today: `Ping`, `KeyCreate`, `KeyInspect` and
 `KeySign` (`ccsd/crates/protocol`, `ccsd/crates/core/src/keys.rs`). They serve

@@ -571,6 +571,9 @@ impl Drop for CountingSocket {
     }
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: run_gate drives set-default-branch, and the v1_gate_* tests
+// that call it assert exit 6 or socket use. If set-default-branch leaves the gate family, drive a command that still
+// gates (merge-feature or release-tag) here and update this doc comment.
 /// Run `forgectl set-default-branch main` (a gate-family command that reaches
 /// flowd before any plan store is read) under a scratch operator config.
 fn run_gate(dir: &Path, global_yaml: &str) -> Output {

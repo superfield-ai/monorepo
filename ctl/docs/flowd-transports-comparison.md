@@ -134,6 +134,8 @@ Rationale:
 5. **Prototype Isolation**: `crates/flowd-proto-http` is retained as a benchmark
    reference only and is excluded from the workspace and production dependencies.
 
+<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: item 5 above says crates/flowd-proto-http is retained as a benchmark reference; it is deleted. Also update the package-count and artifact-size table rows, the test_dependency_packaging_single_production_carrier bullet, and the file tree below. -->
+
 ## Verified Test Coverage
 
 The following test suites verify the corrected carrier, auth, and packaging invariants:

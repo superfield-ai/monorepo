@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 use crate::support;
 use support::lib_helpers::{start_scratch_flowd_granting, xdg_config_home_for};
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) REMOVE: decision pending: goes with adopt_merged_refuses_without_a_flowd_grant.
 const EXIT_CAPABILITY: i32 = 3;
 const EXIT_REFUSED: i32 = 6;
 
@@ -93,6 +94,9 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
     (root, repo, store, on_trunk, off_trunk)
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the adopt-merged gate round trip is
+// removed, drop start_scratch_flowd_granting/xdg_config_home_for from the tests in this file; if the socket is bound
+// to a root-owned config, update the setup so the scratch socket is still honoured.
 #[test]
 fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let (root, repo, store, on_trunk, off_trunk) = setup("flow");
@@ -190,6 +194,9 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) TEST: decision pending: this test asserts EXIT_CAPABILITY from a
+// flowd that grants only merge-feature, the behaviour the change removes for adopt-merged. If adopt-merged no longer
+// asks flowd, delete it (or invert it so a no-grant or stub flowd is ignored) and drop the EXIT_CAPABILITY const.
 /// No grant, no adoption: flowd's policy decides, and the refusal names the
 /// `policy.yaml` entry to add. The plan is
 /// untouched either way.

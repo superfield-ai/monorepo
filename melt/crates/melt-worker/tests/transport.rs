@@ -479,6 +479,8 @@ fn real_api_and_registered_worker_processes_execute_without_db_credentials() {
         || {
             let accepting = env
                 .queue
+                // SCOUT(melt-queue-tenant-scope-scout) EDIT: forced to change if list_workers gains a tenant argument
+                // (the same call recurs later in this file and in tests/payload_handoff.rs).
                 .list_workers("coder")
                 .unwrap()
                 .iter()
@@ -590,6 +592,8 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         .unwrap();
 
     // Unenrolled certificate (valid CA, not bound in WorkerApiHandler) is refused with 401 before queue calls.
+    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: with the transport admit check this unenrolled
+    // certificate's connection is closed before any call, so the expected error below changes from `Rejected`.
     let api_stranger = QuicWorkerApi::connect(
         env.addr(),
         "localhost",
@@ -637,6 +641,8 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         api_b_spoofing_a.wait_wake("coder", &id_a, Duration::from_millis(50)),
         Err(ApiError::Rejected(_))
     ));
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: this raw OP_DRAIN body names tenant_a/coder/worker-a/inc-a1 to prove a spoof is refused with 403;
+    // the body fields go, or the test is rewritten for fingerprint-derived scope.
     let (drain_status, _) = api_b_spoofing_a
         .raw_call(
             OP_DRAIN,
@@ -654,6 +660,9 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
     );
 
     // Worker A spoofing another tenant, another agent_type, or another incarnation is refused with 403.
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: these three bodies spoof tenant, agent_type and incarnation and expect 403 from the
+    // tenant_mismatch, type_mismatch and incarnation_mismatch checks that go if scope comes from the fingerprint.
+    // Rewrite as "a body scope field is ignored and the fingerprint decides", or delete.
     for bad_body in [
         json!({
             "tenant": "tenant_b",
@@ -681,6 +690,9 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         assert_eq!(st, 403, "mismatched scope must be refused: {bad_body}");
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) TEST: no test has a controller read another tenant's queue
+    // (scheduler.pending, scheduler.workers, scheduler.idle) or enroll for another agent type; the defeat test for the
+    // decision goes here (state none exists in the decision).
     // Controller from tenant_b attempting to drain worker-a in tenant_a is refused with 403.
     let ctrl_b = QuicControllerClient::connect(
         env.addr(),
@@ -697,6 +709,8 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
 
     // Confirm the task is still untouched in pending and worker-a is still Accepting!
     assert_eq!(env.task_status(&task_id), ("pending".into(), None));
+    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: this count includes the stranger's 401 refusals,
+    // which drop out once unenrolled peers are refused at the transport; recount it.
     assert!(env.handler.rejected_calls() >= 8);
 
     // --- DEFEAT RUN 1: Remove caller/incarnation authorization before queue calls ---
@@ -762,6 +776,8 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
             incarnation: "inc-a2".into(),
         },
     );
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: this raw OP_REGISTER body carries the four scope fields and expects 403 for a stale incarnation;
+    // adjust it if scope comes from the fingerprint.
     let (stale_st, _) = api_a
         .raw_call(
             OP_REGISTER,
@@ -1801,6 +1817,8 @@ fn park_over_quic_is_bound_to_the_claim_owner() {
     assert_eq!(live.id, task_id);
     assert_ne!(live.token, stale.token);
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: this closure builds a worker body with the four scope fields (tenant, agent_type, worker_id,
+    // incarnation); drop them if scope comes from the fingerprint.
     let body = |s: &WorkerScope, token: &str| {
         json!({
             "tenant": s.tenant,

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: deleted with melt-inference, with its selftest
+# and its two lines in scripts/ci-gates.sh.
 # check-melt-inference-deps.sh — melt-inference's dependency rules (feature melt-inference-client).
 #
 # For every dependency melt-inference declares, and every crate that only melt-inference brings into Cargo.lock

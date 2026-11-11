@@ -222,6 +222,9 @@ pub mod wire {
     use crate::types::SandboxConfig;
     use serde::{Deserialize, Serialize};
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: second PROTOCOL_VERSION (also
+    // crate::protocol::PROTOCOL_VERSION, both 1); keep one, e.g. `pub use crate::protocol::PROTOCOL_VERSION;` here, or
+    // rename this one to a distinct wire constant; the `protocol: 1` literals in flowd/src/gate.rs's v2 path use it too.
     /// `docs/technical/daemon.md` §4: "Every request carries `protocol: 1`."
     pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -589,6 +592,9 @@ pub mod wire {
         /// which command this is.
         pub repo: String,
         pub args: serde_json::Value,
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: a server-only
+        // `#[serde(skip)] pub admitted_session_id: Option<String>` that flowd's v2 gate handler sets after admission,
+        // so gate.rs audit() names the session without a new parameter; every GateRequest literal gains `None`.
         /// Opaque session credential for session-routed legacy listener mode.
         #[serde(default)]
         pub session_token: Option<String>,

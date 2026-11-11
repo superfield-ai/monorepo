@@ -599,6 +599,8 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.error(), "conflict");
     assert_eq!(agents_in(&mut api, &org.tenant), 4);
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `409 already_enrolled` on the open enrollment challenge
+    // route tells a caller the key exists; once it answers one refusal, assert that refusal here.
     // A second approval of an enrolled key gets no second agent.
     let (_, addr_again, _) = pairing(&api);
     let r = enrollment_challenge(&api, &org.tenant, &addr_again, &public_of(&x));
@@ -644,6 +646,8 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
             "public_key": public_of(&x),
         })),
     );
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the dead `provision` branch is deleted; update this
+    // `403 recovery_key_bound_at_claim` expectation to the generic unknown-action refusal.
     assert_eq!(r.status, 403, "{}", r.body);
     assert_eq!(r.error(), "recovery_key_bound_at_claim");
     let b_own = home.0.join("b-own.key");
@@ -669,6 +673,8 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
         &state_b,
     );
     assert!(err.contains("key_mismatch"), "{err}");
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this reads the deleted open
+    // `GET /v1/recovery-keys/status`; read the same fields from `GET /v1/me` with the owner's agent session.
     // The owner's key is still the tenant's only, active authority, and still approves.
     let status = call(
         &api,
@@ -828,6 +834,8 @@ fn push(api: &Api, token: &str, tenant: &str, dir: &Path, repo: &str) -> Output 
     )
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test posts `/v1/requests/:id/usage` as the member;
+// with that route deleted, bill the shared tenant through a dispatcher-completed request instead.
 #[test]
 fn enrolled_agents_share_one_tenant_bill_and_quotas() {
     let pg = melt_runtime::testpg::start();
@@ -925,6 +933,8 @@ fn enrolled_agents_share_one_tenant_bill_and_quotas() {
         let r = call(
             &api,
             "POST",
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+            // `/v1/projects/{pid}/services/{s}/enable`.
             &format!("/v1/projects/{pid}/enable"),
             Some(&first),
             Some(&json!({ "service": s })),

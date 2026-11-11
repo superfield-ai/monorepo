@@ -89,6 +89,8 @@ prints a **per-session token** plus three URLs. Pass **`--public`** to bind **`0
 instead and additionally print the reachable **public IP** (best-effort; LAN addresses as
 fallback) for watching/previewing from the host's network:
 
+<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the live URL below changes: the token moves from the query into the URL fragment (`#token=…`) and is not printed in the query (SUITE-15). -->
+
 - **live** — `…/studio/app.html?session=studio&actor=you&token=…`: the **isomorphic app
   wrapper**. It embeds the running framework app, lets you toggle between the **live**
   session and any saved **checkpoint** (a fresh session seeded from that version of record,
@@ -99,6 +101,8 @@ fallback) for watching/previewing from the host's network:
 - **preview** — `…/chord-client-js/index.html?session=studio&actor=you&role=viewer`: a bare,
   read-only view of the live session (the wrapper's checkpoint picker covers saved
   versions of record).
+
+<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the agent now authenticates with a one-time vouch secret held by the server, not by its actor name; rewrite "auto-authenticated (server-vouched)" below, and say the token rides in the URL fragment. -->
 
 The printed **token** gates the privileged (write/steer/publish) roles: on a tokened
 session an unauthenticated privileged role claim is **downgraded to `watch`**, so the
@@ -114,6 +118,7 @@ never writes fixtures, C15). Preview a published version from the wrapper's chec
 picker (a fresh seeded session); earlier versions come from `git checkout`. The server
 stays up after the run so you can keep watching/previewing/steering until you stop it (Ctrl-C).
 
+<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: rewrite this warning, and its git checkout hint, to match the SUITE-2 fix: either the default publish name moves off baseline or publish refuses a spec whose roles/actions differ from the pinned baseline. -->
 > ⚠️ **Publishing overwrites `baseline.json` by default** (`--publish-name baseline`), which
 > is the project's *starting* app that `npm test` and `bun run demo` depend on. For
 > throwaway experiments use **`bun run demo`** (which sets `--no-publish`) or pass

@@ -151,6 +151,9 @@ async fn chord_server() -> String {
     let chord_dir = studio_dir().join("chord");
     let contract = Contract::load(&chord_dir).unwrap();
     let surface = Path::new(env!("CARGO_MANIFEST_DIR")).join("surface");
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: set the Chord server's `join_ticket_key` here from one test
+    // key pair, and return its signing half too (proposed `async fn chord_server() -> (String, JoinTicketKey)`) so the
+    // test `AppConfig` signs tickets the Chord server accepts.
     let opts = BuildOpts {
         base_spec: read(&surface.join("baseline.json")),
         doc_seed: read(&surface.join("seed.json")),
@@ -266,6 +269,8 @@ async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
     let keys = vec![("k1".to_string(), issuer.verifying_key())];
     let cfg = AppConfig {
         dist: Dist::load(dist).unwrap(),
+        // SCOUT(web-reference-server-bound-chord-role) EDIT: set the new `chord_ticket_key` from the key
+        // `chord_server()` returns.
         chord_ws,
         chord_session: "web-reference".into(),
         users: users(),
@@ -966,6 +971,10 @@ async fn browser_journey_signs_in_opens_every_screen_and_stores_the_spans() {
     );
     assert_eq!(entry.headers["cache-control"], "no-cache");
 
+    // SCOUT(web-reference-server-bound-chord-role) TEST: this asserts `/api/chord` returns the bare role; change it to
+    // the signed ticket. Add `a_viewer_claiming_editor_in_the_join_frame_is_bound_as_viewer` and
+    // `a_join_with_no_ticket_cannot_send_an_op` against `chord_server()`. Defeat run: bind the claimed role again and
+    // the first test edits the document.
     // A viewer holds a session too, and the Chord screen is told that role.
     let grace = session_of(&login(&env.base, "grace", "battery%20staple").await);
     let chord = send(&env.base, Method::GET, "/api/chord", Some(&grace), None).await;

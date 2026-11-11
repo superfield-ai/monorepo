@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: deleted with melt-inference and
+# scripts/check-melt-inference-deps.sh.
 # melt-inference-deps-selftest.sh — scripts/check-melt-inference-deps.sh passes on the tree as it is and fails on
 # each kind of breakage: reqwest added to the crate, a version that is not pinned exactly, a second hyper major, and
 # a database crate (melt-pg, melt-data, melt-auth) back in the tree.

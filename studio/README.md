@@ -1,5 +1,9 @@
 # Superfield
 
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the TypeScript Studio (studio/server, studio/studio, studio/agent, studio/vamp; about 9,300 source lines) is in no gate and no Platform code imports it; the owner records keep (and put it in a gate), flag, or delete in docs/engineering-strategy.md. chord-server-rs, chord-client-js and chord-runtime-js have consumers and are out of scope. -->
+
+<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: decision pending: the vouch, baseline, Origin and URL-token fixes apply only if the keep decision above keeps the TypeScript Studio; if it is deleted, this feature shrinks to the Origin check in chord-server-rs. -->
+
 Agent A is told "add a document navigation interface." It emits a spec change —
 data, not code — and the navigation surface appears live for Agent B, who
 operates it end to end. The eval then proves both happened with executed

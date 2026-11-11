@@ -90,6 +90,10 @@ gate_family! {
     // `import --force` replaces every feature and group in the store
     // wholesale. Each lets a caller declare something safe to ship, so flowd's
     // policy decides each (`docs/technical/daemon.md` section 5.2).
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the round trip is removed, move
+    // SetCi, AdoptMerged, SetDefaultBranch and Import from gate: to ungated: (this list drives is_gate_command,
+    // gate_commands() and gate_precheck); also fix the comment block above it and the doc comment on
+    // is_gate_command that name these commands.
     gate: [
         SetCi,
         MergeFeature,

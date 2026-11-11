@@ -17,6 +17,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: a seed name such as `a/../../b`
+// resolves to `a/b` here but to `b` in studio/server/path-contain.ts (SUITE-12 item 3); pin the reference behaviour
+// with a shared vector or drop the byte-compatibility claim in chord/frames.md.
 /// Neutralize a request sub-path / bare name into a path that can only ever
 /// be joined *inside* a base dir: drop any `..`/root/prefix components,
 /// keeping only normal segments. Returns an empty PathBuf when nothing

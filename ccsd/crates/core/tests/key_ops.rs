@@ -25,6 +25,8 @@ struct Daemon {
 }
 
 impl Daemon {
+    // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: let the restart test pass a persistent key store directory
+    // (e.g. `start_in(dir: &Path, allowed_uids: &[u32])`) so a second daemon reopens the same sealed keys.
     fn start(allowed_uids: &[u32]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("ccsd.sock");
@@ -208,6 +210,14 @@ fn key_is_usable_only_by_its_owner_uid() {
     assert!(store.sign(1000, &id, b"m").is_ok());
 }
 
+// SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `one_uid_at_its_key_quota_leaves_room_for_another_uid`:
+// UID 1000 creates MAX_KEYS_PER_UID keys, the next create is refused, and UID 1001 still creates one. Defeat run: remove
+// the quota check in KeyStore::create and show this test fails.
+// SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `only_the_owner_uid_can_delete_a_key`: UID 1001's delete
+// gets NotOwner, UID 1000's delete succeeds, then sign and inspect return Unknown.
+// SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `a_key_signs_after_a_daemon_restart` (spawn ccsd with a
+// key store dir via Daemon::start, KeyCreate, kill and restart on the same dir, KeySign verifies with the old public key),
+// unless the docs-only branch of the criterion is taken.
 #[test]
 fn keys_and_signatures_follow_the_es256_profile() {
     let store = KeyStore::default();

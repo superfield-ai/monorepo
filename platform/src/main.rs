@@ -105,6 +105,8 @@ async fn main() -> BoxResult<()> {
         }
         Some(cmd @ ("backup" | "restore")) => {
             let args: Vec<String> = std::env::args().skip(2).collect();
+            // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: pass the manifest key restore needs (see backup::run_cli);
+            // `data_root()` is a fresh dir with no signing.key on restore.
             backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
         }
         Some("blueprint-release") => {
@@ -268,6 +270,9 @@ async fn run_worker() -> BoxResult<()> {
                 let drainer = ledger.clone();
                 let sweep_audit = audit.clone();
                 std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
+                // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: spawn a scheduled onboarding purge here, e.g.
+                // `registry::spawn_onboarding_purge(pool, every)`, that runs melt-auth's `ChallengeStore::purge_expired`
+                // and deletes expired `pairings`, `claims`, `browser_challenges`, `recoveries` and other record rows.
                 // Each enrolled tenant's telemetry is expired under its retention policy, audited (`telemetry.rs`).
                 telemetry::spawn_sweep(
                     melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 2),
@@ -358,6 +363,8 @@ async fn run_api() -> BoxResult<()> {
     // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
     quota::SizeCaps::from_env()?;
     telemetry::sweep_interval()?;
+    // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: read the open-route limit beside the push limit, e.g.
+    // `let open_rate = quota::OpenRouteRate::from_env()?;` (env `PLATFORM_OPEN_ROUTE_RATE`), checked at startup.
     let push_rate = quota::PushRate::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
@@ -514,6 +521,11 @@ async fn run_api() -> BoxResult<()> {
     let identity = Identity::from_pem(pki.api.cert_pem.as_bytes(), pki.api.key_pem.as_bytes())?;
     let trust = Trust::from_ca_pem(pki.ca_pem.as_bytes())?;
     let signing = keys::load_or_create(&data_root().await?)?;
+    // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: wrap this verifier in melt-auth's `Authenticator` (with
+    // its revocation store) and pass that to `edge::auth_layer`; a revoked token must answer 401 at the edge.
+    // The store's `melt_pg::Pool` comes from `registry::options_from_env()` (as the audit pool above does). Without
+    // `MELT_DB_*` there is no store: decide and document whether the edge then skips revocation explicitly or
+    // refuses. `Api.verifier` below still feeds `browser_of` and `identify` (edge.rs, api_catalog.rs).
     let verifier = Arc::new(melt_auth::token::Verifier::new(vec![(
         keys::KEY_ID.to_string(),
         *signing.verifying_key(),
@@ -527,6 +539,8 @@ async fn run_api() -> BoxResult<()> {
         push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
     });
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: add the per-peer open-route rate limit layer here (or
+    // inside `edge::auth_layer`'s open arm) so every open route that writes a row answers 429 past the limit.
     let mut server =
         Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
     if let Some(tls) = listen.tls {

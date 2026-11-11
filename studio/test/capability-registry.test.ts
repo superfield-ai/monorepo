@@ -305,6 +305,9 @@ describe('#61 — runtime capability implementations cover every non-studio regi
 // runtime actually consumes. Same pattern: a real equality assertion plus a
 // load-bearing negative meta-assertion.
 // ---------------------------------------------------------------------------
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: one copy of the contract: once chord-runtime-js/schema.json
+// and capabilities.json are generated from or linked to chord/, this byte-equality suite is replaced by a check that
+// they are produced from chord/ (or deleted with the copies).
 describe('#76 — chord/ normative artifacts are byte-identical to their chord-runtime-js/ source', () => {
   let runtimeSchema: string;
   let chordSchema: string;

@@ -30,6 +30,10 @@ Browser attributes such as user agent and screen size are not sufficient proof. 
 
 **Abuse controls.**
 
+<!-- SCOUT(platform-anti-sybil-signals-scout) DOC: decision pending: "One tenant per signal" below says a second identity from the same device or harness installation "is refused credit", which holds only for an honest client (each signal is free to forge, `credit.rs`); state the forge cost of each signal and the expected loss per day at the $10 advance. -->
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "is refused credit" below holds only for an honest client and contradicts the open weaknesses this page lists; correct it, or name platform-anti-sybil-signals-scout as the change that settles it. -->
+
 - **One tenant per signal.** A signal that verifies is bound to the first tenant that presents it. The same signal from another tenant scores `reused` and no point. So a second identity from the same device or the same harness installation is refused credit. A signal that did not verify binds nothing.
 - **One advance per tenant, ever.** A tenant that has taken its advance gets no new decision.
 - **Explicit acceptance.** The offer carries the amount, the currency, and the repayment terms (`advance-terms-v1`). The agent shows them to its person. Acceptance must send `"accept": true` and name the terms version in force. It may take any amount from 0.01 to 10.00 USD.
@@ -39,6 +43,8 @@ Browser attributes such as user agent and screen size are not sufficient proof. 
 **Renewal.** There is none. The advance is extended once, up front, at acceptance. The first settled payment that pays an amount owed after acceptance repays and closes it. Paying early closes it too. Later usage is pay as you go, drawing on the prepaid balance. Rule derived: once the payment settles, the advance is closed (see "Collecting the advance").
 
 **Everyone else.** A decision below the threshold carries no offer. It carries the pay-as-you-go billing page instead. Without an advance the admission headroom is zero. So the first billable request answers `402` with that billing page before any work runs.
+
+<!-- SCOUT(platform-anti-sybil-signals-scout) DOC: decision pending: record the owner's dated decision here (accept the loss with a cap, add a signal the server can verify, or drop the advance) and name the feature filed for it. -->
 
 **Open items.** Each needs an owner decision or a later version:
 
@@ -77,11 +83,18 @@ Until the amount owed is paid, every billable service keeps answering `402`. Not
 
 The payment method is whatever the billing page's payment provider accepts. Choosing that provider is a separate decision.
 
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: decision pending: the real payment provider below is "still to be chosen" with no open plan feature; record one outcome: an open feature with criteria and a defeat run, or a dated strike with the owner's reason in the strategy. -->
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "The real provider is still to be chosen" below is stale against the plan (platform-payment-provider-decision is wontfix, no customer can pay); state the provider outcome the plan records. -->
+
 **Owner decision, 9 October 2026: mock the payment provider.** Checkout runs against a mock payment provider behind a provider interface. The real provider is still to be chosen. The mock is the only implementation, and nothing outside it names a vendor. The mock is local and deterministic and uses no network. It opens a payment session for an amount and settles it when its confirmation step says so. It then delivers a signed settlement notice that Platform verifies, so a forged or tampered notice is refused. Each notice carries an idempotency key, so a replay is applied once.
 
 **What exists now, 9 October 2026.** `src/payments.rs` builds pay as you go on the usage ledger.
 
+<!-- SCOUT(platform-billing-fails-closed-with-reserved-admission) DOC: the admission bullet below says "the request that crosses zero completes", but every in-flight request crosses today; state the bound on overdraft that reserved admission enforces (e.g. at most one reserved unit per tenant past zero), and that a billable request with no price version loaded is refused (`503 service_not_priced`). -->
+
 - A tenant's balance is its settled payments minus its usage. Both are rows that never change. Admission, the `402`, and checkout look up the calling agent's tenant and work on that tenant's balance.
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "the request that crosses zero completes" below is false while every in-flight request passes admission (`payments.rs` admission read); name platform-billing-fails-closed-with-reserved-admission as the code change until it lands. -->
 - Every billable request is admitted before work starts, while the balance plus the advance headroom is above zero. The headroom is an accepted advance while it is open, and zero otherwise. So a principal without an advance pays before its first billable request. The request that crosses zero completes and is billed. After it, every billable request answers `402` with `amount_owed` (minor units and currency) and `billing_url`. Services call this gate around their work. Dave's replies are the first billable service. Each reply is admitted before its model call. [Onboarding](onboarding.md#3-dave) section 3 has the details.
 - The billing page is `/billing/<id>`. Its ID is random and holds no credential. The page and its checkout open only for the browser that holds the billing role for that principal, after it proves possession of its installation key (onboarding, [browser roles](onboarding.md#browser-roles)). A request with only the link, or from another principal's browser, is refused and shows no amount. `sf billing` turns a `402` body into one line the agent can hand its person. It takes one payment of the amount owed plus a chosen prepaid amount through the provider interface. The mock provider's page is `/mock-pay/<session>`, and settlement notices arrive at `POST /v1/payments/notify`.
 - A settled payment is credited once. A replayed notice changes nothing, and a forged or altered one is refused. Admission resumes once the balance is above zero again.

@@ -13,6 +13,7 @@ use crate::depends::{artifacts_present, hash_depends};
 use crate::model::{Env, Flow, Kind, Step};
 use crate::store::{Record, RecordKind, RecordStore, StoreError};
 use crate::validate::{closures, validate};
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::spawn::{self, Limits};
 use serde_json::json;
 use sha2::{Digest, Sha256};

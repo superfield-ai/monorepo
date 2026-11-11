@@ -20,6 +20,7 @@ use melt_flow::prompt_port::{
     attempt_tag, HeldBatches, InferencePromptPort, IntentStore, MemoryIntents, RequestBuilder,
     StepRequest,
 };
+// SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
     ApiKey, BatchRecord, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider,
     RetryPolicy, StaticKey,
@@ -108,6 +109,8 @@ fn items_of(prompt: &str) -> Vec<(String, InferenceRequest)> {
         .collect()
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) TEST: this builder returns `StepRequest::Batch` for `b` steps; switch it
+// to a one-entry `StepRequest::Items` and update the tests that read the `Shape::One` reply if `Batch` is deleted.
 /// A step whose id starts with `b` is a one-item batch. Any other step is a many-item batch whose items are the
 /// comma-separated custom ids of its prompt (an empty prompt is an empty item list).
 fn builder() -> Box<RequestBuilder> {
@@ -583,6 +586,9 @@ fn items_bad_ids_fail_before_submit() {
     rig.stop();
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) TEST: this test asserts the plain `Shape::One` reply text (`answer
+// ..._one`, not the Items JSON). Delete it or rewrite it for a one-entry `Items` reply if `StepRequest::Batch` is
+// removed.
 #[test]
 fn one_item_batch_reply_unchanged() {
     let rig = Rig::new();

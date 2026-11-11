@@ -605,6 +605,7 @@ impl Gate {
             profiles: set(&["native-worker"]),
             ceilings: BTreeMap::new(),
             mutation_budget: Some(200),
+            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
             delegate: false,
         };
         let issued = auth
@@ -619,6 +620,9 @@ impl Gate {
         }
     }
 
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this fixture admits a top-level
+    // `"op": "pull"` through the real gate; once `pull` leaves the gate table, admit a served verb
+    // (e.g. `prepare` with `body.spec.image`) or the callers below fail with operation-not-granted.
     /// Admit one real request through the gate and return what it verified.
     fn authority(&self, op: &str, image: &ImageRef) -> AdmittedAuthority {
         let mut req = json!({

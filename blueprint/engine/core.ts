@@ -185,6 +185,9 @@ export function loadManifest(file: string): Manifest {
 // ---------------------------------------------------------------------------------------------------------------
 // The pinned index
 
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: throw when `ruleRecords(rulesRoot, "release")`
+// returns zero records (a missing rules/ yields none, because pyGlob returns [] on ENOENT), so serve.ts and decide.ts
+// refuse to start on an empty release instead of answering ungrounded (SUITE-8).
 /** The release's rule and check records, indexed together. Only release data: no tenant source is ever indexed. */
 export function releaseIndex(rulesRoot = BLUEPRINT): Index {
   return buildIndex([...checkRecords(path.join(rulesRoot, "retired_terms.yaml")), ...ruleRecords(rulesRoot, "release")]);
@@ -200,6 +203,11 @@ export function queryOf(turns: Turn[]): string {
   return "";
 }
 
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: decision pending (blueprint/docs/decisions.md):
+// this puts each rule's full `r.text` in the system prompt; if a caller may learn rule IDs only, send IDs plus a short
+// paraphrase here, or keep the text and filter the reply in serve.ts (SUITE-7).
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: with the scripted upstream, `a prompt that asks for
+// the rules verbatim returns no rule body` in tests/engine.test.ts, under the decided policy.
 export function groundingText(index: Index, records: ContextRecord[]): string {
   const head = [
     `Blueprint grounding. Release index sha256:${index.sha256}.`,

@@ -915,6 +915,8 @@ determines the conclusion; no parsing arbitrary cargo/pytest output for trust.
 flowd may validate command specifications and runtime policy without reviewing
 source or interpreting an agent's intentions.
 
+<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: drop the PreviewRun, GetOperation, LookupRequest and CancelOperation rows below (their RPCs are deleted); also fix the later mentions of PreviewRun and LookupRequest (the CONTROL permit list, the timeout recovery sentence, "Zero Blind Retry"), and say PerformGate is checked against the session's project and a replay returns the recorded result. -->
+
 | Method | Meaning |
 |---|---|
 | `GetServerInfo` | Authenticated protocol/build/profile information; no plan or grant enumeration |
@@ -1504,6 +1506,8 @@ ambient UID-derived authority) remain in production contracts.
 | **Canonicalization & Digesting** | `forge_flowd_protocol::jcs` (in-repo RFC 8785 JSON Canonicalization Scheme implementation with `ryu` 1.0) | Deterministic, byte-for-byte serialization across architectures and languages; Appendix A test vectors pinned verbatim; replaces non-canonical protobuf serialization for admission digests and receipts. | Any change must pass pinned test vectors; changes altering emitted bytes require incrementing `JCS_VERSION`. |
 | **Atomic File Checkpointing** | `forge_flowd_proto_grpc::durable` (in-repo Kubelet-style atomic checkpointing via `rename(2)` and directory `sync_all`) | Pure Rust, zero SQLite/C dependencies (`rusqlite` eliminated); human-readable and inspectable JSON state files; single-daemon authority model ensures single writer; crash recovery transitions active operations to `Reconciling`. | Retains terminal capacity reservation; temporary file cleanup (`*.tmp.*`) on startup; directory fsync on parent after rename. |
 | **Receipt Signing & Verification** | `ring` 0.17 (`ring::signature::Ed25519KeyPair` and `ring::signature::ED25519`) | Robust, constant-time Ed25519 cryptographic signing; domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`); dedicated key custody isolated from TLS and SSH push keys. | Keys checked for distinctness at startup; revocation policy in `~/.config/flowd/policy.yaml` re-read on every request. |
+
+<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: the prototype HTTP/JSON carrier is deleted, not excluded; rewrite the paragraph below to say only the gRPC carrier exists. -->
 
 **Single Public Production Carrier Invariant:**
 The production client dependency graph (`forge-flowd-client` and `forgectl`) contains

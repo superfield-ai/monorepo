@@ -28,6 +28,8 @@ use anomaly::trace::{random_hex, TraceContext};
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: library code importing `exec`; a delete or
+// feature flag of that module (lib.rs marker) forces this import and its uses to change.
 use crate::exec::{self, ExecOptions, Outcome};
 
 /// The one variable a job inherits from fastenv. The caller passes it too.

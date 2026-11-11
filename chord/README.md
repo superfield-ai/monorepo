@@ -20,6 +20,16 @@ machine-checkable. Implementation lives elsewhere (see below).
 | `conformance/vectors/verdict/` | The four frozen verdict vectors: `accept`, `missing-version`, `wrong-version`, and `unknown-component`. |
 | `runtime-v1.pin.json` | The pin for `runtimeVersion` 1. It names every normative file here with its SHA-256 digest. It also records `runtimeVersion` and `registryVersion`. |
 
+<!-- SCOUT(web-reference-server-bound-chord-role) DOC: frames.md is pinned, so no marker sits in it; its §2 role bullet ("an opaque string supplied by the client at join") and §4.1 join must state that the role comes from an app-signed join ticket the server verifies, and that a join with no valid ticket is refused or bound to `watch`; update the frames.md digest in runtime-v1.pin.json in the same commit. -->
+
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: frames.md (pinned) lines 1-19 must name chord-server-rs as the reference server, the one CI runs, and either make the byte-compatibility claim true with shared frame vectors or remove it (SUITE-12); §6.4, the §4.4 bullet, §13 MUST item 6 ("nav is NOT authority-gated") and the Summary must say `nav` needs `view.navigate`, as must conformance/VECTOR-FORMAT.md ("the one op not authority-gated"; pinned, so no marker sits in it) and the `view.navigate` requiredAuthority text in capabilities.json ("never token-gated"; JSON, so no marker), each digest re-pinned; §1 must state the inbound frame size cap and the bounded outbound queue; each of the 15 MUST items in §13 gets a pinned vector or is marked not normative; re-pin its digest. -->
+
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: capabilities.json (JSON, pinned) must drop `surface.promote` or gain a wire operation for it (SUITE-13); decision pending: if it is dropped, conformance/VECTOR-FORMAT.md (pinned, so no marker sits in it) must drop `surface.promote` from its capability token list in the `capabilityIntents` section, and both digests are re-pinned; keep one copy of schema.json and capabilities.json and make studio/chord-runtime-js/ and melt/crates/melt-ui/contract/ generated or linked from this directory. -->
+
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: new verdict vectors conformance/vectors/verdict/script-key, extra-property and bad-prop-type (each expecting reject with kind `schema`), an oversize-frame vector, and their digests in runtime-v1.pin.json; update the "four frozen verdict vectors" row above. -->
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: frames.md:69 (pinned) says `watch` is observe-only while §6.4 lets any joined actor send `nav`; reconcile the two sentences (the nav gate in chord-rs-schema-gate-frame-limits-and-one-contract settles it) and add the one-membership-per-connection rule pinned by vectors/membership to §4.1; re-pin its digest. -->
+
 The prose specification (`docs/protocol.md`) remains the human-readable normative
 document; the artifacts here are its machine-checkable projections and MUST stay
 reconciled with it.

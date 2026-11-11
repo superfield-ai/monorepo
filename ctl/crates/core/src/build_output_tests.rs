@@ -1,5 +1,7 @@
 use super::*;
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: this helper does not change; its return value is the
+// build_root the seven tests below (each marked) pass to register and release.
 fn scratch(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-scratch")
@@ -33,6 +35,8 @@ fn state(id: &str) -> FeatureState {
     }
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn only_the_merged_features_dir_is_freed() {
     let root = scratch("two");
@@ -51,6 +55,8 @@ fn only_the_merged_features_dir_is_freed() {
     assert_eq!(left[0].dir, active);
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn abandoned_feature_is_freed_and_unknown_feature_is_kept() {
     let root = scratch("abandoned");
@@ -64,6 +70,8 @@ fn abandoned_feature_is_freed_and_unknown_feature_is_kept() {
     assert!(u.exists());
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn defeat_open_file_under_the_dir_refuses_release() {
     let root = scratch("open");
@@ -82,6 +90,8 @@ fn defeat_open_file_under_the_dir_refuses_release() {
     assert!(!merged.exists());
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn defeat_deleted_record_leaves_dir_and_reports_unowned() {
     let root = scratch("unowned");
@@ -95,6 +105,8 @@ fn defeat_deleted_record_leaves_dir_and_reports_unowned() {
     assert_eq!(lines[0].outcome, Outcome::Unowned);
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn age_never_frees() {
     let root = scratch("age");
@@ -107,6 +119,8 @@ fn age_never_frees() {
     assert!(d.exists());
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn dry_run_changes_nothing_and_feature_filter_limits_scope() {
     let root = scratch("dry");
@@ -122,6 +136,8 @@ fn dry_run_changes_nothing_and_feature_filter_limits_scope() {
     assert!(m.exists());
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: register/release gain a build_root parameter: pass the
+// scratch root (the dir scratch(name) returns) as build_root.
 #[test]
 fn register_refuses_relative_path_and_replaces_same_dir() {
     let root = scratch("reg");
@@ -135,6 +151,15 @@ fn register_refuses_relative_path_and_replaces_same_dir() {
     assert_eq!(r[0].feature, "f2");
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) TEST: add
+// `fn a_record_naming_home_tmp_dotdot_documents_is_refused_at_register_and_release()` ($HOME/tmp/../Documents and a
+// symlink into it: register errs; a hand-appended ledger line is Refused by release and the target survives), and
+// `fn two_parallel_registers_keep_both_records()` (threads registering different dirs; read_ledger holds both).
+// The tests above build records under scratch(name) (CARGO_MANIFEST_DIR/../../target/test-scratch, canonicalised);
+// that scratch root is the build root they pass to register and release.
+// SCOUT(forgectl-build-output-release-path-safety) TEST: refuses_a_dir_that_holds_home calls unsafe_path directly;
+// rewrite its five assertions against the new `unsafe_path(dir: &Path, build_root: &Path) -> Option<String>` and a
+// scratch build root.
 #[test]
 fn refuses_a_dir_that_holds_home() {
     // Calls the guard directly: a regression must not delete a real parent of home.

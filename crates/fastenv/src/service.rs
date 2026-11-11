@@ -29,8 +29,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: library code importing `exec`; a delete or
+// feature flag of that module (lib.rs marker) forces this import and its uses to change.
 use crate::exec::ExecOptions;
 use crate::grant::Refusal;
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: library code importing `registry`; a delete or
+// feature flag of that module (lib.rs marker) forces this import and its uses to change.
 use crate::registry::{Registry, RegistryError};
 use crate::telemetry::{self, JobTrace, Step, Telemetry};
 use crate::{diff, du, fork};
@@ -404,6 +408,9 @@ pub fn handle_traced(root: &Path, req: Request, tel: &Telemetry) -> Response {
     }
 }
 
+// SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: this ungated, unbounded version 0 loop
+// (no token, `BufReader::lines` with no line bound) is reached only when the operator opts in to
+// the version 0 socket; say so in the doc comment of `serve` and in service-seam.md "Transport".
 fn serve_connection(root: &Path, tel: &Telemetry, stream: UnixStream) -> Result<()> {
     let mut writer = stream.try_clone().context("clone the socket")?;
     for line in BufReader::new(stream).lines() {
@@ -452,6 +459,8 @@ pub fn serve(listener: UnixListener, root: PathBuf) -> Result<()> {
     Ok(())
 }
 
+// SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: once `fastenv serve` binds the
+// version 0 socket only on an explicit `--socket`, this default has no caller (main.rs Serve arm).
 /// The path of the socket under a data root, when the caller names none.
 pub fn default_socket(root: &Path) -> PathBuf {
     root.join("service").join("fastenv.sock")

@@ -771,6 +771,8 @@ impl IdentityControl for Defeated<'_> {
                 let c = u.ceilings.entry(k.clone()).or_insert(*v);
                 *c = (*c).max(*v);
             }
+            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop the delegate save and
+            // restore (this line and `grant.delegate = delegate;` below) when Grant.delegate is deleted.
             let delegate = grant.delegate;
             grant = u.clone();
             grant.delegate = delegate;

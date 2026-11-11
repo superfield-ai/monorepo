@@ -678,6 +678,8 @@ fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
     assert_eq!(body["error"], "proof_of_possession_failed");
     assert_eq!(me(api.port, &token)["pairing_address"], addr_c.as_str());
 
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `404 unknown_agent` is the enrollment oracle claims.rs
+    // removes on POST /v1/recoveries/challenges; assert the same answer an enrolled key's refusal gets.
     // A key that is not an enrolled agent, and an expired address.
     let (status, body) = recovery_challenge(api.port, &stranger.public_key, &addr_e);
     assert_eq!(status, 404);

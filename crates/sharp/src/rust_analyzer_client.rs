@@ -176,6 +176,10 @@ impl RustAnalyzerClient {
             stdout: None,
             next_id: 1,
             initialized: false,
+            // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: default to the four hardening options
+            // (`cargo.buildScripts.enable: false`, `procMacro.enable: false`, `checkOnSave: false`,
+            // `cachePriming.enable: false`) instead of an empty object, so no caller starts rust-analyzer with build
+            // scripts on (SUITE-10); symbol_graph.rs then drops its own copy.
             initialization_options: json!({}),
             server_status: None,
         })

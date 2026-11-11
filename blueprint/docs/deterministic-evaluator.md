@@ -10,6 +10,7 @@ A snapshot is a directory. The retired-terms check reads the snapshot's `rules/b
 bun evaluate_rules.ts SNAPSHOT [--json] [--verbose] [--terms FILE]
 ```
 
+<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) DOC: state that a snapshot with no rules is a failure (nothing evaluated) and give its exit status; also say so in the `not evaluated` paragraph under Output. -->
 The exit status is 0 with no findings, 1 with findings, and 2 for a bad snapshot or bad arguments.
 
 The evaluator was `evaluate_rules.py` until 28 October 2026 (`blueprint-tooling-to-bun-typescript`). The bun version prints the same bytes, so the same snapshot and terms file give the same `--json` output and digest. It imports `retired_terms.ts` and `tooling/`, and `yaml` from `node_modules` or `NODE_PATH`. `bun build evaluate_rules.ts --target=bun` bundles all of it into one file, which is what a Platform release carries. `bun evaluate_rules.ts --runtime` prints the bun and `yaml` versions it runs with, as JSON, and evaluates nothing. Platform records them in each audit report.

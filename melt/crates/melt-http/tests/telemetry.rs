@@ -29,6 +29,8 @@ async fn serve(layer_auth: Option<Arc<Verifier>>) -> (common::Running, Arc<Mutex
             sink.lock().unwrap().push(s.clone())
         }));
     if let Some(v) = layer_auth {
+        // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` takes an `Authenticator`; this helper's
+        // `layer_auth` argument changes type with it.
         server = server.layer(bearer_auth(v, None));
     }
     (start(server).await, spans)
@@ -74,6 +76,8 @@ async fn ok_unmatched_and_failing_requests_conform_and_the_route_is_the_template
     srv.stop().await;
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test builds a bare Verifier and calls
+// serve(Some(verifier)); build an Authenticator with a RevocationStore here once serve and bearer_auth take one.
 #[tokio::test]
 async fn an_authenticated_request_carries_a_pseudonym_never_the_subject() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");

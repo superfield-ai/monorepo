@@ -696,6 +696,9 @@ fn refusal(step: &str, r: &Reply) -> Fail {
             "this claim already completed for agent {} and no new credential is issued. Run sf whoami with the state file that claimed it.",
             r.body.get("agent_id").and_then(Value::as_str).unwrap_or("(unknown)")
         ),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: the CLI keys its advice on oracle answers that this
+        // feature makes uniform; update or remove this arm (and the unknown_agent -> pair_again path), with the
+        // `recovery_not_provisioned` and `invalid_recovery_public_key` arms below, for the new single refusal.
         (404, "unknown_agent") => {
             return pair_again("Platform no longer knows this agent.")
         }
@@ -703,8 +706,14 @@ fn refusal(step: &str, r: &Reply) -> Fail {
         (403, "agent_has_no_tenant") => "this agent has no tenant, and Platform never makes a tenant without a recovery key. Do a fresh first claim: ask the person for a new pairing URL and run sf pair <pairing-url> --recovery-key <PATH> with a new --state file (agent_has_no_tenant).".into(),
         (401, "key_mismatch") => "recovery key does not match the active recovery key for this tenant (key_mismatch).".into(),
         (401, "key_superseded") => "this recovery key has been superseded by a newer key (key_superseded).".into(),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: an oracle answer the open recovery-key challenge stops
+        // sending once it answers one refusal; update or remove this arm with it.
         (404, "recovery_not_provisioned") => "no recovery key has been provisioned for this tenant yet (recovery_not_provisioned).".into(),
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: Platform no longer sends this code once the claims.rs
+        // `provision` branches are deleted.
         (403, "recovery_key_bound_at_claim") => "a recovery key is bound only at the first claim, never later; use rotate to replace an active one (recovery_key_bound_at_claim).".into(),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: if the open claim challenge drops or defers this refusal
+        // (so enrolled and unknown keys answer alike), update or remove this arm with it.
         (400, "invalid_recovery_public_key") => "the recovery key is refused: it must be its own P-256 key, never an agent key. Pass another --recovery-key path (invalid_recovery_public_key).".into(),
         (401, "recovery_proof_mismatch") => "Platform refused the recovery key's proof for this claim. Run sf pair again for a fresh challenge (recovery_proof_mismatch).".into(),
         (401, _) => "Platform rejected the proof of possession. Run sf pair again for a fresh challenge. If it repeats, check that ccsd and sf match.".into(),
@@ -1446,6 +1455,8 @@ fn recovery_key_status(
     let (origin, tenant_id) =
         resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
     let http = Http::new(&origin)?;
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: the open status route is deleted; read `recovery_ready`
+    // and the key fingerprint from `GET /v1/me` with the agent session instead.
     let path = format!("/v1/recovery-keys/status?tenant_id={tenant_id}");
     let res = http.call("GET", &path, None, None)?;
     if res.status != 200 {

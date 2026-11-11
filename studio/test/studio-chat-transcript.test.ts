@@ -109,6 +109,7 @@ describe('operator chat send path (headless Chromium, real server)', () => {
       const session = 'chat-e2e';
       const page = await browser.newPage();
       try {
+        // SCOUT(studio-token-gate-origin-and-baseline) TEST: pass the token in the fragment (here and in the OP2 test below).
         await page.goto(
           `${base}/studio/app.html?session=${session}&actor=OP&token=${TOKEN}`,
         );

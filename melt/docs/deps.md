@@ -91,8 +91,11 @@ Well-known utilities near cryptography are bought under step 5, never rewritten:
 Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first rule. It is mostly macros. Diesel, SeaORM, and other ORMs are refused under step 6. Each brings a schema model. `tokio-postgres` and `postgres` do not fit `melt-pg`'s blocking text API. They ask for binary results for every column. Their `&str` parameter binds only to text types. They run each connection as a background task. `postgres` also builds a tokio runtime for each connection. Every caller of `melt-pg` would have to change.
 `melt-core` and `melt-seed-includes` have no external dependency. `melt-flow` links no external crate beyond `serde_json`, `sha2`, and `tokio`: the engine is the shared `forge-flow-model` and `forge-flow` (decision 2026-11-10 in `decisions.md`), and the model client is `melt-inference`.
 
+<!-- SCOUT(melt-protocol-dead-surface-removal) DOC: record the "Buy versus build" result for melt-http's hand-written 534-line multipart parser (`crates/melt-http/src/multipart.rs`, no entry here today) and settle the `tiny_http`/`ureq` rows above ("No step decides these yet"), with a matching entry in decisions.md. -->
+
 ## Through studio
 
+<!-- SCOUT(web-reference-server-bound-chord-role) DOC: this paragraph and the `chord-server-rs` row below say web-reference links chord-server-rs through tests only and nothing in the app's normal dependencies reaches studio. If the app signs join tickets with a studio type or adds a signing crate, update both and record the owner decision in melt/docs/decisions.md. -->
 `examples/web-reference` is a workspace member. Its tests link studio's `chord-server-rs` as a dev-dependency. It is the Chord server the page connects to and the home of Vamp's publication checks, both Superfield libraries in this monorepo. Steps 3 and 7 place them there, and `scripts/product-deps.toml` allows the link. Nothing in the app's normal dependencies reaches studio. The example's web bundle uses one npm package, `@alpinejs/csp`, pinned in `examples/web-reference/web/bun.lock`. Alpine's standard build compiles directive expressions with `new Function`, which the Content-Security-Policy forbids. Its CSP build does not. The bundle check proves the artifact holds no test code.
 
 | Crate | Used by | Reason |

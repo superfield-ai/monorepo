@@ -42,6 +42,10 @@ fn rel() -> String {
     format!("{OWNER_DIR}/{OWNER_FILE}")
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) EDIT: return `Result<Option<ClaimOwner>, String>`: a missing file
+// is Ok(None), a file that fails to read or parse is Err naming the file and a repair command (CTL-N-12), never None.
+// Callers to update: this file's handover, claim and peer checks, ctl/src/cmd/workflow.rs and
+// ctl/src/fragments/ci_support.rs; rewrite this doc comment too.
 /// The record in `store`, or `None` when no owner is configured (or the file
 /// does not parse, which is treated as unconfigured rather than a refusal so
 /// a damaged file never locks every claim out).
@@ -77,6 +81,8 @@ pub fn configure(
     if owner.trim().is_empty() {
         return Err("claim owner node id is empty".to_string());
     }
+    // SCOUT(forgectl-build-output-release-path-safety) EDIT: read now returns Result; propagate Err (a damaged record
+    // refuses configure, naming the file) instead of treating it as no owner.
     if let Some(cur) = read(store) {
         return Err(format!(
             "a claim owner is already configured (epoch {}, owner {}); use a handover to change it",
@@ -103,6 +109,8 @@ pub fn handover(
     also_write: &[PathBuf],
     signer: &crate::node::Signer,
 ) -> Result<ClaimOwner, String> {
+    // SCOUT(forgectl-build-output-release-path-safety) EDIT: read now returns Result; becomes
+    // `read(store)?.ok_or(...)?` so a damaged record refuses the handover naming the file.
     let cur = read(store).ok_or("no claim owner is configured; nothing to hand over")?;
     if cur.owner != self_node {
         return Err(format!(
@@ -127,6 +135,9 @@ pub fn handover(
     Ok(next)
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) EDIT: authorize returns Result<(), Refusal>, so refusing a damaged record
+// needs a new variant, e.g. `Unreadable { file: PathBuf, why: String }`, plus its arm in the exhaustive Display
+// match below ("claim owner record {file} is unreadable: {why}; repair or remove it").
 /// Why a claim attempt was refused by the owner rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -172,6 +183,8 @@ pub fn authorize(
     self_node: &str,
     peers: &[(String, PathBuf)],
 ) -> Result<(), Refusal> {
+    // SCOUT(forgectl-build-output-release-path-safety) EDIT: read now returns Result; an Err (damaged record) must
+    // refuse the claim naming the file, not return Ok as if no owner were configured.
     let Some(cur) = read(store) else {
         return Ok(());
     };
@@ -181,6 +194,8 @@ pub fn authorize(
             if !plan_git::repo_reachable(p) {
                 continue;
             }
+            // SCOUT(forgectl-build-output-release-path-safety) EDIT: read now returns Result; an Err from a peer store
+            // must refuse (or be reported naming the file), not be skipped as no owner.
             if let Some(theirs) = read(p) {
                 if theirs.epoch > cur.epoch {
                     return Err(Refusal::Superseded {
@@ -201,6 +216,8 @@ pub fn authorize(
             owner: cur.owner.clone(),
             epoch: cur.epoch,
         })?;
+    // SCOUT(forgectl-build-output-release-path-safety) EDIT: read now returns Result; match Ok(Some), Ok(None) and
+    // Err, and handle Err as a refusal naming the file, not as no owner.
     match read(owner_store) {
         Some(theirs) if theirs == cur => Ok(()),
         Some(theirs) => Err(Refusal::EpochMismatch {
@@ -259,6 +276,10 @@ mod tests {
         }
     }
 
+    // SCOUT(forgectl-build-output-release-path-safety) TEST: add
+    // `fn an_unparseable_claim_owner_record_refuses_rather_than_reading_as_no_owner()`: write a truncated
+    // claim-owner/current.yaml, assert read() is Err and claim() is refused; this test's `read(&a).is_none()` becomes
+    // `read(&a).unwrap().is_none()`.
     #[test]
     fn no_owner_configured_leaves_claims_unchanged() {
         let _g = lock_process_env();
@@ -293,6 +314,8 @@ mod tests {
         let a = store(&r, "a");
         configure(&a, "a", &signer()).unwrap();
         assert!(configure(&a, "b", &signer()).is_err());
+        // SCOUT(forgectl-build-output-release-path-safety) TEST: read returns Result; becomes
+        // `read(&a).unwrap().unwrap().owner`.
         assert_eq!(read(&a).unwrap().owner, "a");
     }
 
@@ -337,6 +360,8 @@ mod tests {
                 owner: "b".into()
             }
         );
+        // SCOUT(forgectl-build-output-release-path-safety) TEST: read returns Result; becomes
+        // `assert_eq!(read(&b).unwrap(), Some(next.clone()))`.
         assert_eq!(read(&b), Some(next.clone()));
         // The old owner no longer grants alone: without the new owner it is refused.
         let old = claim(&a, "a", "t", &[]);

@@ -36,6 +36,10 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
+// SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: `task_queue` below has no tenant column, so the
+// binding's tenant scopes nothing in the store (MELT-N-6). Either one queue per tenant (state it in
+// docs/design/scheduler.md) or a `tenant` column here, in the indexes and in every query (a schema change, filed as
+// its own feature).
 pub const QUEUE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS task_queue (
         id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -282,6 +286,8 @@ pub fn listen(conn: &mut Connection, agent_type: &str) -> Result<String, QueueEr
     Ok(channel)
 }
 
+// SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: if the decision is a tenant column, NewTask gains a tenant field and
+// NewTask::new sets it; every NewTask literal and caller in the melt-queue, melt-worker, melt-cli and melt-flow tests follows.
 #[derive(Debug, Clone)]
 pub struct NewTask<'a> {
     pub agent_type: &'a str,
@@ -441,6 +447,9 @@ fn enqueue_with(
         .traceparent
         .and_then(valid_traceparent)
         .filter(|_| !defeats.traceparent);
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: if the decision is a tenant column, the insert column list and params here,
+    // the `on conflict (agent_type, idempotency_key)` target and the duplicate lookup
+    // `where agent_type = $1 and idempotency_key = $2` below all gain the tenant. `enqueue` and `enqueue_in` both run this.
     let mut columns =
         String::from("agent_type, job_type, payload, idempotency_key, priority, max_attempts");
     let mut values = String::from("$1, $2, $3::jsonb, $4, $5::smallint, $6::int");
@@ -525,6 +534,8 @@ impl Queue {
         self.defeats.traceparent
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: if the decision is a tenant column, enqueue writes
+    // it, and the unique index task_queue_agent_idempotency on (agent_type, idempotency_key) gains the tenant.
     /// Enqueue on a pooled connection of its own, committed alone. An app that writes rows the task depends on
     /// uses [`Queue::enqueue_in`] instead, so the rows and the task commit or roll back together.
     pub fn enqueue(&self, t: &NewTask<'_>) -> Result<Enqueued, QueueError> {
@@ -614,6 +625,8 @@ impl Queue {
         self.claim_as(agent_type, worker_id, None, claim_secs)
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the claim query selects by agent type alone, so a
+    // worker claims any tenant's tasks on a shared queue.
     /// Claim as a registered incarnation. The claim holds a share lock on the worker's registry row until it
     /// commits, so a concurrent [`Queue::begin_drain`] either waits for it and lists its task, or closes the gate first
     /// and the claim is refused with [`QueueError::NotAccepting`].
@@ -916,6 +929,9 @@ impl Queue {
             .is_some())
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the guarded claim-proof query below matches task_queue and worker_registry by
+    // agent_type alone (t.agent_type = $3, r.agent_type = $3); add the tenant to both if the decision is a tenant column.
+    // `payload_claim_live` calls it.
     /// The proof of [`Queue::payload_claim_live`], in the same one query, that also returns the claimed task's
     /// `created_by` from its row: `None` when the claim is not live, `Some(None)` for a live task no person caused.
     /// An app op hands it to the app as [`api::AppOpCall::created_by`], so a child task inherits the person from the

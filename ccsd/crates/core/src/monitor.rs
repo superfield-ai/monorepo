@@ -219,6 +219,9 @@ impl<'a, S: LogSource> Monitor<'a, S> {
                 process::exit(CRASH_EXIT);
             }
         }
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: `at: batch.through` acknowledges the whole range even when
+        // the scan reported Incomplete::BatchTruncated; acknowledge only through the last scanned byte (or rely on the
+        // log_source.rs read_batch fix that keeps overlap + range within the scanner's MAX_BATCH_BYTES).
         let cursor = CursorRecord {
             source: batch.source.clone(),
             generation: batch.generation,

@@ -60,6 +60,8 @@ pub struct Contract {
     pub schema_json: Value,
     pub capabilities_json: Value,
     known_components: BTreeSet<String>,
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: field `schema_validator: jsonschema::Validator`
+    // (or the chosen crate's type), compiled once in Contract::load and passed as &self.schema_validator in run_checks.
     known_capabilities: BTreeSet<String>,
 }
 
@@ -72,6 +74,8 @@ impl Contract {
         let capabilities_json = read_json(&chord_dir.join("capabilities.json"))?;
         Ok(Contract {
             chord_dir: chord_dir.to_path_buf(),
+            // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: compile `schema_validator` from schema_json
+            // here and return Err when the schema does not compile.
             known_components: component_registry(&schema_json),
             known_capabilities: capability_registry(&capabilities_json),
             schema_json,
@@ -147,6 +151,8 @@ impl VampReport {
 /// Run every publication check on `surface`.
 pub fn run_checks(contract: &Contract, surface: &Surface) -> VampReport {
     let spec = surface.spec;
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: the `schema-valid` check rests on this call; pass the
+    // compiled chord/schema.json validator (from Contract) once validate_spec takes it, so a banned key fails here (SUITE-5).
     let observed = validate_spec(
         spec,
         &contract.known_components,
@@ -335,6 +341,8 @@ struct Actor {
 
 impl Actor {
     fn new(state: &Arc<AppState>, name: &'static str) -> Self {
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: use the bounded `mpsc::channel(..)` (and the
+        // Sender/Receiver types on Actor and in the `use` line) once route_text takes a bounded sender.
         let (tx, rx) = unbounded_channel();
         Actor {
             conn_id: state.hub.next_conn_id(),
@@ -382,6 +390,8 @@ struct JourneyFailures {
 /// Drive the surface through a fresh session with three actors: the author,
 /// an observer, and an unprivileged actor.
 fn run_journeys(contract: &Contract, surface: &Surface) -> JourneyFailures {
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: pass a test join-ticket key in BuildOpts and have each journey
+    // actor join with a ticket minted for its role, since the server will no longer bind the role the join frame claims.
     let state = Arc::new(AppState::new(BuildOpts {
         base_spec: surface.base_spec.clone(),
         doc_seed: surface.doc_seed.clone(),
@@ -441,6 +451,11 @@ fn run_journeys(contract: &Contract, surface: &Surface) -> JourneyFailures {
         _ => cross_actor.push("the observer never received the surface".to_string()),
     }
 
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: the observer joins with role "vamp-observer",
+    // which no baseline grants `view.navigate`, so once nav is gated this step is denied and run_checks fails the
+    // cross-actor check for every surface (also melt/examples/web-reference/tests/web_reference.rs and
+    // platform/tests/stage5_surface.rs, which call run_checks/Contract); give the observer a role that holds
+    // view.navigate in the baseline, or have the journey assert the denial.
     // The second actor's nav reaches the author.
     observer.send(
         &state,

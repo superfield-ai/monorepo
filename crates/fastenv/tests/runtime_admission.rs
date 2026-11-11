@@ -302,6 +302,9 @@ fn ledger_work_never_reaches_the_headroom_or_the_control_plane_reserve() {
     assert_eq!(l.usage(DOMAIN).unwrap().records, work.records);
     assert!(l.audit().is_empty(), "{:?}", l.audit());
     // Releasing a denial record frees headroom, not work budget.
+    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: direct Ledger::release with no proof. Under the
+    // type route this call (and those below in this file) changes signature or uses the named
+    // non-incarnation entry point.
     assert!(l.release("denial-1").unwrap());
     assert_eq!(l.cleanup_usage().records, 40);
 }
@@ -351,6 +354,8 @@ fn ledger_prepared_running_and_stopping_all_hold_their_charge() {
     let e = l.set_phase("inc:one", Phase::Running).unwrap_err();
     assert!(e.to_string().contains("phase-backwards"), "{e}");
     assert!(l.set_phase("nope", Phase::Running).is_err());
+    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: direct Ledger::release with no proof; change
+    // with the type route (pass a proof) or use the named non-incarnation entry point.
     assert!(l.release("inc:one").unwrap());
     assert!(!l.release("inc:one").unwrap(), "release is idempotent");
     assert_eq!(l.usage(DOMAIN).unwrap(), Resources::default());
@@ -412,6 +417,8 @@ fn ledger_a_reservation_that_cannot_be_stored_is_refused_and_charges_nothing() {
     assert!(l.reservation("new").is_none());
     // A release that cannot be stored keeps the charge: capacity is never freed on
     // an outcome that is not durable.
+    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: direct Ledger::release with no proof (here and
+    // at the second release("kept") below); change with the type route or use the named entry point.
     let e = l.release("kept").unwrap_err();
     assert!(matches!(e, AdmissionError::PersistenceFailed(_)));
     assert_eq!(l.usage(DOMAIN).unwrap().pulls, 1);

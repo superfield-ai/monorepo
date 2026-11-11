@@ -7,6 +7,8 @@ surfaces. Read before planning or writing any code. Never delete entries.
 
 ## `GardeningLoopHandle::drain()` is idempotent — a second drain returns `Ok`, not `Err`
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this entry cites `crates/sf-loop/src/handle.rs` and `crates/superfield/src/daemon_runtime.rs`, both deleted on 2 November 2026. The file says "Never delete entries", so mark the entry retired with the date and reason; keep every string `scripts/check-doc-conformance.sh` asserts on. -->
+
 `crates/sf-loop/src/handle.rs`: `drain()` takes the done receiver out of its
 mutex on the first call; a second `drain()` finds `None` and returns `Ok(())`
 (see the `drain_idempotent` unit test). Do NOT assert `drain().await.is_err()`
@@ -31,6 +33,8 @@ module must be exercised (by the re-included `#[cfg(test)]` submodule or the
 integration tests) or clippy `-D warnings` fails on dead_code in the test binary.
 
 ## Rust CI gates: build all-targets, clippy -D warnings, fmt --check (no `cargo test`)
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this entry cites `.github/workflows/rust.yml` and `superfield -- noop`, both gone; `scripts/ci-gates.sh` runs `cargo test` today. Mark the entry retired with the date and point at "What CI evidence covers" in `docs/engineering-strategy.md`. -->
 
 `.github/workflows/rust.yml` runs `cargo build --workspace --all-targets`,
 `cargo run --bin superfield -- noop`, `cargo clippy --workspace --all-targets --

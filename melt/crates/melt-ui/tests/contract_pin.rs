@@ -29,6 +29,11 @@ fn the_checkout_chord_dir_matches_runtime_v1_pin() {
     assert_eq!(pin.runtime_version, PINNED_RUNTIME_VERSION);
 }
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: this compares the vendored copy with chord/; it goes,
+// or checks the generated file, once melt-ui reads the one contract copy.
+// SCOUT(docs-reconcile-canonical-documents-with-code) TEST: re-pinning chord/frames.md changes
+// chord/runtime-v1.pin.json, so this test fails until melt/crates/melt-ui/contract/runtime-v1.pin.json (embedded by
+// melt/crates/melt-ui/src/pin.rs) is recopied in the same commit.
 #[test]
 fn melt_ui_vendored_contract_matches_checkout_chord_dir() {
     let root = repo_root();

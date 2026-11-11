@@ -9,6 +9,8 @@ echo "Cores: $(nproc) vCPUs"
 echo "Memory: $(free -h | awk '/^Mem:/ {print $2}')"
 echo ""
 
+# SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: every HTTP_* step in this script builds the
+# deleted crates/flowd-proto-http; delete those steps, or the whole benchmark since it only compares the two carriers.
 echo "--- 1. Dependency Package Count ---"
 GRPC_PKGS=$(cargo tree -p forge-flowd-proto-grpc --prefix none | sort -u | wc -l)
 HTTP_PKGS=$(cargo tree --manifest-path crates/flowd-proto-http/Cargo.toml --prefix none | sort -u | wc -l)

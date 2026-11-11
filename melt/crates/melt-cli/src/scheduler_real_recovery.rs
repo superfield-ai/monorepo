@@ -40,6 +40,7 @@ use melt_queue::{apply, NewTask, Queue};
 use melt_quic::{Identity, Trust};
 use melt_runtime::scheduler_launcher::LauncherDefeat;
 use melt_runtime::testpg::{shared, Scope as PgScope, DATABASE, USER};
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::{Outcome, QuicWorkerApi, Shutdown, Task, Worker, WorkerConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

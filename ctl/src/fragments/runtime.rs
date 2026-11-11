@@ -198,6 +198,8 @@ fn run_shell(db: &mut Database, db_path: &Path, agent: Option<&str>) -> i32 {
                         .chain(args),
                 ) {
                     Ok(cli) => {
+                        // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: comment-only follow-up; the call
+                        // stays. Reword the comment below to match gate_precheck once its command list changes.
                         // Entering the shell is not an escape hatch around
                         // flowd: gate-family commands go to flowd here exactly
                         // as `run` sends them.
@@ -478,6 +480,9 @@ pub fn run() {
     // or touch the plan store, so that a refused caller leaves no trace — no
     // bootstrap, no commit, no store where there was none.
     //
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: comment-only follow-up; the call stays. If
+    // the round trip is removed for set-ci, set-default-branch and import (gate.rs gate_precheck), reword the
+    // paragraph below to name only the commands gate_precheck still sends.
     // `flowd-gate-authority`: `gate_precheck` sends the flowd round trip for
     // the gate-family commands (`set-ci`, `set-default-branch`, `import`)
     // whose request needs nothing the plan store would add; `merge-feature`

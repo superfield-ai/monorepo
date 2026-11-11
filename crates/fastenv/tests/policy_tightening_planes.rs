@@ -202,6 +202,9 @@ fn the_credential_plane_withdraws_prepared_records_and_reports_a_consumed_receip
 
 // ---- relays --------------------------------------------------------------------------------------------------
 
+// SCOUT(fastenv-egress-slots-survive-and-revoke) TEST: add an assertion (or a test
+// `the_relay_plane_reports_a_live_pair_after_revoke_as_residue`) that `residual` names a revoked
+// relay whose `live_pairs()` is above zero, and is empty only once no pair is live.
 #[test]
 fn the_relay_plane_fences_revokes_and_releases() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

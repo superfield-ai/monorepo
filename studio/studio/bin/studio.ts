@@ -64,6 +64,9 @@ export function parseArgs(argv: string[]): Args {
     port: 0,
     iterations: 1,
     publish: true,
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the default publish target is `baseline`, the file every new
+    // session freezes authority from (SUITE-2); either default to a non-authority name or have publishFixture refuse a
+    // spec whose `roles` or `actions` differ from the pinned baseline.
     publishName: 'baseline',
     headful: false,
     session: 'studio',
@@ -102,6 +105,8 @@ export function urlsFor(host: string, port: number, session: string, token: stri
   // the wrapper's control socket; the watch surface needs none. `preview` is now a bare
   // read-only view of the SAME live session (no `-preview` session hack) — the wrapper's
   // checkpoint picker covers saved versions of record.
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: move the token out of the query string into the URL fragment
+  // (`#token=...`), which studio/web/app.html reads once and clears with history.replaceState (SUITE-15).
   return {
     live: `${origin}/studio/app.html?session=${session}&actor=you&token=${token}`,
     watch: `${origin}/studio/watch.html?session=${session}`,
@@ -115,6 +120,8 @@ export function urlsFor(host: string, port: number, session: string, token: stri
 interface SessionRuntime {
   task: StudioTask;
   token: string;
+  // SCOUT(studio-token-gate-origin-and-baseline) ADD: a `vouch: string` field, the one-time secret the agent joins
+  // with (set where the up-front sessions vouch their agent, and from the ForkResult in onFork).
   agentActor: string;
   // A runtime FORK (issue #6): an EDITABLE session seeded from a checkpoint AFTER boot.
   // The seed IS its starting point, so it SKIPS the initial from-prompt generation loop
@@ -172,6 +179,8 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
 
   // Open the agent actor in a (headless by default) browser + start the screencast.
   // The agent joins as the VOUCHED `agentActor`, so the gate keeps its editor role.
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: open the agent actor with the one-time vouch secret minted for this
+  // session, not on the strength of its actor name.
   const actor = await ctx.harness.openActor({ session: S, actor: rt.agentActor, role: 'editor' });
   ctx.studio.markAgent(S, rt.task.label);
   await actor.waitFor(() => !!document.body);
@@ -226,6 +235,8 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
     );
 
     if (rt.task.publish) {
+      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the agent's spec is written here, roles included; this must
+      // not be able to change the authority the next session freezes (SUITE-2).
       const path = await publishFixture({ projectDir: ctx.projectDir, name: rt.task.publishName, spec: result.spec });
       console.log(`[studio ${S}] iteration ${iter}: published version of record -> ${path}`);
       if (rt.task.publishName === 'baseline') {
@@ -287,6 +298,8 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
       const session = ctx.server.hub.sessions.get(S);
       if (!session) throw new Error(`session '${S}' is no longer live`);
       const publishName = name && name.trim() ? name.trim() : rt.task.publishName;
+      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: an operator commit writes the live spec here; same rule, it
+      // must not widen the authority baseline (SUITE-2).
       const path = await publishFixture({ projectDir: ctx.projectDir, name: publishName, spec: session.spec });
       return path;
     },
@@ -353,6 +366,8 @@ async function main(): Promise<void> {
     // up-front path shares the EXACT token entropy/format and agent-actor format as
     // the runtime fork path, so a security-parameter change can never update one and
     // miss the other.
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: this spread gives no vouch secret; the secret is minted
+    // by `vouchConnection` where the agent is vouched, so add the `vouch` field there.
     ...mintSessionCredentials(),
   }));
 
@@ -375,6 +390,8 @@ async function main(): Promise<void> {
       hub.use(studio);
       for (const rt of runtimes) {
         studio.registerToken(rt.task.id, rt.token);
+        // SCOUT(studio-token-gate-origin-and-baseline) EDIT: mint the agent's vouch secret here and keep it in the
+        // SessionRuntime for openActor, replacing the name-based vouch.
         studio.vouchActor(rt.task.id, rt.agentActor);
       }
     },
@@ -405,6 +422,8 @@ async function main(): Promise<void> {
     const u = urlsFor(displayHost, server.port, rt.task.id, rt.token);
     console.log('-------------------------------------------------------------');
     console.log(` session : ${rt.task.id}${rt.task.label !== rt.task.id ? `  (${rt.task.label})` : ''}`);
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the token is printed here and inside the live URL (SUITE-15);
+    // print the fragment form only, so the token never reaches a query string or proxy log.
     console.log(` token   : ${rt.token}`);
     console.log(` live    : ${u.live}`);
     console.log(` watch   : ${u.watch}`);
@@ -453,6 +472,8 @@ async function main(): Promise<void> {
   // (`attachLoop`). The fork's agent joins as the server-vouched `agentActor`, so it is
   // privileged token-free; the operator's secret token stays with the requesting client.
   studio.onFork((result) => {
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the fork's agent loop is opened from result.agentActor and
+    // reaches openActor by name; require and carry the fork's vouch secret from the ForkResult into forkRt below.
     if (!result.attachLoop || !result.agentActor) return;
     const forkTask: StudioTask = {
       id: result.sessionId,

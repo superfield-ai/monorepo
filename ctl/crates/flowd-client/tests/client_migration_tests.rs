@@ -217,6 +217,8 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
     let key = std::fs::read_to_string(fixtures_dir().join("server.key")).expect("read key");
     let identity = Identity::from_pem(cert, key);
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: DummyGate takes the new session argument
+    // and counts its calls, so the replay test below can assert the gate ran once.
     struct DummyGate;
     impl forge_flowd_protocol::GateBackend for DummyGate {
         fn perform_gate(
@@ -282,6 +284,8 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     assert_eq!(server_info.installation, "test-inst");
     assert_eq!(server_info.protocol_version, 2);
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: steps 2, 7, 8, 10 and 11 of this test only
+    // assert "unsupported" for the deleted RPCs; remove them and rename the test for the methods that remain.
     // 2. PreviewRun
     let spec = ExecutionSpec {
         project_id: "test-proj".to_string(),
@@ -429,6 +433,9 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
         .expect("submit_step");
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: replace with
+// `fn a_replayed_gate_request_returns_the_first_result_and_runs_the_gate_once()`: the same idempotency key twice
+// returns the first output and DummyGate's call count is 1 (today the handler ignores `recovered` and runs it twice).
 #[tokio::test]
 async fn test_timeout_recovery_uses_lookup_request_with_same_key() {
     let (harness, _oid, _repo) = start_harness("recovery").await;

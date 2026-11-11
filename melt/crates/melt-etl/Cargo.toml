@@ -1,3 +1,6 @@
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: melt-etl's only dependent is its own
+# no-store-probe, and Platform does not link it. The owner names its consumer and milestone, flags it, or deletes it,
+# in docs/engineering-strategy.md.
 [package]
 name = "melt-etl"
 description = "Journaled, resumable ingestion: cursor advances only after data is durable, idempotent raw sink, quarantine, reconciliation."

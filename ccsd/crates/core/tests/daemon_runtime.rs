@@ -405,6 +405,7 @@ fn provision(
         rules: vec![rule],
         sources: Default::default(),
     };
+    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: drop `signature: None` here if the field leaves the wire.
     ccsd.ok(Message::PolicyApply {
         policy: policy.encode(),
         signature: None,
@@ -916,6 +917,7 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
         }],
         sources: Default::default(),
     };
+    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: drop `signature: None` here if the field leaves the wire.
     ccsd.ok(Message::PolicyApply {
         policy: policy.encode(),
         signature: None,

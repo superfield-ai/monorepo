@@ -831,6 +831,13 @@ impl Ledger {
         self.commit(&mut g, next)
     }
 
+    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: if the type route is chosen, an
+    // incarnation's release takes the confirm proof, e.g. `release(&self, holder: &str, _: &CleanupProof)`.
+    // Replica releases in reservations.rs (no cgroup of their own) need a separate named entry point,
+    // e.g. `release_uncgrouped(&self, holder: &str)` (not `release_replica`, which already exists in reservations.rs).
+    // The other non-incarnation holders take that entry point too or are named exempt in the grep test:
+    // relay.rs (relay budget, 3 sites), wire_streams.rs Slot::drop, log_pipeline.rs (work and cleanup
+    // holders), quota/volume.rs (volume holders).
     /// Release a holder's reservation. Returns false if there was none. If the release
     /// cannot be made durable the reservation stays charged and this returns an error:
     /// capacity is never freed on an outcome that is not stored.

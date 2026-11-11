@@ -331,6 +331,8 @@ async fn test_ai_linker_and_edge_semantic_search() {
     .expect("ai-edge count query failed");
     assert!(ai_edges >= 1, "AI linker must write at least one ai edge");
 
+    // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: if Nexum is kept, pass `workspace_id` below and
+    // add `edge_semantic_search_never_returns_another_workspaces_edges` (two workspaces, corpus id from B queried as A).
     // Edge-semantic search must retrieve at least one of those edges.
     let results = edge_semantic_search(
         &pool,

@@ -163,6 +163,8 @@ export function emptyObservation(): AbstractObservation {
 //   entity.save    -> doc-op   (mutate a document field)
 //   view.navigate  -> nav      (move the shared cursor; not authority-gated)
 //   surface.promote-> spec-op  (operator-console promotion, best-effort)
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: drop the 'promote' entry (and the
+// `case 'promote'` branch in invoke) if surface.promote is deleted.
 const CAPABILITY_WIRE_OP: Record<string, 'doc-op' | 'nav' | 'promote'> = {
   'entity.save': 'doc-op',
   'view.navigate': 'nav',
@@ -416,6 +418,8 @@ export class HeadlessConsumer {
         store.sendNav(docId, headingId);
         break;
       }
+      // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) REMOVE: decision pending: this branch dies with
+      // surface.promote unless the capability gains a wire operation.
       case 'promote': {
         const variantId = t && (t.variantId ?? t.id);
         store.sendPromote(variantId);

@@ -73,6 +73,8 @@ export const COMPONENT_NAMES = Object.freeze(Object.keys(COMPONENTS));
 // the studio tooling (studio/server-ext.ts gates intents on them). Whitelisting the
 // names here is what lets the baseline declare the studio capability matrix (C17;
 // sanctioned by the Phase-3 plan "update chord-runtime-js/schema.json if the validator rejects it").
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: drop 'surface.promote' here if the
+// capability is deleted (it must match chord/capabilities.json and the schema enum).
 export const CAPABILITIES = Object.freeze(
   new Set(['entity.save', 'view.navigate', 'surface.promote', 'studio.steer', 'studio.publish'])
 );

@@ -308,6 +308,8 @@ export function start({
   });
 
   // Share the HTTP port with WS; only accept upgrades on /ws (protocol §8).
+  // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: if the TypeScript server is kept, set `maxPayload`
+  // (the same inbound frame cap as chord-server-rs) on this WebSocketServer (SUITE-6).
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
     let pathname;
@@ -321,6 +323,9 @@ export function start({
       socket.destroy();
       return;
     }
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: refuse the upgrade (write a 403 and destroy the socket) when
+    // `req.headers.origin` is present and is not this server's own origin (SUITE-3).
+    // SCOUT(studio-token-gate-origin-and-baseline) TEST: `an upgrade with a foreign Origin is refused` for this server.
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
 

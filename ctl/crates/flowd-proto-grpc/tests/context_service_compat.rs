@@ -32,6 +32,8 @@ fn services() -> std::collections::BTreeMap<String, Vec<String>> {
     out
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: drop PreviewRun, GetOperation, LookupRequest, CancelOperation
+// and RenewOperationLease from the expected Flowd list, and rename the test (it no longer keeps every RPC).
 #[test]
 fn the_existing_services_keep_every_rpc_they_had() {
     let s = services();

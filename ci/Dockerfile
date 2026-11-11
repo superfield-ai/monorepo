@@ -77,6 +77,9 @@ ENV CDP_CHROME_BIN=/usr/bin/chromium
 # ci/check-bun-lockfile-version.sh fails the gate on such a lock before any image
 # build (`ci-image-bun-lockfile-version`).
 COPY ci/bun.version /opt/bun/bun.version
+# SCOUT(forgectl-build-output-release-path-safety) EDIT: replace this `curl https://bun.sh/install | bash` with the
+# pinned download ci/agent-sandbox/Dockerfile uses: ARG BUN_VERSION and BUN_SHA256, fetch the release zip,
+# `sha256sum -c`, unzip and install, then keep the bun --version check against ci/bun.version (CTL-N-13).
 RUN curl -fsSL https://bun.sh/install \
         | BUN_INSTALL=/usr/local bash -s "bun-v$(cat /opt/bun/bun.version)" \
     && test "$(bun --version)" = "$(cat /opt/bun/bun.version)"
@@ -176,6 +179,8 @@ RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
     && test "$(git -C /opt/rustsec-advisory-db rev-parse HEAD)" = "$(cat /opt/cargo-audit/advisory-db.rev)" \
     && chmod -R a+rX /opt/rustsec-advisory-db
 
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Nexum (about 90 MB of weights): the
+# COPY, RUN and ENV NEXUM_MODEL_DIR lines below.
 # The governed embedding weights (docs/architecture.md, "Model weights"). The CI job has no egress, so
 # scripts/fetch-embed-weights.sh installs them here, at build time, at the revision models/embedding.lock pins,
 # and checks every file against models/embedding.sha256. nexum's embedding tests read them through

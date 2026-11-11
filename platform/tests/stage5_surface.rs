@@ -210,6 +210,8 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
     let (addr, forever) = serve_chord(
         "127.0.0.1",
         0,
+        // SCOUT(web-reference-server-bound-chord-role) EDIT: set `join_ticket_key` here, and make each join this test
+        // drives carry a ticket minted with that key, or the join binds the lowest role.
         BuildOpts {
             base_spec: chord_spec,
             doc_seed: repositories(),
@@ -238,6 +240,8 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
     );
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
     let keys = vec![("k1".to_string(), issuer.verifying_key())];
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: set the new `chord_ticket_key` in this AppConfig (the signing
+    // half of the key given to the Chord server's `join_ticket_key` above), or this test stops compiling.
     let cfg = AppConfig {
         dist: Dist::load(dist_dir()).unwrap(),
         chord_ws: format!("ws://{addr}/ws"),

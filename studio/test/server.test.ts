@@ -43,6 +43,8 @@ afterAll(async () => {
   if (server) await server.close();
 });
 
+// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `an upgrade with a foreign Origin is refused` using a ws
+// client with a foreign Origin header; open() sends no Origin, so existing tests are unaffected.
 /** Open a ws client that buffers every decoded frame in `client.frames`. */
 function open(): Promise<any> {
   const ws = new WebSocket(wsBase);

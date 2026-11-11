@@ -91,6 +91,8 @@ worktrees at the same
 `Cargo.lock` share every dependency and every workspace library whose inputs
 are equal, while a hit still needs equal content, flags and compiler.
 
+<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: this paragraph's rule ("A host build never reads that store") must also cover the hand-run recipe in the root AGENTS.md: it mounts the host store read-only as FORGE_RUSTC_CACHE_READ_ONLY_DIR and gives the container its own writable store; say so here. -->
+
 CI runs read this host store and never write it (`ci-uses-host-compile-store`).
 `ci.rustc_cache` bind mounts it read-only at `/var/cache/forge-rustc-host` and
 names it in `FORGE_RUSTC_CACHE_READ_ONLY_DIR`. The wrapper looks there after
@@ -317,6 +319,8 @@ store, three target dirs at different paths):
 | path (`FORGE_RUSTC_CACHE_OUT_DIR=path`) | 8 hits, 3 misses: serde_core, serde, thiserror | not run |
 | content (default) | 11 hits, 0 misses | 11 hits, 0 misses |
 
+<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: add a section "## Known limits" here: the key (key.rs, the dep-info inputs and env loop) misses files and env a proc macro reads, which stable rustc's dep-info does not list, so a changed schema or template could be a stale hit; also an unreadable -L native dir hashes as empty. -->
+
 ## Budget and eviction
 
 - Budget: `FORGE_RUSTC_CACHE_BUDGET` (for example `40G`), else the `budget`
@@ -345,6 +349,8 @@ by the eviction pass; appenders open it per line, so a rename loses nothing.
 CI still gets its own per-run file through `FORGE_RUSTC_CACHE_EVENTS`.
 
 ## Regression guards
+
+<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: add a bullet for run.rs's an_entry_naming_a_parent_or_absolute_output_is_refused_and_removed test. -->
 
 - `crates/rustc-cache/tests/shared_host_store.rs`: two worktrees of one
   commit, the second compiles nothing at all; a CI-shaped run under another

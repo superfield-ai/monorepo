@@ -21,6 +21,8 @@
 //!   replayed onto another request is refused, even one for the same commit and workflow.
 //! - A refused receipt fails the request with `ci_receipt_refused: <reason>`. Nothing the executor sent is
 //!   published, and nothing is billed.
+// SCOUT(platform-remove-caller-as-executor-routes) EDIT: the module doc below says a caller's result or artifact for a CI
+// request answers `403 result_owned_by_executor`; with the caller routes gone that sentence goes (the routes answer 404).
 //! - A CI result comes only through the dispatcher. A caller's result or artifact for a CI request answers
 //!   `403 result_owned_by_executor`.
 //!
@@ -476,6 +478,8 @@ pub fn record(
     Ok(!r.rows.is_empty())
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: only the deleted caller publish/upload ops call this; delete
+// it, and reconsider the trust-ci-success-claim defeat hook that it reads.
 /// Refuse a caller's own result or artifact for a CI request. Its result comes only through the dispatcher, with a
 /// verified receipt. Other requests are untouched.
 pub fn refuse_caller_result(c: &mut Connection, request_id: &str) -> Result<(), Answer> {

@@ -14,6 +14,8 @@
 //! lengths, non-minimal encodings, floats, tags, nesting deeper than
 //! [`MAX_DEPTH`], and strings longer than [`MAX_STRING_LEN`].
 //!
+// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: add a registry row below for the new `KeyDelete`
+// (client → daemon, body `key_id`, 16 bytes; type 21 or the next free number) and its reply.
 //! # Message registry
 //!
 //! | Type | Name    | Direction        | Body                                   |
@@ -185,6 +187,8 @@
 //! A refusal is `RuntimeRefused` whose reason names `unknown secret` or
 //! `unauthorized peer`.
 //!
+// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: extend this paragraph: `KeyDelete` removes a key its
+// owner UID holds, and `KeyCreate` is refused once the peer's UID holds its per-UID quota of keys.
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
 //! answers `KeyInfo` for a key the peer owns. `KeySign` signs
@@ -266,6 +270,7 @@ pub mod message_type {
     pub const KEY_INSPECT: u64 = 18;
     pub const KEY_SIGN: u64 = 19;
     pub const SIGNATURE: u64 = 20;
+    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `pub const KEY_DELETE: u64 = 21;` (next free key type).
     pub const POLICY_APPLY: u64 = 32;
     pub const POLICY_APPLIED: u64 = 33;
     pub const VAULT_INIT: u64 = 34;
@@ -411,8 +416,12 @@ pub enum Message {
     KeyInspect(KeyId),
     /// Asks the daemon to sign `SIGN_DOMAIN || message` with the named key; answered by `Signature`.
     KeySign { key_id: KeyId, message: Vec<u8> },
+    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `/// Deletes a key the sending peer owns.` `KeyDelete(KeyId),`
+    // answered by an empty success reply (ControlOk) or a new `KeyDeleted(KeyId)`.
     /// A 64-byte ECDSA P-256 `r || s` signature, low S.
     Signature([u8; SIGNATURE_LEN]),
+    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: the daemon discards this `signature` field. Either keep it
+    // and have the daemon verify it (Policy::verify_signature), or remove the field from the wire (variant, encode, decode, tests).
     /// Apply a canonical policy, optionally carrying an Ed25519 signature over `POLICY_SIGN_DOMAIN || policy`.
     PolicyApply {
         policy: Vec<u8>,
@@ -713,6 +722,7 @@ impl Message {
             Self::KeyInfo { .. } => message_type::KEY_INFO,
             Self::KeyInspect(_) => message_type::KEY_INSPECT,
             Self::KeySign { .. } => message_type::KEY_SIGN,
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Self::KeyDelete(_) => message_type::KEY_DELETE,`
             Self::Signature(_) => message_type::SIGNATURE,
             Self::PolicyApply { .. } => message_type::POLICY_APPLY,
             Self::PolicyApplied { .. } => message_type::POLICY_APPLIED,
@@ -951,7 +961,10 @@ impl Frame {
                 Value::Bytes(key_id.to_vec()),
                 Value::Bytes(message.clone()),
             ]),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Message::KeyDelete(key_id) => Value::Bytes(key_id.to_vec()),`
             Message::Signature(sig) => Value::Bytes(sig.to_vec()),
+            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: drop the signature option from the body if the
+            // field is removed from the wire (body becomes `Value::Bytes(policy)` or a one-item array).
             Message::PolicyApply { policy, signature } => Value::Array(vec![
                 Value::Bytes(policy.clone()),
                 match signature {
@@ -1417,6 +1430,8 @@ impl Frame {
         // ciborium always emits definite lengths and minimal heads, so any
         // difference between the input and its re-encoding is a
         // non-deterministic encoding.
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: this re-encoding is a full copy of the payload, secrets
+        // included, dropped unwiped. Hold it in `zeroize::Zeroizing::new(encode_value(&value))` before comparing.
         if encode_value(&value) != payload {
             return Err(DecodeError::NonCanonical);
         }
@@ -1465,6 +1480,7 @@ impl Frame {
                 }
             }
             message_type::KEY_INSPECT => Message::KeyInspect(fixed(body)?),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `message_type::KEY_DELETE => Message::KeyDelete(fixed(body)?),`
             message_type::KEY_SIGN => {
                 let [key_id, message] = pair(body)?;
                 let Value::Bytes(message) = message else {
@@ -1476,6 +1492,8 @@ impl Frame {
                 }
             }
             message_type::SIGNATURE => Message::Signature(fixed(body)?),
+            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: if the signature field leaves the wire, decode only
+            // the policy bytes here and refuse a body that still carries a signature option.
             message_type::POLICY_APPLY => {
                 let [policy_val, sig_val] = pair(body)?;
                 let Value::Bytes(policy) = policy_val else {
@@ -2136,6 +2154,8 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame, ReadError> {
     let mut prefix = [0u8; LENGTH_PREFIX_LEN];
     reader.read_exact(&mut prefix).map_err(ReadError::Io)?;
     let len = check_length(prefix).map_err(ReadError::Decode)?;
+    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: hold in zeroize::Zeroizing::new(vec![0u8; len]) like
+    // daemon.rs read_frame, so a SecretReleased or other secret-bearing reply payload is wiped after decode.
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).map_err(ReadError::Io)?;
     Frame::decode_payload(&payload).map_err(ReadError::Decode)
@@ -2176,6 +2196,7 @@ mod tests {
                 message: b"challenge".to_vec(),
             },
             Message::Signature([5; SIGNATURE_LEN]),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `Message::KeyDelete([6; KEY_ID_LEN]),` to this round trip.
             Message::Error(ErrorCode::UnknownKey),
         ];
         for message in messages {
@@ -2408,6 +2429,8 @@ mod tests {
         assert!(vreq.verify_against_spec(&spec).is_ok());
 
         let messages = [
+            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: if the signature field is removed, collapse these two
+            // PolicyApply cases to one without `signature`, and assert the old two-item body decodes as DecodeError::Shape.
             Message::PolicyApply {
                 policy: vec![1, 2, 3],
                 signature: Some([9u8; SIGNATURE_LEN]),

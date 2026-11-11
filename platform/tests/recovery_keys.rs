@@ -336,6 +336,9 @@ fn the_first_claim_binds_the_recovery_key_and_the_tenant_is_recovery_ready_at_on
     assert_eq!(me["recovery_ready"], true);
     assert_eq!(me["recovery_key_fingerprint"], generated_fp.as_str());
     let tenant = me["tenant_id"].as_str().unwrap().to_string();
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `sf recovery-key status` will read GET /v1/me (fields
+    // `recovery_ready`, `recovery_key_fingerprint`); if its output drops `status` or `active_key_fingerprint`, update
+    // the asserts below.
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["status"], "active");
@@ -580,6 +583,9 @@ fn a_claim_without_a_good_recovery_proof_is_refused_and_creates_nothing() {
         (401, Some("recovery_proof_mismatch")),
         "{body}"
     );
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this open-route answer tells a caller the key is enrolled;
+    // if the check moves to claim submit (so challenge answers match for enrolled and unknown keys), assert the refusal
+    // at `POST /v1/claims` instead, still with no identity rows created.
     // An agent's key is never another claim's recovery key.
     let (status, body) = claim_challenge(port, &address_d, &late, &agent.public());
     assert_eq!(
@@ -620,6 +626,9 @@ fn tenants_without_exactly_one_active_key(conn: &mut Connection) -> Vec<Vec<Opti
     .rows
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this test asserts `403 recovery_key_bound_at_claim` for
+// `action=provision`; once the dead `provision` branch is deleted the answer is the generic unknown-action refusal,
+// so update the expected code (the "nothing is provisioned" row checks stay).
 #[test]
 fn an_outsider_never_provisions_a_recovery_key_for_any_tenant() {
     let pg = melt_runtime::testpg::start();
@@ -655,6 +664,8 @@ fn an_outsider_never_provisions_a_recovery_key_for_any_tenant() {
         for bearer in [None, Some(token_of(&state))] {
             let (status, body) =
                 rk_challenge(port, bearer.as_deref(), t, "provision", &outsider.public());
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: update this `403 recovery_key_bound_at_claim`
+            // expectation to the generic unknown-action refusal once the dead `provision` branch is deleted.
             assert_eq!(status, 403, "{t}: {body}");
             assert_eq!(body["error"], "recovery_key_bound_at_claim");
         }
@@ -884,6 +895,11 @@ fn every_route_that_makes_or_changes_a_tenant_or_key_keeps_exactly_one_active_ke
     assert_eq!(check(&mut conn, "a refused restoration"), (2, 1));
 }
 
+// SCOUT(platform-recovery-key-rotation-one-transaction) TEST: add
+// `a_fault_after_any_rotation_statement_leaves_one_active_key` (inject a fault after the supersede and after the insert,
+// e.g. kill the connection or a statement-timeout hook; the tenant still has exactly one active key, checked with
+// `tenants_without_exactly_one_active_key`) and `rotating_to_an_enrolled_agent_key_is_refused` (target = an agent's
+// public key answers 400 and the old key stays active). Defeat: split the transaction and the fault test fails.
 #[test]
 fn owner_recovery_key_rotation_refused_revocation_and_records() {
     let pg = melt_runtime::testpg::start();
@@ -951,6 +967,9 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
     );
     assert!(out.status.success(), "rotate: {}", stderr(&out));
     assert!(stdout(&out).contains("recovery key rotated"));
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `sf recovery-key status` will read GET /v1/me (fields
+    // `recovery_ready`, `recovery_key_fingerprint`); if its output drops `status` or `active_key_fingerprint`, update
+    // the asserts below.
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["recovery_ready"], true);
@@ -1035,6 +1054,9 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
     );
     let (status, doc) = rk_challenge(api.port, None, &tenant_id, "prove", &owner2.public());
     assert_eq!(status, 201, "{doc}");
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this hand-written 'revoke' row and the stale-challenge
+    // `assert_eq!(status, 400, ..)` below go with the deleted claims.rs `revoke` branch. If the seed.rs action check
+    // is narrowed, this update fails the check constraint. Keep this test's "exactly one active key" check.
     let mut conn = db(&pg, db_name);
     conn.batch_execute(&format!(
         "update recovery_key_challenges set action = 'revoke' where challenge_id = '{}'",
@@ -1049,6 +1071,9 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
     .to_string();
     let (status, body) = http(api.port, "POST", "/v1/recovery-keys", None, &stale);
     assert_eq!(status, 400, "{body}");
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `sf recovery-key status` will read GET /v1/me (fields
+    // `recovery_ready`, `recovery_key_fingerprint`); if its output drops `status` or `active_key_fingerprint`, update
+    // the asserts below.
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["recovery_ready"], true);
@@ -1061,6 +1086,8 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
         "provision",
         &RecoveryKey::new().public(),
     );
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: update this 403 to the generic unknown-action refusal once
+    // the dead `provision` branch is deleted.
     assert_eq!(status, 403);
 
     // The emitted records hold no plaintext secret.
@@ -1167,6 +1194,8 @@ fn wrong_tenant_and_replayed_recovery_challenges() {
     // is made by rewriting a fresh challenge's recorded action, as an old deployment would have left it.
     let (status, doc) = rk_challenge(api.port, None, &tenant2, "prove", &owner2.public());
     assert_eq!(status, 201, "{doc}");
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this hand-written 'provision' row goes with the deleted
+    // claims.rs `provision` branch. If the seed.rs action check is narrowed, this update fails the check constraint.
     let mut conn = db(&pg, db_name);
     conn.batch_execute(&format!(
         "update recovery_key_challenges set action = 'provision' where challenge_id = '{}'",
@@ -1181,6 +1210,8 @@ fn wrong_tenant_and_replayed_recovery_challenges() {
     })
     .to_string();
     let (status, body) = http(api.port, "POST", "/v1/recovery-keys", None, &stale);
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the submission-side `provision` branch is deleted; update
+    // this stale-challenge expectation to the code's real refusal (identity rows still unchanged).
     assert_eq!(status, 403, "{body}");
     assert_eq!(json_of(&body)["error"], "recovery_key_bound_at_claim");
     assert_eq!(identity_rows(&mut conn), before);

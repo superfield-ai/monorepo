@@ -690,6 +690,8 @@ impl Ledger {
     }
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `usage.enqueue` and `ledger.totals` have no edge caller;
+// delete `handle` and the `wire::{Enqueued, LedgerTotals}` import; `enqueue` is then left with test callers only.
 /// The worker's billing operations, for the API to call. JSON in, JSON out:
 /// - `usage.enqueue`: a usage event -> 202 [`Enqueued`]; 400 invalid.
 /// - `ledger.totals`: a [`LedgerTotals`] -> 200 a list of `{currency, amount_minor, entries}`.
@@ -1222,6 +1224,8 @@ mod tests {
         assert_eq!(d.replayed, 1);
         assert_eq!(count(&mut c, "req-1"), 1);
 
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: drop the `handle("usage.enqueue" | "ledger.totals")`
+        // assertions from here to the end of this test with the dead operations.
         // The worker's operations: enqueue as JSON, and totals per tenant.
         // The worker resolves the tenant from the agent, and refuses a payload that names another.
         let mut payload = by("req-2", 1).to_payload();

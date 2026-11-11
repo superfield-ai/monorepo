@@ -202,6 +202,9 @@ pub(super) fn execute(
                 Some(Some(old)) => Some(old),
                 None => None,
             };
+            // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: flowd only answers `done` here
+            // and this process writes the plan, so the round trip proves nothing and starts flowd under planner only
+            // (CTL-N-6); remove it for adopt-merged, or keep it and say in the strategy and AGENTS.md that it starts flowd.
             // Gate-family, like `merge-feature`: flowd's policy decides, with
             // the resolved commit in the request so the audit line names it.
             if let Err(failure) = send_gate(
@@ -718,6 +721,8 @@ pub(super) fn execute(
                 } else {
                     format!(" deps=[{}]", feature.dependencies.join(","))
                 };
+                // SCOUT(forgectl-build-output-release-path-safety) EDIT: `&s[..8]` panics list-features on a sha shorter
+                // than 8 bytes from a hand-edited sidecar (CTL-N-11); print `s.get(..8).unwrap_or(s)`.
                 let branch = feature
                     .branch_sha
                     .as_ref()
@@ -839,6 +844,8 @@ pub(super) fn execute(
                     if !f.test_surfaces.is_empty() {
                         println!("  Test surfaces: {}", f.test_surfaces.join(", "));
                     }
+                    // SCOUT(forgectl-build-output-release-path-safety) EDIT: `&sha[..8]` below panics show-feature on a
+                    // short sha (CTL-N-11); print `sha.get(..8).unwrap_or(sha)`.
                     match f.branch_sha {
                         Some(ref sha) => println!(
                             "  Branch: {} (sha={}, draft={}, mergeable={})",

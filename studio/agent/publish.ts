@@ -54,6 +54,10 @@ export async function publishFixture(opts: {
     );
   }
 
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: this checks only the path; refuse (throw) when the spec's `roles`
+  // or `actions` differ from the pinned baseline's, or when the target is the file new sessions freeze authority from (SUITE-2).
+  // SCOUT(studio-token-gate-origin-and-baseline) TEST: `a published spec that widens roles does not change the next
+  // session's authority` (publish a spec granting `watch` save/steer/publish, open a new session, watch is still denied).
   await mkdir(fixturesDir, { recursive: true });
   await writeFile(target, JSON.stringify(opts.spec, null, 2) + '\n', 'utf8');
   return target;

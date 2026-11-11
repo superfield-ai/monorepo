@@ -12,6 +12,8 @@
 //! from its first byte. The daemon answers `Ping` with `Pong`. Any rejected
 //! frame gets an `Error` frame and the connection is closed.
 //!
+// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: add KeyDelete and the per-UID quota to the key operations
+// listed in this paragraph.
 //! `KeyCreate`, `KeyInspect`, and `KeySign` act on keys owned by the peer's
 //! UID, see [`crate::keys`]. A request for a key the peer does not own gets
 //! `Unauthorized`. A request for a missing key gets `UnknownKey`.
@@ -102,6 +104,8 @@ pub struct Config {
     pub allowed_uids: BTreeSet<u32>,
     /// Time allowed to receive one whole frame. Also bounds each reply write.
     pub frame_deadline: Duration,
+    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `pub key_store_dir: Option<PathBuf>` (a 0700 core-owned
+    // directory for the sealed key store), set from a new ccsd flag in src/bin/ccsd.rs, only if keys are made durable.
 }
 
 /// Where the daemon writes its log lines. The default is standard error.
@@ -160,6 +164,8 @@ impl Daemon {
         Ok(Self {
             listener,
             config: Arc::new(config),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: if keys become durable, open the sealed store from a
+            // configured directory here (e.g. `KeyStore::open(&config.key_store_dir)?`) instead of an empty in-memory map.
             keys: Arc::new(KeyStore::default()),
             runtime: None,
             log: Arc::new(log),
@@ -299,6 +305,11 @@ async fn serve_connection(
                 .sign(peer.uid, &key_id, &message)
                 .map(Message::Signature)
                 .map_err(DaemonOutcomeError::Key),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Message::KeyDelete(key_id) => keys.delete(peer.uid, &key_id)
+            // .map(|()| <reply, e.g. Message::KeyDeleted(key_id) or ControlOk>).map_err(DaemonOutcomeError::Key),`
+            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: the arm below binds `signature: _` and drops it.
+            // Verify a present signature with Policy::verify_signature (policy.rs) and refuse a bad one, or refuse any
+            // frame whose signature is Some until verification exists, or remove the field from the wire.
             Message::PolicyApply {
                 policy,
                 signature: _,
@@ -1162,6 +1173,9 @@ async fn serve_connection(
             | Message::ActivationReceipt(_)
             | Message::ActivationReceiptEnv(_)
             | Message::KeyInfo { .. }
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: only if KeyDelete is answered by a new
+            // `Message::KeyDeleted(key_id)` and not ControlOk, add `| Message::KeyDeleted(_)` to this daemon-to-client
+            // list, and arms for it in protocol message_type, encode_body and decode.
             | Message::Signature(_)
             | Message::PolicyApplied { .. }
             | Message::ControlOk
@@ -1195,6 +1209,8 @@ async fn serve_connection(
                     KeyError::Unknown => ErrorCode::UnknownKey,
                     KeyError::NotOwner => ErrorCode::Unauthorized,
                     KeyError::Unavailable => ErrorCode::Unavailable,
+                    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: map the new per-UID quota refusal
+                    // (e.g. `KeyError::QuotaExceeded => ErrorCode::Unavailable` or a new ErrorCode) if keys.rs adds one.
                 };
                 log(format_args!(
                     "refused key request from {}: {e:?}",
@@ -1276,6 +1292,8 @@ async fn read_frame(
             .await
             .map_err(ReadError::Io)?;
         let len = check_length(prefix).map_err(|e| ReadError::Refused(e.code(), e.to_string()))?;
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: hold the inbound payload in
+        // `zeroize::Zeroizing::new(vec![0u8; len])` so a SecretStore or VaultImport body is wiped after decode.
         let mut payload = vec![0u8; len];
         stream
             .read_exact(&mut payload)

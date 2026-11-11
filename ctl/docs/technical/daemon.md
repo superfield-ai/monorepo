@@ -329,6 +329,7 @@ The v2 runtime supervision engine (`flowd-v2-runtime-supervision`, `docs/flowd-t
 
 - **Concurrency partitions**:
   - `MAX_CONCURRENT_BUILDS = 10`: bounds concurrent heavy container executions and confined builders admitted across projects to prevent CPU/IO exhaustion.
+  <!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: drop PreviewRun, GetOperation and CancelOperation from the list below (their RPCs are deleted); also fix the coverage table row near the end of this file that says 'automatic LookupRequest recovery on timeout' (LookupRequest is deleted). -->
   - `MAX_CONCURRENT_CONTROL = 50`: dedicated semaphore capacity for small authenticated read and cancel operations (`GetServerInfo`, `PreviewRun`, `GetOperation`, `CancelOperation`, `CancelExecution`, `RenewExecutionLease`, session management). Small control operations are isolated from build workloads and cannot be starved.
   - `MAX_CONCURRENT_WATCHERS = 100`: dedicated streaming capacity for concurrent event watchers.
 - **Latency and timing budgets**:
@@ -1240,6 +1241,7 @@ constraint that recovery needs root and revokes the old tree.
   for it are removed — grants live in `~/.config/flowd/config.yaml` only, and
   `~/.config/forgectl/config.yaml` no longer has a place to put one (a
   leftover entry is a load-time error naming the new location).
+<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: decision pending: after the owner decision, update which commands is_gate_command classifies as gate family here, and state that the gate is advisory on a developer host. -->
 - The gate family keeps its commands; the check for that family becomes:
   connect, send `gate`, act on the answer. The capability variable stopped
   recognising `gate` as a token (exit 2, naming the change) so that no

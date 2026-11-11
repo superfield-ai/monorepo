@@ -22,6 +22,8 @@
 //   BLUEPRINT_ENGINE_MODEL_ID          the model ID clients select (default: the manifest's engine)
 //   BLUEPRINT_ENGINE_MANIFEST          the manifest (default engine/engine.json)
 //   BLUEPRINT_ENGINE_RULES             the Blueprint release to index (default: this checkout's blueprint/)
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) DOC: the pin becomes required: reword the next line to
+// "the index must have this digest or the server refuses to start; required", and add that zero rule records refuse to start.
 //   BLUEPRINT_ENGINE_INDEX_SHA256      when set, the index must have this digest or the server refuses to start
 //   BLUEPRINT_ENGINE_TIMEOUT_SECS      one upstream call's bound, 1 to 240 (default 60)
 //   BLUEPRINT_ENGINE_CONTEXT_TOKENS    the context limit a request is refused over (default 200000)
@@ -32,6 +34,8 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: drop this import, the /v1/messages
+// route, and the anthropic-version error branch if blueprint/docs/decisions.md names no consumer.
 import { checkHeaders, messageError, messageJSON, messageSSE, parseMessages } from "./anthropic.ts";
 import { BLUEPRINT, checkUpstreamApproved, Engine, EngineError, type EngineConfig, isLoopback, loadManifest, releaseIndex } from "./core.ts";
 import { chatError, chatJSON, chatSSE, parseChat } from "./openai.ts";
@@ -78,6 +82,11 @@ export function configFromEnv(env: Record<string, string | undefined> = process.
   const keyFile = env.BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE;
   if (!keyFile && !isLoopback(baseUrl)) throw new Error("BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE is required for a remote upstream");
   const upstreamModel = need("BLUEPRINT_ENGINE_UPSTREAM_MODEL");
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: refuse to start (throw `no_rule_records`) when
+  // the index holds zero rule records (a missing or empty rules/ yields none today), and make
+  // BLUEPRINT_ENGINE_INDEX_SHA256 required: throw `index_not_pinned` when it is unset, not only when it differs (SUITE-8).
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: `the engine exits non-zero on an empty rules
+  // directory` in tests/engine.test.ts; the defeat run restores the empty fallback and shows the engine serves with zero rules.
   const index = releaseIndex(env.BLUEPRINT_ENGINE_RULES ?? BLUEPRINT);
   const pin = env.BLUEPRINT_ENGINE_INDEX_SHA256;
   if (pin && pin !== index.sha256) throw new Error(`index_not_pinned: the release index is sha256:${index.sha256}, not the pinned sha256:${pin}`);
@@ -164,6 +173,8 @@ export function handler(opts: ServerOptions) {
 
   const inner = async (req: Request, seen: { body: unknown }): Promise<Response> => {
     const url = new URL(req.url);
+    // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: drop the `anthropic` flag and
+    // the messageError branch of `fail` (always chatError) if decisions.md names no consumer for the Anthropic adapter.
     const anthropic = url.pathname === "/v1/messages" || url.pathname.startsWith("/v1/messages/") || req.headers.has("anthropic-version");
     const fail = (e: EngineError) => (anthropic ? messageError(e) : chatError(e));
     if (url.pathname === "/api/hello" && (req.method === "HEAD" || req.method === "GET")) return new Response(null, { status: 200 });
@@ -195,6 +206,9 @@ export function handler(opts: ServerOptions) {
       if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
         seen.body = await readBody(req, opts.maxBodyBytes);
         const parsed = parseChat(seen.body);
+        // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: decision pending (blueprint/docs/decisions.md):
+        // if a caller may learn rule IDs only, filter `a` here (and in /v1/messages below) so no reply reproduces a rule
+        // body beyond a length bound; the model output is returned unfiltered today (SUITE-7).
         const a = await engine.answer(parsed.request, req.signal);
         const r = parsed.stream ? sse(chatSSE(a, model, parsed.includeUsage)) : Response.json(chatJSON(a, model));
         return withHeaders(r, provenance(a));
@@ -203,6 +217,8 @@ export function handler(opts: ServerOptions) {
         checkHeaders(req.headers);
         seen.body = await readBody(req, opts.maxBodyBytes);
         const parsed = parseMessages(seen.body);
+        // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: decision pending: same rule-body filter as
+        // /v1/chat/completions; this Anthropic route stays only if decisions.md names a consumer for anthropic.ts.
         const a = await engine.answer(parsed.request, req.signal);
         const r = parsed.stream ? sse(messageSSE(a, model)) : Response.json(messageJSON(a, model));
         return withHeaders(r, provenance(a));

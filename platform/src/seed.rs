@@ -130,6 +130,8 @@ const RECOVERY_KEYS_DDL: &[&str] = &[
     )",
     "create unique index if not exists tenant_recovery_keys_active
         on tenant_recovery_keys (tenant_id) where status = 'active'",
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the action check still admits the dead 'provision' and
+    // 'revoke'; narrowing it is a schema change under the strategy's database migration policy (keep or migrate).
     "create table if not exists recovery_key_challenges (
         challenge_id uuid primary key,
         tenant_id uuid not null references tenants (tenant_id),
@@ -303,6 +305,9 @@ pub fn seed() -> &'static Seed {
         let statements: Vec<Stmt> = PLATFORM_DDL
             .iter()
             // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
+            // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: chain melt_auth::authenticator::AUTH_DDL into the
+            // seed so `revoked_tokens` exists, and bump SCHEMA_VERSION (32, top of this file) per the database
+            // migration policy; the edge's RevocationStore reads this table.
             .chain(melt_auth::challenge::CHALLENGE_DDL)
             .chain(IDENTITY_DDL)
             .chain(RECOVERY_KEYS_DDL)

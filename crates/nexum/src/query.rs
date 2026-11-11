@@ -554,6 +554,8 @@ pub enum EdgeProbe {
     },
 }
 
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: if Nexum is kept, the feature it files adds
+// `pub workspace_id: Uuid` here, the only search options struct without one (SUITE-11).
 /// Options for [`edge_semantic_search`].
 #[derive(Debug, Clone)]
 pub struct EdgeSemanticOptions {
@@ -619,6 +621,9 @@ pub async fn edge_semantic_search(
         " AND l.layer = ANY($4)"
     };
 
+    // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: if Nexum is kept, add
+    // `AND sd.workspace_id = $N AND dd.workspace_id = $N` to the WHERE clause below and bind `opts.workspace_id`
+    // (SUITE-11: today a corpus id from another workspace returns its blocks and titles).
     let sql = format!(
         r#"
         SELECT l.id, l.layer, l.rel_type, l.weight::double precision,

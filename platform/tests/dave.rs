@@ -332,6 +332,12 @@ fn run_dave_command(token: &str, dir: &Path, command: &str) {
 
 // ---- The tests ----
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: add
+// `parallel_replies_on_a_one_cent_balance_admit_at_most_the_documented_number`: fund a tenant with one cent, send N
+// Dave messages at once with distinct `Idempotency-Key`s, and assert at most the bound billing.md states reach the
+// fake provider (the rest answer 402). Defeat: re-run the same test on the defeat build
+// (`common::defeat::build()` with `common::defeat::respawn(.., "skip-admission-reservation")`, or a defeat variant of
+// `start_api`, which today starts the shipped build only) and assert more than the bound reach the fake provider.
 #[test]
 fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_once() {
     let fake = FakeProvider::start();
@@ -715,6 +721,8 @@ fn start_engine(fake: &FakeProvider, key_file: &Path, port: u16) -> Engine {
     let mut child = Command::new("bun")
         .arg("--no-install")
         .arg(blueprint.join("engine/serve.ts"))
+        // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: set BLUEPRINT_ENGINE_INDEX_SHA256 to
+        // the release index's sha256 on this Command; the engine refuses to start once the pin is required.
         .env("BLUEPRINT_ENGINE_API_KEY_FILE", key_file)
         .env("BLUEPRINT_ENGINE_UPSTREAM_URL", &fake.base_url)
         .env("BLUEPRINT_ENGINE_UPSTREAM_MODEL", DAVE_MODEL)

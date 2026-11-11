@@ -232,6 +232,8 @@ different things. An integrator picks one by entry point.
 | `semantic_merge_ts`              | Its own unit tests only                               | None                                                  | `pre-merge`, when set  | Yes                                      |
 | `tier1_merge`                    | `crates/sharp/tests/scenarios.rs` and unit tests only | None                                                  | `pre-merge`, when set  | No                                       |
 
+<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, say in this paragraph that the gate's policy file and the pre-merge hooks are read from the target tip, not the candidate tree. -->
+
 **The CLI path** (`merge_with_ladder` and `compute` in
 `src/projection_git.rs`, `run` and `gate` in `src/land.rs`). `sharp
 projection` runs gitoxide's tree merge (`gitlib::merge_trees`). Each

@@ -13,6 +13,8 @@ melt-auth = { version = "0.1.0", path = "../melt-auth" }
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this dependency
+# and its use in src/engine.rs to change.
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 serde = { version = "1.0.229", features = ["derive"] }

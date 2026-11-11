@@ -68,6 +68,8 @@ use crate::worker::Config;
 /// The shape of the catalog document. Bump on a change to it.
 pub const CATALOG_VERSION: &str = "1";
 const MAX_BODY: usize = 16 * 1024;
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: decision pending: drop `surface.promote` from the
+// doc list below if the capability is deleted from chord/capabilities.json.
 /// The Chord capabilities for which Platform has a server-side authority today. `view.navigate` moves a cursor
 /// and writes nothing. The rest (`entity.save`, `surface.promote`, `studio.steer`, `studio.publish`) are named
 /// by the pinned registry, and Platform has no entity store or studio tooling behind them yet, so the catalog
@@ -543,6 +545,8 @@ const OPERATIONS: &[OpDef] = &[
         )
     },
     // ---- owner: the recovery-key holder, by proof of possession ----
+    // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: this catalog entry names the deleted open
+    // `GET /v1/recovery-keys/status`; drop it (the member `GET /v1/me` entry carries the same fields).
     OpDef {
         entity: Some("RecoveryKeyStatus"),
         authority: "none; the tenant is named in the query",
@@ -675,6 +679,8 @@ fn entity_schema(name: &str) -> Value {
             "name": "BillingPage",
             "fields": [field("currency", "text"), field("owed_minor", "integer"), field("balance_minor", "integer")],
         }),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: drop the RecoveryKeyStatus entity schema with the
+        // catalog entry.
         "RecoveryKeyStatus" => json!({
             "name": "RecoveryKeyStatus",
             "fields": [field("tenant_id", "id"), field("recovery_ready", "boolean"), field("status", "text"),
@@ -972,6 +978,8 @@ pub(crate) async fn identify(api: &Api, req: &Request) -> Result<Caller, Denied>
         };
         let Some(claims) = value
             .strip_prefix("Bearer ")
+            // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: decide whether this check uses the Authenticator
+            // too; the bare Verifier skips revocation, and a revoked agent session must not pass here.
             .and_then(|t| api.verifier.verify(t, crate::edge::now_secs()).ok())
         else {
             return denied(StatusCode::UNAUTHORIZED, "token_invalid_or_expired").await;

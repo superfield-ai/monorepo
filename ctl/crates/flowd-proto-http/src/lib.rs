@@ -1,3 +1,5 @@
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: delete the whole ctl/crates/flowd-proto-http
+// crate (469 lines, excluded from the workspace, no caller); then drop its entry from the root Cargo.toml `exclude`.
 //! HTTP/JSON server implementation for flowd v2 prototype.
 
 use axum::{

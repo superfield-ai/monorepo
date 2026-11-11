@@ -1,3 +1,6 @@
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: this demo is the only consumer of Wham's
+# renderer crates (melt-ui, melt-telemetry and web-reference link only wham's cdp-runner, as a test driver). If the
+# owner deletes Wham (research, wontfix), this example and its root workspace member go with it.
 [package]
 name = "melt-example-wham-demo"
 description = "Example: one server-built page rendered in HTML and in wham from the same wire message, with a toggle."

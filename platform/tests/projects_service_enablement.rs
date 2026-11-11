@@ -96,6 +96,8 @@ impl Drop for Api {
     }
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: this file files audit, CI, task and deployment
+// requests with no price catalog loaded; load one and fund the tenant here once unpriced admission answers 503.
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
@@ -254,6 +256,14 @@ fn run_moves(pg: &TestPg, db: &str) {
     );
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this test uses the `/v1/projects/:id/enable` and `/disable`
+// aliases (also used in `service_requests.rs`, `eula_training_provenance.rs`, `reviewed_audit_dataset.rs`,
+// `agent_enrollment.rs`); move them to the surviving spelling. Add `an_audit_write_failure_refuses_the_service_change`:
+// with the audit store unavailable, enabling a service is refused and leaves no change.
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the test plan is one test per fix, so also add (a) audit-failure
+// refusal tests for `project.create` and `project.attach_repo` (with the audit store unavailable, each is refused and
+// leaves no row), and (b) a test that each deleted alias answers 404: `POST /v1/projects/:id/attach`, `/enable`,
+// `/disable`, `GET /v1/eula/status`, and whichever `/v1/artifacts` digest spelling is deleted.
 #[test]
 fn two_tenants_project_lifecycle_repository_association_and_service_enablement() {
     let pg = melt_runtime::testpg::start();
@@ -491,6 +501,8 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
 
     // 7. Explicit service enablement
     let en_audit = call(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the `:id/enable` alias is deleted; use
+        // `/v1/projects/{p1_id}/services/{s}/enable`.
         &format!("{}/v1/projects/{p1_id}/enable", api.origin),
         "POST",
         Some(&t1.token),
@@ -563,6 +575,8 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
 
     // 8. Disable service
     let dis_ci = call(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the `:id/disable` alias is deleted; use
+        // `/v1/projects/{p1_id}/services/{s}/disable`.
         &format!("{}/v1/projects/{p1_id}/disable", api.origin),
         "POST",
         Some(&t1.token),
@@ -635,6 +649,9 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
     // Shipped build: supplying a foreign tenant in the body is refused (never trusted)
     api.rearm(&pg, shipped(), "trust-body-tenant");
     for headers in [vec![], all_old_headers()] {
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: once the body tenant fields are gated behind the
+        // `defeat-hooks` cargo feature, the shipped build no longer answers 404 here: it ignores the field and creates the project in the
+        // caller's own tenant (201), or answers 400 if the request refuses unknown fields; assert that answer.
         let body_foreign = call(
             &format!("{}/v1/projects", api.origin),
             "POST",

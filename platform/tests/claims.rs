@@ -330,6 +330,8 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
         http(api.port, "POST", "/v1/sessions", None, &body).status,
         401
     );
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this asserts the enrollment oracle (404 for an unknown
+    // key, 201 above for an enrolled one); once both answer alike, assert the stranger's challenge never yields a session.
     // A key that never claimed gets no session challenge.
     let stranger = http(
         api.port,
@@ -366,6 +368,11 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     );
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add `only_a_session_challenge_yields_a_session`: a recovery
+// challenge (`POST /v1/recoveries/challenges`) signed by the agent key and submitted to `POST /v1/sessions` answers 401.
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add `an_audit_write_failure_refuses_the_claim` (a trigger that
+// raises on `audit_log` insert; the claim answers an error and leaves no `claims` or agent row) and the same for a
+// recovery-key rotation (`an_audit_write_failure_refuses_the_rotation`) and an agent enrollment.
 #[test]
 fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     let pg = melt_runtime::testpg::start();
@@ -475,6 +482,11 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     );
 }
 
+// SCOUT(platform-onboarding-rate-limit-and-purge) TEST: add `a_burst_past_the_open_route_limit_answers_429` (from one
+// peer, `POST /v1/pairings` and `POST /v1/claims/challenges` past the limit answer 429 and insert no `pairings`,
+// `claims` or `auth_challenges` row) and `expired_onboarding_rows_are_purged` (with a short TTL and purge interval,
+// expired pairing, challenge and claim rows are gone after the purge runs). Defeat: remove the limiter and the burst
+// test inserts every row.
 #[test]
 fn without_a_database_claims_are_unavailable_and_say_so() {
     let api = start_api(None, "nodb");

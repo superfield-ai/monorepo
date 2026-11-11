@@ -412,6 +412,10 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this helper steps the dispatcher through the customer route
+// `POST /v1/requests/:id/dispatch`; if that route is deleted, drive the dispatcher's own sweep instead (or step it
+// with an executor principal) here, and in the same-named helpers of `deploy_requests.rs`, `ci_runs.rs`,
+// `service_requests.rs`, `blueprint_audit.rs`, `reviewed_audit_dataset.rs` and `vision_acceptance.rs`.
 fn dispatch(api: &Api, a: &Agent, id: &str) -> Value {
     let r = call(
         &format!("{}/v1/requests/{id}/dispatch", api.origin),
@@ -497,6 +501,8 @@ fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir, readme: &str) -> (PathBu
     );
     assert_eq!(attach.status, 200, "{}", attach.body);
     let en = call(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+        // `/v1/projects/{pid}/services/task/enable`.
         &format!("{}/v1/projects/{pid}/enable", api.origin),
         "POST",
         &a.token,
@@ -553,6 +559,11 @@ fn tenant_with_task_project(api: &Api, scratch: &Dir, readme: &str) -> (Agent, S
     (a, sha)
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: add
+// `a_member_cannot_publish_the_result_of_its_own_running_task` here, on the real binary: submit a task, dispatch it to
+// running, POST `{"status":"failed","logs":""}` to `/v1/requests/:id/publish` (and `/results`) with the member
+// session; expect 404/403 and the request still `running`. Then let the dispatcher finish it and assert exactly one
+// usage row under its `usage_identity` (`billed(..) == 1`). Defeat: restore one caller route and the first part fails.
 /// Criterion legacy-1 and the test plan: two projects file tasks through the public API. Each runs as a job on the
 /// provider, never in the API process. The result, the log and the artifacts are read back through the public API,
 /// a task that exits non-zero fails with its code, the run is billed once, and neither project can read the other's

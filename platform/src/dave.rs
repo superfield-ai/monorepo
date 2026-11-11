@@ -1372,14 +1372,24 @@ async fn message_op(
         let text = text.clone();
         blocking(move || {
             let mut c = pool.get(Duration::from_secs(5)).map_err(pg)?;
+            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: reserve one reply's estimated cost
+            // under `dave:{id}:{key}` (or cap in-flight replies per tenant), so N parallel replies on a one-cent balance
+            // admit at most the documented number. This closure opens no transaction (autocommit on a pooled
+            // connection), so payments::admit must open its own transaction with the per-tenant lock, or Dave wraps the
+            // call in begin/commit.
             match payments::admit(&mut c, &origin, &tenant, SERVICE, UNIT) {
                 Ok(Admission::Admitted) => {}
                 Ok(Admission::PaymentRequired(p)) => return Err((402, p.body())),
+                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: answer the same 503
+                // `service_not_priced` body (service, unit) as requests.rs; no test asserts `dave_not_priced` today,
+                // so only this line and any doc naming it change.
                 Err(PaymentError::Billing(BillingError::NotPriced { .. })) => {
                     return Err(fail(503, "dave_not_priced"))
                 }
                 Err(e) => return Err(pg(e)),
             }
+            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: release the reservation if `facts` (or `history`
+            // below) fails; these early returns come after admission and before the provider call.
             let facts = facts(&mut c, mode, &tenant, &names, &pushed)?;
             let mut messages = vec![ChatMessage {
                 role: "system",
@@ -1398,6 +1408,8 @@ async fn message_op(
         .await?
     };
 
+    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: a provider failure must release the reply's
+    // reservation exactly once; `record_turn` below settles it.
     // 4. The model call. A failure is not billed.
     let completion = {
         let (dave, chat) = (dave.clone(), chat);
@@ -1487,6 +1499,8 @@ enum Turn {
     Replayed(Value),
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: settle the reply's reservation inside this
+// begin/commit, next to `billing::record`, exactly once; the Replayed branch and the rollback path release it instead.
 /// Store the turn and record its usage in one transaction, so a reply is never kept unbilled or billed
 /// unkept. When the key was taken meanwhile, nothing is written and the stored reply is returned.
 fn record_turn(

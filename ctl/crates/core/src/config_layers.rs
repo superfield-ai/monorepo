@@ -345,6 +345,8 @@ pub(crate) fn apply_env(config: &mut Config, env: &Env) -> Result<(), String> {
             layer: Layer::Env,
         };
     }
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: this env layer lets the caller redirect
+    // the gate socket (CTL-N-5); remove the gate round trip for plan-only commands, or refuse this layer for gate use.
     if let Some(value) = env.get(ENV_FLOWD_SOCKET) {
         config.flowd_socket = Resolved {
             value: PathBuf::from(value),

@@ -26,6 +26,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::{
     Api, Cancel, Handler, Outcome, PayloadOut, Shutdown, Task, Worker, WorkerConfig,
 };

@@ -508,6 +508,7 @@ fn policy_apply(socket: &Path, file: &Path) -> Result<(), Failure> {
     let policy = read_policy(file).map_err(Failure::Usage)?;
     let reply = call(
         socket,
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: drop `signature: None` if the field leaves the wire.
         Message::PolicyApply {
             policy: policy.encode(),
             signature: None,

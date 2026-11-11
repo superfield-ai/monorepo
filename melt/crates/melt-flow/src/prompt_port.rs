@@ -47,6 +47,8 @@
 //! * A single call has no idempotency key at the provider, so a crash between the reply and the log append pays for
 //!   the call again (design open question 1, out of scope for this port).
 
+// SCOUT(melt-protocol-dead-surface-removal) DOC: the module doc above says "a single call, a one-item batch, or a batch
+// of many items"; drop the one-item batch if `StepRequest::Batch` is removed.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,6 +57,7 @@ use forge_flow::{PortCall, PortReply, PromptPort};
 use forge_flow_model::reduce::AttemptKey;
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-inference delete forces this use to change (see the melt-inference line in Cargo.toml).
 use melt_inference::{
     BatchHandle, BatchItemResult, BatchRecord, Completion, InferenceClient, InferenceError,
     InferenceRequest, ItemError,
@@ -67,6 +70,9 @@ use tokio::runtime::Runtime;
 pub enum StepRequest {
     /// One call, answered in this task.
     Call(InferenceRequest),
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: `Batch` is `Items` with one fixed id and a different reply
+    // (`Shape::One`). Delete it (and `Shape::One`, `one_item_reply`); a product that wants the old meaning reads the
+    // one entry of an `Items` reply. Or record in the handoff why it stays.
     /// A one-item batch. The task parks until the provider ends it.
     Batch(InferenceRequest),
     /// A batch of many items, each under its own custom id. One batch, one reservation, one parked step. The reply
@@ -77,6 +83,8 @@ pub enum StepRequest {
 /// What a batch step's reply looks like once the batch ends.
 #[derive(Clone, Copy)]
 enum Shape {
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: `Shape::One` goes with `StepRequest::Batch`; `Shape` then has
+    // one variant, so drop the enum and the `Shape` parameter of `batch()`.
     /// The one item's outcome is the step's outcome.
     One,
     /// Every item keeps its own outcome in a JSON reply.
@@ -183,6 +191,8 @@ impl<'a> InferencePromptPort<'a> {
         self
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) EDIT: public defeat switch on a production type (MELT-N-9); gate it,
+    // and the `adopt` field it flips, behind `#[cfg(any(test, feature = "defeat"))]`.
     /// Defeat runs only: ignore the logged handle, as a port that cannot adopt would, so a reissue submits again.
     pub fn without_adopt_for_test(mut self) -> Self {
         self.adopt = false;
@@ -207,6 +217,8 @@ impl<'a> InferencePromptPort<'a> {
             .into_iter()
             .map(|(id, r)| (format!("{tag}_{id}"), r))
             .collect();
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: these reads of the `adopt` field (here and the `None if self.adopt` arm below) change when the field
+        // is gated behind the defeat feature; keep the adopting path as the only path in a release build.
         let handle = if self.adopt { call.handle } else { None };
         match handle {
             None if self.adopt => self.first_or_lookup(call.key, &tag, wire, shape),
@@ -344,6 +356,8 @@ impl<'a> InferencePromptPort<'a> {
             Ok(_) => match self.runtime.block_on(self.client.fetch_batch(handle)) {
                 Err(e) => from_error(e),
                 Ok(results) => match shape {
+                    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this arm goes with `Shape::One`; the match
+                    // collapses to `items_reply`.
                     Shape::One => one_item_reply(results.items),
                     Shape::Many => items_reply(results.items, tag),
                 },
@@ -357,6 +371,7 @@ impl PromptPort for InferencePromptPort<'_> {
         match (self.build)(call.step, call.prompt) {
             Err(reason) => PortReply::Failed { reason },
             Ok(StepRequest::Call(request)) => self.call(request),
+            // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this arm goes with `StepRequest::Batch`.
             Ok(StepRequest::Batch(request)) => {
                 self.batch(call, vec![(item_id(call), request)], Shape::One)
             }
@@ -368,6 +383,7 @@ impl PromptPort for InferencePromptPort<'_> {
     }
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) REMOVE: only the `StepRequest::Batch` arm uses this fixed id.
 /// The one item of a one-item batch: the tag and a fixed word.
 fn item_id(_call: &PortCall<'_>) -> String {
     "one".to_string()
@@ -397,6 +413,7 @@ fn check_ids(items: &[(String, InferenceRequest)]) -> Result<(), String> {
     Ok(())
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) REMOVE: only the `Shape::One` arm calls this.
 fn one_item_reply(items: Vec<BatchItemResult>) -> PortReply {
     match items.into_iter().next() {
         None => PortReply::Failed {

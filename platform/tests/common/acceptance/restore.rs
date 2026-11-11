@@ -17,6 +17,9 @@ const REPOS: [(&str, &str); 4] = [
     ("beta", "tool"),
 ];
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this scenario runs platform("backup", ..) then platform("restore", ..)
+// into a fresh data dir; if restore needs the manifest key, supply it here. It is Stage 3 criterion 4's caller
+// (tests/stage3_acceptance.rs), so the deployed-edge restore changes too.
 /// A restore returns the refs at the backup point.
 ///
 /// `source` is the running Platform whose repositories live under `data_dir` (`data_dir/repos/<owner>/<name>.git`).
@@ -60,6 +63,9 @@ pub fn restore_returns_refs_at_backup_point(
 
     let backup = scratch.join("backup");
     let out = must_succeed(platform("backup", data_dir, &backup));
+    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this asserts the exact completion text; backup.rs
+    // run_cli's `backup complete: {n} repositories` message changes if snapshots and artifacts are counted (see the
+    // backup.rs run_cli marker). Stage 3 criterion 4 (tests/stage3_acceptance.rs) runs this too.
     assert!(out.contains("backup complete: 4 repositories"), "{out}");
 
     // Pushes after the backup point must not appear in the restore.
@@ -71,6 +77,9 @@ pub fn restore_returns_refs_at_backup_point(
 
     let fresh = scratch.join("fresh");
     let out = must_succeed(platform("restore", &fresh, &backup));
+    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this asserts the exact completion text; backup.rs
+    // run_cli's `restore complete` message changes if snapshots and artifacts are counted (see the backup.rs run_cli
+    // marker).
     assert!(out.contains("restore complete: 4 repositories"), "{out}");
     for ((owner, name), want) in REPOS.iter().zip(&expected) {
         assert_eq!(&refs(&repo(&fresh, owner, name)), want, "{owner}/{name}");
@@ -159,6 +168,10 @@ pub fn repo(data: &Path, owner: &str, name: &str) -> PathBuf {
     data.join("repos").join(owner).join(format!("{name}.git"))
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this is the one helper every backup and restore test goes
+// through (git_backup.rs busy test, damaged-backup test, overwrite test, restore scenario). Restore needs the manifest
+// key and the fresh restore data dir has no signing.key, so pass the key (flag or env) here, for restore and backup
+// alike.
 /// Run `superfield-platform <cmd> <dir>` with `data` as its data directory.
 pub fn platform(cmd: &str, data: &Path, dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_superfield-platform"))

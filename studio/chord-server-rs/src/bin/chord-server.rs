@@ -60,6 +60,9 @@ async fn main() {
     let base_spec = read_json(&fixtures_dir.join("baseline.json"));
     let doc_seed = read_json(&fixtures_dir.join("seed.json"));
 
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: load the join-ticket verifying key from config/env (e.g.
+    // CHORD_JOIN_TICKET_KEY) and set `join_ticket_key`; refuse to boot, or bind every join to `watch`, when it is unset.
+    // A refusal to boot also breaks studio/test/chord-server-rs-conformance.test.ts, which spawns this binary.
     let opts = BuildOpts {
         base_spec,
         doc_seed,

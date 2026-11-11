@@ -134,6 +134,11 @@ impl Cleanup {
     }
 }
 
+// SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the doc line below is false today (stop,
+// natural exit and remove in wire_server.rs bypass it). Make it true by type: `Cleanup::Confirmed`
+// carries a proof value (e.g. `pub struct CleanupProof(())`, built only here) that
+// `Ledger::release` and the volume detach require, or add a grep-style test that fails on any
+// `ledger.release(` / `detach_volumes(` not preceded by a confirm.
 /// The one cleanup every release goes through. `Confirmed` only when
 /// `kill_and_remove` returned `Ok(true)` and a fresh read finds the cgroup
 /// empty. A kill error, an `Ok(false)` and a kill that left members all come

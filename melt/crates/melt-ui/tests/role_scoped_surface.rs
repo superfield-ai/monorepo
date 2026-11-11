@@ -182,6 +182,10 @@ fn serve_surface_to_two_roles_and_attempt_privileged_action_as_lesser_one() {
     assert_eq!(editor_exec.capability, "entity.save");
     assert!(editor_exec.privileged);
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: the two `lacks capability` reason asserts below come from the
+    // capability check in action.rs. They pass after that check is deleted only if the `lacks capability` text moves
+    // into the named-grant denial; otherwise the denial reads `is not granted action` and these asserts and
+    // chord/frames.md change. Name the choice.
     // 5. Attempt privileged action "save" as the lesser role ("viewer") -> MUST FAIL!
     let viewer_exec_err = service
         .execute_action(

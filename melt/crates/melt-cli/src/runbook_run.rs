@@ -16,6 +16,7 @@ use melt_runbook::model::Env;
 use melt_runbook::pg::{check_schema, EpisodesSink, PgEventSink, PgStore};
 use melt_runbook::store::{FileStore, RecordKind, RecordStore};
 use melt_runbook::{check, Flow, Kind};
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::spawn::Limits;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

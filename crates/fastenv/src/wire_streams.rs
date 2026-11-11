@@ -174,6 +174,8 @@ impl StreamOpen {
                 return Err(refuse(k, STREAM_FIELD_UNKNOWN));
             }
         }
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: take the stream kind from the shared verb
+        // (verb_of / admitted verb) instead of re-reading query here.
         let query = top
             .get("query")
             .and_then(Value::as_str)
@@ -316,6 +318,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: stream slot holder, no cgroup to confirm;
+        // use the named non-incarnation entry point or list as exempt in the grep test.
         let _ = self.streams.ledger.release(&self.holder);
         self.streams
             .reg
@@ -1346,6 +1350,9 @@ mod tests {
     }
 
     fn admitted(principal: &str) -> AdmittedAuthority {
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: add the `verb` field here if
+        // AdmittedAuthority gains `pub verb: Verb` (the ADD marker in socket_grant.rs). The
+        // StreamOpen::parse tests below also change if parse takes the verb.
         AdmittedAuthority {
             token_id: "t1".into(),
             principal: principal.to_owned(),

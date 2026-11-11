@@ -431,6 +431,8 @@ fn a_ci_build_under_another_cargo_home_and_checkout_hits_the_host_store() {
     let _ = std::fs::remove_dir_all(&f.dir);
 }
 
+// SCOUT(loop-compile-store-read-only-for-hand-runs) TEST: this second-worktree hit proof must still pass
+// unchanged once restore refuses non-plain output names (acceptance criterion 3).
 /// Since `ci-host-store-keys-match-paths` the workspace library is shared
 /// too: the checkout's path is not in the key, so the second worktree of one
 /// commit compiles nothing at all.

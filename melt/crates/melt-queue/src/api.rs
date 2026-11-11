@@ -422,6 +422,9 @@ impl WorkerApiHandler {
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) EDIT: this switch and the next two (`set_payload_claim_recheck`,
+    // `set_payload_read_claim_check`) are public defeat switches on a production type (MELT-N-9). Put each behind
+    // `#[cfg(any(test, feature = "defeat"))]` so no release build exports them.
     /// Enable or disable the payload length bound, declared and counted (default `true`; `false` for defeat
     /// testing only).
     pub fn set_payload_bound_check(&self, enabled: bool) {
@@ -550,6 +553,10 @@ impl WorkerApiHandler {
             .insert(fp, binding);
     }
 
+    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: proposed `pub fn admits(&self, fingerprint: &str) ->
+    // bool`, true when `workers_by_peer` or `controllers_by_peer` holds the fingerprint; the transport admit check
+    // calls it. Revocation below removes only the binding, and the certificate still passes mutual TLS, so after this
+    // change a revoked fingerprint must fail `admits` (and its open connections be closed).
     /// Remove a worker peer fingerprint binding and drop any open wake listener for that worker.
     pub fn revoke_worker_peer(&self, peer_fingerprint: &str) {
         let removed = self
@@ -566,6 +573,12 @@ impl WorkerApiHandler {
         }
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: at this revision only test code calls this
+    // (melt-cli scheduler_wiring.rs, scheduler_real_recovery.rs, tests/native_typical_real.rs; melt-worker
+    // tests/payload_handoff.rs and tests/transport.rs). Each enrolls one tenant, except melt-worker tests/transport.rs
+    // (`caller_binding_blocks_spoofing...`), the only test that enrolls a `tenant_a` and a `tenant_b` controller on one
+    // handler and queue; it exercises only `begin_drain` across tenants, never a controller read. The scout cites it
+    // to answer whether any planned deployment enrolls controllers of two tenants on one API server.
     /// Bind a scheduler controller's leaf certificate fingerprint to `tenant`.
     pub fn enroll_controller(
         &self,
@@ -578,6 +591,9 @@ impl WorkerApiHandler {
             .insert(peer_fingerprint.into(), binding);
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) EDIT: `set_enforce_caller_binding(false)` turns off every certificate
+    // check (MELT-N-9). Gate it, `set_wake_reconnect_query` and `set_wake_outage` behind
+    // `#[cfg(any(test, feature = "defeat"))]`; a release-profile build must have no symbol for it.
     /// Enable or disable caller/incarnation binding enforcement (default `true`; `false` for defeat testing only).
     pub fn set_enforce_caller_binding(&self, enabled: bool) {
         self.enforce_caller_binding.store(enabled, Ordering::SeqCst);
@@ -660,6 +676,9 @@ impl WorkerApiHandler {
         {
             return Err(self.reject(400, "invalid_incarnation", "incarnation is required"));
         }
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: this branch returns `Ok(claimed.clone())` with no certificate check: the consumer of the defeat
+        // switch (MELT-N-9). Remove it, or gate it with the `enforce_caller_binding` field behind
+        // `#[cfg(any(test, feature = "defeat"))]`, so no release build contains an unauthenticated path.
         if !self.enforce_caller_binding.load(Ordering::SeqCst) {
             return Ok(claimed.clone());
         }
@@ -676,6 +695,8 @@ impl WorkerApiHandler {
                 "peer certificate is not enrolled as a worker",
             ));
         };
+        // SCOUT(melt-protocol-dead-surface-removal) REMOVE: if worker scope comes from the fingerprint, these four
+        // checks and their codes (`tenant_mismatch`, `type_mismatch`, `worker_mismatch`, `incarnation_mismatch`) go.
         if bound.tenant != claimed.tenant {
             return Err(self.reject(
                 403,
@@ -740,6 +761,7 @@ impl WorkerApiHandler {
                 "worker_id and incarnation are required",
             ));
         }
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the same defeat-switch bypass for the controller check; gate or remove it with the field.
         if !self.enforce_caller_binding.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -795,6 +817,10 @@ impl WorkerApiHandler {
                 )
             }
         };
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the scope is sent twice: every worker body carries `tenant`,
+        // `agent_type`, `worker_id`, `incarnation`, and `authorize_worker_call` requires each to equal the certificate's
+        // binding. Derive a worker call's scope from the caller's fingerprint and drop the four body fields (controller
+        // calls keep their target), or record in the handoff why they stay.
         let scope = WorkerBinding {
             tenant: str_field(&req, "tenant"),
             agent_type: str_field(&req, "agent_type"),
@@ -1114,6 +1140,7 @@ impl WorkerApiHandler {
         if !valid_agent_type(&scope.agent_type) {
             return Err(self.reject(400, "invalid_agent_type", "bad agent type"));
         }
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the same defeat-switch bypass for the controller check; gate or remove it with the field.
         if !self.enforce_caller_binding.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -1138,6 +1165,9 @@ impl WorkerApiHandler {
         }
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: `authorize_controller_scope` checks the certificate's
+    // tenant against the body's tenant, then this read and `handle_workers`/`handle_idle` query by agent type alone, so
+    // a controller of tenant A reads tenant B's counts and workers on a shared queue. Cite these lines in the decision.
     fn handle_pending(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
         if let Err(resp) = self.authorize_controller_scope(peer, scope) {
             return resp;
@@ -1148,6 +1178,8 @@ impl WorkerApiHandler {
         }
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: reads workers by agent type alone (list_workers),
+    // no tenant scope; cite in the decision.
     fn handle_workers(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
         if let Err(resp) = self.authorize_controller_scope(peer, scope) {
             return resp;
@@ -1169,6 +1201,8 @@ impl WorkerApiHandler {
         }
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: idle workers read by agent type alone
+    // (idle_workers), no tenant scope; cite in the decision.
     fn handle_idle(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
         if let Err(resp) = self.authorize_controller_scope(peer, scope) {
             return resp;
@@ -1209,6 +1243,9 @@ impl WorkerApiHandler {
         }
     }
 
+    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: a controller of tenant A may enroll a certificate
+    // for any agent type under a new worker id, and the claim query is by agent type, so that worker claims another
+    // tenant's tasks on a shared queue. The decision names whether this stays (one queue per tenant) or gains a check.
     /// `worker.enroll`: an enrolled controller of the target's tenant binds a fresh replica certificate to
     /// `(tenant, agent_type, worker_id, incarnation)`. It is refused for a fingerprint already bound to a
     /// controller or to another worker binding, and for a worker ID currently bound under another tenant or agent
@@ -1302,6 +1339,10 @@ impl WorkerApiHandler {
                 "the certificate is not enrolled for this worker binding",
             ),
             Some(_) => {
+                // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this only removes the binding, so a
+                // revoked peer's open connection can still buffer bodies before the handler's 401. Close the peer's
+                // open connections too (the handler holds no server, so give it a hook to
+                // `WorkerApiServer::disconnect_peer` / `BlockingServer::close_peer_connections`), or re-run admit per call.
                 self.revoke_worker_peer(&fp);
                 json_response(200, json!({ "revoked": true }))
             }
@@ -1425,6 +1466,8 @@ impl WorkerApiHandler {
         if (reconnect_snapshot || newly_opened) && self.wake_reconnect_query.load(Ordering::SeqCst)
         {
             self.reconnect_snapshots.fetch_add(1, Ordering::SeqCst);
+            // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the wake path asks has_runnable by agent type alone; pass the bound tenant too
+            // if the decision is a tenant column.
             match self.queue.has_runnable(&bound.agent_type) {
                 Ok(true) => {
                     if let Ok(mut c) = conn_arc.lock() {
@@ -1732,6 +1775,9 @@ impl WorkerApiHandler {
                 return json_response(400, json!({ "error": "bad_payload_header", "message": m }))
             }
         };
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: second site that reads the four scope fields from the body
+        // (here the payload header); derive from the fingerprint like the `authorize_worker_call` site, or record why it
+        // stays.
         let scope = WorkerBinding {
             tenant: str_field(&header, "tenant"),
             agent_type: str_field(&header, "agent_type"),
@@ -1964,6 +2010,8 @@ impl WorkerApiHandler {
                 ))
             }
         };
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: third site that reads the four scope fields from the body
+        // (payload read); derive from the fingerprint, or record why it stays.
         let scope = WorkerBinding {
             tenant: str_field(&req, "tenant"),
             agent_type: str_field(&req, "agent_type"),
@@ -2172,6 +2220,9 @@ impl WorkerApiServer {
             Arc::clone(&handler),
             Arc::clone(&handler),
         );
+        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: add the transport admit check to these routes
+        // (proposed `.admit(move |peer: &Peer| admitted.admits(&peer.fingerprint))`) and per-operation body caps,
+        // so an unenrolled or revoked fingerprint is refused before any body is buffered.
         let routes = Routes::new(move |peer, head, body| h.handle(peer, head, body))
             .streamed_request(
                 |op: &str| op == OP_PAYLOAD,

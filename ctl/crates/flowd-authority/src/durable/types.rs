@@ -177,6 +177,8 @@ pub struct StoredOneAction {
     pub consumed_operation_id: Option<OperationId>,
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: `pub uid: u32` with `#[serde(default)]` so older durable
+// session files still load; this is the session record the marker on AuthorizedContext below means.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
     pub session_id: String,
@@ -284,6 +286,9 @@ pub struct AuditRecord {
     pub timestamp: u64,
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: `pub uid: u32`, the uid recorded when the
+// session is created (persist it on the session record at the session-creation sites in durable/sessions.rs), so
+// perform_gate can build GateSession { session_id, uid, project } and policy evaluation and audit use it, not uid 0.
 #[derive(Debug, Clone)]
 pub struct AuthorizedContext {
     pub session_id: String,

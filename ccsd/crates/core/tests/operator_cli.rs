@@ -406,6 +406,9 @@ fn the_operator_applies_a_policy_and_binds_a_session_for_a_named_workload() {
             && r.outcome == OUTCOME_ALLOWED));
 }
 
+// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: add `a_policy_apply_with_a_bad_signature_is_refused`:
+// on `started(.., admin: true)`, `call(socket, Message::PolicyApply { policy, signature: Some([0; 64]) })` answers
+// RuntimeRefused (or, if the field is removed, the old two-item body is refused as malformed), and the policy epoch is unchanged.
 #[test]
 fn a_caller_that_is_not_an_administrator_is_refused_by_name() {
     let (sock_dir, store) = (private_dir(), private_dir());
@@ -512,6 +515,7 @@ fn bind_as_a_non_administrator(defeat: bool) -> Output {
         let daemon = Daemon::bind(DaemonConfig {
             socket_path: socket.clone(),
             allowed_uids: BTreeSet::from([me()]),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add `key_store_dir: None` if DaemonConfig gains the field.
             frame_deadline: Duration::from_secs(5),
         })
         .unwrap()
@@ -856,6 +860,7 @@ fn import_as_a_non_administrator(defeat: bool) -> (Output, bool) {
         let daemon = Daemon::bind(DaemonConfig {
             socket_path: socket.clone(),
             allowed_uids: BTreeSet::from([me()]),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add `key_store_dir: None` if DaemonConfig gains the field.
             frame_deadline: Duration::from_secs(5),
         })
         .unwrap()

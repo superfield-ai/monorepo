@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: the docstring below documents `builds` and `bun`;
+# add a paragraph for the new `[package.metadata.ci] reads = [...]` key: files of another package a test reads at run time.
 """Choose the packages a feature CI run must test: the changed ones and everything that depends on them.
 
 The set comes from `cargo metadata`, never from a hand-written list. A package's tests can only change when its
@@ -173,6 +175,9 @@ def package_graph(meta, nodes=None):
     by_node_name = {n["name"]: nid for nid, n in nodes.items()}
     for p in pkgs.values():
         ci = (p.get("metadata") or {}).get("ci", {})
+        # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: read a run-time reader declaration,
+        # `[package.metadata.ci] reads = ["ctl/scripts/install-flowd.sh", "ctl/crates"]` (repo-relative paths or
+        # prefixes), and return it as a third value {path_prefix: set of reader names} for selection() to seed from.
         edges = [d["name"] for d in p["dependencies"]] + list(ci.get("builds", []))
         for dep in edges:
             if dep in rdeps and dep != p["name"]:
@@ -199,6 +204,8 @@ def closures(meta, nodes=None):
 
     Returns {"packages": {name: {"dir": dir, "closure": [names, sorted]}}, "lanes": [...]}.
     """
+    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: unpack the third return value of package_graph
+    # (ignore it here, or add the reads paths to the forward closure so forgectl fingerprints cover them).
     dirs, rdeps = package_graph(meta, nodes)
     deps = {name: set() for name in dirs}
     for dep, users in rdeps.items():
@@ -221,6 +228,8 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
 
     Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
     """
+    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: unpack the reader map
+    # (e.g. dirs, rdeps, run_readers = package_graph(...)) for the seeding at the changed-path loop below.
     dirs, rdeps = package_graph(meta, nodes)
 
     reader_pkgs = {}
@@ -239,6 +248,8 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
 
     seeds, lanes = {}, []
     for path in changed:
+        # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: before placing `path`, seed every package
+        # whose declared `reads` prefix matches it, with the reason "(a file <reader> reads at run time)" (CTL-N-4).
         o = owner(dirs, path)
         if o and not path.endswith("Cargo.lock"):
             seeds.setdefault(o, []).append(path)
@@ -553,6 +564,9 @@ def selftest():
     assert got == ["mid", "other", "top"], got
     # Defeat: a leaf change must not be dropped because the changed package is outside the scope.
     assert run(["crates/leaf/src/lib.rs"]) != []
+    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) TEST: a package that declares
+    # `reads = ["crates/leaf/scripts/x.sh"]` is selected by a change to that file and to nothing else; drop the
+    # declaration and show it is no longer selected (defeat).
 
     # Non-Cargo code. A bun package reaches the Cargo package that declares it, and the bun packages that name it.
     assert run(["web/src/app.ts"]) == ["viaweb"], run(["web/src/app.ts"])

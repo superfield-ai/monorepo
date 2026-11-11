@@ -1,5 +1,7 @@
 //! Repository backup and restore (`platform/docs/architecture.md`, "Repository backup and restore").
 //!
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) DOC: this module doc names repositories only; update it for
+// snapshots/, artifacts/ and the signed manifest.
 //! `superfield-platform backup <dir>` writes one `git bundle` per repository under the data directory, then a
 //! `manifest.json` last. The manifest names every repository, its `HEAD`, its refs, and the SHA-256 of its
 //! bundle. A backup with no manifest is incomplete, and restore refuses it. Pushes may run during a backup.
@@ -54,6 +56,10 @@ impl Entry {
     }
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: signing the manifest needs a key at backup time and one at restore
+// time; the restore target is a fresh data dir with no signing.key, so name where restore finds the key (a flag or
+// setting), and update the usage string and the `backup complete: {n} repositories` / `restore complete` messages if
+// snapshots and artifacts are counted.
 pub fn run_cli(cmd: &str, root: &Path, args: &[String]) -> Result<()> {
     match (cmd, args) {
         ("backup", [dir]) => {
@@ -208,6 +214,9 @@ fn sorted_dir(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: copy `root/snapshots/` and `root/artifacts/` into the
+// backup (with their digests in the manifest), or keep repositories-only and state the exclusion, its reason and the
+// restore behaviour (`snapshot_storage_missing`, artifact 404) in architecture.md's backup scope.
 /// Back up every repository under `root` into `dir`, which must be absent or empty. The manifest is written
 /// last, so a backup that fails part way has none.
 pub fn backup(root: &Path, dir: &Path) -> Result<Vec<Entry>> {
@@ -332,6 +341,9 @@ fn bundle_from_snapshot(
     Ok(())
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: if snapshots/ and artifacts/ are backed up, add
+// "snapshots" and "artifacts" sections with a per-file sha256 and bump VERSION; `parse_manifest` and its unit tests
+// (`a_manifest_round_trips`, `a_malformed_manifest_is_refused`) follow.
 pub fn manifest_json(entries: &[Entry]) -> serde_json::Value {
     let repos: Vec<serde_json::Value> = entries
         .iter()
@@ -353,6 +365,9 @@ pub fn manifest_json(entries: &[Entry]) -> serde_json::Value {
     })
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: the manifest sits beside the bundles unauthenticated, so
+// anyone who can write the backup can replace a bundle and its digest together; sign it (e.g. write `manifest.json.sig`
+// with a key kept outside the backup) here.
 fn write_manifest(dir: &Path, entries: &[Entry]) -> Result<()> {
     let text = serde_json::to_vec_pretty(&manifest_json(entries))
         .map_err(|e| format!("encode the manifest: {e}"))?;
@@ -379,6 +394,8 @@ fn refname(value: &str) -> bool {
     value.starts_with("refs/") && clean_line(value) && !value.contains("..") && !value.contains(' ')
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: must accept the new snapshots/artifacts sections and the signature
+// check, and return more than `Vec<Entry>`, so restore and the manifest unit tests below change with it.
 /// Read and check a manifest. Every name must be one safe path component, so no entry can reach outside the
 /// backup or the data directory.
 pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
@@ -451,6 +468,8 @@ pub fn restore(dir: &Path, root: &Path) -> Result<Vec<Entry>> {
             manifest.display()
         )
     })?;
+    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: verify the manifest's signature before parsing and
+    // refuse a changed manifest; if snapshots and artifacts are backed up, stage and place them with the repositories.
     let entries = parse_manifest(&text)?;
     let repos = root.join("repos");
     for e in &entries {
@@ -556,6 +575,9 @@ mod tests {
         v.to_string()
     }
 
+    // SCOUT(platform-backup-covers-snapshots-and-artifacts) TEST: `a_manifest_round_trips`,
+    // `a_manifest_cannot_name_a_path_outside_the_backup` and `a_malformed_manifest_is_refused` call
+    // parse_manifest(manifest_json(..)); they change if the manifest version is bumped or the return type changes.
     #[test]
     fn a_manifest_round_trips() {
         let empty = Entry {

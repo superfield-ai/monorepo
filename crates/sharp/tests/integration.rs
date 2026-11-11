@@ -246,6 +246,10 @@ fn main() {
     );
 }
 
+// SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) TEST: add beside this
+// `a_semantic_merge_over_a_crate_whose_build_rs_writes_a_marker_leaves_no_marker`, using `require_rust_analyzer()`
+// and `make_temp_project` (a fixture crate whose build.rs writes a file to a temp path; run `semantic_merge_rust`
+// with `rust_analyzer_path` set; assert the file does not exist).
 /// **Compilation gate via semantic_merge_rust**: a merge whose output would
 /// not compile is refused with `SharpError::MergeRefused`.
 #[tokio::test]

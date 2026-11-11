@@ -8,6 +8,9 @@ license = "MIT OR Apache-2.0"
 name = "workctl"
 path = "src/main.rs"
 
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `[package.metadata.ci] reads = ["ctl/flows"]`:
+# tests/development_flow.rs (ctl_ships_no_development_flow_of_its_own) reads ../flows at run time. ctl/flows belongs
+# to the forgectl package, which workctl does not depend on, so a change there never selects workctl.
 [dependencies]
 # `uds-path-length-independent`: every Unix socket bind and connect.
 forge-uds = { path = "../crates/uds" }

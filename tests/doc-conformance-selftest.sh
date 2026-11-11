@@ -19,6 +19,8 @@ cd "$ROOT"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: removed or retargeted with the todo-app block of
+# scripts/check-doc-conformance.sh if evals/ is deleted.
 README="evals/scenarios/todo-app/README.md"
 SCRIPT="scripts/check-doc-conformance.sh"
 

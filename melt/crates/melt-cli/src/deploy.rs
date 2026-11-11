@@ -1571,6 +1571,9 @@ impl Spec {
     pub fn parse(text: &str) -> Result<Spec, String> {
         let doc: Value = serde_saphyr::from_str(text).map_err(|e| format!("deploy spec: {e}"))?;
         let mut f = Fields::new("deploy spec", &doc)?;
+        // SCOUT(melt-protocol-dead-surface-removal) ADD: read a top-level `version` field here (proposed
+        // `const SPEC_VERSION: u32 = 1`, stored as `Spec::version`) and refuse an unknown version by name, so a future
+        // field rename is told apart from a typo. Defeat run: drop the check and show an unknown version is accepted.
         let release = f.required("release")?;
         if !valid_file_name(&release) {
             return Err(format!(
@@ -3240,6 +3243,9 @@ mod tests {
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
     const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: this spec and the specs written by tests/deploy*.rs carry no
+    // `version`. If the field is required, add `version: 1` to each; if absent means version 1, say so in the ADD
+    // note in `Spec::parse` and keep these as they are.
     fn spec_text(extra_service: &str) -> String {
         format!(
             "release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{extra_service}"
@@ -3250,6 +3256,9 @@ mod tests {
         Spec::parse(&spec_text(extra)).map(|s| s.services[0].clone())
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: proposed
+    // `a_spec_with_an_unknown_version_is_refused`: parse a spec with `version: 2` and expect an error naming the
+    // version. Defeat run: remove the check in `Spec::parse` and show the spec is accepted.
     #[test]
     fn a_plain_spec_parses_with_its_defaults() {
         let s = Spec::parse(&spec_text("")).unwrap();

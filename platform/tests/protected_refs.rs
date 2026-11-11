@@ -408,6 +408,8 @@ fn enroll(api: &Api, ccsd: &Ccsd, home: &Dir, tag: &str) -> (String, String) {
     )
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add `a_repository_name_ending_in_dot_git_is_refused`: `POST
+// /v1/repos` with name `x.git` answers 400, so protected refs and size caps can never be read for `x` instead.
 #[test]
 fn a_tenant_names_more_protected_refs_through_the_api() {
     let pg = melt_runtime::testpg::start();

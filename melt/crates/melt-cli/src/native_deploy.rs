@@ -1157,6 +1157,7 @@ const WORKER_API_KEYS: [&str; 5] = [
 
 fn worker_api(
     c: &melt_core::Config,
+    // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
     cfg: &melt_worker::WorkerConfig,
 ) -> Result<melt_worker::QuicWorkerApi, String> {
     let get = |k: &str| c.require(k).map(str::to_string).map_err(|e| e.to_string());

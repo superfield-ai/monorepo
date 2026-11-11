@@ -1,5 +1,7 @@
 # wham
 
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Wham (about 38,800 lines under wham/crates, wontfix research) is linked only by melt/examples/wham-demo; the owner records keep (consumer and milestone), flag, or delete in docs/engineering-strategy.md, and a delete is filed as its own feature that also removes the demo. -->
+
 GPU-rendered forms library. Rust + WebAssembly. All UI renders on a `<canvas>` via WebGL2. Zero DOM form elements.
 
 Wham targets production web forms that need pixel-identical rendering across browsers, sub-millisecond interaction on mobile, and WCAG 2.1 AA accessibility — a combination no existing framework provides.

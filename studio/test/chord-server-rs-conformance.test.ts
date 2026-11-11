@@ -80,6 +80,8 @@ async function waitForHealthz(url: string, timeoutMs = 10000): Promise<void> {
 function bootChordServerRs(bin: string): Promise<{ child: ChildProcessByStdio<null, Readable, Readable>; url: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, [], {
+      // SCOUT(web-reference-server-bound-chord-role) EDIT: pass CHORD_JOIN_TICKET_KEY here if src/bin/chord-server.rs
+      // refuses to boot without it (the verdict vectors use /chord/validate, so no join ticket is needed).
       env: { PORT: '0', SF_HOST: '127.0.0.1', PATH: process.env.PATH ?? '' },
       stdio: ['ignore', 'pipe', 'pipe'],
     }) as ChildProcessByStdio<null, Readable, Readable>;

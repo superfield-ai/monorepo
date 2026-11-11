@@ -709,6 +709,8 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
             &json!({ "tenant_id": tenant, "action": "provision", "public_key": public_of(&support_key) }),
         ),
     );
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the dead `provision` branch is deleted; update this
+    // `403 recovery_key_bound_at_claim` expectation to the generic unknown-action refusal.
     assert_eq!(r.status, 403, "{}", r.body);
     assert_eq!(r.error(), "recovery_key_bound_at_claim");
     // Defeat target: support signs a real restore approval for the owner's key. The proof fails and is audited.
@@ -808,6 +810,8 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         assert_superseded(&api, t, &tenant, who);
     }
     let x = public_of(&org.lost_copy);
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: a retired key's session challenge answers 404 here; once
+    // open routes answer alike for known and unknown keys, assert instead that no session can be obtained with it.
     let r = call(
         &api,
         "POST",
@@ -828,10 +832,16 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         None,
         Some(&json!({ "public_key": x, "pairing_address": fresh })),
     );
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this `404 agent` on POST /v1/recoveries/challenges is the
+    // enrollment oracle claims.rs removes; assert the one refusal unknown and enrolled keys share. The `409` enroll
+    // challenge below is the open-route oracle too (one refusal for an existing key).
     assert_eq!(r.status, 404, "nor runs a browser recovery: {}", r.body);
     let r = agent_challenge(&api, ENROLL_CHALLENGES, &tenant, &fresh, &x);
     assert_eq!(r.status, 409, "nor enrolls again: {}", r.body);
     let r = approval(&api, "restore", &tenant, &org.owner_public, &x);
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: the open `restore` approval challenge
+    // (POST /v1/recovery-keys/challenges) answers 409 `already_enrolled` for a key an agent held; once open challenge
+    // routes answer alike for enrolled and unknown keys, change this assertion to the one shared refusal.
     assert_eq!(r.status, 409, "nor becomes a replacement: {}", r.body);
     for (browser, address) in &org.browsers {
         let r = browser::call(&format!("{}/{address}", api.origin), "GET", None, None);
@@ -911,6 +921,8 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         &address_e,
         &public_of(&d),
     );
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: the open restore challenge answers 409 for a key an agent
+    // held; once open challenge routes answer alike for enrolled and unknown keys, change this assertion.
     assert_eq!(r.status, 409, "{}", r.body);
     let e = new_key();
     let ce = agent_challenge(
@@ -1133,6 +1145,8 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
         None,
         Some(&json!({ "tenant_id": tenant, "action": "provision", "public_key": guess_public })),
     );
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the dead `provision` branch is deleted; update this
+    // `403 recovery_key_bound_at_claim` expectation to the generic unknown-action refusal.
     assert_eq!(r.status, 403, "{}", r.body);
     assert_eq!(r.error(), "recovery_key_bound_at_claim");
     let replacement = new_key();
@@ -1179,6 +1193,8 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
         None,
         Some(&json!({ "public_key": public_of(&replacement), "pairing_address": fresh })),
     );
+    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this `404 agent` is the enrollment oracle claims.rs removes;
+    // assert the one refusal unknown and enrolled keys share.
     assert_eq!(r.status, 404, "{}", r.body);
 
     // Nothing changed: the lost agents are still the tenant's, unusable, and no restoration was recorded.

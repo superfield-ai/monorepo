@@ -320,6 +320,8 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
+// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
 fn dispatch(api: &Api, a: &Agent, id: &str) -> Value {
     let r = call(
         &format!("{}/v1/requests/{id}/dispatch", api.origin),
@@ -422,6 +424,8 @@ fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir, readme: &str) -> (PathBu
     );
     assert_eq!(attach.status, 200, "{}", attach.body);
     let en = call(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+        // `/v1/projects/{pid}/services/ci/enable`.
         &format!("{}/v1/projects/{pid}/enable", api.origin),
         "POST",
         &a.token,
@@ -870,6 +874,8 @@ fn a_protected_receipt_makes_one_ci_run_green_and_its_replay_is_refused_everywhe
     assert_eq!(request(&api, &a, &id)["ci"]["green"], true);
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: the "caller's own success string" case posts
+// `/v1/requests/:id/results` and `/artifacts`; with those routes deleted it answers 404, update the assertion.
 /// Criterion legacy-2: at the product boundary, a developer-profile receipt, a stale one, one signed by a key
 /// Platform does not trust, a success with no receipt, and a caller's own success string are each refused. None
 /// turns green or bills. A failed run needs no receipt and publishes its logs as failed.
@@ -1058,6 +1064,8 @@ fn canceled_and_lost_ci_runs_end_without_green_or_a_bill() {
     );
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this defeat run needs the caller `/results` route to deliver
+// a caller's success string; with the route deleted, rework or retire the caller-string half of this defeat run.
 /// Defeat run: the defeat build with `trust-ci-success-claim` armed takes a caller's success string and an
 /// executor's success over a developer receipt as green, and bills the latter. The product green-status check that
 /// holds on the shipped build above (`assert_not_green`) fails here, so it is load-bearing.

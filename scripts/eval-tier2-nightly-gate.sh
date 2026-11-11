@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this script serves only evals/ (no nightly evals
+# by owner decision of 25 October 2026); it is deleted if evals/ is.
 # eval-tier2-nightly-gate.sh — the Tier-2 nightly eval gate (issue #864).
 #
 # Consumes a corpus-level result.json — the `CorpusResult` aggregate envelope

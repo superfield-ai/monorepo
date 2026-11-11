@@ -21,6 +21,7 @@ The decision model direction is inspired by [Jev AI's description of typed decis
 - Keep training, validation, and held out evaluation data separate. Check for duplicates and leakage across splits, especially examples derived from the same rule or scenario.
 - Develop, compare, and evaluate candidate LLM and decision models against reproducible baselines. Record data versions, model versions, metrics, and observed failures.
 - Define output contracts and evaluation criteria for consumers before integrating either model into product workflows.
+<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) DOC: decision pending: drop the Anthropic Messages adapter here, and Claude Code in the paragraphs below, if decisions.md names no consumer for anthropic.ts. -->
 - Build and operate a versioned agent runtime that accepts prompts, retrieves applicable rules, invokes the appropriate model components, and returns grounded answers through OpenAI-compatible and Anthropic Messages HTTP adapters.
 
 ## Agent runtime and API

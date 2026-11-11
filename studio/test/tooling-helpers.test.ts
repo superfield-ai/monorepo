@@ -126,6 +126,7 @@ describe('studio.parseArgs', () => {
       port: 0,
       iterations: 1,
       publish: true,
+      // SCOUT(studio-token-gate-origin-and-baseline) TEST: update to the new default publishName if it moves off `baseline`.
       publishName: 'baseline',
       headful: false,
       session: 'studio',
@@ -179,6 +180,7 @@ describe('studio.parseArgs', () => {
 });
 
 describe('studio.urlsFor', () => {
+  // SCOUT(studio-token-gate-origin-and-baseline) TEST: expect `live` to carry the token in the fragment (`#token=...`).
   it('builds the live/watch/preview URLs for the host, port, session and token', () => {
     expect(urlsFor('192.168.1.10', 8080, 'sess', 'secrettok')).toEqual({
       live: 'http://192.168.1.10:8080/studio/app.html?session=sess&actor=you&token=secrettok',
@@ -195,6 +197,8 @@ describe('studio.resolveTasks', () => {
     expect(tasks[0].id).toBe('solo');
     expect(tasks[0].prompt).toBe('hello');
     expect(tasks[0].publish).toBe(true);
+    // SCOUT(studio-token-gate-origin-and-baseline) TEST: update to the new default publishName if it moves off
+    // `baseline` (keep it if publishFixture refuses authority-widening specs instead); same for parseArgs([]) above.
     expect(tasks[0].publishName).toBe('baseline');
   });
 
@@ -226,6 +230,8 @@ describe('studio.resolveTasks', () => {
 // ---------------------------------------------------------------------------------
 // 3. agent/publish.ts — fixtures-containment SECURITY guard (both directions)
 // ---------------------------------------------------------------------------------
+// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `it('refuses a spec whose roles or actions widen the pinned
+// baseline authority', ...)` in this block for the SUITE-2 publish guard.
 describe('publish.publishFixture — fixtures-containment guard', () => {
   const spec = { name: 'app', runtimeVersion: 1 };
 

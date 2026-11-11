@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
+// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: drop `cookie_roles` from this import if cookie_roles is
+// deleted, and `Verifier` on the line above if bearer_auth takes an Authenticator.
 use melt_http::{bearer_auth, cookie_roles, text, Router, Server, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -81,6 +83,8 @@ fn app() -> Router {
     Router::new()
         .get("/open", |_req| async { text(StatusCode::OK, "open") })
         .get("/admin", |_req| async { text(StatusCode::OK, "admin") })
+        // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: drop or rework this .require("admin") with
+        // Router::require; app() feeds three tests
         .require("admin")
 }
 
@@ -91,6 +95,8 @@ async fn the_router_404_is_json() {
     srv.stop().await;
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test and `app()` above use `require` and
+// `cookie_roles`. Delete it, or drive the 403 from verified token scopes.
 #[tokio::test]
 async fn the_router_403_is_json() {
     let srv = start(Server::new(app()).layer(cookie_roles("roles"))).await;
@@ -109,6 +115,7 @@ async fn the_router_403_is_json() {
     srv.stop().await;
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` takes an `Authenticator`; build one here.
 #[tokio::test]
 async fn the_bearer_401_and_the_middleware_403_are_json() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");

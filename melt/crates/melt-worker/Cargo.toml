@@ -1,3 +1,6 @@
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: Platform does not link melt-worker (only
+# melt-flow, melt-runbook and melt-cli do). The owner names its consumer and milestone, flags it, or deletes it, in
+# docs/engineering-strategy.md.
 [package]
 name = "melt-worker"
 description = "API-only worker: bounded concurrency, heartbeats, graceful drain, no shell, no database."
@@ -17,6 +20,8 @@ libc = "0.2"
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
+# SCOUT(melt-protocol-dead-surface-removal) EDIT: tests/transport.rs and tests/payload_read.rs call the queue's defeat
+# switches; add `features = ["defeat"]` here once they are gated.
 melt-queue = { version = "0.1.0", path = "../melt-queue" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }

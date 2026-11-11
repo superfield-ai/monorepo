@@ -452,6 +452,8 @@ impl Policy {
         out
     }
 
+    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: no caller outside its tests; give it the daemon's
+    // PolicyApply path as its caller (via Runtime::apply_policy) or leave it unused if the wire field is removed.
     /// Verifies a signature over [`POLICY_SIGN_DOMAIN`] || `bytes` and decodes the policy.
     pub fn verify_signature(
         bytes: &[u8],

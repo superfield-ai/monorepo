@@ -106,6 +106,9 @@ fn build(
 
     let cfg = AppConfig {
         dist,
+        // SCOUT(web-reference-server-bound-chord-role) EDIT: also read the join-ticket signing key (proposed env
+        // `WEB_REFERENCE_CHORD_TICKET_KEY`, the pair of the Chord server's `CHORD_JOIN_TICKET_KEY`) into
+        // `chord_ticket_key`, and refuse to boot when it is unset.
         chord_ws: get("WEB_REFERENCE_CHORD_WS")?.to_string(),
         chord_session: config
             .require("WEB_REFERENCE_CHORD_SESSION")

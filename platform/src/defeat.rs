@@ -24,8 +24,20 @@ pub enum Hook {
     SkipPaymentGate,
     /// Admit a request for a service the project has not enabled.
     SkipServiceEnablement,
+    // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: this hook's only gate is `defeat::on(Hook::ChangeUsageIdentity)`
+    // in `requests::usage_op`, which is deleted with the caller usage route; retire the hook (its NAMES row below, the
+    // defeat run `defeat_runs_skip_payment_gate_and_change_usage_identity` in tests/billable_service_admission.rs,
+    // tests/common/defeat.rs, tests/defeat_hooks.rs, architecture.md's hook list) or move the gate to
+    // `record_completion_usage`.
     /// Post a request's usage under a new identity, so a retry bills again.
     ChangeUsageIdentity,
+    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: add Hook::SkipAdmissionReservation here (doc comment and
+    // variant): payments::admit skips the reservation insert when armed, so the parallel Dave test over-admits on the
+    // defeat build.
+    // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: this hook's only gate is
+    // `defeat::on(Hook::PublishMetadataBeforeBytes)` in `publish_locked`, which is deleted; retire the hook, its NAMES row
+    // below, `defeat_run_publish_metadata_before_bytes` in tests/service_requests.rs, tests/common/defeat.rs,
+    // tests/defeat_hooks.rs and architecture.md's hook list.
     /// Publish artifact metadata before the bytes are stored.
     PublishMetadataBeforeBytes,
     /// Serve an artifact to anyone who names its digest.
@@ -46,6 +58,10 @@ pub enum Hook {
     AcceptCancelWithSurvivors,
     /// Admit a reviewed dataset whose scenario family or source tree sits in more than one split.
     LeakFamilyAcrossSplits,
+    // SCOUT(platform-remove-caller-as-executor-routes) EDIT: keep this hook; ci_runs.rs (the receipt check) and
+    // dispatch.rs (executor success with no receipt) still read it, and the tests/ci_runs.rs defeat run needs it. Only
+    // the 'a caller's result' half of the doc comment below goes with the caller /results route (and architecture.md CI
+    // rule 11 loses the same words).
     /// Take a CI success claim as green: a caller's result, or an executor's success with no verified protected
     /// receipt (`ci_runs.rs`).
     TrustCiSuccessClaim,
@@ -113,7 +129,14 @@ mod armed {
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: add the ("skip-admission-reservation",
+        // Hook::SkipAdmissionReservation) row; the array length 28 grows by one (and tests/defeat_hooks.rs and
+        // architecture.md's hook list name it).
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: retire this row with Hook::ChangeUsageIdentity (its
+        // gate in `requests::usage_op` is deleted); the array length shrinks by one.
         ("change-usage-identity", Hook::ChangeUsageIdentity),
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: retire this row with Hook::PublishMetadataBeforeBytes
+        // (its gate in `publish_locked` is deleted); the array length shrinks by one.
         (
             "publish-metadata-before-bytes",
             Hook::PublishMetadataBeforeBytes,

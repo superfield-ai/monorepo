@@ -1,3 +1,5 @@
+// SCOUT(melt-http-bearer-auth-checks-revocation) DOC: drop the "middleware that reads roles from a cookie"
+// clause from this module doc if cookie_roles is deleted.
 //! Cookie helpers: parse a `Cookie` header, build a hardened `Set-Cookie` value, set and clear a browser
 //! session cookie (`melt_auth::session`), and a middleware that reads roles from a cookie so a demo can
 //! simulate role switching.
@@ -91,6 +93,8 @@ impl Request {
     }
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: copies an unsigned client cookie into `ctx.roles`, which
+// `Router::require` trusts (MELT-N-7). Delete it, or move it behind a `demo` feature that feeds no permission check.
 /// Fill `ctx.roles` from a comma-separated cookie such as `role=editor,viewer`. The cookie is
 /// not signed, so this is for simulated role switching in demos. A request without the cookie
 /// gets no roles.

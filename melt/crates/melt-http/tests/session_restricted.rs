@@ -295,6 +295,9 @@ async fn defeat_run_a_restricted_session_reaching_an_ordinary_route_is_refused()
         ),
     ] {
         let (srv, reached) = serve(sessions.clone(), layer).await;
+        // SCOUT(melt-http-one-path-normalization) TEST: `/orders/` and `/me/` are now non-canonical and get the one
+        // path rule's 404 (or redirect), not the session layer's 401/403. Split them out of this loop into a proposed
+        // test `a_non_canonical_path_is_refused_before_session_auth`, and keep `/orders` and `/ME` here.
         for path in ["/orders", "/orders/", "/me/", "/ME"] {
             let r = call(srv.addr, "GET", path, Some(&restricted)).await;
             assert_eq!(r.status, want, "{path}: {}", r.body);

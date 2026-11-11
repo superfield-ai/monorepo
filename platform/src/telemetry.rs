@@ -300,6 +300,8 @@ pub async fn ingest(api: Arc<Api>, req: Request) -> Response {
         .unwrap_or_default();
     let text = |name: &str| req.header(name).unwrap_or("").to_string();
     let (content_type, content_encoding) = (text("content-type"), text("content-encoding"));
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: gate the forwarded `x-telemetry-tenant` and
+    // `x-telemetry-project` headers behind the `defeat-hooks` cargo feature, so the shipped edge never forwards them.
     // Read only by the defeat build (`Hook::TrustCallerTelemetryScope`). The shipped worker never looks at them.
     let (claimed_tenant, claimed_project) =
         (text("x-telemetry-tenant"), text("x-telemetry-project"));

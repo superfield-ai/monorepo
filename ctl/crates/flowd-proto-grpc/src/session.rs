@@ -80,6 +80,13 @@ impl SessionStore {
         Arc::clone(&self.durable)
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the durable register_simple_session needs a
+    // uid source. Prefer a sibling register_simple_session_with_uid here and in durable/sessions.rs, with this one
+    // defaulting to the process uid, so its callers stay unchanged. If a parameter is added instead, these callers
+    // change: lib.rs register_session (about :662), tests.rs (5), tests/authority_request_validation.rs,
+    // tests/gate_action_*.rs, tests/server_info_workflow_versions.rs, flowd-client/tests/durable_operations_tests.rs (2),
+    // flowd/src/control_plane.rs:120, flowd/src/revocation_tests.rs (3), flowd/src/execution_application_tests.rs,
+    // flowd/tests/tenant_isolation.rs and ctl/tests/flowd_v2_retire_uid_authority.rs.
     /// Register a simple session (for testing).
     pub fn register_simple_session(
         &self,
@@ -93,6 +100,9 @@ impl SessionStore {
             .expect("register_simple_session");
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the durable bootstrap_operator sets the new
+    // session uid. Take it from the bootstrapping process (getuid) inside the durable store, so this wrapper and its
+    // callers (flowd/src/bootstrap.rs:43 and :264) keep their signatures; if a uid parameter is added instead, they change.
     /// Bootstrap root operator credential into SQLite.
     pub fn bootstrap_operator(
         &self,
@@ -195,6 +205,10 @@ impl SessionStore {
             .map_err(grpc_status)
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the third tuple element is only the session
+    // id, so the gate handler (lib.rs perform_gate) cannot learn the session's uid or project. Return the
+    // AuthorizedContext (or its session id, uid and project_id) from the durable admit, so the handler builds the
+    // session it hands to backend.perform_gate from what was admitted, with no second lookup.
     /// Durably admit an operation with idempotency and capacity check.
     pub fn admit_operation(
         &self,

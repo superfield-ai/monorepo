@@ -23,6 +23,7 @@ cd "$ROOT"
 AGENT_ENSURE=".agents/agent-ensure-feature.md"
 TESTING_INV="docs/testing-invariants.md"
 AGENT_WARN=".agents/agent-warnings.md"
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with the todo-app block further down if evals/ is deleted.
 TODO_APP_README="evals/scenarios/todo-app/README.md"
 
 fail=0
@@ -52,6 +53,8 @@ assert_absent() {
 
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
 
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: item 13 below asserts Nexum's CI wiring; remove
+# it (its assert_absent and assert_match lines) if Nexum is deleted.
 # 13. The nexum embedder must NOT be verified by a manual local command. The
 #     forgectl CI gate (`scripts/ci-gates.sh ci`) runs `cargo test -p nexum`,
 #     and no nexum test is #[ignore]d (nexum-architecture-and-test-harness);
@@ -66,6 +69,9 @@ assert_match "agent-ensure-feature.md points at the CI-backed embedder job" \
 assert_match "agent-ensure-feature.md names the gate that runs nexum's tests" \
   "scripts/ci-gates.sh ci. runs .cargo test -p nexum." "$AGENT_ENSURE"
 
+# SCOUT(docs-reconcile-canonical-documents-with-code) TEST: defeat check: keep every AGENT_WARN assert_match (INV1 to
+# INV4 and the curated-filterset and check-coverage-truth block) passing after retiring the entries; proposed name
+# `agent_warnings_entries_retired_keep_asserted_strings`.
 # --- docs/testing-invariants.md + .agents/agent-warnings.md (issue #768) -----
 
 # The four executed-coverage testing invariants must be recorded — in full and
@@ -131,6 +137,8 @@ assert_match "curated filterset documents re-inclusion conditions (agent-warning
 assert_match "check-coverage-truth.sh --workspace over-claim risk named (agent-warnings)" \
   "check-coverage-truth.sh.*over-claim risk" "$AGENT_WARN"
 
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: if evals/ is deleted, this block and the
+# TODO_APP_README variable at the top go with it.
 # --- evals/scenarios/todo-app/README.md (issue #906) ------------------------
 
 # The README must not claim the scenario is documentation-only / has no runner.

@@ -546,6 +546,11 @@ fn unauthenticated_requests_are_refused_and_write_nothing() {
     );
 }
 
+// SCOUT(anomaly-receiver-token-before-body) TEST: add `a_bad_token_with_a_large_declared_body_is_refused_before_the_body_is_read`:
+// headers with a wrong token and `Content-Length: 4000000`, count the body bytes the server read (zero) and expect 401.
+// Defeat run: move the token check back after the body read and this test fails.
+// SCOUT(anomaly-receiver-token-before-body) TEST: add `four_stalled_connections_do_not_block_a_fifth_valid_upload`:
+// four sockets send headers and no body; a fifth valid upload is answered within the read deadline.
 #[test]
 fn malformed_requests_are_refused_with_the_otlp_statuses() {
     let mut cfg = config();

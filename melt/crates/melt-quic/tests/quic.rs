@@ -291,6 +291,12 @@ async fn a_peer_with_a_certificate_from_another_authority_is_refused() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
 
+// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: add `a_stalled_handshake_delays_no_other_connection`:
+// hold one QUIC handshake open (Initial with a ClientHello, never finished) and show a second client connects and gets
+// a reply within the deadline. Defeat run: restore the inline handshake await and this test times out.
+// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: add
+// `an_unenrolled_fingerprint_with_a_valid_chain_is_refused_before_its_body_is_read`: a peer signed by the trusted
+// authority but outside the `admit` set is closed before any byte of its call body is buffered.
 #[tokio::test]
 async fn a_server_with_an_untrusted_certificate_is_refused_by_the_client() {
     let _resident = RESIDENT.read().await;

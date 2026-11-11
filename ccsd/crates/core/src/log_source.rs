@@ -851,6 +851,9 @@ impl LogSource for SpoolSource {
         }
         self.scan_dir()?;
         self.check_tail();
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: overlap plus `want` can exceed the scanner's 1 MiB cut,
+        // so the last OVERLAP_BYTES of a full range are acknowledged unscanned. Read at most
+        // `MAX_BATCH_BYTES - OVERLAP_BYTES` here (or have the monitor acknowledge only what it scanned).
         let want = max_bytes.min(MAX_BATCH_BYTES);
         let at = self.cursor;
         let overlap_at = self.overlap_start(at);

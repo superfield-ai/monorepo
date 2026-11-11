@@ -24,8 +24,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 [dev-dependencies]
 melt-data = { version = "0.1.0", path = "../../crates/melt-data" }
 melt-runtime = { version = "0.1.0", path = "../../crates/melt-runtime" }
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: if Wham is deleted, this cdp-runner
+# dependency must move with cdp-runner or the browser journey test loses its driver.
 # wham's Chromium driver, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml). It is a
 # test driver for any page. This app links no wham renderer.
 cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
 # The Chord server and Vamp's publication checks, in the studio product (allowed in scripts/product-deps.toml).
+# SCOUT(web-reference-server-bound-chord-role) EDIT: web-reference links chord-server-rs as a dev-dependency only, and its normal dependencies reach no
+# studio crate (melt/docs/deps.md, scripts/product-deps.toml), so src/lib.rs and src/main.rs cannot import a
+# `JoinTicketKey` from it. Decide where the signing code and key type live: a small signer in web-reference, a
+# shared crate, or this dependency moved out of dev-dependencies. Any signing crate it adds (such as hmac or sha2)
+# goes through Buy versus build.
 chord-server-rs = { path = "../../../studio/chord-server-rs" }

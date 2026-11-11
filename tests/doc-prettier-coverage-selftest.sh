@@ -34,6 +34,7 @@ CHECKED_GLOBS=(
   '*.md'
   '.agents/*.md'
   'docs/**/*.md'
+  # SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: drop this glob with scripts/check-doc-prettier.sh's if evals/ is deleted.
   'evals/**/*.md'
   'crates/**/docs/**/*.md'
   'crates/**/README.md'
@@ -68,6 +69,8 @@ assert_included() {
 
 # 1) Regression fixtures from the observed bypass instances must be inside the
 #    checked set and not silently ignored.
+# SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: this file is gone if evals/ is deleted; retarget
+# the fixture to another checked Markdown file or drop the assertion.
 assert_included "evals/scenarios/todo-app/README.md"
 assert_included "workproduct-format-report.md"
 assert_included "workproduct-format-research-prompt.md"

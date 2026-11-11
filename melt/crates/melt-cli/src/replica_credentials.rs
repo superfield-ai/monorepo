@@ -27,6 +27,7 @@ use melt_cred::kms::{Kms, KEY_LEN};
 use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
 use melt_cred::socket::{LeaseClient, LeaseServer, ServerHandle, ServerOptions};
 use melt_runtime::scheduler_launcher::ReplicaCredentials;
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::transport::{QuicControllerClient, WorkerScope};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

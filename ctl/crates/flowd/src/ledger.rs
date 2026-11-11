@@ -215,6 +215,8 @@ pub fn has_passing_run_for_group(
     })
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: `#[serde(skip_serializing_if = "Option::is_none")]
+// pub session_id: Option<String>` so a v2 gate's audit line names the session; `uid` then carries the session's uid, never 0.
 /// One line of `gate-audit.jsonl` — `docs/technical/daemon.md` §7.2's exact
 /// fields: "time, caller uid and pid, command, feature id, outcome."
 #[derive(Debug, Clone, Serialize)]
@@ -499,6 +501,7 @@ mod tests {
         let dir = scratch_dir("gate-audit-fields");
         append_gate_audit(
             &dir,
+            // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal sets the new `session_id` field to None.
             &GateAuditLine {
                 ts: now_ts(),
                 uid: 1000,
@@ -530,6 +533,7 @@ mod tests {
         let dir = scratch_dir("gate-audit-refusal");
         append_gate_audit(
             &dir,
+            // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal sets the new `session_id` field to None.
             &GateAuditLine {
                 ts: now_ts(),
                 uid: 1000,
@@ -557,6 +561,7 @@ mod tests {
         let dir = scratch_dir("gate-audit-mode");
         append_gate_audit(
             &dir,
+            // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal sets the new `session_id` field to None.
             &GateAuditLine {
                 ts: now_ts(),
                 uid: 1000,

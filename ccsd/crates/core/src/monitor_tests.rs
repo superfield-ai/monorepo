@@ -473,6 +473,10 @@ fn the_batch_carries_the_declared_overlap_across_a_chunk_boundary() {
     assert!(at < b.from);
 }
 
+// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: add `a_secret_in_the_last_overlap_of_a_full_batch_is_found`:
+// write more than 1 MiB of log with SECRET placed across the last 4 KiB (OVERLAP_BYTES) of the first full window, poll
+// twice through Monitor::poll, and assert an attributable incident is stored. Defeat run: restore
+// `want = max_bytes.min(MAX_BATCH_BYTES)` in log_source.rs read_batch and show the test misses the secret.
 // ---- the durable order ------------------------------------------------------
 
 fn incident(at_offset: u64, lease: Option<[u8; 16]>) -> Incident {

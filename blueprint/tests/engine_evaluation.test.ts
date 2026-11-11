@@ -13,6 +13,9 @@ import { REPO, toolEnv } from "./helpers.ts";
 // sets a proxy (engine/upstream.ts). This process keeps loopback direct too.
 keepLoopbackDirect();
 
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: if the Anthropic adapter
+// is dropped, claude-code is no longer a served client; remove it here and from the agentGate evidence tests below
+// (the `claude-code/tool_round_trip` drop), or keep it with a named consumer in decisions.md.
 const CLIENTS = ["opencode", "claude-code"];
 const index = releaseIndex();
 const version = modelVersion("blueprint-agent-v0", "fake-upstream-model", index.sha256);

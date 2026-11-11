@@ -123,6 +123,8 @@ October 2026, `monorepo-remove-gh-actions`). **Nothing runs Tier 2 on a
 schedule today.** forgectl has no scheduled profile and workctl has no
 schedule, and the CI lane has no egress and no model key.
 
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: if the owner deletes `evals/`, the self-test `tests/eval-tier2-nightly-gate-selftest.sh` leaves `scripts/ci-gates.sh` (lines 309-313, every mode), and this paragraph says so or goes. -->
+
 The pieces that remain run offline. `scripts/eval-tier2-nightly-aggregate.py`
 wraps a scenario's `result.json` in the corpus envelope.
 `scripts/eval-tier2-nightly-gate.sh` reds a run out — never a silent skip, never
@@ -170,6 +172,8 @@ The hard part. Our defenses:
     trace integrity (no hallucinated tools).
 
 ## Where it lives
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `evals/` tree below (503 lines) has no runner since `sf-eval` was deleted, while `scripts/ci-gates.sh` still runs its Tier-2 gate self-test in `fast`. If the owner deletes `evals/`, this section and the self-test go. -->
 
 The [`evals/`](../evals/) tree (data + specs) plus the
 the removed `sf-eval` crate — the Rust grader library + the

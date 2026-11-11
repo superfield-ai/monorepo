@@ -24,7 +24,9 @@ use forge_flow::{Driver, DriverError, Ended, LogStore, PortCall, PortReply, RunP
 use forge_flow_model::reduce::ExecState;
 use forge_flow_model::spend::Budget;
 use forge_flow_model::types::{Flow, StepKind};
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-inference delete forces this use to change (see the melt-inference line in Cargo.toml).
 use melt_inference::{parent_from_traceparent, InferenceClient};
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::{current_trace, Handler, Outcome, Task};
 use serde_json::json;
 
@@ -101,6 +103,9 @@ impl FlowHandler {
         self
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) EDIT: `defeat_adopt_for_test` and `defeat_run_check_for_test` below are
+    // public defeat switches (MELT-N-9); the second hands the driver a run port. Gate both, their fields and the
+    // `InferencePromptPort::without_adopt_for_test` they reach, behind `#[cfg(any(test, feature = "defeat"))]`.
     /// Defeat runs only: the prompt port ignores the logged handle, so a reissued batch step submits again.
     pub fn defeat_adopt_for_test(mut self) -> Self {
         self.defeat_adopt = true;
@@ -128,17 +133,23 @@ impl FlowHandler {
             Ok(flow) => flow,
             Err(why) => return Outcome::Terminal(format!("the flow could not be loaded: {why}")),
         };
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: reads the defeat_run_check field. Once the field is gated, this read and the
+        // `let mut refusing = NoRunPort;` block below must be gated or restructured so a release build compiles.
         if !self.defeat_run_check {
             if let Some(why) = refuse_non_prompt(&flow) {
                 return Outcome::Terminal(why);
             }
         }
         let traced = current_trace()
+            // SCOUT(melt-protocol-dead-surface-removal) EDIT: caller of the third traceparent parser
+            // (`melt_inference::parent_from_traceparent`); follow it if that parser is merged or renamed.
             .and_then(|trace| parent_from_traceparent(&trace.traceparent()))
             .map(|parent| self.client.with_parent(parent));
         let client: &InferenceClient = traced.as_ref().unwrap_or(&self.client);
         let mut port = InferencePromptPort::new(client, &*self.requests, &self.runtime, &self.held)
             .with_intents(&*self.intents);
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the only caller of `without_adopt_for_test`; gate it with the defeat_adopt field behind
+        // `#[cfg(any(test, feature = "defeat"))]`.
         if self.defeat_adopt {
             port = port.without_adopt_for_test();
         }
@@ -148,6 +159,7 @@ impl FlowHandler {
             budget: self.budget,
             ..Start::default()
         };
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: gate this block with the defeat_run_check field; a release build passes `None` as the run port.
         let mut refusing = NoRunPort;
         let run: Option<&mut dyn RunPort> = if self.defeat_run_check {
             Some(&mut refusing)
@@ -230,6 +242,8 @@ fn refuse_non_prompt(flow: &Flow) -> Option<String> {
     })
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) EDIT: only `defeat_run_check_for_test` installs this port. Gate it and its `impl RunPort` behind
+// `#[cfg(any(test, feature = "defeat"))]`, or it is dead code in a release build.
 /// A run port that declines every call. Only the run check's defeat run installs it.
 struct NoRunPort;
 

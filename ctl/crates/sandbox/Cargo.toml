@@ -4,6 +4,8 @@ version = "0.20.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `[package.metadata.ci] reads = ["ctl/Cargo.toml",
+# "ctl/crates"]`: native_wire_tests.rs reads every ctl crate's Cargo.toml at run time (ctl_manifests).
 [dependencies]
 # For `SandboxConfig`: the one persisted knob-set this crate turns into a
 # `docker run` argv. Nothing else — this crate must stay reachable from both

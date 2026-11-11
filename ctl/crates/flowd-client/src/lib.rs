@@ -51,6 +51,8 @@ pub trait FlowdClient: Send + Sync {
     /// Get server information (protocol version, build, installation, profiles).
     async fn get_server_info(&self) -> Result<ServerInfo, ClientError>;
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the server answers PreviewRun with
+    // `unimplemented`; delete this trait method and GrpcFlowdClient's impl.
     /// Preview a run without starting it (validates spec, resolves grants).
     async fn preview_run(
         &self,
@@ -64,6 +66,8 @@ pub trait FlowdClient: Send + Sync {
         idempotency_key: String,
     ) -> Result<OperationId, ClientError>;
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: this recovery calls LookupRequest, which
+    // the server answers with `unimplemented`; delete it with lookup_request (no caller outside tests).
     /// Submit a run for execution with automatic LookupRequest recovery on timeout.
     async fn submit_run_with_recovery(
         &self,
@@ -119,6 +123,9 @@ pub trait FlowdClient: Send + Sync {
         idempotency_key: String,
     ) -> Result<serde_json::Value, ClientError>;
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the timeout branch calls LookupRequest,
+    // which is being deleted; recover by retrying perform_gate with the same idempotency key, which the server now
+    // answers with the recorded result (CTL-N-8). Caller: ctl/src/fragments/gate.rs send_gate_v2.
     /// Perform a gate action with automatic LookupRequest recovery on timeout.
     async fn perform_gate_with_recovery(
         &self,
@@ -141,6 +148,8 @@ pub trait FlowdClient: Send + Sync {
         }
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: GetOperation is unimplemented on the
+    // server; delete this trait method and its impl.
     /// Get operation state.
     async fn get_operation(&self, operation_id: OperationId)
         -> Result<OperationState, ClientError>;
@@ -161,12 +170,17 @@ pub trait FlowdClient: Send + Sync {
         ClientError,
     >;
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: CancelOperation is unimplemented on the
+    // server; delete this trait method and its impl.
     /// Cancel an operation.
     async fn cancel_operation(
         &self,
         operation_id: OperationId,
     ) -> Result<CancelResult, ClientError>;
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: RenewOperationLease is unimplemented on
+    // the server; delete this method and its impl. renew_execution_lease below delegates to it and goes with it, or
+    // gets a real RPC (decide in the handoff).
     /// Renew an operation lease.
     async fn renew_operation_lease(
         &self,
@@ -205,6 +219,8 @@ pub trait FlowdClient: Send + Sync {
         emergency: bool,
     ) -> Result<(String, u64, u32), ClientError>;
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: LookupRequest is unimplemented on the
+    // server; delete this trait method and its impl.
     /// Lookup an admitted request by idempotency key (and optional session ID).
     async fn lookup_request(
         &self,
@@ -695,6 +711,7 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(info)
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted PreviewRun RPC.
     async fn preview_run(
         &self,
         spec: ExecutionSpec,
@@ -787,6 +804,7 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(val)
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted GetOperation RPC.
     async fn get_operation(
         &self,
         operation_id: OperationId,
@@ -805,6 +823,7 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(state.into())
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted LookupRequest RPC.
     async fn lookup_request(
         &self,
         session_id: String,
@@ -877,6 +896,7 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(Box::pin(s))
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted CancelOperation RPC.
     async fn cancel_operation(
         &self,
         operation_id: OperationId,
@@ -895,6 +915,7 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(result.into())
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted RenewOperationLease RPC.
     async fn renew_operation_lease(
         &self,
         operation_id: OperationId,

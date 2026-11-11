@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Nexum (about 90 MB of weights), with
+# the weights step in ci/Dockerfile.
 # Install the governed embedding weights into a local directory.
 #
 # Usage:

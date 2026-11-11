@@ -112,6 +112,9 @@ fn raw_interpolate(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: an object or array `docId` renders
+        // as JSON text here but as `[object Object]` or `1,2` in TypeScript; pin with a shared vector or drop the
+        // byte-compatibility claim (SUITE-12 item 2).
         Some(other) => other.to_string(),
     }
 }
@@ -150,6 +153,8 @@ pub struct ClientHandle {
     pub conn_id: u64,
     pub actor: Option<String>,
     pub role: String,
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: make this the bounded `Sender<String>` created in
+    // server.rs handle_socket, so a slow member cannot grow an unbounded per-connection queue (SUITE-6).
     pub sender: UnboundedSender<String>,
 }
 
@@ -274,6 +279,8 @@ impl Session {
     pub fn broadcast(&self) {
         let frame = self.snapshot();
         let text = serde_json::to_string(&frame).expect("state frame is always serializable");
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: use `try_send`; a member whose bounded queue is
+        // full is disconnected (removed from `clients`, its socket closed) instead of queueing without limit (SUITE-6).
         for c in &self.clients {
             let _ = c.sender.send(text.clone());
         }
@@ -327,6 +334,10 @@ impl Session {
             }
         };
 
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: drop the `op != "nav"` exemption so `nav` needs
+        // the same role as the cursor it moves (`view.navigate`, never held by `watch`); update chord/frames.md §6.4 to match (SUITE-6).
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add `a_watch_role_nav_does_not_move_the_editor_cursor`
+        // in tests/ws_conformance.rs.
         // `nav` is explicitly NOT authority-gated (§6.4) — any joined actor
         // may move the shared cursor.
         if op != "nav" && !is_allowed(&self.authority, &role, cap) {
@@ -368,6 +379,9 @@ impl Session {
         let Some(doc_index) = doc_index else {
             return Err(format!("unknown-doc:{}", raw_interpolate(doc_id_field)));
         };
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: an array `patch` gets `bad-patch`
+        // here but is accepted by studio/server/session.ts; pin the Rust answer with a shared frame vector or drop the
+        // byte-compatibility claim in chord/frames.md (SUITE-12 item 1).
         let patch: &Map<String, Value> = match msg.get("patch").and_then(Value::as_object) {
             Some(p) => p,
             None => return Err("bad-patch".to_string()),
@@ -586,6 +600,8 @@ mod tests {
             &Value::Null,
             "baseline".into(),
         );
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: switch to the bounded `mpsc::channel(..)` once
+        // ClientHandle.sender is bounded.
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         session.clients.push(ClientHandle {
             conn_id: 1,
@@ -617,6 +633,8 @@ mod tests {
             &Value::Null,
             "baseline".into(),
         );
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: switch both channels to the bounded
+        // `mpsc::channel(..)` once ClientHandle.sender is bounded.
         let (tx_a, _rx_a) = tokio::sync::mpsc::unbounded_channel();
         let (tx_b, _rx_b) = tokio::sync::mpsc::unbounded_channel();
         // A holds entity.save (editor); its spec-op succeeds and applies.

@@ -196,6 +196,9 @@ export class Session {
   constructor(id: string, opts: SessionOpts = {}) {
     this.id = id;
     const fixturesDir = opts.fixturesDir;
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: authority below is frozen from this on-disk baseline.json, which
+    // agent/publish.ts can overwrite (SUITE-2); load `roles`/`actions` from a pinned source publish never writes (or
+    // verify them against a pin) and keep only the active spec seeded from baseline.json.
     const baseSpec: Spec =
       opts.baseSpec || loadJSON(fixturesDir!, 'baseline.json');
     const seed: Spec = opts.seed || loadJSON(fixturesDir!, 'seed.json');
@@ -337,6 +340,8 @@ export class Session {
     // *permitted* ("change what is shown or attempted, never what is permitted",
     // PRD §4; it is even allowed offline, C11). It is therefore not gated by the
     // authorization floor — any joined actor may move the shared cursor.
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: if the TypeScript server is kept, drop the `nav`
+    // exemption to match the Rust server, so a `watch` client cannot move an editor's cursor (SUITE-6).
     if (op !== 'nav' && !isAllowed(this.authority, client.role, cap)) {
       client.send({
         t: 'denied',
@@ -369,6 +374,8 @@ export class Session {
       client.send({ t: 'error', reason: `unknown-doc:${msg && msg.docId}` });
       return false;
     }
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: an array `patch` passes here but
+    // gets `bad-patch` in chord-server-rs; align with the reference server or drop the byte-compatibility claim (SUITE-12).
     const patch = msg && msg.patch;
     if (!patch || typeof patch !== 'object') {
       client.send({ t: 'error', reason: 'bad-patch' });

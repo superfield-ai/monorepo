@@ -291,6 +291,9 @@ impl Inner {
             let _ = fs::remove_file(&newp);
             return Err(e);
         }
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: this failure comes after the journal committed, yet it
+        // returns the same Unavailable with no vault set that init_vault reads as "nothing committed". Let the caller tell a
+        // post-commit failure apart (e.g. check `self.vault_poisoned`, or return a distinct marker).
         if vault::install(&newp, &path).is_err() {
             // The journal is ahead of the file. The next start rolls forward
             // from the leftover. Until then no vault call is served.
@@ -328,6 +331,8 @@ impl Runtime {
             OUTCOME_ALLOWED,
             now,
         );
+        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: remove the KEK only when the journal commit itself failed;
+        // add `&& !g.vault_poisoned` (or the equivalent post-commit signal) so a failed install keeps the KEK the journal names.
         if r.is_err() && g.vault.is_none() {
             // Nothing was committed: leave no orphan KEK.
             g.seal = None;

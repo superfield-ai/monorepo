@@ -22,6 +22,8 @@ grep -q 'rustup target list --installed' "$dockerfile" || fail "the image build 
 grep -q 'sha256sum -c' "$dockerfile" || fail "the image does not check the wasm-bindgen-cli checksum"
 grep -q 'cargo install --locked' "$dockerfile" || fail "the image does not build wasm-bindgen-cli --locked"
 grep -q 'wasm-bindgen --version' "$dockerfile" || fail "the image build does not assert the CLI version"
+# SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: these cdp-runner checks change if Wham is
+# deleted; the whole selftest and the wasm toolchain in ci/Dockerfile go with Wham unless cdp-runner is kept.
 if grep -q '^wham/crates/cdp-runner/tests/cdp.rs::' ci/not-run-in-ci.tsv; then
   fail "ci/not-run-in-ci.tsv still lists cdp-runner browser tests"
 fi

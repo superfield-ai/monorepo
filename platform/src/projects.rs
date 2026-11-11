@@ -53,6 +53,9 @@ fn refuse(status: StatusCode, code: &str) -> Response {
 
 // ---- Edge API Handlers ----
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the body `tenant`, `tenant_id` and `owner` fields here and in
+// `ProjectAttachReq` and `ServiceEnableReq` exist only for the defeat build (`Hook::TrustBodyTenant`); gate them, and
+// the `tenant_override` path in `resolve_tenant`, behind the same `defeat-hooks` cargo feature.
 #[derive(Deserialize, Serialize)]
 struct ProjectCreateReq {
     name: Option<String>,
@@ -60,6 +63,8 @@ struct ProjectCreateReq {
     tenant_id: Option<String>,
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: gate `tenant`, `tenant_id` and `owner` behind the `defeat-hooks` cargo
+// feature (see the marker on ProjectCreateReq).
 #[derive(Deserialize, Serialize)]
 struct ProjectAttachReq {
     repository: Option<String>,
@@ -69,6 +74,7 @@ struct ProjectAttachReq {
     owner: Option<String>,
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: gate `tenant` and `tenant_id` behind the `defeat-hooks` cargo feature.
 #[derive(Deserialize, Serialize)]
 struct ServiceEnableReq {
     service: Option<String>,
@@ -137,6 +143,7 @@ pub async fn list(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "project.list", &payload, &trace).await
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the `/attach` alias spelling from this doc line.
 /// `POST /v1/projects/:id/repos` or `POST /v1/projects/:id/attach`: Attach a repository to project.
 pub async fn attach(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -176,6 +183,7 @@ pub async fn attach(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "project.attach", &payload, &trace).await
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the `:id/enable` alias spelling from this doc line.
 /// `POST /v1/projects/:id/enable` or `POST /v1/projects/:id/services/:service/enable`: Enable a service.
 pub async fn enable(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -216,6 +224,7 @@ pub async fn enable(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "project.enable", &payload, &trace).await
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the `:id/disable` alias spelling from this doc line.
 /// `POST /v1/projects/:id/disable` or `POST /v1/projects/:id/services/:service/disable`: Disable a service.
 pub async fn disable(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -295,6 +304,9 @@ fn resolve_tenant(
     tenant_override: Option<&str>,
 ) -> Result<String, Answer> {
     let actual_tenant = dave::tenant(c, agent)?;
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: gate this `tenant_override` path (the hook and the 404 branch)
+    // behind the `defeat-hooks` cargo feature, with the `tenant_override` payload keys the edge handlers send (create, attach,
+    // enable, disable) and the `input["tenant_override"]` reads in the worker ops.
     if let Some(t_over) = tenant_override {
         if defeat::on(Hook::TrustBodyTenant) {
             return Ok(t_over.to_string());
@@ -363,6 +375,8 @@ async fn create_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
         ))
     })
     .await
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: `project.create` commits above, then this audit is written
+    // with its error discarded; write it in the create transaction, or refuse when it cannot be written.
     .map(|(res, audit, action, agent, project_id, detail)| {
         if let Some(log) = audit {
             let entry = AuditEntry {
@@ -568,6 +582,8 @@ async fn attach_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
         ))
     })
     .await
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: `project.attach_repo` audit is best effort; write it in the
+    // attach transaction, or refuse.
     .map(|(res, audit, action, agent, project_id, detail)| {
         if let Some(log) = audit {
             let entry = AuditEntry {
@@ -651,6 +667,8 @@ async fn set_service_op(
         })), audit, action_name, agent.to_string(), project_id.to_string(), detail))
     })
     .await
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: service enable/disable audit is best effort; write it in the
+    // same transaction as the service change, or refuse.
     .map(|(res, audit, action, agent, project_id, detail)| {
         if let Some(log) = audit {
             let entry = AuditEntry {
