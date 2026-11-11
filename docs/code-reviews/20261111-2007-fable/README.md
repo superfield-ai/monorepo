@@ -154,7 +154,21 @@ Every remediation is filed in the forgectl plan (11 November 2026), in rank orde
 | 610  | `studio-token-gate-origin-and-baseline`                    | SUITE-1, SUITE-2, SUITE-3, SUITE-15         |
 | 700  | `sharp-land-gate-policy-from-trunk-and-no-build-scripts`   | SUITE-9, SUITE-10                           |
 
-Dependencies: the bearer feature waits on the path feature. The Studio and Sharp features wait on the orphan decision.
+### Dependency edges
+
+Corrected on 11 November 2026 after the owner asked whether the graph was right. The first filing had three edges. It also left every feature in one group with `parallel_safe` false, so the selector could run only one feature at a time.
+
+- `melt-http-bearer-auth-checks-revocation` waits on `melt-http-one-path-normalization`.
+- `platform-onboarding-rate-limit-and-purge` waits on `melt-http-one-path-normalization`. A limiter keyed by path needs the one path reader first.
+- `platform-edge-hygiene-and-dead-surface` waits on `platform-remove-caller-as-executor-routes`. The route deletion decides which aliases are dead.
+- `melt-protocol-dead-surface-removal` waits on `melt-queue-tenant-scope-scout`. The scout decides whether the queue scope fields stay.
+- `flowd-v2-gate-carries-session-and-drops-dead-transports` waits on `forgectl-gate-authority-not-caller-chosen`. The owner's gate decision comes first.
+- `studio-token-gate-origin-and-baseline`, `sharp-land-gate-policy-from-trunk-and-no-build-scripts`, `chord-rs-schema-gate-frame-limits-and-one-contract` and `github-close-stale-issues-and-plan-issue` wait on `orphan-code-keep-or-delete-decisions`.
+- `docs-reconcile-canonical-documents-with-code` waits on `orphan-code-keep-or-delete-decisions` and `plan-refile-untracked-strategy-items`.
+
+The group has six subgroups, one per product area. The selector never runs two features of the primary's subgroup together. 27 features are `parallel_safe`. Eight stay serial because they delete surface or edit many documents. Features that share a file have no edge: the selector's touchpoint check keeps them apart.
+
+Limits of this graph: the edges come from reading the specs, not from building the changes. No edge was derived from the code graph.
 
 ## Method and limits
 
