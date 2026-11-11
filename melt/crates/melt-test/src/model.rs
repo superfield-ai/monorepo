@@ -106,6 +106,29 @@ pub struct BatchState {
     pub custom_ids: Vec<String>,
     pub polls_left: u32,
     pub canceled: bool,
+    /// Seconds since the Unix epoch at submit, served as `created_at` in the batch list.
+    pub created_at: u64,
+}
+
+/// An RFC 3339 UTC time for `secs` seconds since the Unix epoch.
+fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000000Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 /// Everything the double knows. Tests change it through [`ModelDouble::with`].
@@ -249,9 +272,36 @@ fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
                     custom_ids: ids,
                     polls_left: st.polls_before_end,
                     canceled: false,
+                    created_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
                 },
             );
             Reply::json(200, batch_object(&id, "in_progress"))
+        }
+        // The list, newest first, one page. `ended` follows the same poll countdown as a single batch, but a list
+        // never advances it, so a batch that is still running stays running until it is polled.
+        ("GET", ["v1", "messages", "batches"]) => {
+            let mut rows: Vec<(&String, &BatchState)> = st.batches.iter().collect();
+            rows.sort_by(|a, b| b.0.cmp(a.0));
+            let data: Vec<Value> = rows
+                .into_iter()
+                .map(|(id, b)| {
+                    let status = if b.canceled || b.polls_left == 0 {
+                        "ended"
+                    } else {
+                        "in_progress"
+                    };
+                    let mut o = batch_object(id, status);
+                    o["created_at"] = json!(rfc3339(b.created_at));
+                    o
+                })
+                .collect();
+            let last = data.last().map(|v| v["id"].clone());
+            Reply::json(
+                200,
+                json!({"data": data, "has_more": false, "first_id": null, "last_id": last}),
+            )
         }
         ("GET", ["v1", "messages", "batches", id]) => match st.batches.get_mut(*id) {
             None => Reply::json(404, json!({"type": "error"})),

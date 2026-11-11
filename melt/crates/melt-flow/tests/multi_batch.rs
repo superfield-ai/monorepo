@@ -16,7 +16,10 @@ use forge_flow::{PortCall, PortReply, PromptPort};
 use forge_flow_model::reduce::AttemptKey;
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
-use melt_flow::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder, StepRequest};
+use melt_flow::prompt_port::{
+    attempt_tag, HeldBatches, InferencePromptPort, IntentStore, MemoryIntents, RequestBuilder,
+    StepRequest,
+};
 use melt_inference::{
     ApiKey, BatchRecord, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider,
     RetryPolicy, StaticKey,
@@ -117,6 +120,22 @@ fn builder() -> Box<RequestBuilder> {
         Ok(StepRequest::Items(items_of(prompt)))
     })
 }
+
+fn key_of(step_id: &str) -> AttemptKey {
+    AttemptKey {
+        exec_id: "exec-1".to_string(),
+        step_id: step_id.to_string(),
+        attempt: 1,
+    }
+}
+
+/// The provider custom id of host id `id` in step `i1`: the attempt tag, an underscore, the id.
+fn w(id: &str) -> String {
+    format!("{}_{id}", attempt_tag(&key_of("i1")))
+}
+
+/// The text the port stores for the intent marker of a step, as the port builds it.
+const INTENT_I1: &str = "exec-1/i1/1";
 
 fn ask(port: &mut dyn PromptPort, step_id: &str, prompt: &str, handle: Option<&str>) -> PortReply {
     let k = AttemptKey {
@@ -242,7 +261,11 @@ impl PromptPort for Broken<'_> {
         if let Some(logged) = call.handle {
             return self.replay(logged);
         }
-        let items = items_of(call.prompt);
+        let tag = attempt_tag(call.key);
+        let items: Vec<_> = items_of(call.prompt)
+            .into_iter()
+            .map(|(id, r)| (format!("{tag}_{id}"), r))
+            .collect();
         match self.defect {
             Defect::PerItem => self.submit(items.into_iter().map(|i| vec![i]).collect()),
             _ => self.submit(vec![items]),
@@ -280,11 +303,11 @@ fn check_single_submit(rig: &Rig, port: &mut dyn PromptPort) -> Result<(), Strin
         .iter()
         .map(|r| r["custom_id"].as_str().unwrap())
         .collect();
-    if ids != ["doc-a", "doc_b", "doc-c"] {
+    if ids != [w("doc-a"), w("doc_b"), w("doc-c")] {
         return Err(format!("the body holds {ids:?}"));
     }
     let keys: Vec<String> = record(&handle).reserved_micros.keys().cloned().collect();
-    if keys != ["doc-a", "doc-c", "doc_b"] {
+    if keys != [w("doc-a"), w("doc-c"), w("doc_b")] {
         return Err(format!("reserved keys {keys:?}"));
     }
     Ok(())
@@ -300,7 +323,7 @@ fn check_per_item(reply: PortReply) -> Result<(), String> {
         return Err(format!("{} entries in {text}", map.len()));
     }
     let want = json!({
-        "a-ok": {"status": "succeeded", "text": "answer a-ok"},
+        "a-ok": {"status": "succeeded", "text": format!("answer {}", w("a-ok"))},
         "b-refused": {"status": "refused", "text": "I cannot help with that."},
         "c-err": {"status": "errored", "error_type": "overloaded_error"},
         "d-missing": {"status": "missing"},
@@ -337,23 +360,23 @@ fn check_spend(reply: PortReply) -> Result<(), String> {
 /// Results in reverse order, one refusal, one errored item. The fourth, missing item comes from the handle.
 fn stage_outcomes(rig: &Rig, errored_usage: bool) {
     rig.double.with(|s| {
-        s.results_order = vec!["c-err".into(), "b-refused".into(), "a-ok".into()];
+        s.results_order = vec![w("c-err"), w("b-refused"), w("a-ok")];
         s.item_results.insert(
-            "b-refused".into(),
+            w("b-refused"),
             json!({"type": "succeeded", "message": message("I cannot help with that.", "refusal", 7, 3)}),
         );
         let mut errored = json!({"type": "errored", "error": {"type": "overloaded_error"}});
         if errored_usage {
             errored["usage"] = json!({"input_tokens": 100, "output_tokens": 0});
         }
-        s.item_results.insert("c-err".into(), errored);
+        s.item_results.insert(w("c-err"), errored);
     });
 }
 
 /// The handle of a three-item batch with a fourth reserved key the results never name, so that item is `missing`.
 fn with_missing_key(handle: &str) -> String {
     let mut rec = record(handle);
-    rec.reserved_micros.insert("d-missing".into(), 1_000);
+    rec.reserved_micros.insert(w("d-missing"), 1_000);
     serde_json::to_string(&rec).unwrap()
 }
 
@@ -489,7 +512,7 @@ fn items_bad_ids_fail_before_submit() {
     let (client, _) = rig.client();
     let (build, held) = (builder(), HeldBatches::default());
     let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
-    let long = "x".repeat(65);
+    let long = "x".repeat(48);
     let cases: [(&str, &str); 4] = [
         ("repeat", "a,b,a"),
         ("bad character", "a,b c"),
@@ -503,8 +526,8 @@ fn items_bad_ids_fail_before_submit() {
         }
         assert_eq!(rig.double.count(), 0, "{name}: no provider request");
     }
-    // The longest allowed id and every allowed character still submit.
-    let ok = "A".repeat(64);
+    // The longest allowed id (64 less the tag and the underscore) and every allowed character still submit.
+    let ok = "A".repeat(47);
     pending(ask(&mut port, "i1", &format!("{ok},a-b_9"), None)).expect("good ids submit");
     rig.stop();
 }
@@ -518,7 +541,8 @@ fn one_item_batch_reply_unchanged() {
     let handle = pending(ask(&mut port, "b1", "hello", None)).unwrap();
     let (text, usd, tokens) = finished(ask(&mut port, "b1", "hello", Some(&handle))).unwrap();
     assert_eq!(
-        text, "answer b1-1",
+        text,
+        format!("answer {}_one", attempt_tag(&key_of("b1"))),
         "the plain completion text, not the Items JSON"
     );
     assert_eq!(tokens, 15);
@@ -527,25 +551,136 @@ fn one_item_batch_reply_unchanged() {
     rig.stop();
 }
 
-/// The known gap (`docs/design/flow.md`): a crash between the submit and the `StepPending` append leaves a reissue
-/// with no handle, and the port cannot find the batch by its key, so it submits the whole batch again. This test pins
-/// that behaviour so a change to it is deliberate.
+/// A crash between the submit and the `StepPending` append leaves a reissue with no handle. The port recorded an
+/// intent before it sent, lists the batches created since, finds the one whose custom ids carry the attempt tag, and
+/// adopts it without a second submit.
 #[test]
-fn items_crash_before_pending_append_submits_again() {
+fn items_crash_before_pending_append_adopts_by_attempt_key() {
     let rig = Rig::new();
+    let intents = MemoryIntents::default();
     let (client_a, _) = rig.client();
     let (build, held_a) = (builder(), HeldBatches::default());
-    let mut port_a = InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a);
+    let mut port_a =
+        InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a).with_intents(&intents);
     let _lost = pending(ask(&mut port_a, "i1", "a,b,c", None)).unwrap();
-    // The process dies before the handle is logged: the reissue carries no handle.
-    let (client_b, _) = rig.client();
+    assert!(intents.recorded(INTENT_I1).unwrap().is_some());
+    // The process dies before the handle is logged: the reissue carries no handle, on a fresh client and host.
+    let (client_b, spans_b) = rig.client();
     let held_b = HeldBatches::default();
-    let mut port_b = InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b);
-    pending(ask(&mut port_b, "i1", "a,b,c", None)).unwrap();
+    let mut port_b =
+        InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b).with_intents(&intents);
+    let (text, usd, _) =
+        finished(ask(&mut port_b, "i1", "a,b,c", None)).expect("adopted and ended");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["a", "b", "c"], "the host sees its own ids");
+    assert!((usd - 3.0 * micros(10, 5) as f64 / 1e6).abs() < 1e-12);
+    assert_eq!(
+        rig.posts(),
+        1,
+        "the unlogged batch is adopted, not submitted again"
+    );
+    let adopts = spans_b
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.name == "melt.inference.batch.adopt")
+        .count();
+    assert_eq!(adopts, 1);
+
+    // Defeat run: a port without the adoption lookup submits a second batch.
+    let (client_c, _) = rig.client();
+    let held_c = HeldBatches::default();
+    let mut port_c = InferencePromptPort::new(&client_c, &*build, &rig.port_rt, &held_c)
+        .with_intents(&intents)
+        .without_adopt_for_test();
+    let _ = pending(ask(&mut port_c, "i1", "a,b,c", None)).unwrap();
     assert_eq!(
         rig.posts(),
         2,
-        "the unlogged batch is submitted again: the documented gap"
+        "without the lookup the double counts two submissions"
+    );
+    rig.stop();
+}
+
+/// A running candidate cannot be told apart, so the step waits. Once it ends the wake adopts it.
+#[test]
+fn items_lookup_waits_for_a_running_candidate_then_adopts() {
+    let rig = Rig::new();
+    rig.double.with(|s| s.polls_before_end = 5);
+    let intents = MemoryIntents::default();
+    let (client_a, _) = rig.client();
+    let (build, held_a) = (builder(), HeldBatches::default());
+    let mut port_a =
+        InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a).with_intents(&intents);
+    let _lost = pending(ask(&mut port_a, "i1", "a,b", None)).unwrap();
+
+    let (client_b, _) = rig.client();
+    let held_b = HeldBatches::default();
+    let mut port_b =
+        InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b).with_intents(&intents);
+    let waiting = pending(ask(&mut port_b, "i1", "a,b", None)).expect("a running candidate waits");
+    assert!(waiting.contains("looking_for"), "{waiting}");
+    let again = pending(ask(&mut port_b, "i1", "a,b", Some(&waiting))).unwrap();
+    assert_eq!(waiting, again);
+    assert_eq!(rig.posts(), 1, "waiting submits nothing");
+
+    rig.double
+        .with(|s| s.batches.values_mut().for_each(|b| b.polls_left = 0));
+    let reply = ask(&mut port_b, "i1", "a,b", Some(&waiting));
+    finished(reply).expect("the ended candidate is adopted");
+    assert_eq!(rig.posts(), 1);
+    rig.stop();
+}
+
+/// Only a batch that carries the attempt tag is adopted. A foreign ended batch in the window is not, so the port
+/// submits its own.
+#[test]
+fn items_lookup_submits_when_no_candidate_carries_the_key() {
+    let rig = Rig::new();
+    let intents = MemoryIntents::default();
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    // A marker exists (a submit began), and the only batch since is another step's.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    intents.record(INTENT_I1, now).unwrap();
+    let foreign = format!("{}_a", attempt_tag(&key_of("other")));
+    rig.port_rt
+        .block_on(client.submit_batch(vec![(foreign, InferenceRequest::new("model-a", "a", 64))]))
+        .unwrap();
+    let mut port =
+        InferencePromptPort::new(&client, &*build, &rig.port_rt, &held).with_intents(&intents);
+    pending(ask(&mut port, "i1", "a,b", None)).unwrap();
+    assert_eq!(
+        rig.posts(),
+        2,
+        "the foreign batch is not adopted: one foreign, one own"
+    );
+    rig.stop();
+}
+
+/// No marker means no submit ever began: the port submits and records the marker first.
+#[test]
+fn items_first_issue_records_an_intent_and_submits() {
+    let rig = Rig::new();
+    let intents = MemoryIntents::default();
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port =
+        InferencePromptPort::new(&client, &*build, &rig.port_rt, &held).with_intents(&intents);
+    assert!(intents.recorded(INTENT_I1).unwrap().is_none());
+    pending(ask(&mut port, "i1", "a,b", None)).unwrap();
+    assert!(intents.recorded(INTENT_I1).unwrap().is_some());
+    assert_eq!(rig.posts(), 1);
+    assert!(
+        rig.double
+            .requests()
+            .iter()
+            .all(|r| !(r.method == "GET" && r.path == BATCHES)),
+        "a first issue lists nothing"
     );
     rig.stop();
 }

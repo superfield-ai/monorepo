@@ -87,6 +87,46 @@ impl BatchStatus {
     }
 }
 
+/// A batch in the provider's list, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedBatch {
+    pub status: BatchStatus,
+    /// Seconds since the Unix epoch, from the provider's `created_at`.
+    pub created_at: u64,
+}
+
+/// One page of the provider's batch list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPage {
+    pub batches: Vec<ListedBatch>,
+    pub has_more: bool,
+    /// The cursor for the next page, the id of the last batch of this one.
+    pub last_id: Option<String>,
+}
+
+/// Seconds since the Unix epoch of an RFC 3339 UTC time such as `2024-09-24T00:00:00.123456Z`. `None` when the text
+/// is not that shape.
+pub fn parse_rfc3339_secs(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |a: usize, z: usize| text.get(a..z)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec).ok()
+}
+
 /// One batch item's outcome. Every variant carries the usage the provider reported for it, zero when none.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemOutcome {
@@ -170,6 +210,51 @@ pub trait Provider: Send + Sync + 'static {
             path: self.batch_root().to_string(),
             headers: self.batch_headers(),
             body,
+        })
+    }
+
+    /// The list request, newest batch first. `after` is the cursor of a previous page.
+    fn batch_list_path(&self, after: Option<&str>) -> String {
+        match after {
+            None => format!("{}?limit=100", self.batch_root()),
+            Some(id) => format!("{}?limit=100&after_id={id}", self.batch_root()),
+        }
+    }
+
+    /// One page of `{"data":[{"id","processing_status","created_at"}, ..],"has_more":..,"last_id":..}`.
+    fn decode_batch_list(&self, body: &[u8]) -> Result<BatchPage, InferenceError> {
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+            processing_status: String,
+            created_at: String,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            data: Vec<Row>,
+            #[serde(default)]
+            has_more: bool,
+            #[serde(default)]
+            last_id: Option<String>,
+        }
+        let w: Wire = serde_json::from_slice(body).map_err(|e| malformed(&e))?;
+        let mut batches = Vec::with_capacity(w.data.len());
+        for r in w.data {
+            let created_at = parse_rfc3339_secs(&r.created_at).ok_or_else(|| {
+                InferenceError::MalformedResponse(format!("created_at {:?}", r.created_at))
+            })?;
+            batches.push(ListedBatch {
+                status: BatchStatus {
+                    id: r.id,
+                    processing_status: r.processing_status,
+                },
+                created_at,
+            });
+        }
+        Ok(BatchPage {
+            batches,
+            has_more: w.has_more,
+            last_id: w.last_id,
         })
     }
 
@@ -341,4 +426,19 @@ fn citation_from(c: &Value) -> Result<Citation, InferenceError> {
             .to_string(),
         location,
     })
+}
+
+#[cfg(test)]
+mod rfc3339_tests {
+    use super::parse_rfc3339_secs;
+
+    #[test]
+    fn parses_utc_times() {
+        assert_eq!(parse_rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_secs("2024-09-24T12:30:45.123456Z"),
+            Some(1_727_181_045)
+        );
+        assert_eq!(parse_rfc3339_secs("not a time"), None);
+    }
 }

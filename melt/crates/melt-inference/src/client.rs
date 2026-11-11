@@ -23,7 +23,9 @@ use crate::citations::Citation;
 use crate::credential::{ApiKey, CredentialSource};
 use crate::error::InferenceError;
 use crate::grounding::{check_quotes, GroundingReport};
-use crate::provider::{malformed, Auth, BatchStatus, ItemOutcome, Provider, WireRequest};
+use crate::provider::{
+    malformed, Auth, BatchStatus, ItemOutcome, ListedBatch, Provider, WireRequest,
+};
 use crate::request::{InferenceRequest, RequestMode, RequestSpec};
 use crate::span::{self, LogSink, OpenSpan, SpanSink};
 use crate::stop::StopReason;
@@ -778,6 +780,93 @@ impl InferenceClient {
             settled_micros: settled_total,
             released_micros: released,
         })
+    }
+
+    /// The provider's batches created at or after `since` (seconds since the Unix epoch), newest first. Pages through
+    /// the list until a batch older than `since`.
+    pub async fn list_batches_since(&self, since: u64) -> Result<Vec<ListedBatch>, InferenceError> {
+        let open = self.open("melt.inference.batch.list", "batch.list");
+        let result = self.list_inner(since, &open).await;
+        self.emit(open, result.as_ref().err());
+        result
+    }
+
+    async fn list_inner(
+        &self,
+        since: u64,
+        open: &OpenSpan,
+    ) -> Result<Vec<ListedBatch>, InferenceError> {
+        let ctx = Self::ctx(open);
+        let mut found = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let wire = WireRequest {
+                path: self.provider.batch_list_path(after.as_deref()),
+                headers: self.provider.batch_headers(),
+                body: Vec::new(),
+            };
+            let key = self.credentials.load()?;
+            let sent = self.send(Method::GET, &wire, &key, &ctx).await?;
+            let page = self.provider.decode_batch_list(&sent.body)?;
+            let mut reached_older = false;
+            for b in page.batches {
+                if b.created_at >= since {
+                    found.push(b);
+                } else {
+                    reached_older = true;
+                }
+            }
+            match (page.has_more && !reached_older, page.last_id) {
+                (true, Some(id)) => after = Some(id),
+                _ => return Ok(found),
+            }
+        }
+    }
+
+    /// The custom ids in an ended batch's results file. Reads only: nothing is settled and no reservation is made.
+    pub async fn batch_item_ids(&self, batch_id: &str) -> Result<Vec<String>, InferenceError> {
+        let open = self.open("melt.inference.batch.ids", "batch.ids");
+        let ctx = Self::ctx(&open);
+        let wire = self.batch_wire(format!("{}/{batch_id}/results", self.provider.batch_root()));
+        let result = match self.credentials.load() {
+            Ok(key) => match self.send(Method::GET, &wire, &key, &ctx).await {
+                Ok(sent) => self
+                    .provider
+                    .decode_batch_results(&BTreeMap::new(), &sent.body)
+                    .map(|lines| lines.into_iter().map(|(id, _)| id).collect()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e.into()),
+        };
+        self.emit(open, result.as_ref().err());
+        result
+    }
+
+    /// Adopt a batch found at the provider, not one this process submitted: reserve what `items` would have
+    /// reserved at submit and keep the requests so results decode against what was asked.
+    pub fn adopt_found_batch(
+        &self,
+        batch_id: &str,
+        items: Vec<(String, InferenceRequest)>,
+    ) -> Result<BatchHandle, InferenceError> {
+        let reserved: BTreeMap<String, u64> = items
+            .iter()
+            .map(|(id, req)| (id.clone(), self.estimate(req)))
+            .collect();
+        let record = BatchRecord {
+            batch_id: batch_id.to_string(),
+            reserved_micros: reserved,
+            submitted_at: now_secs(),
+            models: items
+                .iter()
+                .map(|(_, r)| r.model.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        };
+        let mut handle = self.adopt_batch(record)?;
+        handle.requests = items.into_iter().collect();
+        Ok(handle)
     }
 
     /// Re-register a batch's reservation from a stored record, as after a restart. Refused with `CapRefused` when
