@@ -47,9 +47,21 @@ pub enum BuildOutputCommands {
     },
 }
 
-// SCOUT(forgectl-build-output-release-path-safety) ADD: `fn build_root() -> Option<PathBuf>` returning $HOME/tmp/monorepo-ci-user
-// (the one build root AGENTS.md names), used by the register, release and release_feature callers below; when
-// HOME is unset they refuse (register) or skip with a message (release, release_feature), never fall back.
+/// The one build root AGENTS.md names: `$HOME/tmp/monorepo-ci-user`. Every
+/// registered dir must canonicalise strictly under it. `None` when `HOME` is
+/// unset: callers refuse or skip, never fall back to another root.
+pub(crate) fn build_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join("tmp").join("monorepo-ci-user"))
+}
+
+fn build_root_or_refuse() -> Result<PathBuf, CommandOutcome> {
+    build_root().ok_or_else(|| {
+        eprintln!("HOME is not set, so there is no build root ($HOME/tmp/monorepo-ci-user)");
+        CommandOutcome::refused()
+    })
+}
+
 /// The default ledger: `<worktrees root>/<repo>/build-outputs.jsonl`.
 pub(crate) fn default_ledger() -> Option<PathBuf> {
     let root = forge_core::build_cleanup::default_worktrees_root()?;
@@ -91,10 +103,13 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
     let Some(ledger) = default_ledger() else {
         return;
     };
-    // SCOUT(forgectl-build-output-release-path-safety) EDIT: pass the build root ($HOME/tmp/monorepo-ci-user) to
-    // release, matching the new register signature.
+    let Some(root) = build_root() else {
+        eprintln!("  build output release skipped: HOME is not set, so there is no build root");
+        return;
+    };
     match build_output::release(
         &ledger,
+        &root,
         Some(feature),
         &[],
         &|id| state_of(db, id),
@@ -137,10 +152,13 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                 eprintln!("feature {feature} is not in the plan");
                 return CommandOutcome::refused();
             }
-            // SCOUT(forgectl-build-output-release-path-safety) EDIT: pass the build root ($HOME/tmp/monorepo-ci-user) to
-            // register so it can refuse a dir that does not canonicalise under it.
+            let root = match build_root_or_refuse() {
+                Ok(r) => r,
+                Err(o) => return o,
+            };
             match build_output::register(
                 &ledger,
+                &root,
                 OwnerRecord {
                     feature: feature.clone(),
                     dir: dir.clone(),
@@ -178,10 +196,13 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                     check.extend(rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()));
                 }
             }
-            // SCOUT(forgectl-build-output-release-path-safety) EDIT: pass the build root ($HOME/tmp/monorepo-ci-user) to
-            // release, matching the new register signature.
+            let root = match build_root_or_refuse() {
+                Ok(r) => r,
+                Err(o) => return o,
+            };
             match build_output::release(
                 &ledger,
+                &root,
                 feature.as_deref(),
                 &check,
                 &|id| state_of(db, id),

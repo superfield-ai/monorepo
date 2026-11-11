@@ -721,12 +721,10 @@ pub(super) fn execute(
                 } else {
                     format!(" deps=[{}]", feature.dependencies.join(","))
                 };
-                // SCOUT(forgectl-build-output-release-path-safety) EDIT: `&s[..8]` panics list-features on a sha shorter
-                // than 8 bytes from a hand-edited sidecar (CTL-N-11); print `s.get(..8).unwrap_or(s)`.
                 let branch = feature
                     .branch_sha
                     .as_ref()
-                    .map_or(String::new(), |s| format!(" branch={}", &s[..8]));
+                    .map_or(String::new(), |s| format!(" branch={}", short_sha(s)));
                 let ci = if feature.ci_checks_green {
                     " CI✓"
                 } else {
@@ -844,13 +842,11 @@ pub(super) fn execute(
                     if !f.test_surfaces.is_empty() {
                         println!("  Test surfaces: {}", f.test_surfaces.join(", "));
                     }
-                    // SCOUT(forgectl-build-output-release-path-safety) EDIT: `&sha[..8]` below panics show-feature on a
-                    // short sha (CTL-N-11); print `sha.get(..8).unwrap_or(sha)`.
                     match f.branch_sha {
                         Some(ref sha) => println!(
                             "  Branch: {} (sha={}, draft={}, mergeable={})",
                             f.branch_name,
-                            &sha[..8],
+                            short_sha(sha),
                             f.draft,
                             f.mergeable
                         ),
@@ -1189,4 +1185,11 @@ pub(crate) fn external_dependency_line(db: &Database, feature_id: &str) -> Optio
     let f = db.features.get(feature_id)?;
     let open = forge_core::unresolved_external_dependencies(f);
     (!open.is_empty()).then(|| format!("external-dependency-unresolved: {}", open.join(", ")))
+}
+
+/// The first eight bytes of a sha, or the whole string when it is shorter or
+/// the cut is not on a char boundary. A hand-edited sidecar can hold any
+/// string, so slicing `[..8]` would panic (CTL-N-11).
+pub(crate) fn short_sha(sha: &str) -> &str {
+    sha.get(..8).unwrap_or(sha)
 }
