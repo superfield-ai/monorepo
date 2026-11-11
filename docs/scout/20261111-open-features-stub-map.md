@@ -76,7 +76,8 @@ Proven by script, over the whole diff:
 
 - Every added line is a comment line or a blank line. No original line was changed or deleted.
 - Every Rust marker is a real line comment. A lexer walked all changed Rust files and found none inside a string, a raw string or a block comment.
-- `cargo fmt --all --check` passes, `cargo check --workspace --all-targets` passes, and the fast gate passes.
+- `cargo fmt --all --check` passes, `cargo check --workspace --all-targets` passes, and the `fast`, `blueprint` and `docs` gates pass in the CI image. `docs` executes the Melt and web-reference tests.
+- Not run: the `ci`, `ctl` and `platform` modes. Each stops at the step `container engine`, because it needs forgectl's docker proxy, and `docs/engineering-strategy.md` section 4 says `ci` cannot pass by hand. The tests those modes run were not executed. A comment cannot change a test result unless the test pins a line number or a file hash. One did, in `melt/README.md`, and the fast gate caught it. Others may exist in `ctl`, `platform` and `ccsd` tests.
 - Defeat run: a copy of the diff with one changed code character fails the comment-only check.
 
 The two check scripts were session tools and are not in the repository. The comment-only rule is simple to re-run: `git diff -U0 <scout parent> <scout commit>` must show only added comment lines.
