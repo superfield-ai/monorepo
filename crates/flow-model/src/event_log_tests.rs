@@ -346,7 +346,12 @@ fn step_replies_return_the_whole_reply_while_the_persisted_response_stays_capped
         .iter()
         .find(|e| e.step_id == "a")
         .expect("step a is recorded");
-    assert_eq!(kept.response.chars().count(), CAP, "the persisted cap stays");
+    assert_eq!(
+        kept.response,
+        crate::reduce::truncate_chars(&long, CAP),
+        "the persisted cap stays"
+    );
+    assert!(kept.response.chars().count() < long.chars().count());
     assert_ne!(kept.response, long);
     // Defeat run: reading the persisted response in place of the log reply loses the tail.
     assert!(replies[0].reply.chars().count() > kept.response.chars().count());
