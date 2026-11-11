@@ -182,6 +182,8 @@ enum Defect {
     FirstItem,
     /// Spend sums only the items that succeeded.
     SucceededOnlySpend,
+    /// Entries carry no usage and no cost.
+    NoPerItemUsage,
 }
 
 struct Broken<'a> {
@@ -316,8 +318,18 @@ fn check_single_submit(rig: &Rig, port: &mut dyn PromptPort) -> Result<(), Strin
 /// The reply of a four-outcome batch keeps each item apart.
 fn check_per_item(reply: PortReply) -> Result<(), String> {
     let (text, _, _) = finished(reply)?;
-    let v: Value =
+    let mut v: Value =
         serde_json::from_str(&text).map_err(|e| format!("reply is not JSON: {e}: {text}"))?;
+    // Usage and cost have their own check (`check_item_usage`).
+    for entry in v
+        .as_object_mut()
+        .ok_or("reply is not an object")?
+        .values_mut()
+    {
+        let e = entry.as_object_mut().ok_or("entry is not an object")?;
+        e.remove("usage");
+        e.remove("cost_micros");
+    }
     let map = v.as_object().ok_or("reply is not an object")?;
     if map.len() != 4 {
         return Err(format!("{} entries in {text}", map.len()));
@@ -353,6 +365,37 @@ fn check_spend(reply: PortReply) -> Result<(), String> {
     // The errored item's usage is not exposed by melt-inference, so its tokens are not summed (decisions.md).
     if tokens != 15 + 10 {
         return Err(format!("tokens {tokens} want 25"));
+    }
+    Ok(())
+}
+
+/// Each entry carries its own usage and settled cost, and the costs sum to Spend.
+fn check_item_usage(reply: PortReply) -> Result<(), String> {
+    let (text, usd) = match reply {
+        PortReply::Finished { reply, spend, .. } => (reply, spend.usd),
+        other => return Err(format!("expected Finished, got {other:?}")),
+    };
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("reply is not JSON: {e}: {text}"))?;
+    let usage = |input: u64, output: u64| json!({"input": input, "output": output, "cache_read": 0, "cache_write": 0});
+    if v["a-ok"]["usage"] != usage(10, 5) || v["a-ok"]["cost_micros"] != micros(10, 5) {
+        return Err(format!("succeeded entry: {}", v["a-ok"]));
+    }
+    if v["b-refused"]["usage"] != usage(7, 3) || v["b-refused"]["cost_micros"] != micros(7, 3) {
+        return Err(format!("refused entry: {}", v["b-refused"]));
+    }
+    // An errored item has a settled cost and no exposed usage (decisions.md).
+    if v["c-err"]["cost_micros"] != micros(100, 0) || v["c-err"].get("usage").is_some() {
+        return Err(format!("errored entry: {}", v["c-err"]));
+    }
+    let sum: u64 = v
+        .as_object()
+        .ok_or("reply is not an object")?
+        .values()
+        .map(|e| e["cost_micros"].as_u64().unwrap_or(0))
+        .sum();
+    if (usd - sum as f64 / 1e6).abs() > 1e-12 {
+        return Err(format!("spend {usd} is not the entry sum {sum}"));
     }
     Ok(())
 }
@@ -504,6 +547,14 @@ fn items_spend_sums_every_item() {
     // Defeat run: summing only succeeded items gives a smaller value.
     check_spend(replay_outcomes(Some(Defect::SucceededOnlySpend), true))
         .expect_err("succeeded-only spend is detected");
+}
+
+#[test]
+fn items_carry_per_item_usage_and_cost() {
+    check_item_usage(replay_outcomes(None, true)).expect("each entry has usage and cost");
+    // Defeat run: entries with no usage and no cost.
+    check_item_usage(replay_outcomes(Some(Defect::NoPerItemUsage), true))
+        .expect_err("entries without usage are detected");
 }
 
 #[test]
