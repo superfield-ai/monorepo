@@ -91,8 +91,6 @@ worktrees at the same
 `Cargo.lock` share every dependency and every workspace library whose inputs
 are equal, while a hit still needs equal content, flags and compiler.
 
-<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: this paragraph's rule ("A host build never reads that store") must also cover the hand-run recipe in the root AGENTS.md: it mounts the host store read-only as FORGE_RUSTC_CACHE_READ_ONLY_DIR and gives the container its own writable store; say so here. -->
-
 CI runs read this host store and never write it (`ci-uses-host-compile-store`).
 `ci.rustc_cache` bind mounts it read-only at `/var/cache/forge-rustc-host` and
 names it in `FORGE_RUSTC_CACHE_READ_ONLY_DIR`. The wrapper looks there after
@@ -103,6 +101,22 @@ entry a CI job compiles goes to its own store, the flowd-managed `rustc-store`
 cache mount at `/var/cache/forge-rustc`, which flowd hands to the workspace
 owner so the unprivileged job uid can write it. A host build never reads that
 store, so code a CI job runs cannot plant an entry a host build would reuse.
+
+The hand-run CI command in the monorepo's root `AGENTS.md` follows the same
+rule (`loop-compile-store-read-only-for-hand-runs`). It bind mounts the host
+store read-only at its own path, names it in
+`FORGE_RUSTC_CACHE_READ_ONLY_DIR`, and points `FORGE_RUSTC_CACHE_DIR` at a
+store inside the run's build dir, which the run removes when it ends. A write
+to the host store from inside the container fails with "Read-only file
+system". Mounted read-write, as the command did before, branch code could
+replace an entry's files and a later host build would restore them.
+
+An entry's output names are data whoever wrote the store chose, and each is
+joined to the out-dir on restore. `Store::lookup` treats an entry as absent
+unless every name is one plain file name (no `/`, not `.` or `..`), so the
+crate compiles and `insert` replaces the entry in the own store. `restore`
+refuses such a name too, with `InvalidData`, before it joins anything. A
+read-only store's entry is never removed.
 
 The host store is left out, with the reason in the run's `rustc_cache`
 record, in three cases: the container is privileged (`nested_containers` or
@@ -319,7 +333,16 @@ store, three target dirs at different paths):
 | path (`FORGE_RUSTC_CACHE_OUT_DIR=path`) | 8 hits, 3 misses: serde_core, serde, thiserror | not run |
 | content (default) | 11 hits, 0 misses | 11 hits, 0 misses |
 
-<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: add a section "## Known limits" here: the key (key.rs, the dep-info inputs and env loop) misses files and env a proc macro reads, which stable rustc's dep-info does not list, so a changed schema or template could be a stale hit; also an unreadable -L native dir hashes as empty. -->
+## Known limits
+
+- A key covers the files and environment rustc's dep-info lists
+  (`key.rs`, the `input` and `env` fields). A proc macro that reads a file or
+  an environment variable on its own (a schema, a template, a migration
+  directory) is not listed there on stable rustc, so a change to that file
+  alone keys the same and is a stale hit. Touch a listed source, or set
+  `RUSTC_WRAPPER=` for that build, after changing such a file.
+- An unreadable `-L native=` directory hashes as empty rather than refusing
+  the compile.
 
 ## Budget and eviction
 
@@ -350,8 +373,12 @@ CI still gets its own per-run file through `FORGE_RUSTC_CACHE_EVENTS`.
 
 ## Regression guards
 
-<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: add a bullet for run.rs's an_entry_naming_a_parent_or_absolute_output_is_refused_and_removed test. -->
-
+- `crates/rustc-cache/tests/real_cargo.rs`
+  (`an_entry_naming_a_parent_or_absolute_output_is_refused_and_removed`) and
+  `src/store.rs` (`restore_refuses_a_parent_or_absolute_name_and_touches_nothing`):
+  an entry whose `meta.json` names `../escape` or an absolute file writes
+  nothing outside the out-dir, deletes nothing, compiles, and is replaced by
+  an entry naming only plain files.
 - `crates/rustc-cache/tests/shared_host_store.rs`: two worktrees of one
   commit, the second compiles nothing at all; a CI-shaped run under another
   cargo home and another checkout path restores both the dependency and the

@@ -324,8 +324,6 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         .lookup(&key)
         .map(|f| (f, false))
         .or_else(|| read_only.as_ref()?.lookup(&key).map(|f| (f, true)));
-    // SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: refuse a found entry unless meta.outputs equals
-    // parsed.output_names() (review remedy for CTL-N-2); invalidate it when it came from the own store, then compile.
     if let Some(((meta, entry), from_read_only)) = found {
         let _ = std::fs::create_dir_all(&out_dir);
         let mut how = store::RestoreCounts::default();
@@ -512,12 +510,6 @@ fn localise_dep_info(out_dir: &Path, outputs: &[String], rw: &Rewrites, out_str:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // SCOUT(loop-compile-store-read-only-for-hand-runs) TEST: add
-    // `fn an_entry_naming_a_parent_or_absolute_output_is_refused_and_removed()`: write an entry whose meta.json
-    // names "../x" and one naming "/tmp/x", run the wrapper, assert no file outside out_dir is written or deleted,
-    // the compile runs, and the own-store entry was replaced by insert (its meta.json now names only the
-    // real plain output names). Lookup refusing the entry is the one expected path (see Store::lookup).
 
     /// Many processes' worth of concurrent writers: every line arrives whole.
     #[test]
