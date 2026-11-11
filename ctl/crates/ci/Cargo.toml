@@ -4,8 +4,10 @@ version = "0.20.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `[package.metadata.ci] reads = ["ctl/crates/workflow/src"]`:
-# tests/ci_one_engine.rs reads forge-workflow's sources at run time with no Cargo edge to it.
+# Run-time reads (ci/affected-packages.py): tests/ci_one_engine.rs reads forge-workflow's sources, with no Cargo edge.
+[package.metadata.ci]
+reads = ["ctl/crates/workflow/src"]
+
 [dependencies]
 # `uds-path-length-independent`: every Unix socket bind and connect.
 forge-uds = { path = "../uds" }

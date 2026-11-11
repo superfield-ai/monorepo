@@ -9,7 +9,10 @@ description = "Unix-domain socket bind and connect at any path length, past the 
 name = "forge_uds"
 path = "src/lib.rs"
 
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `[package.metadata.ci] reads = ["ctl/crates", "ctl/src",
-# "ctl/workctl/src"]`: every_socket_call_goes_through_uds walks those trees at run time, so a flowd change must select forge-uds.
+# Run-time reads (ci/affected-packages.py): every_socket_call_goes_through_uds walks these trees, so a flowd change
+# selects forge-uds.
+[package.metadata.ci]
+reads = ["ctl/crates", "ctl/src", "ctl/workctl/src"]
+
 [dependencies]
 libc = "0.2"

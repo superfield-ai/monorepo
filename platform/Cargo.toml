@@ -10,10 +10,9 @@ description = "Hosted entry point for Superfield repositories and workloads"
 # (ci/affected-packages.py). `scripts/ci-gates.sh` fails when a test builds a package not named here.
 [package.metadata.ci]
 builds = ["ccsd-core", "melt-cli", "fastenv"]
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `reads = ["blueprint/engine",
-# "blueprint/docs/research-program.md", "blueprint/evaluation/thresholds.json"]`. tests/dave.rs runs
-# ../blueprint/engine/serve.ts and src/engine_promotion.rs reads research-program.md and thresholds.json at run time;
-# blueprint/ is a lane that selects no Cargo package, so a blueprint change never selects these tests today.
+# Run-time reads: tests/dave.rs runs ../blueprint/engine/serve.ts, and src/engine_promotion.rs reads
+# research-program.md and thresholds.json. blueprint/ is a lane that selects no Cargo package, so these select it.
+reads = ["blueprint/engine", "blueprint/docs/research-program.md", "blueprint/evaluation/thresholds.json"]
 
 [[bin]]
 name = "superfield-platform"
