@@ -98,6 +98,9 @@ fn build_args(
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("FORGE_RUSTC_CACHE_DIR")
+        // The hand-run CI command names the host store read-only; a hit
+        // from it would hide what this test's own store does.
+        .env_remove("FORGE_RUSTC_CACHE_READ_ONLY_DIR")
         // The CI command exports a per-run event file and a wrapper for its own
         // cargo calls; a test measures its own builds, never the outer run's.
         .env_remove("FORGE_RUSTC_CACHE_EVENTS")
@@ -812,6 +815,89 @@ fn a_linked_artifact_cannot_be_overwritten_and_a_tampered_entry_is_rejected() {
         assert_eq!(std::fs::read(stored("fcore")).unwrap(), good);
         assert_eq!(run_app(&dir.join("t3")), "49");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `loop-compile-store-read-only-for-hand-runs`: whoever can write the store
+/// chooses an entry's output names. An entry naming `../x` or an absolute
+/// path is refused, so nothing outside the out-dir is written or deleted,
+/// the crate compiles, and the store holds a good entry again.
+#[test]
+fn an_entry_naming_a_parent_or_absolute_output_is_refused_and_removed() {
+    let dir = scratch("plain-names");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    build(&ws, &dir.join("t1"), Some(&store), &[]);
+    let meta_of = |krate: &str| -> PathBuf {
+        std::fs::read_dir(store.join("entries"))
+            .unwrap()
+            .flatten()
+            .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.path().join("meta.json"))
+            .find(|m| {
+                std::fs::read_to_string(m).is_ok_and(|t| {
+                    serde_json::from_str::<serde_json::Value>(&t)
+                        .is_ok_and(|v| v["crate_name"] == krate)
+                })
+            })
+            .unwrap_or_else(|| panic!("no entry for {krate}"))
+    };
+    let add_output = |meta: &Path, name: &str| {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(meta).unwrap()).unwrap();
+        v["outputs"].as_array_mut().unwrap().push(name.into());
+        std::fs::write(meta, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    // fleaf names a parent: an unchecked join reads `entries/<aa>/escape`
+    // and writes `<target>/debug/escape`, outside `deps/`.
+    let leaf_meta = meta_of("fleaf");
+    std::fs::write(leaf_meta.parent().unwrap().join("../escape"), b"planted").unwrap();
+    add_output(&leaf_meta, "../escape");
+    // fcore names an absolute file: an unchecked restore deletes it.
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"keep").unwrap();
+    let core_meta = meta_of("fcore");
+    add_output(&core_meta, victim.to_str().unwrap());
+
+    let t2 = dir.join("t2");
+    let r = build(&ws, &t2, Some(&store), &[]);
+    assert!(
+        !t2.join("debug/escape").exists(),
+        "a restore wrote outside the out-dir"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        b"keep",
+        "a restore deleted a file"
+    );
+    for krate in ["fcore", "fleaf"] {
+        assert!(
+            r.misses.contains(&krate.to_string()),
+            "{krate} hit: {:?}",
+            r.hits
+        );
+    }
+    assert_eq!(run_app(&t2), "49");
+    // Removed: each entry was replaced by one naming only plain files.
+    for krate in ["fcore", "fleaf"] {
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(meta_of(krate)).unwrap()).unwrap();
+        for o in v["outputs"].as_array().unwrap() {
+            let o = o.as_str().unwrap();
+            assert!(
+                forge_rustc_cache::store::plain_output_name(o),
+                "{krate} kept {o}"
+            );
+        }
+    }
+    let r = build(&ws, &dir.join("t3"), Some(&store), &[]);
+    assert_eq!(
+        r.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        r.misses
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -30,20 +30,16 @@ bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 - Implement only what the acceptance criteria require. Write the tests the test plan names, including the defeat run.
 - Run `bash ci/select-packages.sh`, then run the selected packages' tests and the mode that fits the change (`ci`, `ctl`, `platform`, `blueprint`) in the CI image, as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
 
-<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: in the command below, the `store=` line and `-v "$store:$store" -e FORGE_RUSTC_CACHE_DIR="$store"` mount the host compile store read-write into a container that runs branch code. Mount it read-only as `FORGE_RUSTC_CACHE_READ_ONLY_DIR` and give the job its own writable store under "$d" that host builds never read. Defeat run: mount read-write again and show branch code can replace an entry. -->
-
-<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) TEST: proposed check `read_only_store_mount_rejects_a_write_from_the_container`: run the recipe below with `touch "$store/x"` as the container command and assert it exits non-zero with "Read-only file system". -->
-
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
 d=$HOME/tmp/monorepo-ci-user/$(basename "$PWD") && mkdir -p "$d/home" "$d/target"
 trap 'rm -rf "$d"' EXIT   # release the build dir when this shell ends
 g=$(git rev-parse --path-format=absolute --git-common-dir)
-store=$HOME/.cache/forge-rustc-cache && mkdir -p "$store"
+store=$HOME/.cache/forge-rustc-cache && mkdir -p "$store" "$d/rustc-store"
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
   -v "$d:$d" -e HOME="$d/home" -v "$d/target:/target" -e CARGO_TARGET_DIR=/target \
   -v ~/.local/bin/forge-rustc-cache:/usr/local/bin/forge-rustc-cache:ro -e RUSTC_WRAPPER=/usr/local/bin/forge-rustc-cache \
-  -v "$store:$store" -e FORGE_RUSTC_CACHE_DIR="$store" \
+  -v "$store:$store:ro" -e FORGE_RUSTC_CACHE_READ_ONLY_DIR="$store" -e FORGE_RUSTC_CACHE_DIR="$d/rustc-store" \
   -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
   monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
