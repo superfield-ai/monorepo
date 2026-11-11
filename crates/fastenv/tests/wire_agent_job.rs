@@ -95,9 +95,6 @@ fn the_three_frames_answer_for_a_job_that_runs_prints_and_ends() {
         r.row()
     );
     assert_eq!(r.row()["exit"], json!({"code": 0}));
-    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: this asserts ok and lifecycle exited for an
-    // exited, not-yet-removed incarnation. Once exit goes through confirm_cleanup the cgroup dir is gone,
-    // so this fails unless agent_wire.rs inventory_of_dir changes.
     let ended = r.frame("agent_inventory");
     assert_eq!(ended["ok"], true, "{ended}");
     assert_eq!(ended["result"]["lifecycle"], "exited", "{ended}");
@@ -166,8 +163,6 @@ fn a_job_writes_into_the_worktree_copy_and_login_home_and_its_exit_is_recorded()
     r.wait_for("the output stream to end", |r| {
         r.frame("agent_output")["ok"] == json!(true)
     });
-    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: exited, not-yet-removed incarnation; this
-    // fails once exit removes the cgroup dir unless agent_wire.rs inventory_of_dir changes.
     let inv = r.frame("agent_inventory");
     assert_eq!(inv["result"]["lifecycle"], "exited", "{inv}");
 
@@ -532,8 +527,6 @@ fn a_workctl_turn_runs_through_the_real_server_and_its_edits_read_back() {
         !text.contains("not-a-login-7f3a"),
         "the login is in no output: {text}"
     );
-    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: exited, not-yet-removed incarnation; this
-    // fails once exit removes the cgroup dir unless agent_wire.rs inventory_of_dir changes.
     let inv = r.frame("agent_inventory");
     assert_eq!(inv["result"]["lifecycle"], "exited", "{inv}");
 

@@ -438,7 +438,17 @@ impl HoldLauncher for RelayHold {
         let relay_agent = if agent.is_empty() {
             None
         } else {
-            Some(start_relay_agent(&job_ends, agent)?)
+            let pid = start_relay_agent(&job_ends, agent)?;
+            // The agent is this process's unreaped child, so its number names it
+            // until it is reaped: the pidfd opened now is the agent's, and the
+            // daemon kills it through that pidfd and nothing else.
+            // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: a fresh descriptor nothing else owns.
+            Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
         };
         // The daemon drops the job's ends as soon as the agent has them, so
         // only the agent holds one. Nothing is ever sent to the job after this.
@@ -503,9 +513,17 @@ impl HoldLauncher for RelayHold {
                 // SAFETY: the child this call forked.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 ns::wait_for(pid);
-                if let Some(a) = relay_agent {
-                    // SAFETY: the agent this call started.
-                    unsafe { libc::kill(a as i32, libc::SIGKILL) };
+                if let Some(a) = &relay_agent {
+                    // SAFETY: the pidfd of the agent this call started; no siginfo, no flags.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            a.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        )
+                    };
                 }
                 return Err(std::io::Error::other(format!(
                     "the job did not say prepared: {other:?}"
@@ -517,11 +535,6 @@ impl HoldLauncher for RelayHold {
             status: status_r,
             wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
             output: None,
-            // SCOUT(fastenv-every-release-confirms-cleanup) TEST: this launcher reports a real agent
-            // pid, so the delete route of kill_relay_agent would leave the daemon unable to kill it
-            // (the agent has PDEATHSIG, but the cleanup is no longer asserted). The pidfd route
-            // changes the Held.relay_agent type, so this field and the SIGKILL of `a` above change.
-            // Check the agent-gone test further down.
             relay_agent,
         })
     }

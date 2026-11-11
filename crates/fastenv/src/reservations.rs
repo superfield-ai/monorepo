@@ -1101,10 +1101,7 @@ impl Reservations {
             // The record is not durable, so the reservation does not exist.
             // The charge goes back; if that write fails too the charge stays,
             // which is the conservative direction.
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: a replica holder has no cgroup to confirm;
-            // call the named non-incarnation entry point (e.g. `release_uncgrouped(&self, holder: &str)`, not the existing `release_replica`) or
-            // list this caller as exempt in the grep-style test.
-            let _ = self.ledger.release(&id);
+            let _ = self.ledger.release_uncgrouped(&id);
             return Err(e);
         }
         Ok(rec.view())
@@ -1227,10 +1224,7 @@ impl Reservations {
         self.commit(&mut g, next)?;
         // The charge is freed only once the record of the reservation is gone.
         // A release that cannot be written leaves the capacity charged.
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: a replica holder has no cgroup to confirm;
-        // call the named non-incarnation entry point (e.g. `release_uncgrouped(&self, holder: &str)`, not the existing `release_replica`) or
-        // list this caller as exempt in the grep-style test.
-        if let Err(e) = self.ledger.release(id) {
+        if let Err(e) = self.ledger.release_uncgrouped(id) {
             return Err(ReservationError::BudgetExhausted(e));
         }
         Ok(self.capacity_in(&g, &who.principal, &rec.scope))
@@ -1313,10 +1307,7 @@ impl Reservations {
         self.commit(&mut g, next)?;
         let mut released = Vec::new();
         for (id, _) in gone {
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: a replica holder has no cgroup to confirm;
-            // call the named non-incarnation entry point (e.g. `release_uncgrouped(&self, holder: &str)`, not the existing `release_replica`) or
-            // list this caller as exempt in the grep-style test.
-            if self.ledger.release(&id).is_ok() {
+            if self.ledger.release_uncgrouped(&id).is_ok() {
                 released.push(id);
             }
         }

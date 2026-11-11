@@ -2989,9 +2989,9 @@ fn confirm_cleanup_is_confirmed_only_for_ok_true_and_an_empty_cgroup() {
         inner: FakeProbe::new(&w),
         mode: KillMode::Works,
     };
-    assert_eq!(confirm_cleanup(&p, &name), Cleanup::Confirmed);
+    assert!(confirm_cleanup(&p, &name).is_confirmed());
     // A second call is also confirmed: an empty cgroup stays empty evidence.
-    assert_eq!(confirm_cleanup(&p, &name), Cleanup::Confirmed);
+    assert!(confirm_cleanup(&p, &name).is_confirmed());
 }
 
 #[test]

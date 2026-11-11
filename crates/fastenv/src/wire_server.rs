@@ -109,6 +109,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -584,12 +585,10 @@ struct Job {
     /// The daemon's half of this job's bounded TCP relay. Dropping it closes
     /// every pair, so a daemon that dies takes the job's network with it.
     relay: Option<relay::Relay>,
-    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: on the pidfd route this field holds the
-    // pinned agent (pidfd), not a raw pid; if kill_relay_agent is deleted this field goes with it.
-    /// The relay agent's pid, when the launcher started one outside the job's
-    /// own PID namespace. `None` on the fastenv-ns path, where the kernel
+    /// A pidfd for the relay agent, when the launcher started one outside the
+    /// job's own PID namespace. `None` on the fastenv-ns path, where the kernel
     /// reaps it with the job's PID namespace.
-    relay_agent: Option<u32>,
+    relay_agent: Option<OwnedFd>,
 }
 
 pub struct Server {
@@ -2208,10 +2207,16 @@ impl Server {
 
         let step = self.launch(&incarnation, &spec, &mounts);
         if step.is_err() {
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: a failed launch also releases the
-            // ledger directly; release only on `recovery::confirm_cleanup(..).is_confirmed()` (or
-            // whatever proof type `Ledger::release` comes to require).
-            let _ = self.ledger.release(incarnation.as_str());
+            // The charge is given back only once the cgroup is proven empty. An
+            // unproven cleanup keeps it, and the next daemon's sweep retries.
+            match recovery::confirm_cleanup(self.probe.as_ref(), &cgroup_name(&incarnation)) {
+                recovery::Cleanup::Confirmed(proof) => {
+                    let _ = self.ledger.release(incarnation.as_str(), &proof);
+                }
+                recovery::Cleanup::Pending(why) => {
+                    tracing::warn!(incarnation = %incarnation, reason = %why, "a failed launch keeps its charge");
+                }
+            }
             self.release_held(&incarnation);
         }
         step.map_err(|e| match e {
@@ -2422,20 +2427,19 @@ impl Server {
         // The charge is given back only when the cgroup is proven empty. An
         // unproven cleanup keeps it: the cgroup stays on disk as the durable
         // evidence, and the next daemon's sweep retries and counts it as a holder.
-        if recovery::confirm_cleanup(self.probe.as_ref(), &name).is_confirmed() {
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: under the type route, bind the
-            // Confirmed proof (match on the Cleanup instead of is_confirmed) and pass it to release.
-            let _ = self.ledger.release(inc.as_str());
+        let cleanup = recovery::confirm_cleanup(self.probe.as_ref(), &name);
+        if let Some(proof) = cleanup.proof() {
+            let _ = self.ledger.release(inc.as_str(), proof);
         }
         self.jobs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(inc.as_str());
-        // The cgroup was killed and the job never ran code, so its volume attachments are
-        // proven over and its pins and exporter are given back.
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: this detach runs even when the
-        // confirm above came back Pending; detach as `Proven` only on a confirmed cleanup.
-        self.detach_volumes(inc, &Proven);
+        // The cgroup was killed and read empty and the job never ran code, so its volume
+        // attachments are proven over. An unproven cleanup keeps them.
+        if let Some(proof) = cleanup.proof() {
+            self.detach_volumes(inc, proof, &Proven { _cleaned: proof });
+        }
         self.release_held(inc);
     }
 
@@ -2556,8 +2560,6 @@ impl Server {
         let (relay, agent) = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             match jobs.get_mut(inc.as_str()) {
-                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: take the pinned agent on the pidfd
-                // route, or drop relay_agent here if kill_relay_agent is deleted.
                 Some(j) => (j.relay.take(), j.relay_agent.take()),
                 None => (None, None),
             }
@@ -2566,9 +2568,7 @@ impl Server {
             r.revoke();
             r.close();
         }
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or delete
-        // this call with kill_relay_agent.
-        kill_relay_agent(agent);
+        kill_relay_agent(&agent);
     }
 
     /// Probe the job's readiness through the declared health endpoint its spec
@@ -2698,8 +2698,6 @@ impl Server {
             status,
             wait: reap,
             output,
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the pinned agent on the pidfd route, or
-            // drop this binding if kill_relay_agent and the field are deleted.
             relay_agent,
         } = held;
 
@@ -2715,9 +2713,7 @@ impl Server {
             if let Some(r) = relay_for_abandon.take() {
                 r.close();
             }
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or
-            // delete this call with kill_relay_agent.
-            kill_relay_agent(relay_agent);
+            kill_relay_agent(&relay_agent);
             if let Some(f) = reap.take() {
                 f();
             }
@@ -2791,8 +2787,6 @@ impl Server {
                 _status: status,
                 reap,
                 relay,
-                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the pinned agent on the pidfd route,
-                // or drop this field if kill_relay_agent is deleted.
                 relay_agent,
             },
         );
@@ -3069,7 +3063,9 @@ impl Server {
 
     /// The job ended and was reaped. Record its exit when nothing else has: a job `stop` is ending records its
     /// own exit, and a job in any other state is left to whoever moved it. The cgroup directory stays for
-    /// `remove`, which is what `agent_inventory` reads. Members the entrypoint left are killed by cgroup.
+    /// `remove`, which is what `agent_inventory` reads. Members the entrypoint left are killed by cgroup, and
+    /// the charge, the volumes and the deadline are given back only once the cgroup reads empty. Otherwise the
+    /// incarnation is held `Uncertain` with the reason and keeps all three.
     fn record_own_exit(&self, inc: &IncarnationId, code: i32) {
         // A job that exits at once can be reaped before `activate` returns, while the incarnation is still
         // `Activating`. `activate` moves it to `Running` as its last step, so wait for that.
@@ -3093,6 +3089,23 @@ impl Server {
             &run_cgroup::LimitCounters::default(),
             &run_cgroup::read_counters(&self.cfg.cgroup_root.join(cgroup_name(inc))),
         ));
+        // `cgroup.kill` is asynchronous, so the exit is not over until the cgroup reads empty.
+        let proof = match recovery::confirm_members_gone(self.probe.as_ref(), &cgroup_name(inc)) {
+            recovery::Cleanup::Confirmed(proof) => proof,
+            recovery::Cleanup::Pending(why) => {
+                // Unresolved: the charge, the volumes and the deadline stay, and a later stop or
+                // sweep retries. The exit code is kept in the reason.
+                let why = format!("the job exited with code {code}; {why}");
+                if self
+                    .journal
+                    .transition(inc, Lifecycle::Uncertain, None, Some(why))
+                    .is_ok()
+                {
+                    self.close_relay(inc);
+                }
+                return;
+            }
+        };
         if self
             .journal
             .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
@@ -3101,16 +3114,11 @@ impl Server {
             // Another path moved the incarnation first. It records the exit.
             return;
         }
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: natural exit drops the kill result and
-        // releases at once while `cgroup.kill` is asynchronous. Go through
-        // `recovery::confirm_cleanup`; on Pending keep the ledger charge, the volumes and the deadline,
-        // and record the unresolved state (reason in the journal note). Note the cgroup directory is
-        // kept for `remove` today (agent_inventory reads it), which confirm_cleanup would delete.
-        let _ = self.probe.kill_cgroup(&cgroup_name(inc));
         self.close_relay(inc);
-        let _ = self.ledger.release(inc.as_str());
-        // The process was reaped, so the writer is proven over and its volumes detach. The data stays.
-        self.detach_volumes(inc, &Proven);
+        let _ = self.ledger.release(inc.as_str(), &proof);
+        // The process was reaped and its cgroup read empty, so the writer is proven over and its
+        // volumes detach. The data stays.
+        self.detach_volumes(inc, &proof, &Proven { _cleaned: &proof });
         let _ = self.deadlines.release(inc);
         self.release_held(inc);
     }
@@ -3166,22 +3174,32 @@ impl Server {
         // The cgroup takes whatever the entrypoint left behind. A member is
         // killed by cgroup, never by a PID the daemon read from a file.
         let name = cgroup_name(&target);
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: `stop` drops the kill and removal
-        // results, then releases the ledger and detaches volumes as Proven. Replace kill/remove with
-        // `recovery::confirm_cleanup(self.probe.as_ref(), &name)`; on Pending keep the charge, skip
-        // the detach and deadline release, and move the incarnation to Uncertain with the reason.
+        // The first kill lets the job's own process be reaped. `confirm_cleanup` kills again and
+        // is the verdict: the charge, the volumes and the deadline go back only once the cgroup
+        // reads empty.
         let _ = self.probe.kill_cgroup(&name);
         self.reap(&target);
-        let _ = self.probe.remove_cgroup(&name);
+        let cleanup = recovery::confirm_cleanup(self.probe.as_ref(), &name);
         // The relay grant is revoked and closed with the job: every pair ends,
         // including one carrying bytes, and the relay's own charge is given
         // back. This is before the ledger release so that nothing of the
         // reservation outlives the pairs it paid for.
         self.close_relay(&target);
-        let _ = self.ledger.release(target.as_str());
-        // The cgroup was killed and reaped, so the writer is proven over and its volumes detach.
-        // The data stays.
-        self.detach_volumes(&target, &Proven);
+        let proof = match cleanup {
+            recovery::Cleanup::Confirmed(proof) => proof,
+            // Unresolved: held `Uncertain` with the reason, still charged, still attached,
+            // still under its deadline. A later stop or sweep retries.
+            recovery::Cleanup::Pending(why) => {
+                return Err(StepError::Failed {
+                    reason: why,
+                    lifecycle: Some((target, Lifecycle::Uncertain, None)),
+                })
+            }
+        };
+        let _ = self.ledger.release(target.as_str(), &proof);
+        // The cgroup was killed, reaped and read empty, so the writer is proven over and its
+        // volumes detach. The data stays.
+        self.detach_volumes(&target, &proof, &Proven { _cleaned: &proof });
         // The job is over, so its deadline is given back. Any terminal record
         // the watchdog already wrote for it stays readable.
         let _ = self.deadlines.release(&target);
@@ -3373,8 +3391,6 @@ impl Server {
             status,
             wait,
             output,
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the pinned agent on the pidfd route, or
-            // drop this binding if kill_relay_agent and the field are deleted.
             relay_agent,
         } = held;
         // A failure before the release closes the barrier: the held command exits without
@@ -3382,9 +3398,7 @@ impl Server {
         let abandon =
             |release: std::fs::File, wait: Box<dyn FnOnce() -> i32 + Send>, why: String| {
                 drop(release);
-                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or
-                // delete this call with kill_relay_agent.
-                kill_relay_agent(relay_agent);
+                kill_relay_agent(&relay_agent);
                 wait();
                 not_run(why)
             };
@@ -3428,9 +3442,7 @@ impl Server {
         }
         let code = wait();
         drop(status);
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or delete
-        // this call with kill_relay_agent.
-        kill_relay_agent(relay_agent);
+        kill_relay_agent(&relay_agent);
         if code < 0 {
             return Err(StepError::Unknown(
                 "the exec was released and its exit was not observed".to_owned(),
@@ -3450,18 +3462,28 @@ impl Server {
         // `begin` refused anything but an exited or failed incarnation, so
         // nothing here can end a running process.
         let name = cgroup_name(&inc);
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: `remove` drops the kill result and
-        // releases the ledger, the deadline and the volumes at once. Use `recovery::confirm_cleanup`;
-        // on Pending keep the charge and the attachments and record the unresolved state.
+        // The first kill lets the job's own process be reaped. `confirm_cleanup` kills again and
+        // is the verdict.
         let _ = self.probe.kill_cgroup(&name);
         self.reap(&inc);
-        let _ = self.probe.remove_cgroup(&name);
+        let proof = match recovery::confirm_cleanup(self.probe.as_ref(), &name) {
+            recovery::Cleanup::Confirmed(proof) => proof,
+            // Unresolved: the incarnation is not removed. Its charge, its deadline, its volumes
+            // and its spool stay, and the failed operation records the reason. A later remove
+            // retries.
+            recovery::Cleanup::Pending(why) => {
+                return Err(StepError::Failed {
+                    reason: why,
+                    lifecycle: None,
+                })
+            }
+        };
         self.close_relay(&inc);
-        let _ = self.ledger.release(inc.as_str());
+        let _ = self.ledger.release(inc.as_str(), &proof);
         let _ = self.deadlines.release(&inc);
         // `begin` refused anything but an exited or failed incarnation, so the journal can prove
         // the writer terminated. The data stays: removing a service detaches and never deletes.
-        self.detach_volumes(&inc, &JournalLiveness(&self.journal));
+        self.detach_volumes(&inc, &proof, &JournalLiveness(&self.journal));
         self.disk_watch
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3864,7 +3886,14 @@ impl Server {
 
     /// Detach `inc` from every volume it is attached to. Best effort: a writer that cannot be proven
     /// terminated stays attached, which is the safe side.
-    fn detach_volumes(&self, inc: &IncarnationId, life: &dyn Liveness) {
+    /// Detach every volume `inc` holds. It takes the proof of a confirmed
+    /// cleanup, so no attachment is given back while a member may still write.
+    fn detach_volumes(
+        &self,
+        inc: &IncarnationId,
+        _cleaned: &recovery::CleanupProof,
+        life: &dyn Liveness,
+    ) {
         let Some(vols) = &self.cfg.volumes else {
             return;
         };
@@ -4635,28 +4664,46 @@ enum StepError {
     Unknown(String),
 }
 
-// SCOUT(fastenv-every-release-confirms-cleanup) EDIT: this signals a raw PID with libc::kill,
-// against the file's pidfd-only rule (FENV-N-9). Pin the agent through the probe and signal the
-// pidfd, as `signal_proven` does, or delete this function and the `relay_agent` field. No src
-// launcher reports a PID (barrier.rs and ns_hold.rs both set `relay_agent: None`), but the test
-// launcher in tests/network_relay.rs passes a real agent PID through Held, so the delete route
-// must keep that agent's cleanup asserted another way. Its four call sites in this file go with
-// it, as do the None initialisers in tests/grant_host.rs, tests/support/agent_rig.rs and
-// tests/wire_streams.rs.
 /// Kill a relay agent the launcher started outside the job's own PID
-/// namespace. On the fastenv-ns path there is none to kill: the agent is a
-/// child of the job's PID 1 and the kernel reaps it with the namespace.
-fn kill_relay_agent(pid: Option<u32>) {
-    let Some(pid) = pid.filter(|p| *p > 1) else {
+/// namespace, through the pidfd the launcher opened while the agent was its
+/// unreaped child. The signal reaches that process only, never a PID the
+/// number was reused for. On the fastenv-ns path there is none to kill: the
+/// agent is a child of the job's PID 1 and the kernel reaps it with the
+/// namespace.
+fn kill_relay_agent(agent: &Option<OwnedFd>) {
+    let Some(fd) = agent else {
         return;
     };
-    // SAFETY: a signal to the pid the launcher reported for the agent it
-    // forked for this incarnation. The agent sets PDEATHSIG, so this is a
-    // cleanup and not the only thing that ends it.
+    // SAFETY: a pidfd this value owns; no siginfo, no flags. ESRCH means the
+    // agent already ended, and the pidfd cannot name anything else.
     unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-        let mut status = 0;
-        libc::waitpid(pid as i32, &mut status, libc::WNOHANG);
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        );
+    }
+    // Wait, bounded, for the pidfd to read exited, then reap it if it is this
+    // process's child. The agent sets PDEATHSIG, so this is a cleanup and not
+    // the only thing that ends it.
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd; then waitid on the same pidfd, which reaps only
+    // the process it names and fails with ECHILD for one that is not a child.
+    unsafe {
+        libc::poll(&mut p, 1, 1000);
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PIDFD,
+            fd.as_raw_fd() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG,
+        );
     }
 }
 
@@ -4714,22 +4761,23 @@ fn reconcile_deadline(
     let name = cgroup_name(&inc);
     let note = "the timed job's deadline had no live watchdog at restart; terminated by job policy";
     let current = journal.incarnation(&inc).map(|v| v.lifecycle);
-    if let recovery::Cleanup::Pending(why) = recovery::confirm_cleanup(probe, &name) {
-        // Not terminated until the cgroup reads empty. The charge stays, the
-        // enrollment stays, and the incarnation is held unresolved.
-        if let Some(l) = current {
-            if l != Lifecycle::Uncertain && crate::journal::can_transition(l, Lifecycle::Uncertain)
-            {
-                let _ = journal.transition(&inc, Lifecycle::Uncertain, None, Some(why.clone()));
+    let proof = match recovery::confirm_cleanup(probe, &name) {
+        recovery::Cleanup::Confirmed(proof) => proof,
+        recovery::Cleanup::Pending(why) => {
+            // Not terminated until the cgroup reads empty. The charge stays, the
+            // enrollment stays, and the incarnation is held unresolved.
+            if let Some(l) = current {
+                if l != Lifecycle::Uncertain
+                    && crate::journal::can_transition(l, Lifecycle::Uncertain)
+                {
+                    let _ = journal.transition(&inc, Lifecycle::Uncertain, None, Some(why.clone()));
+                }
             }
+            view.deadlines_unknown.push(format!("{inc}: {why}"));
+            return;
         }
-        view.deadlines_unknown.push(format!("{inc}: {why}"));
-        return;
-    }
-    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: if Ledger::release takes a proof (forced
-    // caller), turn the `if let Cleanup::Pending` above into a `match` (or bind the Cleanup) so the
-    // Confirmed arm yields the proof, and pass it here; keep the Pending branch as is.
-    let _ = ledger.release(inc.as_str());
+    };
+    let _ = ledger.release(inc.as_str(), &proof);
     let moved = match current {
         Some(l) if crate::journal::can_transition(l, Lifecycle::Exited) => journal.transition(
             &inc,
@@ -4901,6 +4949,8 @@ pub mod fixture {
         root: PathBuf,
         placed: PathBuf,
         foreign: PathBuf,
+        /// A file whose content names the cleanup fault in force, if any.
+        fault: PathBuf,
         reported: String,
     }
 
@@ -4933,6 +4983,14 @@ pub mod fixture {
             self.foreign.join(pid.to_string()).exists()
         }
 
+        fn fault(&self) -> Option<CleanupFault> {
+            match std::fs::read_to_string(&self.fault).ok()?.trim() {
+                "fail-kill" => Some(CleanupFault::FailKill),
+                "keep-members" => Some(CleanupFault::KeepMembers),
+                _ => None,
+            }
+        }
+
         /// What the fixture says the host reports for `pid`.
         fn skew(&self, pid: u32, o: Option<Observed>) -> Option<Observed> {
             let mut o = o?;
@@ -4962,6 +5020,40 @@ pub mod fixture {
         std::fs::write(foreign.join(pid.to_string()), b"1")
     }
 
+    /// A cleanup the fixture host refuses, so a test can show what the daemon
+    /// keeps when the cgroup is not proven empty.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CleanupFault {
+        /// `kill_cgroup` returns an error and signals nothing.
+        FailKill,
+        /// `kill_cgroup` succeeds and signals nothing, and every PID placed in a
+        /// cgroup stays listed as a member, alive or not.
+        KeepMembers,
+    }
+
+    impl CleanupFault {
+        pub fn name(self) -> &'static str {
+            match self {
+                CleanupFault::FailKill => "fail-kill",
+                CleanupFault::KeepMembers => "keep-members",
+            }
+        }
+    }
+
+    /// Set (or, with `None`, clear) the cleanup fault of the fixture host laid
+    /// out under `dir`. A test calls it while the daemon runs, so the daemon's
+    /// next kill sees the change.
+    pub fn set_cleanup_fault(dir: &Path, fault: Option<CleanupFault>) -> io::Result<()> {
+        let path = dir.join("cleanup-fault");
+        match fault {
+            Some(f) => std::fs::write(path, f.name()),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
     /// A fixture cgroup tree: a directory that answers `cgroup.controllers`,
     /// plus a record of which PID was placed in which `inc-<id>`.
     pub struct Host {
@@ -4985,6 +5077,7 @@ pub mod fixture {
                     root,
                     placed,
                     foreign,
+                    fault: dir.join("cleanup-fault"),
                     reported: "/fastenv-fixture".to_owned(),
                 },
             })
@@ -5050,20 +5143,29 @@ pub mod fixture {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
                     Err(e) => return Err(e),
                 };
+            let keep = self.lens.fault() == Some(CleanupFault::KeepMembers);
             // Only a PID that is still alive, and that the fixture has not
-            // been told is another process now, is a member.
+            // been told is another process now, is a member. Under
+            // `KeepMembers` every placed PID stays one.
             Ok(procs
                 .split_whitespace()
                 .filter_map(|p| p.parse::<u32>().ok())
                 .filter(|p| !self.lens.is_foreign(*p))
-                .filter(|p| matches!(recovery::observe_proc(Path::new("/proc"), *p), Ok(Some(_))))
+                .filter(|p| {
+                    keep || matches!(recovery::observe_proc(Path::new("/proc"), *p), Ok(Some(_)))
+                })
                 .collect())
         }
 
-        // SCOUT(fastenv-every-release-confirms-cleanup) ADD: fixture fault switches for the probe
-        // tests, e.g. `Host::fail_kill(&self)` (kill_cgroup returns an error) and
-        // `Host::keep_members(&self)` (kill succeeds, cgroup_pids still lists the members).
         fn kill_cgroup(&self, name: &str) -> io::Result<()> {
+            match self.lens.fault() {
+                Some(CleanupFault::FailKill) => {
+                    return Err(io::Error::other("fixture: the cgroup kill fails"))
+                }
+                Some(CleanupFault::KeepMembers) => return Ok(()),
+                None => {}
+            }
+
             // The fixture has no `cgroup.kill`, so it ends each member through
             // its own pidfd. A PID that is gone is not signalled.
             for pid in self.cgroup_pids(name)? {
@@ -5113,14 +5215,13 @@ pub mod fixture {
     }
 }
 
-// SCOUT(fastenv-every-release-confirms-cleanup) EDIT: callers pass `&Proven` without a confirmed
-// cleanup (record_own_exit, do_stop, abandon_prepared). Make `Proven` constructible only from a
-// `Cleanup::Confirmed` (e.g. `Proven::from_cleanup(&Cleanup) -> Option<Proven>`), so a detach
-// without a confirm does not compile.
-/// A liveness proof for a job the daemon itself killed before it ran any code.
-struct Proven;
+/// A liveness proof for a job whose cgroup the daemon killed and read empty. It
+/// holds the [`recovery::CleanupProof`], which only a confirmed cleanup builds.
+struct Proven<'a> {
+    _cleaned: &'a recovery::CleanupProof,
+}
 
-impl Liveness for Proven {
+impl Liveness for Proven<'_> {
     fn life(&self, _incarnation: &str) -> Life {
         Life::Terminated
     }

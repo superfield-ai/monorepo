@@ -2018,9 +2018,7 @@ impl Setup {
         }
         let release = |ledger: &Option<(Arc<Ledger>, String)>| {
             if let Some((l, _)) = ledger {
-                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: relay-budget holder, no cgroup to
-                // confirm; take the named non-incarnation entry point or list as exempt in the grep test.
-                let _ = l.release(&holder(&incarnation));
+                let _ = l.release_uncgrouped(&holder(&incarnation));
             }
         };
         let mut job_ends: Vec<OwnedFd> = Vec::new();
@@ -3130,9 +3128,7 @@ impl Relay {
             drop(l);
         }
         if let Some((ledger, _)) = &self.inner.ledger {
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: relay-budget holder, no cgroup to
-            // confirm; take the named non-incarnation entry point or list as exempt in the grep test.
-            let _ = ledger.release(&holder(&self.inner.incarnation));
+            let _ = ledger.release_uncgrouped(&holder(&self.inner.incarnation));
         }
     }
 
@@ -3223,9 +3219,7 @@ impl Drop for Inner {
         }
         if let Some((ledger, _)) = &self.ledger {
             if !self.closed.load(Ordering::SeqCst) {
-                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: relay-budget holder, no cgroup to
-                // confirm; take the named non-incarnation entry point or list as exempt in the grep test.
-                let _ = ledger.release(&holder(&self.incarnation));
+                let _ = ledger.release_uncgrouped(&holder(&self.incarnation));
             }
         }
     }
