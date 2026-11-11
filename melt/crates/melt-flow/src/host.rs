@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use forge_flow::{Driver, DriverError, Ended, PortCall, PortReply, RunPort, Start};
+use forge_flow::event_log::{step_replies, LogRecord};
+use forge_flow::{Driver, DriverError, Ended, LogStore, PortCall, PortReply, RunPort, Start};
 use forge_flow_model::reduce::ExecState;
 use forge_flow_model::spend::Budget;
 use forge_flow_model::types::{Flow, StepKind};
@@ -159,11 +160,12 @@ impl FlowHandler {
         }
         match result {
             Ok(report) => match report.ended {
-                Ended::Done { outcome } => Outcome::Done(
-                    json!({ "execution": task.id, "outcome": outcome })
-                        .to_string()
-                        .into_bytes(),
-                ),
+                Ended::Done { outcome } => match log.replay() {
+                    Ok(records) => {
+                        Outcome::Done(done_payload(&task.id, &outcome, &records).into_bytes())
+                    }
+                    Err(why) => Outcome::Retry(format!("event log: {why}")),
+                },
                 Ended::Refused { step, reason } => {
                     Outcome::Terminal(format!("flow refused at step {step}: {reason}"))
                 }
@@ -195,6 +197,24 @@ impl Handler for FlowHandler {
     }
 }
 
+/// The payload of a finished task: `{execution, outcome, replies}`. `replies` holds every answered step in log order
+/// as `{step, attempt, verdict, response}`, each response whole. The persisted `ExecState` caps its copy at
+/// `MAX_PERSISTED_STEP_RESPONSE_CHARS`. The log event does not, so the cap and the event format are untouched.
+pub fn done_payload(execution: &str, outcome: &Option<String>, log: &[LogRecord]) -> String {
+    let replies: Vec<_> = step_replies(log)
+        .into_iter()
+        .map(|r| {
+            json!({
+                "step": r.step_id,
+                "attempt": r.attempt,
+                "verdict": r.verdict,
+                "response": r.reply,
+            })
+        })
+        .collect();
+    json!({ "execution": execution, "outcome": outcome, "replies": replies }).to_string()
+}
+
 /// The first step a product worker cannot perform, as a refusal that names it.
 fn refuse_non_prompt(flow: &Flow) -> Option<String> {
     flow.steps.iter().find_map(|step| {
@@ -218,5 +238,54 @@ impl RunPort for NoRunPort {
         PortReply::Refused {
             reason: format!("step {} needs a run port", call.step.id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_flow_model::event_log::Entry;
+    use forge_flow_model::reduce::{AttemptKey, Event, Verdict, MAX_PERSISTED_STEP_RESPONSE_CHARS};
+    use forge_flow_model::spend::Spend;
+
+    fn finished(seq: u64, step: &str, reply: &str) -> LogRecord {
+        LogRecord {
+            seq,
+            entry: Entry::Event(Event::StepFinished {
+                key: AttemptKey {
+                    exec_id: "x".into(),
+                    step_id: step.into(),
+                    attempt: 1,
+                },
+                verdict: Verdict::Finished,
+                reply: reply.into(),
+                spend: Spend::default(),
+                node: None,
+                now: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_done_payload_carries_every_reply_whole() {
+        let long = "y".repeat(MAX_PERSISTED_STEP_RESPONSE_CHARS * 3);
+        let log = [finished(0, "a", "short"), finished(1, "b", &long)];
+        let payload: serde_json::Value =
+            serde_json::from_str(&done_payload("x", &Some("ok".into()), &log)).unwrap();
+        assert_eq!(payload["execution"], "x");
+        assert_eq!(payload["outcome"], "ok");
+        let replies = payload["replies"].as_array().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["step"], "a");
+        assert_eq!(replies[1]["response"].as_str().unwrap(), long);
+        assert_eq!(replies[1]["verdict"], "finished");
+    }
+
+    /// Defeat run: a payload built from a capped copy would lose the tail, so the equality above would fail.
+    #[test]
+    fn defeat_run_a_capped_reply_is_not_the_whole_reply() {
+        let long = "y".repeat(MAX_PERSISTED_STEP_RESPONSE_CHARS + 1);
+        let capped = forge_flow_model::reduce::truncate_chars(&long, MAX_PERSISTED_STEP_RESPONSE_CHARS);
+        assert_ne!(capped, long);
     }
 }

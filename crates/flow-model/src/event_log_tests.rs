@@ -1,6 +1,6 @@
 //! Tests of the event log: the line format, the fold, and `in_flight`.
 
-use crate::event_log::{decode_line, encode_line, fold, in_flight, Entry, LogError, LogRecord};
+use crate::event_log::{decode_line, encode_line, fold, in_flight, step_replies, Entry, LogError, LogRecord};
 use crate::reduce::{AttemptKey, Command, Event, ExecState, Verdict};
 use crate::reduce_tests::{needing, routed, scheduled, step, waiting, Run};
 use crate::spend::{Budget, Spend};
@@ -326,4 +326,28 @@ fn fold_equals_state_for_generated_runs() {
         }
     }
     assert!(runs >= 200, "only {runs} runs");
+}
+
+#[test]
+fn step_replies_return_the_whole_reply_while_the_persisted_response_stays_capped() {
+    use crate::reduce::MAX_PERSISTED_STEP_RESPONSE_CHARS as CAP;
+    let (mut run, _) = Run::start(scheduled());
+    let long = "x".repeat(CAP * 2 + 17);
+    run.finish("a", &long);
+    let replies = step_replies(&run.log);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].step_id, "a");
+    assert_eq!(replies[0].attempt, 1);
+    assert_eq!(replies[0].reply, long, "the handler side is whole");
+    let kept = run
+        .state
+        .flow
+        .executed
+        .iter()
+        .find(|e| e.step_id == "a")
+        .expect("step a is recorded");
+    assert_eq!(kept.response.chars().count(), CAP, "the persisted cap stays");
+    assert_ne!(kept.response, long);
+    // Defeat run: reading the persisted response in place of the log reply loses the tail.
+    assert!(replies[0].reply.chars().count() > kept.response.chars().count());
 }
