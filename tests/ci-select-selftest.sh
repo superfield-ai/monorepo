@@ -5,9 +5,6 @@
 # the real ci/select-packages.sh and ci/affected-packages.py as trunk, then branches and checks what
 # select_packages chooses for each kind of change:
 #
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: add two entries to this list: `worktree` (an
-# uncommitted edit and an untracked file select their package; the commit-only defeat selects nothing) and `reads`
-# (a change to a file a package declares in `[package.metadata.ci] reads` selects that package).
 #   leaf       a change to a crate others depend on selects it and every dependent, and nothing else;
 #   top        a change to a crate nothing depends on selects only that crate;
 #   bun        a change under a bun package selects the Cargo package that declares it;
@@ -20,6 +17,11 @@
 #   no-trunk   a repository with no trunk ref runs every package;
 #   clone      a flowd private clone (no local main, only origin/main) selects like a checkout; without the fallback it runs every package;
 #   defeat     a selector that drops reverse dependencies misses a dependent, which the leaf case catches.
+#   worktree   a staged or unstaged edit and an untracked file select their package before any commit; a changed tree
+#              that reaches no package gives the gate's last line a reason; the commit-only defeat selects nothing
+#              (feature ci-selector-includes-working-tree-and-runtime-readers);
+#   reads      a change to a file a package declares in `[package.metadata.ci] reads` selects that package, the way
+#              forge-flowd reads ctl/scripts/install-flowd.sh; a selector that ignores `reads` misses it (defeat).
 #   symbol     level three's record (ci-merge-runs-select-by-symbol-graph) is stored beside the package selection in
 #              shadow mode, and falls back with a reason here: this fixture has no Sharp to build, a docs change has
 #              no Rust item, a full run is a full run. crates/sharp/tests/symbol_selection.rs runs the placed cases.
@@ -38,7 +40,7 @@ fail() {
 }
 
 W="$TMP/w"
-mkdir -p "$W/ci" "$W/crates/leaf/src" "$W/crates/mid/src" "$W/crates/top/src" "$W/crates/other/src" \
+mkdir -p "$W/ci" "$W/crates/flowd/src" "$W/crates/other/scripts" "$W/crates/leaf/src" "$W/crates/mid/src" "$W/crates/top/src" "$W/crates/other/src" \
   "$W/crates/web/src" "$W/web/src" "$W/crates/docsreader/src" "$W/blueprint/rules" "$W/scripts" "$W/docs"
 cat >"$W/Cargo.toml" <<'EOF'
 [workspace]
@@ -60,6 +62,10 @@ mk top top mid
 mk other other
 mk web web
 mk docsreader docsreader
+mk flowd flowd
+# flowd's tests run a script that belongs to `other`, with no Cargo edge between them (like ctl's install-flowd.sh).
+printf '\n[package.metadata.ci]\nreads = ["crates/other/scripts/install.sh"]\n' >>"$W/crates/flowd/Cargo.toml"
+echo "echo install" >"$W/crates/other/scripts/install.sh"
 printf '\n[package.metadata.ci]\nbun = ["webapp"]\n' >>"$W/crates/web/Cargo.toml"
 echo 'pub fn d() { let _ = include_str!("../../../docs/guide.md"); }' >"$W/crates/docsreader/src/lib.rs"
 echo '{"name": "webapp", "dependencies": {}}' >"$W/web/package.json"
@@ -88,16 +94,9 @@ cp "$ROOT/ci/select-packages.sh" "$ROOT/ci/affected-packages.py" "$W/ci/"
   git commit -q -m trunk
 )
 
-PKGS=(leaf mid top other web docsreader)
+PKGS=(leaf mid top other web docsreader flowd)
 
 # Run select_packages on a branch with the given change and print the result: "selected:<names>" on one line.
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) TEST: choose() commits every change (git add -A, git
-# commit below). Add an uncommitted path (a flag or a sibling choose_uncommitted that skips the add and commit): edit
-# crates/leaf/src/lib.rs and add an untracked file, and assert select_packages selects leaf mid top. Add a fixture
-# package with `[package.metadata.ci] reads = ["scripts/x.sh"]` (a ctl-like flowd and install-script pair) and
-# assert a change to that script selects it. Defeat run: in the fixture copy of ci/select-packages.sh swap
-# `git diff --name-only "$base"` back to `git diff --name-only "$base" HEAD`, and assert the uncommitted case selects
-# nothing.
 choose() { # args: shell snippet that changes the tree
   (
     cd "$W"
@@ -122,7 +121,7 @@ want() { # name expected snippet
   echo "  ok $1: $2"
 }
 
-ALL="docsreader leaf mid other top web"
+ALL="docsreader flowd leaf mid other top web"
 want leaf "leaf mid top" 'echo "// x" >>crates/leaf/src/lib.rs'
 want top "top" 'echo "// x" >>crates/top/src/lib.rs'
 want bun "web" 'echo "// x" >>web/src/app.ts'
@@ -134,6 +133,59 @@ want ci-dir "$ALL" 'echo "# x" >>ci/note.txt'
 want scripts-dir "$ALL" 'echo "# x" >>scripts/x.sh'
 want forgectl-yaml "$ALL" 'echo "# x" >>.forgectl.yaml'
 want lane-with-unplaced "$ALL" 'echo "r" >>blueprint/rules/a.yaml; echo x >stray.bin'
+want reads "flowd other" 'echo "# x" >>crates/other/scripts/install.sh'
+want reads-not-elsewhere "other" 'echo "// x" >>crates/other/src/lib.rs'
+
+# The working tree counts (CTL-N-3): the gate runs before a commit, so an edit nobody committed yet is the change.
+# Like choose, with no commit. $2 names the select-packages.sh to source (default the branch's). It writes the reason
+# the gate's last line would carry to $TMP/untested.
+choose_uncommitted() {
+  (
+    cd "$W"
+    git checkout -q -f -B branch main
+    eval "$1"
+    packages=("${PKGS[@]}")
+    # shellcheck disable=SC1090
+    . "${2:-ci/select-packages.sh}"
+    select_packages >"$TMP/log" 2>&1 || { cat "$TMP/log" >&2; exit 1; }
+    untested_reason 0 >"$TMP/untested"
+    echo "selected:$(printf '%s\n' "${selected[@]}" | sort | tr '\n' ' ')"
+    git checkout -q -f main
+    git clean -q -fd
+  )
+}
+want_uncommitted() { # name expected snippet
+  local got
+  got=$(choose_uncommitted "$3") || fail "$1: select_packages failed: $(cat "$TMP/log")"
+  [ "$got" = "selected:$2 " ] || fail "$1: wanted [$2] got [$got]. Log: $(cat "$TMP/log")"
+  echo "  ok $1: $2"
+}
+want_uncommitted worktree-unstaged "leaf mid top" 'echo "// x" >>crates/leaf/src/lib.rs'
+want_uncommitted worktree-staged "top" 'echo "// x" >>crates/top/src/lib.rs; git add crates/top/src/lib.rs'
+want_uncommitted worktree-untracked "other" 'echo "// x" >crates/other/src/new.rs'
+[ ! -s "$TMP/untested" ] || fail "worktree: a run that tested a package has an untested reason: $(cat "$TMP/untested")"
+want_uncommitted worktree-reads "flowd other" 'echo "# x" >>crates/other/scripts/install.sh'
+# A changed tree that reaches no package: the gate's last line carries a reason, never a bare OK.
+want_uncommitted worktree-lane "" 'echo "rule: b" >>blueprint/rules/a.yaml'
+grep -q "^1 files differ from trunk and reach no package" "$TMP/untested" ||
+  fail "worktree-lane: no reason for the gate's last line: [$(cat "$TMP/untested")]"
+echo "  ok worktree-lane: the untested reason is: $(cat "$TMP/untested")"
+# A tree that is trunk's has nothing to test and needs no reason.
+want_uncommitted worktree-clean "" ':'
+[ ! -s "$TMP/untested" ] || fail "worktree-clean: a clean tree has an untested reason: $(cat "$TMP/untested")"
+echo "  ok worktree-clean: a tree with no change ends in a bare OK"
+
+# Defeat: the commit-only diff (`git diff "$base" HEAD`) sees no uncommitted edit, so the same case selects nothing.
+worktree_diff='{ git diff --name-only --no-renames "$base" && git ls-files --others --exclude-standard; }'
+selector_text=$(cat "$ROOT/ci/select-packages.sh")
+[[ "$selector_text" == *"$worktree_diff"* ]] ||
+  fail "worktree defeat: the working-tree diff is not where the defeat expects it"
+printf '%s\n' "${selector_text/"$worktree_diff"/git diff --name-only \"\$base\" HEAD}" >"$TMP/commit-only.sh"
+grep -qF 'git diff --name-only "$base" HEAD' "$TMP/commit-only.sh" || fail "worktree defeat: the swap did not apply"
+got=$(choose_uncommitted 'echo "// x" >>crates/leaf/src/lib.rs' "$TMP/commit-only.sh") ||
+  fail "worktree defeat: select_packages failed: $(cat "$TMP/log")"
+[ "$got" = "selected: " ] || fail "worktree defeat: the commit-only diff should select nothing, got [$got]"
+echo "  ok worktree defeat: the commit-only diff selects nothing for an uncommitted edit"
 
 # The record names every package with a reason, selected or skipped.
 choose 'echo "// x" >>crates/leaf/src/lib.rs' >/dev/null
@@ -267,5 +319,20 @@ echo "  ok defeat: a selector without reverse dependencies selects [$got], not t
 # Restored: with trunk's selector back, the dependents are selected again, so the inter-crate change is tested.
 (cd "$W" && git checkout -q -f main && git reset -q --hard HEAD~1)
 want restored "leaf mid top" 'echo "// x" >>crates/leaf/src/lib.rs'
+
+# Defeat: trunk's selector ignores `reads`. The script change then misses flowd, which the reads case catches.
+(
+  cd "$W"
+  git checkout -q -f main
+  sed -i 's/^        for r in sorted(run_readers(reads, path)):$/        for r in ():/' ci/affected-packages.py
+  grep -q '^        for r in ():$' ci/affected-packages.py || { echo "the reads loop is not where the defeat expects it" >&2; exit 1; }
+  git add -A
+  git commit -q -m "defeat: ignore reads"
+) || fail "reads defeat: could not break the selector"
+got=$(choose 'echo "# x" >>crates/other/scripts/install.sh') || fail "reads defeat: select_packages failed"
+[ "$got" = "selected:other " ] || fail "reads defeat: a selector without reads should select only other, got [$got]"
+echo "  ok reads defeat: a selector without reads selects [$got], not flowd"
+(cd "$W" && git checkout -q -f main && git reset -q --hard HEAD~1)
+want reads-restored "flowd other" 'echo "# x" >>crates/other/scripts/install.sh'
 
 echo "ci-select-selftest: OK"

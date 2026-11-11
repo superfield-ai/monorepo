@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: the docstring below documents `builds` and `bun`;
-# add a paragraph for the new `[package.metadata.ci] reads = [...]` key: files of another package a test reads at run time.
 """Choose the packages a feature CI run must test: the changed ones and everything that depends on them.
 
 The set comes from `cargo metadata`, never from a hand-written list. A package's tests can only change when its
@@ -29,7 +27,19 @@ package.json packages named in its dependencies, and a Cargo package whose tests
   [package.metadata.ci]
   bun = ["superfield-studio"]
 
-so a change under the bun package selects that Cargo package. Blueprint is a lane: its Python and
+so a change under the bun package selects that Cargo package.
+
+A test that reads another package's files at run time, with no Cargo edge to it, declares the paths it reads,
+relative to the workspace root (`ci-selector-includes-working-tree-and-runtime-readers`):
+
+  [package.metadata.ci]
+  reads = ["ctl/scripts/install-flowd.sh"]
+
+A path is a file or a directory, and a directory covers everything under it. A changed path under one selects the
+declaring package, beside whatever else the change selects. `--check-builds` fails when a declared path does not exist,
+so a typo cannot hide a reader.
+
+Blueprint is a lane: its Python and
 YAML under blueprint/ is tested by blueprint/ci/gates.sh, which every mode of scripts/ci-gates.sh runs, so a change
 there selects no Cargo package. Any other file the graph cannot place selects everything.
 
@@ -154,11 +164,12 @@ def load_nodes(root, package_json_paths):
 
 
 def package_graph(meta, nodes=None):
-    """The package graph the selector walks: ({name: dir}, {name: set of names that depend on it}).
+    """The package graph the selector walks: ({name: dir}, {name: set of names that depend on it},
+    {declared run-time read path: set of names that read it}).
 
     Cargo edges come from the manifests (normal, dev and build), the `builds` list and the `bun` list are declared
     next to the code, and a bun package depends on the package.json packages it names. `nodes` are the bun packages,
-    keyed `bun:<name>`.
+    keyed `bun:<name>`. The read paths are the `reads` lists, declared next to the code.
     """
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
@@ -172,12 +183,12 @@ def package_graph(meta, nodes=None):
         dirs[nid] = n["dir"]
 
     rdeps = {name: set() for name in dirs}
+    reads = {}
     by_node_name = {n["name"]: nid for nid, n in nodes.items()}
     for p in pkgs.values():
         ci = (p.get("metadata") or {}).get("ci", {})
-        # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: read a run-time reader declaration,
-        # `[package.metadata.ci] reads = ["ctl/scripts/install-flowd.sh", "ctl/crates"]` (repo-relative paths or
-        # prefixes), and return it as a third value {path_prefix: set of reader names} for selection() to seed from.
+        for path in ci.get("reads", []):
+            reads.setdefault(path.rstrip("/"), set()).add(p["name"])
         edges = [d["name"] for d in p["dependencies"]] + list(ci.get("builds", []))
         for dep in edges:
             if dep in rdeps and dep != p["name"]:
@@ -190,7 +201,16 @@ def package_graph(meta, nodes=None):
             if dep in by_node_name and by_node_name[dep] != nid:
                 rdeps[by_node_name[dep]].add(nid)
 
-    return dirs, rdeps
+    return dirs, rdeps, reads
+
+
+def run_readers(reads, path):
+    """The packages that declare a run-time read of `path`: it is a declared path, or under one."""
+    out = set()
+    for prefix, names in reads.items():
+        if path == prefix or path.startswith(prefix + "/"):
+            out |= names
+    return out
 
 
 def closures(meta, nodes=None):
@@ -204,9 +224,8 @@ def closures(meta, nodes=None):
 
     Returns {"packages": {name: {"dir": dir, "closure": [names, sorted]}}, "lanes": [...]}.
     """
-    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: unpack the third return value of package_graph
-    # (ignore it here, or add the reads paths to the forward closure so forgectl fingerprints cover them).
-    dirs, rdeps = package_graph(meta, nodes)
+    # The `reads` paths are not packages, so the closure (a list of package names) cannot name them.
+    dirs, rdeps, _ = package_graph(meta, nodes)
     deps = {name: set() for name in dirs}
     for dep, users in rdeps.items():
         for user in users:
@@ -228,9 +247,7 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
 
     Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
     """
-    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: unpack the reader map
-    # (e.g. dirs, rdeps, run_readers = package_graph(...)) for the seeding at the changed-path loop below.
-    dirs, rdeps = package_graph(meta, nodes)
+    dirs, rdeps, reads = package_graph(meta, nodes)
 
     reader_pkgs = {}
     for path in readers:
@@ -248,8 +265,9 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
 
     seeds, lanes = {}, []
     for path in changed:
-        # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: before placing `path`, seed every package
-        # whose declared `reads` prefix matches it, with the reason "(a file <reader> reads at run time)" (CTL-N-4).
+        # A test that reads this file at run time is reached by it, wherever the file itself is placed (CTL-N-4).
+        for r in sorted(run_readers(reads, path)):
+            seeds.setdefault(r, []).append(f"{path} (a file {r} reads at run time)")
         o = owner(dirs, path)
         if o and not path.endswith("Cargo.lock"):
             seeds.setdefault(o, []).append(path)
@@ -326,6 +344,9 @@ def check_builds(meta, nodes=None):
         for b in ci.get("bun", []):
             if nodes is not None and b not in node_names:
                 bad.append(f"{p['name']} declares bun = [{b!r}], which is no package.json package in this repository")
+        for r in ci.get("reads", []):
+            if not os.path.exists(os.path.join(root, r)):
+                bad.append(f"{p['name']} declares reads = [{r!r}], which is no file or directory in this workspace")
         pdir = os.path.dirname(p["manifest_path"])
         known = {d["name"] for d in p["dependencies"]} | set(ci.get("builds", []))
         known.add(p["name"])
@@ -564,9 +585,26 @@ def selftest():
     assert got == ["mid", "other", "top"], got
     # Defeat: a leaf change must not be dropped because the changed package is outside the scope.
     assert run(["crates/leaf/src/lib.rs"]) != []
-    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) TEST: a package that declares
-    # `reads = ["crates/leaf/scripts/x.sh"]` is selected by a change to that file and to nothing else; drop the
-    # declaration and show it is no longer selected (defeat).
+    # A run-time reader: `other` reads a script that `leaf` holds. A change to it selects `other` beside leaf's set,
+    # a directory declaration covers the files under it, and a change elsewhere in leaf does not select `other`.
+    meta4 = json.loads(json.dumps(meta))
+    meta4["packages"][3]["metadata"] = {"ci": {"reads": ["crates/leaf/scripts/x.sh", "webkit/"]}}
+    got, _ = affected(meta4, ["crates/leaf/scripts/x.sh"], scope, readers, nodes=nodes)
+    assert got == ["mid", "other", "top"], got
+    got, _ = affected(meta4, ["webkit/sub/y.ts"], scope, readers, nodes=nodes)
+    assert got == ["other", "viaweb"], got
+    got, _ = affected(meta4, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes)
+    assert got == ["mid", "top"], got
+    sel4 = selection(meta4, ["crates/leaf/scripts/x.sh"], scope, readers, nodes=nodes)
+    assert sel4["packages"]["other"]["reason"] == (
+        "changed: crates/leaf/scripts/x.sh (a file other reads at run time)"), sel4["packages"]["other"]
+    # A declared read of a lane file selects the reader too, and the lane still runs.
+    meta4["packages"][3]["metadata"] = {"ci": {"reads": ["blueprint/engine"]}}
+    assert run(["blueprint/engine/serve.ts"]) == []
+    got, _ = affected(meta4, ["blueprint/engine/serve.ts"], scope, readers, nodes=nodes)
+    assert got == ["other"], got
+    # Defeat: without the declaration the reader is not selected.
+    assert "other" not in run(["crates/leaf/scripts/x.sh"])
 
     # Non-Cargo code. A bun package reaches the Cargo package that declares it, and the bun packages that name it.
     assert run(["web/src/app.ts"]) == ["viaweb"], run(["web/src/app.ts"])
@@ -606,8 +644,10 @@ def selftest():
     meta3 = json.loads(json.dumps(meta))
     meta3["packages"][3]["metadata"] = {"ci": {"builds": ["no-such-package"]}}
     meta3["packages"][4]["metadata"] = {"ci": {"bun": ["no-such-bun"]}}
+    meta3["packages"][5]["metadata"] = {"ci": {"bun": ["webapp"], "reads": ["no/such/path-for-selftest"]}}
     problems = check_builds(meta3, nodes)
     assert any("no-such-package" in b for b in problems) and any("no-such-bun" in b for b in problems), problems
+    assert any("no/such/path-for-selftest" in b for b in problems), problems
 
     # The forward closure forgectl fingerprints: the same edges walked the other way.
     cl = closures(meta, nodes)["packages"]

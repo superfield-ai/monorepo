@@ -567,10 +567,9 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   printf '%s\n' "${packages[@]}"
 
   step "affected packages"
-  # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: "the full run on trunk after merges" below implies
-  # a backstop the 25 October 2026 owner decision removed; say CI_FULL=1 is a by-hand full run.
   # The packages this change reaches, chosen by trunk's copy of the selector (owner decision of 24 October 2026,
-  # `ci-merge-runs-select-by-package-graph`). CI_FULL=1 tests every package: the full run on trunk after merges.
+  # `ci-merge-runs-select-by-package-graph`). The change includes uncommitted and untracked files. CI_FULL=1 tests
+  # every package: a full run by hand, which nothing schedules (no backstop, owner decision of 25 October 2026).
   select_packages
   # The platform lane has no wham code to drive: the selector's cdp-runner answer never applies to it.
   if [ "$mode" = "platform" ]; then run_cdp=0; fi
@@ -693,9 +692,8 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   # The cdp-runner unit tests count when they ran, so they are evidence too.
   ran_cdp=0
   if [ "$mode" = "ci" ] && [ "$run_cdp" = 1 ]; then ran_cdp=1; fi
-  # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: when nothing is selected but the tree differs from
-  # the base (`git status --porcelain` non-empty, or commits past the merge base), set a flag here, e.g.
-  # `nothing_tested_reason="no package selected for a changed tree"`, so the final line does not print a bare OK.
+  # A changed tree that reaches no package is said in the last line, never hidden behind a bare OK (CTL-N-3).
+  untested=$(untested_reason "$ran_cdp")
   if [ "${#selected[@]}" -eq 0 ] && [ "$ran_cdp" = 0 ]; then
     python3 ci/write-test-report.py --checks-only "$checks"
   else
@@ -721,6 +719,8 @@ if [ "$mode" = "full" ]; then
 fi
 
 end_step
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: when the flag above is set, end with
-# `ci-gates (<mode>): OK, but no package tested: <reason>` (or fail), never the bare OK below (CTL-N-3).
-printf '\nci-gates (%s): OK\n' "$mode"
+if [ -n "${untested:-}" ]; then
+  printf '\nci-gates (%s): OK, but no package tested: %s\n' "$mode" "$untested"
+else
+  printf '\nci-gates (%s): OK\n' "$mode"
+fi

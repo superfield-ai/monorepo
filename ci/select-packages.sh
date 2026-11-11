@@ -6,16 +6,17 @@
 #   CI_BASE=origin/main bash ci/select-packages.sh
 #   CI_FULL=1 bash ci/select-packages.sh  # every package
 #
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: the paragraph below calls the full run on trunk
-# "the backstop"; the owner decided on 25 October 2026 there is no backstop (strategy, "No backstop"). Say CI_FULL=1
-# is a by-hand full run and nothing schedules it.
 # Since the owner decision of 24 October 2026 (`ci-merge-runs-select-by-package-graph`) a run tests the packages the
-# change can reach: the changed packages and everything that depends on them, from `cargo metadata`
-# (ci/affected-packages.py). It prints every package it selected and skipped with the reason, and writes the same
-# record to $selection_json for the test report. A change that cannot be placed in a package selects them all, and so
-# does any trouble reading trunk. The selector and the list of documents come from trunk's commit, never from the
-# branch. CI_FULL=1 tests every package: the full run on trunk after merges is the backstop. CI_TRUNK names the trunk
-# ref (default main). It sets `selected`, `run_roundtrip`, and `run_cdp`.
+# change can reach: the changed packages, everything that depends on them, from `cargo metadata`
+# (ci/affected-packages.py), and every package that declares a run-time read of a changed file (`reads`). The changed
+# set is every file that differs from the merge base with trunk: commits, staged and unstaged edits, and untracked files
+# git does not ignore, so a gate run before a commit tests the uncommitted work. It prints every package it selected
+# and skipped with the reason, and writes the same record to $selection_json for the test report. A change that
+# cannot be placed in a package selects them all, and so does any trouble reading trunk. The selector and the list of
+# documents come from trunk's commit, never from the branch. CI_FULL=1 tests every package. It is a full run by
+# hand: nothing schedules one, and there is no backstop for what a scoped run skips (owner decision of 25 October
+# 2026, "No backstop" in docs/engineering-strategy.md). CI_TRUNK names the trunk ref (default main). It sets
+# `selected`, `run_roundtrip`, `run_cdp`, and `changed_count`.
 #
 # Level three, the symbol graph (`ci-merge-runs-select-by-symbol-graph`), runs in shadow mode after a scoped answer:
 # `sharp symbol-selection` walks rust-analyzer's references from the changed items to the tests that reach them, and
@@ -112,8 +113,18 @@ symbol_select() {
   fi
 }
 
+# Why a run tested no package although the tree differs from trunk, or nothing when it tested one or the tree is
+# trunk's. $1 is 1 when the cdp-runner tests ran. scripts/ci-gates.sh puts the reason in its last line, so a gate
+# that tested nothing never ends in a bare OK.
+untested_reason() {
+  if [ "${#selected[@]}" -eq 0 ] && [ "${1:-0}" = 0 ] && [ "${changed_count:-0}" -gt 0 ]; then
+    printf '%s files differ from trunk and reach no package, so only the file checks and lanes ran\n' "$changed_count"
+  fi
+}
+
 select_packages() {
   python3 ci/affected-packages.py --selftest
+  changed_count=0
   run_roundtrip=1
   run_cdp=1
   selected=("${packages[@]}")
@@ -129,9 +140,7 @@ select_packages() {
   fi
   local why=""
   if [ "${CI_FULL:-0}" = 1 ]; then
-    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: this printed reason repeats the "backstop"
-    # claim the 25 October 2026 owner decision withdrew; reword it to match the header comment.
-    why="CI_FULL=1: every package (the full run on trunk after merges, the backstop for what a scoped run skips)"
+    why="CI_FULL=1: every package (a full run by hand; nothing schedules one)"
   elif ! base=$(git merge-base HEAD "$trunk" 2>/dev/null) || [ -z "$base" ]; then
     why="no trunk ref ($trunk) to compare with, so every package runs"
   else
@@ -144,10 +153,11 @@ select_packages() {
       ! git show "$trunk:.forgectl.yaml" >"$pinned/forgectl.yaml" 2>/dev/null; then
       why="trunk ($trunk) holds no selector or no .forgectl.yaml, so every package runs"
     else
-      # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: commits only (CTL-N-3); build the changed set
-      # from `git diff --name-only "$base"` (working tree and index against base) plus
-      # `git ls-files --others --exclude-standard` (untracked), sorted and de-duplicated, into "$changed_file".
-      git diff --name-only "$base" HEAD >"$changed_file"
+      # The base against the working tree, not HEAD: commits, staged and unstaged edits (CTL-N-3). Untracked files
+      # git does not ignore count too. --no-renames lists a moved file's old path as well as its new one.
+      { git diff --name-only --no-renames "$base" && git ls-files --others --exclude-standard; } |
+        sort -u >"$changed_file"
+      changed_count=$(wc -l <"$changed_file")
       git ls-files '*package.json' | grep -v node_modules >"$pinned/nodes" || true
       grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git \
         'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$pinned/readers" || true
@@ -156,8 +166,8 @@ select_packages() {
       # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: drop ",cdp-runner" from the scope if Wham
       # is deleted and cdp-runner does not move out of wham/.
       scope=$(IFS=,; echo "${packages[*]},cdp-runner")
-      printf 'changed since %s: %s files; selector and document list from %s (%s)\n' \
-        "${base:0:9}" "$(wc -l <"$changed_file")" "$trunk" "$(git rev-parse --short "$trunk")"
+      printf 'changed since %s (commits, staged, unstaged, untracked): %s files; selector and document list from %s (%s)\n' \
+        "${base:0:9}" "$changed_count" "$trunk" "$(git rev-parse --short "$trunk")"
       if ! answer=$(python3 "$pinned/affected-packages.py" --metadata "$pinned/meta.json" --changed "$changed_file" \
         --readers "$pinned/readers" --scope "$scope" --nodes "$pinned/nodes" \
         --forgectl-yaml "$pinned/forgectl.yaml" --record "$selection_json"); then
