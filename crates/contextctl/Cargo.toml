@@ -22,11 +22,18 @@ required-features = ["harness"]
 default = ["harness"]
 harness = ["dep:clap"]
 
-# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `[package.metadata.ci] reads =
-# ["ctl/scripts/install-flowd.sh", "ctl/crates/flowd/tests/protected_install_support", "ctl/examples",
-# "ctl/docs/contextctl", "ctl/tests/ci_e2e_case_record.rs"]`: tests/continuation_e2e.rs includes flowd's
-# protected_install_support by #[path] (it runs ctl/scripts/install-flowd.sh), and tests/boundary.rs MOVED_READS
-# reads the rest at run time. contextctl depends on neither forge-flowd nor forgectl, so no change there selects it.
+# Run-time reads (ci/affected-packages.py): tests/continuation_e2e.rs includes flowd's protected_install_support by
+# #[path], which runs ctl/scripts/install-flowd.sh, and tests/boundary.rs (MOVED_READS) reads the rest. contextctl
+# depends on neither forge-flowd nor forgectl, so without this no change there selects it.
+[package.metadata.ci]
+reads = [
+  "ctl/scripts/install-flowd.sh",
+  "ctl/crates/flowd/tests/protected_install_support",
+  "ctl/examples",
+  "ctl/docs/contextctl",
+  "ctl/tests/ci_e2e_case_record.rs",
+]
+
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
