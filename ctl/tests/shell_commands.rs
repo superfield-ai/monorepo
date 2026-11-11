@@ -485,6 +485,8 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
         "import {} --force\nadd-feature later \"a later problem\" feature/later\nexit\n",
         backup.display()
     );
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the import round trip is removed, use session instead
+    // of session_with_flowd_grant here (no scratch flowd, no XDG redirection).
     // `import` is gate-family: a real scratch flowd grants it
     // (`flowd-gate-authority`).
     let out = session_with_flowd_grant(&repo, &store, &["import"], &script);
@@ -583,6 +585,8 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
 #[test]
 fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
     let (root, repo, store) = repo_and_store("import-no-file");
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the import round trip is removed, use session instead
+    // of session_with_flowd_grant here and reword the comment below.
     // A real scratch flowd grants `import` so this exercises `import`'s own
     // "stdin is the command stream" refusal rather than the gate authority
     // check ahead of it — `import` has needed gate authority since

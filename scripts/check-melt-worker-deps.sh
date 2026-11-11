@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: deleted with melt-worker, with its selftest and
+# its two lines in scripts/ci-gates.sh.
 # check-melt-worker-deps.sh — the worker's export path links no database (feature melt-worker-telemetry-via-api).
 #
 # A worker has zero database connectivity (blueprint WORKER-P-001, TQ-X-006). It exports spans and logs through the

@@ -24,6 +24,7 @@ The expert builder depends on an open release of the open products. Every open p
 
 Every customer starts with the same two products:
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the parenthesis below contrasts this remote with the on-prem Forge appliance of `docs/prd.md`; reword it with the owner's PRD decision. -->
 1. **The Superfield Git remote** (the owner's "forge"; not the on-prem Forge appliance of [`docs/prd.md`](../../docs/prd.md)). Platform cannot inspect, audit, test, or deploy code it does not hold in its own execution environment, so the remote comes before every other service.
 2. **Dave**, the Superfield agent (working name). After claim, the customer's agent opens a conversation with Dave. In onboarding mode Dave has the agent add the Superfield remote and push, then finds out which service the customer most likely needs: Blueprint code review, CI, a FastEnv task, a new Melt app, or a fully managed deployment on Melt. In support mode Dave answers questions about the customer's account, usage, and requests.
 
@@ -63,6 +64,9 @@ A customer may use any one-off service without Melt. A Melt application on manag
 8. **Create the company interface.** Platform gives the agent a versioned catalog of authorized API operations and UI components. The agent emits a Chord domain spec, previews it, runs Vamp completeness checks, and publishes only approved surfaces. Humans see the control panels and dashboards their company needs. [UI contract](ui-scheme.md).
 
 ## Requirements
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: P15 in the table below says a browser receives its "organization-assigned audience role"; the code has one role, `billing`, given by the pairing the agent holds (onboarding.md "Browser roles"); reconcile P15 with that. -->
+<!-- SCOUT(platform-remove-caller-as-executor-routes) DOC: row P6 below says the customer can publish artifacts; only the dispatcher publishes after this change, so reword it to retrieve only (an owner decision recorded in this canonical PRD). -->
 
 | ID | Requirement and acceptance evidence |
 |---|---|
@@ -108,6 +112,8 @@ EULA acceptance, withdrawal, and training-admission enforcement are implemented 
 - `POST /v1/models/train` checks the live grant again for every tenant whose data the dataset admitted, so a withdrawal after admission stops later training runs on that dataset.
 
 ## Service independence
+
+<!-- SCOUT(platform-edge-hygiene-and-dead-surface) DOC: the paragraph below says services are enabled "with owner-authorized verification", but any member session enables one (`projects.rs` enable); state who may enable a service as the code does, and name the surviving enable/disable route spelling once the aliases are deleted. -->
 
 Users can enable `audit`, `ci`, `task`, and `app` independently for a project once its code is on the Superfield remote. Projects have tenant-scoped identity (`project_id`), and repositories belong to projects. Services are disabled by default until explicitly enabled (`POST /v1/projects/:id/enable`) or disabled (`POST /v1/projects/:id/disable`) with owner-authorized verification and attributable audit records in `audit_log`. Each service receives a source snapshot from the remote, or an artifact built from it, through a controlled interface and returns a durable result. A Git push alone does not schedule an agent or deploy code, and requests for disabled services or foreign tenants are refused before expensive disk or execution work starts. Pre-existing repositories converge to projects idempotently through background data moves while preserving original Git remote URLs and source identity.
 

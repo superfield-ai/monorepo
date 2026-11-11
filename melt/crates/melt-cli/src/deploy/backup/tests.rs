@@ -596,6 +596,7 @@ fn backup_task(env: &Env) -> Option<(String, Option<String>, Option<String>)> {
 fn hosted_run(env: &Env, defeat: HostDefeat) -> HostedRun {
     use crate::scheduler_wiring::tests::Pki;
     use melt_queue::api::{WorkerApiHandler, WorkerApiServer, WorkerBinding};
+    // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
     use melt_worker::{QuicWorkerApi, Shutdown, WorkerConfig, WorkerScope};
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;

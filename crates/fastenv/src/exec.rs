@@ -569,6 +569,10 @@ impl Watch {
             }
         }
         if let Some((paths, limit)) = &self.disk {
+            // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: `unwrap_or(0)` makes a failed
+            // walk (e.g. `chmod 000` on a filled directory) read as zero bytes, so the limit never
+            // fires (FENV-N-7). A walk error must count as over the limit: return
+            // `StopReason::Disk` (or a new `StopReason::DiskUnmeasurable { limit_bytes }`) on any `Err`.
             let used: u64 = paths
                 .iter()
                 .map(|p| crate::du::walk_upper_bytes(p).unwrap_or(0))
@@ -1027,6 +1031,9 @@ mod tests {
         assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
+    // SCOUT(fastenv-volume-open-and-disk-limit-hardening) TEST: add
+    // `a_filled_directory_with_mode_000_trips_the_disk_limit`: the stand-in fills `upper/d`, runs
+    // `chmod 000 upper/d`, then sleeps; the watch stops it on the disk limit instead of reading 0.
     #[test]
     fn a_run_over_its_disk_limit_is_killed_and_says_why() {
         let dir = TempDir::new().unwrap();

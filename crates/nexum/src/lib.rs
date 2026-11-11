@@ -1,3 +1,6 @@
+// SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Nexum (about 4,895 source lines) has no dependent
+// crate and no `use nexum` outside this crate; the owner records keep (name consumer and milestone), flag, or delete in
+// docs/engineering-strategy.md, and a delete is filed as its own feature removing crates/nexum and its workspace member.
 //! Nexum component — Rust ingestion and query layer on the shared substrate.
 //!
 //! This crate implements:

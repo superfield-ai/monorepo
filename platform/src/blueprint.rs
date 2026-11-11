@@ -410,6 +410,7 @@ pub fn pins(
     Ok(Some((r.tool_version(), p.version.to_string())))
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: only the deleted caller publish/upload ops call this; delete it with them.
 /// Refuse a caller's own result or artifact for a Blueprint audit. Its result comes only from the pinned release,
 /// through the dispatcher. Other requests are untouched.
 pub fn refuse_caller_result(c: &mut Connection, request_id: &str) -> Result<(), Answer> {

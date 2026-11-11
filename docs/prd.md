@@ -1,5 +1,7 @@
 # Product Requirements Document
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: owner decision pending: this whole document describes the on-prem Forge appliance whose crates were removed on 2 November 2026 (`sf-remove-appliance-crates`). Rewrite it for the hosted Platform, or retire it with a one-line pointer to `platform/docs/prd.md`. -->
+
 > Canonical product requirements for Superfield — the product-facing source of truth. Implementation and vendor choices are out of scope here by design — see `architecture.md`. The product thesis is articulated in [`vision/unified-memory-layer.md`](./vision/unified-memory-layer.md). Terms used across the document corpus are pinned in the [Glossary](#11-glossary).
 
 ## 1. Problem Statement
@@ -9,6 +11,8 @@ Superfield's customer is a company with more than $10M in annual revenue that do
 The backlog persists because the traditional cost of building, _product-managing_, and _maintaining_ a small bespoke application is too high to justify against its individual value. Building it the conventional way scatters its life across disconnected systems — source in one place, issues in another, validation on a server fleet, runtime errors in an observability tool, the spec in a document nobody updates. A human can cross those boundaries; an autonomous agent cannot, because it reads the stale fact with the same confidence as the fresh one. So the distance from a signal to a corrective change stays measured in days or weeks, and a small app is never worth that overhead. The backlog is the visible symptom of a structural cost problem.
 
 A secondary cost is the toolchain itself. Conventional software delivery depends on a constellation of external services — source management, continuous integration, artifact storage, deployment orchestration — each maintained separately, each a boundary an agent must cross. These services were designed for human-paced workflows. Superfield does not outsource its core loop to them.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below defines the on-prem **Forge** as the installation root; the strategy sells a hosted Platform at `app.superfield.co`. Change with the PRD decision. -->
 
 Superfield attacks the backlog by collapsing both costs. The installation root is the **Forge** — one per company, the single surface through which the company provisions, manages, and operates all Superfield workloads. The Forge manages the company's knowledge base, source code, project management, and deployment: it is the source manager, the CI service, the artifact store, and the deployment controller in one. It is an appliance in the sense of an on-prem NAS or firewall: installed from a signed artifact and administered through a web console by a sysadmin-generalist — the same person who runs the company firewall and the Microsoft 365 tenant — never through a compiler or a config-file edit. Its execution environment is **fastenv**, Superfield's purpose-built execution environment: validation jobs and every app the Forge builds are required to run in fastenv, and moving the Forge itself into fastenv is a committed later step, scheduled as build-order step 7 in `technical-requirements.md` §4 (a target state until it lands — §9) — removing the need for general-purpose container orchestration.
 
@@ -67,6 +71,9 @@ Every role below must be staffable by the target customer — a company with no 
 - As an **Owner**, I want the Forge to deploy apps to whatever hosts it can access and observe, so that I can start with a single host for a proof of concept and expand to additional infrastructure as usage grows.
 - As an **Owner**, I want to select a certified policy template that governs which changes agents may ship autonomously and which require human approval, so that autonomy stays within the risk tolerance of the business without my having to author policy from scratch.
 - As an **Administrator**, I want to install, back up, and recover the Forge through its console the way I administer the company firewall or the Microsoft 365 tenant, so that operating Superfield never requires hiring an engineer.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the story below gives the partner a "customer appliance" fleet; no appliance exists. Change with the PRD decision. -->
+
 - As a **Partner operator**, I want to provision, monitor, upgrade, and check the health of every customer appliance I operate from one fleet-management surface, so that I can run Superfield for many customers without per-appliance toil.
 - As an **Owner**, I want every agent action and decision recorded with its reasoning, so that I can demonstrate control and accountability to auditors and regulators.
 - As a **Steerer**, I want to express what I want the software to do and have an agent infer the rest from how the software is actually used, so that I steer intent instead of authoring detailed specifications.
@@ -197,6 +204,9 @@ Canonical meanings for terms this document and its companions use. Where another
 - **Orchestrator** — in this document, only the CI job orchestrator seed app. The word has also named a daemon-control schema and a retired prototype stack elsewhere; those uses must be qualified, never bare.
 - **The loop** — the single core loop: intent → change → validation → review → deploy → signal. "Gardening loop" and "loop engine" name its implementation, not a different loop.
 - **fastenv** — Superfield's purpose-built execution environment; the target execution unit for all Superfield workloads (§9).
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the Blueprint entry below cites "the shipped loader's fail-open fallback" in `architecture.md`; that loader was removed with the appliance. Drop the citation, or point at the Blueprint engine's empty-rule-set handling (blueprint-engine-fails-closed-and-bounds-rule-disclosure). -->
+
 - **Blueprint** — the versioned rule set held in the brain; a binding input to the validation gate, fail-closed as target state (§9; the shipped loader's fail-open fallback is a documented defect — see `architecture.md`).
 - **Certified policy template** — a vendor-certified policy the Owner selects and tunes; the only way policy enters the system.
 - **Partner (MSP/VAR)** — a managed-service provider or value-added reseller operating appliances on customers' behalf; the primary sales and operations channel.

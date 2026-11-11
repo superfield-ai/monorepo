@@ -234,6 +234,10 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 
 fn grant() -> Grant {
     Grant {
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this fixture grant and the tests
+        // that send `register_mount`, `fork`, `diff`, `du`, `list`, `signal` or `gc` lines
+        // (host_hooks_host_paths_..., images_endpoints_mounts_..., forged_missing_and_malformed_...)
+        // must switch to served verbs for each name deleted from the gate table.
         ops: set(&[
             "fork",
             "exec",
@@ -260,6 +264,7 @@ fn grant() -> Grant {
         .into_iter()
         .collect(),
         mutation_budget: Some(10),
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
         delegate: false,
     }
 }
@@ -392,9 +397,16 @@ fn same_uid_workloads_with_different_grants_get_only_their_own() {
     assert_eq!(reason(c2.admit(&stop)), OPERATION_NOT_GRANTED);
 }
 
+// SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: add
+// `every_served_verb_has_exactly_one_row_in_the_gate_table` here: every verb the version 1 server
+// dispatches (hello, the queries, controller and nesting ops, the Envelope mutations) appears in
+// the one verb table exactly once, and no row names a verb with no server.
 #[test]
 fn every_read_and_every_mutation_checks_scope() {
     let w = world();
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: `list`, `adopt` and
+    // `register_mount` leave the gate table; replace them with served scoped verbs such as
+    // `remove` and `replace`.
     let ops = [
         "status",
         "list",
@@ -791,6 +803,12 @@ fn a_restart_refuses_every_token_until_recovery_completes_and_old_ones_after() {
 }
 
 // ---- delegation ---------------------------------------------------------------
+
+// SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: if `delegate_token` and `revoke_token`
+// are deleted, the delegation tests below (a_child_token_wider_than_its_parent_is_refused through
+// a_child_cannot_revoke_its_parent_or_an_unrelated_token) and the delegated holder in
+// expiry_and_descendant_revocation_hold_for_a_real_holder_on_the_sender_path go or are rewritten
+// to issue children through the library.
 
 fn delegating() -> Grant {
     let mut g = grant();

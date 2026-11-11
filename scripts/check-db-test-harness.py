@@ -21,6 +21,8 @@ import re
 import sys
 import tempfile
 
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this script serves only Nexum; it is deleted with
+# Nexum, with its step in scripts/ci-gates.sh.
 CRATES = ("crates/nexum",)
 
 RULES = [

@@ -31,6 +31,7 @@ fn release_tag_round_trips_through_the_proto_with_its_own_enum_value() {
 struct Recorder(Mutex<Vec<GateAction>>);
 
 impl GateBackend for Recorder {
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this double takes the new session argument.
     fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError> {
         self.0.lock().unwrap().push(action.clone());
         Ok(serde_json::json!({"output": "recorded"}))

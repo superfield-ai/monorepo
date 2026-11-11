@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this script serves only evals/; it is deleted if evals/ is.
 """eval-tier2-nightly-aggregate.py — corpus-envelope glue for issue #864.
 
 Wraps ONE scenario's existing per-scenario `result.json` (the #780

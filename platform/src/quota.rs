@@ -116,6 +116,9 @@ pub fn tenant_concurrent_request_limit() -> u64 {
     .unwrap_or(DEFAULT_TENANT_MAX_CONCURRENT_REQUESTS)
 }
 
+// SCOUT(platform-onboarding-rate-limit-and-purge) ADD: `pub struct OpenRouteRate` with
+// `pub fn from_env() -> Result<OpenRouteRate, String>` reading `PLATFORM_OPEN_ROUTE_RATE`, plus a limiter built from it
+// for the open-route layer.
 /// The push rate cap. A push is one `POST .../git-receive-pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushRate {

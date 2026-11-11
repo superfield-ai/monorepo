@@ -613,6 +613,8 @@ async fn handle_connect_tunnel(
     };
 
     // Reconstruct request with authorized secret
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: wrap `auth` in the ProxySlot guard before this point; the
+    // reconstruct-failure return below currently leaks the authorized slot (no end_with_core).
     let reconstructed = match vreq.reconstruct(&config.secret) {
         Ok(b) => b,
         Err(_) => {
@@ -624,6 +626,8 @@ async fn handle_connect_tunnel(
     };
 
     // Forward to upstream
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: pass the ProxySlot guard and `expires_at` here instead of
+    // `auth.request_hash`.
     forward_to_upstream(
         &target,
         &host,
@@ -700,6 +704,8 @@ async fn handle_direct_http(
         }
     };
 
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: wrap `auth` in the ProxySlot guard before this point; the
+    // reconstruct-failure return below currently leaks the authorized slot (no end_with_core).
     let reconstructed = match vreq.reconstruct(&config.secret) {
         Ok(b) => b,
         Err(_) => {
@@ -710,6 +716,8 @@ async fn handle_direct_http(
         }
     };
 
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: pass the ProxySlot guard and `expires_at` here instead of
+    // `auth.request_hash`.
     forward_to_upstream(
         &target,
         vreq.host(),
@@ -722,6 +730,11 @@ async fn handle_direct_http(
     .await;
 }
 
+// SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: keep core's `expires_at: u64` here too (today dropped), so the
+// upstream connect, TLS handshake and credential write can be bounded by the authorization window.
+// SCOUT(ccsd-proxy-slot-release-and-timeouts) ADD: a guard type `struct ProxySlot { core_socket: PathBuf, session_id:
+// [u8; 16], request_hash: [u8; 32], ended: bool }` built right after a successful authorize_with_core, with
+// `async fn end(self)` and an `impl Drop` that spawns end_with_core, so every exit path releases the slot.
 struct ProxyAuthOutcome {
     request_hash: [u8; 32],
 }
@@ -772,6 +785,8 @@ async fn authorize_with_core(
     let reply = Frame::decode_payload(&payload).map_err(|e| format!("decode error: {e}"))?;
 
     match reply.message {
+        // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: bind `expires_at` (and `authorized_at`) from the reply and
+        // return them in ProxyAuthOutcome instead of discarding them with `..`.
         Message::ProxyRequestAuthorized { request_hash, .. } => {
             Ok(ProxyAuthOutcome { request_hash })
         }
@@ -810,6 +825,9 @@ fn plan_upstream(config: &ProxyConfig) -> Result<UpstreamTransport, &'static str
     Ok(UpstreamTransport::Tls)
 }
 
+// SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: take the ProxySlot guard and `expires_at` instead of a bare
+// `request_hash`, so every early return below (connect error, bad server name, TLS error, write error) releases the slot.
+// Both callers (handle_connect_tunnel and handle_direct_http) pass the guard.
 async fn forward_to_upstream<S>(
     target: &str,
     host: &str,
@@ -825,6 +843,8 @@ async fn forward_to_upstream<S>(
         Some(addr) => addr.to_string(),
         None => target.to_string(),
     };
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: bound the connect with `tokio::time::timeout(<deadline no later
+    // than expires_at>, TcpStream::connect(..))`; the error return below leaks the slot today.
     let upstream_tcp = match TcpStream::connect(&connect_addr).await {
         Ok(t) => t,
         Err(e) => {
@@ -840,6 +860,8 @@ async fn forward_to_upstream<S>(
 
     match transport {
         UpstreamTransport::Tls => {
+            // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: the invalid-server-name return below leaks the slot today;
+            // the guard must release it.
             let server_name = match ServerName::try_from(host.to_string()) {
                 Ok(sn) => sn,
                 Err(_) => {
@@ -853,6 +875,8 @@ async fn forward_to_upstream<S>(
                 .with_root_certificates(config.upstream_ca_roots.clone())
                 .with_no_client_auth();
             let connector = TlsConnector::from(Arc::new(client_config));
+            // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: bound the TLS handshake with `tokio::time::timeout` by the
+            // authorization window; a handshake past the deadline is dropped with no credential byte written.
             let mut tls_upstream = match connector.connect(server_name, upstream_tcp).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -864,22 +888,33 @@ async fn forward_to_upstream<S>(
                 }
             };
 
+            // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: before this credential write, refuse if `config.now()` is at
+            // or past `expires_at` (or reauthorize with core first); the write-error return below leaks the slot today.
             if tls_upstream.write_all(&reconstructed).await.is_err() {
                 return;
             }
+            // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: pass the authorization instant (authorized_at / expires_at)
+            // as the new copy_stream argument so the reauthorization clock starts at authorization, not after connect and
+            // handshake. If forward_to_upstream now holds the ProxySlot guard, pass the guard's session in place of the bare
+            // request_hash too.
             let _ = copy_stream(&mut tls_upstream, client, config, request_hash).await;
         }
         #[cfg(feature = "test-plaintext-upstream")]
         UpstreamTransport::PlaintextForTest => {
             let mut tcp_stream = upstream_tcp;
+            // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: same expiry check and guard release as the TLS arm.
             if tcp_stream.write_all(&reconstructed).await.is_err() {
                 return;
             }
+            // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: same new copy_stream argument as the TLS arm: pass the
+            // authorization instant (authorized_at / expires_at) so the reauthorization clock starts at authorization.
             let _ = copy_stream(&mut tcp_stream, client, config, request_hash).await;
         }
     }
 
     // End proxy request in core
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) REMOVE: this fall-through-only end call; the ProxySlot guard's `end`
+    // (or Drop) replaces it on every path.
     let _ = end_with_core(&config.core_socket, config.session_id, request_hash).await;
 }
 
@@ -894,6 +929,8 @@ where
     C: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let mut buf = vec![0u8; 8192];
+    // SCOUT(ccsd-proxy-slot-release-and-timeouts) EDIT: the reauthorization clock starts here, after connect and
+    // handshake; start it at the authorization instant (pass it in from forward_to_upstream) so the window is not extended.
     let mut last_reauth = std::time::Instant::now();
     loop {
         // Check if stream needs reauthorization

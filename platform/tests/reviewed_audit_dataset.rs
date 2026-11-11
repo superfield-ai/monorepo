@@ -174,6 +174,8 @@ impl Api {
     }
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: this file files audits with no price catalog
+// loaded; load one and fund the tenant here once unpriced admission answers 503.
 fn start(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let release = dir.0.join("release");
@@ -371,6 +373,8 @@ fn tenant(api: &Api, scratch: &Dir) -> Agent {
     assert_eq!(
         a.post(
             api,
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+            // `/v1/projects/{pid}/services/audit/enable`.
             &format!("/v1/projects/{pid}/enable"),
             &json!({ "service": "audit" })
         )
@@ -413,6 +417,8 @@ struct Audited {
     report_sha256: String,
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
+// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
 /// File a Blueprint audit of `commit` and step its dispatch through the public API until it succeeds.
 fn audit(api: &Api, a: &Agent, key: &str, commit: &str) -> Audited {
     let filed = call(
@@ -862,6 +868,8 @@ fn a_reviewed_pilot_dataset_is_rebuilt_without_a_withdrawn_tenant_and_reproduces
     );
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: the "source that is not a Blueprint audit" case publishes a
+// generic result through the caller `/publish` route; produce it through the dispatcher instead.
 /// Criterion 1, refusals. Template variants split across train and held-out, a renamed family over the same source
 /// tree, a held-out scenario its labeler reviewed, an unreviewed scenario, a class its label contradicts, a rule the
 /// source's release does not name, and a source that is not a Blueprint audit are each refused by name, and nothing

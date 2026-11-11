@@ -337,6 +337,9 @@ where
         }
         async move {
             let (head, body) = req.into_parts();
+            // SCOUT(melt-http-one-path-normalization) ADD: fix the path's one canonical form here, before the health
+            // match, every middleware and the router read it. Proposed `fn canonical_path(path: &str) -> Option<&str>`:
+            // a trailing slash, an empty segment or a `.`/`..` segment gets 404 (or a redirect) by one documented rule.
             if head.method == http::Method::GET {
                 match head.uri.path() {
                     "/healthz" => return Ok::<_, std::convert::Infallible>(health(true)),

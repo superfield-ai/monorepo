@@ -1,3 +1,6 @@
+// SCOUT(platform-anti-sybil-signals-scout) DOC: decision pending: the module doc line 'That is how a second identity
+// from the same signals is refused credit' holds only for an honest client (each signal is free to forge); reword it
+// to match the owner decision recorded in billing.md.
 //! Who may take the up-to-$10 advance (`platform/docs/billing.md`, "Anti-Sybil policy, version 1", PRD P17).
 //!
 //! **The decision.** After claim, an agent asks Platform to score its signals. The decision is versioned
@@ -194,6 +197,9 @@ impl Signal {
     }
 }
 
+// SCOUT(platform-anti-sybil-signals-scout) EDIT: decision pending: the browser signal is a fresh P-256 key, free to
+// forge per identity; the scout states its forge cost here and the owner decides (cap the loss, add a signal the
+// server can verify, or drop the $10 advance).
 /// The browser signal: the agent's current, unrevoked pairing address, once its browser proved possession.
 fn browser_signal(c: &mut Connection, agent: &str) -> Result<Signal> {
     let r = c.query(
@@ -221,6 +227,8 @@ fn browser_signal(c: &mut Connection, agent: &str) -> Result<Signal> {
     })
 }
 
+// SCOUT(platform-anti-sybil-signals-scout) EDIT: decision pending: the device signal is any second fresh key that is
+// not an agent key, free to forge; trace it from `POST /v1/billing/eligibility` to the decision and cite these lines.
 /// The device signal: a device key, not an agent key, signed this agent's device challenge.
 fn device_signal(
     c: &mut Connection,
@@ -291,6 +299,8 @@ fn token_ok(text: &str, min: usize, max: usize, extra: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
 
+// SCOUT(platform-anti-sybil-signals-scout) EDIT: decision pending: the harness signal is a reported name plus any
+// 16-character installation ID, free to forge; a harness attestation is one candidate verifiable signal.
 /// The harness signal: a supported harness names its installation. Reported, not proven.
 fn harness_signal(report: Option<&Value>) -> Signal {
     let mut signal = Signal {
@@ -386,6 +396,9 @@ pub fn device_challenge(
     }))
 }
 
+// SCOUT(platform-anti-sybil-signals-scout) EDIT: decision pending: "one tenant per signal" binds only values a script
+// mints fresh per identity, so it stops only an honest client; the scout names the test that fails when all three
+// signals are forged, or states that none exists.
 /// Bind each verified signal to `tenant`, or find that another tenant holds it. One transaction, so two
 /// tenants that race for one signal cannot both hold it.
 fn bind_and_record(c: &mut Connection, d: &mut Decision, agent: &str) -> Result<()> {
@@ -437,6 +450,8 @@ fn bind_and_record(c: &mut Connection, d: &mut Decision, agent: &str) -> Result<
     Ok(())
 }
 
+// SCOUT(platform-anti-sybil-signals-scout) DOC: decision pending: trace anchor; `decide` scores the three signals and
+// calls `bind_and_record`; a cap, a verifiable signal, or dropping the advance changes behavior here.
 /// Score `agent`'s signals and record the decision. `request` is
 /// `{"device": {challenge_id, public_key, signature}, "harness": {name, installation_id, version}}`;
 /// either part may be left out, and then that signal is missing.
@@ -1178,6 +1193,11 @@ mod tests {
         assert!(matches!(status(&d, "harness"), Status::Invalid(_)));
     }
 
+    // SCOUT(platform-anti-sybil-signals-scout) TEST: decision pending: this unit test refuses the second identity only
+    // because it replays the SAME device key and installation_id, so it pins a claim that holds only for an honest
+    // client. It does not forge fresh signals per identity, so it does not fail when all three are forged. Change it
+    // (a forged-fresh-signals sibling, a reword, or removal) if the owner caps the loss, adds a server-verifiable
+    // signal, or drops the advance.
     #[test]
     fn a_second_identity_from_the_same_signals_is_refused_credit() {
         let pg = melt_runtime::testpg::start();

@@ -252,6 +252,8 @@ async fn test_orphaned_temp_file_sweep_on_startup() {
     }
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: ignored test that calls the deleted
+// CancelOperation through the client; delete it, or move its capacity checks onto the durable store directly.
 #[tokio::test]
 #[ignore = "V1 RPCs unsupported in V2"]
 async fn test_admit_or_busy_capacity_and_control_reservation() {
@@ -349,6 +351,8 @@ async fn test_admit_or_busy_capacity_and_control_reservation() {
     assert_eq!(cancel_res2.operation_id, op2);
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: ignored test that calls the deleted
+// LookupRequest through the client; delete it, or move it onto the durable store directly.
 #[tokio::test]
 #[ignore = "V1 RPCs unsupported in V2"]
 async fn test_idempotency_recovery_conflict_and_retention_expiry() {
@@ -594,6 +598,8 @@ async fn test_state_machine_transitions_and_crash_recovery() {
         .is_ok());
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: ignored test that calls the deleted
+// GetOperation and LookupRequest through the client; delete it, or move it onto the durable store directly.
 #[tokio::test]
 #[ignore = "V1 RPCs unsupported in V2"]
 async fn test_read_scope_isolation_for_operations() {
@@ -698,6 +704,8 @@ async fn test_read_scope_isolation_for_operations() {
     }
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: ignored test that calls the deleted
+// GetOperation through the client; delete it, or check the final state through WatchOperation instead.
 #[tokio::test]
 #[ignore = "V1 RPCs unsupported in V2"]
 async fn test_watch_sequence_resumption_and_disconnect_survival() {

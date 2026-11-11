@@ -104,6 +104,8 @@ fn ready_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     );
     git(&repo, &["push", "-q", "origin", "main"]);
 
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: this scratch flowd only grants set-ci
+    // for the setup below; drop it and setup_xdg if set-ci no longer round-trips to flowd.
     let (setup_socket, _log_root) = start_scratch_flowd_granting(&["set-ci"], None);
     let setup_xdg = xdg_config_home_for(&setup_socket);
     for args in [
@@ -283,6 +285,9 @@ fn policy_and_a_passing_run_pushes_a_real_merge() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the round trip is removed for plan-only
+// commands, drop the set-ci, set-default-branch and import cases from `cases` below (they no longer reach flowd, so
+// no EXIT_CAPABILITY); keep merge-feature and add release-tag.
 /// Test plan item: the refusal path for each gate-family
 /// commands, exercised once — a flowd is running, but its policy grants
 /// nothing.
@@ -325,6 +330,8 @@ fn the_refusal_path_is_exercised_once_for_each_gate_family_command() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: this test drives set-ci through a
+// no-grant flowd; if set-ci leaves the gate family, drive merge-feature instead (or remove the test).
 /// The flowd refusal for a gate-family command names the policy file beside
 /// flowd's `--config`, never a fixed root `etc` path, because a user-mode
 /// flowd loads a file somewhere else (`flowd-messages-name-loaded-config`).
@@ -391,6 +398,8 @@ fn gate_commands_are_decided_by_flowd_only() {
     assert!(!is_gate_command(&Commands::Pr {
         command: PrCommands::List
     }));
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if set-ci, set-default-branch, import
+    // and adopt-merged stop being gate-family, remove them from this expected list and from the gate_cmds loop above.
     assert_eq!(
         gate_commands(),
         vec![
@@ -422,6 +431,10 @@ fn gate_commands_are_decided_by_flowd_only() {
     );
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) TEST: add
+// `fn a_flowd_socket_the_caller_chose_does_not_decide_adopt_merged()`: point FLOWD_SOCKET at a stub listener that
+// answers `done` to any gate frame, run `forgectl adopt-merged <id> --commit main`, and assert the decided behaviour
+// (decision pending: either adopt-merged never contacts the socket, or the stub socket is ignored for a root-owned path).
 /// The classifier is complete: every gate command it names is a subcommand
 /// clap accepts, and the read-only and reality-recording commands are not
 /// gate-family. The match itself is exhaustive, so a new command is a compile

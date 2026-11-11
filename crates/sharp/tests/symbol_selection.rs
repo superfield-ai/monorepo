@@ -276,6 +276,9 @@ impl Fixture {
     /// Run `select_packages` as `scripts/ci-gates.sh` does and return the
     /// selection record and the log.
     fn select(&self) -> (Value, String) {
+        // SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: record.json lands untracked inside the
+        // fixture worktree. Once the changed set includes untracked files, the next case in the loop sees it as a
+        // file in no package and selects everything. Write the record outside the worktree, or add it to .gitignore.
         let record = self.dir.join("record.json");
         let script = format!(
             "set -euo pipefail; . ci/select-packages.sh; packages=(leaf mid top); select_packages; cp \"$selection_json\" {}",

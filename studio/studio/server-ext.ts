@@ -80,6 +80,8 @@ export interface ForkSessionOptions {
   sessionId?: string;
   // Optional agent actor to server-vouch on the new session (so the forked session's
   // OWN agent is privileged token-free, exactly like the up-front sessions in main()).
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: this name is no longer vouched; it only names the actor
+  // that joins with the secret forkSession mints.
   agentActor?: string;
   // Whether the forked EDITABLE session should attach a generation loop (see the
   // decision recorded in architecture §5). This module only DECLARES the intent; spawning
@@ -98,6 +100,8 @@ export interface ForkResult {
   // to the REQUESTING operator as a non-authoritative reply — never broadcast (secret).
   token: string;
   // The vouched agent actor id, or null if none was requested.
+  // SCOUT(studio-token-gate-origin-and-baseline) ADD: a `vouch: string | null` field, the one-time secret the
+  // fork's agent loop joins with; the agent actor name stops being a credential.
   agentActor: string | null;
   // Whether studio/bin should attach a generation loop to this fork (the §10 decision).
   attachLoop: boolean;
@@ -186,6 +190,9 @@ interface StudioSessionState {
 export interface StudioExt extends HubExtension {
   registerToken(sessionId: string, token: string): void;
   hasToken(sessionId: string): boolean;
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: replace both with `vouchConnection(sessionId: string): string`
+  // and a secret-based check such as `consumeVouch(sessionId: string, secret: string): boolean`; drop the name-keyed
+  // isVouched from the public surface.
   vouchActor(sessionId: string, actor: string): void;
   isVouched(sessionId: string, actor: string | null): boolean;
   markAgent(sessionId: string, label?: string): void;
@@ -270,6 +277,8 @@ export function fanOutToClients(
  * Each call site consumes the field(s) its path needs (an up-front session mints both;
  * `forkSession` mints the token while its agent actor rides in from the fork frame).
  */
+// SCOUT(studio-token-gate-origin-and-baseline) EDIT: `agentActor` stays a display name only; the credential is the
+// per-connection vouch secret from `vouchConnection`; update the doc comment above to match.
 export function mintSessionCredentials(): { token: string; agentActor: string } {
   return {
     token: randomBytes(24).toString('hex'),
@@ -287,6 +296,8 @@ export function createStudioExt(hub: SessionHub): StudioExt {
   // (or be a vouched actor) or it is silently downgraded to `watch`. A session id
   // ABSENT here is un-tokened and accepts role claims as-is (non-breaking default).
   const tokens = new Map<string, string>();
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: key vouching by a server-held per-connection secret, not by actor
+  // name: store `Map<sessionId, Set<vouchSecretHash>>` and have the agent present the one-time secret on join (SUITE-1).
   // Server-vouched actor ids per session. The studio's OWN agent actor cannot carry
   // a token through the (frozen) browser runtime, so bin/studio vouches its agent
   // actor — a random nonce only the studio knows — server-side; a vouched actor is
@@ -453,6 +464,9 @@ export function createStudioExt(hub: SessionHub): StudioExt {
     // is privileged token-free, exactly like an up-front session's agent. Single-sourced
     // through mintSessionCredentials so its format matches every other mint site. An
     // editable fork attaches a loop by default; a caller may request a read-only fork.
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the fork mints the name-based agent actor here and
+    // forkSession vouches it by name; have forkSession mint a vouch secret via the new `vouchConnection`, carry it in
+    // the ForkResult to studio/bin's onFork, and never put it in the `session-forked` reply below.
     const agentActor = mintSessionCredentials().agentActor;
     const attachLoop = msg.attachLoop !== false;
     const result = ext.forkSession({ from: msg.from, agentActor, attachLoop });
@@ -478,6 +492,8 @@ export function createStudioExt(hub: SessionHub): StudioExt {
     return m;
   };
 
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: remove or replace with a hashed one-time-secret lookup,
+  // constant-time compare, single use (e.g. `consumeVouch(sessionId, secret)`), instead of matching the actor name.
   function isVouched(sessionId: string, actor: string | null): boolean {
     if (actor == null) return false;
     const set = vouched.get(sessionId);
@@ -503,6 +519,11 @@ export function createStudioExt(hub: SessionHub): StudioExt {
     beforeJoin(ctx: JoinContext): JoinContext {
       if (tokens.has(ctx.session) && roleIsPrivileged(ctx.sessionObj.authority, ctx.role)) {
         const presented = typeof ctx.token === 'string' ? ctx.token : '';
+        // SCOUT(studio-token-gate-origin-and-baseline) EDIT: replace `isVouched(ctx.session, ctx.actor)` with a check of a
+        // vouch secret carried by the join (constant-time, single use, bound to this connection); the actor name alone never
+        // authenticates, and a second connection under a vouched actor is refused (SUITE-1).
+        // SCOUT(studio-token-gate-origin-and-baseline) TEST: `a_tokenless_join_with_the_agent_actor_name_is_bound_to_watch`;
+        // the defeat run restores name-based vouching and shows it gets operator rights.
         const authed =
           tokenMatches(presented, tokens.get(ctx.session) ?? '') ||
           isVouched(ctx.session, ctx.actor);
@@ -568,6 +589,8 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       return tokens.has(sessionId);
     },
 
+    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: change to `vouchConnection(sessionId: string): string` that mints
+    // and returns a one-time vouch secret for the agent, handed over out of band; update callers in handleFork and bin/studio.ts.
     /**
      * Vouch a specific actor id on a session: a join from this actor is authenticated
      * for a privileged role WITHOUT a token. Used by bin/studio so its OWN agent actor
@@ -722,6 +745,8 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       this.registerToken(sessionId, token);
       const agentActor =
         typeof opts.agentActor === 'string' && opts.agentActor ? opts.agentActor : null;
+      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: vouch with the new secret-based call and return the secret
+      // in the fork result instead of relying on the agent actor name.
       if (agentActor) this.vouchActor(sessionId, agentActor);
       // (c) declare the generation-loop decision (studio/bin acts on it).
       const attachLoop = opts.attachLoop ?? true;
@@ -750,6 +775,9 @@ export function createStudioExt(hub: SessionHub): StudioExt {
             seed: s.seedName,
             label: m.label,
             createdAt: s.createdAt,
+            // SCOUT(studio-token-gate-origin-and-baseline) EDIT: this pre-join `session-list` leaks the vouched agent
+            // actor name to tokenless clients (SUITE-1); once vouching is secret-based the name is harmless, else filter
+            // vouched actors out of this presence.
             presence: s.presence(),
             watchers: watcherCount(s.id),
             hasFrame: m.lastFrame != null,

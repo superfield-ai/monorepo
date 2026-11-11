@@ -103,6 +103,8 @@ impl Drop for Api {
     }
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: this file files audits with no price catalog
+// loaded; load one and fund the tenant here once unpriced admission answers 503.
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
@@ -288,6 +290,8 @@ fn setup_repo_and_project(api: &Api, a: &Agent, scratch: &Dir) -> String {
 
     for s in ["audit", "ci", "task", "app"] {
         let en = call(
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+            // `/v1/projects/{pid}/services/{s}/enable`.
             &format!("{}/v1/projects/{pid}/enable", api.origin),
             "POST",
             Some(&a.token),
@@ -305,6 +309,8 @@ fn setup_repo_and_project(api: &Api, a: &Agent, scratch: &Dir) -> String {
     sha
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test produces audit results by posting the caller's
+// `/v1/requests/:id/publish`; drive the dispatcher to publish them instead.
 #[test]
 fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     let pg = melt_runtime::testpg::start();
@@ -724,6 +730,8 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     assert_eq!(sf_json["withdrawn"], true);
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: publishes through the caller `/publish` route; switch to a
+// dispatcher-published result.
 /// One tenant's agent with one published audit result under an accepted EULA.
 fn tenant_with_audit(api: &Api, tag: &str) -> (Agent, String) {
     let a = claim(&api.origin);

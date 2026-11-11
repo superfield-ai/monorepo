@@ -110,6 +110,8 @@ describe('commit path composes with agent/publish.ts to persist a version of rec
 
       // The SAME closure shape studio/bin/studio.ts wires: resolve the session's live
       // spec, publish it under the operator-named (or default) version of record.
+      // SCOUT(studio-token-gate-origin-and-baseline) TEST: adjust to the publish guard (target name or roles/actions pin)
+      // chosen for SUITE-2; the default-name test below that reads back baseline.json changes with it.
       const loop = spawnPublishOnCommit({
         publish: ({ name }) =>
           publishFixture({ projectDir, name: name && name.trim() ? name.trim() : 'baseline', spec: currentSpec }),
@@ -129,6 +131,8 @@ describe('commit path composes with agent/publish.ts to persist a version of rec
     const projectDir = mkdtempSync(join(tmpdir(), 'sf-commit-'));
     try {
       const spec = { name: 'defaulted' };
+      // SCOUT(studio-token-gate-origin-and-baseline) TEST: adjust this default-name case and its baseline.json read-back
+      // to the SUITE-2 publish guard.
       const loop = spawnPublishOnCommit({
         publish: ({ name }) =>
           publishFixture({ projectDir, name: name && name.trim() ? name.trim() : 'baseline', spec }),

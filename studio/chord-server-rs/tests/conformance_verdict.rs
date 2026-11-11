@@ -21,6 +21,9 @@ use chord_server_rs::pin::verify_contract_pin;
 use chord_server_rs::{capability_registry, component_registry, validate_spec, Observation};
 use serde_json::Value;
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add the reject vectors `script-key`,
+// `extra-property` and `bad-prop-type` (each expecting verdict reject with kind `schema`) to this list and to
+// chord/conformance/vectors/verdict/; the defeat run restores the six-fact check and shows `script-key` passes.
 /// The four verdict vectors frozen at `runtimeVersion` 1
 /// (`chord/conformance/vectors/verdict/README.md`).
 const FROZEN_VERDICT_VECTORS: [&str; 4] = [
@@ -112,6 +115,8 @@ fn all_verdict_vectors_are_graded_and_pass() {
         ))
         .unwrap_or_else(|err| panic!("failed to parse expected observation for {basename}: {err}"));
 
+        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: pass the compiled schema validator once
+        // validate_spec takes it.
         let observed = validate_spec(&spec, &known_components, &known_capabilities);
 
         assert_eq!(

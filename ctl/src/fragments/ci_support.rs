@@ -475,6 +475,8 @@ fn run_node_command(
             let signer = node::Signer::for_config(config);
             let result = match action {
                 ClaimOwnerAction::Show => {
+                    // SCOUT(forgectl-build-output-release-path-safety) EDIT: add an Err arm that prints the damaged
+                    // record's error and refuses, once claim_owner::read returns a Result.
                     match forge_core::claim_owner::read(&store) {
                         Some(c) => println!("epoch {}: owner {}", c.epoch, c.owner),
                         None => println!("No claim owner configured."),

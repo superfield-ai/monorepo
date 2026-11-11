@@ -114,6 +114,9 @@ pub const MAX_FRAME_BYTES: usize = 4 << 10;
 /// How long a connect to a declared destination may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+// SCOUT(fastenv-egress-slots-survive-and-revoke) DOC: an egress slot's wait for the job's open frame
+// must not use this 30 second bound (FENV-N-3); reword to "how long either half waits for a reply
+// frame, or for the frames after an open", and give the open wait its own rule.
 /// How long either half waits for the other's open or reply frame.
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1313,6 +1316,9 @@ fn pump_with(
                     taken = taken.saturating_add(got as u64);
                     last_moved = Instant::now();
                 }
+                // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: a job-side read error only
+                // clears `a_open` and leaves the destination side open (FENV-N-4). Also
+                // `shutdown(b, SHUT_WR)` here, as the `Ok(0)` arm above does.
                 Err(_) => a_open = false,
             }
         }
@@ -1336,6 +1342,10 @@ fn pump_with(
                     taken = taken.saturating_add(got as u64);
                     last_moved = Instant::now();
                 }
+                // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: a destination read error (e.g.
+                // a TCP reset) only clears `b_open` and leaves the job side open, so the loop spins
+                // (FENV-N-4). Also `shutdown(a, SHUT_WR)` here, as the `Ok(0)` arm does (same for the
+                // `a` side's `Err` arm above).
                 Err(_) => b_open = false,
             }
         }
@@ -1369,6 +1379,10 @@ fn pump_with(
                 }
             }
         }
+        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: no branch handles POLLHUP alone, and a
+        // closed side stays in the poll set with no events, so poll returns at once every turn.
+        // Treat POLLHUP like POLLERR here, and set a closed side's pollfd `fd` to -1 when the set is
+        // built above, so the pump exits on hang-up.
         if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0) && ba_at >= ba_len {
             a_open = false;
         }
@@ -2004,6 +2018,8 @@ impl Setup {
         }
         let release = |ledger: &Option<(Arc<Ledger>, String)>| {
             if let Some((l, _)) = ledger {
+                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: relay-budget holder, no cgroup to
+                // confirm; take the named non-incarnation entry point or list as exempt in the grep test.
                 let _ = l.release(&holder(&incarnation));
             }
         };
@@ -2448,6 +2464,13 @@ impl Relay {
         let Some(raw) = self.take(e, s) else {
             return;
         };
+        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: the open wait times out 30 seconds
+        // after `prepare` and the slot is dead for the job's life (FENV-N-3). Wait for the open in
+        // FRAME_TIMEOUT ticks with no fixed deadline, ended only by `close` (and by EOF, which is still
+        // `agent_gone`); a tick timeout is not `agent_gone`. Revoke and expiry are answered, not exits:
+        // an unspent slot keeps waiting so its next open reads `relay-revoked` or `relay-expired` (the
+        // job's deadline is the expiry), as Relay::revoke and tests/network_relay.rs
+        // revocation_closes_a_pair_in_flight_and_refuses_the_next_open expect.
         let open: Open = match read_frame(raw, FRAME_TIMEOUT) {
             Ok(Some(o)) => o,
             // The agent closed without opening, or died: the job has no
@@ -2713,6 +2736,12 @@ impl Relay {
         }
         self.note_open(&to.to_string());
         self.mark_live(e, s, true);
+        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: a revoke during the connect above
+        // skipped this slot because it was not yet live (FENV-N-5). Re-read `self.inner.revoked`
+        // after `mark_live`; if set, shut the slot and the peer both ways, mark not live, call
+        // `self.note_closed(Carried::default())` (note_open above already counted the pair live),
+        // drop `stream` (or close `peer` if the check lands after into_raw_fd) and return without
+        // pumping.
         let peer = stream.into_raw_fd();
         let carried = pump(slot, peer, cap).unwrap_or_default();
         // SAFETY: a descriptor this function took ownership of.
@@ -2801,6 +2830,10 @@ impl Relay {
         let name = self.inner.endpoints[e].declared.name.clone();
         self.note_open(&format!("job:{name}"));
         self.mark_live(e, at, true);
+        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: same FENV-N-5 hole as connect_and_pump:
+        // a Relay::revoke during the reply wait above skipped this slot because it was not yet live.
+        // Re-read `self.inner.revoked` here; if set, shutdown(raw, SHUT_RDWR), drop the accepted
+        // `stream`, mark_live(false), note_closed(Carried::default()) and return without pumping.
         let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
         let peer = stream.into_raw_fd();
         let carried = pump(raw, peer, cap).unwrap_or_default();
@@ -3097,6 +3130,8 @@ impl Relay {
             drop(l);
         }
         if let Some((ledger, _)) = &self.inner.ledger {
+            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: relay-budget holder, no cgroup to
+            // confirm; take the named non-incarnation entry point or list as exempt in the grep test.
             let _ = ledger.release(&holder(&self.inner.incarnation));
         }
     }
@@ -3188,6 +3223,8 @@ impl Drop for Inner {
         }
         if let Some((ledger, _)) = &self.ledger {
             if !self.closed.load(Ordering::SeqCst) {
+                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: relay-budget holder, no cgroup to
+                // confirm; take the named non-incarnation entry point or list as exempt in the grep test.
                 let _ = ledger.release(&holder(&self.incarnation));
             }
         }

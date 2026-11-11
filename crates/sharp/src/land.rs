@@ -171,6 +171,9 @@ pub fn parse_policy_toml(text: &str) -> Policy {
     p
 }
 
+// SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: every caller must pass the trunk tree here
+// (land::gate, land::push_remote and projection_git::honesty_terms); consider renaming to `load_trunk_policy(repo, trunk)` so a candidate
+// tree cannot be passed by mistake.
 /// The policy held in `tree`, if `.sharp/policy.toml` is there.
 pub fn load_policy(repo: &Repo, tree: ObjectId) -> Result<Policy, SharpError> {
     match gitlib::tree_lookup(repo, tree, ".sharp/policy.toml")? {
@@ -268,6 +271,9 @@ fn tail(bytes: &[u8]) -> String {
 /// pre-merge hooks there, delete the directory, report. Never moves a ref.
 pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, SharpError> {
     let started = Instant::now();
+    // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: load the policy from `trunk`'s tree (the target
+    // tip), never from `tree`, the candidate projection a changeset controls (SUITE-9); `trunk` is a commit, so resolve
+    // its tree first. Only after the keep decision in orphan-code-keep-or-delete-decisions.
     let policy = load_policy(repo, tree)?;
     let detected = detect_gate(repo, tree, &policy)?;
     let timeout_secs = policy
@@ -399,6 +405,9 @@ fn gate_in(
                 return Ok(());
             }
         }
+        // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: discover the pre-merge veto hooks from
+        // trunk's `.sharp/hooks/pre-merge`, not from the checked-out candidate `dir`, so a changeset cannot delete or
+        // replace its own veto (SUITE-9).
         // Hooks run in the same directory with the hooks.rs contract (§7).
         let found = hooks::discover_hooks(dir, hooks::HookEvent::PreMerge).await?;
         report.hooks_run = found.len();
@@ -572,6 +581,9 @@ fn open_episode(repo: &Repo) -> Result<Option<String>, SharpError> {
 /// The remote a landing pushes to: the policy's, else `origin` when it is
 /// configured. `None` means no push.
 fn push_remote(repo: &Repo, tree: ObjectId) -> Result<Option<(String, String)>, SharpError> {
+    // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: read the push policy from trunk's tree before
+    // the landing, not the candidate `tree`, so a changeset cannot set `[push] remote`; change push_remote's signature to
+    // take that trunk tree and update both callers (the single land push and the batch push at the end).
     let policy = load_policy(repo, tree)?;
     let name = policy.push_remote.unwrap_or_else(|| "origin".into());
     Ok(gitlib::remote_url(repo, &name, true)?.map(|url| (name, url)))
@@ -711,6 +723,8 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
         // 6. the push
         let mut push_json = json!({ "skipped": "--no-push" });
         if !opts.no_push {
+            // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: pass the pre-landing trunk tree, not the
+            // candidate's `p.tree`.
             match push_remote(repo, p.tree)? {
                 None => push_json = json!({ "skipped": "no push remote configured" }),
                 Some((name, url)) => match gitlib::push(repo, &url, &target_ref, commit) {
@@ -1140,6 +1154,8 @@ pub fn fission(
     // One push at the end; a rejection here is a lost swap the caller retries.
     let mut push_json = json!({ "skipped": "--no-push" });
     if !opts.no_push && !landed.is_empty() {
+        // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: `trunk` here is the post-landing tip, so its
+        // tree carries the landed changesets' policy; pass the trunk tree captured before the batch landed.
         let tree = gitlib::read_commit(repo, trunk)?.tree;
         match push_remote(repo, tree)? {
             None => push_json = json!({ "skipped": "no push remote configured" }),
@@ -1366,6 +1382,10 @@ mod tests {
         );
     }
 
+    // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) TEST: add
+    // `a_candidate_that_edits_the_policy_file_is_gated_by_trunks_policy` (trunk's policy runs a failing gate, the
+    // branch sets `[gate] command = "true"` and deletes the veto hook; land refuses and main stays at base). The defeat
+    // run reads policy from the candidate again and shows this test lands.
     #[test]
     fn remembered_gate_survives_projection_invalidation() {
         let dir = tempfile::tempdir().unwrap();

@@ -73,6 +73,10 @@ pub fn is_agent_volume_query(q: &str) -> bool {
     AGENT_VOLUME_QUERIES.contains(&q)
 }
 
+// SCOUT(fastenv-volume-open-and-disk-limit-hardening) ADD: a VolumeDefeat variant (e.g. OpenByPath)
+// that makes the read and append paths open by path again, plus the debug-only test hook between
+// walk and open, so the defeat run in the symlink-swap test (TEST marker in the tests below) can
+// show the host file is read.
 /// Switches that turn one protection off so a test can show it is load-bearing. Debug builds only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VolumeDefeat {
@@ -374,6 +378,9 @@ impl VolumeStore {
         let mut parent = tree.clone();
         for c in &comps[..comps.len() - 1] {
             parent.push(c);
+            // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: this parent lstat by path feeds
+            // the create and append opens below and races a symlink swap; replace the walk with an
+            // O_NOFOLLOW directory-descriptor walk (openat per component) from the volume root.
             let m = fs::symlink_metadata(&parent).map_err(|_| {
                 refuse(
                     "parent-absent",
@@ -394,6 +401,9 @@ impl VolumeStore {
             }
         }
         let leaf = parent.join(&comps[comps.len() - 1]);
+        // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: this lstat of the leaf (and the
+        // is_file/len check on it in the append arm) is the check by path that races the open; the
+        // append arm must fstat the opened O_NOFOLLOW descriptor instead.
         let existing = fs::symlink_metadata(&leaf).ok();
         let add_entry = |meta: &mut Meta| -> Result<(), VolumeFail> {
             if meta.entries >= MAX_ENTRIES {
@@ -411,6 +421,10 @@ impl VolumeStore {
                     return Err(refuse("path-exists", &format!("{path:?} exists")));
                 }
                 add_entry(&mut meta)?;
+                // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: once the parent walk yields
+                // a directory descriptor instead of a PathBuf, this create by path must become mkdirat
+                // on that descriptor; a swapped parent component would otherwise redirect the new
+                // directory outside the volume.
                 fs::create_dir(&leaf).map_err(|e| failed("the directory", e))?;
                 0
             }
@@ -440,6 +454,9 @@ impl VolumeStore {
                     link.push(c);
                 }
                 add_entry(&mut meta)?;
+                // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: this symlink creation joins
+                // `leaf` onto the by-path `parent`; when the parent walk becomes a directory-descriptor
+                // walk it must use symlinkat on that descriptor.
                 std::os::unix::fs::symlink(&link, &leaf).map_err(|e| failed("the symlink", e))?;
                 0
             }
@@ -475,6 +492,9 @@ impl VolumeStore {
                         return Err(refuse("path-exists", &format!("{path:?} exists")));
                     }
                     add_entry(&mut meta)?;
+                    // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: create relative to the
+                    // parent's directory descriptor (openat with O_CREAT | O_EXCL | O_NOFOLLOW) so a
+                    // swapped directory component cannot redirect the new file outside the volume.
                     fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -493,6 +513,11 @@ impl VolumeStore {
                             &format!("the file is at {} bytes, the chunk is at {offset}", m.len()),
                         ));
                     }
+                    // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: the lstat check above
+                    // and this open by path race a live job's symlink swap (FENV-N-6). Open with
+                    // O_NOFOLLOW through a directory-descriptor walk from the volume root (e.g.
+                    // `rustix::fs::openat(dir_fd, leaf_name, OFlags::APPEND | OFlags::NOFOLLOW, ..)`),
+                    // then check is_file and the length on the opened descriptor's fstat.
                     fs::OpenOptions::new()
                         .append(true)
                         .open(&leaf)
@@ -597,6 +622,10 @@ impl VolumeStore {
                                 &format!("the file has {size} bytes, the read is at {offset}"),
                             ));
                         }
+                        // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: `walk` refused
+                        // symlinks with lstat, but this opens by path and follows a link swapped in
+                        // since (FENV-N-6). Open with O_NOFOLLOW via a directory-descriptor walk from
+                        // the volume root and check is_file and size on the opened descriptor.
                         let mut f =
                             fs::File::open(tree.join(path)).map_err(|e| failed("the file", e))?;
                         f.seek(SeekFrom::Start(offset))
@@ -678,6 +707,8 @@ impl TreeItem {
             }
             TreeItem::File { size, mode } => {
                 use std::io::Read;
+                // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: same open-by-path race as
+                // the read frame; open with O_NOFOLLOW relative to a directory descriptor.
                 let mut f = fs::File::open(tree.join(rel)).map_err(|e| failed("the file", e))?;
                 let mut h = Sha256::new();
                 let mut buf = vec![0u8; 64 * 1024];
@@ -731,6 +762,9 @@ fn walk(
                 &format!("{path:?} names a secret `{n}`; it is never read back"),
             ));
         }
+        // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: this lstat is a check by path; the
+        // later open does not reuse it. Walk by directory descriptor (openat with O_DIRECTORY |
+        // O_NOFOLLOW per level) so the check and the open see the same inode.
         let m = fs::symlink_metadata(entry.path()).map_err(|e| failed("the copy", e))?;
         let ft = m.file_type();
         let mode = m.permissions().mode() & 0o7777;
@@ -1323,6 +1357,11 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    // SCOUT(fastenv-volume-open-and-disk-limit-hardening) TEST: add
+    // `a_symlink_swapped_in_between_check_and_open_is_refused`: after the walk lists a regular file,
+    // replace it with a symlink to a host file outside the volume (a test hook between walk and
+    // open), then read; the read is refused and no host byte is returned. Defeat run: restore
+    // open-by-path and the test reads the host file.
     #[test]
     fn a_read_refuses_symlinks_secrets_specials_and_oversize_trees_by_name() {
         let (s, d) = made("rbref", 8);

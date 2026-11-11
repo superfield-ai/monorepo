@@ -57,6 +57,8 @@ async function main() {
   fs.mkdirSync(work, { recursive: true });
   const claude = values.claude ?? Bun.which("claude");
   const opencode = values.opencode ?? Bun.which("opencode");
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: the --claude option above
+  // and this both-CLIs-required check go with anthropic.ts; only opencode stays required.
   if (!claude || !opencode) throw new Error("both CLIs are required: pass --claude and --opencode");
 
   const token = `bp-conformance-${crypto.randomUUID()}`;
@@ -72,6 +74,8 @@ async function main() {
   const base = `http://127.0.0.1:${port}`;
   let engineProc: ReturnType<typeof Bun.spawn> | null = null;
   const startEngine = async () => {
+    // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: add `BLUEPRINT_ENGINE_INDEX_SHA256: index.sha256`
+    // to the env below once the pin is required (this file builds `releaseIndex()` later, in its main path; hoist it).
     engineProc = Bun.spawn([process.execPath, "--no-install", path.join(BLUEPRINT, "engine", "serve.ts")], {
       env: { ...process.env, BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_URL: up.url, BLUEPRINT_ENGINE_UPSTREAM_MODEL: UPSTREAM_MODEL, BLUEPRINT_ENGINE_PORT: String(port), BLUEPRINT_ENGINE_TRACE_FILE: trace },
       stdout: "pipe",
@@ -109,6 +113,8 @@ async function main() {
 
   type Run = { code: number | null; out: string };
   const clients = {
+    // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: this claude-code client
+    // entry goes with anthropic.ts if decisions.md names no consumer for it.
     "claude-code": {
       version: Bun.spawnSync([claude, "--version"]).stdout.toString().trim(),
       spawn(prompt: string, o: { cont?: boolean; key?: string; model?: string } = {}) {
@@ -141,6 +147,8 @@ async function main() {
   try {
     for (const [name, c] of Object.entries(clients)) {
       const record = (workflow: string, completed: boolean, detail: string) => outcomes.push({ client: name, version: c.version, workflow, completed, detail });
+      // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: the claude-code client is the
+      // one /v1/messages consumer here; name it in decisions.md to keep the adapter, or drop this Messages path with anthropic.ts.
       const path_ = name === "claude-code" ? "/v1/messages" : "/v1/chat/completions";
       const mine = () => traces().filter((t) => t.path.startsWith(path_));
 

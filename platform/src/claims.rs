@@ -79,6 +79,7 @@ use crate::pairing;
 use crate::registry::{
     uuid_shape, ClaimOutcome, ClaimTarget, Claimable, RecoveryOutcome, Registry, RestoreOutcome,
 };
+// SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: drop RecoveryKeyStatus from this import with the deleted status route.
 use crate::wire::{
     self, AddressChallenge, Agent, AgentRef, BrowserRole, Challenge, KeyChallenge, Proof,
     Recovered, RecoveryKeyChallengeRequest, RecoveryKeyResult, RecoveryKeyStatus,
@@ -195,6 +196,8 @@ pub fn handle(
         "recovery_key.submit" => with(body, |r: RecoveryKeySubmitRequest| {
             recovery_key_submit(reg, challenges, audit, r)
         }),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: `recovery_key.status` goes with the open status route
+        // (and its name in `worker.rs` handle).
         "recovery_key.status" => with(body, |r: RecoveryKeyStatusQuery| {
             recovery_key_status(reg, &r.tenant_id)
         }),
@@ -256,6 +259,9 @@ fn claim_challenge(
     let Some(recovery_raw) = pairing::parse_public_key(recovery_key) else {
         return Ok(refuse(400, "invalid_recovery_public_key"));
     };
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: this open route answers `invalid_recovery_public_key` only
+    // for an enrolled agent key, which tells anyone whether a key is enrolled; answer the same for enrolled and unknown
+    // keys (keep the refusal, drop the distinguishing reason, or defer the check to submit).
     if recovery_key == key || reg.agent_by_key(recovery_key)?.is_some() {
         return Ok(refuse(400, "invalid_recovery_public_key"));
     }
@@ -404,6 +410,8 @@ fn claim_submit(
     )
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the claim audit is written after the claim commits with its error
+// discarded (`let _ = log.record_with_detail` below); write it in the claim's transaction or refuse the change.
 /// The audit record of a recovery key bound at a first claim: `recovery_key.claim`, with the key's fingerprint.
 fn claim_audit(
     audit: Option<&AuditLog>,
@@ -518,6 +526,8 @@ fn session_challenge(
     if !origin_ok(origin) {
         return Ok(refuse(400, ""));
     }
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: 404 here versus 201 below is an enrollment oracle on an
+    // open route; answer the same for an unknown key and an enrolled one (e.g. issue a challenge that can never verify).
     let Some(agent) = reg.agent_by_key(key)? else {
         return Ok(refuse(404, ""));
     };
@@ -546,6 +556,9 @@ fn session_submit(
     let Some((raw, signature)) = decode_parts(key, sig) else {
         return Ok(refuse(400, ""));
     };
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: this refuses only a claim challenge, so any other challenge
+    // issued to the key (e.g. a recovery challenge) yields a session; accept only `superfield-session` challenges, by a
+    // session-challenge record table or a context-prefix check, as the other sinks do.
     // A claim challenge is not a session challenge, even for the same key.
     if reg.claim_target(id)?.is_some() {
         return Ok(refuse(401, ""));
@@ -579,6 +592,8 @@ fn recovery_challenge(
     if !pairing::is_address(address) || !origin_ok(origin) {
         return Ok(refuse(400, ""));
     }
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `404 agent` on this open route reveals whether a key is
+    // enrolled; answer the same refusal for unknown and enrolled keys.
     let Some(agent) = reg.agent_by_key(key)? else {
         return Ok(refuse(404, "agent"));
     };
@@ -630,6 +645,8 @@ fn recovery_submit(
     }
     Ok(match reg.complete_recovery(id, &target, pairing::now())? {
         RecoveryOutcome::Recovered(old) => answer(200, &recovered(&target, &old)),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `404 agent` here is the same enrollment oracle; answer
+        // the refusal an enrolled key would get.
         RecoveryOutcome::UnknownAgent => refuse(404, "agent"),
         RecoveryOutcome::Claimed => refuse(409, "claimed"),
         RecoveryOutcome::Expired => refuse(410, "expired"),
@@ -682,11 +699,16 @@ fn recovery_key_challenge(
     let Some(raw) = pairing::parse_public_key(&req.public_key) else {
         return Ok(refuse(400, "invalid_public_key"));
     };
+    // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: the dead `provision` branch (and its parse); an unknown
+    // action already falls to the `_` refusal. Update onboarding.md section 2 item 3 to match.
     // The recovery key is bound at the first claim, in the statement that creates the tenant. No route provisions
     // one afterwards, for any caller and any tenant: this is refused before the tenant is even looked up.
     if req.action == "provision" {
         return Ok(refuse(403, "recovery_key_bound_at_claim"));
     }
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `unknown_tenant` here and `key_mismatch` below tell an
+    // anonymous caller whether a tenant exists and which key is active; answer one refusal for both (e.g. `401
+    // key_mismatch`, which existing tests already expect for a wrong key).
     if !reg.tenant_exists(&req.tenant_id)? {
         return Ok(refuse(404, "unknown_tenant"));
     }
@@ -713,6 +735,8 @@ fn recovery_key_challenge(
             let Some(target) = &req.target_public_key else {
                 return Ok(refuse(400, "target_public_key_required"));
             };
+            // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: also refuse a rotation target that any agent
+            // holds (`reg.agent_by_key(target)?.is_some()`), as the claim does; recheck it inside the rotation transaction.
             if pairing::parse_public_key(target).is_none() || target == &req.public_key {
                 return Ok(refuse(400, "invalid_target_public_key"));
             }
@@ -786,6 +810,8 @@ fn recovery_key_submit(
     if target.action == "enroll" || target.action == "restore" {
         return Ok(refuse(400, &format!("{}_needs_agent_proof", target.action)));
     }
+    // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: the `provision` and `revoke` branches below; a challenge
+    // lives 120 seconds and the owner said there is no legacy, so no such challenge can exist (also `seed.rs` action check).
     // A provision or revoke challenge issued before those actions were removed is never honoured. A tenant always
     // has exactly one active recovery key: it is bound at the claim and replaced only by rotation.
     if target.action == "provision" {
@@ -859,6 +885,10 @@ fn recovery_key_submit(
                 return Ok(refuse(400, ""));
             };
             let new_fingerprint = pairing::address_of(&new_raw);
+            // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: the rotation is now one transaction that also
+            // refuses a `new_key` any agent holds; map that refusal to its own answer here (e.g. `400 invalid_target_public_key`).
+            // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the rotation audit below is written after the commit with
+            // its error discarded; write it inside the rotation transaction or refuse the rotation.
             if !reg.complete_recovery_key_rotate(&target.tenant_id, &target.public_key, new_key)? {
                 return Ok(refuse(401, "key_superseded"));
             }
@@ -897,6 +927,8 @@ fn recovery_key_submit(
     }
 }
 
+// SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: `RecoveryKeyStatusQuery` and `recovery_key_status` serve
+// only the open status route; delete them with it.
 #[derive(serde::Deserialize)]
 struct RecoveryKeyStatusQuery {
     tenant_id: String,
@@ -969,6 +1001,8 @@ fn agent_enrollment_challenge(
     {
         return Ok(refuse(400, "invalid_request"));
     }
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `unknown_tenant`, `recovery_not_provisioned` and
+    // `409 already_enrolled` on this open route reveal tenant and key existence; answer one refusal.
     if !reg.tenant_exists(&req.tenant_id)? {
         return Ok(refuse(404, "unknown_tenant"));
     }
@@ -1006,6 +1040,8 @@ fn agent_enrollment_challenge(
     Ok(challenge(&issued))
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the enrollment and restore audit is written after the change
+// with its error discarded (`let _ = log.record_with_detail` below); write it in the same transaction or refuse.
 fn enrollment_audit(
     audit: Option<&AuditLog>,
     purpose: Purpose,
@@ -1136,6 +1172,9 @@ fn agent_enrollment_submit(
             &pairing::address_of(&agent_raw),
         );
     }
+    // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: the active-owner-key check above runs before both
+    // signature checks and is not repeated at insert; pass `owner.public_key` so `complete_enrollment` rechecks it under
+    // the tenant lock in the inserting transaction (an approval by a key rotated away meanwhile is refused 401).
     match reg.complete_enrollment(
         &agent_id,
         &req.tenant_id,
@@ -1163,6 +1202,10 @@ fn agent_enrollment_submit(
             );
             Ok(answer(201, &AgentRef { agent_id }))
         }
+        // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: add an arm for the owner-key-no-longer-active outcome from
+        // complete_enrollment, answering 401 as restore does (`key_superseded`, the RestoreOutcome arm below); if
+        // ClaimOutcome gains a variant, the claim route's match on complete_claim (ClaimOutcome::AlreadyYours(id) =>
+        // replay(..)) needs an arm too.
         ClaimOutcome::AlreadyYours(_) => Ok(refuse(409, "already_enrolled")),
         ClaimOutcome::Conflict => Ok(refuse(409, "conflict")),
         ClaimOutcome::Expired => Ok(refuse(410, "expired")),

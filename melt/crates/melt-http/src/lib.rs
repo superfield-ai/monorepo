@@ -37,6 +37,8 @@ pub use body::{read_limited, BodyLimitError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 #[cfg(feature = "auth")]
 pub use cookie::{clear_session_cookie, set_session_cookie};
+// SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: `cookie_roles` is exported with no feature gate and fills
+// permissions from an unsigned cookie. Drop it from this export (delete it, or move it behind a `demo` feature).
 pub use cookie::{cookie_roles, parse_cookies, SetCookie};
 #[cfg(feature = "auth")]
 pub use middleware::{
@@ -94,6 +96,8 @@ pub struct Ctx {
     /// Set by `bearer_auth` or `session_auth` after the token verifies. Present with the `auth` feature.
     #[cfg(feature = "auth")]
     pub claims: Option<melt_auth::token::Claims>,
+    // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: `roles` is filled only from an unsigned cookie. Delete
+    // it with `cookie_roles` and `Router::require`, or fill it only from verified token claims.
     /// Roles of the caller. Filled by `cookie_roles`, empty otherwise. Routes tagged with
     /// `Router::require` need their permission here.
     pub roles: Vec<String>,
@@ -101,6 +105,8 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    // SCOUT(melt-http-bearer-auth-checks-revocation) DOC: drop "no roles" from this doc comment if the `roles` field
+    // is deleted.
     /// A context with no caller identity: no claims, no roles and no route parameters. Client callers that
     /// build a `Ctx` for an outgoing request use this, so they compile with the `auth` feature on or off.
     pub fn new(request_id: String, trace: TraceContext, peer: Option<SocketAddr>) -> Self {
@@ -110,6 +116,8 @@ impl Ctx {
             peer,
             #[cfg(feature = "auth")]
             claims: None,
+            // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: drop this initialiser with the `roles` field (or
+            // keep it only if roles are filled from verified claims).
             roles: Vec::new(),
             params: Vec::new(),
         }
@@ -132,6 +140,8 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
+    // SCOUT(melt-http-one-path-normalization) EDIT: return the one canonical path the server fixed before any
+    // middleware ran, the same string the router matches. Today it is the raw `uri.path()` (MELT-N-1).
     pub fn path(&self) -> &str {
         self.head.uri.path()
     }

@@ -17,6 +17,8 @@ The refactor's governing rule: **preserve every framework-neutral algorithm and 
 carry the normative semantics the suite grades. (Relocated to this framework-neutral
 home from the retired `fabric/` client by #74; see `chord/REFACTOR-PLAN.md` D7.)
 
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: decision pending: drop `sendPromote` from the store.js row below and `surface.promote` from the CAPABILITIES list after the table (and say 4 capabilities) if the capability is deleted rather than given a wire operation (SUITE-13). -->
+
 | Module | What it provides |
 |---|---|
 | `../chord-runtime-js/validator.js` | `validateSpec` + its 5 diagnostic kinds |

@@ -41,6 +41,9 @@ melt-runbook = { version = "0.1.0", path = "../melt-runbook" }
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this dependency
+# and its uses (src/deploy/backup.rs, new.rs, runbook_run.rs, scheduler_wiring.rs, scheduler_real_recovery.rs,
+# replica_credentials.rs, native_deploy.rs and others) to change.
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-quic = { version = "0.1.0", path = "../melt-quic" }

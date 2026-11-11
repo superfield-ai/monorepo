@@ -7,6 +7,7 @@
 //! own input, read in the operator's process and never in the daemon.
 //!
 //! Implemented so far: the local Unix socket daemon in [`daemon`], the
+// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: drop 'in-memory' if keys become durable.
 //! in-memory key operations in [`keys`], and the runtime policy, journal,
 //! denial latch and signed audit subset in [`policy`], [`journal`], [`latch`],
 //! [`audit`] and [`runtime`], and the software-sealed development vault in

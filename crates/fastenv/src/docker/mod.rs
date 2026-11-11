@@ -701,6 +701,10 @@ impl DockerBackend {
                 let id = inc.clone().expect("admit requires an incarnation");
                 let life = crate::quota::volume::JournalLiveness(&self.journal);
                 for vol_id in self.volumes.ids() {
+                    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: a volume detach that does not
+                    // go through confirm_cleanup (journal liveness only, result dropped). Either list it
+                    // as exempt in the grep test (the docker backend has no cgroup to confirm) or route
+                    // it through the proof.
                     let _ = self.volumes.detach(PRINCIPAL, &vol_id, id.as_str(), &life);
                 }
                 match Self::container_of(live, &inc) {

@@ -173,6 +173,9 @@ fn a_json_escaped_secret_is_found() {
     assert_eq!(f.encoding, Encoding::JsonEscape);
 }
 
+// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: add `a_json_escaped_secret_with_a_space_keeps_its_attribution`:
+// register a secret containing a space and a quote, log it as a JSON string value, and assert one attributable finding
+// with Encoding::JsonEscape (or, if recorded as a known limit, a test that pins the documented miss).
 #[test]
 fn a_secret_cut_by_a_newline_is_found_as_a_split() {
     let (d, _) = detector();

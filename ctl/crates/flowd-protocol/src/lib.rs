@@ -1416,10 +1416,15 @@ pub enum ProtocolError {
     Cancelling(String),
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: add the admitted session to the call, e.g.
+// `pub struct GateSession { pub session_id: String, pub uid: u32, pub project: Option<String> }` and
+// `fn perform_gate(&self, session: &GateSession, action: &GateAction)`; every impl and test double changes with it.
 pub trait GateBackend: Send + Sync {
     fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError>;
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the PreviewRun, GetOperation, LookupRequest,
+// CancelOperation and RenewOperationLease variants below; their only user is flowd-proto-http, which is deleted.
 /// Request/Response envelopes for the minimal RPC surface.
 ///
 /// Per docs/flowd-transports.md §8.1: "Define typed run and gate requests,
@@ -1493,6 +1498,8 @@ pub enum GateAction {
     },
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the PreviewRun, GetOperation, LookupRequest,
+// CancelOperation and RenewOperationLease variants below, with the Request ones above.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     ServerInfo(ServerInfo),

@@ -143,6 +143,8 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
     socket_path
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the set-ci and import round trips are removed, drop the
+// scratch flowd and the XDG redirection here (and start_scratch_flowd_granting above if nothing else uses it).
 /// [`forgectl`], pointed at a real scratch flowd that grants `set-ci` and
 /// `import` to this process's own uid — the gate authority those commands
 /// need since `gate-sha-binding` (`flowd-gate-authority`).

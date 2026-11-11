@@ -366,6 +366,8 @@ pub fn valid_artifact_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+// SCOUT(platform-request-storage-released-and-bounded) EDIT: validate one safe path component: refuse "." and ".."
+// (today any 1-64 of [A-Za-z0-9._-] passes, so ".." writes outside `artifacts/<tenant>/<request>/`).
 pub fn valid_incarnation(inc: &str) -> bool {
     (1..=64).contains(&inc.len())
         && inc
@@ -638,6 +640,8 @@ pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
     .await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-posted usage; delete with its route and the
+// `request.usage` operation. Usage comes only from the dispatcher's completion.
 /// `POST /v1/requests/:id/usage`: post usage idempotently using the request's pinned usage identity.
 pub async fn usage(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -671,6 +675,10 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
     .await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller artifact upload; delete with its route and the
+// `request.artifact_upload` operation (the dispatcher calls `store_artifact` directly).
+// SCOUT(platform-request-storage-released-and-bounded) EDIT: if any upload path survives, refuse on declared
+// `content-length` above the artifact cap before reading, and stream the body once (no 32 MiB collect + base64 + JSON).
 /// `PUT /v1/requests/:id/artifacts/:name`
 pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -705,6 +713,8 @@ pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
         .unwrap_or("application/octet-stream")
         .to_string();
 
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: this collects up to MAX_ARTIFACT_BODY (32 MiB), then
+    // base64-encodes it into a JSON payload; cap the read at the artifact limit (`quota::artifact_limits().0`).
     let collected = match http_body_util::Limited::new(req.body, MAX_ARTIFACT_BODY)
         .collect()
         .await
@@ -726,6 +736,7 @@ pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.artifact_upload", &payload, &trace).await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller JSON artifact upload; delete with its route.
 /// `POST /v1/requests/:id/artifacts`: JSON upload helper
 pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -740,6 +751,8 @@ pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: refuse on a declared content-length above
+    // `quota::artifact_limits().0` before buffering; only if this route survives the caller-route removal.
     let Some(doc) = dave::body_json(req, MAX_ARTIFACT_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
@@ -779,6 +792,8 @@ pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.artifact_upload", &payload, &trace).await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: a member session publishes its own request's result
+// (PLAT-N-1, P1); delete with both routes and the `request.publish` operation.
 /// `POST /v1/requests/:id/publish` or `POST /v1/requests/:id/results`
 pub async fn publish(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -829,6 +844,9 @@ pub async fn download_artifact(api: Arc<Api>, req: Request) -> Response {
     call_download_worker(&api, "request.artifact_download", &payload, &trace).await
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: served under two alias routes that both answer 403 in every
+// shipped build; keep one route (or gate both behind the `defeat-hooks` cargo feature, which the runtime hook
+// `Hook::AuthorizeByDigest` already needs) and update this doc line.
 /// `GET /v1/artifacts/:digest` or `GET /v1/artifacts/by-digest/:digest`
 pub async fn download_by_digest(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -1009,6 +1027,8 @@ pub async fn get_snapshot_file(api: Arc<Api>, req: Request) -> Response {
     call_snapshot_file_worker(&api, "request.snapshot_file", &payload, &trace).await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor `execute`; delete with its route and
+// the `request.execute` operation (`execute_op`).
 /// `POST /v1/requests/:id/execute`
 pub async fn execute(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -1032,6 +1052,8 @@ pub async fn execute(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.execute", &payload, &trace).await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller steps the dispatcher; delete (or require an
+// executor principal no customer session holds) with the `request.dispatch` operation; `get_dispatch` stays.
 /// `POST /v1/requests/:id/dispatch`: advance the request's dispatch by one step now, instead of waiting for the
 /// worker's next sweep. Answers the dispatch record. `503 executor_unavailable` when no executor is configured.
 pub async fn dispatch(api: Arc<Api>, req: Request) -> Response {
@@ -1150,6 +1172,8 @@ struct SnapshotFileInput {
     path: String,
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.execute` operation; the
+// same goes for `ArtifactUploadInput`, `PublishInput` (and its item type), `UsagePost` and `UsageInput` below.
 #[derive(Deserialize)]
 struct ExecuteInput {
     agent: String,
@@ -1158,6 +1182,8 @@ struct ExecuteInput {
     expected_manifest_digest: Option<String>,
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.artifact_upload` op; `default_incarnation`
+// and `default_mime_type` below go with it once `PublishInput` is gone too.
 #[derive(Deserialize)]
 struct ArtifactUploadInput {
     agent: String,
@@ -1180,12 +1206,15 @@ fn default_mime_type() -> String {
     "application/octet-stream".into()
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: item type of the deleted `request.publish` op's `PublishInput`.
 #[derive(Clone, Deserialize)]
 struct ArtifactPublishItem {
     name: String,
     sha256: String,
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.publish` op; `default_retention_days` below
+// goes with it.
 #[derive(Deserialize)]
 struct PublishInput {
     agent: String,
@@ -1233,6 +1262,7 @@ struct CancelInput {
     incarnation: Option<String>,
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: body of the deleted caller-posted usage route (`request.usage`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsagePost {
     pub request_id: String,
@@ -1242,6 +1272,7 @@ pub struct UsagePost {
     pub model: Option<crate::billing::ModelUsage>,
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.usage` op.
 #[derive(Deserialize)]
 struct UsageInput {
     agent: String,
@@ -1250,6 +1281,8 @@ struct UsageInput {
 
 /// The worker's side of the request operations.
 pub async fn worker_op(config: &Config, mut call: Call) {
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: the worker reads up to MAX_ARTIFACT_BODY and parses
+    // it to a `Value` before the artifact cap is checked; once caller uploads are gone, read at MAX_BODY.
     let Ok(body) = call.read_body(MAX_ARTIFACT_BODY).await else {
         return;
     };
@@ -1282,6 +1315,8 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id, c.incarnation).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: the `request.usage`, `request.artifact_upload` and
+        // `request.publish` arms (here) and `request.execute` and `request.dispatch` (below) go with their routes.
         "request.usage" => match serde_json::from_value::<UsageInput>(input) {
             Ok(u) => usage_op(pool, &u.agent, u.post).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
@@ -1333,6 +1368,7 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Ok(f) => snapshot_file_op(config, pool, &f.agent, &f.request_id, &f.path).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: `request.execute` and `request.dispatch` arms.
         "request.execute" => match serde_json::from_value::<ExecuteInput>(input) {
             Ok(ex) => execute_op(config, pool, ex).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
@@ -1403,6 +1439,9 @@ async fn submit_op(
             return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
         }
 
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: this count and the insert below run with
+        // no lock, so parallel submits all pass; take a per-tenant lock (e.g. `pg_advisory_xact_lock(hashtext(tenant))`)
+        // in the same transaction as the balance check, the reservation and the insert.
         // Bounded concurrent work quota check
         let max_concurrent = crate::quota::tenant_concurrent_request_limit();
         let r_count = c
@@ -1474,6 +1513,9 @@ async fn submit_op(
                     sub.origin.clone()
                 };
 
+                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: admit must reserve the estimated
+                // cost (one unit at price `pv`) in the same transaction as the balance check, keyed by `usage:{id}`,
+                // so concurrent requests cannot together pass a balance that covers one.
                 match crate::payments::admit(&mut c, &origin, &tenant, billable_service, &unit) {
                     Ok(crate::payments::Admission::Admitted) => {}
                     Ok(crate::payments::Admission::PaymentRequired(p)) => {
@@ -1496,6 +1538,10 @@ async fn submit_op(
 
                 (Some(pv), format!("usage:{id}"))
             } else {
+                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: no price version loaded must
+                // refuse with `503 service_not_priced`, the same body (service, unit) as the unpriced-unit refusal
+                // above, before any snapshot or dispatch is written. Today the request runs and is never billed. Dave
+                // answers `dave_not_priced` today (dave.rs) and must move to this same body.
                 (None, format!("usage:{id}"))
             }
         };
@@ -1519,6 +1565,9 @@ async fn submit_op(
             .ok()
             .and_then(|r| r.rows.first().and_then(|row| row[0].clone()));
 
+        // SCOUT(platform-request-storage-released-and-bounded) EDIT: before materializing (up to 25 MiB plus a pin ref),
+        // either set an expiry on the snapshot at admission or count the tenant's live snapshot bytes against a tenant
+        // quota and refuse (`429 quota_exceeded`, limit `snapshot_bytes`) when it is full.
         // Materialize or durably pin an authorized immutable source snapshot before accepting executable work
         let snap_manifest = pin_and_materialize_snapshot(
             &root,
@@ -1554,6 +1603,9 @@ async fn submit_op(
         let pv_str = price_version.map(|v| v.to_string());
         // The record and its dispatch identity commit together. A request is never admitted without the one
         // executor operation ID every later attempt uses (`dispatch.rs`).
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: move this begin above the quota count and the
+        // payments::admit call, so the per-tenant lock, balance check, reservation and the request insert share one
+        // transaction; the rollback on the `!is_new` path then releases the reservation of a lost idempotency race.
         c.batch_execute("begin").map_err(dave::pg)?;
         let admitted = (|| -> Result<bool, Answer> {
         let inserted = c
@@ -1606,6 +1658,9 @@ async fn submit_op(
                     .map_err(dave::pg)?;
                 is_new
             }
+            // SCOUT(platform-request-storage-released-and-bounded) EDIT: an Err from the admitted transaction also orphans
+            // the snapshot dir, pin ref and source_snapshots row; release them (or set expires_at on the row) before
+            // returning Err(e).
             Err(e) => {
                 let _ = c.batch_execute("rollback");
                 return Err(e);
@@ -1617,6 +1672,11 @@ async fn submit_op(
             doc["replayed"] = false.into();
             return Ok((201, doc));
         }
+        // SCOUT(platform-request-storage-released-and-bounded) EDIT: this request lost the idempotency race, so no request
+        // points at the snapshot materialized above; its `source_snapshots` row ('materialized', inserted before `begin`
+        // and not rolled back) has no `expires_at`, so cleanup never selects it. Release all three here: remove the
+        // dir, delete `refs/superfield/snapshots/<id>`, and mark the row `status = 'released', deleted_at = now()` (or
+        // delete it).
         // Another request with this key was recorded first. Its record is the one that counts.
         let mut doc = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
@@ -1674,6 +1734,7 @@ async fn cancel_op(
     .await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: worker side of caller-posted usage; delete.
 async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<Answer, Answer> {
     let (pool, agent, post) = (pool.clone(), agent.to_string(), post);
     dave::blocking(move || {
@@ -1712,6 +1773,9 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
             quantity: post.quantity.unwrap_or(1),
             model: post.model,
         };
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT (conditional): unless
+        // platform-remove-caller-as-executor-routes deletes this caller usage route first, settle the request's admission
+        // reservation in the same transaction as this `billing::record`, under the pinned usage identity.
         match crate::billing::record(&mut c, &event) {
             Ok(rec) => {
                 let entry = match &rec {
@@ -1746,6 +1810,9 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
     .await
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: settle the admission reservation here exactly
+// once (convert it to this usage row under the same identity); a failed, canceled or expired run releases it, and a
+// crash between admission and completion is reconciled by the sweep. The "no price version" early return goes away.
 /// Record the usage event of a request whose dispatched run succeeded, under the usage identity admission pinned
 /// (`billing.md`: every billable operation records one usage event, and a retry never bills twice). A request
 /// admitted with no price version records none. Runs inside the dispatcher's result transaction.
@@ -1809,6 +1876,8 @@ async fn get_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, A
     .await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: worker side of caller artifact upload; delete. It decodes
+// base64 into a third copy before `store_artifact` checks the 10 MiB cap (PLAT-N-14 goes with it).
 async fn artifact_upload_op(
     config: &Config,
     pool: &melt_pg::Pool,
@@ -1960,6 +2029,8 @@ pub(crate) fn store_artifact(
         }
     }
 
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: `incarnation` joins the path; recheck it with the
+    // tightened `valid_incarnation` here too, so ".." can never place a file where another request's directory belongs.
     let dir = root
         .join("artifacts")
         .join(tenant)
@@ -1997,6 +2068,8 @@ pub(crate) fn store_artifact(
     Ok((actual_sha256, size_bytes))
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: `publish_op` and `publish_locked` below. Today they refuse
+// only Blueprint and CI (`refuse_caller_result`) and record a task's or deployment's result from the caller.
 async fn publish_op(
     config: &Config,
     pool: &melt_pg::Pool,
@@ -2220,6 +2293,8 @@ pub(crate) fn record_result(
     )
     .map_err(dave::pg)?;
 
+    // SCOUT(platform-request-storage-released-and-bounded) EDIT: today only a recorded result gives a snapshot an
+    // expiry, and the error is discarded; the cancel and expiry paths (`cancellation.rs`) must set it as well.
     let _ = c.query(
             "update source_snapshots
              set expires_at = now() + $1::interval
@@ -2595,6 +2670,10 @@ async fn cleanup_retention_op(
         }
 
         // Find expired requests
+        // SCOUT(platform-request-storage-released-and-bounded) EDIT: once cancellation.rs sets `expires_at` on a
+        // canceled, interrupted or unknown request, this select and the loop below rewrite its status to `expired` and
+        // lose the cancel outcome (`409 request_canceled`); exclude those states from the status rewrite, or release the
+        // snapshot without setting the request's `expires_at`.
         let r = c
             .query(
                 "select request_id::text from service_requests
@@ -2606,12 +2685,18 @@ async fn cleanup_retention_op(
         let cleaned_requests = r.rows.len();
         for row in &r.rows {
             let req_id = row[0].as_deref().unwrap_or("");
+            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: expiry must not touch reservations; a request
+            // gets `expires_at` only once its result is recorded or it is canceled, and both paths already settled or
+            // released its reservation, so a release here would be a second one.
             let _ = c.query(
                 "update service_requests set status = 'expired' where request_id = $1::uuid",
                 &[Some(req_id)],
             );
         }
 
+        // SCOUT(platform-request-storage-released-and-bounded) EDIT: also select snapshots of canceled, interrupted
+        // and unknown requests (no `expires_at` today), so a submit-and-cancel loop is released; this cleanup runs only
+        // on `POST /v1/requests/retention/cleanup`, so it must also run on the worker's schedule.
         // Find expired snapshots
         let snap_q = c
             .query(
@@ -2857,6 +2942,8 @@ async fn snapshot_file_op(
     .await
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) EDIT: with POST /dispatch gone, `advance` is always false; drop the flag, the step
+// branch and the `dispatcher` clone (unless an executor principal route is kept).
 /// One request's dispatch record, after one step when `advance` is set. Scoped to the caller's tenant.
 async fn dispatch_op(
     config: &Config,
@@ -2911,6 +2998,9 @@ pub(crate) fn verify_retained_source(
     // Verify snapshot on disk exists
     let snap_dir = root.join("snapshots").join(tenant).join(snapshot_id);
     let manifest_path = snap_dir.join("manifest.json");
+    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: after a restore from a backup without `snapshots/`
+    // every queued or running request lands here; either the backup copies snapshots, or this answer is the documented
+    // restore behaviour named in architecture.md's backup scope.
     if !manifest_path.exists() {
         return Err((500, json!({ "error": "snapshot_storage_missing" })));
     }
@@ -2933,6 +3023,7 @@ pub(crate) fn verify_retained_source(
     Ok(manifest)
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: worker side of the caller `execute` route; delete.
 async fn execute_op(
     config: &Config,
     pool: &melt_pg::Pool,
@@ -3450,6 +3541,8 @@ mod tests {
         assert!(scrubbed_pem.contains("[REDACTED PRIVATE KEY]"));
     }
 
+    // SCOUT(platform-request-storage-released-and-bounded) TEST: extend with `assert!(!valid_incarnation("."))` and
+    // `assert!(!valid_incarnation(".."))`; keep "1" and "run-2" valid.
     #[test]
     fn artifact_and_incarnation_names_are_checked() {
         assert!(valid_artifact_name("report.json"));

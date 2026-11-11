@@ -12,6 +12,8 @@ use melt_auth::authenticator::AuthError;
 use melt_auth::ratelimit::{Decision, RateLimiter};
 #[cfg(feature = "auth")]
 use melt_auth::session::{RestrictedAction, SessionCheck, Sessions};
+// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: import `melt_auth::authenticator::Authenticator` for
+// `bearer_auth` instead of the bare `Verifier`.
 #[cfg(feature = "auth")]
 use melt_auth::token::Verifier;
 
@@ -98,6 +100,10 @@ pub(crate) fn new_span_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
 }
 
+// SCOUT(melt-protocol-dead-surface-removal) EDIT: a second traceparent parser beside `melt_quic::TraceContext::parse`
+// (melt-queue's `valid_traceparent` already delegates to that one). They differ: this one accepts a fifth segment and
+// skips the length check. melt-inference's `parent_from_traceparent` (span.rs) is a third. Merge into one parser, or
+// record why it stays.
 fn parse_traceparent(v: &str) -> Option<(String, String, bool)> {
     let mut it = v.split('-');
     let (ver, trace, span, flags) = (it.next()?, it.next()?, it.next()?, it.next()?);
@@ -153,6 +159,8 @@ pub(crate) fn observe(inner: Handler, observer: Option<SpanObserver>) -> Handler
         let observer = observer.clone();
         let start = Instant::now();
         let method = req.head.method.to_string();
+        // SCOUT(melt-http-one-path-normalization) EDIT: a second reading of the raw path. Read the canonical
+        // `Request::path` so Span.path matches what the router and every other middleware saw.
         let path = req.head.uri.path().to_string();
         let ctx = req.ctx.clone();
         Box::pin(async move {
@@ -199,6 +207,10 @@ fn unauthorized() -> Response {
     res
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: proposed `pub fn bearer_auth(auth: Arc<Authenticator>,
+// scope: Option<&str>) -> Middleware`. Run `Authenticator::authenticate_claims` off the async workers
+// (spawn_blocking, as `session_auth_with` does) so revocation, the twin check, delegated single use and the class
+// rule apply. A revocation store outage answers 503. This is the one bearer check: no bare-Verifier path outside tests.
 /// Require a valid ES256 bearer token. Every failure is the same 401, so a caller cannot tell
 /// which check failed (AUTH-C-032). With `scope`, a token lacking it gets 403. A scope of `*` in
 /// the token satisfies any requirement.
@@ -210,6 +222,8 @@ pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
             .header("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string);
+        // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: `Verifier::verify` skips revocation (token.rs says so).
+        // Replace with the Authenticator check; a revoked token gets the same 401.
         let claims = token.and_then(|t| verifier.verify(&t, now_secs()).ok());
         let Some(claims) = claims else {
             return Box::pin(async { unauthorized() });
@@ -230,6 +244,9 @@ pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
     })
 }
 
+// SCOUT(platform-onboarding-rate-limit-and-purge) ADD: Platform must limit its open onboarding routes per source
+// while other routes stay unlimited. Proposed `pub fn rate_limit_paths(limiter: Arc<RateLimiter>, paths: &[&str])
+// -> Middleware`, keyed by peer address and matched against the canonical `Request::path`. The limits are Platform's.
 /// Token-bucket rate limit keyed by the verified subject, or by the peer address before
 /// authentication. Place it after `bearer_auth` to limit per subject.
 #[cfg(feature = "auth")]
@@ -317,6 +334,8 @@ impl SessionAuthOptions {
 pub fn session_auth_with(sessions: Arc<Sessions>, options: SessionAuthOptions) -> Middleware {
     let options = Arc::new(options);
     Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
+        // SCOUT(melt-http-one-path-normalization) EDIT: this and the restricted-route check below compare
+        // `req.path()` exactly. Keep them on the canonical path so a public or restricted entry means the route matched.
         if options.public.iter().any(|p| p == req.path()) {
             return next.run(req);
         }

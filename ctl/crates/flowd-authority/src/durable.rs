@@ -484,6 +484,9 @@ impl DurableStore {
     // Transactional Operation Admission & Idempotency
     // =========================================================================
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: return the session's uid and project_id
+    // (from admit_locked below) with the session id, so SessionStore::admit_operation (flowd-proto-grpc session.rs)
+    // hands PerformGate what was admitted.
     /// Durably admit an operation with capacity reservation, idempotency check,
     /// and one-action binding consumption.
     #[allow(clippy::too_many_arguments)]
@@ -613,6 +616,9 @@ impl DurableStore {
         validate::check_attempt_owner(session_id, record_session_id)
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: return the session's uid and project_id
+    // with the session id, not only (OperationId, bool, String); admit_operation above and admit_run_request (which
+    // destructures this tuple into its own 4-tuple) pass them on.
     #[allow(clippy::too_many_arguments)]
     fn admit_locked(
         &self,
@@ -672,6 +678,9 @@ impl DurableStore {
             )));
         }
 
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: this is the binding check the v2
+        // PerformGate path reaches (admit_operation -> admit_locked), and it is skipped when project_id is None. Refuse a
+        // project-bound session when the request names no project, or have PerformGate always name its project.
         if let Some(bound_proj) = &session.project_id {
             if let Some(req_proj) = project_id {
                 if bound_proj != req_proj {

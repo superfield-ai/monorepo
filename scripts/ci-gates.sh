@@ -18,12 +18,16 @@
 # `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, ctl/, and
 # crates/fastenv (and crates/contextctl, ctl's package in the shared directory), plus studio/chord-server-rs, that the change reaches (ci/select-packages.sh;
 # every package for a change it cannot place, and for CI_FULL=1). chord-server-rs grades the pinned Chord
+# SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: "four" below becomes seven once the three reject
+# vectors (script key, extra property, bad prop type) land; count any oversize-frame or MUST-item vectors too.
 # contract and its four frozen verdict vectors. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
 # sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Nexum has no dependent crate; if deleted, drop it
+# from `ci` here and from the "database test harness" step; if kept, a feature adds edge_semantic_search's workspace filter.
 # nexum runs in `ci` (nexum-architecture-and-test-harness). Its database
 # tests get Postgres from melt testpg on the digest-pinned pgvector image, with the
 # schema applied by the crate's own harness (crates/nexum/src/testdb.rs). nexum's
@@ -33,10 +37,14 @@
 # fastenv runs in `ci` (fastenv-ci-regression-coverage). Its runnable unit and contract/integration
 # tests run in CI, while host-grant launcher and unshared namespace defeat probes are declared
 # by name in ci/not-run-in-ci.tsv and ci/skips.tsv.
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Wham (wontfix research) still runs in `ci` here and
+# in the "wham cdp-runner" steps below; a delete or flag decision removes these lines and those steps.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-font, wham-ui) and the
 # cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
 # need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
 # wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the TypeScript Studio runs in no gate (studio apart
+# from chord-server-rs, below); if kept, a gate step runs its tests (studio-token-gate-origin-and-baseline needs that).
 # The older Forge crates (crates/* apart from sharp, nexum, and fastenv, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -223,6 +231,8 @@ step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
 
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this step (scripts/check-db-test-harness.py, whose CRATES is
+# crates/nexum) leaves the gate if Nexum is deleted.
 step "database test harness"
 # nexum's tests get Postgres from melt testpg only, and skip nothing: no DATABASE_URL, no
 # #[ignore], no docker CLI, no published host port. It reads its test code and needs no build.
@@ -306,6 +316,9 @@ check python3 scripts/check-sharp-source-links.py
 check python3 scripts/check-sharp-readme-links.py --selftest
 check python3 scripts/check-sharp-readme-links.py
 
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: evals/ (503 lines, runner deleted) is an orphan;
+# if the owner deletes evals/, this step, tests/eval-tier2-nightly-gate-selftest.sh and scripts/eval-tier2-nightly-*
+# leave the fast gate with it (acceptance criterion 3).
 step "Tier-2 eval gate"
 # The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope
 # scripts/eval-tier2-nightly-aggregate.py builds, against committed fixtures. The
@@ -426,6 +439,8 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" --check-builds
   rm -f "$edges_meta" "$edges_nodes"
 
+  # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this step goes, or fastenv's manifest module
+  # stays, if the owner deletes or flags the manifest module (crates/fastenv/src/lib.rs).
   step "fastenv manifest gate"
   # fastenv's static gate on the committed example CI manifest. It rejects a manifest that would
   # report a false green. It reads one file and needs no database or network.
@@ -455,11 +470,15 @@ check melt_check
 # melt-inference pins every dependency exactly, keeps a permissive licence and a deps.md line for each crate it
 # brings, and keeps reqwest, native-tls, OpenSSL, aws-lc-sys and a second hyper major out of its tree, with the
 # bought adapter on and off (melt/docs/decisions.md, 2026-11-04). Offline: cargo tree and cargo metadata only.
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: melt-inference is not linked by Platform; if it is deleted,
+# this check and its selftest leave the fast gate.
 check bash scripts/check-melt-inference-deps.sh
 check bash tests/melt-inference-deps-selftest.sh
 # A worker's export path links no database crate and no telemetry store: `cargo tree -p melt-worker` names no
 # melt-auth, melt-data, melt-pg, postgres-protocol, melt-telemetry or melt-queue (WORKER-P-001, TQ-X-006;
 # melt/docs/design/telemetry.md, "Workers"). Offline: cargo tree only.
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: melt-worker is not linked by Platform; if it is deleted,
+# this check and its selftest leave the fast gate.
 check bash scripts/check-melt-worker-deps.sh
 check bash tests/melt-worker-deps-selftest.sh
 
@@ -548,6 +567,8 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   printf '%s\n' "${packages[@]}"
 
   step "affected packages"
+  # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: "the full run on trunk after merges" below implies
+  # a backstop the 25 October 2026 owner decision removed; say CI_FULL=1 is a by-hand full run.
   # The packages this change reaches, chosen by trunk's copy of the selector (owner decision of 24 October 2026,
   # `ci-merge-runs-select-by-package-graph`). CI_FULL=1 tests every package: the full run on trunk after merges.
   select_packages
@@ -645,11 +666,15 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
 
   if [ "$mode" = "ci" ] || [ "$mode" = "platform" ]; then
     if [ "$mode" = "ci" ] && [ "$run_cdp" = 1 ]; then
+      # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Wham, or kept if cdp-runner moves out
+      # (melt-ui, melt-telemetry and web-reference use it as a test driver).
       step "wham cdp-runner unit tests"
       cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
       # The browser tests run as a step of their own, after the workspace's `cargo test` has exited, so
       # Chromium and the wasm build never share the lane's memory with the big test binaries. Two threads
       # bound the Chromium processes. The first test builds examples/web/pkg (ensure_wasm_bundle).
+      # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Wham, or kept if cdp-runner moves out
+      # (melt-ui, melt-telemetry and web-reference use it as a test driver).
       step "wham cdp-runner browser tests"
       cargo test -p cdp-runner --test cdp -- --test-threads=2 2>&1 | tee -a "$test_log"
     elif [ "$mode" = "ci" ]; then
@@ -668,6 +693,9 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   # The cdp-runner unit tests count when they ran, so they are evidence too.
   ran_cdp=0
   if [ "$mode" = "ci" ] && [ "$run_cdp" = 1 ]; then ran_cdp=1; fi
+  # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: when nothing is selected but the tree differs from
+  # the base (`git status --porcelain` non-empty, or commits past the merge base), set a flag here, e.g.
+  # `nothing_tested_reason="no package selected for a changed tree"`, so the final line does not print a bare OK.
   if [ "${#selected[@]}" -eq 0 ] && [ "$ran_cdp" = 0 ]; then
     python3 ci/write-test-report.py --checks-only "$checks"
   else
@@ -693,4 +721,6 @@ if [ "$mode" = "full" ]; then
 fi
 
 end_step
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: when the flag above is set, end with
+# `ci-gates (<mode>): OK, but no package tested: <reason>` (or fail), never the bare OK below (CTL-N-3).
 printf '\nci-gates (%s): OK\n' "$mode"

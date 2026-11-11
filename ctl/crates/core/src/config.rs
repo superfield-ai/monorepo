@@ -215,6 +215,9 @@ pub(crate) const ENV_CLUSTER_SECRET_ENV: &str = "FORGECTL_CLUSTER_SECRET_ENV";
 pub(crate) const ENV_LOG_RETENTION_DAYS: &str = "FORGECTL_LOG_RETENTION_DAYS";
 pub(crate) const ENV_LOG_GREP_HORIZON_DAYS: &str = "FORGECTL_LOG_GREP_HORIZON_DAYS";
 pub(crate) const ENV_LOG_COMPRESS_BEYOND_HORIZON: &str = "FORGECTL_LOG_COMPRESS_BEYOND_HORIZON";
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: the caller sets this variable and so
+// chooses the gate authority (CTL-N-5); either gate-family plan-only commands stop asking flowd, or the socket path
+// comes only from a root-owned config the caller cannot redirect and this override is refused for gate requests.
 pub(crate) const ENV_FLOWD_SOCKET: &str = "FLOWD_SOCKET";
 pub(crate) const ENV_FLOWD_ENDPOINT: &str = "FLOWD_ENDPOINT";
 pub(crate) const ENV_FLOWD_INSTALLATION: &str = "FLOWD_INSTALLATION";
@@ -1079,6 +1082,9 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
         Some(root) => ProjectConfig::load(root)?,
         None => None,
     };
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: XDG_CONFIG_HOME and HOME pick the
+    // global config, which also names flowd's socket; if the owner binds the socket to a root-owned config, the
+    // flowd socket/endpoint keys read from this caller-chosen file must not decide gate authority.
     let global_path = global_config_path(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),

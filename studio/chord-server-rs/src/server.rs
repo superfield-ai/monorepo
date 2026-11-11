@@ -49,6 +49,10 @@ pub struct AppState {
     pub hub: Hub,
     pub chord_dir: PathBuf,
     pub known_components: BTreeSet<String>,
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: `pub schema_validator: jsonschema::Validator`
+    // (or the chosen crate's type), compiled once in AppState::new and passed to validate_spec in validate_handler.
+    // SCOUT(web-reference-server-bound-chord-role) ADD: `pub join_ticket_key: Option<JoinTicketKey>`, copied from
+    // opts in AppState::new and read by handle_join.
     pub known_capabilities: BTreeSet<String>,
 }
 
@@ -56,6 +60,8 @@ pub struct AppState {
 /// once at boot so a missing/broken normative artifact fails loudly at
 /// startup rather than on the first request.
 pub struct BuildOpts {
+    // SCOUT(web-reference-server-bound-chord-role) ADD: `pub join_ticket_key: Option<JoinTicketKey>` (the
+    // verifying key for app-minted join tickets), copied into AppState and checked in handle_join.
     pub base_spec: Value,
     pub doc_seed: Value,
     pub fixtures_dir: Option<PathBuf>,
@@ -64,11 +70,17 @@ pub struct BuildOpts {
     pub capabilities_json: Value,
 }
 
+// SCOUT(web-reference-server-bound-chord-role) EDIT: copy `opts.join_ticket_key` into AppState in AppState::new
+// (the field is marked in AppState above), and ADD the verifier
+// `pub fn verify_join_ticket(key: &JoinTicketKey, ticket: &str, now: u64) -> Option<(String, String, String)>`
+// returning (session, actor, role) for a valid, unexpired ticket; handle_join calls it.
 impl AppState {
     /// Build the shared state from the boot inputs. [`build_app`] serves it
     /// over `/ws`; [`crate::vamp`] drives the same state in process.
     pub fn new(opts: BuildOpts) -> Self {
         AppState {
+            // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: compile opts.schema_json once here into
+            // `schema_validator` and fail loudly at boot if the schema does not compile.
             known_components: component_registry(&opts.schema_json),
             known_capabilities: capability_registry(&opts.capabilities_json),
             hub: Hub::new(opts.base_spec, opts.doc_seed, opts.fixtures_dir),
@@ -116,10 +128,17 @@ async fn chord_static(
 
 /// Additive, non-normative verdict endpoint — see the module doc comment.
 async fn validate_handler(State(state): State<Arc<AppState>>, Json(spec): Json<Value>) -> Response {
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: pass the compiled schema validator held in AppState
+    // once validate_spec takes it.
     let observed = validate_spec(&spec, &state.known_components, &state.known_capabilities);
     Json(observed).into_response()
 }
 
+// SCOUT(studio-token-gate-origin-and-baseline) EDIT: read the Origin header (take `headers: HeaderMap`) and answer 403
+// before the upgrade when Origin is present and is not this server's own origin (SUITE-3).
+// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `a_foreign_origin_upgrade_is_refused` in tests/ws_conformance.rs.
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: cap inbound frames with
+// `ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES)` (a few hundred KiB; SUITE-6).
 async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
@@ -134,6 +153,8 @@ pub(crate) struct Joined {
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: replace the unbounded channel with
+    // `tokio::sync::mpsc::channel::<String>(OUTBOUND_QUEUE_CAP)`; a full queue (try_send Err) drops the slow connection (SUITE-6).
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let conn_id = state.hub.next_conn_id();
 
@@ -167,6 +188,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     send_task.abort();
 }
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: take the bounded `Sender<String>` and use `try_send`;
+// every `UnboundedSender<String>` parameter in this file (route_text, handle_join) changes with it.
 fn send_frame(tx: &UnboundedSender<String>, frame: Value) {
     if let Ok(text) = serde_json::to_string(&frame) {
         let _ = tx.send(text);
@@ -246,6 +269,11 @@ fn handle_join(
         send_frame(tx, json!({ "t": "error", "reason": "bad-join" }));
         return;
     };
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: stop binding the role the join frame claims. Verify an
+    // app-minted signed join ticket (`ticket` field carrying session, actor, role, expiry) with a key held in AppState,
+    // and take role and actor from it; a join with no valid ticket is refused (`bad-join`) or bound to `watch` (SUITE-4).
+    // SCOUT(web-reference-server-bound-chord-role) TEST: add `a_join_claiming_editor_with_a_viewer_ticket_is_bound_as_viewer`
+    // and `a_join_with_no_ticket_cannot_send_an_op` in tests/ws_conformance.rs.
     let role = obj
         .get("role")
         .and_then(Value::as_str)

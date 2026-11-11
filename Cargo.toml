@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/sharp",
+    # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Nexum has no dependent crate; a delete
+    # decision removes this member and `nexum` under [workspace.dependencies].
     "crates/nexum",
     "crates/fastenv",
     "crates/flow",
@@ -10,9 +12,12 @@ members = [
     # Imported products. Each directory stays a product; see LICENSE.md.
     "anomaly/crates/*",
     "melt/crates/*",
+    # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this member goes if Wham is deleted.
     "melt/examples/wham-demo",
     "melt/examples/web-reference",
     "ccsd/crates/*",
+    # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Wham (wontfix research) members below and the
+    # [profile.release.package.*] Wham entries go if the owner deletes Wham.
     "wham/crates/wham-core",
     "wham/crates/wham-elements",
     "wham/crates/wham-font",
@@ -24,6 +29,8 @@ members = [
     "studio/chord-server-rs",
     "platform",
     # Imported product: ctl. Its root package is forgectl.
+    # SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: once ctl/crates/flowd-proto-http is deleted,
+    # rewrite the reason below: it names that prototype as why ctl's crates are listed by name.
     # ctl's crates are listed by name, not as `ctl/crates/*`. The explicit member
     # `ctl` is an ancestor of `ctl/crates/flowd-proto-http`, and Cargo lets an
     # explicit member's subtree override `exclude`. A glob would pull the
@@ -56,6 +63,8 @@ members = [
 ]
 # `.forge-tmp` is the docker_api lane's TMPDIR (ci/tmpdir-discovery-selftest.sh). Scratch crates ctl's
 # tests make there are not members of this workspace.
+# SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: remove "ctl/crates/flowd-proto-http" from
+# `exclude` when the crate is deleted; keep ".forge-tmp".
 exclude = ["ctl/crates/flowd-proto-http", ".forge-tmp"]
 
 [workspace.package]
@@ -68,6 +77,7 @@ repository = "https://github.com/superfield-ai/monorepo"
 [workspace.dependencies]
 # component crates
 sharp = { path = "crates/sharp" }
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed if Nexum is deleted.
 nexum = { path = "crates/nexum" }
 fastenv = { path = "crates/fastenv" }
 
@@ -103,6 +113,8 @@ libc = "0.2"
 # Wham targets WebAssembly, where size matters. Cargo honors profiles only at the
 # workspace root, so Wham's former size-first release profile is applied to its
 # crates alone. The server crates keep the default speed-first release profile.
+# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed if Wham is deleted (this comment block
+# and the wham-core, wham-elements, wham-ui, ui-core and ui-wasm profile entries below).
 [profile.release.package.wham-core]
 opt-level = "z"
 [profile.release.package.wham-elements]

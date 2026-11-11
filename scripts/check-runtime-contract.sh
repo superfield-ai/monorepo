@@ -106,6 +106,8 @@ assert_match "seam records the trusted tier as rejected" '`trusted` tier +\| Dec
 assert_absent "seam does not accept the trusted tier" '`tier`.*`grant`, `trusted`' "$SEAM"
 
 # 5. CCSD key operations against the protocol code.
+# SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add KeyDelete to this op loop (protocol code, seam and ccsd
+# plan must list it) and to the allow-list regex in the `extra=` line below (^(KeyCreate|KeyInspect|KeySign|KeyInfo|KeyDelete)$).
 for op in Ping KeyCreate KeyInspect KeySign; do
   assert_match "protocol code defines $op" "^    $op" "$CCSD_LIB"
   assert_match "seam lists $op" "\`$op\`" "$SEAM"

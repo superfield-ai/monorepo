@@ -309,6 +309,8 @@ fn setup_repo_with_services(api: &Api, agent: &Agent, scratch: &Dir, repo_name: 
 
     for s in ["audit", "ci", "task", "app"] {
         let en = call(
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+            // `/v1/projects/{pid}/services/{s}/enable`.
             &format!("{}/v1/projects/{pid}/enable", api.origin),
             "POST",
             Some(&agent.token),
@@ -390,6 +392,12 @@ const DEFAULT_PRICES: &str = r#"{
     ]
 }"#;
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test and the three below that post
+// `/v1/requests/:id/usage` (`operation_crossing_balance_..`, `concurrent_retries_..`, `defeat_runs_skip_payment_gate_..`)
+// must record usage through dispatcher completion once the caller usage route is deleted.
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: add
+// `an_empty_price_catalog_refuses_every_service_kind`: with no `prices load`, each of audit, CI, task and deployment
+// answers `503 service_not_priced` and writes no `service_request_dispatches` row.
 #[test]
 fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     let pg = melt_runtime::testpg::start();
@@ -581,6 +589,12 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     assert_eq!(usage_count, 0, "no usage recorded on denial");
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: re-check the crossing balance (-4) and `amount_owed` asserts
+// below against the overdraft bound billing.md will state (the module doc's 'crossing its balance completes' rule
+// too); `concurrent_retries_and_lost_completion_post_usage_once` below covers the retry and lost-completion cases
+// that must settle the reservation exactly once.
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: posts `/v1/requests/:id/usage`; record usage through the
+// dispatcher's completion instead.
 #[test]
 fn operation_crossing_balance_completes_and_later_requests_get_402() {
     let pg = melt_runtime::testpg::start();
@@ -642,6 +656,8 @@ fn operation_crossing_balance_completes_and_later_requests_get_402() {
     assert_eq!(r2_json["amount_owed"]["currency"], "USD");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: posts `/v1/requests/:id/usage` twice; with the caller usage
+// route gone, drive the retries and the lost completion through the dispatcher.
 #[test]
 fn concurrent_retries_and_lost_completion_post_usage_once() {
     let pg = melt_runtime::testpg::start();
@@ -860,6 +876,8 @@ fn unpriced_service_reported_honestly_as_503() {
     assert_eq!(dep_res.json()["service"], "deployment");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: the `post_usage` closure posts `/v1/requests/:id/usage`; the
+// change-usage-identity half has no gate once the caller usage route is deleted, so rework it or retire it with the hook.
 /// Defeat runs for the payment gate and the usage identity. The shipped build refuses unpaid work and bills a
 /// retry once, even for a request that carries every old `x-defeat-*` header under a `PLATFORM_DEFEAT` setting
 /// that names the hook. The defeat build with the hook armed admits the unpaid work and bills the retry twice.

@@ -29,6 +29,8 @@ fn make_scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: the two `forge-flowd-proto-http` absence
+// asserts in this test exist only to prove nobody depends on the deleted crate; drop them, keep the gRPC presence checks.
 // 1. The production dependency graph contains exactly one public v2 carrier (gRPC over server-authenticated TLS).
 // The HTTP/JSON prototype carrier must be completely isolated and excluded from production client dependencies.
 #[test]

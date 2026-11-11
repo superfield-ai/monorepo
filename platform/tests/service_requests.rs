@@ -103,6 +103,9 @@ impl Drop for Api {
     }
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: most tests here file requests with no price
+// catalog loaded, which today runs free; once that answers `503 service_not_priced`, load a catalog (the file's
+// `load_prices`) and fund the tenant in this helper and in `start_dispatch_api`.
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
@@ -357,6 +360,8 @@ fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir) -> String {
 
     for s in ["audit", "ci", "task", "app"] {
         let en = call(
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+            // `/v1/projects/{pid}/services/{s}/enable`.
             &format!("{}/v1/projects/{pid}/enable", api.origin),
             "POST",
             Some(&a.token),
@@ -728,6 +733,10 @@ fn a_record_exposes_its_status_and_the_artifacts_an_executor_wrote() {
     assert_eq!(got["request_version"], "service-requests/1");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test and the eight after it (corrupt object, replay,
+// artifact quotas, cross-tenant, both digest/metadata defeat runs, scrubbing, retention) upload with the caller's
+// `PUT`/`POST .../artifacts` and finish with `POST .../publish`; rewrite each to produce the artifact and result
+// through the dispatcher (the executor fixture `start_dispatch_api` uses), or retire it with a named replacement.
 /// Artifact publication and retrieval: upload bytes, publish result, download artifact, check logs/results.
 #[test]
 fn artifact_upload_publication_and_download_flow() {
@@ -852,6 +861,8 @@ fn artifact_upload_publication_and_download_flow() {
     assert_eq!(logs_get.json()["logs"], "Job completed cleanly in 1.4s");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: uploads with caller PUT/POST artifacts and publishes with
+// POST /publish; produce the artifact and result through the dispatcher, or retire the test.
 /// Corrupt object detection: if a stored artifact is modified or corrupted on disk,
 /// retrieval computes the checksum mismatch and refuses to return damaged bytes.
 #[test]
@@ -931,6 +942,8 @@ fn corrupt_object_detection_refuses_to_serve_damaged_bytes() {
     assert_ne!(dl_corrupt.body, "DAMAGED CORRUPTED BYTES");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: replays and conflicts are exercised through the caller
+// POST /publish; the dispatcher owns the result now, so rewrite or retire this test.
 /// Replay protection: replaying the identical result succeeds idempotently,
 /// but conflicting results or attempting to attach another run output are refused.
 #[test]
@@ -1020,6 +1033,12 @@ fn replaying_result_is_idempotent_and_conflicts_are_refused() {
     assert_eq!(late_upload.json()["error"], "result_already_published");
 }
 
+// SCOUT(platform-request-storage-released-and-bounded) TEST: add `an_artifact_upload_over_the_cap_is_refused_unread`:
+// a 32 MiB upload with its `content-length` declared is refused before buffering (count bytes the server read), and
+// `an_incarnation_of_dot_dot_is_refused` (`X-Incarnation: ..` and `"incarnation": ".."` answer 400
+// `invalid_incarnation`). Both apply only to upload paths that survive the caller-route removal.
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: uploads through the caller artifacts routes; the quotas must be
+// hit by dispatcher-stored artifacts.
 /// Artifact quotas: single artifact limit and quota boundaries are strictly enforced.
 #[test]
 fn artifact_quotas_are_enforced() {
@@ -1049,9 +1068,14 @@ fn artifact_quotas_are_enforced() {
         Some(&oversized),
     );
     assert_eq!(res.status, 413, "{}", res.body);
+    // SCOUT(platform-request-storage-released-and-bounded) TEST: once the upload caps its read at the artifact limit
+    // (requests.rs upload markers), a `Limited` read failure must keep the code `quota_exceeded`, or update this
+    // assertion; if platform-remove-caller-as-executor-routes deletes the PUT route first, this case moves or goes.
     assert_eq!(res.json()["error"], "quota_exceeded");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: Tenant A's artifact and result are made through the caller
+// upload and publish routes; produce them through the dispatcher.
 /// Cross-tenant isolation: Tenant B cannot access Tenant A's artifacts or results,
 /// even when Tenant B possesses or guesses the SHA-256 digest.
 #[test]
@@ -1117,6 +1141,8 @@ fn cross_tenant_reads_are_isolated_and_guessed_digest_fails() {
 
     // Tenant B attempts to read by digest possession alone
     let digest_dl = call_custom(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: if `/v1/artifacts/:digest` is the alias deleted, call
+        // `/v1/artifacts/by-digest/{digest}` here.
         &format!("{}/v1/artifacts/{digest}", api.origin),
         "GET",
         Some(&b.token),
@@ -1127,6 +1153,8 @@ fn cross_tenant_reads_are_isolated_and_guessed_digest_fails() {
     assert_eq!(digest_dl.json()["error"], "digest_authorization_forbidden");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: seeds `confidential.txt` through the caller upload and
+// /publish; seed it through the dispatcher.
 /// Defeat run: Authorizing by digest possession alone bypasses tenant isolation
 /// and exposes foreign artifact data. The shipped build forbids it, even for a request that carries every old
 /// `x-defeat-*` header. Only the defeat build with the hook armed discloses the artifact.
@@ -1177,6 +1205,8 @@ fn defeat_run_authorize_by_digest_alone() {
     api.rearm(&pg, shipped(), "authorize-by-digest");
     for headers in [vec![], all_old_headers()] {
         let normal = call_custom(
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: if `/v1/artifacts/:digest` is the alias deleted, call
+            // `/v1/artifacts/by-digest/{digest}` here.
             &format!("{}/v1/artifacts/{digest}", api.origin),
             "GET",
             Some(&b.token),
@@ -1190,6 +1220,8 @@ fn defeat_run_authorize_by_digest_alone() {
     // Defeat run: Authorize by digest possession alone discloses foreign tenant data
     api.rearm(&pg, build(), "authorize-by-digest");
     let defeat = call_custom(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: if `/v1/artifacts/:digest` is the alias deleted, call
+        // `/v1/artifacts/by-digest/{digest}` here.
         &format!("{}/v1/artifacts/{digest}", api.origin),
         "GET",
         Some(&b.token),
@@ -1200,6 +1232,8 @@ fn defeat_run_authorize_by_digest_alone() {
     assert_eq!(defeat.body.as_bytes(), confidential);
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: the whole test posts the caller /publish; the
+// `publish-metadata-before-bytes` hook loses its gate with publish_locked, so retire this test and the hook.
 /// Defeat run: Publishing metadata before bytes allows an apparently complete missing artifact.
 /// The shipped build refuses metadata for missing bytes with 422 artifact_bytes_missing, even for a request that
 /// carries every old `x-defeat-*` header. Only the defeat build with the hook armed publishes it.
@@ -1283,6 +1317,8 @@ fn defeat_run_publish_metadata_before_bytes() {
     assert_eq!(dl_ghost.status, 404, "missing bytes result in 404");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: publishes secret-laden logs through the caller POST /publish;
+// have the executor fixture report them through the dispatcher.
 /// Raw secrets and host paths are scrubbed and never returned in logs or metadata.
 #[test]
 fn raw_secrets_and_host_paths_are_scrubbed() {
@@ -1350,6 +1386,8 @@ fn raw_secrets_and_host_paths_are_scrubbed() {
     assert!(clean_sum.contains("[REDACTED PRIVATE KEY]"));
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: uploads and publishes the expiring artifact through the caller
+// routes; produce it through the dispatcher.
 /// Retention lifecycle: versioned retention, explicit unavailable vs expired outcomes,
 /// and auditable deletion with cleanup of expired objects.
 #[test]
@@ -1520,6 +1558,9 @@ fn retention_lifecycle_and_auditable_cleanup() {
     );
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test and the three that follow it (ref-moved defeat,
+// security rejections, crash during publication) drive `POST /v1/requests/:id/execute` (the last also `/publish`);
+// rewrite them to observe execution through the dispatcher once the caller routes are deleted.
 /// Materialize and durably pin source snapshot before accepting executable work.
 /// When the original ref is deleted or moved and git gc --prune=now runs, execution
 /// from the accepted snapshot succeeds with exact retained source.
@@ -1662,6 +1703,8 @@ fn source_snapshot_pinning_and_execution_after_ref_deletion_and_gc() {
     assert_eq!(file_after.body.trim(), "hello");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: drives `POST /v1/requests/:id/execute`; observe execution
+// through the dispatcher.
 /// Defeat run: when a ref moves to a newer commit, replacing the retained snapshot
 /// with a later ref lookup shows accepted work changes its source.
 #[test]
@@ -1721,6 +1764,8 @@ fn defeat_run_ref_moved_changes_source() {
     assert_eq!(normal_exec.json()["retained_source"], true);
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: drives `POST /v1/requests/:id/execute`; observe the refusals
+// through the dispatcher.
 /// Reject foreign digests, traversal attacks, symlink escapes, submodules,
 /// and cross-tenant snapshot reuse.
 #[test]
@@ -1841,6 +1886,8 @@ fn security_rejections_foreign_digests_malicious_paths_and_submodules() {
     assert_eq!(link_req.json()["path"], "evil_link");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: drives the caller `/execute`, uploads an artifact and posts
+// `/publish`; crash and retry the dispatcher's own publication instead.
 /// Simulated crash during publication preserves snapshot and allows retry.
 /// Retention sweep cleans up expired snapshots, unpins git refs, and logs audit events.
 #[test]
@@ -2331,6 +2378,8 @@ fn restart(api: &mut Api, pg: &TestPg, db: &str, env: &[(&str, String)]) {
     api.origin = format!("http://127.0.0.1:{port}");
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: `dispatch_now` and `dispatch_in_background` step the
+// dispatcher via the customer `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
 fn dispatch_now(api: &Api, a: &Agent, request_id: &str) -> Reply {
     call(
         &format!("{}/v1/requests/{request_id}/dispatch", api.origin),
@@ -2896,6 +2945,11 @@ fn audit_details(api: &mut Api, request_id: &str, action: &str) -> Vec<Value> {
         .collect()
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test asserts a caller `/publish` and `/artifacts` on a
+// canceled request answer `409 request_canceled`; with the routes deleted those calls answer 404, update them.
+// SCOUT(platform-request-storage-released-and-bounded) TEST: add `submit_and_cancel_in_a_loop_keeps_disk_bounded`:
+// submit with fresh idempotency keys and cancel, N times, run the cleanup, and assert the tenant's `snapshots/` bytes
+// and `refs/superfield/snapshots/*` count stay bounded. Defeat: drop the release on cancel and the loop grows.
 /// Criterion legacy-1: cancel is authorized, idempotent, and names an exact incarnation. Queued work ends
 /// `canceled` at once. Starting work, where a dispatcher holds the claim, waits out the lease before it trusts a
 /// lookup. Running work reports `cancel_pending`, then `cleanup_pending` while a child survives, and ends

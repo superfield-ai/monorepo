@@ -12,6 +12,8 @@ path = "src/lib.rs"
 name = "flowd"
 path = "src/main.rs"
 
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) ADD: `[package.metadata.ci] reads = ["ctl/scripts/install-flowd.sh"]`:
+# tests/protected_install_support/mod.rs reads it at run time, and it belongs to the forgectl package.
 [dependencies]
 # `uds-path-length-independent`: every Unix socket bind and connect.
 forge-uds = { path = "../uds" }

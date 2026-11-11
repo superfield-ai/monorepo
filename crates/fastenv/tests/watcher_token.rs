@@ -250,6 +250,11 @@ fn a_wider_scope_is_refused_and_no_token_is_issued() {
     assert!(text(&attest).contains("operation-not-granted"), "{attest}");
 }
 
+// SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: add
+// `a_capabilities_token_cannot_run_attest_by_adding_a_query`: a token granting only `capabilities`
+// sends `{"body":{"op":"capabilities"},"query":"attest"}` (and `attest_snapshot`,
+// `present_receipt`) over the real socket (`Rig::call`) and is refused, no attest reply. Defeat
+// run: restore the two readers (gate reads body.op, server reads query) and the attest runs.
 #[test]
 fn defeat_run_without_the_scope_check_a_wider_token_admits_a_request_beyond_attest() {
     let r = rig("defeat", true, |_| {});

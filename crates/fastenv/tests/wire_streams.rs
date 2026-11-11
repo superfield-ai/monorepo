@@ -136,6 +136,7 @@ fn grant(service: &str) -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
         delegate: false,
     }
 }
@@ -331,6 +332,8 @@ impl HoldLauncher for CapturingHold {
             status: status_r,
             wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
             output: Some(out_r),
+            // SCOUT(fastenv-every-release-confirms-cleanup) TEST: delete this initialiser if
+            // Held.relay_agent is removed.
             // This fixture installs no relay descriptor and starts no agent.
             relay_agent: None,
         })

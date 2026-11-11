@@ -767,6 +767,7 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
         rules: vec![rule],
         sources: Default::default(),
     };
+    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: drop `signature: None` here if the field leaves the wire.
     c.ok(Message::PolicyApply {
         policy: policy.encode(),
         signature: None,

@@ -150,6 +150,12 @@ impl Store {
         let dir = self.entry_dir(key);
         let text = std::fs::read_to_string(dir.join(META)).ok()?;
         let meta: Meta = serde_json::from_str(&text).ok()?;
+        // SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: treat the entry as absent unless every
+        // name in meta.outputs is one plain file name (no separator, not "..", not absolute), e.g. a helper
+        // `fn plain_output_name(name: &str) -> bool`. Chosen design: lookup returns None for such an entry, the
+        // compile runs, and Store::insert (its rename fails, lookup is None) replaces the own-store entry with a
+        // good one. A read-only store entry is never removed. The restore_from and run.rs guards stay as
+        // defence in depth only; they are unreachable for this entry once lookup refuses it.
         if meta.outputs.iter().all(|o| stored_name(&dir, o).is_some()) {
             Some((meta, dir))
         } else {
@@ -300,6 +306,8 @@ fn restore_from(
     out_dir: &Path,
     allow_hardlink: bool,
 ) -> std::io::Result<Restored> {
+    // SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: refuse with ErrorKind::InvalidData before the
+    // join when `name` is not one plain file name; today '../x' writes outside out_dir and '/tmp/x' is deleted here.
     let to = out_dir.join(name);
     let _ = std::fs::remove_file(&to);
     let compressed = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));

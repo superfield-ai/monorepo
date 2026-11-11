@@ -21,9 +21,24 @@ Updated 18 October 2026. The table is the 30 September baseline. What changed si
 - `melt-http` and `melt-quic` are built (`melt-http-hyper`, `melt-quic`). Platform runs on them (`platform-on-melt`, 1 October 2026). Stage 1 exited.
 - CCSD has code: M0 and M1 shipped on 8 October 2026. Stage 2 exited on 9 October 2026.
 - `anomaly` is its own crate (the `anomaly` group, complete on 2 October 2026).
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the Stage 3 bullet below says `platform-hosted-ingress-acceptance`, the release barrier, "is open"; it merged on 19 October 2026 (`86146dac`). Replace with the merge date and point at the Stage 3 "Exit met/not met" line. -->
+
 - Stage 3 has 19 of 21 features merged, including `melt-oci-launcher` and `melt-manifests-deploy`. `platform-hosted-ingress-acceptance`, the release barrier, is open.
 - `ctl` is used from `PATH` and never pinned (owner decision 14 October 2026).
 - The plan worked on CI first from 17 October 2026. The owner replaced that pick order on 20 October 2026 (section 5).
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: in the table below, the `fastenv` row is stale: the crate is about 151k lines (97k src, 52k tests), OD-1 to OD-4 were decided 20 October 2026 (`crates/fastenv/docs/architecture.md:294`), the eBPF feature is wontfix, Firecracker per project and the pre-redesign `docs/migration-note.md` "source of truth" no longer hold. Rewrite the row from the code. -->
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: in the table below, the `ccsd` row says the shipped binary answers `Unavailable`; since 6 November 2026 it attaches a runtime when started with `--store` (`ccsd/crates/core/src/bin/ccsd.rs:13-14`). The `studio` row ("not cloned", "Last commit 5 July 2026") and the `wham` row (ship stoppers, while Wham is wontfix research) must match the code and section 5 item 9. -->
+
+<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: the `ccsd` row in the table below must state the key store as built: a per-UID quota, owner delete, and keys sealed at rest across a restart; or state plainly that keys live in memory only and identity is not CCSD-backed across a daemon restart. -->
+
+<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: the `ctl` row in the table below ("`flowd` v2 gRPC handlers return canned output") must match the code after the change: the v2 gate evaluates and audits the session's uid and project, the five unimplemented RPCs and `flowd-proto-http` are deleted, one PROTOCOL_VERSION remains. -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the `ccsd` row in the table below says "Milestones M0 to M6 are not complete", and the `ccsd` group is complete with `ccsd-github-app-wire-adapter` wontfix. Record open features for CCSD M2 to M6 (durable keys, a real provider adapter) or a dated strike with the owner's reason. -->
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `wham`, `studio` and `monorepo` rows in the table below (Wham, the TypeScript Studio, Nexum and Sharp under `crates/`) must follow the keep, flag or delete decision recorded in the new "Orphan code decisions" subsection of section 8. -->
 
 | Product                       | Real today                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Not real yet                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -40,11 +55,17 @@ Updated 18 October 2026. The table is the 30 September baseline. What changed si
 | `ci-runner`                   | A Debian image with git, gh, docker CLI, and hadolint, used by org CI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Not a product. It is the seed for the CI runner image Stage 4 offers.                                                                                                                                                                                                                                                                                                                                        |
 | `prompts`                     | Coordinator contract and skills for the agent loop, distributed as `.agents/SUPERFIELD.md` copies.                                                                                                                                                                                                                                                                                                                                                                                                                                               | No local repo carries that copy today, so the prompts contract is not in force here. The `ctl` plugin is the harness of record.                                                                                                                                                                                                                                                                              |
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below says `studio` is not cloned under `~/superfield`; Studio was imported into this repository on 30 September 2026 (section 3). Drop `studio` from it. -->
+
 `studio` and `ci-runner` are in the org but not cloned under `~/superfield`. The rest of the org (`facet`, `opticon`, `inferno`, `nightshift`, `alien-stack`, `semente`, the `-ts` prototypes) is out of scope for Platform.
 
 Two conclusions follow. First, nothing in the suite is ready to host a customer, so Platform's job in the next quarter is to make the loop truthful, not to ship features. Second, the shortest path to a customer runs through four tools only: Melt, `ctl`, CCSD, and FastEnv. Blueprint, Chord, Vamp, Wham, and the expert model come after a customer can push code and pay. The first Dave rents an external model, so he adds no Superfield tool to that path.
 
 ## 3. Repository layout, decided 30 September 2026
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below says "There are no pull requests and no issues"; GitHub had 24 open issues on 11 November 2026. Make the sentence true once the owner closes them (github-close-stale-issues-and-plan-issue), or say they are stale and closed by the owner only. -->
+
+<!-- SCOUT(github-close-stale-issues-and-plan-issue) DOC: the last sentence of the paragraph below ("Branch protection on GitHub may still require checks from the deleted workflows") changes once a repository admin removes the deleted contexts; record the date, and record the owner closing the 24 issues and the Plan issue (199). -->
 
 GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pushes feature branches as backups. There are no pull requests and no issues. The forge is `forgectl`: its plan is the tracker, its claims and leases are the review queue, and `merge-feature` is the merge. With one forge and one trunk, a customer finding that changes two products must be one atomic merge, so the products that change together live in one repository. It holds code backups only. No GitHub Actions run. Owner rule 14 October 2026: forgectl CI through flowd is the only CI. `monorepo-remove-gh-actions` deleted every workflow, including the nested `.github` folders under `studio/`, `wham/`, and `crates/fastenv/`. "What the retired GitHub Actions workflows checked" in section 4 lists what each one checked and what covers it now. Nothing is kept in step with GitHub: no required-checks mirror, no parity script, no bypass reporter. Branch protection is a convenience that may drift, and forgectl is the only gate of record. Branch protection on GitHub may still require checks from the deleted workflows, so a push to a protected branch can be refused until a repository admin removes them.
 
@@ -76,7 +97,11 @@ Owner decision 22 October 2026: `ctl` moves into this repository. Its code is at
 
 **The test inventory diff.** `ci-test-inventory-diff-and-weakened-assertion-flags` (25 October 2026, phase B item 8 of `docs/technical/agentic-development/10-adoption-and-validation.md`): `ci/test-inventory-diff.sh` reads git objects only and diffs the tests of the files a change touches between trunk and the candidate. It prints removed tests (a rename is a removed plus an added), newly ignored tests (`#[ignore]`, `.skip`, `.todo`), edits to `ci/skips.tsv` and `ci/not-run-in-ci.tsv`, changed snapshot files, changed timeout lines, and tests whose assert count fell. The report has a header line, so it is never silent. The `fast` gate prints it in the run log, and The gate does not fail on it, so it is advisory evidence. `ci/test-inventory-diff-selftest.sh` runs in the `fast` gate against a fixture repository, with a defeat run (`DEFEAT=1`) for a script that prints nothing. The inventory is a source scan, not `cargo test -- --list`, so a test generated by a macro is not seen.
 
+<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: the paragraph below says the explicit member `ctl` contains `ctl/crates/flowd-proto-http`, the excluded prototype a glob would pull in; once that crate is deleted, drop or reword the reason, in step with the DOC marker in `Cargo.toml`. -->
+
 **Workspace build settings from ctl.** Cargo reads profiles and `.cargo/config.toml` only at the workspace root, so ctl's settings now apply to every product. `[profile.dev]` sets `debug = "line-tables-only"`, and `[profile.dev.package."*"]` drops debug info for dependencies. `ctl/tests/debug_info_budget.rs` guards it. `.cargo/config.toml` sets `RUST_MIN_STACK` to 16 MiB for every test thread, and adds the `release-all` and `release-rustc-cache` aliases. The workspace members list ctl's crates by name rather than by glob: the explicit member `ctl` contains `ctl/crates/flowd-proto-http`, and a glob would pull that excluded prototype into the workspace. The profile also shrinks the other products' builds. Measured on 22 October 2026 with `cargo test --no-run -p melt-http -p superfield-platform -p anomaly -p sharp` from an empty target directory: the 63 test executables total 1,805 MB and the `debug` folder 4.5 GB under ctl's profile, against 7,641 MB and 13 GB with `debug = 2` for every package, the default before the import. A panic backtrace keeps `file:line`. A debugger loses local variables, so set `debug = 2` in a local override to debug one package.
+
+<!-- SCOUT(github-close-stale-issues-and-plan-issue) DOC: the last sentence of the paragraph below ("Branch protection on GitHub still lists six deleted contexts") changes once a repository admin removes them; replace it with the date it was done. -->
 
 The move into `monorepo` uses `git subtree add`, so each product keeps its history under its own directory. `git-filter-repo` is not installed here and is not needed. Imported on 30 September 2026 on branch `consolidate-superfield`: `melt`, `platform`, `ccsd`, `wham`, and `studio`. Cleanup decision: `sf-connector` and `sf-notify` have no dependents today, but `docs/architecture.md` presents them as the PRD-required connector and notification seams. They stayed until the owner decided to drop those seams; `sf-remove-unused-crates` deleted them on 2 November 2026. `sf-cli` and the `superfield` single-binary crate stay, because the daemon and `superfield migrate` use them. The retired TypeScript layer in `packages/` and `orchestrator/` is deleted. `sharp` now ships its own `ts-bridge/` for TypeScript semantic merge, and `superfield migrate` replaces the TypeScript migrator. The Studio web control panel (`packages/control`) was retired with it and is replaced by Chord surfaces rendered by Wham. The Bun, Vitest, ESLint, and Prettier configuration and the workflows that served only them are gone. Branch protection on GitHub still lists six deleted contexts, so a repository admin must update it.
 
@@ -100,6 +125,10 @@ Decided 1 October 2026: one Cargo workspace and one `Cargo.lock` at the reposito
 - The gardening-cursor migration lives in `crates/sf-loop/migrations` (removed with sf-loop on 2 November 2026). It used to sit in the deleted `orchestrator/` directory. The migration ID is unchanged.
 
 ### Ownership and where a change goes
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the "Retrieval and knowledge graph" row in the table below makes `monorepo/nexum` an owner, while no product asks Nexum for either. Correct it to the Nexum decision of orphan-code-keep-or-delete-decisions. -->
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the Nexum and Sharp rows in the table below name a consumer and milestone, or are removed if the owner deletes the crate. -->
 
 | Concern                                                                                                          | Home                                                                |
 | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -160,6 +189,10 @@ Decided by the owner on 10 October 2026. This procedure decides every buy-versus
 
 **Worked examples.** These reproduce the owner's choices.
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the first row of the table below calls nexum (and wham) a Superfield library because "each is a hard part used beyond one app"; nexum has zero consumers. Correct the row to the orphan decisions. -->
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the first row of the table below lists nexum, sharp and wham as Superfield libraries; each stays only with a named consumer and milestone. -->
+
 | Choice                                                                                                                                             | Placement                            | Deciding step                                                                                                                                                                                                                         |
 | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ccsd, fastenv, anomaly, sharp, nexum, forge-flow and forge-flow-model, ctl and flowd, chord and wham, blueprint                                    | Superfield libraries                 | 3 and 7: each is a hard part used beyond one app                                                                                                                                                                                      |
@@ -183,6 +216,10 @@ What the procedure predicted, checked against what happened:
 
 **Settled by the owner, 23 October 2026: one container runtime.** `melt-runtime` and fastenv both launched containers. The owner ruled that fastenv is the one launcher. It is a general container runtime, not only an agent sandbox. `melt-runtime` stops launching containers itself. It calls a provider: fastenv by default, or Docker and Compose when an operator chooses them. It keeps deploys, health checks, and a scheduler that starts worker containers on demand from an app's task queue. The Firecracker VM stays an optional fastenv tier, keyed per org. `melt/docs/decisions.md` and `crates/fastenv/docs/prd.md` section 0 record the detail.
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below says "The product requirements in `docs/prd.md` still stand"; `docs/prd.md` describes the removed on-prem Forge. Change the sentence to the owner's PRD decision (rewritten for the hosted Platform, or retired with a pointer to `platform/docs/prd.md`). -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: untracked strategy item (PRD does not match the hosted product): cite the open feature id that rewrites or retires `docs/prd.md`, or a dated strike with the owner's reason in the refiled list. -->
+
 **The `sf-*` appliance crates are deprecated, 2 November 2026, and removed the same day (`sf-remove-appliance-crates`).** The seven crate directories, `install.sh`, `scripts/release-build.sh`, `scripts/release-checksums.sh`, `tests/install-selftest.sh`, `docker-compose.replication.yml`, the `migrate` service of `docker-compose.yml`, the `superfield noop` smoke, and their workspace, product-deps, coverage-truth and skip-ledger entries are deleted. `scripts/check-no-appliance-wiring.sh` fails `fast` when CI, a script, the compose file, a manifest or `.forgectl.yaml` names the `superfield` binary or an `sf-*` crate again, and `tests/appliance-removal-selftest.sh` is its defeat run. `docs/architecture.md` dropped the sections that described only these crates (the master seed and schema layout, the change lifecycle and policy engine, the daemon, the gardening loop, the HTTP routes, the CLI, and Milestone 1). The paragraph below is the decision as it stood before the removal. The three review findings (PROD-03, PROD-05, PROD-06) and PROD-07 are resolved by the removal. This makes explicit what section 2 already said: read `sf-serve`, `sf-auth` and `sf-deploy` as patterns, and do not build Platform on them. The owner asked for it to be stated explicitly. The deprecated crates are `crates/superfield`, `sf-auth`, `sf-cli`, `sf-db`, `sf-deploy`, `sf-loop` and `sf-serve`. `sf-eval`, `sf-connector` and `sf-notify` are deleted (`sf-remove-unused-crates`). `nexum`, `sharp` and `fastenv` are not deprecated. The product requirements in `docs/prd.md` still stand. They are delivered through Melt and Platform, not through these crates. A deprecated crate takes no new features. A change to one is allowed only to keep the workspace building, to keep `nexum`'s database tests running, or to remove it. A defect found in one is recorded as not fixed, unless it blocks one of those three. The 2 November 2026 monorepo review found three such defects: unauthenticated knowledge pages (PROD-03), lost workspace transactions (PROD-05) and read-only roles reaching issue creation (PROD-06). Read the crates as patterns only, as section 2 already says. Two links still hold them in place. `nexum` no longer links `sf-db` (`nexum-off-sf-db`, done): it owns `nexum::testdb` on melt `testpg`, its own test schema `crates/nexum/seed/schema.sql`, and `nexum::runtime_signal::find`. `sf_db::testdb` remains a consumer of Melt's legacy launcher through `testpg` for sf-db's own tests. The `superfield` binary is the target of `install.sh`, `scripts/release-build.sh`, `docker-compose.yml` and the `superfield noop` smoke in the `ci` lane. Removal runs through three plan features in the `sf-deprecation` group: `sf-remove-unused-crates` deleted `sf-eval`, `sf-connector` and `sf-notify`, which nothing linked; `nexum-off-sf-db` moved what `nexum` uses out of `sf-db`; `sf-remove-appliance-crates` deletes the rest with their scripts, smoke and dependency-lint entries, after `nexum-off-sf-db`. `docs/architecture.md` describes these crates and carries a deprecation notice until that removal.
 
 **Settled from the canon, 11 October 2026.** The coordinator answered these from the documents named in each item. The owner said "seems like you have all your answers". An agent applies them without asking.
@@ -194,6 +231,9 @@ What the procedure predicted, checked against what happened:
 **Not yet settled.** The owner has not ruled on these. File a question for the owner. Do not act on a guess.
 
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the item below ("Which providers it routes to is still open") is an untracked strategy item: Dave's real model provider routing. Record an open plan feature id here, or a dated strike with the owner's reason. -->
+
 - Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Owner decision 28 October 2026: inference provider routing is a Platform service in its own right ("Service catalog" in `platform/docs/prd.md`), reached the same way. Which providers it routes to is still open.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
 - One hard part built twice: `melt-cred` and CCSD both hold keys.
@@ -222,6 +262,8 @@ The Blueprint rules change in `blueprint/` in this repository, and it merges lik
 
 ### Planner only, decided 30 October 2026
 
+<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below says this repository does not run `flowd`; `forgectl adopt-merged` starts flowd when the socket refuses (`ctl/src/fragments/gate.rs`). After the change, either adopt-merged, set-ci, set-default-branch and import need no flowd under planner only, or this paragraph says adopt-merged starts it. -->
+
 Owner decision 30 October 2026: for now forgectl is the planner and nothing else. This repository does not run `workctl` or `flowd`, and it does not use forgectl's CI, sync, or merge commands. The first dogfooding run (29 to 30 October) merged four features in six and a half hours and none in the last three. The postmortem is [docs/postmortems/2026-10-30-workctl-dogfood.md](postmortems/2026-10-30-workctl-dogfood.md). It lists what must be true before the loop is used again.
 
 What stays in force:
@@ -230,6 +272,8 @@ What stays in force:
 - Gates, run by hand. `bash scripts/ci-gates.sh fast` before every commit. `ci`, `ctl`, `platform`, and `blueprint` modes in the CI image as the developer's own user, with the command in `AGENTS.md`. Select packages with `bash ci/select-packages.sh`.
 - Isolation. Every feature is built in a git worktree under `~/tmp/superfield-worktrees/<repo>/<name>` on its feature branch.
 - Recording a merge. A branch merges to `main` with git after its gates pass. The plan is then told with `forgectl adopt-merged <id> --commit <sha>`. That command takes the gate exit status as advisory evidence only.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the paragraph below pauses the loop "until the postmortem's resume conditions hold"; no plan feature states the condition that resumes `workctl`. Name the open feature that holds the resume conditions, or a dated strike with the owner's reason. -->
 
 What is paused until the postmortem's resume conditions hold: `workctl` (`run`, `work`, `loop`), `flowd` and its lanes, `forgectl run-ci`, `sync-all`, `check-merge-ready`, `merge-feature`, and the `develop-feature` flow. The rest of this section and section 5 describe that loop. Read them as the design and the history, not as the working rules, wherever they conflict with this paragraph.
 
@@ -244,6 +288,10 @@ The owner restated on 2 November 2026 that the development loop leads with code-
 This repository runs one forgectl instance with one plan, `~/superfield/monorepo.plan`. That plan is this repository's only tracker, and it holds ctl's work too. Until 22 October 2026 ctl ran its own instance and plan, `~/superfield/ctl.plan`. `ctl-import-plan-store` merged that plan's history into this one, and the old store is archived ("The ctl import" in section 3). A finding about the harness that comes out of this repository's loop is filed as a feature in this plan, in the `consumer-findings` group.
 
 ### Agent vendor
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below says "The Forge's own Tier-2 evaluation is separate product code that reads `SF_LLM_API_KEY`"; that product code (`sf-eval`) was deleted on 2 November 2026. Remove or correct the sentence. -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the last sentence of the paragraph below ("nothing runs it on a schedule") is the nightly live evals and release publish item; `monorepo-nightly-evals-and-release-publish` is wontfix. Record a dated strike with the owner's reason, or an open feature id. -->
 
 `workctl` drives the Claude Code CLI as its vendor, using `--vendor claude`. It does not use Claude API access or an API token. The CLI authenticates with the developer's own login, and no API key is set in the environment or in repository secrets. This applies to the development harness only. The Forge's own Tier-2 evaluation is separate product code that reads `SF_LLM_API_KEY`. That secret is not set. The nightly GitHub Actions workflow that ran the evaluation is retired, and nothing runs it on a schedule.
 
@@ -290,7 +338,12 @@ Decided by the owner on 9 October 2026: CI ran Docker in Docker. Since `monorepo
 
 The `ci` command runs everything `fast` runs, then:
 
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `cargo test -p nexum` and `cargo test -p sharp` items below leave this list if the owner deletes Nexum or Sharp outside `symbol-selection`. -->
+
 - `cargo test` for each package under `platform/`, `melt/`, `ccsd/`, `anomaly/`, and `ctl/` that the change reaches ("Package-scoped merge runs" below; a change it cannot place tests every one). That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, the CCSD daemon tests, and ctl's 26 packages (`ctl-import-ci-lane`). ctl is in the `ci` set, not only in its own profile, because a profile applies only when every changed path matches it: a diff that touches `ctl/**` and anything else runs `ci`, and it must still run ctl's tests.
+
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: the bullet below must say seven verdict vectors (the four frozen ones plus script-key, extra-property and bad-prop-type, validated against `chord/schema.json`) and name the oversize-frame test; this is the canonical list of what CI covers. -->
+
 - `cargo test -p chord-server-rs`. It checks `chord/` against its `runtimeVersion` 1 pin. It grades the four frozen verdict vectors. It runs the Vamp publication checks on passing and failing fixture surfaces, and checks that a failing one is never published. It needs no database and skips no test.
 - `cargo test -p fastenv` runs runnable unit and contract/integration tests in CI (`fastenv-ci-regression-coverage`). Tests needing an unshared namespace or grant-host launcher are declared by name in `ci/not-run-in-ci.tsv` and `ci/skips.tsv`, and an empty successful test run is refused.
 - `cargo test -p sharp` with its default features. Sharp is git-backed and needs no database. Its scenario and integration tests need `rust-analyzer`, `cargo`, and `bun`, which the CI image installs at build time. They fail by name when a tool is missing. The `postgres` feature's tests are not run (`sharp-retire-postgres-modules`).
@@ -313,6 +366,8 @@ The dependency audit gate is `scripts/check-cargo-audit.py`, added by `monorepo-
 The first run, on 18 October 2026, removed `sqlx-mysql`, `sqlx-sqlite`, and `rsa` from `Cargo.lock`. Nothing here used MySQL, and sqlx's `mysql` feature was never on. sqlx's weak features `uuid`, `chrono`, `json`, `migrate`, and `any` still wrote those crates into the lockfile (rust-lang/cargo#10801). The workspace now turns off sqlx's default features and takes the Postgres column types from `sqlx-postgres`. It also bumped `anyhow` to 1.0.104 and `event-listener` to 5.4.2, the fixed versions. Six entries remain on the ignore list: three `zip` advisories under candle-core, and the unmaintained `bincode`, `paste`, and `ttf-parser`.
 
 How the run gets what the tests need:
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the **Weights** item below (about 90 MB of embedding weights in the CI image, for nexum only) goes if the owner deletes Nexum. -->
 
 - **Docker.** `.forgectl.yaml` sets `ci.sandbox: [docker]` and requests the `docker_api` capability. It does not request `nested_containers`. Decided by `monorepo-ci-docker-proxy`. The step runs as an unprivileged uid. forgectl gives it a per-run, policy-checked socket and sets `DOCKER_HOST` to it, so the job never holds a root-equivalent grant. The proxy refuses privileged containers, host namespaces, binds outside the workspace, and unpinned images. The CI image carries no Docker daemon. `ci/docker-entrypoint.sh` refuses by name to run the CI command as uid 0, so no CI run is root (`ci-entrypoint-never-root`). `ci/docker-entrypoint-selftest.sh` checks it in the `fast` gate. Once this config is on trunk, the node's `nested_containers` grant for the monorepo is deleted. Every test that needed root now runs on the unprivileged runtime, except the tests of the root tier itself. melt-cli's deploy tests (`ci-no-nested-containers`) and Platform's deploy test (`platform-deploy-test-unprivileged`) run `melt deploy` on the unprivileged tier as the job's uid. The 24 tests in melt-runtime's `tests/launcher.rs` and `tests/restart.rs` test the root launcher tier, which stays an explicit opt-in ("No Superfield tooling needs root" in section 4). They need root with `CAP_SYS_ADMIN`, so they cannot run in a job that is never root. The bridge test in melt-runtime's `tests/bridge.rs` is root-only for the same reason, and its root proof is outstanding until a root host runs it. `ci/not-run-in-ci.tsv` names each one with its reason. In the lane `scripts/ci-gates.sh` skips them by exact name, prints them in the run log, and `ci/write-test-report.py` lists them under `skipped` in the CI report. Outside the lane they run, so they fail on a host that has not opted into root.
 - **The CI image is pinned by digest.** `ci/Dockerfile` names its base as `rust:1.98@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546`. The docker_api sandbox refuses an image that is not pinned (`CI sandbox refuses the image`). To update it, run `docker buildx imagetools inspect rust:<tag>`, copy the top-level `Digest`, and change the file.
@@ -402,6 +457,8 @@ There are three levels. Each level only narrows what the one before it chose.
 
 How level two chooses (`ci/affected-packages.py`, called by `ci/select-packages.sh` from `scripts/ci-gates.sh`):
 
+<!-- SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: add `[package.metadata.ci] reads = [...]` (run-time readers of another package's files, e.g. forge-flowd reads ctl/scripts/install-flowd.sh) and that the changed set is commits plus staged, unstaged and untracked files; the last gate line says when nothing was tested for a changed tree. -->
+
 - **The set.** The packages that changed, plus every package that depends on one of them through a normal, dev, or build edge in `cargo metadata`. There is no hand-written list. A test that builds another package itself with `cargo build -p` declares it under `[package.metadata.ci] builds` in its `Cargo.toml`. `fast` fails when a test names a package it did not declare, or when a declaration names no package.
 - **Non-Cargo code.** A directory with a `package.json` is a bun or TypeScript package. It depends on the other `package.json` packages in its `dependencies`. A Cargo package whose tests read it declares `[package.metadata.ci] bun = ["<package name>"]`, and a change under the bun package selects that Cargo package. Today `studio/chord-server-rs` declares `superfield-studio` and `sharp` declares `sharp-tsserver-bridge`. The deepest directory owns a file, so a Cargo package inside a bun package owns its own files. `blueprint/` is a lane, not a package. `blueprint/ci/gates.sh` runs in every mode, so a change there selects no Cargo package.
 - **Documents.** A document is what the `docs` profile's `when_only` globs say, never a guess from the name. Anything under `ci/` or `scripts/` is code. A document outside every package selects the packages that embed documents with `include_str!`. The `docs` profile still runs alone when the whole diff is documents.
@@ -410,6 +467,9 @@ How level two chooses (`ci/affected-packages.py`, called by `ci/select-packages.
 - **The gate recomputes it** (`ci-selection-verified-and-shown-by-forgectl`, takes effect with the ctl release that carries it). The CI command runs the branch's copy of `scripts/ci-gates.sh`, so the record in the report is the branch's claim. `check-merge-ready` and `merge-feature` do not trust it. `forge_workflow::verify_recorded_package_selection` reads `ci/affected-packages.py`, `ci/select-packages.sh` (for the package list), and `.forgectl.yaml` from trunk, runs the selector on the branch head's diff, `cargo metadata --offline`, `package.json` files, and document readers, applies the rule that a change to `ci/`, `scripts/`, `.forgectl.yaml`, `Cargo.lock`, or `Cargo.toml` selects every package, and refuses a green run whose recorded `selected` set omits a package trunk chose. The refusal names the missing packages (`ci-package-selection-mismatch`). More packages than trunk chose are accepted, because testing more proves more. Any doubt means the full run is the only record that counts: a scoped record is refused when the recomputation cannot run (no checkout at the recorded sha, no cargo or python3, trunk's list or selector unreadable), and a record that says `all` must list the whole package list. A run recorded before the `selection` key existed has no key, is read as a full run, and is accepted. A repository whose trunk has no `ci/affected-packages.py` has no package scoping to check. The check compares the claimed set with trunk's answer. It cannot prove the run tested what it claims: a gate script that writes a false `all` record with the whole package list is not caught here.
 - **The record.** The log prints every selected package with its reason and the skipped packages with theirs. The same record is the `selection` key of the test report, with `mode` (`scoped` or `all`), `selected`, `skipped`, and the reason for each. forgectl stores it on the recorded CI result (`package_selection`). `forgectl show-feature` and `check-merge-ready` print `package selection: <mode> (<n> selected, <m> skipped)` and one line per package with its reason, or `none recorded (every package assumed, accepted)` for a run from before the key.
 - **What the report counts.** Only the tests of the selected packages are collected and executed. The `cdp-runner` unit tests and the `superfield` smoke are selectable packages too and run only when selected. A run that selects no test package reports its file checks as its evidence (`--checks-only`). `require_test_evidence` still holds. Every file check in `fast` still runs on every run, so a scoped run proves the same checks plus the tests of the packages the change reaches. It proves nothing about a package it skipped, and the record says which those are.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the item below is the dated owner reason for the nightly full CI backstop item (`nightly-full-never-ran-flowd-schedule` wontfix); cite it from the item list as that item's strike, or file an open feature. -->
+
 - **No backstop, by owner decision of 25 October 2026.** No scheduled full run backs up the scoped merge runs for now. The owner judged CI already over-weighted against feature work. The `nightly-full` profile is removed from `.forgectl.yaml` (`nightly-full-never-ran-flowd-schedule` is wontfix). A test a scoped run skipped can break unseen until a change reaches its package or someone runs `CI_FULL=1 bash scripts/ci-gates.sh ci` by hand. Revisit when a missed break costs more than the run.
 - **Quick local check.** `bash ci/select-packages.sh` prints the choice for the current branch against trunk. `CI_FULL=1` tests every package. `CI_AFFECTED=1` is no longer read, because the choice is the default.
 - **Buy versus build, 24 October 2026.** Step 5 asks for the mature import for inert computation. `cargo metadata` is that import. It gives the package graph. The traversal over it is 100 lines and stays ours. `cargo-nextest` filtersets (`rdeps(...)`) choose tests from names and not from a diff, drop doctests, and change the report the gate parses. Facebook's `determinator` is a Rust library over `guppy`. It would add a built binary to the CI image and still needs our rules for the `builds` list, the bun packages, the lanes, and the documents. Level three is Sharp's, by owner decision. Neither tool is adopted.
@@ -490,15 +550,25 @@ Owner rule 14 October 2026: forgectl CI through flowd is the only CI. `monorepo-
 | `release.yml`            | On a `v*` tag, build `superfield-linux-amd64`, write and check `SHA256SUMS`, and publish both to the GitHub release.                                | No. `install.sh`, `scripts/release-build.sh` and `tests/install-selftest.sh` were removed with the `superfield` binary on 2 November 2026.                 | Publishing. No forgectl profile or workctl schedule runs on a tag. A person with push rights uploads the two files.                                                                                                                                                   |
 | `rust.yml`               | Build, clippy, rustfmt, `cargo nextest run --workspace`, DB-gated tests, the Sharp merge guarantee, and a per-crate coverage-delta.                 | Partly. `fast` runs rustfmt, clippy, and `cargo check`. `ci` runs Sharp's tests, which include the merge-guarantee proofs.                                 | The tests of the older Forge crates other than Sharp, nexum, and fastenv. (The DB-gated tests of `sf-serve`, `superfield`, and `sf-loop` were removed with those crates.) The per-crate coverage-delta: forgectl's `require_test_evidence` covers only the whole run. |
 
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the last sentence of the paragraph below (nothing runs Studio's TypeScript and Playwright suites, Wham's wasm32 build, the cdp-runner browser tests, `wham-test`, FastEnv's own tests) is an untracked item. Name the open feature that runs them, or a dated strike with the owner's reason; check whether `ci-image-wasm-toolchain-for-browser-tests` made part of it stale. -->
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the TypeScript Studio and Wham named in the paragraph below run in no gate; the owner names their consumer and milestone, flags them, or deletes them, and this sentence follows. -->
+
 The nested workflows under `studio/.github`, `wham/.github`, and `crates/fastenv/.github` never ran, because GitHub reads only the root `.github`. They were deleted too. `ci` already runs `chord-server-rs` and Wham's host crates. Nothing runs Studio's TypeScript and Playwright suites, Wham's wasm32 build and size check, the cdp-runner browser tests, `wham-test`, FastEnv's own tests, or any benchmark.
 
 The feature's second criterion asked for a forgectl profile or a workctl schedule for the nightly evals and the release. Neither exists in ctl today, so both stay gaps until ctl gains one.
+
+<!-- SCOUT(github-close-stale-issues-and-plan-issue) DOC: the sentence below is acceptance criterion 3 (strategy line 497 in the feature): once a repository admin removes the deleted workflows' required checks, replace it with the dated fact and the defeat check (a push to main is not refused for a missing check). -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: untracked strategy item (closing the GitHub tracker, 24 open issues, needs a repository admin): cite the open feature id (github-close-stale-issues-and-plan-issue) or a dated strike with the owner's reason in the refiled list. -->
 
 Branch protection on GitHub may still require checks from the deleted workflows. Only a repository admin can change that.
 
 ### Roles
 
 Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI evidence, the checklist, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The coordinator does not hand-write feature code. It picks a feature, has `workctl work` develop it, reads the agent's reply, then checks merge readiness and merges. The owner's role is limited to three things:
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: OD-1 to OD-4 were decided 20 October 2026 (`crates/fastenv/docs/architecture.md:294`); replace this example with a decision that is still open. -->
 
 - Decisions only the owner can make, such as OD-1 to OD-4 for FastEnv and the license and pricing choices.
 - Capabilities and credentials the loop cannot grant itself, such as the `gate` capability, push keys, and GitHub branch protection.
@@ -512,6 +582,8 @@ Nothing in forgectl gates plan edits. Any process that can run forgectl can add,
 
 **Capabilities removed, decided 4 November 2026.** The owner removed forgectl's `spec`, `plan`, and `replan` capability families and the `forgectl show-capabilities` command. They came from the `FORGECTL_CAPS` environment variable. Any agent could set that variable for itself at any time, so the gate protected nothing. forgectl no longer reads the variable for any decision. When it is set and not empty, forgectl prints one line to stderr saying it is ignored, and the command runs unchanged. A better gate for forgectl agents is future work. It needs a new owner decision, and `ctl/docs/technical/capability-grants.md` holds the options already weighed.
 
+<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below must state the truth: on a developer host the gate family is advisory, because the caller picks the daemon through FLOWD_SOCKET, XDG_CONFIG_HOME or HOME, and flowd only answers "done" while forgectl writes the plan itself. Record the owner decision here: remove the gate round trip for plan-only commands, or bind the socket path to a root-owned config the caller cannot redirect. -->
+
 `gate` is different and stays. flowd's policy file decides the gate-family commands (`set-ci`, `merge-feature`, `adopt-merged`, `release-tag`, `set-default-branch`, `import`, and `pr merge`). A refusal exits 3 and names the policy file. flowd's policy on this host grants `gate` to the developer.
 
 The ctl release with this change is on `PATH` (forgectl 0.20.0). Run plan edits with no capability variable. Setting `FORGECTL_CAPS` does nothing.
@@ -520,7 +592,13 @@ Any external script that reads `forgectl show-capabilities` now fails, because t
 
 ## 5. Sequence
 
+<!-- SCOUT(plan-refile-untracked-strategy-items) ADD: under this section, add "### Untracked strategy items, refiled <date>": one line per item of the sixteen in `docs/code-reviews/20261111-2007-fable/08-open-github-issues.md` ("Strategy items with no open plan feature"), each naming an open plan feature id or a dated strike with the owner's reason. The sentence below holds only once `forgectl show` reports open work while a stage exit is unmet. -->
+
 The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed here too, under their groups. The `anomaly` group holds the telemetry work.
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the groups below that sit off the path to a customer (`sharp`, `wham`, `studio`) and the "Pick order" items for Sharp, `nexum-architecture-and-test-harness` and Wham follow the keep, flag or delete decisions; each delete or flag decision is filed as its own feature with touchpoints. -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: untracked strategy item (keep or delete nexum, needs the owner): cite the open feature id (orphan-code-keep-or-delete-decisions) or a dated strike with the owner's reason in the refiled list. -->
 
 Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their pick-order ranks are in "Pick order" below, and their CI coverage is part of "History: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
 
@@ -568,6 +646,8 @@ One prerequisite stays. Platform's protected flowd migration waits on its ctl re
 **Shared compile cache (`ci.rustc_cache`), proved 19 October 2026.** `.forgectl.yaml` turns on forgectl's content-addressed rustc cache (`monorepo-ci-under-10-min`; ctl's `docs/technical/universal-isolation.md`, "The content-addressed compile cache"). `forge-rustc-cache` sits beside `forgectl` on `PATH`, and every checkout shares one `rustc-store`. Two runs in two fresh worktrees, one after the other, both green with the full test counts: run `20261019T035419Z` took 707 s with 1314 compile hits and 340 misses (79% hits), and run `20261019T040815Z` took 623 s with 1643 hits and 11 misses (99% hits). The compile-bound steps got faster (`superfield smoke` 59 s to 12 s, the Git round trip 29 s to 10 s, clippy 47 s to 40 s). The total moved by about 84 s, because `cargo test` still takes about 520 s of the run, and that time is test execution, not compiling. Further speed needs test-time work, not more compile caching. If a run ever goes red from the cache, remove `rustc_cache: true` from `.forgectl.yaml` (read from trunk) and say why here.
 
 **Standing setup for hand runs, set 2 November 2026 (`loop-shared-compile-store-for-hand-runs`).** The loop is planner only, so `forgectl run-ci` does not mount the store and hand runs must. Three facts hold:
+
+<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) DOC: the second item below says the root `AGENTS.md` command "mounts the wrapper and the store"; after the change it mounts the host store read-only (`FORGE_RUSTC_CACHE_READ_ONLY_DIR`) and gives the job its own writable store that host builds never read, as `ctl/docs/technical/rustc-cache.md` describes for flowd runs. The first item's "every host build compiles through the store" must stay true (the second-worktree hit proof). -->
 
 - `forgectl cache enable` has been run for `~/tmp/superfield-worktrees/monorepo`. It wrote `.cargo/config.toml` in that worktree folder, which names `~/.local/bin/forge-rustc-cache` and the store `~/.cache/forge-rustc-cache`. Every host `cargo` build in a worktree compiles through the store. The command refuses a checkout, so the main checkout's `target/` builds without the store by design.
 - The CI-image command in the root `AGENTS.md` sets `HOME` to a private dir, so the worktree-folder config is not read there. The command passes `RUSTC_WRAPPER` and `FORGE_RUSTC_CACHE_DIR` explicitly and mounts the wrapper and the store.
@@ -658,6 +738,9 @@ Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all b
 - **No host cargo test of the ctl workspace or forge-ci while a CI run is live.** Reason: a second flowd started by a ctl host test removed live CI containers on 10 October 2026. The stale-daemon refusal in the last item below closes that hole.
 - **Keep disk above 40 GB.** Nothing collects cache partitions yet. When a branch merges, delete its cache partition and its worktree `target/` at once, through a container. Reason: the disk reached 100% on 11 October 2026 from 30 GB per-checkout partitions.
 - **A parallel worker uses a private `CARGO_TARGET_DIR` and deletes it when done.** Reason: a shared target directory is the cause of the cross-branch artifact bug above, and a private one that is not deleted fills the disk.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: two complete groups have no release tag on main, `control-flow` (at `dc3957a1`) and `product-flows` (at `fe5ccc1b`). Tag them with `forgectl release-tag`, or record the reason here. -->
+
 - **Release tags: one per completed plan group.** The tag is `<group>/vYYYY.MM.DD`, cut with `forgectl release-tag` at the group's last green commit. flowd's policy must grant `release-tag`, and the gate refuses without that entry. The by-hand fallback is "Cutting a release tag" in ctl's `AGENTS.md`. Reason: a group's release is named by its tag, and the plan shows seven completed groups with no tag.
 - **What ctl has fixed, promoted at v0.2.1.** forgectl refuses a stale daemon. An interrupted run is recorded as interrupted. flowd's idle-exit bug is fixed. The CI cache default is per checkout. A cache prune exists. ctl is not pinned (owner decision 14 October 2026). The loop uses the build on `PATH`, which on 18 October 2026 is forgectl 0.4.0 at `ecf6d47`, later than v0.2.1. So these workarounds can come out: the ban on a host ctl test during a live run, the manual deletion of cache partitions, and the rule to keep flowd's idle exit off. The rules on caught-up evidence and on lost runs stay.
 - **Disk bounds.** `.forgectl.yaml` sets `ci.cache_budget_bytes` to 128 GiB and `ci.min_free_disk_bytes` to 4 GiB. The owner set 64 GiB on 12 October 2026 and raised it to 128 GiB on 14 October 2026 as a stopgap, because the cache held 62 GB and refused every CI run. The lasting fix is the ctl features superfield-build-cleanup and superfield-shared-compile-cache. The budget must cover one 7 GiB build directory per parallel checkout, so 12 GiB refused a fourth parallel run. They were unset, so ctl's 20 GiB defaults refused CI on a disk with 12 GiB free. One CI run wrote about 17 GiB when it ran nested Docker (a 7 GiB target plus the inner daemon's data), so keep at least that free before a run. Scratch and worktrees live under `~/tmp`, never under `/tmp` or another root directory.
@@ -684,6 +767,8 @@ Exit met 1 October 2026 by `platform-on-melt` (merge `82ff9a0`). Its criteria ar
 
 Owner: `ccsd`, then `melt`, then `platform`.
 
+<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: item 4 below calls a claim CCSD-backed once it uses a CCSD-held key; CCSD keys live in memory only (`ccsd/crates/core/src/keys.rs`, `daemon.rs`), so a restart destroys them and the CLI falls back to a recovery key outside CCSD. After the change, state that keys survive a restart sealed at rest, or that identity is not CCSD-backed across a restart. -->
+
 1. Done 8 October 2026: CCSD ships M0 and M1, the socket protocol and key create, sign, and inspect, with tests.
 2. Melt adds a CCSD-protocol client inside `melt-cred` and challenge verification inside `melt-auth`.
 3. Platform implements the pairing page, discovery document, claim challenge, and principal record. The signed CLI release is a Platform deliverable.
@@ -697,10 +782,14 @@ Exit met 9 October 2026 by `platform-onboarding-acceptance`. The `stage-2-onboar
 
 Owner: `platform`, with `melt` for the ledger and queue.
 
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: item 2 below has no real payment provider (`platform/docs/billing.md:80`: the mock is the only implementation; `platform-payment-provider-decision` is wontfix), and no feature deploys Platform at `app.superfield.co` (host, DNS, operator runbook). Record an open feature id or a dated strike with the owner's reason for each. -->
+
 1. Price catalog and idempotent usage ledger on `melt-data` and `melt-queue`.
 2. Pay-as-you-go checkout. Billing starts with a new user's first billable event. Only a customer who passes the anti-Sybil threshold may get the $10 advance. Everyone else always pays as they go. Collection, decided 8 October 2026: once spend passes $10, billable services answer `402 Payment Required` and route the human to the billing page, which collects the amount owed plus any new prepaid balance in one payment.
 3. Tenant-scoped Git ingress on TLS with quotas, protected refs, audit, and backup. Deploy with `melt deploy` on `melt-runtime`. Melt does not target Kubernetes (owner decision, 9 October 2026). `melt deploy` waits on `melt-oci-launcher`, then `melt-manifests-deploy`.
 4. Dave, the Superfield agent, decided 8 October 2026. The first Dave is a small set of skills over a cheap open-weights model from an external provider, such as DigitalOcean, OpenCode, or OpenRouter, behind an OpenAI-compatible API. He runs in onboarding and support modes. His first step with every customer is the Superfield Git remote, because Platform cannot inspect code it does not hold. Every reply is metered. His prompts carry no repository content and no secret.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) ADD: after the exit paragraph below, add an "Exit met <date>" line with evidence, or "Exit not met" naming the open features. No deployed workload was observed (`platform/docs/architecture.md:373`, under "Recorded limits"); `platform-hosted-ingress-acceptance` merged with 0 of 4 checklist items. Defeat check: name the open feature that fails if the deployed test is removed. -->
 
 Exit: a new user goes from claim to a billing decision, a Dave conversation, and a first push, with every step on the ledger. Cross-tenant denial, replayed billing that charges once, and restore from backup pass on deployed infrastructure. This is the release barrier for accepting customer code.
 
@@ -708,10 +797,19 @@ Exit: a new user goes from claim to a billing decision, a Dave conversation, and
 
 Owner: `ctl` and `fastenv`.
 
+<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: item 1 below must match the code: the v2 gate evaluates policy with the session's uid and project, a replayed request returns the first result, and the dead transports and RPCs are gone. -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: item 1 below says "The signed receipt and the protected install remain"; no open feature holds them (the owner waived protected proof on 31 October 2026, section 4). Record an open feature id or a dated strike with the owner's reason. -->
+
 1. `flowd` v2 served for real: signed receipts, protected conditional push, separate uid install. Platform's own CI moves onto it first. Platform's lane runs on the installed flowd since 24 October 2026 with advisory evidence ("The Platform lane" in section 4). The signed receipt and the protected install remain.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: item 2 below orders "Settle OD-1 to OD-4, replace the placeholder eBPF program, and expose fork, exec, diff, du"; OD-1 to OD-4 were decided 20 October 2026 and `fastenv-ebpf-program` is wontfix. Rewrite it to what remains. -->
+
 2. FastEnv resumes from the monorepo crate, which is now the only copy. Settle OD-1 to OD-4, replace the placeholder eBPF program, and expose `fork`, `exec`, `diff`, `du` behind a service seam Platform can call.
    Owner decision 14 October 2026: FastEnv is always rootless. Docker and FastEnv are mutually exclusive CI isolation backends. A project uses exactly one, naming both is a config error, and the run record names the one used. Docker is the CI focus now. FastEnv is redesigned, not patched, so the `fastenv-design` group comes before any implementation. Owner decision 19 October 2026 (OD-5): the isolation strength is an admin grant given once by an operator per host, the fastenv host grant. Confinement alone was rejected. It is the fastenv backend's one admin dependency, as the docker daemon is docker's, under blueprint ARCH-P-006. A host without the grant is refused by name. `crates/fastenv/docs/prd.md` section 0 records it.
 3. Platform service requests with stable IDs, SHA pinning, and idempotent retries.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) ADD: after the exit paragraph below, add an "Exit met <date>" line with evidence, or "Exit not met" naming the open features (five of fifteen v2 RPCs answer unimplemented; the receipt key is a developer-owned file; no FastEnv job test runs in CI). -->
 
 Exit: a green result bound to SHA and workflow digest. An isolated task that completes, expires, and cannot reach another project.
 
@@ -721,9 +819,16 @@ Owner: `blueprint`, `melt`, `studio`, `wham`.
 
 1. Blueprint deterministic rule evaluation on a snapshot, with the pilot scenario set and lexical baseline from the Blueprint todo as the evidence source. The model tracks stay research until the false-allow gate passes.
 2. Melt OCI launcher and Postgres provisioning for app hosting.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: item 3 below says "Render with Wham after fixing its three ship stoppers"; Wham is wontfix research and demos run on plain HTML with Alpine.js (section 5, "Go-to-market demos run on plain HTML with Alpine.js"), so drop the Wham clause. -->
+
 3. Pin `runtimeVersion` 1 of the Chord contract now inside the monorepo, and consume `chord-server-rs` as the validator pattern for Melt's UI crate. Run Vamp checks. Render with Wham after fixing its three ship stoppers.
 
+<!-- SCOUT(plan-refile-untracked-strategy-items) ADD: Stage 5 has no exit line; add an "Exit met <date>" line with evidence, or "Exit not met" naming the open features (Blueprint audits on a deployed Platform, `platform/docs/architecture.md:309`). -->
+
 ### Stage 6: expert model, M9
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) ADD: after the paragraph below, add an "Exit met" or "Exit not met" line; no dataset and no model exist, and `platform-expert-model` is merged with no CI result. -->
 
 Only after Stage 5 produces labelled audit data with training rights. Dave's engine moves from the external model onto the Blueprint agent runtime here.
 
@@ -760,8 +865,16 @@ Advisory evidence is enough for a release feature (owner decision, 31 October 20
 - Add or extend GitHub Actions workflows. Owner rule 14 October 2026: forgectl CI through flowd is the only CI. `monorepo-remove-gh-actions` retired every one of them.
 - Copy a sibling's stub into Platform or Melt to close a milestone.
 - Rewrite TLS, cryptography, JSON, HTTP, QUIC, model inference, or another mature ubiquitous library. Buy small, own the layers above. "Buy versus build" in section 3 gives the reasons and the procedure.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the first item below refuses JavaScript frameworks as the alternative to Wham, while section 5 decides demos run on plain HTML with Alpine.js and Wham is wontfix research. Reconcile the two. -->
+
 - Frame JavaScript UI frameworks as the alternative to Wham. Wham is the starting point.
 - Extend a review remediation branch indefinitely instead of merging and filing the remainder.
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) ADD: new subsection "### Orphan code decisions, <date>" here: one owner decision per item (Nexum, Sharp outside `symbol-selection`, Wham, the TypeScript Studio, `evals/`, the 28 FastEnv command-line-only modules, melt-worker, melt-flow, melt-inference, melt-etl): name its consumer and milestone, move it behind a feature flag, or delete it; cite the Cargo.toml and script search that backs each consumer claim; name the feature filed for each delete or flag; carry the Nexum tenant-boundary content of issue 893 (`edge_semantic_search` has no workspace filter). -->
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) ADD: the subsection also records the test plan's defeat check: for one item marked "has a consumer", remove it in a scratch worktree and record which build or gate fails, with the command and its result. -->
+
+<!-- SCOUT(github-close-stale-issues-and-plan-issue) DOC: the Nexum decision in the "Orphan code decisions" subsection above must record issue 893 (`edge_semantic_search` has no `workspace_id` filter, `crates/nexum/src/query.rs`) before the owner closes 893. -->
 
 ## Appendix: customer milestones
 
@@ -781,5 +894,9 @@ Platform's customer-facing milestones, merged here from the former `platform/doc
 | M7 — app hosting                   | OCI, Postgres, and FastEnv service modes; health, rollback, telemetry; Melt manifest                                                                                                     | Deployment survives restart, rolls back, and exposes tenant-scoped telemetry                                                               |
 | M8 — generative company UI         | Versioned API and Chord catalogs, agent-authored specs, Vamp publication gate, role-scoped rendering                                                                                     | A company-specific surface passes schema, action, cross-actor, accessibility, and mobile/desktop checks; unprivileged actions fail         |
 | M9 — expert model                  | Blueprint-derived distillation and evaluations, with explicit training rights                                                                                                            | Grounded answers cite versioned rules and pass architecture evaluation; tenant data policy verified                                        |
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "M0 is implemented only as a local development prototype" contradicts the plan, which shows every stage group through M9 complete. Correct the sentence to match the stage exit lines. -->
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: the paragraph below makes M1, M1B and M2 release barriers before customer code at `superfield.co`; no feature hosts Platform there. Name the open hosting feature (host, DNS, runbook) or a dated strike. -->
 
 M0 is implemented only as a local development prototype. M1, M1B, and M2 are release barriers before accepting customer code at `superfield.co`. The M1 design cannot be claimed CCSD-backed until CCSD provides the key operation and a verified CLI release exists.

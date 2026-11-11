@@ -8,6 +8,8 @@ in both directions, without either side silently drifting from the other.
 Decisions below were locked in the product-owner brainstorm of 2026-08-13
 and are presented as decisions, not options.
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the **Origin** paragraph below says "Today, Plan state lives only as markdown in a single GitHub issue body (issue #199)"; the plan of record is the forgectl plan store (`~/superfield/monorepo.plan`). Correct it, and mark the paragraph as history. -->
+
 **Origin.** Today, Plan state lives _only_ as markdown in a single GitHub
 issue body (issue #199), parsed back out with regex/awk helper functions —
 `plan_entries_json_from_body`, `plan_phases_json_from_body` — in
@@ -41,6 +43,8 @@ problem this spec exists to solve.
 These are verified against this codebase and cited so the design below is
 grounded in what actually exists, not assumed:
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this bullet and the "No client abstraction" bullet below repeat the Origin claim that plan state lives only in issue 199 and that `superfield-ai/prompts` shells out to `gh`; the plan of record is the forgectl plan store, so correct them or mark the section as history. -->
+
 - **Plan state today is markdown-only.** Issue #199's body is the sole
   record; `plan_entries_json_from_body` and `plan_phases_json_from_body` in
   `scripts/{auto,feature,replan}/common.sh` (in `superfield-ai/prompts`)
@@ -52,6 +56,9 @@ grounded in what actually exists, not assumed:
 create/edit/list/view`, `gh pr create/edit/list/view/checks/merge/ready`,
   `gh api graphql`). Every call site owns its own error handling and output
   parsing; there is no single seam a sync engine could sit behind today.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the item below cites `packages/github/client.ts`; `packages/` was deleted on 30 September 2026 (commit `73137b4f`). Say the port is gone, or drop the citation. -->
+
 - **A real adapter interface already exists, but it's archived scaffolding.**
   `GitHubClientPort` in `packages/github/client.ts` of this monorepo is an
   Octokit-based structural interface (`getIssue`, `listIssues`,
@@ -212,6 +219,8 @@ runtime, per-tenant configuration, not a compile-time adapter swap:
   a provider without affecting sync for any other tenant or provider.
 
 ### Reusing `GitHubClientPort`
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this section reuses `GitHubClientPort` in `packages/github/client.ts`, which no longer exists. Rewrite or mark it as history. -->
 
 `GitHubClientPort` (`packages/github/client.ts`) is Octokit-based and
 outbound-only: `getIssue`, `listIssues`, `createIssue`, `updateIssueBody`,

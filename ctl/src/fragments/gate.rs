@@ -1,3 +1,5 @@
+// SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: decision pending: if set-ci, set-default-branch, import and
+// adopt-merged leave the gate family, reword this header to name only the commands that still send a gate request.
 // --- Gate authority: flowd ---
 //
 // `flowd-gate-authority`: every gate-family command (`set-ci`,
@@ -190,6 +192,9 @@ fn gate_command_name(command: &Commands) -> &'static str {
         Commands::SetCi { .. } => "set-ci",
         Commands::MergeFeature { .. } => "merge-feature",
         Commands::ReleaseTag { .. } => "release-tag",
+        // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: drop adopt-merged (and set-ci,
+        // set-default-branch, import) from the gate-family classifier if their round trip is removed; keep in sync
+        // with is_gate_command in capabilities.rs and the gate_commands() test in tests/gate_authority.rs.
         Commands::AdoptMerged { .. } => "adopt-merged",
         Commands::SetDefaultBranch { .. } => "set-default-branch",
         Commands::Import { .. } => "import",
@@ -200,6 +205,9 @@ fn gate_command_name(command: &Commands) -> &'static str {
     }
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: trim the SetCi, AdoptMerged,
+// SetDefaultBranch and Import arms (and this doc comment's mention of the two id-less commands) in step with
+// gate_command_name above, or the unreachable! fallthrough is the only thing left to catch them.
 /// The feature id a gate command's request names — empty for the two
 /// commands with no single feature to name (`set-default-branch`, `import`),
 /// which only a wildcard `policy.yaml` `features:` entry can then match
@@ -242,6 +250,9 @@ pub fn send_gate(
     feature_id: &str,
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: this lazy spawn starts flowd for every
+    // planner command that reaches send_gate (adopt-merged today); under planner only the plan-only commands must not
+    // reach here, or the strategy and AGENTS.md must say adopt-merged starts flowd.
     // `forgectl-merge-feature-spawns-flowd-like-run-ci`: a flowd that exited
     // for being idle is started here the same way `run-ci` and `ci-exec`
     // start it, on the first refused connect, so a loop that waited on CI does not
@@ -280,6 +291,8 @@ pub fn send_gate_with_spawn(
     let attempt = || send_gate_v1(config, command, feature_id, args.clone());
     // The first connect is the only one when flowd answers. Only a refused
     // connect starts flowd, so a reachable socket sees exactly one client.
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: the refused-connect branch below is
+    // where flowd gets spawned (CTL-N-6); drop the spawn for plan-only commands if the owner removes their round trip.
     match attempt() {
         Err(forge_core::bound::BoundError::Unreachable(first)) => {
             let spawned = ensure_reachable(socket);
@@ -439,6 +452,9 @@ pub fn send_gate_v2(
     })
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if set-ci, set-default-branch, import and
+// adopt-merged leave the gate family, reword this doc comment to name only the commands gate_precheck still sends, and
+// drop `Commands::AdoptMerged { .. }` from the early-return matches! below (it is listed only because it is gate-family today).
 /// Resolve the flowd gate check for `command`, for the four gate-family
 /// commands that carry everything their request needs in their own CLI
 /// arguments — `set-ci`, `set-default-branch`, `import`.
@@ -480,5 +496,8 @@ pub fn gate_precheck(
     }
     let cmd_name = gate_command_name(command);
     let feature_id = gate_feature_id(command);
+    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: set-ci, set-default-branch and import
+    // reach flowd here only to get `done` back before this process writes the plan; remove the round trip for them,
+    // or bind the socket to a root-owned config.
     send_gate(config, cmd_name, &feature_id, serde_json::json!({})).map(|_| ())
 }

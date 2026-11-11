@@ -485,6 +485,8 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
+// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
 fn dispatch(api: &Api, a: &Agent, id: &str) {
     let r = post(api, a, &format!("/v1/requests/{id}/dispatch"), None);
     assert_eq!(r.status, 200, "{}", r.body);
@@ -606,6 +608,8 @@ fn customer(api: &Api, scratch: &Dir) -> Customer {
         let en = post(
             api,
             &a,
+            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+            // `/v1/projects/{pid}/services/{service}/enable`.
             &format!("/v1/projects/{pid}/enable"),
             Some(&json!({ "service": service })),
         );
@@ -1097,6 +1101,8 @@ fn deny_other_principal(
     if c.status != 404 {
         return Err(format!("another principal's cancel answered {}", c.status));
     }
+    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: if `/v1/artifacts/:digest` is the alias deleted, call
+    // `/v1/artifacts/by-digest/{digest}` here.
     let r = get(api, intruder, &format!("/v1/artifacts/{digest}"));
     if r.status != 403 && r.status != 404 {
         return Err(format!(

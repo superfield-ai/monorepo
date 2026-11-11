@@ -314,6 +314,10 @@ fn manifest(backup: &Path) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(backup.join("manifest.json")).unwrap()).unwrap()
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this rewrites manifest.json without re-signing; once restore verifies
+// a signature, the forged-digest, truncated-bundle and other-refs cases in
+// `a_damaged_or_partial_backup_is_reported_as_a_failure` stop at the signature check and never reach their
+// digest, fetch or ref asserts. Re-sign here, or make those cases assert the signature refusal.
 fn set_manifest(backup: &Path, doc: &serde_json::Value) {
     std::fs::write(backup.join("manifest.json"), doc.to_string()).unwrap();
 }
@@ -334,6 +338,10 @@ fn assert_nothing_placed(fresh: &Path) {
     );
 }
 
+// SCOUT(platform-backup-covers-snapshots-and-artifacts) TEST: add `a_changed_manifest_is_refused`: replace a bundle and
+// its digest together (or flip one byte of `manifest.json`) and show restore refuses the unauthenticated manifest. Add a
+// restore test (here or in `common/acceptance/restore.rs`) where a request with a snapshot and an artifact resolves both
+// after restore, or answers the error architecture.md documents.
 #[test]
 fn a_damaged_or_partial_backup_is_reported_as_a_failure() {
     let tmp = Dir::new("damaged");

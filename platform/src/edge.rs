@@ -128,6 +128,8 @@ fn authorized(req: &Request, token: &str) -> bool {
         .is_some_and(|candidate| token_matches(candidate, token))
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: `auth_layer` takes melt-auth's `Authenticator` instead of a
+// bare `Arc<Verifier>`, so revocation, twin-versus-production, delegated single use and class restriction apply.
 /// Authentication for the whole edge.
 ///
 /// - `/health`, the discovery document at `/.well-known/superfield-agent.json`, the bootstrap page at `/`,
@@ -141,8 +143,16 @@ pub fn auth_layer(
     audit: Option<Arc<AuditLog>>,
 ) -> Middleware {
     let bootstrap = bootstrap.to_string();
+    // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: build the one melt-http bearer check from the
+    // Authenticator (`bearer_auth(authenticator, ..)`); the bare-Verifier path is deleted or test-only.
     let tokens = bearer_auth(verifier.clone(), None);
+    // SCOUT(melt-http-one-path-normalization) EDIT: match on the canonical path melt-http produces before any
+    // middleware runs, the same form the router matches; `POST /v1/tokens/` and `POST //v1/tokens` must not fall to
+    // the ordinary-token arm below and still reach `mint_token`.
     Arc::new(move |req: Request, next: Next| match req.path() {
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: an open route that writes a row (pairings, every
+        // `*/challenges`, claims, sessions, recoveries, enrollments, restores, browser sessions) passes a per-peer
+        // rate limiter first (reusable melt-http middleware, Platform's limits); a burst past it answers 429.
         path if is_open(path) => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
@@ -157,6 +167,8 @@ pub fn auth_layer(
             }
         }
         _ => {
+            // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: this audit pre-check must use the same
+            // Authenticator as the bearer check, so a revoked token is recorded as refused, not as presented-valid.
             let presented = req
                 .header("authorization")
                 .and_then(|v| v.strip_prefix("Bearer "))
@@ -208,6 +220,8 @@ fn is_open(path: &str) -> bool {
             | "/v1/recoveries"
             | "/v1/recovery-keys/challenges"
             | "/v1/recovery-keys"
+            // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: the open recovery-key status route is deleted
+            // (`GET /v1/me` answers the same fields to an authenticated caller); drop it from the open list.
             | "/v1/recovery-keys/status"
             | "/v1/agent-enrollments/challenges"
             | "/v1/agent-enrollments"
@@ -324,16 +338,25 @@ pub fn router(api: Arc<Api>) -> Router {
     let (b1, b2) = (l.clone(), l.clone());
     let (q1, q2) = (l.clone(), l.clone());
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    // SCOUT(platform-remove-caller-as-executor-routes) EDIT: drop the clones only the deleted routes use (s6, s7,
+    // s8, s9, s17, s20, s21); likewise the alias clones (s13 or s14, pr4 or pr5, pr6/pr7 or pr8/pr9, eu5) for
+    // platform-edge-hygiene-and-dead-surface.
     let (s6, s7, s8, s9, s10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop s13 or s14, whichever `/v1/artifacts` digest-download
+    // spelling is deleted as an alias.
     let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s21, s22) = (l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
+    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: drop rk3; only the deleted `GET /v1/recovery-keys/status` route uses it.
     let (rk1, rk2, rk3) = (l.clone(), l.clone(), l.clone());
     let (en1, en2) = (l.clone(), l.clone());
     let (or1, or2) = (l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop pr5, pr6 and pr7; only the deleted project aliases
+    // (`/attach`, `/enable`, `/disable`) use them.
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop eu5; only the deleted `GET /v1/eula/status` alias uses it.
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (ct1, ct2, ct3) = (l.clone(), l.clone(), l.clone());
     let lt = l.clone();
@@ -380,6 +403,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/recovery-keys", move |req| {
             recovery_key_submit(rk2.clone(), req)
         })
+        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: delete the open `GET /v1/recovery-keys/status`
+        // route (PLAT-N-12 oracle: it serves any tenant's recovery-key fingerprint with no credential).
         .get("/v1/recovery-keys/status", move |req| {
             recovery_key_status(rk3.clone(), req)
         })
@@ -428,20 +453,29 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/requests/:id/cancel", move |req| {
             crate::requests::cancel(s16.clone(), req)
         })
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor route; usage is recorded only
+        // by the dispatcher (`dispatch.rs` finish_once -> `requests::record_completion_usage`).
         .post("/v1/requests/:id/usage", move |req| {
             crate::requests::usage(s17.clone(), req)
         })
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor artifact upload (PUT); only the
+        // dispatcher stores artifacts (`requests::store_artifact` from `dispatch.rs`).
         .route(
             Method::PUT,
             "/v1/requests/:id/artifacts/:name",
             move |req| crate::requests::upload_artifact(s6.clone(), req),
         )
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor artifact upload (POST JSON).
         .post("/v1/requests/:id/artifacts", move |req| {
             crate::requests::upload_artifact_json(s7.clone(), req)
         })
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller publishes its own result (PLAT-N-1, P1).
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `publish` and `results` are aliases; drop whichever
+        // survives the caller-route removal (this feature depends on it).
         .post("/v1/requests/:id/publish", move |req| {
             crate::requests::publish(s8.clone(), req)
         })
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: alias of `/publish`, same caller-result path.
         .post("/v1/requests/:id/results", move |req| {
             crate::requests::publish(s9.clone(), req)
         })
@@ -454,6 +488,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/v1/requests/:id/logs", move |req| {
             crate::requests::get_logs(s12.clone(), req)
         })
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `artifacts/by-digest/:digest` and `artifacts/:digest`
+        // are aliases that both answer 403 in every shipped build (`requests::download_by_digest`); keep at most one.
         .get("/v1/artifacts/by-digest/:digest", move |req| {
             crate::requests::download_by_digest(s13.clone(), req)
         })
@@ -469,9 +505,12 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/v1/requests/:id/snapshot/files/*path", move |req| {
             crate::requests::get_snapshot_file(s19.clone(), req)
         })
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor `execute` route.
         .post("/v1/requests/:id/execute", move |req| {
             crate::requests::execute(s20.clone(), req)
         })
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller steps the dispatcher; delete it, or require
+        // an executor/operator principal no customer session holds. `GET .../dispatch` below stays.
         .post("/v1/requests/:id/dispatch", move |req| {
             crate::requests::dispatch(s21.clone(), req)
         })
@@ -490,9 +529,14 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/projects/:id/repos", move |req| {
             crate::projects::attach(pr4.clone(), req)
         })
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `projects/:id/repos` and `projects/:id/attach` are
+        // aliases of one handler; keep `/repos`, which `api_catalog.rs` publishes, and delete `/attach` (and `pr5`).
         .post("/v1/projects/:id/attach", move |req| {
             crate::projects::attach(pr5.clone(), req)
         })
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: two spellings each of service enable and disable
+        // (`:id/enable` vs `:id/services/:service/enable`, same for disable); keep the `services/:service` spellings
+        // that `api_catalog.rs` publishes and delete `:id/enable` and `:id/disable`.
         .post("/v1/projects/:id/enable", move |req| {
             crate::projects::enable(pr6.clone(), req)
         })
@@ -517,6 +561,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/v1/eula/rights", move |req| {
             crate::eula::edge_get_rights(eu4.clone(), req)
         })
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `eula/status` is an alias of `eula/rights` (same
+        // handler `edge_get_rights`); keep one.
         .get("/v1/eula/status", move |req| {
             crate::eula::edge_get_rights(eu5.clone(), req)
         })
@@ -622,6 +668,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/billing/eligibility/challenges", move |req| {
             credit(c1.clone(), req, "credit.device_challenge")
         })
+        // SCOUT(platform-anti-sybil-signals-scout) DOC: trace start: this route reaches `credit::decide`, which scores
+        // the browser, device and harness signals and then calls `bind_and_record`; cite these lines in the trace.
         .post("/v1/billing/eligibility", move |req| {
             credit(c2.clone(), req, "credit.decide")
         })
@@ -1005,6 +1053,9 @@ async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
         Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: claims.rs (the open claim challenge) may drop or defer
+        // this refusal so enrolled and unknown keys answer alike; keep this mapping in step (and the sf CLI's
+        // `invalid_recovery_public_key` arm in src/bin/sf/main.rs).
         Some((400, reply)) if refusal(&reply).reason == "invalid_recovery_public_key" => {
             error(StatusCode::BAD_REQUEST, "invalid_recovery_public_key")
         }
@@ -1098,6 +1149,9 @@ async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "session.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: this is the public enrollment oracle for
+        // POST /v1/sessions/challenges; claims.rs (session challenge) changes what the worker answers, so this arm must
+        // answer what an enrolled key gets (and the sf CLI's pair_again handling follows).
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
         Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
@@ -1143,6 +1197,8 @@ async fn recovery_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "recovery.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: public `unknown_agent` for POST /v1/recoveries/challenges
+        // is the enrollment oracle; change it with the claims.rs recovery challenge refusal.
         Some((404, reply)) if refusal(&reply).reason == "agent" => {
             error(StatusCode::NOT_FOUND, "unknown_agent")
         }
@@ -1187,6 +1243,8 @@ async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
             json(StatusCode::CONFLICT, &doc)
         }
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: public `unknown_agent` for POST /v1/recoveries is the
+        // enrollment oracle; change it with the claims.rs recovery submit refusal.
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
@@ -1223,10 +1281,15 @@ async fn recovery_key_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "recovery_key.challenge", &ask, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: the edge turns the worker's `unknown_tenant` and
+        // `recovery_not_provisioned` into two distinct public codes on an open route (and `409 already_enrolled` below),
+        // which is the tenant-existence oracle; when claims.rs answers one refusal, collapse these arms to the same one.
         Some((404, reply)) if refusal(&reply).reason == "unknown_tenant" => {
             error(StatusCode::NOT_FOUND, "unknown_tenant")
         }
         Some((404, _)) => error(StatusCode::NOT_FOUND, "recovery_not_provisioned"),
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: dead once the claims.rs `provision` branches are
+        // deleted; nothing else refuses `403 recovery_key_bound_at_claim`.
         Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
         // A `restore` approval for a key an agent ever held.
         Some((409, _)) => error(StatusCode::CONFLICT, "already_enrolled"),
@@ -1276,6 +1339,8 @@ async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
         Some((409, reply)) if refusal(&reply).reason == "replay" => {
             error(StatusCode::CONFLICT, "challenge_already_used")
         }
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: dead once the claims.rs `provision` branches are
+        // deleted; nothing else refuses `403 recovery_key_bound_at_claim`.
         Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
         Some((401, reply)) if refusal(&reply).reason == "key_superseded" => {
             error(StatusCode::UNAUTHORIZED, "recovery_key_superseded")
@@ -1289,6 +1354,8 @@ async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
+// SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: delete this handler with its route; callers move to
+// `GET /v1/me` (`src/bin/sf/main.rs` recovery-key status, `api_catalog.rs` catalog entry).
 /// `GET /v1/recovery-keys/status?tenant_id=...`
 async fn recovery_key_status(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
@@ -1583,6 +1650,8 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
+// SCOUT(melt-http-one-path-normalization) EDIT: defence in depth: refuse here (401) unless the request carries the
+// bootstrap token (`authorized(&req, bootstrap)`), even when reached; needs the bootstrap token on `Api` or a ctx flag.
 /// `POST /v1/tokens` with `{"sub": "agent-1", "scopes": ["git:read"], "ttl_secs": 3600}`. Only the bootstrap token
 /// reaches this. It mints an agent token, capped by `melt-auth` at 24 hours.
 async fn mint_token(api: Arc<Api>, req: Request) -> Response {
@@ -2164,6 +2233,8 @@ pub(crate) fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: decide whether this check uses the Authenticator too; the
+    // bare Verifier skips revocation, and a revoked token must not pass here.
     let claims = api.verifier.verify(token, now).ok()?;
     let address = claims.sub.strip_prefix("browser:")?;
     if !pairing::is_address(address) {

@@ -10,6 +10,9 @@
 //! At least one `--allow-uid` is required; there is no default peer. The
 //! daemon removes its socket file on SIGINT or SIGTERM.
 //!
+// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: only if keys are made durable, add the new key store flag to
+// the usage block and say in this paragraph where keys live and that they survive a restart (else state they are
+// lost on restart).
 //! Without `--store` the daemon serves only `Ping` and the key messages, and
 //! answers every control message `Unavailable`. With `--store` it attaches a
 //! [`Runtime`] built from these flags and nothing else
@@ -89,6 +92,8 @@ use ccsd_core::runtime::{
 use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 
+// SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: only if keys are made durable, add the new key store flag
+// (e.g. `[--key-store DIR]`) to this usage string.
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
 [--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
@@ -284,6 +289,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 frame_deadline = Duration::from_millis(ms);
             }
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: only if keys are made durable, a new arm (e.g.
+            // `"--key-store" => {`) that sets Config::key_store_dir, refuses it given twice, and is named in the module
+            // doc's paragraph on what the daemon serves without `--store`.
             "--store" => {
                 if store_dir.is_some() {
                     return Err("--store is given twice".into());
@@ -462,6 +470,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     };
     Ok(Args {
+        // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: if keys are made durable, pass the sealed key store's
+        // directory into the daemon Config here (e.g. a subdirectory of the existing `store` dir, checked by check_store_dir).
         daemon: Config {
             socket_path,
             allowed_uids,

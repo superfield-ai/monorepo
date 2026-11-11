@@ -39,6 +39,8 @@ export class Store extends EventTarget {
   constructor({
     session = 's1',
     actor = 'A',
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: drop the client-side `editor` default; add a `ticket = null`
+    // option (the app-minted join ticket) that the join frame carries instead.
     role = 'editor',
     wsUrl = null,
     // `seedRef` is the version-of-record fixture that seeds THIS session's active
@@ -122,8 +124,13 @@ export class Store extends EventTarget {
         // 'baseline' and an absent token as "no token presented", so the framework
         // default join frame is unchanged (protocol §8.1). token gates the privileged
         // role; seed pins the version of record for the FIRST joiner of the session.
+        // SCOUT(web-reference-server-bound-chord-role) EDIT: send the server-issued join ticket (new constructor option
+        // `ticket`) in the join frame with `if (this.ticket) joinFrame.ticket = this.ticket;` and stop relying on a
+        // client-chosen `role` (the server ignores it and binds the role the ticket carries).
         const joinFrame = { t: 'join', session: this.session, actor: this.actor, role: this.role };
         if (this.seedRef != null && this.seedRef !== '') joinFrame.seed = this.seedRef;
+        // SCOUT(studio-token-gate-origin-and-baseline) ADD: carry the agent's one-time vouch secret (new constructor
+        // option `vouch`) as `joinFrame.vouch` beside the token, never in the URL query.
         if (this.token != null && this.token !== '') joinFrame.token = this.token;
         this._send(joinFrame);
         if (!settled) { settled = true; clearTimeout(timer); resolve(true); }
@@ -319,6 +326,9 @@ export class Store extends EventTarget {
     return true;
   }
 
+  // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) REMOVE: decision pending: this sends a spec-op with
+  // `promote` and no `spec`, which both servers answer `bad-spec` or `denied` (SUITE-13); delete sendPromote with the
+  // `surface.promote` capability, or define a wire operation for it in chord/frames.md and both servers.
   // Operator Console promotion. No dedicated wire frame in the MVP protocol;
   // forwarded best-effort when online, otherwise a no-op (whitelisted capability,
   // so it never produces a diagnostic).

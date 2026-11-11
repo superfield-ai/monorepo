@@ -54,6 +54,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Open the wrapper as a tokened operator and wait until the operator controls arm. */
 async function openWrapper(session: string, actor: string, token: string) {
   const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+  // SCOUT(studio-token-gate-origin-and-baseline) TEST: pass the token in the fragment once app.html reads it there.
   const url =
     `${base}/studio/app.html?session=${encodeURIComponent(session)}` +
     `&actor=${encodeURIComponent(actor)}&token=${encodeURIComponent(token)}`;

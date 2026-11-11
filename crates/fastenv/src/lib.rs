@@ -7,6 +7,17 @@
 //   - docs/prd.md
 //   - crates/fastenv/docs/architecture.md
 
+// SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: 28 modules below are reached
+// only from the `fastenv` command line or tests (about 20,955 lines): fork, exec, diff, du, discard,
+// gc, boundary, bench, doctor, ci_executor, ci_import, ci_gate, manifest, deployment,
+// container_runtime, host_control_plane, host_ebpf, guest_ebpf, guest_harness, registry,
+// build_base, export_patch, mount_path, parity_check (declared in main.rs), e2e_smoke,
+// privileged_harness, security_regression, efficiency. The owner records per item in
+// docs/engineering-strategy.md: name its consumer and milestone, move it behind a cargo feature,
+// or delete it. Consumers to weigh: the fast gate runs `fastenv lint-manifest` (manifest), and
+// library code imports two of these modules, so exec and registry are not command-line-only:
+// service.rs (crate::exec::ExecOptions; crate::registry::{Registry, RegistryError}), telemetry.rs
+// (crate::exec::{self, ExecOptions, Outcome}) and quota.rs (crate::registry::QuotaMode).
 pub mod activation;
 pub mod attest_wire;
 pub mod backend;

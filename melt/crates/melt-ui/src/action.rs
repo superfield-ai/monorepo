@@ -76,6 +76,10 @@ pub fn execute_action(
             reason: format!("unknown action '{action_name}'"),
         })?;
 
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: dead since the named-grant fix: a role granted the named action
+    // always passes `is_allowed` for that action's capability, so the named-grant check below decides alone. Delete this
+    // block. Keep the normative Chord reason `role '<role>' lacks capability '<cap>'` (chord/frames.md, asserted by
+    // the tests in lib.rs and tests/role_scoped_surface.rs) for the denial, or change those tests and the frame spec.
     // Check authority against required capability
     if !authority.is_allowed(role, &action_def.capability) {
         let reason = format!(

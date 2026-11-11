@@ -207,6 +207,7 @@ impl TestHarness {
         let daemon_cfg = DaemonConfig {
             socket_path: core_socket.clone(),
             allowed_uids: BTreeSet::from([caller_uid, ADMIN_UID, MONITOR_UID, BROKER_UID]),
+            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add `key_store_dir: None` if DaemonConfig gains the field.
             frame_deadline: Duration::from_secs(5),
         };
         let daemon = Daemon::bind(daemon_cfg)
@@ -996,6 +997,12 @@ async fn test_e09_tls_trust_failure_fails_closed() {
     assert_eq!(untrusted_upstream.received.lock().unwrap().len(), 0);
 }
 
+// SCOUT(ccsd-proxy-slot-release-and-timeouts) TEST: add `failed_upstream_attempts_release_their_slots`: 5,000 distinct
+// requests to an upstream that refuses connect (more than MAX_PROXY_USES), then a Postgres broker AuthorizeDbConnection
+// still succeeds (not TooManyOpen). Defeat run: remove the ProxySlot guard and show the broker request is refused.
+// SCOUT(ccsd-proxy-slot-release-and-timeouts) TEST: add `an_upstream_that_never_finishes_the_handshake_gets_no_credential`:
+// an upstream that accepts TCP and never answers the TLS ClientHello is dropped at the deadline and its capture holds
+// zero bytes of the credential.
 // ---------------------------------------------------------------------------
 // TEST 8: Supported client and refusal matrix exposure
 // ---------------------------------------------------------------------------

@@ -1,5 +1,7 @@
 # Superfield
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below calls Superfield the on-prem Forge appliance of `docs/prd.md`; the appliance crates were removed on 2 November 2026 and the strategy sells a hosted Platform. Change it with the owner's PRD decision (rewrite, or retire with a pointer to `platform/docs/prd.md`), as must "The sections below describe the Forge" and "The product requirements in `docs/prd.md` still stand" further down. -->
+
 **Superfield is a software-factory appliance — the Forge of [`docs/prd.md`](docs/prd.md): a self-contained system a company installs on infrastructure it controls, where AI agents run a continuous autonomous loop — planning, coding, testing, reviewing, deploying.**
 
 It is built for companies with more than $10M in annual revenue that do not hire full-time engineers — a skeletal technical staff with a technical lead under whatever title (CIO, CTO, COO). The operational bar is IT-admin grade: administrable by the generalist who runs the company firewall and the Microsoft 365 tenant. Humans steer intent and approve **outcomes** — behavior demonstrations of completed changes, never code diffs; agents do the work.
@@ -11,6 +13,8 @@ It is built for companies with more than $10M in annual revenue that do not hire
 ## Repository layout
 
 This repository is a monorepo with one Cargo workspace. The plan of record is [`docs/engineering-strategy.md`](docs/engineering-strategy.md). Work is tracked in the repository's own forgectl plan. GitHub is a backup mirror.
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `studio/`, `wham/` and `crates/` (`nexum`, `sharp`) rows in the table below follow the keep, flag or delete decisions recorded in `docs/engineering-strategy.md`. -->
 
 | Directory    | Purpose                                                                      |
 | ------------ | ---------------------------------------------------------------------------- |
@@ -26,13 +30,19 @@ This repository is a monorepo with one Cargo workspace. The plan of record is [`
 
 **Licensing.** `platform/` and `blueprint/` are proprietary and unpublished. Every other product is MIT or Apache-2.0 at the licensee's option. See [`LICENSE.md`](LICENSE.md). No open product may depend on `platform/`, or copy Blueprint rule text.
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below names the on-prem appliance the owner's PRD decision retires; reword or drop it with the PRD decision. -->
+
 The sections below describe the Forge, the on-prem appliance in `crates/`.
 
 ---
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this section says Superfield ships as a self-contained on-prem appliance, which was removed on 2 November 2026; rewrite or retire it with the owner's PRD decision. -->
+
 ## Phase 1 — The Appliance
 
 Superfield ships as a self-contained **appliance**: a system that a company installs on infrastructure it controls — no cloud account and **no GitHub** (see `docs/technical-requirements.md`). The target install experience is an on-prem NAS/firewall appliance: a signed, checksummed release an IT generalist runs and administers through Studio. That installer is a **planned requirement, not yet shipped** — today the binary is built from source via the developer path below. The binary is the Forge described in [`docs/prd.md`](docs/prd.md): the knowledge base, project management, and CI orchestration in one process, backed by one store.
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: in the table below, the `fastenv` row calls it "the appliance's own execution environment" (`docs/prd.md` §9), and the Company brain row reads pages with the removed `superfield` binary; correct both with the PRD decision. -->
 
 | Layer             | What it does                                                                                                                                                                                                                                                                                    |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -73,6 +83,8 @@ The `superfield` binary and the `sf-*` appliance crates behind it were removed o
 - A Linux host you control.
 - A Rust toolchain (see `rust-version` in `Cargo.toml`).
 - `cargo build` builds the workspace: `nexum`, `sharp`, `fastenv`, and the imported products (Melt, Platform, Anomaly, CCSD, Wham, ctl).
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below must follow the owner's PRD decision for `docs/prd.md`. -->
 
 The product requirements in `docs/prd.md` still stand. They are delivered through Melt and Platform. See `docs/engineering-strategy.md` for the plan of record.
 

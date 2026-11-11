@@ -861,6 +861,9 @@ fn the_view_is_a_security_barrier() {
     assert!(opts.contains("security_barrier=true"), "{opts}");
 }
 
+// SCOUT(melt-queue-tenant-scope-scout) TEST: forced to change if pending_count, list_workers and idle_workers gain
+// a tenant argument (also the list_workers("coder") and idle_workers("coder", ...) calls later in this file); add a
+// cross-tenant defeat case here if the decision is a tenant column.
 #[test]
 fn pending_counts_are_per_type_and_skip_backed_off_and_claimed_tasks() {
     let env = Env::new();

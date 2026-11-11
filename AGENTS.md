@@ -12,6 +12,8 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
+<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below says "Do not run `workctl` or `flowd`", yet the `forgectl adopt-merged` step further down starts flowd when its socket refuses. After the owner decision, either adopt-merged needs no flowd, or this file says that adopt-merged starts it. -->
+
 forgectl is the planner only. Do not run `workctl` or `flowd`. Do not use `forgectl run-ci`, `sync-all`, `check-merge-ready`, or `merge-feature`. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 
 Run every command from the repository root. Build a feature in a git worktree under `~/tmp/superfield-worktrees/monorepo/<name>`, never in the main checkout.
@@ -28,6 +30,10 @@ bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 - Implement only what the acceptance criteria require. Write the tests the test plan names, including the defeat run.
 - Run `bash ci/select-packages.sh`, then run the selected packages' tests and the mode that fits the change (`ci`, `ctl`, `platform`, `blueprint`) in the CI image, as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
 
+<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) EDIT: in the command below, the `store=` line and `-v "$store:$store" -e FORGE_RUSTC_CACHE_DIR="$store"` mount the host compile store read-write into a container that runs branch code. Mount it read-only as `FORGE_RUSTC_CACHE_READ_ONLY_DIR` and give the job its own writable store under "$d" that host builds never read. Defeat run: mount read-write again and show branch code can replace an entry. -->
+
+<!-- SCOUT(loop-compile-store-read-only-for-hand-runs) TEST: proposed check `read_only_store_mount_rejects_a_write_from_the_container`: run the recipe below with `touch "$store/x"` as the container command and assert it exits non-zero with "Read-only file system". -->
+
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
 d=$HOME/tmp/monorepo-ci-user/$(basename "$PWD") && mkdir -p "$d/home" "$d/target"
@@ -41,6 +47,8 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
   -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
   monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
+
+<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the `forgectl adopt-merged` item below starts flowd when the socket refuses (`ctl/src/fragments/gate.rs`). Say so here, or drop the note once adopt-merged no longer needs flowd under planner only. -->
 
 - Register the build dir when you create it: `forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.

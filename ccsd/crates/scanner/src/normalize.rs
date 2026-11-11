@@ -110,6 +110,9 @@ impl View {
     }
 }
 
+// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: a candidate run stops at a space, quote or colon, and
+// decodings() decodes one candidate at a time, so the JSON arm of the escape decoder never sees `\"` or a space inside a
+// run. Unescape the whole record first (new `View::json_unescaped`) or document the limit.
 /// A byte an encoded secret can be made of. `=` is not one: far more often it
 /// separates a name from its value than it pads base64, so a candidate ends at
 /// the first `=` and the run of `=` after it is taken as padding.

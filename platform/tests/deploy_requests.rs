@@ -456,6 +456,8 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
+// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
 fn dispatch(api: &Api, a: &Agent, id: &str) -> Value {
     let r = call(
         &format!("{}/v1/requests/{id}/dispatch", api.origin),
@@ -555,6 +557,8 @@ fn customer(api: &Api, scratch: &Dir) -> Customer {
     );
     assert_eq!(attach.status, 200, "{}", attach.body);
     let en = call(
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+        // `/v1/projects/{pid}/services/app/enable`.
         &format!("{}/v1/projects/{pid}/enable", api.origin),
         "POST",
         &a.token,
@@ -2102,6 +2106,9 @@ fn edge_addr(api: &Api) -> SocketAddr {
         .unwrap()
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add a customer-edge test that sends `X-Forwarded-For: 10.0.0.1`
+// and `Forwarded: for=10.0.0.1` through this edge and shows the deployed app sees only the edge's own values (e.g. an
+// `edge_get_with_headers` helper beside this one). Defeat: restore header pass-through and the upstream sees the forged one.
 /// `GET target` from the customer edge with `Host: host`. Answers the status and the body.
 fn edge_get(api: &Api, host: &str, target: &str) -> (u16, String) {
     let mut s = TcpStream::connect(edge_addr(api)).unwrap();

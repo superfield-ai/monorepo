@@ -268,6 +268,9 @@ pub fn walk_upper_stats(upper_dir: &Path) -> Result<(u64, u64)> {
 }
 
 fn walk_dir_stats_inner(dir: &Path, bytes: &mut u64, inodes: &mut u64) -> Result<()> {
+    // SCOUT(fastenv-volume-open-and-disk-limit-hardening) DOC: an unreadable directory returns Err
+    // here; that stays, and the limit caller (exec.rs `Watch`) must treat it as over the limit, never
+    // as zero. Callers that only report usage (service.rs du, ci_executor, gc) keep `unwrap_or(0)`.
     let entries = std::fs::read_dir(dir).with_context(|| format!("read_dir: {}", dir.display()))?;
 
     for entry in entries {

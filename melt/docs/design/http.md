@@ -18,6 +18,8 @@ Melt writes no HTTP and no TLS. It buys `hyper`, `hyper-util`, `rustls`, `tokio-
 - An app may register a deep check with `Server::deep_check`. `GET /healthz/deep` then answers 200 when the check resolves to true and 503 when it resolves to false. The check is async, so it can ping a dependency such as Postgres. It also answers before any middleware. Without a registered check, `/healthz/deep` falls through to the router.
 - On shutdown the loop stops accepting. Open connections get the drain timeout to finish. Then they are aborted.
 
+<!-- SCOUT(melt-http-one-path-normalization) DOC: add the one documented path rule here (proposed heading "## One path reading"): the server fixes a canonical path before any middleware, the router matches that same string, and a trailing slash, empty segment or dot segment gets 404 or a redirect. -->
+
 ## Stalled clients
 
 A connection is pending from accept until its first request head arrives. A pending client has done no work for the server yet. So the server bounds how long it waits, and how many it waits for.
@@ -61,13 +63,19 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 ## Cookies and route permissions
 
+<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: rewrite the `cookie_roles` sentences of this paragraph: delete them if `cookie_roles` goes, or say the cookie fills nothing any route trusts; no permission may come from an unsigned cookie. -->
+
 `SetCookie` builds `Set-Cookie` values that are always `Path=/; HttpOnly; Secure; SameSite=Strict`. It refuses a name or value that could split a header or add an attribute. `parse_cookies` and `Request::cookie` read the `Cookie` header. The `cookie_roles` middleware fills `ctx.roles` from a comma-separated cookie. That cookie is not signed, so it simulates role switching for demos and is not authentication.
+
+<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: rewrite the `Router::require` paragraph below and the `Router::routes()` paragraph after it (drop the permission tag and "carries a `require` tag") once `require` is deleted, or say `require` reads verified token scopes. -->
 
 `Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
 
 `Router::routes()` lists every route the router serves as a `RouteListing`: the method, the path template as written with one leading `/`, and the permission tag or `None`. The order is the order the routes were added, which is also the order the router tries them, so two calls give the same list. The listing is read-only. An app test walks it to check that every route outside a named exemption carries a `require` tag, with no route table kept beside the router. Tests in `src/router.rs` check a mix of tagged and untagged routes and check the listing against the router's own routes one for one. Defeat run, 5 November 2026: with the first route dropped from the listing, both tests fail.
 
 ## Refusal bodies
+
+<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: in the list below, add that `bearer_auth` answers 503 when the revocation store is down, and drop `Router::require` from the 403 `forbidden` line if `require` is deleted. -->
 
 Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:
 
@@ -167,6 +175,8 @@ Not built: HTTP routes for the password path in melt-http, a `melt` command that
 ## Features
 
 melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+
+<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: state that `bearer_auth` takes an `Authenticator` and checks revocation, the twin rule, delegated single use and the class on every request (503 when the store is down), and drop `cookie_roles` from the next paragraph's list if it is deleted. -->
 
 With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 

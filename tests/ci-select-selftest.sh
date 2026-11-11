@@ -5,6 +5,9 @@
 # the real ci/select-packages.sh and ci/affected-packages.py as trunk, then branches and checks what
 # select_packages chooses for each kind of change:
 #
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: add two entries to this list: `worktree` (an
+# uncommitted edit and an untracked file select their package; the commit-only defeat selects nothing) and `reads`
+# (a change to a file a package declares in `[package.metadata.ci] reads` selects that package).
 #   leaf       a change to a crate others depend on selects it and every dependent, and nothing else;
 #   top        a change to a crate nothing depends on selects only that crate;
 #   bun        a change under a bun package selects the Cargo package that declares it;
@@ -88,6 +91,13 @@ cp "$ROOT/ci/select-packages.sh" "$ROOT/ci/affected-packages.py" "$W/ci/"
 PKGS=(leaf mid top other web docsreader)
 
 # Run select_packages on a branch with the given change and print the result: "selected:<names>" on one line.
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) TEST: choose() commits every change (git add -A, git
+# commit below). Add an uncommitted path (a flag or a sibling choose_uncommitted that skips the add and commit): edit
+# crates/leaf/src/lib.rs and add an untracked file, and assert select_packages selects leaf mid top. Add a fixture
+# package with `[package.metadata.ci] reads = ["scripts/x.sh"]` (a ctl-like flowd and install-script pair) and
+# assert a change to that script selects it. Defeat run: in the fixture copy of ci/select-packages.sh swap
+# `git diff --name-only "$base"` back to `git diff --name-only "$base" HEAD`, and assert the uncommitted case selects
+# nothing.
 choose() { # args: shell snippet that changes the tree
   (
     cd "$W"

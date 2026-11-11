@@ -25,6 +25,7 @@ use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_flow::host::{FlowHandler, FlowSource};
 use melt_flow::log_store::{AppOps, OP_APPEND, OP_REPLAY};
 use melt_flow::prompt_port::{RequestBuilder, StepRequest};
+// SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
     ApiKey, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider, RetryPolicy,
     StaticKey,
@@ -342,6 +343,8 @@ impl Env {
         (Arc::new(client), spans)
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: this handler builds `StepRequest::Batch` for `b` steps; move it
+    // to a one-entry `StepRequest::Items` if `Batch` is deleted.
     /// The handler a product registers: `yaml` is the approved flow, and steps whose id starts with `b` are batches.
     fn handler(&self, client: Arc<InferenceClient>, yaml: &'static str) -> FlowHandler {
         let flow: Arc<FlowSource> =

@@ -27,6 +27,8 @@ export interface JoinContext {
   session: string;
   actor: string | null;
   role: string;
+  // SCOUT(studio-token-gate-origin-and-baseline) ADD: `vouch?: string;` on JoinContext, the one-time agent vouch
+  // secret the join frame carries, checked by the studio extension's beforeJoin.
   token?: string;
   // The (already-created) authoritative session — read-only for the hook: an
   // extension reads `sessionObj.authority` to decide whether a role is gated.
@@ -160,6 +162,8 @@ export class SessionHub {
           session: msg.session,
           actor: client.actor,
           role,
+          // SCOUT(studio-token-gate-origin-and-baseline) EDIT: also forward
+          // `vouch: typeof msg.vouch === 'string' ? msg.vouch : undefined` into beforeJoin.
           token: typeof msg.token === 'string' ? msg.token : undefined,
           sessionObj: session,
         });

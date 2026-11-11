@@ -6,6 +6,9 @@
 #   CI_BASE=origin/main bash ci/select-packages.sh
 #   CI_FULL=1 bash ci/select-packages.sh  # every package
 #
+# SCOUT(ci-selector-includes-working-tree-and-runtime-readers) DOC: the paragraph below calls the full run on trunk
+# "the backstop"; the owner decided on 25 October 2026 there is no backstop (strategy, "No backstop"). Say CI_FULL=1
+# is a by-hand full run and nothing schedules it.
 # Since the owner decision of 24 October 2026 (`ci-merge-runs-select-by-package-graph`) a run tests the packages the
 # change can reach: the changed packages and everything that depends on them, from `cargo metadata`
 # (ci/affected-packages.py). It prints every package it selected and skipped with the reason, and writes the same
@@ -30,6 +33,10 @@
 # package: ctl's binaries link it and its tests need ctl's environment, so the `ctl` lane holds it and the
 # unfiltered set holds it once.
 list_ci_packages() {
+  # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the Nexum selector branch in the Python below (p["name"] == "nexum")
+  # is dropped if Nexum is deleted; tests/coverage-truth-selftest.sh and coverage-truth.toml (path = "crates/nexum")
+  # assert nexum is selected and counted, so they change too. The marker sits here: the Python is a string literal.
+  # A Wham delete drops the Wham branch too (p["name"] in ("ui-core", "wham-core", ...) and top == "wham").
   cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
@@ -122,6 +129,8 @@ select_packages() {
   fi
   local why=""
   if [ "${CI_FULL:-0}" = 1 ]; then
+    # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: this printed reason repeats the "backstop"
+    # claim the 25 October 2026 owner decision withdrew; reword it to match the header comment.
     why="CI_FULL=1: every package (the full run on trunk after merges, the backstop for what a scoped run skips)"
   elif ! base=$(git merge-base HEAD "$trunk" 2>/dev/null) || [ -z "$base" ]; then
     why="no trunk ref ($trunk) to compare with, so every package runs"
@@ -135,12 +144,17 @@ select_packages() {
       ! git show "$trunk:.forgectl.yaml" >"$pinned/forgectl.yaml" 2>/dev/null; then
       why="trunk ($trunk) holds no selector or no .forgectl.yaml, so every package runs"
     else
+      # SCOUT(ci-selector-includes-working-tree-and-runtime-readers) EDIT: commits only (CTL-N-3); build the changed set
+      # from `git diff --name-only "$base"` (working tree and index against base) plus
+      # `git ls-files --others --exclude-standard` (untracked), sorted and de-duplicated, into "$changed_file".
       git diff --name-only "$base" HEAD >"$changed_file"
       git ls-files '*package.json' | grep -v node_modules >"$pinned/nodes" || true
       grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git \
         'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$pinned/readers" || true
       cargo metadata --format-version 1 >"$pinned/meta.json"
       local scope
+      # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: drop ",cdp-runner" from the scope if Wham
+      # is deleted and cdp-runner does not move out of wham/.
       scope=$(IFS=,; echo "${packages[*]},cdp-runner")
       printf 'changed since %s: %s files; selector and document list from %s (%s)\n' \
         "${base:0:9}" "$(wc -l <"$changed_file")" "$trunk" "$(git rev-parse --short "$trunk")"
@@ -162,6 +176,8 @@ select_packages() {
         run_cdp=0
         for n in "${picked[@]}"; do
           [ -z "$n" ] && continue
+          # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: the run_cdp flag goes with Wham unless
+          # cdp-runner moves out of wham/.
           [ "$n" = cdp-runner ] && run_cdp=1
           for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
         done

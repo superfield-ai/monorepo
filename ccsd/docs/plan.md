@@ -1,5 +1,7 @@
 # CCSD engineering plan
 
+<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: in the paragraph below add `KeyDelete` and the per-UID key quota, and state plainly whether keys survive a daemon restart (sealed at rest) or not; if not, say identity is not CCSD-backed across a restart and sf falls back to the recovery key. -->
+
 **Implemented key baseline, 25 October 2026:** the wire protocol and core implement four operations, `Ping`, `KeyCreate`, `KeyInspect` and `KeySign` (`crates/protocol`, `crates/core/src/keys.rs`), with local peer identity. They serve proof of possession. Workload leases, execution proxies, activation binding to a container incarnation, provider adapters and container-log monitoring are not implemented. The FastEnv and Melt runtime contract (`crates/fastenv/docs/service-seam.md`) reuses these key operations, refuses `credentials.mode: ccsd-proxy` until the activation features pass, and rebuilds none of them.
 
 **Implemented runtime subset, 25 October 2026 (`ccsd-runtime-policy-journal`):** `ccsd-core` also holds a library for typed canonical policy, a single-writer hash-chained journal, a preallocated denial latch, session and lease state with the ADR 0010 restart rule, and a signed audit chain. No wire message exposed it then; see the 27 October note below. The capability and refusal matrix and the open owner decisions are in [architecture.md](architecture.md#implemented-runtime-subset-and-its-refusal-matrix).
@@ -14,7 +16,11 @@
 
 **Static secret release, 6 November 2026 (`ccsd-database-password-secrets`):** owner decision, "passwords always come from credential managers. ccsd is our inhouse one." Message types 58 to 60 store a named static secret for one workload UID and release it over the socket only to that peer when typed policy allows action `Release` for the exact path ([ADR 0012](adr/0012-released-static-secrets.md)). It is the Tier 0 weak path of ADR 0008, served only when a runtime is attached. The production path for database passwords is an open owner question in [architecture.md](architecture.md#implemented-runtime-subset-and-its-refusal-matrix).
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below still says "six Rust crate stubs" and "all milestones below are not started"; rewrite it to match the shipped pieces of M1, M2 and M4 described in the dated notes above. -->
+
 **Baseline:** 28 September 2026, design revised 2 October 2026. Documentation and six Rust crate stubs exist; all milestones below are **not started**. The High findings of the [adversarial design review](code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026) are closed in the design documents named in its disposition; each still carries the executable gate listed there. This file is the repository's engineering plan. It does not imply GitHub issues, assigned owners, or committed delivery dates. Each milestone needs an implementation owner when scheduled.
+
+<!-- SCOUT(plan-refile-untracked-strategy-items) DOC: decision pending: milestones M2 to M6 in the table below have no open plan feature; each gets an open feature with criteria and a defeat run, or a dated strike line with the owner's reason in docs/engineering-strategy.md. -->
 
 | Milestone | Dependencies | Deliverables | Completion evidence |
 |---|---|---|---|

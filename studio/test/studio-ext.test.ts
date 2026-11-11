@@ -453,6 +453,8 @@ describe('Phase 2 authentication boundary (token-gated privileged join)', () => 
     ed.ws.close();
   });
 
+  // SCOUT(studio-token-gate-origin-and-baseline) TEST: rewrite to join with the minted vouch secret, and add beside it
+  // `a tokenless client that joins with the agent actor name is bound to watch` (the SUITE-1 bypass).
   it('lets a server-vouched actor (the studio agent) spec-op WITHOUT a token', async () => {
     const session = 'auth-vouched';
     studio.registerToken(session, TOKEN);
@@ -1062,6 +1064,7 @@ describe('runtime session-fork seam (forkSession — resolves #6)', () => {
 
     // The new session is registered + gated + vouched.
     expect(studio.hasToken(r.sessionId)).toBe(true);
+    // SCOUT(studio-token-gate-origin-and-baseline) TEST: assert the fork returns a vouch secret instead of a vouched name.
     expect(studio.isVouched(r.sessionId, 'FORK-AGENT')).toBe(true);
     const row = studio.listSessions().find((s) => s.id === r.sessionId);
     expect(row).toBeTruthy();
@@ -1207,6 +1210,7 @@ describe('#6 wired /ws fork request path (new editable session from a checkpoint
     // the fork gets its OWN minted+vouched agent actor (privileged token-free) for its loop.
     expect(typeof got[0].agentActor).toBe('string');
     expect(got[0].agentActor.length).toBeGreaterThan(0);
+    // SCOUT(studio-token-gate-origin-and-baseline) TEST: assert on the fork's vouch secret, not isVouched by actor name.
     expect(studio.isVouched(forked.session, got[0].agentActor)).toBe(true);
 
     unsub();
@@ -1334,6 +1338,9 @@ describe('single-sourced session credential minting (issue #64)', () => {
     expect(binSrc).not.toMatch(/randomBytes\(24\)/);
     expect(binSrc).not.toMatch(/agent-\$\{randomBytes/);
     // In server-ext, the ONLY token/actor mint format lives inside mintSessionCredentials.
+    // SCOUT(studio-token-gate-origin-and-baseline) TEST: vouchConnection mints a per-connection secret in server-ext.ts;
+    // either route it through mintSessionCredentials (add `vouch` to its result and the TOKEN_RE tests above) or relax
+    // this randomBytes(24) count of 1.
     expect((extSrc.match(/randomBytes\(24\)/g) || [])).toHaveLength(1);
     expect((extSrc.match(/agent-\$\{randomBytes/g) || [])).toHaveLength(1);
   });

@@ -75,6 +75,8 @@ async fn boot() -> SocketAddr {
     let chord_dir = repo_root().join("chord");
     let schema_json = read_json(&chord_dir.join("schema.json"));
     let capabilities_json = read_json(&chord_dir.join("capabilities.json"));
+    // SCOUT(web-reference-server-bound-chord-role) TEST: set the new join-ticket key in BuildOpts and add a helper that
+    // mints a ticket per (session, actor, role); every `join` in this file then carries a ticket instead of a bare role.
     let opts = BuildOpts {
         base_spec: base_spec(),
         doc_seed: doc_seed(),
@@ -90,6 +92,8 @@ async fn boot() -> SocketAddr {
     addr
 }
 
+// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `a_foreign_origin_upgrade_is_refused` with a connect variant
+// that sets a foreign Origin header and expects a 403 handshake failure; the existing no-Origin connect() tests stay valid.
 async fn connect(addr: SocketAddr) -> WsStream {
     let url = format!("ws://{addr}/ws");
     let (stream, _) = tokio_tungstenite::connect_async(url)
@@ -171,6 +175,9 @@ async fn join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates(
     assert_eq!(after["spec"]["name"], "mutated-by-editor");
 }
 
+// SCOUT(web-reference-server-bound-chord-role) TEST: this test joins with no role and no ticket, then expects a
+// `state` reply and the denial `role '' lacks capability 'entity.save'`. Once an unticketed join is refused or bound
+// to another role, it fails. Rewrite it as the no-ticket case named at server.rs, or join with an empty-role ticket.
 #[tokio::test]
 async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_while_nav_still_succeeds() {
     let addr = boot().await;
@@ -205,6 +212,8 @@ async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_while_nav_
     assert_eq!(denied2["t"], "denied");
     assert_eq!(denied2["reason"], "role '' lacks capability 'entity.save'");
 
+    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: this assertion flips once `nav` is gated: the
+    // empty-role connection's nav is `denied` and the cursor does not move; rename the test to drop "while_nav_still_succeeds".
     // nav is NOT authority-gated: the same empty-role connection succeeds.
     send(
         &mut ws,
@@ -271,6 +280,8 @@ async fn spec_op_never_widens_authority_c6() {
     );
 }
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add `an_oversize_frame_is_refused` (a `nav` whose
+// headingId exceeds MAX_FRAME_BYTES closes the connection and the stored cursor is unchanged for other members).
 #[tokio::test]
 async fn bad_json_does_not_close_the_connection_and_unknown_op_is_reported() {
     let addr = boot().await;
@@ -362,6 +373,9 @@ async fn single_session_membership_vector_holds_one_membership_per_connection() 
             while recv_within(&mut ws, 200).await.is_some() {}
         } else {
             let ws = conns.get_mut(&name).expect("connection");
+            // SCOUT(web-reference-server-bound-chord-role) TEST: the pinned membership vector's join frames carry a bare
+            // role and the JSON cannot change. Before sending, add a ticket minted for each join's (session, actor,
+            // role) to this frame, or every join is refused or bound to the lowest role and the presence frames fail.
             send(ws, step["send"].clone()).await;
         }
         for (who, frames) in step["expect"].as_object().expect("step.expect") {

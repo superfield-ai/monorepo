@@ -26,9 +26,13 @@ Each node in the graph carries:
 
 **Target integration.** The Blueprint is a binding input to the validation gate: no change merges without conformance to the constraints it encodes. Advisory-only consultation is insufficient for the appliance.
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below cites the current loader's fail-open fallback and `forge.validation_runs` under the Gardening Loop Engine; both were removed with the appliance crates on 2 November 2026. Correct it to what runs today. -->
+
 **Governance decision (ratified 2026-07-02, red-team review R-03).** The Blueprint is governed as a **versioned, fail-closed rule set held in the brain**: a missing or unparseable rule graph is a boot failure (fail-closed, like the policy engine), and per-change conformance verdicts are recorded in `forge.validation_runs`. The current loader does not yet meet this bar — its fail-open fallback is a documented defect (see §BlueprintRules under the Gardening Loop Engine).
 
 ## Nexum — Company Knowledge Graph
+
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: no crate depends on Nexum (4,895 lines); this section stays with a named consumer and milestone, or goes with the crate. If Nexum is kept, a feature adds `workspace_id` to `EdgeSemanticOptions` (`crates/nexum/src/query.rs`, issue 893). -->
 
 [`crates/nexum`](../crates/nexum) is the unified operational store for all company knowledge: product vision, requirements, source code, issues, behavioral traces, errors, and the causal links among them — under one schema and one clock. Agents are first-class writers: they record observations, candidate corrections, and outcomes directly into the graph. It is not a log or a warehouse — it is the shared ground truth that every agent, human, and service reasons against without crossing a system boundary.
 

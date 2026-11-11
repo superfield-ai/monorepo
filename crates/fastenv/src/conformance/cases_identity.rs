@@ -528,6 +528,8 @@ pub(super) fn authorization_principals(ctx: &Ctx) -> R {
     let t = short();
     let (own, other) = (format!("az-a-{t}"), format!("az-b-{t}"));
     let mut grant = job_grant(ctx, &own, &job_digest(ctx));
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: this line goes when Grant.delegate is
+    // deleted (the delegate_token case further down needs it today).
     grant.delegate = true;
     let a = principal(id, &format!("az-a-{t}"), &grant)?;
     // The positive control: an enrolled caller succeeds within its scope.
@@ -618,6 +620,8 @@ fn authorization_checks(
     )?;
     drop(gone);
 
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this conformance case sends
+    // `delegate_token` lines; it goes or names `delegate_token`'s caller if the verb is deleted.
     // A wider child grant is refused; a narrower one is issued (the control).
     let delegate = |g: &Grant, ttl_ms: u64| json!({"op": "delegate_token", "principal": a.name(), "grant": g, "ttl_ms": ttl_ms});
     let mut wider = grant.clone();

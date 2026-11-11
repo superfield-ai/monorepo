@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: deleted with evals/ and the Tier-2 eval gate
+# step in scripts/ci-gates.sh; tests/fixtures/eval-tier2-nightly-gate/ and the malformed.json line in .prettierignore go too.
 # eval-tier2-nightly-gate-selftest.sh — proves the Tier-2 nightly gate
 # (issue #864) actually enforces its four red conditions (any red scenario,
 # zero scenarios executed, budget breach, missing live-model secret) and

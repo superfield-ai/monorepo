@@ -6,11 +6,17 @@
 //   - docs/implementation-plan.md
 
 // parity_check references crate::Cli so it must be declared in main.rs.
+// SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: parity_check is one of the 28
+// command-line-only modules (see crates/fastenv/src/lib.rs); declared here, follows the owner's keep,
+// flag or delete decision.
 pub mod parity_check;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fastenv::telemetry::{self, JobTrace, Step, Telemetry};
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a delete or flag decision on
+// bench, boundary, ci_import, deployment, doctor, exec or gc removes these imports and their
+// subcommand arms in this file.
 use fastenv::{bench, boundary, ci_import, deployment, doctor, exec, gc, grant, quota};
 use std::path::PathBuf;
 
@@ -98,6 +104,8 @@ enum Commands {
     ///
     /// The wire protocol is crates/fastenv/docs/service-seam.md.
     Serve {
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: the version 0 socket has no
+        // default; drop "(default: <root>/service/fastenv.sock)" and say it is opt-in and ungated.
         /// Socket path (default: <root>/service/fastenv.sock). Mode 0600.
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -417,6 +425,9 @@ fn main() -> Result<()> {
             wire_socket,
             wire_config,
         } => {
+            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: do not bind the ungated
+            // version 0 socket by default. Bind it only when `--socket` is given (no default path),
+            // or delete it; the main thread then blocks on the version 1 server.
             let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
             if let Some(dir) = socket.parent() {
                 std::fs::create_dir_all(dir)
@@ -459,6 +470,8 @@ fn main() -> Result<()> {
                     }
                 });
             }
+            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: serve version 0 here only when
+            // it was asked for; otherwise join the version 1 server thread instead of returning.
             fastenv::service::serve(listener, cli.root.clone())?;
         }
         Commands::Watchdog { wire_config } => {

@@ -34,6 +34,7 @@ at the repository root.
   pilot set and decides promotion. See "Evaluation harness" and "Frozen
   thresholds" in [docs/research-program.md](docs/research-program.md). Never
   edit `evaluation/thresholds.json` without a new freeze recorded there.
+<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) DOC: decision pending: drop "and Claude Code" if decisions.md names no consumer for anthropic.ts. -->
 - `engine/serve.ts` serves the Blueprint engine to OpenCode and Claude Code.
   `engine/client_conformance.ts` runs the installed CLIs against it and writes
   the evidence `evaluate_baselines.ts --agent-evidence` reads. See "Engine

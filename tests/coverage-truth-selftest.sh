@@ -82,6 +82,8 @@ awk '
 ' "$MANIFEST" > "$T1"
 reject_case "removed-row" "$T1"
 
+# SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: retarget this tamper to another crate's
+# coverage-truth.toml entry if Nexum is deleted.
 # ── Tamper 2: under-claim nexum tests_executed_in_ci (>0 -> 0) ────────────────
 T2="$TMPDIR/falsified-nexum.toml"
 # `ci` runs nexum's tests on melt testpg (nexum-architecture-and-test-harness).

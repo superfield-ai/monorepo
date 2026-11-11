@@ -8,6 +8,7 @@
 use forge_flow::LogStore;
 use forge_flow_model::event_log::{decode_line, encode_line, LogRecord};
 use forge_flow_model::types::Flow;
+// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::{QuicWorkerApi, Task};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,9 @@ impl AppOps for QuicWorkerApi {
     fn app_op(&self, op: &str, task: &Task, mut body: Value) -> Result<(u16, Value), String> {
         let scope = self.scope();
         let map = body.as_object_mut().ok_or("an app op body is an object")?;
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: this production caller injects the four scope fields (tenant, agent_type, worker_id, incarnation)
+        // into every app op body. Drop these four inserts if the server derives worker scope from the fingerprint, and drop
+        // "the worker's scope" from the `AppOps::app_op` doc above.
         map.insert("tenant".into(), json!(scope.tenant));
         map.insert("agent_type".into(), json!(scope.agent_type));
         map.insert("worker_id".into(), json!(scope.worker_id));

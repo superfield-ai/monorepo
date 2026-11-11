@@ -461,6 +461,8 @@ fn a_caller_bound_to_another_worker_is_refused() {
         scope(WORKER),
     )
     .unwrap();
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: asserts the `worker_mismatch` code that goes if worker scope
+    // comes from the fingerprint.
     refused(spoof.export_telemetry(&spans(1)), "worker_mismatch");
     assert!(env.stored().is_empty());
 }
@@ -740,6 +742,8 @@ fn app_op_under(
         .unwrap();
     let mut spans = env.run_one_task_with(
         |api, task| {
+            // SCOUT(melt-protocol-dead-surface-removal) TEST: the raw_call body below carries the four scope fields; drop them (and this `scope`) if scope
+            // comes from the fingerprint.
             let scope = api.scope();
             let (status, body) = api
                 .raw_call(

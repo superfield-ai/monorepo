@@ -155,6 +155,9 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
     socket_path
 }
 
+// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the set-default-branch round trip is removed, drop the
+// scratch flowd and the XDG redirection here and call forgectl directly at every forgectl_gate call site, as the
+// marker in ctl/tests/adopt_merged_command.rs does for adopt-merged.
 /// [`forgectl`], pointed at a real scratch flowd (`start_scratch_flowd_granting`)
 /// that grants `set-default-branch` to this process's own uid — the gate
 /// authority `set-default-branch` needs since `gate-sha-binding`

@@ -1277,6 +1277,8 @@ pub(super) fn execute(
         }
 
         Commands::SetCiCommand { command } => {
+            // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: the v2 round trip for set-ci,
+            // like the v1 one in gate_precheck, only returns `done` before this process writes the plan; remove or bind it.
             if !db.config().is_flowd_v1() {
                 match send_gate(
                     db.config(),
@@ -1344,6 +1346,8 @@ pub(super) fn execute(
         Commands::SetDefaultBranch { branch } => {
             // A node that names no flowd has no protected executor to ask:
             // edit the project config locally (`consumer-first-gate`).
+            // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: same as set-ci above; the
+            // set-default-branch round trip only returns `done` and the local edit follows.
             if !db.config().is_flowd_v1() && node_names_a_flowd(db.config()) {
                 match send_gate(
                     db.config(),

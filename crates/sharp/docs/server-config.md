@@ -14,6 +14,8 @@ Sharp keeps its runtime state under `<git-dir>/sharp/`: the open-task file and i
 
 ## 2. Policy files under `.sharp/` (built)
 
+<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, state that .sharp/policy.toml and .sharp/hooks/pre-merge are read from the target (trunk) tip, never from the candidate; update this section and the gate order in 2.1. -->
+
 All optional. They live in the repository tree, so they are versioned and reviewed like code. A missing file means the defaults.
 
 | File                       | Keys                                                                     | Read by                                                      |

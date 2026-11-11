@@ -584,6 +584,8 @@ struct Job {
     /// The daemon's half of this job's bounded TCP relay. Dropping it closes
     /// every pair, so a daemon that dies takes the job's network with it.
     relay: Option<relay::Relay>,
+    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: on the pidfd route this field holds the
+    // pinned agent (pidfd), not a raw pid; if kill_relay_agent is deleted this field goes with it.
     /// The relay agent's pid, when the launcher started one outside the job's
     /// own PID namespace. `None` on the fastenv-ns path, where the kernel
     /// reaps it with the job's PID namespace.
@@ -1337,6 +1339,9 @@ impl Server {
         if req.get("hello").is_some() {
             return self.hello(req);
         }
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: dispatch on the verb the gate
+        // admitted (`admitted.verb`, or `socket_grant::verb_of(req)` when `admitted` is None), not on
+        // `query` first and `body.op` second. A line with both `query` and `body.op` never gets here.
         match req.get("query").and_then(Value::as_str) {
             Some("operation") => return self.query_operation(principal, req),
             Some("snapshot") => return self.query_snapshot(principal, req),
@@ -1397,6 +1402,8 @@ impl Server {
         self.mutate(principal, admitted, &env)
     }
 
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: derive the stream kind from the verb
+    // the gate admitted (shared `verb_of`), not from a second read of `query`.
     /// Which stream a line opens, if it opens one at all.
     fn stream_query(req: &Value) -> Option<StreamKind> {
         req.get("query")
@@ -2201,6 +2208,9 @@ impl Server {
 
         let step = self.launch(&incarnation, &spec, &mounts);
         if step.is_err() {
+            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: a failed launch also releases the
+            // ledger directly; release only on `recovery::confirm_cleanup(..).is_confirmed()` (or
+            // whatever proof type `Ledger::release` comes to require).
             let _ = self.ledger.release(incarnation.as_str());
             self.release_held(&incarnation);
         }
@@ -2413,6 +2423,8 @@ impl Server {
         // unproven cleanup keeps it: the cgroup stays on disk as the durable
         // evidence, and the next daemon's sweep retries and counts it as a holder.
         if recovery::confirm_cleanup(self.probe.as_ref(), &name).is_confirmed() {
+            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: under the type route, bind the
+            // Confirmed proof (match on the Cleanup instead of is_confirmed) and pass it to release.
             let _ = self.ledger.release(inc.as_str());
         }
         self.jobs
@@ -2421,6 +2433,8 @@ impl Server {
             .remove(inc.as_str());
         // The cgroup was killed and the job never ran code, so its volume attachments are
         // proven over and its pins and exporter are given back.
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: this detach runs even when the
+        // confirm above came back Pending; detach as `Proven` only on a confirmed cleanup.
         self.detach_volumes(inc, &Proven);
         self.release_held(inc);
     }
@@ -2542,6 +2556,8 @@ impl Server {
         let (relay, agent) = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             match jobs.get_mut(inc.as_str()) {
+                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: take the pinned agent on the pidfd
+                // route, or drop relay_agent here if kill_relay_agent is deleted.
                 Some(j) => (j.relay.take(), j.relay_agent.take()),
                 None => (None, None),
             }
@@ -2550,6 +2566,8 @@ impl Server {
             r.revoke();
             r.close();
         }
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or delete
+        // this call with kill_relay_agent.
         kill_relay_agent(agent);
     }
 
@@ -2680,6 +2698,8 @@ impl Server {
             status,
             wait: reap,
             output,
+            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the pinned agent on the pidfd route, or
+            // drop this binding if kill_relay_agent and the field are deleted.
             relay_agent,
         } = held;
 
@@ -2695,6 +2715,8 @@ impl Server {
             if let Some(r) = relay_for_abandon.take() {
                 r.close();
             }
+            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or
+            // delete this call with kill_relay_agent.
             kill_relay_agent(relay_agent);
             if let Some(f) = reap.take() {
                 f();
@@ -2769,6 +2791,8 @@ impl Server {
                 _status: status,
                 reap,
                 relay,
+                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the pinned agent on the pidfd route,
+                // or drop this field if kill_relay_agent is deleted.
                 relay_agent,
             },
         );
@@ -3077,6 +3101,11 @@ impl Server {
             // Another path moved the incarnation first. It records the exit.
             return;
         }
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: natural exit drops the kill result and
+        // releases at once while `cgroup.kill` is asynchronous. Go through
+        // `recovery::confirm_cleanup`; on Pending keep the ledger charge, the volumes and the deadline,
+        // and record the unresolved state (reason in the journal note). Note the cgroup directory is
+        // kept for `remove` today (agent_inventory reads it), which confirm_cleanup would delete.
         let _ = self.probe.kill_cgroup(&cgroup_name(inc));
         self.close_relay(inc);
         let _ = self.ledger.release(inc.as_str());
@@ -3137,6 +3166,10 @@ impl Server {
         // The cgroup takes whatever the entrypoint left behind. A member is
         // killed by cgroup, never by a PID the daemon read from a file.
         let name = cgroup_name(&target);
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: `stop` drops the kill and removal
+        // results, then releases the ledger and detaches volumes as Proven. Replace kill/remove with
+        // `recovery::confirm_cleanup(self.probe.as_ref(), &name)`; on Pending keep the charge, skip
+        // the detach and deadline release, and move the incarnation to Uncertain with the reason.
         let _ = self.probe.kill_cgroup(&name);
         self.reap(&target);
         let _ = self.probe.remove_cgroup(&name);
@@ -3340,6 +3373,8 @@ impl Server {
             status,
             wait,
             output,
+            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the pinned agent on the pidfd route, or
+            // drop this binding if kill_relay_agent and the field are deleted.
             relay_agent,
         } = held;
         // A failure before the release closes the barrier: the held command exits without
@@ -3347,6 +3382,8 @@ impl Server {
         let abandon =
             |release: std::fs::File, wait: Box<dyn FnOnce() -> i32 + Send>, why: String| {
                 drop(release);
+                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or
+                // delete this call with kill_relay_agent.
                 kill_relay_agent(relay_agent);
                 wait();
                 not_run(why)
@@ -3391,6 +3428,8 @@ impl Server {
         }
         let code = wait();
         drop(status);
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: pass the pin on the pidfd route, or delete
+        // this call with kill_relay_agent.
         kill_relay_agent(relay_agent);
         if code < 0 {
             return Err(StepError::Unknown(
@@ -3411,6 +3450,9 @@ impl Server {
         // `begin` refused anything but an exited or failed incarnation, so
         // nothing here can end a running process.
         let name = cgroup_name(&inc);
+        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: `remove` drops the kill result and
+        // releases the ledger, the deadline and the volumes at once. Use `recovery::confirm_cleanup`;
+        // on Pending keep the charge and the attachments and record the unresolved state.
         let _ = self.probe.kill_cgroup(&name);
         self.reap(&inc);
         let _ = self.probe.remove_cgroup(&name);
@@ -4593,6 +4635,14 @@ enum StepError {
     Unknown(String),
 }
 
+// SCOUT(fastenv-every-release-confirms-cleanup) EDIT: this signals a raw PID with libc::kill,
+// against the file's pidfd-only rule (FENV-N-9). Pin the agent through the probe and signal the
+// pidfd, as `signal_proven` does, or delete this function and the `relay_agent` field. No src
+// launcher reports a PID (barrier.rs and ns_hold.rs both set `relay_agent: None`), but the test
+// launcher in tests/network_relay.rs passes a real agent PID through Held, so the delete route
+// must keep that agent's cleanup asserted another way. Its four call sites in this file go with
+// it, as do the None initialisers in tests/grant_host.rs, tests/support/agent_rig.rs and
+// tests/wire_streams.rs.
 /// Kill a relay agent the launcher started outside the job's own PID
 /// namespace. On the fastenv-ns path there is none to kill: the agent is a
 /// child of the job's PID 1 and the kernel reaps it with the namespace.
@@ -4676,6 +4726,9 @@ fn reconcile_deadline(
         view.deadlines_unknown.push(format!("{inc}: {why}"));
         return;
     }
+    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: if Ledger::release takes a proof (forced
+    // caller), turn the `if let Cleanup::Pending` above into a `match` (or bind the Cleanup) so the
+    // Confirmed arm yields the proof, and pass it here; keep the Pending branch as is.
     let _ = ledger.release(inc.as_str());
     let moved = match current {
         Some(l) if crate::journal::can_transition(l, Lifecycle::Exited) => journal.transition(
@@ -5007,6 +5060,9 @@ pub mod fixture {
                 .collect())
         }
 
+        // SCOUT(fastenv-every-release-confirms-cleanup) ADD: fixture fault switches for the probe
+        // tests, e.g. `Host::fail_kill(&self)` (kill_cgroup returns an error) and
+        // `Host::keep_members(&self)` (kill succeeds, cgroup_pids still lists the members).
         fn kill_cgroup(&self, name: &str) -> io::Result<()> {
             // The fixture has no `cgroup.kill`, so it ends each member through
             // its own pidfd. A PID that is gone is not signalled.
@@ -5057,6 +5113,10 @@ pub mod fixture {
     }
 }
 
+// SCOUT(fastenv-every-release-confirms-cleanup) EDIT: callers pass `&Proven` without a confirmed
+// cleanup (record_own_exit, do_stop, abandon_prepared). Make `Proven` constructible only from a
+// `Cleanup::Confirmed` (e.g. `Proven::from_cleanup(&Cleanup) -> Option<Proven>`), so a detach
+// without a confirm does not compile.
 /// A liveness proof for a job the daemon itself killed before it ran any code.
 struct Proven;
 

@@ -72,6 +72,11 @@ pub struct AppConfig {
     pub dist: Dist,
     /// The Chord server's WebSocket address, such as `ws://127.0.0.1:7000/ws`.
     pub chord_ws: String,
+    // SCOUT(web-reference-server-bound-chord-role) ADD: `pub chord_ticket_key` (the signing half of the key the Chord
+    // server verifies joins with) and `pub chord_ticket_ttl_secs: u64`, read by a new
+    // `fn mint_join_ticket(&self, claims: &Claims, user: &User) -> String` that `chord` calls. The key type cannot
+    // come from chord-server-rs, which is a dev-dependency only: define it in a web-reference-local signer or a
+    // shared crate, per the decision marked in this crate's Cargo.toml.
     pub chord_session: String,
     pub users: Vec<User>,
     pub kms: Arc<Kms>,
@@ -374,6 +379,10 @@ impl App {
         )
     }
 
+    // SCOUT(web-reference-server-bound-chord-role) EDIT: this hands `role` to the browser, which puts it in the Chord join
+    // frame, and the Chord server binds whatever the join claims (SUITE-4). Answer a value this server signs or holds
+    // instead (proposed `"ticket"`: actor, role, session and expiry signed with a key the Chord server verifies), so
+    // the role never comes from the join frame alone.
     fn chord(&self, req: &Request) -> Response {
         let Some((claims, user)) = self.claims(req).and_then(|c| self.user(&c).map(|u| (c, u)))
         else {

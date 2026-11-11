@@ -23,6 +23,9 @@ pub const PIN_FILE: &str = "runtime-v1.pin.json";
 /// The only runtimeVersion this implementation validates.
 pub const PINNED_RUNTIME_VERSION: &str = "1";
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: `contract/` is one of four byte-identical contract
+// copies (chord/, studio/chord/, studio/chord-runtime-js/, here). With one copy kept, embed from that copy (or a
+// generated file) instead of this vendored directory, and delete `melt/crates/melt-ui/contract/`.
 /// The embedded copy of the pinned runtime-v1 contract.
 pub const EMBEDDED_PIN_JSON: &str = include_str!("../contract/runtime-v1.pin.json");
 pub const EMBEDDED_SCHEMA_JSON: &str = include_str!("../contract/schema.json");

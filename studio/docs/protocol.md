@@ -464,6 +464,8 @@ Normative properties of the studio frames:
 
 ### 8.3 Token gating and privilege downgrade
 
+<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: rewrite the "server-side vouch of a random actor nonce" sentence below to a one-time per-connection vouch secret carried on the join frame (add `vouch` to the join frame in 8.1), say the token is not in the URL query, and add that both WebSocket servers refuse a cross-origin upgrade. -->
+
 The server mints a **per-session token** that gates the privileged (editor /
 operator) role. An unauthenticated privileged claim on a tokened session is
 **downgraded to `watch`** at join, never rejected — observers still observe (C14).

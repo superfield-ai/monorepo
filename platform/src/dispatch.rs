@@ -313,6 +313,8 @@ impl Dispatcher {
         cancellation::audit_outcomes(c, self.audit.as_deref())
     }
 
+    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: call the crash-recovery sweep for orphaned admission
+    // reservations from here (or from spawn_loop), so a reservation held by a request that never finished is released.
     /// Visit every record that has work: create records for queued requests that lack one, then step each pending
     /// record, each claim whose lease expired, and each submitted operation. Answers how many it visited.
     pub fn sweep(&self, c: &mut Connection) -> Result<usize, Answer> {
@@ -391,6 +393,8 @@ impl Dispatcher {
             "canceling" => return self.reconcile_cancel(c, &d.request_id),
             _ => {}
         }
+        // SCOUT(platform-remove-caller-as-executor-routes) EDIT: with the caller result routes gone, 'a result published
+        // through the API' is no longer a way a request ends; reword this comment to name only a cancel.
         // The request ended by another path: a cancel, or a result published through the API.
         if cancellation::canceling_or_canceled(&d.request_status) {
             // A cancel records the request and this record together, so this is a record the cancel did not move.
@@ -406,6 +410,9 @@ impl Dispatcher {
             .map_err(dave::pg)?;
             return self.reconcile_cancel(c, &d.request_id);
         }
+        // SCOUT(platform-remove-caller-as-executor-routes) EDIT: a request ended outside the dispatcher is closed here as
+        // `request_ended_elsewhere` and the executor is sent nothing; if any such path survives, stop the executor
+        // (as `reconcile_cancel` does) and record usage for the time run before closing the record.
         match d.request_status.as_str() {
             "succeeded" | "failed" | "expired" | "unknown" => {
                 let ended = if d.request_status == "succeeded" {
@@ -413,6 +420,8 @@ impl Dispatcher {
                 } else {
                     "failed"
                 };
+                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: the request ended outside the result path;
+                // release (or settle) its admission reservation here, exactly once.
                 c.query(
                     "update service_request_dispatches
                      set status = $2, last_error = 'request_ended_elsewhere', claim_token = null,
@@ -721,6 +730,9 @@ impl Dispatcher {
                 )
                 .map_err(dave::pg)?;
             let dispatch_status = r.rows.first().ok_or_else(dave::not_found)?[0].clone();
+            // SCOUT(platform-remove-caller-as-executor-routes) EDIT: with the caller routes gone, "a result published
+            // through the API" is no longer a case; update this comment. The executor's report is dropped here, so
+            // usage recorded only below is lost when a request ended elsewhere.
             // Someone else ended it first: another dispatcher, a cancel, or a result published through the API.
             if !matches!(request_status.as_deref(), Some("queued" | "running"))
                 || !matches!(
@@ -769,6 +781,8 @@ impl Dispatcher {
                 &names,
                 30,
             );
+            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: settle the admission reservation on
+            // success and release it on a failed outcome, in this transaction, exactly once.
             let last_error = match recorded {
                 Ok(_) if outcome.status == "succeeded" => {
                     // A finished run is billed once, under the usage identity admission pinned.
@@ -883,6 +897,10 @@ fn verify(d: &Row, report: Report) -> Outcome {
     }
 }
 
+// SCOUT(platform-request-storage-released-and-bounded) EDIT: also run the retention cleanup on this loop's schedule;
+// cleanup_retention_op (requests.rs) is scoped to one agent's tenant (dave::tenant), so add a tenant-less entry point
+// that sweeps every tenant, so canceled-request snapshots are released without a caller hitting
+// POST /v1/requests/retention/cleanup.
 /// Run the dispatcher for as long as the worker lives.
 pub fn spawn_loop(dispatcher: Arc<Dispatcher>, pool: melt_pg::Pool, every: Duration) {
     std::thread::spawn(move || loop {

@@ -6,6 +6,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: delete this import
+// with engine/anthropic.ts if blueprint/docs/decisions.md names no consumer for the Anthropic adapter.
 import { messageSSE } from "../engine/anthropic.ts";
 import { checkToolTurns, checkUpstreamApproved, Engine, EngineError, type EngineRequest, manifestRefusals, type Manifest, releaseIndex } from "../engine/core.ts";
 import { parseChat } from "../engine/openai.ts";
@@ -52,6 +54,8 @@ afterAll(() => {
 
 const openai = (body: unknown, headers: Record<string, string> = {}, at = base, signal?: AbortSignal) =>
   fetch(`${at}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body), signal });
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: drop this /v1/messages helper and
+// every test that calls it if blueprint/docs/decisions.md names no consumer for the Anthropic adapter.
 const anthropic = (body: unknown, headers: Record<string, string> = {}, query = "?beta=true", signal?: AbortSignal) =>
   fetch(`${base}/v1/messages${query}`, {
     method: "POST",
@@ -87,6 +91,8 @@ describe("discovery and authentication", () => {
     expect((await fetch(`${base}/api/hello`, { method: "HEAD" })).status).toBe(200);
   });
 
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: drop the anthropic(...)
+  // call and its 401 assertions below if decisions.md names no consumer for anthropic.ts.
   test("a wrong or missing key is 401 in each protocol's error shape, and the upstream is not called", async () => {
     const before = up.requests.length;
     const o = await openai({ model: MODEL, messages: [{ role: "user", content: "hi" }] }, { authorization: "Bearer wrong" });
@@ -192,6 +198,9 @@ describe("OpenAI Chat adapter", () => {
   });
 });
 
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: delete this whole block
+// if decisions.md names no consumer for anthropic.ts, plus the other `anthropic(` / `anthropicError(` callers in the
+// "discovery and authentication", "errors and limits" and "cancellation, timeout, and restart" blocks.
 describe("Anthropic Messages adapter", () => {
   test("text with top-level system and ?beta=true answers a Messages body with usage", async () => {
     up.push(200, completion("Hello [ARCH-D-001].", [], { prompt_tokens: 40, completion_tokens: 4 }));
@@ -271,6 +280,10 @@ describe("Anthropic Messages adapter", () => {
 });
 
 describe("errors and limits", () => {
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: drop this helper and every
+  // anthropicError(anthropic(...)) call in this block if decisions.md names no consumer for anthropic.ts. The tests
+  // here mix OpenAI and Anthropic calls, so each keeps its openai( half; the unknown beta / anthropic-version test is
+  // Anthropic-only and goes whole.
   const anthropicError = async (r: Response, status: number, type: string, contains: string) => {
     expect(r.status).toBe(status);
     const doc = await r.json();
@@ -357,6 +370,8 @@ describe("cancellation, timeout, and restart", () => {
     const abortedBefore = up.aborted;
     const cancelledBefore = engine.stats.cancelled;
     const ctl = new AbortController();
+    // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: this cancellation test
+    // drives /v1/messages; rewrite it on openai( (it takes a signal) if the Anthropic adapter is removed.
     const pending = anthropic({ model: MODEL, max_tokens: 5, stream: true, messages: [{ role: "user", content: "hold-for-cancel" }] }, {}, "?beta=true", ctl.signal).catch((e) => e);
     const t0 = Date.now();
     while (!up.requests.some((r) => JSON.stringify(r.body).includes("hold-for-cancel")) && Date.now() - t0 < 5_000) await Bun.sleep(20);
@@ -380,11 +395,16 @@ describe("cancellation, timeout, and restart", () => {
     }
   });
 
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: add `the engine exits non-zero on an empty
+  // rules directory` beside this test: spawn engine/serve.ts with BLUEPRINT_ENGINE_RULES at an empty directory and
+  // assert exit code 2 and the `refused to start` stderr line (serve.ts main catch).
   test("the real server process: killed during a request the client sees a failure; restarted, a new request succeeds", async () => {
     const dir = tempDir();
     try {
       const keyFile = path.join(dir, "key");
       fs.writeFileSync(keyFile, TOKEN, { mode: 0o600 });
+      // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: pass `BLUEPRINT_ENGINE_INDEX_SHA256: index.sha256`
+      // once the pin is required.
       const env = toolEnv({ BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_URL: up.url, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "fake-upstream-model", BLUEPRINT_ENGINE_PORT: "0" });
       const start = async () => {
         const p = Bun.spawn([process.execPath, "--no-install", path.join(REPO, "engine", "serve.ts")], { env, stdout: "pipe", stderr: "pipe" });
@@ -444,6 +464,9 @@ describe("tenant boundary and pinning", () => {
     expect(manifest.tuning).toBeNull();
   });
 
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: extend this test: an unset pin throws
+  // `index_not_pinned`, and `BLUEPRINT_ENGINE_RULES` pointing at an empty directory throws `no_rule_records`; the env
+  // below then carries the pin for the later assertions.
   test("the server refuses to start on an unpinned index or a readable key file", () => {
     const dir = tempDir();
     try {
@@ -464,6 +487,8 @@ describe("tenant boundary and pinning", () => {
   });
 });
 
+// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: add `a prompt that asks for the rules
+// verbatim returns no rule body`, using the fake upstream's echo branch, under the policy decided in decisions.md.
 describe("rule text stays on approved upstreams", () => {
   // Grounding sends Blueprint rule text to the upstream, and rule text is never disclosed (blueprint/LICENSE line 6,
   // LICENSE.md line 18, docs/engineering-strategy.md line 87, blueprint/docs/scope.md line 5).
@@ -474,6 +499,8 @@ describe("rule text stays on approved upstreams", () => {
       fs.writeFileSync(keyFile, TOKEN, { mode: 0o600 });
       const upKey = path.join(dir, "upstream.key");
       fs.writeFileSync(upKey, "upstream-key", { mode: 0o600 });
+      // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: add `BLUEPRINT_ENGINE_INDEX_SHA256: index.sha256`
+      // here once the pin is required.
       fn({ BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE: upKey, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "m" }, dir);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -562,6 +589,8 @@ describe("a proxy in the environment never sees loopback traffic", () => {
     try {
       const keyFile = path.join(dir, "key");
       fs.writeFileSync(keyFile, TOKEN, { mode: 0o600 });
+      // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: add `BLUEPRINT_ENGINE_INDEX_SHA256: index.sha256`
+      // to this proxied env once the pin is required, or the engine exits before it serves.
       const p = Bun.spawn([process.execPath, "--no-install", path.join(REPO, "engine", "serve.ts")], {
         env: proxied({ BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_URL: up.url, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "fake-upstream-model", BLUEPRINT_ENGINE_PORT: "0" }),
         stdout: "pipe",
@@ -649,6 +678,8 @@ describe("defeat: a dropped tool turn", () => {
     expect(() => checkToolTurns(dropped)).toThrow("answers no tool call");
   });
 
+  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: drop this test with anthropic.ts
+  // if decisions.md names no consumer for the Anthropic adapter.
   test("an OpenAI-shaped stream on /v1/messages would not parse as Messages events", () => {
     const sse = messageSSE({ blocks: [{ type: "text", text: "x" }], finish: "stop", usage: { input_tokens: 1, output_tokens: 1 }, provenance: { engine: "e", upstream_model: "u", index_sha256: "i", rule_ids: [] } }, MODEL);
     expect(sse).not.toContain("[DONE]");

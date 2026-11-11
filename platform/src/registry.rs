@@ -149,6 +149,8 @@ fn options_from(
     Ok(Some(opts))
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: one mutex-guarded connection serves every identity and Git
+// check (PLAT-N-16); hold a `melt_pg::Pool` like the ledger does and take a connection per call in `with`.
 pub struct Registry {
     opts: ConnectOptions,
     conn: Mutex<Option<Connection>>,
@@ -205,6 +207,10 @@ impl Registry {
         })
     }
 
+    // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: `pub fn purge_expired_onboarding(&self, now: u64) ->
+    // Result<u64, PgError>` that deletes expired unclaimed `pairings` and the `claims`, `browser_challenges`,
+    // `recoveries`, recovery-key and enrollment challenge records whose challenge expired; nothing deletes them today
+    // (this file deletes only from `repos`). Called on the worker's schedule from `main.rs`.
     /// Register a pairing address. The first insert wins, so a stored expiry never moves.
     pub fn register_pairing(
         &self,
@@ -307,6 +313,9 @@ impl Registry {
         })
     }
 
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the claim statement must also write the `recovery_key.claim`
+    // audit row in its own transaction (take the audit entry as a parameter, or stage it), so the audit is never
+    // written after the commit with its error discarded; the claims.rs claim callers change with it.
     /// Bind the address to a new agent in a new tenant whose active recovery key is `recovery_key`, in one
     /// statement: the address must still be live and unclaimed. The tenant, the agent, its grants, and the
     /// recovery key are written together or not at all, so a tenant is never without a recovery key
@@ -695,6 +704,8 @@ impl Registry {
         })
     }
 
+    // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: only the deleted open status route uses this; delete
+    // it unless `GET /v1/me` reuses it for the same fields.
     /// Status of recovery key authority for a tenant: `(recovery_ready, status, active_key)`.
     pub fn recovery_key_status(
         &self,
@@ -815,6 +826,13 @@ impl Registry {
         })
     }
 
+    // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: run `complete_enrollment` in `c.transaction` that
+    // locks the tenant (`select .. from tenants .. for update`) and rechecks that the approving owner key is still the
+    // active recovery key before the insert, as `complete_restore` does; take the owner key as a new parameter (caller:
+    // `claims.rs` agent_enrollment_submit).
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the enrollment audit row in this same transaction (take
+    // the audit entry as a parameter, or stage it); the claims.rs enrollment caller drops its after-commit
+    // `log.record_with_detail`.
     /// Bind the address to a new agent in an existing tenant, in one statement: the address must still be live,
     /// unclaimed, and unrevoked, and no agent may hold the key yet. The agent is a member with the member grants
     /// recorded. It gets no recovery authority: that is the tenant's recovery key, which this never touches.
@@ -882,6 +900,9 @@ impl Registry {
         })
     }
 
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the restore audit row in this same transaction (take the
+    // audit entry as a parameter, or stage it); the claims.rs restore caller drops its after-commit
+    // `log.record_with_detail`.
     /// Restore a tenant after every agent key is lost (`platform/docs/onboarding.md`, "Recovery after losing every
     /// agent key"), in one transaction. The tenant row is locked first, as rotation locks it, so the
     /// owner key is checked against the recovery key that is active now. Then one statement claims the new address,
@@ -993,6 +1014,9 @@ impl Registry {
         })
     }
 
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the rotation audit row in this same transaction (take the
+    // audit entry as a parameter, or stage it); the claims.rs rotate caller drops its after-commit
+    // `log.record_with_detail`.
     /// Rotate recovery key authority. Old key becomes superseded; new key becomes active.
     pub fn complete_recovery_key_rotate(
         &self,
@@ -1003,6 +1027,9 @@ impl Registry {
         if uuid_shape(tenant_id).is_none() {
             return Ok(false);
         }
+        // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: these three statements autocommit one by one
+        // (the `for update` lock ends at once); wrap them in `c.transaction(|tx| ..)` as `complete_restore` does, so a
+        // fault after the supersede leaves the old key active. Also refuse a `new_key` that any agent holds.
         self.with(|c| {
             let locked = c.query(
                 "select tenant_id from tenants where tenant_id = $1::uuid for update",
@@ -1068,6 +1095,9 @@ pub enum Claimable {
     Unknown,
 }
 
+// SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: complete_enrollment must report that the owner key was no longer
+// active (a new variant here, or a dedicated return type like RestoreOutcome::OwnerKeyNotActive); both matches on
+// ClaimOutcome in claims.rs (the claim route and agent_enrollment_submit) then change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
     Claimed(String),

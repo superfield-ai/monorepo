@@ -31,6 +31,8 @@ pub use forge_flowd_protocol::{
 };
 use pb::flowd_admin_server::{FlowdAdmin, FlowdAdminServer};
 use pb::flowd_server::{Flowd, FlowdServer};
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: drop the Request/Response types of the five
+// deleted RPCs (CancelOperation, GetOperation, LookupRequest, PreviewRun, RenewOperationLease) from this import list.
 use pb::{
     BeginExecutionRequest, BeginExecutionResponse, CancelExecutionRequest, CancelExecutionResponse,
     CancelOperationRequest, CancelOperationResponse, CreateChildSessionRequest,
@@ -924,6 +926,8 @@ impl Flowd for FlowdService {
         .await
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: PreviewRun answers only `unimplemented`;
+    // delete this handler with its rpc and messages in proto/flowd.proto.
     async fn preview_run(
         &self,
         _request: TonicRequest<PreviewRunRequest>,
@@ -944,6 +948,9 @@ impl Flowd for FlowdService {
         // step. It carries no spec of its own (`ctl/docs/flowd-transports.md`
         // 7.1.1): the attempt's resolved manifest is the only scope. A spec
         // that is present is still validated as before.
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the spec-carrying path with no
+        // execution_id only reaches the `unimplemented` return at the end of this function; require execution_id up
+        // front and delete that path and the trailing Err.
         let spec: ExecutionSpec = match (inner.spec, inner.execution_id.is_some()) {
             (Some(spec), _) => spec.into(),
             (None, true) => ExecutionSpec::default(),
@@ -1020,6 +1027,7 @@ impl Flowd for FlowdService {
             }));
         }
 
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: dead SubmitRun branch (see above).
         Err(Status::unimplemented(
             "submit_run without execution_id is no longer supported in v2",
         ))
@@ -1052,6 +1060,9 @@ impl Flowd for FlowdService {
             session::hex_encode(&session::sha256_digest(json.as_bytes()))
         };
 
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: pass the action's project instead of None
+        // so the session's project binding is checked; when `recovered` is true return the recorded gate output and run
+        // nothing (CTL-N-8, as submit_run does above); hand the session id, uid and project to backend.perform_gate.
         let (_op_id, _recovered, _session_id) = self.session_store.admit_operation(
             &token,
             "gate.perform",
@@ -1066,6 +1077,10 @@ impl Flowd for FlowdService {
             .as_ref()
             .ok_or_else(|| Status::unimplemented("gate backend not configured on this flowd"))?;
 
+        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: after backend.perform_gate succeeds,
+        // persist output_json with the durable store's set_operation_result(op_id, OperationResult { .. }) and move the
+        // operation to completed (transition_operation_status); on `recovered`, read it back (get_operation, which stays
+        // a store method though its RPC is deleted) to build PerformGateResponse without calling the backend.
         let output = tokio::task::spawn_blocking({
             let action = action.clone();
             let backend = backend.clone();
@@ -1081,6 +1096,8 @@ impl Flowd for FlowdService {
         }))
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: GetOperation and LookupRequest below answer
+    // only `unimplemented`; delete both handlers with their rpcs and messages.
     async fn get_operation(
         &self,
         _request: TonicRequest<GetOperationRequest>,
@@ -1224,6 +1241,8 @@ impl Flowd for FlowdService {
         .await
     }
 
+    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: CancelOperation and RenewOperationLease
+    // below answer only `unimplemented`; delete both handlers with their rpcs and messages.
     async fn cancel_operation(
         &self,
         _request: TonicRequest<CancelOperationRequest>,

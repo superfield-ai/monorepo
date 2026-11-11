@@ -1166,6 +1166,9 @@ fn docker_signals(ctx: &Ctx) -> R {
     ask("limits.wall_clock_secs", Some("deadline"), &|s| {
         s.limits.wall_clock_secs = Some(60)
     })?;
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: pull leaves the gate table; this case
+    // expects the server's op:pull refusal, so expect the gate's operation-not-granted refusal on the
+    // native provider or send the pull another way.
     let pull = Envelope {
         body: Mutation::Pull {
             image: ctx.workload.image.clone(),

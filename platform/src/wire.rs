@@ -234,6 +234,8 @@ pub struct RecoveryKeySubmitRequest {
     pub signature: String,
 }
 
+// SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: only the deleted open status route uses this struct; delete
+// it and its import in claims.rs.
 /// Status of tenant recovery-key authority.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,6 +300,7 @@ pub struct Refusal {
     pub recovered: Option<Recovered>,
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: record of the dead `billing.admit` operation; delete.
 /// `billing.admit`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +355,8 @@ pub struct MockSession {
     pub session_id: String,
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: records of the dead `ledger.totals` and `usage.enqueue`
+// operations (`LedgerTotals` here, `Enqueued` below); delete with `billing::handle`.
 /// `ledger.totals`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

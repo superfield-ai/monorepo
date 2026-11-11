@@ -41,6 +41,7 @@ This is the working plan for expanding Blueprint from a rule catalog into a sour
 
 - Define a stable internal request contract separating prompt handling, rule retrieval, LLM generation, typed decisions, and exact policy checks. Pin the rule corpus, dataset, and model versions used for each response.
 - Serve OpenCode through a tested OpenAI-compatible subset of `/v1/chat/completions` and `/v1/models`. Support non-streaming and streaming text, model selection, usage fields, authentication, and clear errors for unsupported request fields.
+<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) DOC: decision pending: drop this item, and Claude Code from the done-when line below, if decisions.md names no consumer for anthropic.ts. -->
 - Serve Claude Code through an Anthropic Messages adapter at `/v1/messages`, including message content blocks, tool-use round trips, and Anthropic SSE events. Decide whether to add optional `/v1/messages/count_tokens` from observed client behavior.
 - Add `/v1/responses` only for a client that needs it, with independent request, response, and streaming tests.
 - Define the decision model's typed internal contract and a separate endpoint only when a direct decision consumer requires it. Keep decisions and rule citations visible in runtime traces.

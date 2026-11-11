@@ -2,6 +2,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{Error, Result};
 
+// SCOUT(melt-protocol-dead-surface-removal) REMOVE: the frame version byte repeats the ALPN `melt-quic/1`; a peer
+// on another version cannot connect at all. Delete it from the four head functions below, or record why it stays.
 const VERSION: u8 = 1;
 const TRACEPARENT_LEN: usize = 55;
 pub const MAX_OP_LEN: usize = 256;
@@ -40,6 +42,9 @@ impl TraceContext {
         }
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) EDIT: melt-http's `parse_traceparent` (middleware.rs) is a second,
+    // looser parser, and melt-inference's `parent_from_traceparent` (span.rs) is a third; melt-queue's
+    // `valid_traceparent` already calls this one. Make this the one parser, or record why each copy stays.
     pub fn parse(s: &str) -> Option<TraceContext> {
         if s.len() != TRACEPARENT_LEN {
             return None;
@@ -99,6 +104,8 @@ pub(crate) async fn write_request_head<W: AsyncWrite + Unpin>(
     if !valid_op(&head.op) {
         return Err(Error::Protocol("invalid operation name"));
     }
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: the leading version byte (and the `1 +` in the capacity) if
+    // the frame version byte is deleted.
     let mut buf = Vec::with_capacity(1 + TRACEPARENT_LEN + 2 + head.op.len());
     buf.push(VERSION);
     buf.extend_from_slice(head.trace.traceparent().as_bytes());
@@ -114,6 +121,8 @@ pub(crate) async fn read_request_head<R: AsyncRead + Unpin>(r: &mut R) -> Result
     r.read_exact(&mut fixed)
         .await
         .map_err(|_| Error::Protocol("short request header"))?;
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this version check (and the `1 +` offsets in `fixed`) if the
+    // frame version byte is deleted.
     if fixed[0] != VERSION {
         return Err(Error::Protocol("unknown frame version"));
     }
@@ -140,6 +149,8 @@ pub(crate) async fn write_response_head<W: AsyncWrite + Unpin>(
     w: &mut W,
     status: u16,
 ) -> Result<()> {
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: the leading `VERSION` byte if the frame version byte is
+    // deleted; the response head is then the two status bytes.
     let mut buf = [VERSION, 0, 0];
     buf[1..].copy_from_slice(&status.to_be_bytes());
     w.write_all(&buf)
@@ -148,10 +159,13 @@ pub(crate) async fn write_response_head<W: AsyncWrite + Unpin>(
 }
 
 pub(crate) async fn read_response_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<u16> {
+    // SCOUT(melt-protocol-dead-surface-removal) EDIT: if the frame version byte is deleted, this buffer is two bytes and the
+    // `u16::from_be_bytes([buf[1], buf[2]])` indexes below become `[buf[0], buf[1]]`.
     let mut buf = [0u8; 3];
     r.read_exact(&mut buf)
         .await
         .map_err(|e| Error::Closed(e.to_string()))?;
+    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this version check if the frame version byte is deleted.
     if buf[0] != VERSION {
         return Err(Error::Protocol("unknown frame version"));
     }
@@ -209,6 +223,8 @@ mod tests {
         read_request_head(&mut cursor).await
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: drop the `version` argument and the leading `vec![version]`
+    // byte from this helper if the frame version byte is deleted, and update every `head(1, ..)` call.
     fn head(version: u8, tp: &str, op: &[u8]) -> Vec<u8> {
         let mut v = vec![version];
         v.extend_from_slice(tp.as_bytes());
@@ -217,6 +233,8 @@ mod tests {
         v
     }
 
+    // SCOUT(melt-protocol-dead-surface-removal) TEST: the `head(2, ..)` "unknown version" assertion below goes with
+    // the frame version byte; drop it if the byte is deleted.
     #[tokio::test]
     async fn request_head_parses_and_rejects_malformed_input() {
         let ok = read(head(1, TP, b"git.upload-pack")).await.unwrap();

@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Superfield Studio — App</title>
 
+    <!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the header comment below says the token rides as '?token'; update it to the URL fragment '#token=' (SUITE-15). -->
     <!--
       ISOMORPHIC APP WRAPPER (protocol §13, arch Decision 17, PRD §41). STUDIO TOOLING,
       not the reference client: this shell wraps the REAL framework app (embedded from
@@ -199,6 +200,8 @@
       const actor = params.get('actor') || 'you';
       // The per-session token gates the privileged operator role (§10). Present only in
       // this parent page; never handed to the embedded viewer app.
+      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: read the token from location.hash once, then clear it with
+      // history.replaceState, so it never sits in the query string (SUITE-15).
       const token = params.get('token') || '';
 
       document.getElementById('sessionLabel').textContent = 'session: ' + session;
@@ -410,6 +413,7 @@
           const p = new URLSearchParams();
           p.set('session', msg.session);
           p.set('actor', actor);
+          // SCOUT(studio-token-gate-origin-and-baseline) EDIT: put the forked session's token in the fragment, not the query.
           p.set('token', msg.token);
           logLine('ok', 'new editable session ready: ' + msg.session + ' (seed ' + (msg.seed || 'baseline') + ') — opening…');
           location.href = '/studio/app.html?' + p.toString();

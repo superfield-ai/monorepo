@@ -1,3 +1,6 @@
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: melt-inference's only dependent is melt-flow,
+# and Platform does not link it. The owner names its consumer and milestone, flags it, or deletes it, in
+# docs/engineering-strategy.md.
 [package]
 name = "melt-inference"
 description = "Provider-neutral model client on melt-http: single calls, batches, a reserve-then-settle spend cap, integer micro-unit accounting, quote grounding, and one span per call."

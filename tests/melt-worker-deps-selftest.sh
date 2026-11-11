@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: deleted with melt-worker and
+# scripts/check-melt-worker-deps.sh.
 # melt-worker-deps-selftest.sh — scripts/check-melt-worker-deps.sh passes on the tree as it is and fails when the
 # worker links the telemetry store or a database crate.
 #

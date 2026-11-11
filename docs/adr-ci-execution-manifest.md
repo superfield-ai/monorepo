@@ -2,12 +2,18 @@
 
 **Date:** 2026-06-27
 **Accepted:** 2026-07-01 (closes #821–#828)
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: add a status note below that says what runs today: no gate runs `fastenv run-manifest`; only `lint-manifest` runs. -->
+
 **Status:** Accepted
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the **Related** line below names `.github/workflows/`, which no longer exists (every workflow retired 19 October 2026); name `scripts/ci-gates.sh` and `.forgectl.yaml` instead. -->
+
 **Related:** `crates/fastenv`, `.github/workflows/`, `docs/testing-invariants.md`, `coverage-truth.toml`, the `ci-taxonomy-audit` gate, the `_shared/test-coverage-policy.md` invariants
 
 ---
 
 ## Context
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this section and the Decision speak of "the appliance" throughout; the appliance was removed on 2 November 2026. Say whose CI the manifest serves today. -->
 
 The appliance has to run a project's test/build/gate graph reproducibly in two
 places: a developer's machine and the appliance's own CI. The obvious shortcut
@@ -101,6 +107,8 @@ YAML emitted as a generated adapter only if the project keeps pushing to GitHub.
 
 **Positive**
 
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the first item below claims "One source of truth runs identically in dev and appliance CI"; the real source of truth for CI is `scripts/ci-gates.sh`, and no gate runs the manifest. Correct it. -->
+
 - One source of truth runs identically in dev and appliance CI — parity is
   structural, not emulated.
 - The GitHub-runner emulation bug class disappears for native runs.
@@ -127,6 +135,8 @@ local script.
   long as the project keeps pushing to GitHub.
 
 **Delivered (as of 2026-07-01, closing #821–#828)**
+
+<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below says "nothing here is open follow-up"; `run-manifest` runs in no gate, the only wiring is `lint-manifest` on `crates/fastenv/docs/examples/monorepo-ci.manifest.json` (whose jobs mirror the deleted workflows), and `ci_import.rs` converts workflow files this repository no longer has. State the executor is implemented but not load-bearing (issue 848). -->
 
 The whole decision has shipped and merged; nothing here is open follow-up:
 

@@ -70,6 +70,10 @@ pub const PAYMENTS_DDL: &[&str] = &[
         for each row execute function billing_rows_rekey_only()",
     "create or replace trigger balance_credits_immutable before update or delete on balance_credits
         for each row execute function billing_rows_rekey_only()",
+    // SCOUT(platform-billing-fails-closed-with-reserved-admission) ADD: `create table if not exists admission_reservations
+    // (usage_identity text primary key, tenant_id text not null, amount_minor bigint not null, status text not null check
+    // (status in ('pending','settled','released')), created_at timestamptz not null default now())`; the primary key on
+    // the usage identity makes settle and release happen exactly once.
     "create table if not exists billing_links (
         billing_id text primary key check (billing_id ~ '^[A-Za-z0-9_-]{43}$'),
         tenant_id text not null unique,
@@ -367,6 +371,10 @@ pub fn billing_link(c: &mut Connection, tenant_id: &str) -> Result<String> {
         .ok_or(PaymentError::Unknown)
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: admission is a read with no lock or hold. Make
+// it a reservation: take a per-tenant lock, count balance + headroom minus open reservations, and insert a pending
+// reservation keyed by the usage identity, all in the caller's transaction; add `settle_reservation` and
+// `release_reservation` (each exactly once) and a sweep that releases reservations orphaned by a crash.
 /// Decide, before work starts, whether a billable request may run. `origin` builds the billing page URL.
 pub fn admit(
     c: &mut Connection,
@@ -388,6 +396,8 @@ pub fn admit(
     }))
 }
 
+// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `Billed` and `billable` below are `#[allow(dead_code)]` with
+// no shipped caller (only tests, e.g. `credit.rs` tests); delete them or move them to the test module.
 /// What [`billable`] did.
 // Dave and tasks call the gate when they ship; until then only the tests do.
 #[allow(dead_code)]
@@ -409,6 +419,9 @@ pub fn billable<T>(
     usage: &UsageEvent,
     work: impl FnOnce() -> T,
 ) -> Result<Billed<T>> {
+    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: admit takes a reservation key (the usage identity)
+    // here; then `billing::record` must settle that reservation, not post beside it. Its test callers (credit.rs tests,
+    // and this file's billable tests) change with the new signature, unless the other feature deletes `billable`.
     match admit(c, origin, &usage.tenant_id, &usage.service, &usage.unit)? {
         Admission::PaymentRequired(p) => Ok(Billed::PaymentRequired(p)),
         Admission::Admitted => {
@@ -717,12 +730,16 @@ pub fn handle(
     };
     let provider = payments.provider.as_ref();
     let result: Result<(u16, String)> = match op {
+        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `billing.admit` has no edge caller; delete this arm,
+        // its doc bullet above, `wire::Admit`, and its name in `worker.rs` handle.
         "billing.admit" => request::<Admit>(body).and_then(|r| {
             billing::tenant_of_agent(&mut c, &r.agent)
                 .map_err(PaymentError::from)
                 .and_then(|t| {
                     t.ok_or_else(|| PaymentError::Invalid("the agent has no tenant yet".into()))
                 })
+                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: this call changes with the new admit signature (a
+                // reservation key), unless the `billing.admit` arm is deleted first.
                 .and_then(|tenant| admit(&mut c, &r.origin, &tenant, &r.service, &r.unit))
                 .map(|a| match a {
                     Admission::Admitted => (200, serde_json::json!({ "admitted": true }).to_string()),
@@ -1003,6 +1020,8 @@ mod tests {
         let notice = p.mock.confirm(&k.session.session_id).unwrap();
         apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
         assert_eq!(balance(&mut c, &t, "USD").unwrap(), 500);
+        // SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: pass a reservation key with the new admit signature,
+        // and release it so the test leaves no open reservation.
         assert_eq!(
             admit(&mut c, ORIGIN, &t, "dave", "reply").unwrap(),
             Admission::Admitted
@@ -1149,6 +1168,9 @@ mod tests {
             .is_err());
     }
 
+    // SCOUT(plan-refile-untracked-strategy-items) TEST: this guard reads platform/docs/billing.md; the refiled
+    // payment-provider outcome recorded there must name no vendor, or the vendor list here changes with the chosen
+    // provider.
     #[test]
     fn no_vendor_is_named_outside_the_mock() {
         // Built from parts, so this test does not name them either.

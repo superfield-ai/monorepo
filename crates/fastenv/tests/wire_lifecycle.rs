@@ -113,6 +113,7 @@ fn grant() -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
+        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
         delegate: false,
     }
 }
@@ -442,6 +443,10 @@ fn wire_lifecycle_daemon_helper() {
     let uid = unsafe { libc::getuid() };
     assert_ne!(uid, 0, "the version 1 server never runs as host root");
 
+    // SCOUT(fastenv-every-release-confirms-cleanup) ADD: read a fault env var passed through the
+    // `extra` args of Fixture::daemon (e.g. FASTENV_WIRE_FAULT=fail-kill|keep-members) and call the new
+    // Host fault switch (the ADD marker in wire_server.rs) before host.probe(). Without it the probe
+    // tests further down cannot make a kill fail or members survive.
     let host = fixture::Host::new(&dir.join("host")).expect("the fixture host");
     let boot = host_boot_id().expect("boot id");
     let mut cfg = wire_server::Config::new(
@@ -639,6 +644,10 @@ fn the_server_advertises_only_what_it_implements() {
 
     // An unadvertised operation, on the wire, is refused before any effect.
     let mut raw = d.raw();
+    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this asserts the server's "does not
+    // implement pull" refusal through the real gate. Once pull leaves the gate table the gate refuses
+    // it as operation-not-granted first, so change the expected reason or send a verb the gate admits
+    // and the server refuses.
     let reason = raw.refusal(json!({
         "protocol": 1,
         "session": uuid(1),
@@ -1235,6 +1244,12 @@ fn a_caller_that_dies_before_its_reply_does_not_duplicate_the_launch() {
 
 // ---- stale requests and wrong PIDs ------------------------------------------
 
+// SCOUT(fastenv-every-release-confirms-cleanup) TEST: add
+// `stop_exit_and_remove_keep_the_charge_when_the_kill_fails` and
+// `stop_exit_and_remove_keep_the_charge_when_members_survive`: with the fixture probe set to fail
+// the kill, or to leave members, each of stop, natural exit and remove leaves the ledger charged,
+// the volumes attached and the incarnation unresolved. Defeat run: restore the dropped result at
+// one site and show its test fails.
 /// A stop that names an incarnation that has already exited is refused by name,
 /// and the replacement the service is now running is untouched.
 #[test]

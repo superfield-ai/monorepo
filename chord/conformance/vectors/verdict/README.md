@@ -21,6 +21,8 @@ and `gradeObservation` are shared across the two paths; the vector set differs.
 
 ## The four vectors
 
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: three reject vectors here, `script-key` (a surface node with a banned `script` key), `extra-property` (an undeclared property) and `bad-prop-type` (a nested object in `props`), each expecting `reject` with `["schema"]`; add their rows to the table below, their digests to runtime-v1.pin.json, and rename the heading. -->
+
 | Vector | Spec defect | Expected `verdict` | Expected `diagnosticKinds` |
 |--------|-------------|--------------------|----------------------------|
 | `accept` | none — minimal valid spec (`runtimeVersion "1"`, one entity, `surfaces.desktop`) | `accept` | `[]` |

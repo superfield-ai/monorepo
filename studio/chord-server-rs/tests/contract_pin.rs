@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use chord_server_rs::pin::{sha256_hex, verify_contract_pin, PinError, PIN_FILE};
 use serde_json::Value;
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add `script-key`, `extra-property` and `bad-prop-type`
+// to this list once those vectors are pinned.
 /// The four frozen verdict vectors, each a spec half and an expected half.
 const VERDICT_VECTORS: [&str; 4] = [
     "accept",
@@ -93,6 +95,9 @@ fn the_checkout_matches_the_runtime_v1_pin() {
     }
 }
 
+// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: when chord-runtime-js/schema.json and
+// capabilities.json stop being separate copies (one copy of the contract), this test checks the generated or linked
+// file instead, or is deleted with the copy.
 #[test]
 fn the_js_runtime_embeds_the_pinned_schema_and_registry() {
     let pin = verify_contract_pin(&chord_dir()).unwrap_or_else(|err| panic!("{err}"));

@@ -1,5 +1,7 @@
 # evals/
 
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: evals/ (503 lines of specs, runner crate deleted) has no consumer while scripts/ci-gates.sh still runs its Tier-2 gate self-test in the fast gate; the owner records keep (consumer and milestone) or delete in docs/engineering-strategy.md, and a delete removes that self-test from the fast gate. -->
+
 > **Removed, 2 November 2026.** The `sf-eval` runner crate that this page describes is deleted (`sf-remove-unused-crates`). Read what follows as the design record. The scenario data and the Tier-2 gate scripts stay.
 
 Evaluations of the Superfield **AI processes** — the autonomous gardening loop

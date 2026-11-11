@@ -47,6 +47,9 @@ pub enum BuildOutputCommands {
     },
 }
 
+// SCOUT(forgectl-build-output-release-path-safety) ADD: `fn build_root() -> Option<PathBuf>` returning $HOME/tmp/monorepo-ci-user
+// (the one build root AGENTS.md names), used by the register, release and release_feature callers below; when
+// HOME is unset they refuse (register) or skip with a message (release, release_feature), never fall back.
 /// The default ledger: `<worktrees root>/<repo>/build-outputs.jsonl`.
 pub(crate) fn default_ledger() -> Option<PathBuf> {
     let root = forge_core::build_cleanup::default_worktrees_root()?;
@@ -88,6 +91,8 @@ pub(crate) fn release_feature(db: &Database, feature: &str) {
     let Some(ledger) = default_ledger() else {
         return;
     };
+    // SCOUT(forgectl-build-output-release-path-safety) EDIT: pass the build root ($HOME/tmp/monorepo-ci-user) to
+    // release, matching the new register signature.
     match build_output::release(
         &ledger,
         Some(feature),
@@ -132,6 +137,8 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                 eprintln!("feature {feature} is not in the plan");
                 return CommandOutcome::refused();
             }
+            // SCOUT(forgectl-build-output-release-path-safety) EDIT: pass the build root ($HOME/tmp/monorepo-ci-user) to
+            // register so it can refuse a dir that does not canonicalise under it.
             match build_output::register(
                 &ledger,
                 OwnerRecord {
@@ -171,6 +178,8 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                     check.extend(rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()));
                 }
             }
+            // SCOUT(forgectl-build-output-release-path-safety) EDIT: pass the build root ($HOME/tmp/monorepo-ci-user) to
+            // release, matching the new register signature.
             match build_output::release(
                 &ledger,
                 feature.as_deref(),

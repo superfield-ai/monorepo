@@ -476,6 +476,9 @@ pub struct Routes {
     streamed: Arc<StreamedHandler>,
     reply_ops: Arc<StreamedOps>,
     reply: Arc<ReplyStreamedHandler>,
+    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: proposed `admit: Arc<dyn Fn(&Peer) -> bool + Send +
+    // Sync>` set by `pub fn admit<F>(self, f: F) -> Routes`, the allowed-fingerprint check run on each accepted
+    // connection before any call body is read, and a per-operation body cap with a small default.
 }
 
 impl Routes {
@@ -483,6 +486,9 @@ impl Routes {
     where
         H: Fn(Peer, RequestHead, Vec<u8>) -> (u16, Vec<u8>) + Send + Sync + 'static,
     {
+        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: initialize the new `admit` field (permissive
+        // default, e.g. `admit: Arc::new(|_: &Peer| true)`) and the per-operation body cap default here;
+        // bind/bind_streaming build Routes through this.
         Routes {
             buffered: Arc::new(handler),
             streamed_ops: Arc::new(|_: &str| false),
@@ -574,6 +580,9 @@ impl BlockingServer {
         trust: &Trust,
         routes: Routes,
     ) -> Result<BlockingServer> {
+        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this destructure names every field with no `..`,
+        // so it must also take the new `admit` field (and the per-operation body cap). Clone `admit` into the accept
+        // loop below, and pass the per-operation cap to the buffered and streamed call sites that read bodies.
         let Routes {
             buffered: handler,
             streamed_ops: streamed,
@@ -600,8 +609,14 @@ impl BlockingServer {
                 loop {
                     tokio::select! {
                         _ = &mut shutdown_rx => break,
+                        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this loop inherits the inline
+                        // handshake await from `Server::accept`; it must take connections whose handshakes ran
+                        // concurrently under the deadline.
                         accepted = server.accept() => {
                             let Some(conn) = accepted else { break };
+                            // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: run the `admit` check on
+                            // `conn.peer()` here and close a connection whose fingerprint is not in the allowed set,
+                            // before it is listed or any call body is buffered.
                             {
                                 let mut list = conns_for_loop.lock().unwrap_or_else(|p| p.into_inner());
                                 list.retain(|c| !c.is_closed());
@@ -624,6 +639,8 @@ impl BlockingServer {
                                     }
                                     let handler = Arc::clone(&handler);
                                     tokio::spawn(async move {
+                                        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: read with the
+                                        // operation's own body cap, not 16 MiB for every op on every stream.
                                         let Ok(body) = call.read_body(DEFAULT_MAX_BODY).await else {
                                             return;
                                         };
@@ -727,6 +744,8 @@ async fn serve_streamed(call: crate::Call, handler: Arc<StreamedHandler>) {
 /// Read one reply-streamed call's small request, then run its handler on a blocking thread. A response the handler
 /// did not end is reset when its [`ReplyStream`] drops.
 async fn serve_reply_streamed(mut call: crate::Call, handler: Arc<ReplyStreamedHandler>) {
+    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: the same pre-authorization buffer as the buffered
+    // path; use the operation's body cap here too.
     let Ok(body) = call.read_body(DEFAULT_MAX_BODY).await else {
         return;
     };

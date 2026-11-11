@@ -63,6 +63,8 @@ const CAPABILITIES = {
     const headingId = (payload && (payload.id ?? payload.headingId)) ?? null;
     ctx.store.sendNav(doc ? doc.id : null, headingId);
   },
+  // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) REMOVE: decision pending: this handler calls
+  // store.sendPromote, which no server implements; delete it with the capability or route it to the new wire op.
   'surface.promote': (payload, ctx) => {
     const id = payload && (payload.id ?? payload.variantId);
     ctx.store.sendPromote(id);
@@ -404,6 +406,9 @@ export async function boot() {
   const role = params.get('role') || 'editor';
   const wsUrl = params.get('ws') || null;
   const seedRef = params.get('seed') || null;
+  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the agent reaches this boot() through harness.openActor and
+  // index.html; read the token from location.hash (not location.search), also read the vouch secret from the
+  // fragment, and pass `vouch` into the Store built below, or the store.js and harness changes cannot deliver it.
   const token = params.get('token') || null;
 
   let schema = null;

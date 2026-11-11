@@ -50,6 +50,8 @@ declared but have no call sites anywhere in the crate — treat `PreCommit`,
 server-side event described in `hooks.md` does not exist as a `HookEvent`
 variant in the Rust crate at all.
 
+<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, the pre-merge hooks that `land` runs come from the target tip's `.sharp/hooks/pre-merge/`, not from the candidate tree; update this paragraph and "Discovery" below. -->
+
 So in practice, "a hook" today means **a pre-merge hook**: an executable file
 under `.sharp/hooks/pre-merge/` that runs against the candidate merged tree and
 can veto it.

@@ -40,6 +40,8 @@ A park does not use up the task's failure budget (`scheduler.md`, "Parked tasks"
 
 ## Model calls
 
+<!-- SCOUT(melt-protocol-dead-surface-removal) DOC: drop `StepRequest::Batch` from the next sentence and the "A `Batch` is a one-item batch" list item below if the variant is removed. -->
+
 The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call`, `StepRequest::Batch` or `StepRequest::Items` with the `InferenceRequest`. A flow file carries no model detail.
 
 * A call answers `Finished`, `Refused`, or `Failed` in the task. A completion with `StopReason::Refused` is `Refused`: a conclusion, never retried. Spend is the usage tokens and the settled cost, and the driver's budget check reads it.

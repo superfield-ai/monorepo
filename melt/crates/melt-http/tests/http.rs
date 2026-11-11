@@ -173,6 +173,8 @@ async fn routes_params_404_and_405() {
     srv.stop().await;
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` will take an `Authenticator`. This test and
+// `deep_check_answers_200_when_the_check_passes_and_503_when_it_fails` build it from a bare `Verifier` and must change.
 #[tokio::test]
 async fn health_endpoints_bypass_auth_and_report_readiness() {
     let key = generate_signing_key().unwrap();
@@ -202,6 +204,7 @@ async fn deep_check_answers_200_when_the_check_passes_and_503_when_it_fails() {
     let flag = db_up.clone();
     let srv = start(
         Server::new(app())
+            // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: build bearer_auth from an Authenticator here
             .layer(bearer_auth(verifier, None))
             .ready_when(|| true)
             .deep_check(move || {
@@ -236,6 +239,8 @@ fn now() -> u64 {
         .as_secs()
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: build `bearer_auth` from an `Authenticator` here, and add a
+// revoked-token case that gets the same 401 (proposed `bearer_auth_refuses_a_revoked_token_the_same_way`).
 #[tokio::test]
 async fn bearer_auth_accepts_valid_and_refuses_everything_else_the_same_way() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
@@ -473,6 +478,8 @@ async fn bounded_body_reader_answers_413_over_the_cap() {
     srv.stop().await;
 }
 
+// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test grants a role from `Cookie: roles=...`. Replace it
+// with `a_forged_cookie_roles_cookie_gains_no_role`: a forged roles cookie never opens a permission-tagged route.
 #[tokio::test]
 async fn wrong_role_gets_403_and_the_handler_never_runs() {
     let calls = Arc::new(AtomicUsize::new(0));

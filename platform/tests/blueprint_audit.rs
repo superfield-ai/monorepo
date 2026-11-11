@@ -122,6 +122,8 @@ fn create_db(pg: &TestPg, db: &str, data_dir: &Path, env: &[(&str, String)]) {
     );
 }
 
+// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: tests other than the one that calls
+// `load_prices` file audits with no price catalog; load one (and fund the tenant) once unpriced admission refuses.
 fn start(pg: &TestPg, db: &str, env: &[(&str, String)]) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
@@ -400,6 +402,8 @@ fn tenant_with_rules(api: &Api, a: &Agent, scratch: &Dir) -> PathBuf {
     assert_eq!(attach.status, 200, "{}", attach.text());
     let en = a.post(
         api,
+        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
+        // `/v1/projects/{pid}/services/audit/enable`.
         &format!("/v1/projects/{pid}/enable"),
         &json!({ "service": "audit" }),
     );
@@ -611,6 +615,8 @@ fn file_audit(api: &Api, a: &Agent, key: &str, commit: &str) -> Reply {
     )
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher through the customer
+// `POST /v1/requests/:id/dispatch`; if that route is deleted, wait on the dispatcher's sweep instead.
 /// Step the request's dispatch through the public API until it ends. Answers the request record.
 fn dispatch_to_end(api: &Api, a: &Agent, id: &str) -> Value {
     for _ in 0..20 {
@@ -644,6 +650,8 @@ fn report_of(api: &Api, a: &Agent, id: &str) -> (Value, Value) {
 
 // ---- The tests ----
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test asserts the caller's `/publish` and `/artifacts`
+// are refused for an audit (and steps `/dispatch`); with the routes deleted those answers become 404, update them.
 /// Criteria 1 and 2. Each pilot scenario is pushed, audited at that commit, and then the branch moves on. The audit
 /// still reads its own retained snapshot, returns exactly its labels from the pinned release, and reports every
 /// catalog rule as not evaluated. A retry is the same request. A crash after the evaluation finds the same report.
@@ -930,6 +938,8 @@ fn item_ids(list: &Value) -> Vec<String> {
         .collect()
 }
 
+// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test posts `/v1/requests/:id/usage` and
+// `/v1/requests/:id/dispatch` as members; update for the deleted caller routes (usage only from the dispatcher).
 /// Criterion 3. A foreign tenant can neither file against nor read another tenant's audit. An unpaid audit is
 /// refused with 402 before any snapshot work; a paid one bills once under its pinned usage identity, through
 /// retries, extra dispatch steps, and the caller's own usage post. The result is durable and carries EULA

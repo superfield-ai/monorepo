@@ -916,6 +916,13 @@ fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
     std::fs::remove_dir_all(&caller_repo).ok();
 }
 
+// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: add
+// `fn a_v2_gate_from_a_session_bound_to_project_a_is_refused_for_project_b()`: GateEngine::perform_gate with a
+// session bound to project A and a MergeFeature/AdoptMerged action whose args name project B is refused, and the
+// gate-audit.jsonl line names the session's uid and session id (not uid 0). The test below must pass a session too,
+// and its policy `entry(0, ..)` must become the session's uid.
+// Defeat run: rebuild the v1 request without the session (fixed project "ctl", uid 0) and show this test
+// lets project B through, so this test fails; record that failure in the handoff.
 /// `product-release-tags-sender`: the v2 `GateAction::ReleaseTag` becomes
 /// the `release-tag` `GateRequest`. Proven by what flowd then says: the
 /// policy matches on the command, and the refusal names the group's gate.

@@ -22,6 +22,8 @@ Exit codes: 0 when the release runs or nothing needed to change, 1 when the rele
 
 One YAML file. Unknown fields are refused at every level.
 
+<!-- SCOUT(melt-protocol-dead-surface-removal) DOC: document the new top-level `version` field here and in the example below (the one supported value, whether it may be absent, and that an unknown version is refused). -->
+
 ```yaml
 release: platform-1 # a label for people and for deployments.jsonl
 runtime:
@@ -528,6 +530,7 @@ Feature `melt-deploy-scaled-worker-credentials`. Code: `crates/melt-cli/src/repl
 
 The socket runs inside the scheduler process. A replica whose worker restarts after the scheduler restarted finds no socket and fails, and the scheduler replaces it. The API server keeps enrollments in memory, so a restarted API server holds none until the replicas are replaced (unchanged by this feature).
 
+<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: the revoked and enrollment-skipped rows below say `401 unauthenticated_peer`; update them if the QUIC connection is refused at the transport admit check instead. -->
 | Request | Outcome | Evidence |
 | --- | --- | --- |
 | Enrolled after `prepare`, before `activate`; revoked once stopped | Built, advisory against the launcher's provider double | `a_replica_is_enrolled_after_prepare_and_before_activate_and_revoked_once_stopped` (`melt-runtime/tests/scheduler_launcher.rs`) |
