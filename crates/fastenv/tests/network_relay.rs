@@ -1657,13 +1657,226 @@ fn a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused(
     let _ = dir;
 }
 
-// SCOUT(fastenv-egress-slots-survive-and-revoke) TEST: add three relay tests here:
-// `a_first_outbound_connection_at_31_seconds_after_prepare_succeeds` (defeat run: restore the
-// 30 second return and it fails), `a_destination_reset_ends_the_pump_thread` (the destination
-// answers with a TCP reset while the job keeps its end open; the relay thread count returns to its
-// earlier value), and `a_revoke_during_connect_lets_no_byte_flow` (revoke while the declared
-// destination delays its accept; no byte reaches either side afterwards). None exists today: every
-// connection in this file opens at once.
+/// An egress slot waits for the job's open for the job's whole life, not for a
+/// fixed time after setup: a job that calls out for the first time 31 seconds
+/// after it was prepared is served (FENV-N-3). Defeat run: give the open wait
+/// back its 30 second bound and the slot threads have returned before the open.
+#[test]
+fn a_first_outbound_connection_at_31_seconds_after_prepare_succeeds() {
+    let tmp = tmpdir("late-open");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let decl = egress_decl("app-db", Class::Database, free_port(), db.port);
+    let d = Direct::new(
+        "late-open",
+        vec![decl],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        120_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    assert_eq!(d.pairs.relay.running_threads(), 2, "one thread per slot");
+
+    std::thread::sleep(Duration::from_secs(31));
+    assert_eq!(
+        d.pairs.relay.agent_gone(),
+        0,
+        "a slot gave up waiting for the job's open"
+    );
+    assert_eq!(
+        d.pairs.relay.running_threads(),
+        2,
+        "a slot thread returned before the job opened"
+    );
+
+    let fd = d.job_fd("app-db", 0);
+    let reply = relay::job::open(fd, &Open::of(&id, 0)).expect("open");
+    assert!(reply.ok, "{reply:?}");
+    relay::job::send(fd, b"INSERT at 31 seconds\n").expect("send");
+    assert!(db.wait_for("INSERT at 31 seconds", Duration::from_secs(10)));
+    let _ = dir;
+}
+
+/// A destination that answers with a TCP reset ends the pair: the job's end
+/// reads EOF and the pump's thread returns, even while the job keeps its end
+/// open (FENV-N-4).
+#[test]
+fn a_destination_reset_ends_the_pump_thread() {
+    // The destination reads one line, then closes with a zero linger, which
+    // the kernel sends as a reset.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let (got_tx, got_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .expect("read a line");
+        let off = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a setsockopt on a socket this thread owns, from a valid struct.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&off as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        drop(stream);
+        let _ = got_tx.send(line);
+    });
+    let decl = egress_decl("app-db", Class::Database, free_port(), port);
+    let d = Direct::new(
+        "reset",
+        vec![decl],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        120_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    let before = d.pairs.relay.running_threads();
+    assert_eq!(before, 2, "one thread per slot");
+
+    let fd = d.job_fd("app-db", 0);
+    assert!(relay::job::open(fd, &Open::of(&id, 0)).expect("open").ok);
+    relay::job::send(fd, b"hello\n").expect("send");
+    assert_eq!(
+        got_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the destination read"),
+        "hello\n"
+    );
+
+    // The job keeps its end open and never writes again. The pair must still
+    // end: the job reads EOF, and the slot's thread returns.
+    assert!(
+        read_to_eof(fd, Duration::from_secs(5)),
+        "the job's end never saw the destination's reset"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while d.pairs.relay.running_threads() > before - 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        d.pairs.relay.running_threads(),
+        before - 1,
+        "the pump thread did not end after the destination reset"
+    );
+    assert_eq!(d.pairs.relay.live_pairs(), 0);
+    assert_eq!(d.pairs.relay.stats().live, 0);
+}
+
+/// A resolver that holds every lookup until it is let go, so a test can act
+/// while a slot is past admission and not yet live.
+struct GatedResolver {
+    to: SocketAddr,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    open: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl Resolve for GatedResolver {
+    fn resolve(&self, _name: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.wake.wait(open).unwrap();
+        }
+        Ok(vec![self.to])
+    }
+}
+
+/// A revoke that lands while a slot is mid-connect (admitted, not yet live)
+/// still reaches it: the pair never goes live and no byte crosses it
+/// (FENV-N-5).
+#[test]
+fn a_revoke_during_connect_lets_no_byte_flow() {
+    let tmp = tmpdir("revoke-connect");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let resolver = Arc::new(GatedResolver {
+        to: localhost(db.port),
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        open: std::sync::Mutex::new(false),
+        wake: std::sync::Condvar::new(),
+    });
+    let decl = Declared {
+        name: "app-db".to_owned(),
+        class: Class::Database,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(free_port()),
+        to: Target::Dns {
+            name: "app-db.internal".to_owned(),
+            allowed: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: db.port,
+        },
+        slots: 2,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    };
+    let d = Direct::new(
+        "revoke-connect",
+        vec![decl],
+        &["app-db"],
+        false,
+        Arc::clone(&resolver) as Arc<dyn Resolve>,
+        120_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    let fd = d.job_fd("app-db", 0);
+
+    // The job opens; the slot is admitted and held at its destination lookup.
+    let opener = std::thread::spawn(move || relay::job::open(fd, &Open::of(&id, 0)));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the slot reached its connect");
+    assert_eq!(d.pairs.relay.live_pairs(), 0, "not live yet");
+
+    // The operator revokes mid-connect, then the connect completes.
+    d.pairs.relay.revoke();
+    *resolver.open.lock().unwrap() = true;
+    resolver.wake.notify_all();
+
+    let reply = opener.join().expect("the opener");
+    assert!(
+        !matches!(&reply, Ok(r) if r.ok),
+        "a pair revoked mid-connect was opened: {reply:?}"
+    );
+    let _ = relay::job::send(fd, b"INSERT after-revocation\n");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !db.lines().iter().any(|l| l.contains("after-revocation")),
+        "a pair revoked mid-connect carried bytes: {:?}",
+        db.lines()
+    );
+    assert_eq!(
+        d.pairs.relay.live_pairs(),
+        0,
+        "no pair is live after revoke"
+    );
+    assert_eq!(d.pairs.relay.stats().live, 0);
+    let _ = dir;
+}
+
 /// Revocation closes a pair that is already carrying bytes, and refuses every
 /// open after it. Expiry does the same without anyone acting.
 #[test]

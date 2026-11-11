@@ -3094,8 +3094,6 @@ run was refused 48 times, then `slots-exhausted`, and read `unhealthy`. Melt's g
 `a_probe_that_finds_nothing_accepting_spends_no_pair` (100 probes on 4 pairs,
 then ready) and its defeat run on any host.
 
-<!-- SCOUT(fastenv-egress-slots-survive-and-revoke) DOC: add to the paragraph below that a revoke also covers a slot that is mid-connect (the flag is read again once the pair goes live), that an egress slot waits for the job's open for the job's whole life (no 30 second bound), and that the pump ends when either side hangs up or resets. Record the 31 second reproduction result here. -->
-
 **Expiry and revocation close pairs, not only the next open.** Every open
 checks the grant's expiry and its revocation first. `Relay::revoke` shuts down
 every daemon-side end of a pair that is carrying bytes, so revocation reaches
@@ -3108,6 +3106,28 @@ carries `PDEATHSIG`, so a daemon that dies takes the job's whole network with
 it. A daemon-side end is held as an `OwnedFd` for the relay's whole life and is
 never handed to anything that could close it, so a freed descriptor number can
 never come to mean another socket that a later `shutdown` would reach.
+
+**A slot waits for the job's whole life, and a revoke reaches a pair that is
+still connecting.** An egress slot's thread waits for the job's open with no
+deadline of its own: it ticks every `FRAME_TIMEOUT` (30 seconds) and only
+`close` ends the wait, so a job may call out for the first time at any point
+before its grant expires. Before `fastenv-egress-slots-survive-and-revoke` the
+wait was one 30 second read after `prepare`. A job that opened its first
+connection 31 seconds after setup then found both slot threads returned
+(`agent_gone` read 2) and was never served. A pair is marked live before the
+revocation flag is read again, so a revoke that lands while a slot is past
+admission and not yet live (resolving or connecting) is seen by that slot,
+which answers `relay-revoked` and carries nothing. A revoke that lands after
+the mark finds the pair live and shuts it. The ingress path does the same once
+the agent has answered. The pump ends the pair both ways on a read or write
+error, such as a destination's TCP reset, and on a hang-up with nothing left to
+read, and a side it is not waiting on leaves the poll set. A reset therefore
+reaches the job's end as EOF and the pump's thread returns while the job still
+holds its end. The relay tests
+`a_first_outbound_connection_at_31_seconds_after_prepare_succeeds` (its defeat
+run restores the 30 second return and fails),
+`a_destination_reset_ends_the_pump_thread` and
+`a_revoke_during_connect_lets_no_byte_flow` cover the three.
 
 **The relay is charged.** Before any pair exists, `Setup::open` reserves
 `Kind::Relay` from the admission ledger up the grant chain: one `connections`
@@ -3901,9 +3921,7 @@ What it does:
 - **The fence is durable and in the scope tree.** `ScopeTree::fence_policy` writes the fence to the tree's journal before it returns. A fenced scope admits no `reserve`, and a prepared child under it is refused at `activate` and cancelled, so a held child is never released while a transaction is open. `NestRuntime::launch_child` refuses with `policy-fenced`. Each plane fences its own mediated operations: the socket-grant authority refuses any issue, delegation or request for a fenced job (`policy-fenced`), a relay refuses opens (`relay-policy-fenced`), the activation authority refuses to verify or consume a receipt (`PolicyFenced`), and the reservation store refuses acquire, renew and every reservation mutation for a fenced deployment.
 - **Descendants are narrowed in place where that is possible, deepest first.** Cgroup ceilings are lowered and the scope's spawner replaces its pinned policy with `Order::Narrow` (launcher feature `nest-narrow`; `ParentAuthority::narrow`). Approvals made against the old version are then stale at the spawner (`stale-policy`), and a wider request is refused at the spawner on the narrower pinned ceilings, so layer 2 is narrowed too, not only the host's layer 1.
 - **What cannot be narrowed in place is ended.** A scope that holds a grant whose access the new boundary removes or lowers, a delegable bind its parent grant no longer allows, or a depth past the new maximum, is ended with its subtree and observed empty by the kernel's recursive view. A narrowing the runtime cannot do is escalated to the same ending and never skipped: a cgroup driver that cannot lower a ceiling, or a spawner whose launcher does not list `nest-narrow`. Usage already above a new ceiling is not a narrowing: that scope is ended and observed.
-- **Mediated authority that cannot be narrowed in place is revoked for the scopes whose policy changed.** A signed token, a relay grant, a prepared credential record and a controller lease are withdrawn for the narrowed, the ended and the tightened scope, and the owner issues new ones under the new version. Each plane then reads the authority back. The four planes are named `child-tokens`, `relays`, `credentials` and `controller-expiry`. A request that requires a plane which is not wired is refused as unsupported (`PlaneUnsupported`), and a transaction that recorded a plane stays pending if a restart no longer wires it.
-
-<!-- SCOUT(fastenv-egress-slots-survive-and-revoke) DOC: this bullet must say the relays plane reports clean only when the relay is revoked and no pair is live (live_pairs is zero), not on the revoked flag alone. -->
+- **Mediated authority that cannot be narrowed in place is revoked for the scopes whose policy changed.** A signed token, a relay grant, a prepared credential record and a controller lease are withdrawn for the narrowed, the ended and the tightened scope, and the owner issues new ones under the new version. Each plane then reads the authority back. The four planes are named `child-tokens`, `relays`, `credentials` and `controller-expiry`. The `relays` plane reports a relay clean only when it is revoked and no pair is live (`Relay::live_pairs` is zero), never on the revoked flag alone. A request that requires a plane which is not wired is refused as unsupported (`PlaneUnsupported`), and a transaction that recorded a plane stays pending if a restart no longer wires it.
 
 - **Verification reads the enforcing parts, not the enforcing call.** The spawner's pinned version comes from a ping, the ceilings and usage come from the cgroup files, a scope that was ended must be `Closed` in the tree and recursively empty in the kernel's view, and each plane reports the authority it still sees. Anything not observed is pending with the residual named, the fence up and the previous policy in force. A retry (`Tightener::retry`) runs the same transaction again.
 - **A restart keeps the fence and says what is left.** `Tightener::recover` re-fences every unresolved transaction first, then ends every open scope (the runtime adopts nothing), then commits only what it observes. A scope that cannot be observed ended leaves the transaction pending with that scope in the residual list. The commit and the release of the fence are separate durable records, so a crash between them leaves a committed policy with the fence still up until recovery releases it.

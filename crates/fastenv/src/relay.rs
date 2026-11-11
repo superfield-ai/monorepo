@@ -114,10 +114,10 @@ pub const MAX_FRAME_BYTES: usize = 4 << 10;
 /// How long a connect to a declared destination may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-// SCOUT(fastenv-egress-slots-survive-and-revoke) DOC: an egress slot's wait for the job's open frame
-// must not use this 30 second bound (FENV-N-3); reword to "how long either half waits for a reply
-// frame, or for the frames after an open", and give the open wait its own rule.
-/// How long either half waits for the other's open or reply frame.
+/// How long either half waits for a reply frame, and how long a frame may take
+/// to arrive once its first byte is readable. An egress slot's wait for the
+/// job's open is not bounded by it: the slot waits for the job's whole life,
+/// in ticks of this length, and only `close` ends that wait.
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The field a relay refusal names.
@@ -1290,6 +1290,16 @@ fn pump_with(
         if fds[0].events == 0 && fds[1].events == 0 {
             break;
         }
+        // A side this turn asks nothing of leaves the poll set. Left in, its
+        // hang-up is reported on every call and the loop never sleeps.
+        for p in &mut fds {
+            if p.events == 0 {
+                p.fd = -1;
+            }
+        }
+        // A read or write error on either side, or a hang-up with nothing
+        // left to read, ends the pair both ways: no byte can cross it again.
+        let mut broken = false;
         // SAFETY: two valid pollfds.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms) };
         if n < 0 {
@@ -1316,10 +1326,7 @@ fn pump_with(
                     taken = taken.saturating_add(got as u64);
                     last_moved = Instant::now();
                 }
-                // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: a job-side read error only
-                // clears `a_open` and leaves the destination side open (FENV-N-4). Also
-                // `shutdown(b, SHUT_WR)` here, as the `Ok(0)` arm above does.
-                Err(_) => a_open = false,
+                Err(_) => broken = true,
             }
         }
         // What the first read took comes off the second's room.
@@ -1329,7 +1336,7 @@ fn pump_with(
             }
             None => cap,
         };
-        if fds[1].revents & libc::POLLIN != 0 && want > 0 {
+        if fds[1].revents & libc::POLLIN != 0 && want > 0 && !broken {
             match read_some(b, &mut ba[..want]) {
                 Ok(0) => {
                     b_open = false;
@@ -1342,14 +1349,13 @@ fn pump_with(
                     taken = taken.saturating_add(got as u64);
                     last_moved = Instant::now();
                 }
-                // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: a destination read error (e.g.
-                // a TCP reset) only clears `b_open` and leaves the job side open, so the loop spins
-                // (FENV-N-4). Also `shutdown(a, SHUT_WR)` here, as the `Ok(0)` arm does (same for the
-                // `a` side's `Err` arm above).
-                Err(_) => b_open = false,
+                Err(_) => broken = true,
             }
         }
-        if ab_at < ab_len && fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+        if !broken
+            && ab_at < ab_len
+            && fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
+        {
             match write_some(b, &ab[ab_at..ab_len]) {
                 Ok(n) => {
                     ab_at += n;
@@ -1358,13 +1364,13 @@ fn pump_with(
                         last_moved = Instant::now();
                     }
                 }
-                Err(_) => {
-                    b_open = false;
-                    ab_at = ab_len;
-                }
+                Err(_) => broken = true,
             }
         }
-        if ba_at < ba_len && fds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+        if !broken
+            && ba_at < ba_len
+            && fds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
+        {
             match write_some(a, &ba[ba_at..ba_len]) {
                 Ok(n) => {
                     ba_at += n;
@@ -1373,21 +1379,30 @@ fn pump_with(
                         last_moved = Instant::now();
                     }
                 }
-                Err(_) => {
-                    a_open = false;
-                    ba_at = ba_len;
-                }
+                Err(_) => broken = true,
             }
         }
-        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: no branch handles POLLHUP alone, and a
-        // closed side stays in the poll set with no events, so poll returns at once every turn.
-        // Treat POLLHUP like POLLERR here, and set a closed side's pollfd `fd` to -1 when the set is
-        // built above, so the pump exits on hang-up.
-        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0) && ba_at >= ba_len {
-            a_open = false;
+        // A side asked for reading that reports an error or hang-up and has
+        // nothing readable behind it is gone: nothing more can be read from it
+        // or delivered to it. A side asked only for writing meets its end in
+        // the write above, and a readable side in its read.
+        let gone = |p: &libc::pollfd| {
+            p.revents & libc::POLLNVAL != 0
+                || (p.events & libc::POLLIN != 0
+                    && p.revents & (libc::POLLERR | libc::POLLHUP) != 0
+                    && p.revents & libc::POLLIN == 0)
+        };
+        if gone(&fds[0]) || gone(&fds[1]) {
+            broken = true;
         }
-        if (fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0) && ab_at >= ab_len {
-            b_open = false;
+        if broken {
+            // SAFETY: shutdowns of two valid descriptors. `a` is a slot this
+            // relay owns for its whole life; `b` is the caller's peer.
+            unsafe {
+                libc::shutdown(a, libc::SHUT_RDWR);
+                libc::shutdown(b, libc::SHUT_RDWR);
+            }
+            break;
         }
         if !a_open && !b_open {
             break;
@@ -2325,6 +2340,19 @@ impl Relay {
         }
     }
 
+    /// True when a revocation landed while a pair was past admission and not
+    /// yet live, so `revoke` did not shut it. Read only after the slot is
+    /// marked live.
+    fn revoked_mid_connect(&self) -> bool {
+        // The defeated relay authorizes once at setup, and revocation closes
+        // nothing.
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::NoExpiryCheck {
+            return false;
+        }
+        self.inner.revoked.load(Ordering::SeqCst)
+    }
+
     /// Mark one slot's pair as carrying bytes, or as done.
     fn mark_live(&self, e: usize, s: usize, live: bool) {
         self.inner.endpoints[e].slots[s]
@@ -2464,13 +2492,25 @@ impl Relay {
         let Some(raw) = self.take(e, s) else {
             return;
         };
-        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: the open wait times out 30 seconds
-        // after `prepare` and the slot is dead for the job's life (FENV-N-3). Wait for the open in
-        // FRAME_TIMEOUT ticks with no fixed deadline, ended only by `close` (and by EOF, which is still
-        // `agent_gone`); a tick timeout is not `agent_gone`. Revoke and expiry are answered, not exits:
-        // an unspent slot keeps waiting so its next open reads `relay-revoked` or `relay-expired` (the
-        // job's deadline is the expiry), as Relay::revoke and tests/network_relay.rs
-        // revocation_closes_a_pair_in_flight_and_refuses_the_next_open expect.
+        // The job may call out at any time in its life, so the wait for its
+        // open has no deadline of its own: it ticks until the open's first
+        // byte is readable, or the relay is closed. Revocation and expiry are
+        // not exits here: the open that follows is answered `relay-revoked` or
+        // `relay-expired`, the job's deadline being the grant's expiry.
+        loop {
+            match poll_in(raw, FRAME_TIMEOUT) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if self.inner.closed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
         let open: Open = match read_frame(raw, FRAME_TIMEOUT) {
             Ok(Some(o)) => o,
             // The agent closed without opening, or died: the job has no
@@ -2731,17 +2771,28 @@ impl Relay {
                 return;
             }
         };
+        // Live before the revocation is read again: a revoke that lands from
+        // here on sees the slot live and shuts it, and one that landed during
+        // the connect, when the slot was not yet live, is seen here.
+        self.mark_live(e, s, true);
+        if self.revoked_mid_connect() {
+            self.mark_live(e, s, false);
+            let r = refuse(
+                RELAY_REVOKED,
+                "the relay grant was revoked while this pair was connecting; it never opened",
+            );
+            self.note_refusal(&r);
+            let _ = write_frame(slot, &Reply::refused(r));
+            // SAFETY: a shutdown of a descriptor this relay owns for its whole
+            // life, so the number cannot mean another socket.
+            unsafe { libc::shutdown(slot, libc::SHUT_RDWR) };
+            return;
+        }
         if write_frame(slot, &Reply::ok()).is_err() {
+            self.mark_live(e, s, false);
             return;
         }
         self.note_open(&to.to_string());
-        self.mark_live(e, s, true);
-        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: a revoke during the connect above
-        // skipped this slot because it was not yet live (FENV-N-5). Re-read `self.inner.revoked`
-        // after `mark_live`; if set, shut the slot and the peer both ways, mark not live, call
-        // `self.note_closed(Carried::default())` (note_open above already counted the pair live),
-        // drop `stream` (or close `peer` if the check lands after into_raw_fd) and return without
-        // pumping.
         let peer = stream.into_raw_fd();
         let carried = pump(slot, peer, cap).unwrap_or_default();
         // SAFETY: a descriptor this function took ownership of.
@@ -2827,13 +2878,18 @@ impl Relay {
                 return;
             }
         }
+        // As in `connect_and_pump`: live first, then the revocation read
+        // again, so a revoke during the reply wait above still reaches it.
+        self.mark_live(e, at, true);
+        if self.revoked_mid_connect() {
+            self.mark_live(e, at, false);
+            // SAFETY: a shutdown of a descriptor this relay owns for its whole
+            // life. The accepted connection is dropped unserved.
+            unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+            return;
+        }
         let name = self.inner.endpoints[e].declared.name.clone();
         self.note_open(&format!("job:{name}"));
-        self.mark_live(e, at, true);
-        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: same FENV-N-5 hole as connect_and_pump:
-        // a Relay::revoke during the reply wait above skipped this slot because it was not yet live.
-        // Re-read `self.inner.revoked` here; if set, shutdown(raw, SHUT_RDWR), drop the accepted
-        // `stream`, mark_live(false), note_closed(Carried::default()) and return without pumping.
         let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
         let peer = stream.into_raw_fd();
         let carried = pump(raw, peer, cap).unwrap_or_default();
@@ -3106,6 +3162,18 @@ impl Relay {
             .flat_map(|e| e.slots.iter())
             .filter(|s| s.live.load(Ordering::SeqCst))
             .count() as u64
+    }
+
+    /// How many of this relay's server threads (one per egress slot, one per
+    /// ingress acceptor and one per accepted ingress pair) have not returned.
+    pub fn running_threads(&self) -> usize {
+        self.inner
+            .threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|h| !h.is_finished())
+            .count()
     }
 
     /// Close the relay and give back everything it was charged. Every pair
