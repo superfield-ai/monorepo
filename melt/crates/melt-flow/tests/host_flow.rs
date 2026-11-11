@@ -479,7 +479,11 @@ fn single_calls_finish_and_log_folds_to_state() {
     let handler = env.handler(client, TWO_PROMPTS);
     let task = env.claimed();
     let outcome = handler.handle(&task);
-    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let Outcome::Done(body) = &outcome else {
+        panic!("{outcome:?}")
+    };
+    let body: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(body["replies"].as_array().map(Vec::len), Some(2), "{body}");
     assert_eq!(env.posts("/v1/messages"), 2, "one call per step");
     let state = handler.last_state().expect("the run reached a conclusion");
     assert!(state.closed);

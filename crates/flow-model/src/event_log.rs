@@ -9,7 +9,7 @@
 //! `docs/technical/store-formats.md`). This module only encodes and decodes
 //! lines. Holding them in a file is a host's job.
 
-use crate::reduce::{reduce, Command, Event, ExecState};
+use crate::reduce::{reduce, Command, Event, ExecState, Verdict};
 use crate::types::Flow;
 use serde_json::{json, Value};
 
@@ -117,6 +117,38 @@ pub fn decode_line(line: &str) -> Result<LogRecord, LogError> {
         ));
     };
     Ok(LogRecord { seq, entry })
+}
+
+/// One answered command, as the log holds it: the whole reply, with no cap.
+///
+/// `ExecState::flow.executed[].response` is cut to `MAX_PERSISTED_STEP_RESPONSE_CHARS`. The reply in the
+/// `StepFinished` event is not, so a host that needs a step's whole reply reads it here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepReply {
+    pub step_id: String,
+    pub attempt: u32,
+    pub verdict: Verdict,
+    pub reply: String,
+}
+
+/// Every answered command of a log, in order, with its whole reply. A retried step appears once per attempt.
+pub fn step_replies(log: &[LogRecord]) -> Vec<StepReply> {
+    log.iter()
+        .filter_map(|record| match &record.entry {
+            Entry::Event(Event::StepFinished {
+                key,
+                verdict,
+                reply,
+                ..
+            }) => Some(StepReply {
+                step_id: key.step_id.clone(),
+                attempt: key.attempt,
+                verdict: *verdict,
+                reply: reply.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The state a log describes: its events, in order, through [`reduce`].

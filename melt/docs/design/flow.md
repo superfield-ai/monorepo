@@ -76,6 +76,10 @@ The provider names a batch only in its reply, and a batch has no key. The port p
 
 `flow.log.replay` answers the digest and every record in order. The worker refuses a replay whose digest is not its flow's, so a flow edited while the task is parked is never folded over another flow's log.
 
+## The task result
+
+A finished task's payload is `{"execution", "outcome", "replies"}`. `replies` holds every answered step in log order as `{step, attempt, verdict, response}`. Each response is whole, read from the log's `StepFinished` events. The persisted `ExecState` still cuts its own copy at `MAX_PERSISTED_STEP_RESPONSE_CHARS` (4000), so a product reads a long reply here and needs no `output:` in its flow. See `docs/decisions.md`, "a finished flow task returns every step reply whole".
+
 ## What stays with the product
 
 Flow versions, drafts, and approval of a version. The `FlowSource` returns only an approved flow. Idempotency for a single call. A durable spend ledger. Any shell, container step, or flowd client: a product worker links none.
