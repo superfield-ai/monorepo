@@ -18,7 +18,14 @@ Melt writes no HTTP and no TLS. It buys `hyper`, `hyper-util`, `rustls`, `tokio-
 - An app may register a deep check with `Server::deep_check`. `GET /healthz/deep` then answers 200 when the check resolves to true and 503 when it resolves to false. The check is async, so it can ping a dependency such as Postgres. It also answers before any middleware. Without a registered check, `/healthz/deep` falls through to the router.
 - On shutdown the loop stops accepting. Open connections get the drain timeout to finish. Then they are aborted.
 
-<!-- SCOUT(melt-http-one-path-normalization) DOC: add the one documented path rule here (proposed heading "## One path reading"): the server fixes a canonical path before any middleware, the router matches that same string, and a trailing slash, empty segment or dot segment gets 404 or a redirect. -->
+## One path reading
+
+Every reader of a request sees one path string: the health endpoints, every middleware, and the router. This closes MELT-N-1, where an auth layer matched `/v1/tokens` exactly while the router trimmed `/v1/tokens/` and `//v1/tokens` down to the same route.
+
+- A path is canonical when it is `/`, or `/` followed by segments joined by single `/`. No segment is empty, so there is no trailing slash and no `//`. No segment is `.` or `..`, raw or percent-encoded (`%2e`). `melt_http::is_canonical_path` is the one test.
+- The server answers 404 to any other path, with the JSON refusal body, before the health endpoints, any middleware, or the router read it. It never redirects, so no client follows a rewritten path with its credentials.
+- The router matches only a canonical path. It never trims a slash or drops a segment to find a route. A route pattern written as `items/:id/` is still stored as `/items/:id`.
+- `Request::path` is that canonical path, so an app's middleware can compare it exactly.
 
 ## Stalled clients
 
