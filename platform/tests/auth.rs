@@ -107,9 +107,27 @@ fn the_bootstrap_token_only_mints_and_a_minted_token_cannot_mint() {
         status(&request(p, "POST", "/v1/tokens", Some(&agent), "{}")),
         401
     );
-    // SCOUT(melt-http-one-path-normalization) TEST: add `POST /v1/tokens/`, `POST //v1/tokens` and a dot-segment
-    // spelling (e.g. `/v1/./tokens`), each with `Some(&agent)` and with `None`; every one answers 401 or 404 and mints
-    // nothing (no `"token"` in the body). Defeat: restore trim-before-match in melt-http's router alone and this mints.
+    // Another spelling of the path is no way around the bootstrap check (MELT-N-1). Each odd spelling, with an agent
+    // token or with none, answers 401 or 404 and mints nothing, even with a body that would mint.
+    let wants = r#"{"sub":"other-tenant","scopes":["repo:create","git:read","git:write","deploy:operate"]}"#;
+    for path in [
+        "/v1/tokens/",
+        "//v1/tokens",
+        "/v1//tokens",
+        "/v1/./tokens",
+        "/v1/x/../tokens",
+        "/./v1/tokens",
+    ] {
+        for bearer in [Some(agent.as_str()), None] {
+            let reply = request(p, "POST", path, bearer, wants);
+            let code = status(&reply);
+            assert!(code == 401 || code == 404, "{path} {bearer:?}: {reply}");
+            assert!(
+                !reply.contains("\"token\""),
+                "{path} minted a token: {reply}"
+            );
+        }
+    }
     // Health stays open.
     assert_eq!(status(&request(p, "GET", "/health", None, "")), 200);
     let _ = std::fs::remove_dir_all(&dir);
