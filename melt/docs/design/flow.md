@@ -49,12 +49,15 @@ The product gives the handler a `RequestBuilder`. For each prompt step it return
 
 ## Many items
 
-`StepRequest::Items(vec![(custom_id, request), ...])` is one batch of many items. The port checks every id (`[A-Za-z0-9_-]{1,64}`, unique, at least one item) and answers `Failed` before any provider request when one is bad. One submission takes one reservation and parks one step. A reissue with the logged handle adopts the batch and never submits a second one, and a running batch answers `Pending` with the same handle. When the batch ends the reply is one JSON object keyed by custom id, in custom id order whatever order the provider returned. Each entry has a `status` (`succeeded`, `refused`, `errored`, `canceled`, `expired`, `missing`, `malformed`) and, where it applies, `text` and `error_type`. A refused or errored item does not make the step `Refused` or `Failed`: the step is `Finished` and the flow reads each entry. Spend is the sum over every item. An adopted batch carries no request modes, so there is no decoded structured value. The choices are in `decisions.md` (2026-11-10, many-item batch). `tests/multi_batch.rs` covers it without the `api-server` feature, so CI's plain `cargo test -p melt-flow` runs it.
+`StepRequest::Items(vec![(custom_id, request), ...])` is one batch of many items. The port checks every id (`[A-Za-z0-9_-]{1,47}`, unique, at least one item) and answers `Failed` before any provider request when one is bad. One submission takes one reservation and parks one step. A reissue with the logged handle adopts the batch and never submits a second one, and a running batch answers `Pending` with the same handle. When the batch ends the reply is one JSON object keyed by custom id, in custom id order whatever order the provider returned. Each entry has a `status` (`succeeded`, `refused`, `errored`, `canceled`, `expired`, `missing`, `malformed`) and, where it applies, `text` and `error_type`. A refused or errored item does not make the step `Refused` or `Failed`: the step is `Finished` and the flow reads each entry. Spend is the sum over every item. An adopted batch carries no request modes, so there is no decoded structured value. The choices are in `decisions.md` (2026-11-10, many-item batch). `tests/multi_batch.rs` covers it without the `api-server` feature, so CI's plain `cargo test -p melt-flow` runs it.
+
+## A batch the log never recorded
+
+The provider names a batch only in its reply, and a batch has no key. The port puts a tag of the attempt key in every item's custom id (`{tag}_{id}`, so a host id is at most 47 characters) and records an intent (the send time) in an `IntentStore` before it submits. A reissue with no handle and an intent lists the batches created since the intent, answers `Pending` while one is running, adopts the ended batch whose custom ids carry the tag, and submits only when none does. The host supplies a store that survives a crash. The wait and the choices are in `decisions.md` (2026-11-11, found by its attempt key). `tests/multi_batch.rs` covers it with its defeat run.
 
 ## What the attempt key does not cover
 
 * A single call has no idempotency key at the provider. A crash between the reply and the log append pays for the call again (design open question 1, out of scope).
-* A crash between a batch submission and the `StepPending` append leaves a reissue with no handle, and the port submits again. The window is one append.
 * The spend ledger of `melt-inference` is in memory. A restart loses it, and adoption re-registers a batch's reservation.
 
 ## The log

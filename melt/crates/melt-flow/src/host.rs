@@ -28,7 +28,9 @@ use melt_worker::{current_trace, Handler, Outcome, Task};
 use serde_json::json;
 
 use crate::log_store::{AppOpLogStore, AppOps, LogRefusal};
-use crate::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder};
+use crate::prompt_port::{
+    HeldBatches, InferencePromptPort, IntentStore, MemoryIntents, RequestBuilder,
+};
 
 /// The approved flow a task runs. An `Err` ends the task as terminal.
 pub type FlowSource = dyn Fn(&Task) -> Result<Flow, String> + Send + Sync;
@@ -44,6 +46,7 @@ pub struct FlowHandler {
     wake_after: Duration,
     budget: Option<Budget>,
     held: HeldBatches,
+    intents: Arc<dyn IntentStore>,
     /// One runtime for every task: the client's pooled connections stay on the runtime that made them.
     runtime: tokio::runtime::Runtime,
     last_state: Mutex<Option<ExecState>>,
@@ -66,6 +69,7 @@ impl FlowHandler {
             wake_after: DEFAULT_WAKE_AFTER,
             budget: None,
             held: Mutex::new(HashMap::new()),
+            intents: Arc::new(MemoryIntents::default()),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
@@ -86,6 +90,13 @@ impl FlowHandler {
     /// The budget a new execution starts with.
     pub fn with_budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Where the port records an intent before it submits a batch. The default is in memory, which survives a new
+    /// task and not a crash. A product that must never pay twice across a crash supplies a durable store.
+    pub fn with_intents(mut self, intents: Arc<dyn IntentStore>) -> Self {
+        self.intents = intents;
         self
     }
 
@@ -125,7 +136,8 @@ impl FlowHandler {
             .and_then(|trace| parent_from_traceparent(&trace.traceparent()))
             .map(|parent| self.client.with_parent(parent));
         let client: &InferenceClient = traced.as_ref().unwrap_or(&self.client);
-        let mut port = InferencePromptPort::new(client, &*self.requests, &self.runtime, &self.held);
+        let mut port = InferencePromptPort::new(client, &*self.requests, &self.runtime, &self.held)
+            .with_intents(&*self.intents);
         if self.defeat_adopt {
             port = port.without_adopt_for_test();
         }

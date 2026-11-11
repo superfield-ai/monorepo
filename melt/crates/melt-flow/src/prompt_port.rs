@@ -10,29 +10,49 @@
 //!
 //! # Many items (`StepRequest::Items`)
 //!
-//! The port checks every custom id (`[A-Za-z0-9_-]{1,64}`, unique, at least one item) and fails the step before any
+//! The port checks every custom id (`[A-Za-z0-9_-]{1,47}`, unique, at least one item) and fails the step before any
 //! provider request when one is bad. One batch carries every item under one reservation and parks one step. When the
 //! batch ends the reply is one JSON object keyed by custom id, in custom id order whatever order the provider returned:
 //! `{"<id>": {"status": "succeeded"|"refused"|"errored"|"canceled"|"expired"|"missing"|"malformed", "text": ...,
 //! "error_type": ...}}`. `text` is present for a succeeded or refused item, `error_type` for an errored item. A
-//! refused or errored item does not make the step `Refused` or `Failed`: the step is `Finished` and the flow reads each
-//! entry (a refusal is a conclusion in that entry and is never retried). Spend is the sum over every item, refused and
-//! errored items included. An adopted batch carries no request modes, so `text` is the model's text and no structured
-//! value is decoded.
+//! refused or errored item does not make the step `Refused` or `Failed`: the step is `Finished` and the flow reads
+//! each entry (a refusal is a conclusion in that entry and is never retried). Spend is the sum over every item,
+//! refused and errored items included. An adopted batch carries no request modes, so `text` is the model's text and
+//! no structured value is decoded.
+//!
+//! # The attempt key on the wire
+//!
+//! Every item's provider custom id is `{tag}_{id}`. The tag is 16 hex characters of the SHA-256 of the attempt key,
+//! so a host id is at most 47 characters (64 less the tag and the underscore). The reply strips the prefix, so the
+//! host sees its own ids.
+//!
+//! # Finding a batch the log never recorded
+//!
+//! The provider assigns the batch id in its reply, and a batch has no key of its own. A crash between the reply and
+//! the `StepPending` append therefore leaves a reissue with no handle. With an [`IntentStore`] the port closes that
+//! window. Before it submits it records the send time under the attempt key. A reissue with no handle and a marker
+//! lists the provider's batches created since the marker (less a clock skew margin) and:
+//!
+//! * answers `Pending` while any of them is still running, because a running batch's custom ids cannot be read, and
+//!   the next wake looks again;
+//! * reads the results of each ended one and adopts the one whose custom ids carry the tag, submitting nothing;
+//! * submits (and records a new marker) only when every candidate ended and none carries the tag.
+//!
+//! A reissue with no marker means no submit ever began, so it submits. The wait also covers batches other work
+//! submitted in the same window. The host supplies the store: a store that is lost in a crash leaves the window open.
+//! Without a store the port submits as it did before.
 //!
 //! # What the attempt key does not cover
 //!
 //! * A single call has no idempotency key at the provider, so a crash between the reply and the log append pays for
 //!   the call again (design open question 1, out of scope for this port).
-//! * A crash between a batch's submission and the `StepPending` append leaves a reissue with no handle. The port
-//!   cannot find a batch by its key, so it submits again. The cost is bounded to that window, and for a many-item
-//!   batch it is the whole batch. `tests/multi_batch.rs` `items_crash_before_pending_append_submits_again` pins this
-//!   behaviour. Finding a batch by key is a separate feature.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_flow::{PortCall, PortReply, PromptPort};
+use forge_flow_model::reduce::AttemptKey;
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
 use melt_inference::{
@@ -40,6 +60,7 @@ use melt_inference::{
     InferenceRequest, ItemError,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 
 /// How one prompt step reaches the model.
@@ -69,11 +90,73 @@ pub type RequestBuilder = dyn Fn(&FlowStep, &str) -> Result<StepRequest, String>
 /// a batch that is still running does not take a new reservation on every look.
 pub type HeldBatches = Mutex<HashMap<String, BatchHandle>>;
 
+/// Where the port records, before it submits a batch, when it began to send it. The record must survive a crash of
+/// the host, as the event log does, or the window between a submit and its `StepPending` append stays open.
+pub trait IntentStore: Send + Sync {
+    /// Seconds since the Unix epoch recorded under `key`, if any.
+    fn recorded(&self, key: &str) -> Result<Option<u64>, String>;
+    /// Record `sent_at` under `key`, replacing an older time. Returns only once the record is durable.
+    fn record(&self, key: &str, sent_at: u64) -> Result<(), String>;
+}
+
+/// An in-memory [`IntentStore`]. It survives a new port and a new client in the same process, not a crash.
+#[derive(Default)]
+pub struct MemoryIntents(Mutex<HashMap<String, u64>>);
+
+impl IntentStore for MemoryIntents {
+    fn recorded(&self, key: &str) -> Result<Option<u64>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .copied())
+    }
+    fn record(&self, key: &str, sent_at: u64) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_string(), sent_at);
+        Ok(())
+    }
+}
+
+/// The handle of a step that is waiting on a batch it could not yet tell apart: `{"looking_for": "<key>"}`. It is not
+/// a [`BatchRecord`].
+fn is_looking(handle: &str) -> bool {
+    serde_json::from_str::<Value>(handle)
+        .map(|v| v.get("looking_for").is_some())
+        .unwrap_or(false)
+}
+
+/// Seconds the lookup reaches back before the marker, for a provider clock ahead of the host's.
+const SKEW_SECS: u64 = 300;
+
+/// The 16 hex characters of the attempt key on every wire custom id.
+pub fn attempt_tag(key: &AttemptKey) -> String {
+    let digest = Sha256::digest(attempt_key_text(key).as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn attempt_key_text(key: &AttemptKey) -> String {
+    format!("{}/{}/{}", key.exec_id, key.step_id, key.attempt)
+}
+
+/// Longest host item id: 64, less the 16 character tag and the underscore.
+pub const MAX_ITEM_ID: usize = 47;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 pub struct InferencePromptPort<'a> {
     client: &'a InferenceClient,
     build: &'a RequestBuilder,
     runtime: &'a Runtime,
     held: &'a HeldBatches,
+    intents: Option<&'a dyn IntentStore>,
     adopt: bool,
 }
 
@@ -89,8 +172,15 @@ impl<'a> InferencePromptPort<'a> {
             build,
             runtime,
             held,
+            intents: None,
             adopt: true,
         }
+    }
+
+    /// Record an intent before each submit, so a reissue with no handle finds the batch (module docs).
+    pub fn with_intents(mut self, intents: &'a dyn IntentStore) -> Self {
+        self.intents = Some(intents);
+        self
     }
 
     /// Defeat runs only: ignore the logged handle, as a port that cannot adopt would, so a reissue submits again.
@@ -112,14 +202,96 @@ impl<'a> InferencePromptPort<'a> {
         items: Vec<(String, InferenceRequest)>,
         shape: Shape,
     ) -> PortReply {
+        let tag = attempt_tag(call.key);
+        let wire: Vec<(String, InferenceRequest)> = items
+            .into_iter()
+            .map(|(id, r)| (format!("{tag}_{id}"), r))
+            .collect();
         let handle = if self.adopt { call.handle } else { None };
         match handle {
-            None => self.submit(items),
-            Some(logged) => self.resume(logged, shape),
+            None if self.adopt => self.first_or_lookup(call.key, &tag, wire, shape),
+            None => self.submit(call.key, wire),
+            Some(logged) => {
+                if is_looking(logged) {
+                    self.lookup(call.key, &tag, wire, shape)
+                } else {
+                    self.resume(logged, &tag, shape)
+                }
+            }
         }
     }
 
-    fn submit(&self, items: Vec<(String, InferenceRequest)>) -> PortReply {
+    /// No logged handle: submit when no submit ever began, otherwise look for the batch it began.
+    fn first_or_lookup(
+        &self,
+        key: &AttemptKey,
+        tag: &str,
+        wire: Vec<(String, InferenceRequest)>,
+        shape: Shape,
+    ) -> PortReply {
+        let marked = match self.intents.map(|i| i.recorded(&attempt_key_text(key))) {
+            None | Some(Ok(None)) => false,
+            Some(Ok(Some(_))) => true,
+            Some(Err(reason)) => return PortReply::Aborted { reason },
+        };
+        if marked {
+            self.lookup(key, tag, wire, shape)
+        } else {
+            self.submit(key, wire)
+        }
+    }
+
+    /// A submit began under this key and no handle was logged: find the batch, wait for it, or submit.
+    fn lookup(
+        &self,
+        key: &AttemptKey,
+        tag: &str,
+        wire: Vec<(String, InferenceRequest)>,
+        shape: Shape,
+    ) -> PortReply {
+        let text = attempt_key_text(key);
+        let since = match self.intents.map(|i| i.recorded(&text)) {
+            Some(Ok(Some(t))) => t.saturating_sub(SKEW_SECS),
+            Some(Err(reason)) => return PortReply::Aborted { reason },
+            _ => return self.submit(key, wire),
+        };
+        let listed = match self.runtime.block_on(self.client.list_batches_since(since)) {
+            Ok(l) => l,
+            Err(e) => return from_error(e),
+        };
+        if listed.iter().any(|b| !b.status.ended()) {
+            let handle = json!({ "looking_for": text }).to_string();
+            return PortReply::Pending { handle };
+        }
+        let prefix = format!("{tag}_");
+        for candidate in listed {
+            let id = &candidate.status.id;
+            let ids = match self.runtime.block_on(self.client.batch_item_ids(id)) {
+                Ok(ids) => ids,
+                Err(e) => return from_error(e),
+            };
+            if ids.is_empty() || !ids.iter().all(|i| i.starts_with(&prefix)) {
+                continue;
+            }
+            return match self.client.adopt_found_batch(id, wire) {
+                Ok(handle) => {
+                    let logged =
+                        serde_json::to_string(&handle.record()).expect("a record serializes");
+                    self.hold(handle);
+                    self.resume(&logged, tag, shape)
+                }
+                Err(e) => from_error(e),
+            };
+        }
+        self.submit(key, wire)
+    }
+
+    fn submit(&self, key: &AttemptKey, items: Vec<(String, InferenceRequest)>) -> PortReply {
+        if let Some(intents) = self.intents {
+            if let Err(reason) = intents.record(&attempt_key_text(key), now_secs()) {
+                return PortReply::Aborted { reason };
+            }
+        }
         match self.runtime.block_on(self.client.submit_batch(items)) {
             Ok(handle) => {
                 let logged = serde_json::to_string(&handle.record()).expect("a record serializes");
@@ -137,7 +309,7 @@ impl<'a> InferencePromptPort<'a> {
             .insert(handle.batch_id().to_string(), handle);
     }
 
-    fn resume(&self, logged: &str, shape: Shape) -> PortReply {
+    fn resume(&self, logged: &str, tag: &str, shape: Shape) -> PortReply {
         let record: BatchRecord = match serde_json::from_str(logged) {
             Ok(r) => r,
             Err(e) => {
@@ -173,7 +345,7 @@ impl<'a> InferencePromptPort<'a> {
                 Err(e) => from_error(e),
                 Ok(results) => match shape {
                     Shape::One => one_item_reply(results.items),
-                    Shape::Many => items_reply(results.items),
+                    Shape::Many => items_reply(results.items, tag),
                 },
             },
         }
@@ -196,23 +368,12 @@ impl PromptPort for InferencePromptPort<'_> {
     }
 }
 
-/// The provider's batch item id: `[A-Za-z0-9_-]{1,64}`, built from the step and the attempt.
-fn item_id(call: &PortCall<'_>) -> String {
-    let mut id: String = format!("{}-{}", call.key.step_id, call.key.attempt)
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    id.truncate(64);
-    id
+/// The one item of a one-item batch: the tag and a fixed word.
+fn item_id(_call: &PortCall<'_>) -> String {
+    "one".to_string()
 }
 
-/// A custom id is `[A-Za-z0-9_-]{1,64}`, unique, and a batch has at least one item. Checked before any request.
+/// A custom id is `[A-Za-z0-9_-]{1,47}`, unique, and a batch has at least one item. Checked before any request.
 fn check_ids(items: &[(String, InferenceRequest)]) -> Result<(), String> {
     if items.is_empty() {
         return Err("a batch step needs at least one item".to_string());
@@ -220,13 +381,13 @@ fn check_ids(items: &[(String, InferenceRequest)]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for (id, _) in items {
         let ok = !id.is_empty()
-            && id.len() <= 64
+            && id.len() <= MAX_ITEM_ID
             && id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !ok {
             return Err(format!(
-                "item id {id:?} is not 1 to 64 characters of [A-Za-z0-9_-]"
+                "item id {id:?} is not 1 to 47 characters of [A-Za-z0-9_-]"
             ));
         }
         if !seen.insert(id.as_str()) {
@@ -252,7 +413,8 @@ fn one_item_reply(items: Vec<BatchItemResult>) -> PortReply {
 }
 
 /// The ended many-item batch as one reply keyed by custom id. The step finishes whatever the items did.
-fn items_reply(items: Vec<BatchItemResult>) -> PortReply {
+fn items_reply(items: Vec<BatchItemResult>, tag: &str) -> PortReply {
+    let prefix = format!("{tag}_");
     let mut entries: BTreeMap<String, Value> = BTreeMap::new();
     let mut tokens = 0u64;
     let mut micros = 0u64;
@@ -275,7 +437,11 @@ fn items_reply(items: Vec<BatchItemResult>) -> PortReply {
             Err(ItemError::Missing) => json!({"status": "missing"}),
             Err(ItemError::Malformed) => json!({"status": "malformed"}),
         };
-        entries.insert(item.custom_id, entry);
+        let id = item
+            .custom_id
+            .strip_prefix(&prefix)
+            .unwrap_or(&item.custom_id);
+        entries.insert(id.to_string(), entry);
     }
     PortReply::Finished {
         reply: serde_json::to_string(&entries).expect("a JSON map serializes"),

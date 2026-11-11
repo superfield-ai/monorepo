@@ -53,7 +53,10 @@ pub use document::{
 pub use error::InferenceError;
 pub use grounding::{check_quotes, GroundingEntry, GroundingReport, JsonPointer, UngroundedReason};
 pub use pdf::{extract_text as extract_pdf_text, PdfError, PdfLimits};
-pub use provider::{Auth, BatchStatus, Capabilities, Decoded, ItemOutcome, Provider, WireRequest};
+pub use provider::{
+    parse_rfc3339_secs, Auth, BatchPage, BatchStatus, Capabilities, Decoded, ItemOutcome,
+    ListedBatch, Provider, WireRequest,
+};
 pub use reference::ReferenceProvider;
 pub use request::{InferenceRequest, RequestMode, RequestSpec};
 pub use span::{parent_from_traceparent, LogSink, SpanSink};
