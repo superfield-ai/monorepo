@@ -98,6 +98,9 @@ fn build_args(
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("FORGE_RUSTC_CACHE_DIR")
+        // The hand-run CI command names the host store read-only; a hit
+        // from it would hide what this test's own store does.
+        .env_remove("FORGE_RUSTC_CACHE_READ_ONLY_DIR")
         // The CI command exports a per-run event file and a wrapper for its own
         // cargo calls; a test measures its own builds, never the outer run's.
         .env_remove("FORGE_RUSTC_CACHE_EVENTS")
