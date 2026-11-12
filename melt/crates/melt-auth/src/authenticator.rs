@@ -170,7 +170,8 @@ impl Principal {
 }
 
 pub struct RevocationStore {
-    pool: Pool,
+    /// `None` for a process with no database ([`RevocationStore::without_database`]).
+    pool: Option<Pool>,
     wait: Duration,
 }
 
@@ -178,30 +179,62 @@ impl RevocationStore {
     /// `pool` connects as the app role to the app database.
     pub fn new(pool: Pool) -> RevocationStore {
         RevocationStore {
-            pool,
+            pool: Some(pool),
             wait: Duration::from_secs(3),
         }
     }
 
+    /// A store for a process that runs with no database at all, such as a development server or a test of
+    /// something other than revocation. Nothing can be revoked in it, so no token is revoked: [`Self::revoke`]
+    /// fails, and [`Self::is_revoked`] answers false. A delegated token is never accepted, because its single
+    /// use cannot be recorded ([`Self::consume`] answers false). Every other check of the [`Authenticator`] still
+    /// runs. A process that has a database uses [`RevocationStore::new`].
+    pub fn without_database() -> RevocationStore {
+        RevocationStore {
+            pool: None,
+            wait: Duration::from_secs(3),
+        }
+    }
+
+    /// True for a store made with [`RevocationStore::without_database`].
+    pub fn is_without_database(&self) -> bool {
+        self.pool.is_none()
+    }
+
+    fn conn(&self) -> Result<Option<melt_pg::Pooled>, PgError> {
+        self.pool.as_ref().map(|p| p.get(self.wait)).transpose()
+    }
+
     /// Record a revocation. Safe to call twice. `expires_at` is the token's own expiry, after which the row is dead weight.
+    /// A store without a database cannot record one and answers [`PgError::Closed`].
     pub fn revoke(&self, jti: &str, expires_at: u64, reason: &str) -> Result<(), PgError> {
         let exp = expires_at.to_string();
-        self.pool.get(self.wait)?.query("insert into revoked_tokens (jti, expires_at, reason) values ($1::uuid, $2::bigint, $3) on conflict (jti) do nothing", &[Some(jti), Some(&exp), Some(reason)])?;
+        let Some(mut conn) = self.conn()? else {
+            return Err(PgError::Closed);
+        };
+        conn.query("insert into revoked_tokens (jti, expires_at, reason) values ($1::uuid, $2::bigint, $3) on conflict (jti) do nothing", &[Some(jti), Some(&exp), Some(reason)])?;
         Ok(())
     }
 
     pub fn is_revoked(&self, jti: &str) -> Result<bool, PgError> {
-        let r = self.pool.get(self.wait)?.query(
+        let Some(mut conn) = self.conn()? else {
+            return Ok(false);
+        };
+        let r = conn.query(
             "select 1 from revoked_tokens where jti = $1::uuid",
             &[Some(jti)],
         )?;
         Ok(!r.rows.is_empty())
     }
 
-    /// Atomic first-use marker. Returns true for exactly one caller per token, however many race.
+    /// Atomic first-use marker. Returns true for exactly one caller per token, however many race. A store without a
+    /// database returns false for every caller, so a delegated token is never used.
     pub fn consume(&self, jti: &str, expires_at: u64) -> Result<bool, PgError> {
         let exp = expires_at.to_string();
-        let r = self.pool.get(self.wait)?.query("insert into revoked_tokens (jti, expires_at, reason) values ($1::uuid, $2::bigint, 'used') on conflict (jti) do nothing", &[Some(jti), Some(&exp)])?;
+        let Some(mut conn) = self.conn()? else {
+            return Ok(false);
+        };
+        let r = conn.query("insert into revoked_tokens (jti, expires_at, reason) values ($1::uuid, $2::bigint, 'used') on conflict (jti) do nothing", &[Some(jti), Some(&exp)])?;
         Ok(r.affected() == Some(1))
     }
 
@@ -210,9 +243,10 @@ impl RevocationStore {
     /// is kept that long past its token's expiry.
     pub fn purge_expired(&self, now: u64) -> Result<usize, PgError> {
         let n = now.saturating_sub(CLOCK_SKEW_SECS).to_string();
-        Ok(self
-            .pool
-            .get(self.wait)?
+        let Some(mut conn) = self.conn()? else {
+            return Ok(0);
+        };
+        Ok(conn
             .query(
                 "delete from revoked_tokens where expires_at < $1::bigint",
                 &[Some(&n)],
@@ -475,6 +509,49 @@ mod tests {
                 executor: None
             }
         );
+    }
+
+    /// A store with no database revokes nothing and records nothing, so it never accepts a single-use token, and
+    /// the Authenticator's other checks still run: the class rule and the twin rule.
+    #[test]
+    fn without_a_database_nothing_is_revoked_and_no_delegated_token_is_used() {
+        use crate::token::{generate_signing_key, IssueRequest, Issuer};
+        let key = generate_signing_key().unwrap();
+        let issuer = Issuer::new(key.clone(), "k1");
+        let auth = Authenticator::new(
+            Verifier::new(vec![("k1".into(), *key.verifying_key())]),
+            RevocationStore::without_database(),
+        )
+        .with_clock(|| 1_800_000_000);
+        assert!(auth.store().is_without_database());
+        let now = 1_800_000_000;
+        let (agent, claims) = issuer
+            .issue(&IssueRequest::new(TokenKind::Agent, "a", 600, now).scopes(&["x:y"]))
+            .unwrap();
+        assert_eq!(auth.authenticate(&agent).unwrap().sub, "a");
+        assert!(matches!(
+            auth.revoke(&claims, "test"),
+            Err(AuthError::StoreUnavailable(_))
+        ));
+        let (delegated, _) = issuer
+            .issue(&IssueRequest::new(TokenKind::Delegated, "w", 600, now).bound_to("t1", "u1"))
+            .unwrap();
+        assert!(matches!(
+            auth.authenticate(&delegated),
+            Err(AuthError::Forbidden(_))
+        ));
+        assert!(matches!(
+            auth.authenticate_delegated(&delegated, "t1"),
+            Err(AuthError::Replayed)
+        ));
+        let (twin, _) = issuer
+            .issue(&IssueRequest::new(TokenKind::Agent, "a", 600, now).in_twin("t1"))
+            .unwrap();
+        assert!(matches!(
+            auth.authenticate(&twin),
+            Err(AuthError::Forbidden(_))
+        ));
+        assert_eq!(auth.store().purge_expired(now).unwrap(), 0);
     }
 
     #[test]

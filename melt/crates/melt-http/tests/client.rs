@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use hyper::body::Frame;
+use melt_auth::authenticator::{Authenticator, RevocationStore};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
 use melt_http::{
     bearer_auth, request, stream, text, BoxError, Bytes, Client, ClientError, Method, Router,
@@ -17,6 +18,15 @@ use melt_http::{
 };
 
 use common::{make_certs, start};
+
+/// The one bearer check needs an Authenticator. These tests are not about revocation, so it has no database
+/// (`RevocationStore::without_database`); `session_cookie.rs` drives revocation against Postgres.
+fn authenticator(issuer: &Issuer) -> Arc<Authenticator> {
+    Arc::new(Authenticator::new(
+        Verifier::new(vec![("k1".into(), issuer.verifying_key())]),
+        RevocationStore::without_database(),
+    ))
+}
 
 /// A body that sends one chunk and then never ends.
 struct Hang(bool);
@@ -181,11 +191,10 @@ async fn a_call_made_inside_a_handler_joins_the_callers_trace() {
     down.stop().await;
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` takes an `Authenticator`; build one here.
 #[tokio::test]
 async fn bearer_token_is_attached_and_can_be_replaced() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
-    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let verifier = authenticator(&issuer);
     let (spans, obs) = recorder();
     let srv = start(
         server(app())

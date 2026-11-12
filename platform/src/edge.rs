@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{channel::Channel, BodyExt, Limited};
-use melt_auth::token::{IssueRequest, Issuer, TokenKind, Verifier};
+use melt_auth::authenticator::Authenticator;
+use melt_auth::token::{IssueRequest, Issuer, TokenKind};
 use melt_data::audit::AuditLog;
 use melt_http::{
-    bearer_auth, full, header, text, BoxError, Method, Middleware, Next, Request, Response, Router,
-    StatusCode,
+    bearer_auth, full, header, text, BearerRefusal, BoxError, Method, Middleware, Next, Request,
+    Response, Router, StatusCode,
 };
 use melt_quic::{read_status, Client, Connection, OutCall, TraceContext};
 use serde::de::DeserializeOwned;
@@ -87,8 +88,10 @@ pub struct Api {
     pub origin: String,
     /// The signed CLI release from `PLATFORM_CLI_RELEASE_DIR`, already verified. `None` serves 404.
     pub release: Option<Arc<Release>>,
-    /// Checks the browser-session cookie the billing page needs. The same key signs every token.
-    pub verifier: Arc<Verifier>,
+    /// Checks every token the edge takes: the bearer on each request (`auth_layer`), the catalog's bearer, and the
+    /// browser-session cookie the billing page needs. The same key signs every token. It checks revocation too,
+    /// against melt-auth's `revoked_tokens` table, or against nothing without a database.
+    pub authenticator: Arc<Authenticator>,
     /// The push rate cap, per principal.
     pub push_limit: Arc<crate::quota::PushLimiter>,
     /// Records every request the edge refuses. `None` without a database, which records nothing.
@@ -120,6 +123,17 @@ pub(crate) async fn record_refusal(
     .await;
 }
 
+/// The audit reason for a refusal melt-http's bearer check answered.
+fn bearer_reason(refusal: BearerRefusal) -> &'static str {
+    match refusal {
+        BearerRefusal::Missing => "token_missing",
+        BearerRefusal::Invalid => "token_invalid_or_expired",
+        BearerRefusal::MissingScope => "token_missing_scope",
+        BearerRefusal::Unavailable => "authentication_unavailable",
+        _ => "token_refused",
+    }
+}
+
 fn token_matches(candidate: &str, token: &str) -> bool {
     // A different length is refused at once. The length of the token is not a secret.
     bool::from(candidate.as_bytes().ct_eq(token.as_bytes()))
@@ -131,24 +145,23 @@ fn authorized(req: &Request, token: &str) -> bool {
         .is_some_and(|candidate| token_matches(candidate, token))
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: `auth_layer` takes melt-auth's `Authenticator` instead of a
-// bare `Arc<Verifier>`, so revocation, twin-versus-production, delegated single use and class restriction apply.
 /// Authentication for the whole edge.
 ///
 /// - `/health`, the discovery document at `/.well-known/superfield-agent.json`, the bootstrap page at `/`,
 ///   `POST /v1/pairings`, and a pairing page at `/<address>` are open. None of them carries a credential.
 /// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
 ///   other thing: it cannot create a repository or touch Git.
-/// - Everything else needs a `melt-auth` ES256 token that has not expired. The handler then checks its scope.
+/// - Everything else needs a `melt-auth` ES256 token that melt-http's one bearer check (`bearer_auth`) accepts
+///   through the `Authenticator`: not expired, not revoked, not delegated, and not a twin's. A revoked token gets
+///   the same 401 as a forged one. A revocation store the edge cannot reach answers 503. The handler then checks
+///   its scope.
 pub fn auth_layer(
     bootstrap: &str,
-    verifier: Arc<Verifier>,
+    authenticator: Arc<Authenticator>,
     audit: Option<Arc<AuditLog>>,
 ) -> Middleware {
     let bootstrap = bootstrap.to_string();
-    // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: build the one melt-http bearer check from the
-    // Authenticator (`bearer_auth(authenticator, ..)`); the bare-Verifier path is deleted or test-only.
-    let tokens = bearer_auth(verifier.clone(), None);
+    let tokens = bearer_auth(authenticator, None);
     // melt-http answers 404 to a path that is not canonical before this layer runs, and its router matches only the
     // canonical path. So `req.path()` here is the string the router matches: `POST /v1/tokens/` or `POST //v1/tokens`
     // never reaches `mint_token` through the ordinary-token arm below (melt/docs/design/http.md, "One path reading").
@@ -170,36 +183,36 @@ pub fn auth_layer(
             }
         }
         _ => {
-            // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: this audit pre-check must use the same
-            // Authenticator as the bearer check, so a revoked token is recorded as refused, not as presented-valid.
-            let presented = req
-                .header("authorization")
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(|t| verifier.verify(t, now_secs()).is_ok());
-            let reason = match presented {
-                Some(true) => return tokens(req, next),
-                Some(false) => "token_invalid_or_expired",
-                None => "token_missing",
+            let Some(log) = audit.clone() else {
+                return tokens(req, next);
             };
-            let audit = audit.clone();
+            // The token is checked once, by the bearer check. Its refusal says why, so the audit row needs no
+            // second check, and a revoked token is recorded as refused.
+            let (method, path) = (req.method().as_str().to_string(), req.path().to_string());
+            let query = req.head.uri.query().unwrap_or("").to_string();
             let tokens = tokens.clone();
             Box::pin(async move {
-                record_refusal(audit.as_ref(), &req, StatusCode::UNAUTHORIZED, reason).await;
-                tokens(req, next).await
+                let res = tokens(req, next).await;
+                if let Some(refusal) = res.extensions().get::<BearerRefusal>().copied() {
+                    crate::git_audit::edge_refused(
+                        &log,
+                        &method,
+                        &path,
+                        &query,
+                        None,
+                        res.status().as_u16(),
+                        bearer_reason(refusal),
+                    )
+                    .await;
+                }
+                res
             })
         }
     })
 }
 
-pub(crate) fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// The issue time for a token the edge signs: the clock rounded up to a whole second. Expiry is counted in whole
-/// seconds and checked against [`now_secs`], which rounds down. Rounding the issue time down as well would let a
+/// seconds and checked against the Authenticator's clock, which rounds down. Rounding the issue time down as well would let a
 /// token minted late in a second die up to a second early, so a 1-second token could live only milliseconds. Rounded
 /// up, every token lives at least its full `ttl_secs` and at most one second more. The issue time is then under a
 /// second ahead of the clock, well inside melt-auth's skew allowance.
@@ -2062,7 +2075,7 @@ async fn billing_page(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::NOT_FOUND, "not found");
     };
     // Nothing about the page's principal is read until the browser has a session.
-    let Some((address, scopes)) = browser_of(&api, &req) else {
+    let Some((address, scopes)) = browser_of(&api, &req).await else {
         return refused_page(StatusCode::UNAUTHORIZED);
     };
     let ask = wire::BillingPage {
@@ -2127,7 +2140,7 @@ async fn billing_checkout(api: Arc<Api>, req: Request) -> Response {
     let Some(id) = req.param("id").map(str::to_string) else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
-    let Some((address, scopes)) = browser_of(&api, &req) else {
+    let Some((address, scopes)) = browser_of(&api, &req).await else {
         return error(StatusCode::UNAUTHORIZED, "browser_session_required");
     };
     let Some(body) = read_text(req, 1024).await else {
@@ -2228,21 +2241,20 @@ pub const BROWSER_COOKIE: &str = "sf_browser";
 const BROWSER_SESSION_SECS: u64 = 900;
 
 /// The browser session on a request: the browser's pairing address and the roles it was granted. `None`
-/// without a valid cookie. The worker checks the role again against the database.
-pub(crate) fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
+/// without a valid cookie, and for a revoked one or when the revocation store cannot be reached. The worker checks
+/// the role again against the database.
+pub(crate) async fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
     let cookies = req.header("cookie")?;
     let token = cookies
         .split(';')
         .filter_map(|c| c.trim().split_once('='))
         .find(|(k, _)| *k == BROWSER_COOKIE)
-        .map(|(_, v)| v.trim())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: decide whether this check uses the Authenticator too; the
-    // bare Verifier skips revocation, and a revoked token must not pass here.
-    let claims = api.verifier.verify(token, now).ok()?;
+        .map(|(_, v)| v.trim().to_string())?;
+    let auth = api.authenticator.clone();
+    let claims = tokio::task::spawn_blocking(move || auth.authenticate_claims(&token))
+        .await
+        .ok()?
+        .ok()?;
     let address = claims.sub.strip_prefix("browser:")?;
     if !pairing::is_address(address) {
         return None;

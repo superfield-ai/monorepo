@@ -70,28 +70,28 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 ## Cookies and route permissions
 
-<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: rewrite the `cookie_roles` sentences of this paragraph: delete them if `cookie_roles` goes, or say the cookie fills nothing any route trusts; no permission may come from an unsigned cookie. -->
+`SetCookie` builds `Set-Cookie` values that are always `Path=/; HttpOnly; Secure; SameSite=Strict`. It refuses a name or value that could split a header or add an attribute. `parse_cookies` and `Request::cookie` read the `Cookie` header. No cookie fills a permission. A cookie is unsigned unless it carries a melt-auth session token, and `session_auth` checks that one.
 
-`SetCookie` builds `Set-Cookie` values that are always `Path=/; HttpOnly; Secure; SameSite=Strict`. It refuses a name or value that could split a header or add an attribute. `parse_cookies` and `Request::cookie` read the `Cookie` header. The `cookie_roles` middleware fills `ctx.roles` from a comma-separated cookie. That cookie is not signed, so it simulates role switching for demos and is not authentication.
+A route's permission is a scope in a verified token. `bearer_auth(auth, Some(scope))` answers 403 to a token that lacks it, and a handler reads the verified claims in `ctx.claims`. The router grants nothing. Removed 12 November 2026 (MELT-N-7, `melt-http-bearer-auth-checks-revocation`): `cookie_roles`, `Ctx::roles`, and `Router::require`, which read a permission from an unsigned cookie. Test: `a_forged_cookie_roles_cookie_gains_no_role` in `tests/http.rs`.
 
-<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: rewrite the `Router::require` paragraph below and the `Router::routes()` paragraph after it (drop the permission tag and "carries a `require` tag") once `require` is deleted, or say `require` reads verified token scopes. -->
+`Router::routes()` lists every route the router serves as a `RouteListing`: the method and the path template as written with one leading `/`. The order is the order the routes were added, which is also the order the router tries them, so two calls give the same list. The listing is read-only. An app test walks it to check its route table, with no route table kept beside the router. Tests in `src/router.rs` check the listing against the router's own routes one for one. Defeat run, 5 November 2026: with the first route dropped from the listing, both tests fail.
 
-`Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
+## Bearer tokens
 
-`Router::routes()` lists every route the router serves as a `RouteListing`: the method, the path template as written with one leading `/`, and the permission tag or `None`. The order is the order the routes were added, which is also the order the router tries them, so two calls give the same list. The listing is read-only. An app test walks it to check that every route outside a named exemption carries a `require` tag, with no route table kept beside the router. Tests in `src/router.rs` check a mix of tagged and untagged routes and check the listing against the router's own routes one for one. Defeat run, 5 November 2026: with the first route dropped from the listing, both tests fail.
+`bearer_auth(auth, scope)` is melt-http's one bearer check. It takes melt-auth's `Authenticator` and runs `Authenticator::authenticate_claims` on every request, off the async workers. That checks the signature and expiry, revocation, the twin-versus-production rule, and the class: a delegated token is refused, since it is single use and only `Authenticator::authenticate_delegated` takes one. A revoked token gets the same 401 as a forged one (AUTH-C-032). A revocation store it cannot reach answers 503: the request is denied, never allowed (AUTH-D-009). Each refusal carries a `BearerRefusal` response extension (`Missing`, `Invalid`, `MissingScope`, `Unavailable`), so an outer layer can record why without checking the token again. Platform's edge writes its audit row from it.
+
+A process with no database builds its Authenticator on `RevocationStore::without_database()`. Nothing can be revoked there, so nothing is, and no delegated token is ever used. The other checks still run. A process with a database uses `RevocationStore::new(pool)`. Tests: `a_revoked_bearer_token_gets_the_same_401` in `tests/session_cookie.rs` (Postgres), and `without_a_database_nothing_is_revoked_and_no_delegated_token_is_used` in melt-auth. Defeat run, 12 November 2026: with `authenticate_claims` reduced to the bare `Verifier`, the revoked token answered 200 and the test failed.
 
 ## Refusal bodies
-
-<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: in the list below, add that `bearer_auth` answers 503 when the revocation store is down, and drop `Router::require` from the 403 `forbidden` line if `require` is deleted. -->
 
 Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:
 
 - `bearer_auth` and `session_auth` (and `session_logout` with no session): 401, `unauthorized`. `bearer_auth` also sends `WWW-Authenticate: Bearer`.
 - `session_auth_with` with `forbid_restricted`, for a valid restricted session on a route not named for it: 403, `password change required`.
-- `bearer_auth` with a scope the token lacks, and `Router::require`: 403, `forbidden`.
+- `bearer_auth` with a scope the token lacks: 403, `forbidden`.
 - The router, for a path no route matches: 404, `not found`.
 
-The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit`, the 503s, and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
+The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit`, the 503s (among them `bearer_auth` and `session_auth` when the revocation store is down), and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
 
 ## Testing passkey sign-in
 
@@ -181,11 +181,9 @@ Not built: HTTP routes for the password path in melt-http, a `melt` command that
 
 ## Features
 
-melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
 
-<!-- SCOUT(melt-http-bearer-auth-checks-revocation) DOC: state that `bearer_auth` takes an `Authenticator` and checks revocation, the twin rule, delegated single use and the class on every request (503 when the store is down), and drop `cookie_roles` from the next paragraph's list if it is deleted. -->
-
-With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
+With `default-features = false`, the client, the server, the router, request ids, spans, the cookie helpers, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 
 ## Client
 

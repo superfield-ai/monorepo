@@ -1,6 +1,5 @@
 //! Every refusal melt-http answers itself is `application/json` with body `{"error": "<reason>"}`, so a JSON
-//! client parses each one the same way: the bearer and session 401, the router and middleware 403, and the
-//! router 404. See "Refusal bodies" in `docs/design/http.md`. The session 401 needs a revocation store, so
+//! client parses each one the same way: the bearer and session 401, the middleware 403, and the router 404. See "Refusal bodies" in `docs/design/http.md`. The session 401 needs a revocation store, so
 //! `tests/session_cookie.rs` checks it against the testpg Postgres.
 
 mod common;
@@ -8,14 +7,22 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use melt_auth::authenticator::{Authenticator, RevocationStore};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
-// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: drop `cookie_roles` from this import if cookie_roles is
-// deleted, and `Verifier` on the line above if bearer_auth takes an Authenticator.
-use melt_http::{bearer_auth, cookie_roles, text, Router, Server, StatusCode};
+use melt_http::{bearer_auth, text, Router, Server, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use common::start;
+
+/// The one bearer check needs an Authenticator. These tests are not about revocation, so it has no database
+/// (`RevocationStore::without_database`); `session_cookie.rs` drives revocation against Postgres.
+fn authenticator(issuer: &Issuer) -> Arc<Authenticator> {
+    Arc::new(Authenticator::new(
+        Verifier::new(vec![("k1".into(), issuer.verifying_key())]),
+        RevocationStore::without_database(),
+    ))
+}
 
 struct Reply {
     status: u16,
@@ -83,9 +90,6 @@ fn app() -> Router {
     Router::new()
         .get("/open", |_req| async { text(StatusCode::OK, "open") })
         .get("/admin", |_req| async { text(StatusCode::OK, "admin") })
-        // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: drop or rework this .require("admin") with
-        // Router::require; app() feeds three tests
-        .require("admin")
 }
 
 #[tokio::test]
@@ -95,31 +99,10 @@ async fn the_router_404_is_json() {
     srv.stop().await;
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test and `app()` above use `require` and
-// `cookie_roles`. Delete it, or drive the 403 from verified token scopes.
-#[tokio::test]
-async fn the_router_403_is_json() {
-    let srv = start(Server::new(app()).layer(cookie_roles("roles"))).await;
-    assert_refusal(
-        &get(srv.addr, "/admin", "Cookie: roles=viewer\r\n").await,
-        403,
-        "forbidden",
-    );
-    // The role it needs opens the route, so the 403 was about the role.
-    assert_eq!(
-        get(srv.addr, "/admin", "Cookie: roles=admin\r\n")
-            .await
-            .status,
-        200
-    );
-    srv.stop().await;
-}
-
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` takes an `Authenticator`; build one here.
 #[tokio::test]
 async fn the_bearer_401_and_the_middleware_403_are_json() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
-    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let verifier = authenticator(&issuer);
     let srv = start(Server::new(app()).layer(bearer_auth(verifier, Some("repo:read")))).await;
 
     let none = get(srv.addr, "/open", "").await;

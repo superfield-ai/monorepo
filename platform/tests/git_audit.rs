@@ -500,6 +500,59 @@ fn edge_rows(pg: &TestPg, db: &str) -> Vec<(String, String, String, String, serd
         .collect()
 }
 
+/// A token revoked in melt-auth's revocation store stops working at once: the edge's next request with it answers
+/// 401, the same as a forged token, and the audit row records it as refused (MELT-N-2). Defeat: hand
+/// `edge::auth_layer` and `melt_http::bearer_auth` the bare `Verifier` again, and the revoked token still reads.
+#[test]
+fn a_revoked_token_is_refused_at_the_edge() {
+    let pg = melt_runtime::testpg::start();
+    let db = "git_audit_revoked";
+    let api = start_api(&pg, db);
+    let body = r#"{"sub":"reader","scopes":["git:read"]}"#;
+    let (status, reply) = http(api.port, "POST", "/v1/tokens", Some(TOKEN), body);
+    assert_eq!(status, 201, "{reply}");
+    let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let token = doc["token"].as_str().unwrap().to_string();
+    let route = "/git/acme/none.git/info/refs?service=git-upload-pack";
+    let (live, _) = http(api.port, "GET", route, Some(&token), "");
+    assert!(
+        live != 401 && live != 503,
+        "a live token passes the edge: {live}"
+    );
+    assert!(edge_rows(&pg, db).is_empty());
+
+    // Revoke it through melt-auth's revocation store, as the app role, in the app database.
+    let key = std::fs::read_to_string(api.dir.0.join("signing.key")).unwrap();
+    let key = p256::ecdsa::SigningKey::from_slice(&hex::decode(key.trim()).unwrap()).unwrap();
+    let claims = melt_auth::token::Verifier::new(vec![("platform-1".into(), *key.verifying_key())])
+        .verify(&token, doc["expires_at"].as_u64().unwrap() - 1)
+        .unwrap();
+    let store = melt_auth::authenticator::RevocationStore::new(melt_pg::Pool::new(
+        ConnectOptions {
+            host: pg.host.into(),
+            port: pg.port,
+            user: USER.into(),
+            password: Redacted::new(pg.password.clone()),
+            database: db.into(),
+            timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+            statement_timeout: None,
+        },
+        1,
+    ));
+    store.revoke(&claims.jti, claims.exp, "test").unwrap();
+
+    let (status, reply) = http(api.port, "GET", route, Some(&token), "");
+    assert_eq!(status, 401, "{reply}");
+    let (forged, forged_reply) = http(api.port, "GET", route, Some("not-a-token"), "");
+    assert_eq!(forged, 401);
+    assert_eq!(reply, forged_reply, "the same refusal");
+    let rows = edge_rows(&pg, db);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    assert_eq!(rows[0].0, "anonymous");
+    assert_eq!(rows[0].4["reason"], "token_invalid_or_expired");
+    assert_eq!(rows[0].4["http_status"], 401);
+}
+
 #[test]
 fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
     let pg = melt_runtime::testpg::start();

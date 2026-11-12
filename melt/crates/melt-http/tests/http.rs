@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use melt_auth::authenticator::{Authenticator, RevocationStore};
 use melt_auth::ratelimit::{BucketConfig, RateLimiter};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
 use melt_http::{
@@ -15,6 +16,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use common::{make_certs, start};
+
+/// The one bearer check needs an Authenticator. These tests are not about revocation, so it has no database
+/// (`RevocationStore::without_database`); `session_cookie.rs` drives revocation against Postgres.
+fn authenticator(issuer: &Issuer) -> Arc<Authenticator> {
+    Arc::new(Authenticator::new(
+        Verifier::new(vec![("k1".into(), issuer.verifying_key())]),
+        RevocationStore::without_database(),
+    ))
+}
 
 struct Reply {
     status: u16,
@@ -228,13 +238,11 @@ async fn routes_params_404_and_405() {
     srv.stop().await;
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` will take an `Authenticator`. This test and
-// `deep_check_answers_200_when_the_check_passes_and_503_when_it_fails` build it from a bare `Verifier` and must change.
 #[tokio::test]
 async fn health_endpoints_bypass_auth_and_report_readiness() {
     let key = generate_signing_key().unwrap();
     let issuer = Issuer::new(key, "k1");
-    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let verifier = authenticator(&issuer);
     let ready = Arc::new(AtomicUsize::new(0));
     let flag = ready.clone();
     let srv = start(
@@ -254,12 +262,11 @@ async fn health_endpoints_bypass_auth_and_report_readiness() {
 async fn deep_check_answers_200_when_the_check_passes_and_503_when_it_fails() {
     let key = generate_signing_key().unwrap();
     let issuer = Issuer::new(key, "k1");
-    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let verifier = authenticator(&issuer);
     let db_up = Arc::new(AtomicUsize::new(1));
     let flag = db_up.clone();
     let srv = start(
         Server::new(app())
-            // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: build bearer_auth from an Authenticator here
             .layer(bearer_auth(verifier, None))
             .ready_when(|| true)
             .deep_check(move || {
@@ -294,13 +301,12 @@ fn now() -> u64 {
         .as_secs()
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: build `bearer_auth` from an `Authenticator` here, and add a
-// revoked-token case that gets the same 401 (proposed `bearer_auth_refuses_a_revoked_token_the_same_way`).
+/// The revoked-token case, which needs Postgres, is `a_revoked_bearer_token_gets_the_same_401` in `session_cookie.rs`.
 #[tokio::test]
 async fn bearer_auth_accepts_valid_and_refuses_everything_else_the_same_way() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
     let other = Issuer::new(generate_signing_key().unwrap(), "k1");
-    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let verifier = authenticator(&issuer);
     let spans: Arc<Mutex<Vec<Span>>> = Arc::default();
     let sink = spans.clone();
     let srv = start(
@@ -533,41 +539,54 @@ async fn bounded_body_reader_answers_413_over_the_cap() {
     srv.stop().await;
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test grants a role from `Cookie: roles=...`. Replace it
-// with `a_forged_cookie_roles_cookie_gains_no_role`: a forged roles cookie never opens a permission-tagged route.
+/// No cookie grants a permission. A route's permission is a scope in a verified token: a forged `roles` cookie,
+/// alone or beside a token without the scope, never opens it, and the handler never runs. Only the token with the
+/// scope does (MELT-N-7).
 #[tokio::test]
-async fn wrong_role_gets_403_and_the_handler_never_runs() {
+async fn a_forged_cookie_roles_cookie_gains_no_role() {
+    let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let router = Router::new()
-        .post("/policy", move |_| {
-            let c = c.clone();
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-                text(StatusCode::OK, "changed")
-            }
-        })
-        .require("policy:edit")
-        .get("/open", |_| async { text(StatusCode::OK, "open") });
-    let srv = start(Server::new(router).layer(melt_http::cookie_roles("roles"))).await;
-    let post = |extra: &'static str| async move {
+    let router = Router::new().post("/policy", move |_| {
+        let c = c.clone();
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            text(StatusCode::OK, "changed")
+        }
+    });
+    let srv =
+        start(Server::new(router).layer(bearer_auth(authenticator(&issuer), Some("policy:edit"))))
+            .await;
+    let post = |extra: String| async move {
         let s = TcpStream::connect(srv.addr).await.unwrap();
         let req = format!(
             "POST /policy HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 0\r\n{extra}\r\n"
         );
         exchange(s, req.as_bytes()).await
     };
-    assert_eq!(post("").await.status, 403);
-    assert_eq!(post("Cookie: roles=viewer,auditor\r\n").await.status, 403);
-    assert_eq!(post("Cookie: other=policy:edit\r\n").await.status, 403);
+    let (viewer, _) = issuer
+        .issue(&IssueRequest::new(TokenKind::User, "bob", 600, now()).scopes(&["policy:read"]))
+        .unwrap();
+    let (editor, _) = issuer
+        .issue(&IssueRequest::new(TokenKind::User, "eve", 600, now()).scopes(&["policy:edit"]))
+        .unwrap();
+    for forged in [
+        "Cookie: roles=policy:edit\r\n",
+        "Cookie: x=1; roles=viewer,policy:edit\r\n",
+        "Cookie: role=policy:edit\r\n",
+        "Cookie: roles=*\r\n",
+    ] {
+        assert_eq!(post(forged.to_string()).await.status, 401, "{forged}");
+        let with_token = format!("{forged}Authorization: Bearer {viewer}\r\n");
+        assert_eq!(post(with_token).await.status, 403, "{forged}");
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let ok = post("Cookie: x=1; roles=viewer,policy:edit\r\n").await;
+    let ok = post(format!("Authorization: Bearer {editor}\r\n")).await;
     assert_eq!(
         (ok.status, ok.body.as_slice()),
         (200, b"changed".as_slice())
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(get(srv.addr, "/open", "").await.status, 200);
     srv.stop().await;
 }
 
