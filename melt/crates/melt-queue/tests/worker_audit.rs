@@ -194,8 +194,14 @@ fn worker_audit_naming_a_task_the_worker_does_not_hold_is_refused_with_403_and_w
         .id;
     assert_eq!(audit(&h, "a", &idle, guessed, "completed").0, 409);
 
-    assert!(env.durable_rows(&task).is_empty(), "a refused audit writes nothing");
-    assert!(env.durable_rows(&idle).is_empty(), "a refused audit writes nothing");
+    assert!(
+        env.durable_rows(&task).is_empty(),
+        "a refused audit writes nothing"
+    );
+    assert!(
+        env.durable_rows(&idle).is_empty(),
+        "a refused audit writes nothing"
+    );
     assert!(h.recorded_audits().is_empty());
 
     // The holder, with its live token, is accepted: one durable row, one recorded copy.

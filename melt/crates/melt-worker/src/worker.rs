@@ -1379,7 +1379,8 @@ fn park<A: Api>(
         Ok(()) => Processed::Parked,
         // The server did not park, so the claim is still ours: it is reported as a retry.
         Err(ApiError::Unsupported(m)) => {
-            let why = format!("handler parked, but the API server does not offer worker.park ({m})");
+            let why =
+                format!("handler parked, but the API server does not offer worker.park ({m})");
             report_fail(api, task, &why, false, PARK_UNSUPPORTED, audit)
         }
         Err(_) => {
@@ -1749,7 +1750,8 @@ mod tests {
             let (api, stop) = (api.clone(), stop.clone());
             std::thread::spawn(move || {
                 let end = Instant::now() + Duration::from_secs(30);
-                while !api.0.audits().iter().any(|a| a == PARK_UNSUPPORTED) && Instant::now() < end {
+                while !api.0.audits().iter().any(|a| a == PARK_UNSUPPORTED) && Instant::now() < end
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 stop.trigger();
