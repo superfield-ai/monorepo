@@ -339,9 +339,7 @@ fn the_first_claim_binds_the_recovery_key_and_the_tenant_is_recovery_ready_at_on
     assert_eq!(me["recovery_ready"], true);
     assert_eq!(me["recovery_key_fingerprint"], generated_fp.as_str());
     let tenant = me["tenant_id"].as_str().unwrap().to_string();
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `sf recovery-key status` will read GET /v1/me (fields
-    // `recovery_ready`, `recovery_key_fingerprint`); if its output drops `status` or `active_key_fingerprint`, update
-    // the asserts below.
+    // `sf recovery-key status` reads `GET /v1/me` with the agent's session: there is no open status route.
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["status"], "active");
@@ -586,14 +584,15 @@ fn a_claim_without_a_good_recovery_proof_is_refused_and_creates_nothing() {
         (401, Some("recovery_proof_mismatch")),
         "{body}"
     );
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this open-route answer tells a caller the key is enrolled;
-    // if the check moves to claim submit (so challenge answers match for enrolled and unknown keys), assert the refusal
-    // at `POST /v1/claims` instead, still with no identity rows created.
-    // An agent's key is never another claim's recovery key.
-    let (status, body) = claim_challenge(port, &address_d, &late, &agent.public());
+    // An agent's key is never another claim's recovery key. The open challenge route answers it as it answers an
+    // unknown key; the claim, after both proofs, refuses it and creates nothing.
+    let (status, c5) = claim_challenge(port, &address_d, &late, &agent.public());
+    assert_eq!(status, 201, "{c5}");
+    let (status, body) = claim_submit(port, &c5, &late, Some(agent.proof(&c5)));
     assert_eq!(
         (status, body["error"].as_str()),
-        (400, Some("invalid_recovery_public_key"))
+        (400, Some("invalid_recovery_public_key")),
+        "{body}"
     );
     assert_eq!(identity_rows(&mut conn), (1, 1, 1));
 
@@ -1219,9 +1218,7 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
     );
     assert!(out.status.success(), "rotate: {}", stderr(&out));
     assert!(stdout(&out).contains("recovery key rotated"));
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `sf recovery-key status` will read GET /v1/me (fields
-    // `recovery_ready`, `recovery_key_fingerprint`); if its output drops `status` or `active_key_fingerprint`, update
-    // the asserts below.
+    // `sf recovery-key status` reads `GET /v1/me` with the agent's session: there is no open status route.
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["recovery_ready"], true);
@@ -1323,9 +1320,7 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
     .to_string();
     let (status, body) = http(api.port, "POST", "/v1/recovery-keys", None, &stale);
     assert_eq!(status, 400, "{body}");
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `sf recovery-key status` will read GET /v1/me (fields
-    // `recovery_ready`, `recovery_key_fingerprint`); if its output drops `status` or `active_key_fingerprint`, update
-    // the asserts below.
+    // `sf recovery-key status` reads `GET /v1/me` with the agent's session: there is no open status route.
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["recovery_ready"], true);

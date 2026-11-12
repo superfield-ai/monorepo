@@ -270,9 +270,6 @@ async fn run_worker() -> BoxResult<()> {
                 let drainer = ledger.clone();
                 let sweep_audit = audit.clone();
                 std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
-                // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: spawn a scheduled onboarding purge here, e.g.
-                // `registry::spawn_onboarding_purge(pool, every)`, that runs melt-auth's `ChallengeStore::purge_expired`
-                // and deletes expired `pairings`, `claims`, `browser_challenges`, `recoveries` and other record rows.
                 // Each enrolled tenant's telemetry is expired under its retention policy, audited (`telemetry.rs`).
                 telemetry::spawn_sweep(
                     melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 2),
@@ -314,9 +311,18 @@ async fn run_worker() -> BoxResult<()> {
                     }
                     None => None,
                 };
+                // The rows the open onboarding routes leave are purged once they can no longer be used.
+                let registry = Arc::new(registry);
+                let challenges = Arc::new(melt_auth::challenge::ChallengeStore::new(pool));
+                registry::spawn_onboarding_purge(
+                    registry.clone(),
+                    challenges.clone(),
+                    registry::onboarding_purge_interval()
+                        .map_err(|e| format!("worker refuses to start: {e}"))?,
+                );
                 (
-                    Some(Arc::new(registry)),
-                    Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
+                    Some(registry),
+                    Some(challenges),
                     Some(ledger),
                     // The owner chose a mock payment provider; the real one is still to be chosen.
                     Some(Arc::new(payments::Payments::mock()?)),
@@ -363,8 +369,9 @@ async fn run_api() -> BoxResult<()> {
     // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
     quota::SizeCaps::from_env()?;
     telemetry::sweep_interval()?;
-    // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: read the open-route limit beside the push limit, e.g.
-    // `let open_rate = quota::OpenRouteRate::from_env()?;` (env `PLATFORM_OPEN_ROUTE_RATE`), checked at startup.
+    registry::onboarding_purge_interval()?;
+    // The open onboarding routes are rate limited per source, and the push rate per tenant.
+    let open_rate = quota::OpenRouteRate::from_env()?;
     let push_rate = quota::PushRate::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
@@ -462,6 +469,8 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_BLUEPRINT_TIMEOUT_SECS",
         // How often the worker expires each enrolled tenant's telemetry (`telemetry.rs`).
         telemetry::SWEEP_ENV,
+        // How often the worker purges expired onboarding rows (`registry.rs`).
+        registry::ONBOARDING_PURGE_ENV,
     ]
     .into_iter()
     .chain(melt_pg::CONFIG_KEYS)
@@ -545,10 +554,14 @@ async fn run_api() -> BoxResult<()> {
         audit: audit.clone(),
         bootstrap: token.clone(),
     });
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: add the per-peer open-route rate limit layer here (or
-    // inside `edge::auth_layer`'s open arm) so every open route that writes a row answers 429 past the limit.
-    let mut server =
-        Server::new(edge::router(api)).layer(edge::auth_layer(&token, authenticator, audit));
+    // The first layer is the outermost: an open route that writes a row is rate limited per source before anything
+    // else runs, so a burst past the limit answers 429 and writes nothing.
+    let mut server = Server::new(edge::router(api))
+        .layer(melt_http::rate_limit_paths(
+            Arc::new(open_rate.limiter()),
+            edge::RATE_LIMITED_OPEN_ROUTES,
+        ))
+        .layer(edge::auth_layer(&token, authenticator, audit));
     if let Some(tls) = listen.tls {
         server = server.tls(tls);
     }

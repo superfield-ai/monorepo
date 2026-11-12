@@ -442,10 +442,9 @@ fn sf_renews_an_expired_session_with_the_ccsd_key() {
     let message = URL_SAFE_NO_PAD
         .decode(c["message"].as_str().unwrap())
         .unwrap();
-    let context = format!(
-        "superfield-session\norigin={}\nprotocol=1\nagent={agent}",
-        api.origin()
-    );
+    // It names no agent: an enrolled key and an unknown one get the same challenge.
+    let context = format!("superfield-session\norigin={}\nprotocol=1", api.origin());
+    assert!(!String::from_utf8_lossy(&message).contains(&format!("agent={agent}")));
     assert!(
         message
             .windows(context.len())
@@ -635,9 +634,8 @@ fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
         .decode(c["message"].as_str().unwrap())
         .unwrap();
     let context = format!(
-        "superfield-recovery\norigin={}\nprotocol=1\nagent={}\naddress={addr_c}",
-        api.origin(),
-        saved["agent_id"].as_str().unwrap()
+        "superfield-recovery\norigin={}\nprotocol=1\naddress={addr_c}",
+        api.origin()
     );
     assert!(message
         .windows(context.len())
@@ -678,12 +676,23 @@ fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
     assert_eq!(body["error"], "proof_of_possession_failed");
     assert_eq!(me(api.port, &token)["pairing_address"], addr_c.as_str());
 
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `404 unknown_agent` is the enrollment oracle claims.rs
-    // removes on POST /v1/recoveries/challenges; assert the same answer an enrolled key's refusal gets.
-    // A key that is not an enrolled agent, and an expired address.
+    // A key that is not an enrolled agent gets the challenge an enrolled key gets, so the open route tells nobody
+    // which keys are enrolled. Its signed proof recovers nothing: the same refusal as a bad proof.
     let (status, body) = recovery_challenge(api.port, &stranger.public_key, &addr_e);
-    assert_eq!(status, 404);
-    assert_eq!(body["error"], "unknown_agent");
+    assert_eq!(status, 201, "{body}");
+    let message = URL_SAFE_NO_PAD
+        .decode(body["message"].as_str().unwrap())
+        .unwrap();
+    let sig = CcsdClient::connect(&ccsd.socket, Duration::from_secs(10))
+        .unwrap()
+        .sign(&stranger.key_id, &message)
+        .unwrap();
+    let id = body["challenge_id"].as_str().unwrap();
+    let (status, body) = recovery_submit(api.port, id, &stranger.public_key, &sig);
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["error"], "proof_of_possession_failed");
+    assert_eq!(me(api.port, &token)["pairing_address"], addr_c.as_str());
+    // An expired address.
     let (addr_f, _) = browser_pairing(api.port);
     Connection::connect(&opts(&pg, "cli_recover"))
         .unwrap()

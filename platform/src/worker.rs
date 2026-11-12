@@ -123,9 +123,6 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "browser.submit"
         | "recovery_key.challenge"
         | "recovery_key.submit"
-        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: drop `recovery_key.status` from this list with the
-        // open status route.
-        | "recovery_key.status"
         | "agent_enrollment.challenge"
         | "agent_enrollment.submit"
         | "organization_restore.challenge"

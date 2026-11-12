@@ -322,6 +322,15 @@ fn agent_proof(challenge: &Value, agent: &SigningKey) -> Value {
     })
 }
 
+/// A `{"challenge_id", "public_key", "signature"}` proof over `challenge`, whose ID is under `id_field`.
+fn agent_proof_as(challenge: &Value, agent: &SigningKey, id_field: &str) -> Value {
+    json!({
+        "challenge_id": challenge[id_field],
+        "public_key": public_of(agent),
+        "signature": sign(agent, challenge["message"].as_str().unwrap()),
+    })
+}
+
 /// One complete, correctly signed submission body.
 fn submission(
     tenant: &str,
@@ -810,8 +819,7 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         assert_superseded(&api, t, &tenant, who);
     }
     let x = public_of(&org.lost_copy);
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: a retired key's session challenge answers 404 here; once
-    // open routes answer alike for known and unknown keys, assert instead that no session can be obtained with it.
+    // The open challenge routes answer a retired key as they answer an unknown one, and its proof gets nothing.
     let r = call(
         &api,
         "POST",
@@ -819,11 +827,20 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         None,
         Some(&json!({ "public_key": x })),
     );
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = call(
+        &api,
+        "POST",
+        "/v1/sessions",
+        None,
+        Some(&agent_proof_as(&r.json(), &org.lost_copy, "challenge_id")),
+    );
     assert_eq!(
         r.status, 404,
         "a copy of a lost key renews nothing: {}",
         r.body
     );
+    assert!(!r.body.contains("token"), "{}", r.body);
     let (_, fresh, _) = pairing(&api);
     let r = call(
         &api,
@@ -832,17 +849,54 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         None,
         Some(&json!({ "public_key": x, "pairing_address": fresh })),
     );
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this `404 agent` on POST /v1/recoveries/challenges is the
-    // enrollment oracle claims.rs removes; assert the one refusal unknown and enrolled keys share. The `409` enroll
-    // challenge below is the open-route oracle too (one refusal for an existing key).
-    assert_eq!(r.status, 404, "nor runs a browser recovery: {}", r.body);
-    let r = agent_challenge(&api, ENROLL_CHALLENGES, &tenant, &fresh, &x);
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = call(
+        &api,
+        "POST",
+        "/v1/recoveries",
+        None,
+        Some(&agent_proof_as(&r.json(), &org.lost_copy, "challenge_id")),
+    );
+    assert_eq!(r.status, 401, "nor runs a browser recovery: {}", r.body);
+    // Nor enrolls again, nor becomes a replacement: each challenge is issued as for any key, and the submission,
+    // with the owner's proof, refuses it.
+    let enroll = approval(&api, "enroll", &tenant, &org.owner_public, &x).json();
+    let c = agent_challenge(&api, ENROLL_CHALLENGES, &tenant, &fresh, &x);
+    assert_eq!(c.status, 201, "{}", c.body);
+    let r = call(
+        &api,
+        "POST",
+        ENROLLMENTS,
+        None,
+        Some(&submission(
+            &tenant,
+            &enroll,
+            &org.owner,
+            &c.json(),
+            &org.lost_copy,
+        )),
+    );
     assert_eq!(r.status, 409, "nor enrolls again: {}", r.body);
-    let r = approval(&api, "restore", &tenant, &org.owner_public, &x);
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: the open `restore` approval challenge
-    // (POST /v1/recovery-keys/challenges) answers 409 `already_enrolled` for a key an agent held; once open challenge
-    // routes answer alike for enrolled and unknown keys, change this assertion to the one shared refusal.
+    assert_eq!(r.error(), "already_enrolled");
+    let restore = approval(&api, "restore", &tenant, &org.owner_public, &x);
+    assert_eq!(restore.status, 201, "{}", restore.body);
+    let c = agent_challenge(&api, RESTORE_CHALLENGES, &tenant, &fresh, &x);
+    assert_eq!(c.status, 201, "{}", c.body);
+    let r = call(
+        &api,
+        "POST",
+        RESTORES,
+        None,
+        Some(&submission(
+            &tenant,
+            &restore.json(),
+            &org.owner,
+            &c.json(),
+            &org.lost_copy,
+        )),
+    );
     assert_eq!(r.status, 409, "nor becomes a replacement: {}", r.body);
+    assert_eq!(r.error(), "already_enrolled");
     for (browser, address) in &org.browsers {
         let r = browser::call(&format!("{}/{address}", api.origin), "GET", None, None);
         assert_eq!(r.status, 410, "{}", r.body);
@@ -921,9 +975,19 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         &address_e,
         &public_of(&d),
     );
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: the open restore challenge answers 409 for a key an agent
-    // held; once open challenge routes answer alike for enrolled and unknown keys, change this assertion.
-    assert_eq!(r.status, 409, "{}", r.body);
+    // The open route answers an agent's key as it answers any other; a fresh approval for it is refused at the
+    // submission, after both proofs, and restores nothing.
+    assert_eq!(r.status, 201, "{}", r.body);
+    let again = approval(&api, "restore", &tenant, &org.owner_public, &public_of(&d)).json();
+    let refused = call(
+        &api,
+        "POST",
+        RESTORES,
+        None,
+        Some(&submission(&tenant, &again, &org.owner, &r.json(), &d)),
+    );
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.error(), "already_enrolled");
     let e = new_key();
     let ce = agent_challenge(
         &api,
@@ -1193,9 +1257,16 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
         None,
         Some(&json!({ "public_key": public_of(&replacement), "pairing_address": fresh })),
     );
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this `404 agent` is the enrollment oracle claims.rs removes;
-    // assert the one refusal unknown and enrolled keys share.
-    assert_eq!(r.status, 404, "{}", r.body);
+    // The challenge is issued as for any key, and its proof recovers nothing.
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = call(
+        &api,
+        "POST",
+        "/v1/recoveries",
+        None,
+        Some(&agent_proof_as(&r.json(), &replacement, "challenge_id")),
+    );
+    assert_eq!(r.status, 401, "{}", r.body);
 
     // Nothing changed: the lost agents are still the tenant's, unusable, and no restoration was recorded.
     assert_eq!(live_agents(&mut api, &tenant), 3);

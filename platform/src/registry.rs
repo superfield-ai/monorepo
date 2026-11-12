@@ -207,10 +207,56 @@ impl Registry {
         })
     }
 
-    // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: `pub fn purge_expired_onboarding(&self, now: u64) ->
-    // Result<u64, PgError>` that deletes expired unclaimed `pairings` and the `claims`, `browser_challenges`,
-    // `recoveries`, recovery-key and enrollment challenge records whose challenge expired; nothing deletes them today
-    // (this file deletes only from `repos`). Called on the worker's schedule from `main.rs`.
+    /// Delete what the open onboarding routes left behind once it can no longer be used, and answer how many rows
+    /// went. Each of these routes writes a row with no credential, so without this the tables grow with every
+    /// abandoned or abusive attempt (`platform/docs/onboarding.md`, section 2):
+    ///
+    /// - every `claims`, `browser_challenges`, `recovery_key_challenges` and `agent_enrollment_challenges` row, and
+    ///   every recovery that never completed, whose melt-auth challenge is past its expiry or gone. Such a record can
+    ///   never be answered: the challenge it names no longer verifies;
+    /// - every pairing that expired unclaimed and unrevoked. A claimed or revoked address is kept: it is the agent's,
+    ///   or it must stay refused.
+    ///
+    /// A completed recovery and a restoration are records, and are kept. melt-auth's own expired challenges are
+    /// purged after this, by `ChallengeStore::purge_expired`, so a record is never left pointing at nothing it
+    /// could still use. Run on the worker's schedule (`spawn_onboarding_purge`).
+    pub fn purge_expired_onboarding(&self, now: u64) -> Result<u64, PgError> {
+        let n = now.to_string();
+        let live = |id: &str| {
+            format!(
+                "not exists (select 1 from auth_challenges a where a.id = {id} and a.expires_at >= $1::bigint)"
+            )
+        };
+        let statements = [
+            format!("delete from claims where {}", live("claims.claim_id")),
+            format!(
+                "delete from browser_challenges where {}",
+                live("browser_challenges.challenge_id")
+            ),
+            format!(
+                "delete from recovery_key_challenges where {}",
+                live("recovery_key_challenges.challenge_id")
+            ),
+            format!(
+                "delete from agent_enrollment_challenges where {}",
+                live("agent_enrollment_challenges.challenge_id")
+            ),
+            format!(
+                "delete from recoveries where completed_at is null and {}",
+                live("recoveries.challenge_id")
+            ),
+            "delete from pairings where expires_at < $1::bigint and claimed_by is null and revoked_at is null"
+                .to_string(),
+        ];
+        self.with(|c| {
+            let mut gone = 0;
+            for sql in &statements {
+                gone += c.query(sql, &[Some(&n)])?.affected().unwrap_or(0);
+            }
+            Ok(gone)
+        })
+    }
+
     /// Register a pairing address. The first insert wins, so a stored expiry never moves.
     pub fn register_pairing(
         &self,
@@ -676,20 +722,6 @@ impl Registry {
         })
     }
 
-    /// Whether a tenant exists.
-    pub fn tenant_exists(&self, tenant_id: &str) -> Result<bool, PgError> {
-        if uuid_shape(tenant_id).is_none() {
-            return Ok(false);
-        }
-        self.with(|c| {
-            let r = c.query(
-                "select 1 from tenants where tenant_id = $1::uuid",
-                &[Some(tenant_id)],
-            )?;
-            Ok(!r.rows.is_empty())
-        })
-    }
-
     /// The current active recovery key for `tenant_id`, if one is provisioned.
     pub fn active_recovery_key(&self, tenant_id: &str) -> Result<Option<String>, PgError> {
         if uuid_shape(tenant_id).is_none() {
@@ -701,43 +733,6 @@ impl Registry {
                 &[Some(tenant_id)],
             )?;
             Ok(r.rows.first().and_then(|row| row[0].clone()))
-        })
-    }
-
-    // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: only the deleted open status route uses this; delete
-    // it unless `GET /v1/me` reuses it for the same fields.
-    /// Status of recovery key authority for a tenant: `(recovery_ready, status, active_key)`.
-    pub fn recovery_key_status(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Option<(bool, String, Option<String>)>, PgError> {
-        if uuid_shape(tenant_id).is_none() {
-            return Ok(None);
-        }
-        self.with(|c| {
-            let exists = c.query(
-                "select 1 from tenants where tenant_id = $1::uuid",
-                &[Some(tenant_id)],
-            )?;
-            if exists.rows.is_empty() {
-                return Ok(None);
-            }
-            let active = c.query(
-                "select public_key from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
-                &[Some(tenant_id)],
-            )?;
-            if let Some(row) = active.rows.first() {
-                return Ok(Some((true, "active".into(), row[0].clone())));
-            }
-            let any = c.query(
-                "select status from tenant_recovery_keys where tenant_id = $1::uuid order by created_at desc limit 1",
-                &[Some(tenant_id)],
-            )?;
-            if let Some(row) = any.rows.first() {
-                let status = row[0].clone().unwrap_or_else(|| "revoked".into());
-                return Ok(Some((false, status, None)));
-            }
-            Ok(Some((false, "unprovisioned".into(), None)))
         })
     }
 
@@ -1202,6 +1197,38 @@ pub enum RecoveryOutcome {
     /// The new address is claimed or revoked.
     Claimed,
     Expired,
+}
+
+/// How often the worker purges expired onboarding rows, in seconds. The default is five minutes.
+pub const ONBOARDING_PURGE_ENV: &str = "PLATFORM_ONBOARDING_PURGE_SECS";
+
+/// The onboarding purge interval from [`ONBOARDING_PURGE_ENV`]: 1 to 86400 seconds, 300 when unset.
+pub fn onboarding_purge_interval() -> Result<std::time::Duration, String> {
+    match std::env::var(ONBOARDING_PURGE_ENV) {
+        Err(_) => Ok(std::time::Duration::from_secs(300)),
+        Ok(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=86_400).contains(&n) => Ok(std::time::Duration::from_secs(n)),
+            _ => Err(format!(
+                "{ONBOARDING_PURGE_ENV} must be a whole number from 1 to 86400"
+            )),
+        },
+    }
+}
+
+/// Every `every`, for as long as the worker lives: [`Registry::purge_expired_onboarding`], then melt-auth's
+/// `ChallengeStore::purge_expired`, in that order. A round that fails is tried again on the next tick.
+pub fn spawn_onboarding_purge(
+    registry: std::sync::Arc<Registry>,
+    challenges: std::sync::Arc<melt_auth::challenge::ChallengeStore>,
+    every: std::time::Duration,
+) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(every);
+        let now = crate::pairing::now();
+        if registry.purge_expired_onboarding(now).is_ok() {
+            let _ = challenges.purge_expired(now);
+        }
+    });
 }
 
 /// A UUID's canonical text shape, so a bad ID never reaches a `::uuid` cast as an error.
