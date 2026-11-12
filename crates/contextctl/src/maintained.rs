@@ -32,6 +32,7 @@ use crate::freshness::{
 use crate::schema::ProjectionLifecycle;
 use crate::store::ObjectPath;
 use crate::template::{apply, Context, Patch, Projection, ProjectionState, Rejection, TemplateDef};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Evidence that the §13 prerequisites hold for this deployment.
@@ -96,14 +97,59 @@ pub enum Harvest {
     Failed { reason: String },
 }
 
-/// The maintained head and the cumulative evidence behind it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The schema version a serialized [`MaintainedState`] carries in its one
+/// top-level `schema_version` field. Reading any other version is refused by name.
+pub const MAINTAINED_HEAD_SCHEMA_VERSION: u32 = 1;
+
+/// The maintained head and the cumulative evidence behind it. It serializes as
+/// one JSON object that adds a top-level `schema_version`
+/// ([`MAINTAINED_HEAD_SCHEMA_VERSION`]) to these fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "MaintainedHeadWire", try_from = "MaintainedHeadWire")]
 pub struct MaintainedState {
     pub projection: ProjectionState,
     /// Input id to content digest, as the accepted head incorporated them.
     pub inputs: BTreeMap<String, String>,
     /// The highest window frontier validated by an examined refresh.
     pub covered_through: u64,
+}
+
+/// The serialized form of a [`MaintainedState`]: its fields plus the schema version.
+#[derive(Serialize, Deserialize)]
+struct MaintainedHeadWire {
+    schema_version: u32,
+    projection: ProjectionState,
+    inputs: BTreeMap<String, String>,
+    covered_through: u64,
+}
+
+impl From<MaintainedState> for MaintainedHeadWire {
+    fn from(m: MaintainedState) -> Self {
+        MaintainedHeadWire {
+            schema_version: MAINTAINED_HEAD_SCHEMA_VERSION,
+            projection: m.projection,
+            inputs: m.inputs,
+            covered_through: m.covered_through,
+        }
+    }
+}
+
+impl TryFrom<MaintainedHeadWire> for MaintainedState {
+    type Error = crate::schema::SchemaError;
+
+    fn try_from(w: MaintainedHeadWire) -> Result<Self, Self::Error> {
+        if w.schema_version != MAINTAINED_HEAD_SCHEMA_VERSION {
+            return Err(crate::schema::SchemaError::UnsupportedSchemaVersion {
+                version: w.schema_version,
+                supported: MAINTAINED_HEAD_SCHEMA_VERSION,
+            });
+        }
+        Ok(MaintainedState {
+            projection: w.projection,
+            inputs: w.inputs,
+            covered_through: w.covered_through,
+        })
+    }
 }
 
 /// How the live membership differs from the head's evidence.
