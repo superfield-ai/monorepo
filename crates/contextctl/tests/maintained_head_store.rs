@@ -120,6 +120,14 @@ impl ContextStore for MemoryStore {
         }
         Ok(ack)
     }
+
+    /// This store holds heads for the round trip only. It never purges, so it
+    /// refuses a withdrawal rather than acknowledge one it would not enforce.
+    fn commit_withdrawal(&self, _request: CommitRequest) -> StoreResult<CommitAck> {
+        Err(StoreError::Io(std::io::Error::other(
+            "this test store does not withdraw",
+        )))
+    }
 }
 
 // --- the file store, reopened from its directory ------------------------------

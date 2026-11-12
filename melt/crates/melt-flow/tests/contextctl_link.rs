@@ -82,6 +82,14 @@ impl ContextStore for MemoryStore {
             replayed: false,
         })
     }
+
+    /// This store serves assembly only. It never purges, so it
+    /// refuses a withdrawal rather than acknowledge one it would not enforce.
+    fn commit_withdrawal(&self, _request: CommitRequest) -> StoreResult<CommitAck> {
+        Err(StoreError::Io(std::io::Error::other(
+            "this test store does not withdraw",
+        )))
+    }
 }
 
 /// The store's `sources` objects as a content source: a file at a relative path is the object

@@ -10,9 +10,17 @@
 //! The trait is synchronous, like the flow crate's `LogStore`: a caller whose
 //! backend is asynchronous bridges it the way it bridges that port.
 //!
+//! Withdrawal is part of the port (`contextctl-maintained-enable-on-store-port`):
+//! [`ContextStore::commit_withdrawal`] commits a purge barrier, and from that
+//! commit every read treats what it withdrew as absent. Purge planning and the
+//! barrier ([`crate::purge::plan`], [`crate::purge::withdraw`]) run on any
+//! backend that passes the contract, so a product on its own store can claim
+//! immediate withdrawal truthfully.
+//!
 //! The rest of the store (rotation, retirement, quiescence, read pins, epochs,
-//! erasure, retrieval, compaction, continuation, channels, change feeds and
-//! purge) stays on [`NamespaceStore`] until a product needs it ported.
+//! physical erasure and the cleanup ledger, retrieval, compaction,
+//! continuation, channels and change feeds) stays on [`NamespaceStore`] until
+//! a product needs it ported.
 
 use super::{CommitAck, CommitRequest, NamespaceStore, ObjectPath, StoreResult, StoreSnapshot};
 
@@ -20,14 +28,18 @@ use super::{CommitAck, CommitRequest, NamespaceStore, ObjectPath, StoreResult, S
 pub trait ContextStore {
     /// Heads, retained digests and purge markers at one commit position. A
     /// snapshot never sees a commit made after it was taken. A backend that
-    /// cannot read its state answers an error, never an empty snapshot.
+    /// cannot read its state answers an error, never an empty snapshot. A
+    /// backend records its committed markers with
+    /// [`StoreSnapshot::with_purge_markers`], which also drops every head and
+    /// retained object they withdraw.
     fn snapshot(&self) -> StoreResult<StoreSnapshot>;
 
     /// The committed head revision of `key`, or `None` when no revision is
-    /// committed. A failed read is an error, never `None`.
+    /// committed or that revision's object is withdrawn. A failed read is an
+    /// error, never `None`.
     fn head(&self, key: &str) -> StoreResult<Option<String>>;
 
-    /// A committed object's bytes; an unknown or purged path is `None`.
+    /// A committed object's bytes; an unknown or withdrawn path is `None`.
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>>;
 
     /// Atomically commit one immutable object as the next revision of its
@@ -41,6 +53,15 @@ pub trait ContextStore {
         bytes: &[u8],
         request: CommitRequest,
     ) -> StoreResult<CommitAck>;
+
+    /// Atomically commit a purge barrier: `request.purge_markers` and no
+    /// object. The markers are salted hashes made with the salt of this
+    /// store's snapshots ([`StoreSnapshot::path_marker`],
+    /// [`StoreSnapshot::digest_marker`]). From the acknowledged commit on,
+    /// `head`, `read_object` and `snapshot` treat every path or digest with a
+    /// committed marker as absent, before any physical cleanup. Idempotency
+    /// keys replay and conflict exactly as in [`ContextStore::commit_object`].
+    fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck>;
 }
 
 /// The baseline: stage under the namespace directory, then commit through the
@@ -69,6 +90,11 @@ impl ContextStore for NamespaceStore {
             self.abort(tx);
             return Err(e);
         }
+        self.commit(tx, request)
+    }
+
+    fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck> {
+        let tx = self.begin()?;
         self.commit(tx, request)
     }
 }
