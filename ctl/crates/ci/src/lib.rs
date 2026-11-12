@@ -47,7 +47,7 @@ pub use capacity::{current_capacity_announce, current_capacity_announce_in};
 /// comment on `check_merge_ready`). `forge_workflow::run_ci` and
 /// [`run_ci_script_in`] are the only things that read this name; a
 /// `ci_command` need only know it exists.
-pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
+pub use forge_core::ci_counts::CI_REPORT_ENV;
 
 /// One CI run's test-execution evidence, exactly as a `ci_command` reports it
 /// by writing this shape to the path named in [`CI_REPORT_ENV`].
@@ -448,6 +448,28 @@ pub fn name_infrastructure_class(stderr: &mut String, class: InfrastructureClass
     stderr.push_str(cause);
 }
 
+/// The warning a green run with no readable report carries on its stderr
+/// (`ci-shell-gate-writes-no-test-report-reads-as-executed-zero`). Its counts
+/// read as unknown, and this names the variable and the JSON shape a
+/// consumer's `ci_command` writes so they stop being unknown. forgectl still
+/// parses no command output: the fix belongs in the command.
+pub const NO_REPORT_WARNING: &str = "forgectl: warning: the CI command passed but wrote no \
+test report, so its test counts are unknown. Write one JSON object to the path in \
+FORGECTL_CI_REPORT: {\"collected\": N, \"executed\": M} (optional \"skipped\": \
+[{\"test\": \"...\", \"reason\": \"...\"}]). See \"The CI test report\" in \
+ctl/docs/architecture.md.\n";
+
+/// Append [`NO_REPORT_WARNING`] to `stderr`, once.
+pub fn warn_no_report(stderr: &mut String) {
+    if stderr.contains(NO_REPORT_WARNING.trim()) {
+        return;
+    }
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    stderr.push_str(NO_REPORT_WARNING);
+}
+
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
     run_ci_script_in(command, None, sandbox)
 }
@@ -540,13 +562,18 @@ pub fn run_ci_script_in_with_grants_env(
         ledger_ctx.unwrap_or(&exec::RunLedgerContext::default()),
     );
 
-    let evidence = read_ci_report(&report_path).unwrap_or_default();
+    let report = read_ci_report(&report_path);
+    let report_missing = report.is_none();
+    let evidence = report.unwrap_or_default();
     let _ = std::fs::remove_file(&report_path);
 
     let (interrupted, class) = classify_run(&output, evidence.collected);
     let mut stderr = output.stderr;
     if let Some(class) = class {
         name_infrastructure_class(&mut stderr, class);
+    }
+    if output.success && report_missing {
+        warn_no_report(&mut stderr);
     }
     CiResult {
         green: output.success,
@@ -1171,6 +1198,52 @@ mod tests {
             (r.tests_collected, r.tests_executed),
             (0, 0),
             "a command that writes no report leaves evidence unknown"
+        );
+    }
+
+    /// `ci-shell-gate-writes-no-test-report-reads-as-executed-zero`: a green
+    /// run that wrote no report carries the warning, naming the variable and
+    /// the JSON shape. One that wrote a report, and a red one, do not.
+    #[test]
+    fn a_green_run_with_no_report_carries_the_no_report_warning() {
+        let bare = run_ci_script_in("true", None, None);
+        assert!(bare.green, "{:?}", bare.stderr);
+        assert!(
+            bare.stderr.contains(NO_REPORT_WARNING.trim()),
+            "{:?}",
+            bare.stderr
+        );
+        assert!(
+            bare.stderr.contains("FORGECTL_CI_REPORT"),
+            "{:?}",
+            bare.stderr
+        );
+        assert!(
+            bare.stderr.contains("\"collected\": N"),
+            "{:?}",
+            bare.stderr
+        );
+
+        let reported = run_ci_script_in(
+            &format!(
+                "echo '{{\"collected\": 12, \"executed\": 11}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+            None,
+        );
+        assert!(reported.green, "{:?}", reported.stderr);
+        assert!(
+            !reported.stderr.contains(NO_REPORT_WARNING.trim()),
+            "a run with a report must not warn: {:?}",
+            reported.stderr
+        );
+
+        let red = run_ci_script_in("exit 1", None, None);
+        assert!(
+            !red.stderr.contains(NO_REPORT_WARNING.trim()),
+            "a red run's missing report is a symptom, not news: {:?}",
+            red.stderr
         );
     }
 

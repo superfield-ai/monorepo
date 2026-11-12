@@ -852,12 +852,20 @@ pub(super) fn execute(
                         .map(|class| format!(" infrastructure={class}"))
                         .unwrap_or_default();
                     println!(
-                        "  CI: green={}{}{} collected={} executed={} skipped={} (sha={}) profile={} {}",
+                        "  CI: green={}{}{} {} skipped={} (sha={}) profile={} {}",
                         f.ci_checks_green,
-                        if f.ci_interrupted { " interrupted=true" } else { "" },
+                        if f.ci_interrupted {
+                            " interrupted=true"
+                        } else {
+                            ""
+                        },
                         infrastructure,
-                        f.ci_tests_collected,
-                        f.ci_tests_executed,
+                        // `ci-shell-gate-writes-no-test-report-reads-as-executed-zero`:
+                        // no report reads as unknown, never as zero tests.
+                        forge_core::ci_counts::ci_counts_label(
+                            f.ci_tests_collected,
+                            f.ci_tests_executed
+                        ),
                         f.ci_tests_skipped,
                         f.ci_head_sha.as_deref().unwrap_or("none"),
                         forge_workflow::recorded_ci_profile(db, &id)

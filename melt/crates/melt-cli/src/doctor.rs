@@ -29,6 +29,10 @@ pub const CHECKS: &[(&str, &str)] = &[
 pub const FORGECTL_CONFIG: &str = ".forgectl.yaml";
 pub const GATE_SCRIPT: &str = "scripts/ci-gates.sh";
 
+/// The file a forgectl-mode gate writes its test counts to, `{"collected": N, "executed": M}`. forgectl reads counts
+/// only from it, so a gate that never names it reports every run as unknown.
+pub const REPORT_ENV: &str = "FORGECTL_CI_REPORT";
+
 /// The checks a forgectl-mode gate script runs, each with the cargo command its GitHub workflow runs.
 pub const GATE_CHECKS: &[(&str, &str)] = &[
     ("build", "cargo build --workspace"),
@@ -258,8 +262,8 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Forgectl mode: `.forgectl.yaml` parses and its `ci.command` runs the gate script, the gate script is executable and
-/// runs every check, and no GitHub workflow file sits beside them.
+/// Forgectl mode: `.forgectl.yaml` parses and its `ci.command` runs the gate script, the gate script is executable,
+/// runs every check and writes FORGECTL_CI_REPORT, and no GitHub workflow file sits beside them.
 fn check_forgectl(root: &Path, out: &mut Out) {
     let rel = FORGECTL_CONFIG;
     match read(root, rel) {
@@ -293,6 +297,15 @@ fn check_forgectl(root: &Path, out: &mut Out) {
                         "{GATE_SCRIPT} does not run `{command}`, so the {check} check is missing"
                     ));
                 }
+            }
+            // A comment that names the file writes nothing: only a command line counts.
+            let writes_report = text
+                .lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains(REPORT_ENV));
+            if !writes_report {
+                out.error(format!(
+                    "{GATE_SCRIPT} never writes {REPORT_ENV}, so forgectl records its test counts as unknown"
+                ));
             }
         }
     }
@@ -812,6 +825,40 @@ mod tests {
             FORGECTL_CONFIG,
             |r| fs::write(r.join(FORGECTL_CONFIG), "ci: [unclosed").unwrap(),
             ".forgectl.yaml is not valid YAML",
+        );
+        forgectl_breaks(
+            "fg-noreport",
+            GATE_SCRIPT,
+            |r| {
+                let text = fs::read_to_string(r.join(GATE_SCRIPT)).unwrap();
+                assert!(
+                    text.contains(REPORT_ENV),
+                    "the scaffolded gate writes the report"
+                );
+                fs::write(
+                    r.join(GATE_SCRIPT),
+                    text.replace(REPORT_ENV, "SOME_OTHER_FILE"),
+                )
+                .unwrap()
+            },
+            "scripts/ci-gates.sh never writes FORGECTL_CI_REPORT",
+        );
+        forgectl_breaks(
+            "fg-reportcomment",
+            GATE_SCRIPT,
+            |r| {
+                let text = fs::read_to_string(r.join(GATE_SCRIPT)).unwrap();
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with('#') || !l.contains(REPORT_ENV))
+                    .collect();
+                assert!(
+                    kept.iter().any(|l| l.contains(REPORT_ENV)),
+                    "a comment names the report"
+                );
+                fs::write(r.join(GATE_SCRIPT), kept.join("\n") + "\n").unwrap()
+            },
+            "scripts/ci-gates.sh never writes FORGECTL_CI_REPORT",
         );
         forgectl_breaks(
             "fg-nolint",

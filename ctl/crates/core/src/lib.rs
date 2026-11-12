@@ -25,6 +25,7 @@ pub mod claim_owner;
 mod conditions {
     pub use forge_flow_model::conditions::*;
 }
+pub mod ci_counts;
 pub mod config;
 mod config_keys;
 mod config_layers;

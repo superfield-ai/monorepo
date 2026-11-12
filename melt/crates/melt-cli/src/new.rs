@@ -923,6 +923,10 @@ mod tests {
         assert!(!root.join(".github").exists());
         let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
         assert!(config.contains("scripts/ci-gates.sh"), "{config}");
+        assert!(
+            config.contains("\n  require_test_evidence: true\n"),
+            "a green run with no test report must not merge: {config}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
