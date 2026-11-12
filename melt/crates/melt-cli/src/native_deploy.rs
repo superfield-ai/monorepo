@@ -1170,14 +1170,10 @@ fn worker_api(
     };
     // A scaled replica reads its identity from its melt-cred lease socket and holds no certificate file
     // (`replica_credentials`). Any other worker reads the file model's paths.
-    let (identity, trust) = match c.require(crate::replica_credentials::ENV_CRED_SOCKET) {
-        Ok(socket) => {
-            let scope = c
-                .require(crate::replica_credentials::ENV_CRED_SCOPE)
-                .unwrap_or(crate::replica_credentials::CRED_SCOPE);
-            crate::replica_credentials::identity_from_lease(std::path::Path::new(socket), scope)?
-        }
-        Err(_) => (
+    let lease = melt_worker::ReplicaLease::from_lookup(|k| c.require(k).ok().map(str::to_string));
+    let (identity, trust) = match lease {
+        Some(lease) => lease.identity()?,
+        None => (
             melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
                 .map_err(|e| format!("worker certificate: {e}"))?,
             melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)

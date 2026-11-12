@@ -39,8 +39,6 @@ export class Store extends EventTarget {
   constructor({
     session = 's1',
     actor = 'A',
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: drop the client-side `editor` default; add a `ticket = null`
-    // option (the app-minted join ticket) that the join frame carries instead.
     role = 'editor',
     wsUrl = null,
     // `seedRef` is the version-of-record fixture that seeds THIS session's active
@@ -54,6 +52,9 @@ export class Store extends EventTarget {
     // the studio ext's beforeJoin; watch/viewer roles need none. Sent only when set,
     // so an un-tokened session (and the framework default) is byte-identical.
     token = null,
+    // The app-signed join ticket (frames.md §4.1.1). A server that verifies tickets binds the role the ticket
+    // carries and ignores `role`, so a join with a ticket sends no `role`. Absent, the join frame is unchanged.
+    ticket = null,
     specUrl = '/fixtures/baseline.json',
     seedUrl = '/fixtures/seed.json',
     WebSocketImpl = typeof WebSocket !== 'undefined' ? WebSocket : null,
@@ -64,6 +65,7 @@ export class Store extends EventTarget {
     this.role = role;
     this.seedRef = seedRef;
     this.token = token;
+    this.ticket = ticket;
     this.wsUrl = wsUrlFromLocation(wsUrl);
     this.specUrl = specUrl;
     this.seedUrl = seedUrl;
@@ -124,10 +126,9 @@ export class Store extends EventTarget {
         // 'baseline' and an absent token as "no token presented", so the framework
         // default join frame is unchanged (protocol §8.1). token gates the privileged
         // role; seed pins the version of record for the FIRST joiner of the session.
-        // SCOUT(web-reference-server-bound-chord-role) EDIT: send the server-issued join ticket (new constructor option
-        // `ticket`) in the join frame with `if (this.ticket) joinFrame.ticket = this.ticket;` and stop relying on a
-        // client-chosen `role` (the server ignores it and binds the role the ticket carries).
-        const joinFrame = { t: 'join', session: this.session, actor: this.actor, role: this.role };
+        const joinFrame = { t: 'join', session: this.session, actor: this.actor };
+        if (this.ticket != null && this.ticket !== '') joinFrame.ticket = this.ticket;
+        else joinFrame.role = this.role;
         if (this.seedRef != null && this.seedRef !== '') joinFrame.seed = this.seedRef;
         // SCOUT(studio-token-gate-origin-and-baseline) ADD: carry the agent's one-time vouch secret (new constructor
         // option `vouch`) as `joinFrame.vouch` beside the token, never in the URL query.

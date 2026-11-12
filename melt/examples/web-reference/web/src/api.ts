@@ -15,14 +15,13 @@ export interface OutsideRecord {
   status: string;
 }
 
-// SCOUT(web-reference-server-bound-chord-role) EDIT: replace `role: string` with `ticket: string` to match the new /api/chord body. This interface is the
-// type `api.chord` returns; the chordScreen.ts marker covers only its inline parameter type.
 export interface ChordConfig {
   /** The Chord server's WebSocket address, from the server's configuration. */
   ws: string;
   session: string;
   actor: string;
-  role: string;
+  /** The join ticket the server signed. It carries the role; the Chord server binds only that role. */
+  ticket: string;
 }
 
 /** What went wrong, in terms a user can act on. */
@@ -72,15 +71,13 @@ function isOutsideRecord(value: unknown): value is OutsideRecord {
   );
 }
 
-// SCOUT(web-reference-server-bound-chord-role) EDIT: this guard requires `typeof value.role === "string"` and rejects the new body (a `ticket`, no `role`)
-// as `bad-response`, so the Chord screen would stop booting. Check `ticket` instead.
 function isChordConfig(value: unknown): value is ChordConfig {
   return (
     isRecord(value) &&
     typeof value.ws === "string" &&
     typeof value.session === "string" &&
     typeof value.actor === "string" &&
-    typeof value.role === "string"
+    typeof value.ticket === "string"
   );
 }
 

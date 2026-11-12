@@ -50,8 +50,8 @@ TREE
 expect fail "linking the telemetry store fails" "shows melt-telemetry" \
   env MELT_WORKER_TREE="$work/tree.store.txt" bash "$script"
 
-# Each database crate alone fails.
-for crate in melt-pg melt-data melt-auth postgres-protocol melt-queue; do
+# Each database crate, and the credential store and its vault client, alone fails.
+for crate in melt-pg melt-data melt-auth postgres-protocol melt-queue melt-cred ccsd-protocol; do
   cp "$work/tree.txt" "$work/tree.$crate.txt"
   echo "$crate v0.1.0 (somewhere)" >>"$work/tree.$crate.txt"
   expect fail "$crate in the tree fails" "shows $crate" \

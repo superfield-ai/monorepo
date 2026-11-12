@@ -105,8 +105,7 @@ async fn main() -> BoxResult<()> {
         }
         Some(cmd @ ("backup" | "restore")) => {
             let args: Vec<String> = std::env::args().skip(2).collect();
-            // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: pass the manifest key restore needs (see backup::run_cli);
-            // `data_root()` is a fresh dir with no signing.key on restore.
+            // `backup::run_cli` reads the backup key from `PLATFORM_BACKUP_KEY`, never from the data directory.
             backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
         }
         Some("blueprint-release") => {

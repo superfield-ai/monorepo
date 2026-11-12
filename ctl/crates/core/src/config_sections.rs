@@ -251,6 +251,38 @@ pub struct CiSection {
     pub pessimistic_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pessimistic_disk_bytes: Option<u64>,
+    /// `forgectl-ci-memory-limit-binary-units-and-working-set-flag`: which
+    /// memory figure the `memory=HIGH` flag compares with the limit. Absent is
+    /// `docker_stats`, the figure the flag has always used. An unknown value
+    /// is refused when the file is read.
+    #[serde(default, skip_serializing_if = "MemoryFlagBasis::is_default")]
+    pub memory_flag_basis: MemoryFlagBasis,
+}
+
+/// The memory figure CI's `memory=HIGH` flag is defined on (`ci.memory_flag_basis`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryFlagBasis {
+    /// The `docker stats` peak: usage minus inactive file. It counts active
+    /// page cache, which the kernel can reclaim.
+    #[default]
+    DockerStats,
+    /// The working-set peak: `anon` plus `shmem` from the cgroup's `memory.stat`.
+    WorkingSet,
+}
+
+impl MemoryFlagBasis {
+    /// The value as `.forgectl.yaml` spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryFlagBasis::DockerStats => "docker_stats",
+            MemoryFlagBasis::WorkingSet => "working_set",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == MemoryFlagBasis::default()
+    }
 }
 
 /// `ci.workflow` is a path to the gate flow file. An empty list is the

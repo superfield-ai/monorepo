@@ -87,6 +87,13 @@ describe('Store join frame — seed + token wire fields (§5/§10)', () => {
     expect(frame).toEqual({ t: 'join', session: 's', actor: 'a', role: 'editor' });
   });
 
+  // frames.md §4.1.1: with an app-signed ticket the server binds the ticket's role, so the
+  // client sends the ticket and names no role of its own.
+  it('carries the join ticket and no role when a ticket is set', async () => {
+    const frame = await joinFrameFor({ session: 's', actor: 'a', role: 'editor', ticket: 'abc.def' });
+    expect(frame).toEqual({ t: 'join', session: 's', actor: 'a', ticket: 'abc.def' });
+  });
+
   it('treats empty-string seed/token as unset (never sends blanks)', async () => {
     const frame = await joinFrameFor({ session: 's', actor: 'a', role: 'editor', seedRef: '', token: '' });
     expect('seed' in frame).toBe(false);

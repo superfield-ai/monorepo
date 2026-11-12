@@ -21,7 +21,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -35,10 +35,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use zeroize::Zeroizing;
 
-use crate::lease::{LeaseError, LeaseGrant, LeaseId, LeaseStore, Secret};
+use crate::lease::{LeaseError, LeaseId, LeaseStore};
 
-/// The longest request or reply line, newline included. A secret must fit base64-encoded.
-pub const MAX_LINE: usize = 16 * 1024;
+// The client half and the line limit live in melt-lease, so a process that only leases need not link melt-cred.
+use melt_lease::read_line;
+pub use melt_lease::{parse_refusal, ClientError, LeaseClient, MAX_LINE};
 
 /// Reads the uid of the process at the other end of a connected Unix stream, from the kernel (`SO_PEERCRED`).
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
@@ -293,25 +294,6 @@ fn err_line(e: &LeaseError) -> String {
     }
 }
 
-/// Read one line of at most `MAX_LINE` bytes. `None` at a clean end of stream.
-fn read_line(r: &mut impl BufRead) -> io::Result<Option<Zeroizing<String>>> {
-    let mut buf = Zeroizing::new(Vec::new());
-    let n = r.take(MAX_LINE as u64).read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.last() != Some(&b'\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "line too long or cut",
-        ));
-    }
-    buf.pop();
-    let s = std::str::from_utf8(&buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "line is not UTF-8"))?;
-    Ok(Some(Zeroizing::new(s.to_string())))
-}
-
 fn serve_connection(
     stream: UnixStream,
     store: &LeaseStore,
@@ -364,146 +346,6 @@ fn serve_connection(
         writer.flush()?;
     }
     Ok(())
-}
-
-/// Why a client call failed.
-#[derive(Debug)]
-pub enum ClientError {
-    Io(io::Error),
-    /// The server refused. The error is typed, so a caller can tell `Expired` from `Revoked`.
-    Refused(LeaseError),
-    /// The reply did not follow the wire format.
-    Protocol(String),
-}
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ClientError::Io(e) => write!(f, "melt-cred socket: {e}"),
-            ClientError::Refused(e) => write!(f, "melt-cred refused: {e}"),
-            ClientError::Protocol(what) => write!(f, "melt-cred protocol: {what}"),
-        }
-    }
-}
-
-impl std::error::Error for ClientError {}
-
-impl From<io::Error> for ClientError {
-    fn from(e: io::Error) -> Self {
-        ClientError::Io(e)
-    }
-}
-
-/// Parse an `ERR` reply back into the typed refusal.
-pub fn parse_refusal(rest: &str) -> LeaseError {
-    let mut words = rest.split_ascii_whitespace();
-    let code = words.next().unwrap_or("");
-    let uid = words
-        .find_map(|w| w.strip_prefix("uid="))
-        .and_then(|u| u.parse().ok());
-    match code {
-        "forbidden" => LeaseError::Forbidden {
-            uid: uid.unwrap_or(u32::MAX),
-        },
-        "expired" => LeaseError::Expired,
-        "revoked" => LeaseError::Revoked,
-        "unknown-lease" => LeaseError::UnknownLease,
-        "unknown-scope" => LeaseError::UnknownScope,
-        "ttl-refused" => LeaseError::TtlRefused,
-        "too-many-leases" => LeaseError::TooManyLeases,
-        "unseal" => LeaseError::Unseal,
-        "random" => LeaseError::Random,
-        other => LeaseError::Malformed(other.to_string()),
-    }
-}
-
-/// A client of the melt-cred socket. The server knows it by its process uid.
-pub struct LeaseClient {
-    writer: UnixStream,
-    reader: BufReader<UnixStream>,
-}
-
-impl fmt::Debug for LeaseClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("LeaseClient")
-    }
-}
-
-impl LeaseClient {
-    pub fn connect(path: &Path) -> Result<LeaseClient, ClientError> {
-        let stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        Ok(LeaseClient {
-            writer: stream.try_clone()?,
-            reader: BufReader::new(stream),
-        })
-    }
-
-    /// Send one raw request line and return the reply line. For tests of the wire format.
-    pub fn request_line(&mut self, line: &str) -> Result<Zeroizing<String>, ClientError> {
-        if line.contains('\n') || line.len() >= MAX_LINE {
-            return Err(ClientError::Protocol("request line".into()));
-        }
-        self.writer.write_all(line.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
-        read_line(&mut self.reader)?
-            .ok_or_else(|| ClientError::Protocol("connection closed".into()))
-    }
-
-    fn call(&mut self, line: &str) -> Result<Zeroizing<String>, ClientError> {
-        let reply = self.request_line(line)?;
-        if let Some(rest) = reply.strip_prefix("ERR ") {
-            return Err(ClientError::Refused(parse_refusal(rest)));
-        }
-        Ok(reply)
-    }
-
-    pub fn issue(&mut self, scope: &str, ttl: Duration) -> Result<LeaseGrant, ClientError> {
-        crate::lease::check_scope(scope).map_err(ClientError::Refused)?;
-        let reply = self.call(&format!("ISSUE scope={scope} ttl={}", ttl.as_secs()))?;
-        let bad = || ClientError::Protocol("issue reply".into());
-        let mut words = reply.split_ascii_whitespace();
-        if words.next() != Some("OK") {
-            return Err(bad());
-        }
-        let id = words
-            .next()
-            .and_then(|w| w.strip_prefix("lease="))
-            .ok_or_else(bad)?;
-        let expires_at = words
-            .next()
-            .and_then(|w| w.strip_prefix("expires="))
-            .and_then(|e| e.parse().ok())
-            .ok_or_else(bad)?;
-        Ok(LeaseGrant {
-            id: LeaseId::parse(id).map_err(|_| bad())?,
-            scope: scope.to_string(),
-            expires_at,
-        })
-    }
-
-    pub fn read(&mut self, lease: &LeaseId) -> Result<Secret, ClientError> {
-        let reply = self.call(&format!("READ lease={lease}"))?;
-        let b64 = reply
-            .strip_prefix("SECRET ")
-            .ok_or_else(|| ClientError::Protocol("read reply".into()))?;
-        let mut out = Zeroizing::new(Vec::new());
-        URL_SAFE_NO_PAD
-            .decode_vec(b64, &mut out)
-            .map_err(|_| ClientError::Protocol("secret encoding".into()))?;
-        Ok(Secret::new(out))
-    }
-
-    pub fn revoke(&mut self, lease: &LeaseId) -> Result<(), ClientError> {
-        let reply = self.call(&format!("REVOKE lease={lease}"))?;
-        if reply.as_str() == "OK" {
-            Ok(())
-        } else {
-            Err(ClientError::Protocol("revoke reply".into()))
-        }
-    }
 }
 
 #[cfg(test)]

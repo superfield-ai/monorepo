@@ -39,9 +39,6 @@ sharp = "sharp"
 # 23 October 2026, melt/docs/decisions.md; feature fastenv-backend-trait).
 # melt-cred links ccsd-protocol for the CCSD socket client. Step 7 of "Buy versus
 # build" decides it: two products need the protocol, so it is a Superfield library.
-# SCOUT(web-reference-server-bound-chord-role) DOC: decision pending: if the role signer comes from studio's
-# chord-server-rs and web-reference links it in normal dependencies, the "dev-dependency only" line below changes
-# (the melt row already allows studio). If the signer is built inside web-reference, nothing here changes.
 # examples/web-reference tests link studio's chord-server-rs, the Chord server and Vamp's publication checks, as a
 # dev-dependency only (feature melt-web-reference-app).
 # melt-test links ccsd-core for tests only: its `ccsd` module, behind the optional `ccsd-broker` feature, puts the real

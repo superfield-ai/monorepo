@@ -25,25 +25,20 @@ use fastenv::backend::IncarnationId;
 use fastenv::reservations::Replica;
 use melt_cred::kms::{Kms, KEY_LEN};
 use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
-use melt_cred::socket::{LeaseClient, LeaseServer, ServerHandle, ServerOptions};
+use melt_cred::socket::{LeaseServer, ServerHandle, ServerOptions};
 use melt_runtime::scheduler_launcher::ReplicaCredentials;
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::transport::{QuicControllerClient, WorkerScope};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The replica's lease socket.
-pub const ENV_CRED_SOCKET: &str = "MELT_CRED_SOCKET";
-/// The scope the replica leases on that socket.
-pub const ENV_CRED_SCOPE: &str = "MELT_WORKER_CRED_SCOPE";
-/// The tenant the replica's certificate is enrolled under.
-pub const ENV_TENANT: &str = "MELT_WORKER_TENANT";
-/// The scope that holds the replica's queue API credential.
-pub const CRED_SCOPE: &str = "queue-worker";
+// The replica variable names and the reader live in melt-worker, so any worker binary reads its identity the same
+// way (feature melt-worker-replica-identity-from-lease).
+pub use melt_worker::replica_lease::{CRED_SCOPE, ENV_CRED_SCOPE, ENV_CRED_SOCKET, ENV_TENANT};
 /// Names a scaled replica's template may not set: the credential's own, and the certificate file paths of the
 /// file model, because a scaled replica holds no long-lived secret file.
 pub const OWNED_ENV: [&str; 6] = [
@@ -427,37 +422,6 @@ impl ReplicaCredentials for QueueReplicaCredentials {
         self.unserve(replica, &inc);
         Ok(())
     }
-}
-
-/// What a replica reads from its lease socket: its client identity and the CA it trusts for the API server.
-/// One lease, read once and revoked. Nothing is written to disk.
-pub fn identity_from_lease(
-    socket: &Path,
-    scope: &str,
-) -> Result<(melt_quic::Identity, melt_quic::Trust), String> {
-    let mut c = LeaseClient::connect(socket)
-        .map_err(|e| format!("{ENV_CRED_SOCKET} {}: {e:?}", socket.display()))?;
-    let grant = c
-        .issue(scope, Duration::from_secs(30))
-        .map_err(|e| format!("lease on {scope}: {e:?}"))?;
-    let secret = c
-        .read(&grant.id)
-        .map_err(|e| format!("lease read on {scope}: {e:?}"))?;
-    let _ = c.revoke(&grant.id);
-    let v: Value = serde_json::from_slice(secret.expose())
-        .map_err(|_| format!("the {scope} credential is not the expected bundle"))?;
-    let field = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_str)
-            .map(|s| Zeroizing::new(s.to_owned()))
-            .ok_or_else(|| format!("the {scope} credential has no {k}"))
-    };
-    let identity =
-        melt_quic::Identity::from_pem(field("cert_pem")?.as_bytes(), field("key_pem")?.as_bytes())
-            .map_err(|e| format!("the leased certificate does not load: {e}"))?;
-    let trust = melt_quic::Trust::from_ca_pem(field("ca_pem")?.as_bytes())
-        .map_err(|e| format!("the leased CA does not load: {e}"))?;
-    Ok((identity, trust))
 }
 
 #[cfg(test)]

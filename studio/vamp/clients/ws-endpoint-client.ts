@@ -39,6 +39,9 @@
 // vector's `observe()` call — the runner records that as a per-vector client
 // error, never a silent pass.
 
+import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
 import { WebSocket } from 'ws';
 
 import type { ConformanceClient, ConformanceClientFactory, Vector } from '../conformance-runner';
@@ -63,6 +66,23 @@ function httpOriginFromWsUrl(wsUrl: string): string {
 }
 
 let sessionCounter = 0;
+
+/**
+ * A join ticket for (session, actor, role), when `CHORD_JOIN_TICKET_KEY_FILE`
+ * names the key the server under test verifies tickets with (chord/frames.md
+ * §4.1.1). chord-server-rs binds only a ticket's role and refuses a join
+ * without one, so this client acts as the app that holds the key. With no key
+ * the join carries no ticket, as before.
+ */
+function joinTicket(session: string, actor: string, role: string): string | undefined {
+  const path = process.env.CHORD_JOIN_TICKET_KEY_FILE;
+  if (!path) return undefined;
+  const key = readFileSync(path, 'utf8').trim();
+  const exp = Math.floor(Date.now() / 1000) + 120;
+  const payload = Buffer.from(JSON.stringify({ session, actor, role, exp }), 'utf8');
+  const mac = createHmac('sha256', key).update(payload).digest('hex');
+  return `${payload.toString('hex')}.${mac}`;
+}
 
 /**
  * Drive one real `/ws` round trip for `vector`: join (a fresh session so
@@ -97,7 +117,8 @@ function driveOverWs(wsUrl: string, vector: Vector): Promise<void> {
     ws.on('error', (err: Error) => finish(err));
 
     ws.on('open', () => {
-      ws.send(JSON.stringify({ t: 'join', session, actor: 'A', role: DRIVING_ROLE }));
+      const ticket = joinTicket(session, 'A', DRIVING_ROLE);
+      ws.send(JSON.stringify({ t: 'join', session, actor: 'A', role: DRIVING_ROLE, ...(ticket ? { ticket } : {}) }));
     });
 
     ws.on('message', (data: Buffer) => {

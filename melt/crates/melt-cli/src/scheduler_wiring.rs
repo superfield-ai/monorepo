@@ -2062,7 +2062,7 @@ pub(crate) mod tests {
     /// authority. The test acts as the replica: it reads its identity from its socket.
     #[test]
     fn a_scaled_replica_is_enrolled_before_it_starts_and_revoked_when_it_is_replaced() {
-        use crate::replica_credentials::{identity_from_lease, ENV_CRED_SCOPE, ENV_CRED_SOCKET};
+        use melt_worker::replica_lease::{identity_from_lease, ENV_CRED_SCOPE, ENV_CRED_SOCKET};
         let pki = Pki::new();
         let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
         let stb = stub(&pki, &ctrl, &server_id);
@@ -2943,7 +2943,7 @@ mod real_queue_tests {
     /// test then acts as the replica: it reads its identity from its melt-cred lease socket, connects over mutual
     /// TLS, and registers. `skip_enrollment` is the defeat run.
     fn replica_against_the_real_api(skip_enrollment: bool) -> Option<ReplicaRun> {
-        use crate::replica_credentials::{
+        use melt_worker::replica_lease::{
             identity_from_lease, ENV_CRED_SCOPE, ENV_CRED_SOCKET, ENV_TENANT,
         };
         use melt_worker::{Api, Lifecycle, QuicWorkerApi, WorkerIdentity};
