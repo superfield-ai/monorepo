@@ -790,7 +790,14 @@ a failed read as an error. A caller propagates it and never treats it as an abse
 head or an empty snapshot. `NamespaceStore` implements it,
 and `freshness::pin`, `template::retain_pinned` and `template::load_pinned` take
 it, so a maintained projection can be pinned, retained and refreshed against any
-backend that passes the contract. The contract is a library item,
+backend that passes the contract. `maintained::retain_maintained` and
+`maintained::load_maintained` take it too: they commit and read a whole
+`MaintainedState` (projection, input digests and `covered_through`) at
+`projections/<id>` under an expected head, at a revision derived from the
+record's bytes, so a restarted worker refreshes against the same evidence. A
+record `retain_pinned` wrote there has no input evidence. `load_maintained`
+refuses it by name (`LifecycleError::NoInputEvidence`) rather than loading a head
+with no inputs, and purge planning reads the certificate of either record. The contract is a library item,
 `store::contract::conformance`, compiled only under the `store-contract` cargo
 feature, so a product runs it against its own store from a test;
 `tests/store_port.rs` runs it against the file and in-memory stores. Retrieval, compaction, continuation,

@@ -683,3 +683,45 @@ fn a_projection_without_a_certificate_is_not_withdrawn_because_nothing_says_it_d
     assert!(p.projections.iter().all(|a| a.id != "plain"));
     let _ = BTreeMap::<String, String>::new();
 }
+
+#[test]
+fn a_retained_maintained_head_built_from_the_source_is_withdrawn_like_a_pinned_one() {
+    use contextctl::maintained::{load_maintained, retain_maintained, MaintainedState};
+    let w = world("maintained");
+    // The same content as a pinned briefing, retained as a maintained head
+    // with its input evidence.
+    let mut projection = pinned_projection(
+        &w.store,
+        "roadmap-notes",
+        "notes quoting SECRET",
+        DependencyCertificate {
+            subject: "roadmap-notes".into(),
+            live_heads: vec![head("sources/restricted-roadmap", "r2")],
+            ..DependencyCertificate::default()
+        },
+    );
+    projection.projection.lifecycle = ProjectionLifecycle::Maintained;
+    let pinned_head = w.store.head("projections/roadmap-notes").unwrap();
+    let state = MaintainedState {
+        projection,
+        inputs: BTreeMap::from([(
+            "sources/restricted-roadmap".to_string(),
+            sha256_hex(b"roadmap v2 SECRET"),
+        )]),
+        covered_through: 3,
+    };
+    retain_maintained(&w.store, &state, Some(&pinned_head), "test").unwrap();
+    assert!(load_maintained(&w.store, "roadmap-notes")
+        .unwrap()
+        .is_some());
+
+    let p = plan(&w.store, &subject(&w)).unwrap();
+    assert!(
+        p.projections.iter().any(|a| a.id == "roadmap-notes"),
+        "purge planning reads a maintained head's certificate"
+    );
+    purge_now(&w, "b-maintained");
+    assert_eq!(load_maintained(&w.store, "roadmap-notes").unwrap(), None);
+    assert!(!w.store.heads().contains_key("projections/roadmap-notes"));
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
