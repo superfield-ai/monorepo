@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use forge_core::config::MemoryFlagBasis;
+
 use crate::gates::{self, Tracker};
 use crate::log::RunLog;
 
@@ -146,6 +148,32 @@ pub fn parse_size(text: &str) -> Option<u64> {
     Some((number * factor) as u64)
 }
 
+/// Bytes in a `docker run --memory` value (`12g`, `12GiB`, `512m`,
+/// `12884901888`). docker reads every unit of the flag as binary, with or
+/// without `i` and `b`, so `12g` is 12 GiB. [`parse_size`] keeps the printed
+/// units of a `docker stats` figure, where `kB` and `GiB` differ.
+pub fn parse_memory_flag(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let unit = unit.strip_suffix('b').unwrap_or(&unit);
+    let unit = unit.strip_suffix('i').unwrap_or(unit);
+    let power = match unit {
+        "" => 0,
+        "k" => 1,
+        "m" => 2,
+        "g" => 3,
+        "t" => 4,
+        "p" => 5,
+        _ => return None,
+    };
+    Some((number * 1024.0_f64.powi(power)) as u64)
+}
+
 /// `(used, limit)` from a `docker stats` memory column, `6.3GiB / 8GiB`.
 pub fn parse_mem_usage(text: &str) -> Option<(u64, u64)> {
     let (used, limit) = text.trim().split_once('/')?;
@@ -168,6 +196,9 @@ pub struct Summary {
     /// reading ever succeeded.
     pub oom_kill: Option<u64>,
     pub memory_limit_bytes: Option<u64>,
+    /// Which peak [`Summary::memory_high`] compares with the limit
+    /// (`ci.memory_flag_basis`).
+    pub memory_flag_basis: MemoryFlagBasis,
     /// Cpu time of the run's containers in microseconds, from `cpu.stat`.
     /// `None` when no reading ever succeeded.
     pub cpu_time_usec: Option<u64>,
@@ -179,9 +210,18 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Whether the peak passed [`MEMORY_FLAG_PERCENT`] of the limit.
+    /// The peak the flag is defined on: the `docker stats` one, or the
+    /// working set when the project chose that basis.
+    pub fn flagged_peak_bytes(&self) -> Option<u64> {
+        match self.memory_flag_basis {
+            MemoryFlagBasis::DockerStats => self.peak_memory_bytes,
+            MemoryFlagBasis::WorkingSet => self.peak_working_set_bytes,
+        }
+    }
+
+    /// Whether the basis's peak passed [`MEMORY_FLAG_PERCENT`] of the limit.
     pub fn memory_high(&self) -> bool {
-        match (self.peak_memory_bytes, self.memory_limit_bytes) {
+        match (self.flagged_peak_bytes(), self.memory_limit_bytes) {
             (Some(peak), Some(limit)) if limit > 0 => {
                 peak.saturating_mul(100) > limit.saturating_mul(MEMORY_FLAG_PERCENT)
             }
@@ -205,6 +245,7 @@ impl Summary {
             "memory_limit_bytes": self.memory_limit_bytes,
             "memory_high": self.memory_high(),
             "memory_flag_percent": MEMORY_FLAG_PERCENT,
+            "memory_flag_basis": self.memory_flag_basis.as_str(),
             "cpu_time_usec": self.cpu_time_usec,
         })
     }
@@ -219,6 +260,8 @@ pub struct Config {
     pub note: Option<PathBuf>,
     /// The memory limit the run asked for, used until docker reports one.
     pub limit_hint: Option<u64>,
+    /// Which peak the memory flag compares with the limit.
+    pub memory_flag_basis: MemoryFlagBasis,
     pub interval: Duration,
 }
 
@@ -476,6 +519,7 @@ pub fn start(config: Config, docker: Arc<dyn Docker>) -> Watch {
         let mut state = State::new(
             Summary {
                 memory_limit_bytes: config.limit_hint,
+                memory_flag_basis: config.memory_flag_basis,
                 ..Summary::default()
             },
             now_secs().saturating_sub(2),
@@ -553,6 +597,7 @@ mod tests {
                 log: Some(log.clone()),
                 note: Some(dir.join("live").join("slot-0.json")),
                 limit_hint: None,
+                memory_flag_basis: MemoryFlagBasis::DockerStats,
                 interval: Duration::from_millis(100),
             },
             log,
@@ -671,6 +716,62 @@ mod tests {
         calm.peak_memory_bytes = Some(5 * 1024 * 1024 * 1024);
         assert!(!calm.memory_high(), "5 of 8 GiB is not");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `forgectl-ci-memory-limit-binary-units-and-working-set-flag`: docker
+    /// reads every unit of `--memory` as binary, so the hint does too. A
+    /// `docker stats` figure keeps its printed units.
+    #[test]
+    fn the_memory_flag_is_parsed_in_binary_units_and_stats_keep_theirs() {
+        let twelve_gib = 12 * 1024 * 1024 * 1024;
+        for flag in ["12g", "12G", "12gb", "12GiB", "12gib", "12884901888"] {
+            assert_eq!(parse_memory_flag(flag), Some(twelve_gib), "{flag}");
+        }
+        assert_eq!(parse_memory_flag("512m"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_memory_flag("100k"), Some(100 * 1024));
+        assert_eq!(parse_memory_flag("12x"), None);
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let (used, limit) = parse_mem_usage("6.3GiB / 8GiB").unwrap();
+        assert_eq!(used, (6.3 * gib) as u64);
+        assert_eq!(limit, 8 * 1024 * 1024 * 1024);
+        assert_eq!(parse_size("100kB"), Some(100_000));
+    }
+
+    /// With the working-set basis, a run whose `docker stats` peak is 90
+    /// percent of the limit and whose working set is 30 percent is not
+    /// flagged. With the default basis the same run is.
+    #[test]
+    fn the_working_set_basis_flags_on_the_working_set_peak() {
+        let limit: u64 = 10 * 1024 * 1024 * 1024;
+        let run = Summary {
+            peak_memory_bytes: Some(limit / 10 * 9),
+            peak_working_set_bytes: Some(limit / 10 * 3),
+            memory_limit_bytes: Some(limit),
+            ..Summary::default()
+        };
+        assert_eq!(run.memory_flag_basis, MemoryFlagBasis::DockerStats);
+        assert!(run.memory_high(), "the default basis flags 90 percent");
+        assert_eq!(run.run_end_fields()["memory_flag_basis"], "docker_stats");
+
+        let working = Summary {
+            memory_flag_basis: MemoryFlagBasis::WorkingSet,
+            ..run.clone()
+        };
+        assert!(!working.memory_high(), "a 30 percent working set is not");
+        let fields = working.run_end_fields();
+        assert_eq!(fields["memory_high"], false);
+        assert_eq!(fields["memory_flag_basis"], "working_set");
+
+        let busy = Summary {
+            peak_working_set_bytes: Some(limit / 10 * 9),
+            ..working
+        };
+        assert!(busy.memory_high(), "a 90 percent working set is flagged");
+        let unknown = Summary {
+            peak_working_set_bytes: None,
+            ..busy
+        };
+        assert!(!unknown.memory_high(), "no working set reading, no flag");
     }
 
     #[test]

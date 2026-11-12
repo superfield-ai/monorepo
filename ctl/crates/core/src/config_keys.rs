@@ -81,6 +81,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "groups",
             "image",
             "max_concurrent",
+            "memory_flag_basis",
             "memory_headroom",
             "min_free_disk_bytes",
             "oci_registry",
