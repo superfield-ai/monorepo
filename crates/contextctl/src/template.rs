@@ -361,7 +361,8 @@ pub fn render_markdown(template: &TemplateDef, projection: &Projection) -> Strin
 
 // --- whole-document validation ----------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reason {
     TemplateMismatch {
         patch: (String, String),
@@ -489,7 +490,12 @@ pub fn validate_document(
 
 // --- patches -----------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The schema version a serialized [`Patch`] carries in its one top-level
+/// `schema_version` field. Reading any other version is refused by name.
+pub const PATCH_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PatchOp {
     /// Add content to a section that is absent now.
     Add {
@@ -522,7 +528,8 @@ impl PatchOp {
 }
 
 /// How exact the projection base must be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BasePolicy {
     /// The projection must still be at exactly the base revision.
     ExactRevision,
@@ -531,7 +538,11 @@ pub enum BasePolicy {
     TouchedSections,
 }
 
-#[derive(Debug, Clone)]
+/// A candidate edit. It serializes as one JSON object that adds a top-level
+/// `schema_version` ([`PATCH_SCHEMA_VERSION`]) to these fields, so a worker with
+/// no database can carry it to the server that applies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "PatchWire", try_from = "PatchWire")]
 pub struct Patch {
     pub template_id: String,
     pub template_revision: String,
@@ -543,8 +554,58 @@ pub struct Patch {
     pub incorporates: BTreeSet<String>,
 }
 
+/// The serialized form of a [`Patch`]: its fields plus the schema version.
+#[derive(Serialize, Deserialize)]
+struct PatchWire {
+    schema_version: u32,
+    template_id: String,
+    template_revision: String,
+    base_projection_revision: String,
+    base_policy: BasePolicy,
+    editor: String,
+    ops: Vec<PatchOp>,
+    incorporates: BTreeSet<String>,
+}
+
+impl From<Patch> for PatchWire {
+    fn from(p: Patch) -> Self {
+        PatchWire {
+            schema_version: PATCH_SCHEMA_VERSION,
+            template_id: p.template_id,
+            template_revision: p.template_revision,
+            base_projection_revision: p.base_projection_revision,
+            base_policy: p.base_policy,
+            editor: p.editor,
+            ops: p.ops,
+            incorporates: p.incorporates,
+        }
+    }
+}
+
+impl TryFrom<PatchWire> for Patch {
+    type Error = crate::schema::SchemaError;
+
+    fn try_from(w: PatchWire) -> Result<Self, Self::Error> {
+        if w.schema_version != PATCH_SCHEMA_VERSION {
+            return Err(crate::schema::SchemaError::UnsupportedSchemaVersion {
+                version: w.schema_version,
+                supported: PATCH_SCHEMA_VERSION,
+            });
+        }
+        Ok(Patch {
+            template_id: w.template_id,
+            template_revision: w.template_revision,
+            base_projection_revision: w.base_projection_revision,
+            base_policy: w.base_policy,
+            editor: w.editor,
+            ops: w.ops,
+            incorporates: w.incorporates,
+        })
+    }
+}
+
 /// A candidate rejected as a whole, with every reason found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejection {
     pub reasons: Vec<Reason>,
 }
