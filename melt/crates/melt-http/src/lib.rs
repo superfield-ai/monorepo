@@ -43,7 +43,7 @@ pub use middleware::{
     bearer_auth, rate_limit, session_auth, session_auth_with, session_logout, BearerRefusal,
     SessionAuthOptions,
 };
-pub use middleware::{Span, SpanObserver};
+pub use middleware::{origin_check, InvalidOrigin, Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
 };

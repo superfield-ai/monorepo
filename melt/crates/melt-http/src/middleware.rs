@@ -1,5 +1,5 @@
 //! Built-in middleware: request ids and spans (always on, see `Server`), bearer auth, browser session
-//! cookies, rate limiting.
+//! cookies, the origin check, rate limiting.
 
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -262,6 +262,90 @@ pub fn bearer_auth(auth: Arc<Authenticator>, scope: Option<&str>) -> Middleware 
             res
         })
     })
+}
+
+/// The web origin given to [`origin_check`] is not one origin: `http://` or `https://`, then a host and an
+/// optional port, with no path, query, fragment, user info, or whitespace. A trailing `/` is allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidOrigin(pub String);
+
+impl std::fmt::Display for InvalidOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not a web origin: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidOrigin {}
+
+/// The configured origin in the form a browser sends: lowercase, no trailing `/`.
+fn web_origin(origin: &str) -> Result<String, InvalidOrigin> {
+    let bad = || InvalidOrigin(origin.to_string());
+    let lower = origin.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix('/').unwrap_or(&lower);
+    let authority = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(bad)?;
+    let clean = !authority.is_empty()
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'));
+    if !clean {
+        return Err(bad());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Refuse a cross-origin state-changing request with 403 (`{"error":"forbidden"}`). It is required in front of
+/// every route a browser session cookie reaches (`session_auth`), because `SameSite=Strict` treats a sibling
+/// subdomain as the same site: a page on `evil.example.test` can post to `app.example.test` with the cookie.
+///
+/// GET, HEAD, and OPTIONS pass untouched: they must change nothing. Every other method is checked:
+///
+/// - Each `Origin` header must equal `web_origin` exactly, as a browser serializes it (`Origin: null` is refused).
+/// - Each `Sec-Fetch-Site` header must be `same-origin`, or `none` (a request the person started, such as a typed
+///   address). `same-site`, `cross-site`, and any other value are refused.
+/// - A request with neither header passes. Every browser melt supports sends `Origin` on a request that is not GET or
+///   HEAD, and `Sec-Fetch-Site` on every request, so only a non-browser client sends neither, and a non-browser
+///   client cannot borrow a person's cookie. Such a client still has to pass the authentication layers behind this
+///   one.
+///
+/// Place it before `session_auth` (the first layer added is the outermost), so a refused request never costs a
+/// revocation lookup. `web_origin` is product configuration, such as `https://app.example.test`; the error names a
+/// value that is not one origin. See "Origin check" in `docs/design/http.md`.
+pub fn origin_check(web_origin_config: &str) -> Result<crate::Middleware, InvalidOrigin> {
+    let allowed = Arc::new(web_origin(web_origin_config)?);
+    Ok(Arc::new(
+        move |req: Request, next: crate::Next| -> BoxFuture<Response> {
+            if cross_origin_write(&req.head, &allowed) {
+                return Box::pin(async {
+                    crate::refusal(crate::StatusCode::FORBIDDEN, "forbidden")
+                });
+            }
+            next.run(req)
+        },
+    ))
+}
+
+/// True when the request changes state and a header says a page on another origin sent it.
+fn cross_origin_write(head: &http::request::Parts, allowed: &str) -> bool {
+    if matches!(
+        head.method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    ) {
+        return false;
+    }
+    let foreign_origin = head
+        .headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .any(|v| v.as_bytes() != allowed.as_bytes());
+    let foreign_fetch = head
+        .headers
+        .get_all("sec-fetch-site")
+        .iter()
+        .any(|v| !matches!(v.as_bytes(), b"same-origin" | b"none"));
+    foreign_origin || foreign_fetch
 }
 
 // SCOUT(platform-onboarding-rate-limit-and-purge) ADD: Platform must limit its open onboarding routes per source
