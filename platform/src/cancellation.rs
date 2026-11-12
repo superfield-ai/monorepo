@@ -174,14 +174,16 @@ fn request_locked(
         ],
     )
     .map_err(dave::pg)?;
-    // SCOUT(platform-request-storage-released-and-bounded) EDIT: when `state` is "canceled" (nothing downstream), set
-    // `expires_at` on this request and on its `source_snapshots` row here, so retention cleanup releases the
-    // snapshot directory and its pin ref.
     c.query(
         "update service_requests set status = $2 where request_id = $1::uuid",
         &[Some(request_id), Some(state)],
     )
     .map_err(dave::pg)?;
+    // A cancel that ends here makes the request's snapshot due for release in this transaction. One still pending
+    // keeps it: the executor may still read it until the cancel ends.
+    if !downstream {
+        requests::expire_snapshot_of(c, request_id)?;
+    }
     // A cancel that ends the request here releases its admission reservation in this transaction, whether or not a
     // dispatch row exists. A cancel still pending keeps it until the request ends (`payments::reconcile_request`).
     crate::payments::reconcile_request(c, request_id).map_err(dave::pg)?;
@@ -482,13 +484,13 @@ fn finish(
         if moved.rows.is_empty() {
             return Ok(());
         }
-        // SCOUT(platform-request-storage-released-and-bounded) EDIT: a cancel that ends (`canceled`, `interrupted`,
-        // `unknown`) sets `expires_at` on the request and its snapshot in this same transaction, so cleanup releases them.
         c.query(
             "update service_requests set status = $2 where request_id = $1::uuid",
             &[Some(request_id), Some(state)],
         )
         .map_err(dave::pg)?;
+        // The cancel ends here, so the snapshot is due for release in the same transaction.
+        requests::expire_snapshot_of(c, request_id)?;
         // The cancel ends here (canceled, interrupted, unknown). The admission reservation ends with it, once.
         crate::payments::reconcile_request(c, request_id).map_err(dave::pg)?;
         c.query(
