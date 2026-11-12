@@ -521,21 +521,26 @@ async fn run_api() -> BoxResult<()> {
     let identity = Identity::from_pem(pki.api.cert_pem.as_bytes(), pki.api.key_pem.as_bytes())?;
     let trust = Trust::from_ca_pem(pki.ca_pem.as_bytes())?;
     let signing = keys::load_or_create(&data_root().await?)?;
-    // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: wrap this verifier in melt-auth's `Authenticator` (with
-    // its revocation store) and pass that to `edge::auth_layer`; a revoked token must answer 401 at the edge.
-    // The store's `melt_pg::Pool` comes from `registry::options_from_env()` (as the audit pool above does). Without
-    // `MELT_DB_*` there is no store: decide and document whether the edge then skips revocation explicitly or
-    // refuses. `Api.verifier` below still feeds `browser_of` and `identify` (edge.rs, api_catalog.rs).
-    let verifier = Arc::new(melt_auth::token::Verifier::new(vec![(
-        keys::KEY_ID.to_string(),
-        *signing.verifying_key(),
-    )]));
+    let verifier =
+        melt_auth::token::Verifier::new(vec![(keys::KEY_ID.to_string(), *signing.verifying_key())]);
+    // Every token the edge takes is checked by melt-auth's Authenticator, which checks revocation on every request
+    // against `revoked_tokens` in the app database (the seed creates it). A store it cannot reach denies the
+    // request. Without `MELT_DB_*` there is no database to record a revocation in, so nothing can be revoked:
+    // the store is explicitly `without_database`, and the Authenticator's other checks still run.
+    let revocations = match registry::options_from_env() {
+        Some(opts) => melt_auth::authenticator::RevocationStore::new(melt_pg::Pool::new(opts, 4)),
+        None => melt_auth::authenticator::RevocationStore::without_database(),
+    };
+    let authenticator = Arc::new(melt_auth::authenticator::Authenticator::new(
+        verifier,
+        revocations,
+    ));
     let api = Arc::new(edge::Api {
         link: edge::Link::new(Client::new(&identity, &trust)?, worker_addr),
         issuer: Arc::new(melt_auth::token::Issuer::new(signing, keys::KEY_ID)),
         origin,
         release: cli_release,
-        verifier: verifier.clone(),
+        authenticator: authenticator.clone(),
         push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
         bootstrap: token.clone(),
@@ -543,7 +548,7 @@ async fn run_api() -> BoxResult<()> {
     // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: add the per-peer open-route rate limit layer here (or
     // inside `edge::auth_layer`'s open arm) so every open route that writes a row answers 429 past the limit.
     let mut server =
-        Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
+        Server::new(edge::router(api)).layer(edge::auth_layer(&token, authenticator, audit));
     if let Some(tls) = listen.tls {
         server = server.tls(tls);
     }

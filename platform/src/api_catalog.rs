@@ -976,14 +976,25 @@ pub(crate) async fn identify(api: &Api, req: &Request) -> Result<Caller, Denied>
             crate::edge::record_refusal(api.audit.as_ref(), req, status, code).await;
             Err(Box::new(refuse(status, code)))
         };
-        let Some(claims) = value
-            .strip_prefix("Bearer ")
-            // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: decide whether this check uses the Authenticator
-            // too; the bare Verifier skips revocation, and a revoked agent session must not pass here.
-            .and_then(|t| api.verifier.verify(t, crate::edge::now_secs()).ok())
-        else {
+        let Some(token) = value.strip_prefix("Bearer ").map(str::to_string) else {
             return denied(StatusCode::UNAUTHORIZED, "token_invalid_or_expired").await;
         };
+        // The same Authenticator as the edge's bearer check, so a revoked agent session is refused here too.
+        let auth = api.authenticator.clone();
+        let claims =
+            match tokio::task::spawn_blocking(move || auth.authenticate_claims(&token)).await {
+                Ok(Ok(claims)) => claims,
+                Ok(Err(melt_auth::authenticator::AuthError::StoreUnavailable(_))) | Err(_) => {
+                    return denied(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication_unavailable",
+                    )
+                    .await;
+                }
+                Ok(Err(_)) => {
+                    return denied(StatusCode::UNAUTHORIZED, "token_invalid_or_expired").await;
+                }
+            };
         if !claims.scopes.iter().any(|s| s == SCOPE_AGENT_SELF) || uuid_shape(&claims.sub).is_none()
         {
             return denied(StatusCode::FORBIDDEN, "claimed_agent_required").await;
@@ -993,7 +1004,7 @@ pub(crate) async fn identify(api: &Api, req: &Request) -> Result<Caller, Denied>
             scopes: claims.scopes.clone(),
         });
     }
-    match crate::edge::browser_of(api, req) {
+    match crate::edge::browser_of(api, req).await {
         Some((address, scopes)) if !scopes.is_empty() => Ok(Caller::Browser { address, scopes }),
         _ => {
             crate::edge::record_refusal(

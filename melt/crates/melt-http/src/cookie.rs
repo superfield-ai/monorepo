@@ -1,15 +1,11 @@
-// SCOUT(melt-http-bearer-auth-checks-revocation) DOC: drop the "middleware that reads roles from a cookie"
-// clause from this module doc if cookie_roles is deleted.
-//! Cookie helpers: parse a `Cookie` header, build a hardened `Set-Cookie` value, set and clear a browser
-//! session cookie (`melt_auth::session`), and a middleware that reads roles from a cookie so a demo can
-//! simulate role switching.
-
-use std::sync::Arc;
+//! Cookie helpers: parse a `Cookie` header, build a hardened `Set-Cookie` value, and set and clear a browser
+//! session cookie (`melt_auth::session`). No cookie fills a permission: a cookie is unsigned unless it carries a
+//! melt-auth session token, which `session_auth` checks.
 
 #[cfg(feature = "auth")]
 use melt_auth::session::{Session, Sessions};
 
-use crate::{header, BoxFuture, Middleware, Next, Request, Response};
+use crate::{header, Request, Response};
 
 /// Parse a `Cookie` request header into name and value pairs. Malformed pairs are skipped.
 pub fn parse_cookies(header_value: &str) -> Vec<(String, String)> {
@@ -91,26 +87,6 @@ impl Request {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v)
     }
-}
-
-// SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: copies an unsigned client cookie into `ctx.roles`, which
-// `Router::require` trusts (MELT-N-7). Delete it, or move it behind a `demo` feature that feeds no permission check.
-/// Fill `ctx.roles` from a comma-separated cookie such as `role=editor,viewer`. The cookie is
-/// not signed, so this is for simulated role switching in demos. A request without the cookie
-/// gets no roles.
-pub fn cookie_roles(cookie_name: &str) -> Middleware {
-    let name = cookie_name.to_string();
-    Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
-        if let Some(v) = req.cookie(&name) {
-            req.ctx.roles = v
-                .split(',')
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(str::to_string)
-                .collect();
-        }
-        next.run(req)
-    })
 }
 
 /// Append the `Set-Cookie` that carries a new browser session: `HttpOnly; Secure; SameSite=Strict; Path=/`

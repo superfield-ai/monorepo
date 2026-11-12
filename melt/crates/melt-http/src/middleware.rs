@@ -9,13 +9,11 @@ use anomaly::model::SpanRow;
 #[cfg(feature = "auth")]
 use melt_auth::authenticator::AuthError;
 #[cfg(feature = "auth")]
+use melt_auth::authenticator::Authenticator;
+#[cfg(feature = "auth")]
 use melt_auth::ratelimit::{Decision, RateLimiter};
 #[cfg(feature = "auth")]
 use melt_auth::session::{RestrictedAction, SessionCheck, Sessions};
-// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: import `melt_auth::authenticator::Authenticator` for
-// `bearer_auth` instead of the bare `Verifier`.
-#[cfg(feature = "auth")]
-use melt_auth::token::Verifier;
 
 use crate::{header, BoxFuture, Ctx, Handler, Request, Response, TraceContext};
 #[cfg(feature = "auth")]
@@ -188,54 +186,78 @@ pub(crate) fn observe(inner: Handler, observer: Option<SpanObserver>) -> Handler
 }
 
 #[cfg(feature = "auth")]
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-#[cfg(feature = "auth")]
-fn unauthorized() -> Response {
+fn unauthorized(refusal_kind: BearerRefusal) -> Response {
     let mut res = refusal(StatusCode::UNAUTHORIZED, "unauthorized");
     res.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         header::HeaderValue::from_static("Bearer"),
     );
+    res.extensions_mut().insert(refusal_kind);
     res
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: proposed `pub fn bearer_auth(auth: Arc<Authenticator>,
-// scope: Option<&str>) -> Middleware`. Run `Authenticator::authenticate_claims` off the async workers
-// (spawn_blocking, as `session_auth_with` does) so revocation, the twin check, delegated single use and the class
-// rule apply. A revocation store outage answers 503. This is the one bearer check: no bare-Verifier path outside tests.
-/// Require a valid ES256 bearer token. Every failure is the same 401, so a caller cannot tell
-/// which check failed (AUTH-C-032). With `scope`, a token lacking it gets 403. A scope of `*` in
-/// the token satisfies any requirement.
+/// Why [`bearer_auth`] refused a request. It rides on the refusal as a response extension, so an outer layer can
+/// record the refusal (an audit row, say) without checking the token a second time. The client never sees it.
 #[cfg(feature = "auth")]
-pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BearerRefusal {
+    /// No `Authorization: Bearer` header. 401.
+    Missing,
+    /// The token is forged, expired, revoked, of a class this route does not take, or for another environment.
+    /// 401, the same answer for each (AUTH-C-032).
+    Invalid,
+    /// The token is valid but lacks the route's scope. 403.
+    MissingScope,
+    /// The revocation store could not be reached. 503: the request is denied, never allowed (AUTH-D-009).
+    Unavailable,
+}
+
+/// Require a valid ES256 bearer token, checked by melt-auth's [`Authenticator`] on every request, off the async
+/// workers: signature and expiry, revocation, the twin-versus-production rule, and the class rule (a delegated
+/// token is refused here, since it is single use and only `Authenticator::authenticate_delegated` takes it). It is
+/// melt-http's one bearer check. Every token failure is the same 401, so a caller cannot tell which check failed
+/// (AUTH-C-032). If the revocation store cannot be reached the request gets 503. With `scope`, a token lacking it
+/// gets 403. A scope of `*` in the token satisfies any requirement. Each refusal carries a [`BearerRefusal`]
+/// response extension.
+#[cfg(feature = "auth")]
+pub fn bearer_auth(auth: Arc<Authenticator>, scope: Option<&str>) -> Middleware {
     let scope = scope.map(str::to_string);
     Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
-        let token = req
+        let Some(token) = req
             .header("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
-        // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: `Verifier::verify` skips revocation (token.rs says so).
-        // Replace with the Authenticator check; a revoked token gets the same 401.
-        let claims = token.and_then(|t| verifier.verify(&t, now_secs()).ok());
-        let Some(claims) = claims else {
-            return Box::pin(async { unauthorized() });
+            .map(str::to_string)
+        else {
+            return Box::pin(async { unauthorized(BearerRefusal::Missing) });
         };
-        if let Some(need) = &scope {
-            if !claims.scopes.iter().any(|s| s == need || s == "*") {
-                return Box::pin(async { refusal(StatusCode::FORBIDDEN, "forbidden") });
-            }
-        }
-        let sub = claims.sub.clone();
-        req.ctx.claims = Some(claims);
-        let fut = next.run(req);
+        let auth = auth.clone();
+        let scope = scope.clone();
         Box::pin(async move {
-            let mut res = fut.await;
+            let checked =
+                tokio::task::spawn_blocking(move || auth.authenticate_claims(&token)).await;
+            let claims = match checked {
+                Ok(Ok(claims)) => claims,
+                Ok(Err(AuthError::StoreUnavailable(_))) | Err(_) => {
+                    let mut res = text(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication unavailable",
+                    );
+                    res.extensions_mut().insert(BearerRefusal::Unavailable);
+                    return res;
+                }
+                Ok(Err(_)) => return unauthorized(BearerRefusal::Invalid),
+            };
+            if let Some(need) = &scope {
+                if !claims.scopes.iter().any(|s| s == need || s == "*") {
+                    let mut res = refusal(StatusCode::FORBIDDEN, "forbidden");
+                    res.extensions_mut().insert(BearerRefusal::MissingScope);
+                    return res;
+                }
+            }
+            let sub = claims.sub.clone();
+            req.ctx.claims = Some(claims);
+            let mut res = next.run(req).await;
             res.extensions_mut().insert(Subject(sub));
             res
         })
