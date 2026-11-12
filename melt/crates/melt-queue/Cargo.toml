@@ -15,9 +15,16 @@ melt-quic = { version = "0.1.0", path = "../melt-quic" }
 serde_json = "1"
 sha2 = "0.11.0"
 
+[features]
+# Compiles WorkerApiHandler::recorded_audits, a bounded in-memory copy of accepted worker.audit records, for tests.
+# No release build enables it: the durable audit log is the only record.
+recorded-audits = []
+
 # SCOUT(melt-protocol-dead-surface-removal) ADD: `[features] defeat = []`, the named test feature that compiles the
 # WorkerApiHandler defeat switches; tests/app_ops.rs and tests/payload_handoff.rs need it (a `[[test]]
 # required-features` entry or a self dev-dependency with `features = ["defeat"]`).
 [dev-dependencies]
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+# The crate's own tests read the recorded-audits list (tests/worker_audit.rs).
+melt-queue = { version = "0.1.0", path = ".", features = ["recorded-audits"] }

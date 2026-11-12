@@ -158,6 +158,9 @@ pub enum FailureDisposition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     pub task_id: String,
+    /// The task's claim token. The API server takes the record only while this token is the live claim, and never
+    /// stores it.
+    pub token: String,
     pub agent_type: String,
     pub operation: String,
     pub input_hash: String,
@@ -1278,9 +1281,13 @@ fn run_task<A: Api, H: Handler>(
         r
     });
     let input_hash = hash_hex(task.payload.to_string().as_bytes());
+    // The API server takes an audit only while this worker holds the task's live claim, proven by its token. So
+    // each audit goes before the call that ends the claim (complete, fail or park) and names the outcome that call
+    // reports. The task row says whether the report landed. An audit sent after the claim ended is refused.
     let audit = |operation: &str, output: &[u8], status: &str| {
         let _ = api.audit(&AuditRecord {
             task_id: task.id.clone(),
+            token: task.token.clone(),
             agent_type: cfg.agent_type.clone(),
             operation: operation.into(),
             input_hash: input_hash.clone(),
@@ -1295,70 +1302,57 @@ fn run_task<A: Api, H: Handler>(
         return Processed::Abandoned;
     }
     if lost.load(Ordering::SeqCst) {
-        // Someone else owns this task now. Reporting would be wrong, and the result is dropped.
+        // Someone else owns this task now. Reporting would be wrong, and the result is dropped. The API server
+        // refuses this audit unless the claim is still ours after all.
         audit("run", b"", "claim_lost");
         return Processed::LostClaim;
     }
     match outcome {
         Err(_) => {
+            audit("run", b"", "panicked");
             let disposition = api
                 .fail(&task.id, &task.token, "handler panicked", false)
                 .ok();
-            audit(
-                "run",
-                b"",
-                match disposition {
-                    Some(FailureDisposition::RetryScheduled) => "panicked_retry",
-                    Some(FailureDisposition::Dead) => "panicked_dead",
-                    None => "panicked_unreported",
-                },
-            );
             Processed::Panicked(disposition)
         }
         Ok(Outcome::Done(output)) => {
-            let sent = api
-                .submitting(&task.id, &task.token)
-                .and_then(|()| api.complete(&task.id, &task.token));
-            match sent {
-                Ok(()) => {
-                    audit("run", &output, "completed");
-                    Processed::Completed
-                }
+            if api.submitting(&task.id, &task.token).is_err() {
+                audit("run", b"", "submit_failed");
+                return Processed::LostClaim;
+            }
+            audit("run", &output, "completed");
+            match api.complete(&task.id, &task.token) {
+                Ok(()) => Processed::Completed,
                 Err(_) => {
-                    audit("run", b"", "submit_failed");
+                    audit("run", b"", "complete_failed");
                     Processed::LostClaim
                 }
             }
         }
-        Ok(Outcome::Retry(why)) => match api.fail(&task.id, &task.token, &why, false) {
-            Ok(FailureDisposition::RetryScheduled) => {
-                audit("run", b"", "retry");
-                Processed::Retried
-            }
-            Ok(FailureDisposition::Dead) => {
-                audit("run", b"", "dead");
-                Processed::Dead
-            }
-            Err(_) => {
-                audit("run", b"", "fail_report_failed");
-                Processed::LostClaim
-            }
-        },
+        Ok(Outcome::Retry(why)) => report_fail(api, task, &why, false, "retry", &audit),
         Ok(Outcome::Parked { wake_after }) => park(api, task, wake_after, &audit),
-        Ok(Outcome::Terminal(why)) => match api.fail(&task.id, &task.token, &why, true) {
-            Ok(FailureDisposition::RetryScheduled) => {
-                audit("run", b"", "retry");
-                Processed::Retried
-            }
-            Ok(FailureDisposition::Dead) => {
-                audit("run", b"", "dead");
-                Processed::Dead
-            }
-            Err(_) => {
-                audit("run", b"", "fail_report_failed");
-                Processed::LostClaim
-            }
-        },
+        Ok(Outcome::Terminal(why)) => report_fail(api, task, &why, true, "terminal", &audit),
+    }
+}
+
+/// Audit `status` while the claim is still live, then report a failure. A report that does not land is audited as
+/// `fail_report_failed`, which the API server takes only if the claim is somehow still live.
+fn report_fail<A: Api>(
+    api: &A,
+    task: &Task,
+    why: &str,
+    terminal: bool,
+    status: &str,
+    audit: &dyn Fn(&str, &[u8], &str),
+) -> Processed {
+    audit("run", b"", status);
+    match api.fail(&task.id, &task.token, why, terminal) {
+        Ok(FailureDisposition::RetryScheduled) => Processed::Retried,
+        Ok(FailureDisposition::Dead) => Processed::Dead,
+        Err(_) => {
+            audit("run", b"", "fail_report_failed");
+            Processed::LostClaim
+        }
     }
 }
 
@@ -1373,38 +1367,21 @@ fn park<A: Api>(
     let secs = wake_after
         .as_secs()
         .saturating_add(u64::from(wake_after.subsec_nanos() > 0));
-    let retry = |why: String, status: &str| match api.fail(&task.id, &task.token, &why, false) {
-        Ok(FailureDisposition::RetryScheduled) => {
-            audit("run", b"", status);
-            Processed::Retried
-        }
-        Ok(FailureDisposition::Dead) => {
-            audit("run", b"", status);
-            Processed::Dead
-        }
-        Err(_) => {
-            audit("run", b"", "fail_report_failed");
-            Processed::LostClaim
-        }
-    };
     let Some(secs) = u32::try_from(secs).ok().filter(|s| *s <= MAX_PARK_SECS) else {
         // Never clamped: a shorter park than asked would wake the handler early without saying so.
-        return retry(
-            format!(
-                "parked outcome asked for {secs} seconds, above the {MAX_PARK_SECS} a park allows"
-            ),
-            "park_invalid",
+        let why = format!(
+            "parked outcome asked for {secs} seconds, above the {MAX_PARK_SECS} a park allows"
         );
+        return report_fail(api, task, &why, false, "park_invalid", audit);
     };
+    audit("run", b"", "parked");
     match api.park(&task.id, &task.token, secs) {
-        Ok(()) => {
-            audit("run", b"", "parked");
-            Processed::Parked
+        Ok(()) => Processed::Parked,
+        // The server did not park, so the claim is still ours: it is reported as a retry.
+        Err(ApiError::Unsupported(m)) => {
+            let why = format!("handler parked, but the API server does not offer worker.park ({m})");
+            report_fail(api, task, &why, false, PARK_UNSUPPORTED, audit)
         }
-        Err(ApiError::Unsupported(m)) => retry(
-            format!("handler parked, but the API server does not offer worker.park ({m})"),
-            PARK_UNSUPPORTED,
-        ),
         Err(_) => {
             audit("run", b"", "park_report_failed");
             Processed::LostClaim
@@ -1727,7 +1704,7 @@ mod tests {
             fails[0]
         );
         assert!(!calls.iter().any(|c| c == "complete" || c == "submitting"));
-        assert_eq!(api.audits(), [PARK_UNSUPPORTED]);
+        assert_eq!(api.audits(), ["parked", PARK_UNSUPPORTED]);
 
         // Through the worker loop, the report counts a retry and no park.
         struct OneTask(Recording, AtomicBool);
@@ -1772,7 +1749,7 @@ mod tests {
             let (api, stop) = (api.clone(), stop.clone());
             std::thread::spawn(move || {
                 let end = Instant::now() + Duration::from_secs(30);
-                while api.0.audits().is_empty() && Instant::now() < end {
+                while !api.0.audits().iter().any(|a| a == PARK_UNSUPPORTED) && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 stop.trigger();
@@ -1791,7 +1768,7 @@ mod tests {
             "{calls:?}"
         );
         assert!(calls.iter().any(|c| c.contains("worker.park")), "{calls:?}");
-        assert_eq!(api.0.audits(), [PARK_UNSUPPORTED]);
+        assert_eq!(api.0.audits(), ["parked", PARK_UNSUPPORTED]);
     }
 
     #[test]
