@@ -27,8 +27,6 @@
 // token (`watcher_token.rs`, `fastenv issue-watcher-token`), and its grant is
 // built only by [`watcher_grant`].
 
-// SCOUT(fastenv-volume-open-and-disk-limit-hardening) ADD: `use hmac::{Hmac, Mac};` and a
-// `type HmacSha256 = Hmac<Sha256>;` alias for the token MAC (Cargo.toml already lists hmac).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read};
@@ -37,9 +35,10 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::backend::{IncarnationId, Lifecycle, Refusal};
 use crate::journal::{fresh_uuid, Clock, IncarnationView, Journal};
@@ -97,40 +96,15 @@ fn refuse(field: &str, reason: &str) -> Refusal {
 
 // ---- HMAC-SHA256 ------------------------------------------------------------
 
-// SCOUT(fastenv-volume-open-and-disk-limit-hardening) REMOVE: delete this hand-written HMAC and
-// build the token MAC with `hmac::Hmac<Sha256>` (`hmac` is already a dependency, used in
-// org_vm_guest.rs), e.g. `fn token_mac(key: &[u8]) -> Hmac<Sha256>` via `Mac::new_from_slice`.
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner);
-    outer.finalize().into()
-}
+/// The token MAC: HMAC-SHA256 from the `hmac` crate over the `sha2` digest. A cryptographic primitive is
+/// imported, never hand-written ("Buy versus build", step 5).
+type TokenMac = Hmac<Sha256>;
 
-// SCOUT(fastenv-volume-open-and-disk-limit-hardening) REMOVE: the token check uses the hmac
-// crate's constant-time `Mac::verify_slice` instead; delete this helper once no caller is left.
-/// Equal without an early exit on the first differing byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// A fresh token MAC keyed with `key`. HMAC takes a key of any length, so this never fails.
+fn token_mac(key: &[u8], msg: &[u8]) -> TokenMac {
+    let mut mac = TokenMac::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(msg);
+    mac
 }
 
 // ---- the grant --------------------------------------------------------------
@@ -722,9 +696,9 @@ impl Authority {
 
     fn sign(&self, claims: &Claims) -> Result<Token, Refusal> {
         let body = serde_json::to_vec(claims).map_err(|_| refuse("token", TOKEN_INVALID))?;
-        // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: compute the MAC with
-        // `Hmac<Sha256>` (update with `mac_input(..)`, then `finalize().into_bytes()`).
-        let mac = hmac_sha256(&self.key, &mac_input(&self.svc_gen, &body));
+        let mac = token_mac(&self.key, &mac_input(&self.svc_gen, &body))
+            .finalize()
+            .into_bytes();
         Ok(Token(format!(
             "{TOKEN_PREFIX}.{}.{}.{}",
             self.svc_gen,
@@ -866,10 +840,11 @@ impl Authority {
         }
         let body = hex::decode(parts[2]).map_err(|_| refuse("token", TOKEN_INVALID))?;
         let mac = hex::decode(parts[3]).map_err(|_| refuse("token", TOKEN_INVALID))?;
-        // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: verify with the hmac crate's
-        // `Mac::verify_slice(&mac)` (constant time) in place of `hmac_sha256` plus `ct_eq`.
-        let want = hmac_sha256(&self.key, &mac_input(&self.svc_gen, &body));
-        if !ct_eq(&want, &mac) {
+        // Constant time, from the hmac crate.
+        if token_mac(&self.key, &mac_input(&self.svc_gen, &body))
+            .verify_slice(&mac)
+            .is_err()
+        {
             return Err(refuse("token", TOKEN_INVALID));
         }
         let claims: Claims =
