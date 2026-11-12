@@ -6,7 +6,14 @@
 //! [`crate::password::Passwords::must_rotate`]), then issues a session for that subject here. The token is
 //! a `User`-class token from the shared [`Issuer`], so its lifetime is capped at one hour. The cookie is
 //! always `HttpOnly; Secure; SameSite=Strict; Path=/` with a `Max-Age` no longer than the token's lifetime,
-//! so script cannot read it and another site cannot send it.
+//! so script cannot read it and a page on another site cannot send it.
+//!
+//! `SameSite=Strict` is not enough on its own. A sibling subdomain (`evil.example.test` beside
+//! `app.example.test`) is the same site, so a page there can send a state-changing request that carries the
+//! cookie. An app that serves cookie sessions must therefore put `melt_http::origin_check` in front of
+//! `melt_http::session_auth`: it refuses with 403 any request but GET, HEAD, and OPTIONS whose `Origin` is not the
+//! app's configured web origin, or whose `Sec-Fetch-Site` is `same-site` or `cross-site`. See "Origin check" in
+//! `docs/design/http.md`.
 //!
 //! Every request with the cookie goes through [`Sessions::authenticate`]: the signature, the class, the
 //! expiry, and the revocation table are all checked, every time. The authenticator's cache of user tokens is
@@ -306,7 +313,8 @@ impl Sessions {
         self.authenticator.revoke(claims, "sign out")
     }
 
-    /// The `Set-Cookie` value that carries `session`.
+    /// The `Set-Cookie` value that carries `session`. `SameSite=Strict` still lets a sibling subdomain send it, so
+    /// the routes it reaches need `melt_http::origin_check` (module docs).
     pub fn set_cookie_header(&self, session: &Session) -> String {
         format!(
             "{}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
