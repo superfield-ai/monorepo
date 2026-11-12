@@ -11,6 +11,8 @@
 //!   worker A.
 //! - The handler gets the proven task's `created_by` from its row, never from the body, and a child task it enqueues
 //!   with it names the same person (TQ-P-006, feature melt-queue-enqueue-carries-created-by).
+//! - The handler gets the proven task's `job_type` and payload from its row, never from the body, so an app op needs
+//!   no SQL against `task_queue` (feature melt-queue-dead-task-event-and-app-op-task-fields).
 //! - The handler gets the caller's `traceparent` from the body, validated: a task it enqueues with `enqueue_in` in its
 //!   own transaction carries the worker's trace. A malformed value is dropped. The trace context is never identity:
 //!   the binding and the claim proof decide alone (feature melt-queue-app-op-trace-context). Defeat run: a caller
@@ -559,6 +561,22 @@ fn an_app_op_child_task_inherits_the_proven_parents_created_by_and_never_the_bod
         .unwrap();
     assert_eq!(claimed.id, child);
     assert_eq!(claimed.created_by.as_deref(), Some("user-a"));
+}
+
+#[test]
+fn an_app_op_sees_the_proven_tasks_job_type_and_payload_and_never_the_bodys() {
+    let env = Env::new();
+    let (task, token) = env.claimed(AGENT, WORKER, "typed");
+    let mut req = request(AGENT, WORKER, &task, &token);
+    // A body naming another job type or payload must not reach the handler as the task's.
+    req["job_type"] = json!("forged_job");
+    req["payload"] = json!({ "k": "forged" });
+    let (status, body) = call(&env.client, OP, &req);
+    assert_eq!(status, 200, "{body}");
+    let calls = env.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].job_type, "ingest_page");
+    assert_eq!(calls[0].payload, json!({ "k": "typed" }));
 }
 
 #[test]

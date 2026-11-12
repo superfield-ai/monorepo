@@ -129,6 +129,13 @@ pub struct AppOpCall {
     /// ([`Queue::live_claim_created_by`]), never from the request body. A task the handler enqueues on this task's
     /// behalf passes it on with [`crate::NewTask::with_created_by`], so it names the same person (TQ-P-006).
     pub created_by: Option<String>,
+    /// The proven task's `job_type`, read from its row in the claim-proof query ([`Queue::live_claim_task`]), never
+    /// from the request body.
+    pub job_type: String,
+    /// The proven task's payload, read from its row in the same query, never from the request body. With
+    /// `job_type` and `created_by` it means an app op needs no SQL against `task_queue`, whose columns are not a
+    /// product interface.
+    pub payload: Value,
     /// The caller's W3C trace context: the body's `traceparent` when it is a well-formed version 00 value, in
     /// canonical form ([`crate::valid_traceparent`]), and `None` when it is absent or malformed. A malformed value is
     /// dropped, never passed on. A worker's `QuicWorkerApi::raw_call` sends the span of the task its handler runs, so
@@ -966,8 +973,8 @@ impl WorkerApiHandler {
         }
         let task_id = str_field(&req, "task_id");
         let token = str_field(&req, "token");
-        let created_by = match self.prove_claim_created_by(&bound, &task_id, &token) {
-            Ok(by) => by,
+        let task = match self.prove_claim_task(&bound, &task_id, &token) {
+            Ok(t) => t,
             Err(resp) => return resp,
         };
         let traceparent = req
@@ -977,7 +984,9 @@ impl WorkerApiHandler {
         let (status, body) = handler(&AppOpCall {
             binding: bound,
             task_id,
-            created_by,
+            created_by: task.created_by,
+            job_type: task.job_type,
+            payload: task.payload,
             traceparent,
             body: req,
         });
@@ -1987,26 +1996,26 @@ impl WorkerApiHandler {
         task_id: &str,
         token: &str,
     ) -> Result<(), (u16, Vec<u8>)> {
-        self.prove_claim_created_by(bound, task_id, token)
-            .map(|_| ())
+        self.prove_claim_task(bound, task_id, token).map(|_| ())
     }
 
-    /// [`Self::prove_payload_claim`], returning the proven task's `created_by` from the same query.
-    fn prove_claim_created_by(
+    /// [`Self::prove_payload_claim`], returning the proven task's `created_by`, `job_type` and payload from the same
+    /// query.
+    fn prove_claim_task(
         &self,
         bound: &WorkerBinding,
         task_id: &str,
         token: &str,
-    ) -> Result<Option<String>, (u16, Vec<u8>)> {
+    ) -> Result<crate::LiveTask, (u16, Vec<u8>)> {
         self.payload.claim_queries.fetch_add(1, Ordering::SeqCst);
-        match self.queue.live_claim_created_by(
+        match self.queue.live_claim_task(
             task_id,
             token,
             &bound.agent_type,
             &bound.worker_id,
             &bound.incarnation,
         ) {
-            Ok(Some(created_by)) => Ok(created_by),
+            Ok(Some(task)) => Ok(task),
             Ok(None) => Err(self.reject(
                 409,
                 "invalid_token",
