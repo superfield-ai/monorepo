@@ -92,10 +92,26 @@ pub struct ExecOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "limit", rename_all = "kebab-case")]
 pub enum StopReason {
-    WallClock { limit_secs: u64 },
-    CpuTime { limit_secs: u64, used_secs: u64 },
-    Memory { limit_bytes: u64 },
-    Disk { limit_bytes: u64, used_bytes: u64 },
+    WallClock {
+        limit_secs: u64,
+    },
+    CpuTime {
+        limit_secs: u64,
+        used_secs: u64,
+    },
+    Memory {
+        limit_bytes: u64,
+    },
+    Disk {
+        limit_bytes: u64,
+        used_bytes: u64,
+    },
+    /// The disk walk failed, for example on a directory the job made unreadable. A walk that cannot count
+    /// counts as over the limit, never as zero. On the wire it is the `disk` limit.
+    #[serde(rename = "disk")]
+    DiskUnmeasurable {
+        limit_bytes: u64,
+    },
 }
 
 impl fmt::Display for StopReason {
@@ -115,6 +131,10 @@ impl fmt::Display for StopReason {
             StopReason::Disk { limit_bytes, used_bytes } => write!(
                 f,
                 "stopped: the run wrote {used_bytes} bytes, over its disk limit of {limit_bytes} bytes"
+            ),
+            StopReason::DiskUnmeasurable { limit_bytes } => write!(
+                f,
+                "stopped: the run's disk use could not be measured, so it counts as over its disk limit of {limit_bytes} bytes"
             ),
         }
     }
@@ -569,14 +589,19 @@ impl Watch {
             }
         }
         if let Some((paths, limit)) = &self.disk {
-            // SCOUT(fastenv-volume-open-and-disk-limit-hardening) EDIT: `unwrap_or(0)` makes a failed
-            // walk (e.g. `chmod 000` on a filled directory) read as zero bytes, so the limit never
-            // fires (FENV-N-7). A walk error must count as over the limit: return
-            // `StopReason::Disk` (or a new `StopReason::DiskUnmeasurable { limit_bytes }`) on any `Err`.
-            let used: u64 = paths
-                .iter()
-                .map(|p| crate::du::walk_upper_bytes(p).unwrap_or(0))
-                .sum();
+            // A walk that fails (a job can `chmod 000` a filled directory) counts as over the limit,
+            // never as zero bytes.
+            let mut used: u64 = 0;
+            for p in paths {
+                match walk_bytes(p) {
+                    Ok(b) => used = used.saturating_add(b),
+                    Err(_) => {
+                        return Some(StopReason::DiskUnmeasurable {
+                            limit_bytes: *limit,
+                        })
+                    }
+                }
+            }
             if used > *limit {
                 return Some(StopReason::Disk {
                     limit_bytes: *limit,
@@ -597,6 +622,21 @@ impl Watch {
             .any(|n| n.trim().parse::<u64>().unwrap_or(0) > 0);
         killed.then_some(StopReason::Memory { limit_bytes: limit })
     }
+}
+
+/// The bytes the disk limit counts under one path.
+#[cfg(not(test))]
+fn walk_bytes(p: &Path) -> Result<u64> {
+    crate::du::walk_upper_bytes(p)
+}
+
+/// As above. The defeat run of the unreadable-directory test restores the old `unwrap_or(0)`.
+#[cfg(test)]
+fn walk_bytes(p: &Path) -> Result<u64> {
+    if tests::WALK_ERROR_IS_ZERO.with(|d| d.get()) {
+        return Ok(crate::du::walk_upper_bytes(p).unwrap_or(0));
+    }
+    crate::du::walk_upper_bytes(p)
 }
 
 /// `usage_usec` from a cgroup's `cpu.stat`.
@@ -1031,9 +1071,57 @@ mod tests {
         assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
-    // SCOUT(fastenv-volume-open-and-disk-limit-hardening) TEST: add
-    // `a_filled_directory_with_mode_000_trips_the_disk_limit`: the stand-in fills `upper/d`, runs
-    // `chmod 000 upper/d`, then sleeps; the watch stops it on the disk limit instead of reading 0.
+    thread_local! {
+        /// Defeat switch for `walk_bytes`: a failed walk reads as zero bytes again. Per thread, so no other
+        /// test sees it.
+        pub(super) static WALK_ERROR_IS_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Run a stand-in that sleeps over an upper layer holding a filled directory with mode 000.
+    fn run_over_an_unreadable_directory() -> (i32, Option<StopReason>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let upper = dir.path().join("upper");
+        let d = upper.join("d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("big"), vec![0u8; 65_536]).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let script = stand_in(&dir, "exec sleep 2");
+        let watch = Watch {
+            disk: Some((vec![upper], 10_000)),
+            ..Watch::default()
+        };
+        let (code, stopped, _) = stand_in_run(&script, &watch);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (code, stopped)
+    }
+
+    /// A job that fills a directory and then makes it unreadable does not escape the disk limit: the
+    /// failed walk counts as over the limit, never as zero bytes.
+    #[test]
+    fn a_filled_directory_with_mode_000_trips_the_disk_limit() {
+        let (code, stopped) = run_over_an_unreadable_directory();
+        assert_eq!(
+            stopped,
+            Some(StopReason::DiskUnmeasurable {
+                limit_bytes: 10_000
+            })
+        );
+        assert_eq!(code, 137);
+        let wire = serde_json::to_value(stopped.unwrap()).unwrap();
+        assert_eq!(wire["limit"], "disk", "the wire names the disk limit");
+    }
+
+    /// Defeat run: with a failed walk read as zero the same job runs to its end unstopped.
+    #[test]
+    fn defeat_run_a_failed_walk_read_as_zero_lets_the_job_pass_its_disk_limit() {
+        WALK_ERROR_IS_ZERO.with(|d| d.set(true));
+        let (code, stopped) = run_over_an_unreadable_directory();
+        WALK_ERROR_IS_ZERO.with(|d| d.set(false));
+        assert_eq!(stopped, None, "the defeat must let the job pass its limit");
+        assert_eq!(code, 0);
+    }
+
     #[test]
     fn a_run_over_its_disk_limit_is_killed_and_says_why() {
         let dir = TempDir::new().unwrap();
