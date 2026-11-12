@@ -199,7 +199,8 @@ Open decisions: none new. A first-class listing of names that match no held repl
 
 Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`melt-quic`, `docs/decisions.md`, 2026-10-01). Workers never receive database credentials or open Postgres connections (`WorkerConfig::from_config` refuses any database key in the environment).
 
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: an unenrolled or revoked fingerprint is refused at the QUIC connection before any body is buffered; say so here. -->
+The server checks the caller before it reads any of a call's body. `WorkerApiServer` passes `WorkerApiHandler::admit_call` to `melt_quic::Routes::admit`, which runs on every call. A certificate enrolled as neither a worker nor a controller, or a revoked one, gets the same `401 unauthenticated_peer` (or `403 forbidden_caller` for a controller operation) the handler would give, with its body unread, also on a connection it already holds. Such a peer holds at most `melt_quic::CONNECTION_RECEIVE_WINDOW` (8 MiB) of unread data per connection, plus one request head on each of at most `melt_quic::MAX_STREAMS` (128) streams. Each QUIC handshake runs in its own task under `melt_quic::HANDSHAKE_TIMEOUT` (10 s), so a stalled handshake delays no other connection.
+
 `WorkerApiServer` and `WorkerApiHandler` (`crates/melt-queue/src/api.rs`) authenticate every call by the peer's leaf certificate SHA-256 fingerprint (`melt_quic::Peer::fingerprint` and `melt_quic::Identity::fingerprint`) before making any `Queue` call:
 
 - **Worker calls** (`worker.register`, `worker.activity`, `worker.claim`, `worker.wake`, `worker.start`, `worker.heartbeat`, `worker.submitting`, `worker.complete`, `worker.fail`, `worker.audit`, `worker.payload`, `worker.payload_read`, `worker.telemetry`): the caller's certificate fingerprint must be enrolled as a `WorkerBinding { tenant, agent_type, worker_id, incarnation }` that matches the request scope and the current active incarnation for `worker_id`. Unenrolled peers (`401`) and requests that spoof another tenant, agent type, worker ID, or incarnation (`403`) are refused before touching `Queue`. Task-token calls (`start`, `heartbeat`, `submitting`, `complete`, `fail`) also run `Queue::verify_claim_owner` so a worker cannot advance a claim owned by another worker.
@@ -215,12 +216,10 @@ Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`
 Feature `melt-deploy-scaled-worker-credentials`. Every replica `melt deploy scheduler` starts gets its own certificate, bound to its exact incarnation, enrolled before it runs and revoked once it stops. The deploy side (the certificate authority, the lease socket, the environment) is `docs/design/deploy.md`, "Replica credentials". The queue API side is two controller calls on `WorkerApiHandler` (`crates/melt-queue/src/api.rs`), sent by `QuicControllerClient::enroll_worker` and `revoke_worker`:
 
 - `worker.enroll` names `(tenant, agent_type, worker_id, incarnation)` and `fingerprint` (64 lowercase hex, `Identity::fingerprint`). The caller must be an enrolled controller of that tenant (`403 forbidden_caller` or `tenant_mismatch`). A fingerprint already bound to a controller or to another worker binding is refused `409 fingerprint_in_use`. A worker ID bound under another tenant or agent type is refused `403 worker_binding_mismatch`. Repeating an enrollment is a no-op. It calls `enroll_worker`, so a new incarnation under a worker ID supersedes the old one, whose certificate is then refused `403 stale_incarnation`.
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: this item says a revoked certificate is refused `401 unauthenticated_peer` from the next call on; it is refused at the QUIC connection (transport admit check), not with a 401 reply. -->
 - `worker.revoke` names the same scope and the fingerprint. The fingerprint must be bound to exactly that scope (`403 worker_binding_mismatch` otherwise), so a controller cannot revoke another tenant's worker. It calls `revoke_worker_peer`: the certificate is refused `401 unauthenticated_peer` from the next call on. A fingerprint bound to nothing answers `revoked: false`, so a resend after a lost reply is safe.
 
 The launcher (`NativeLauncher::with_credentials`, `ReplicaCredentials`) calls the credential at fixed points: its environment goes into the create, `enroll` runs after `prepare` and before `activate`, and `revoke` runs once the exact incarnation is known stopped or gone, or after a prepared one is removed. An incarnation that cannot be enrolled is removed and never activated. A revocation that fails fails `Launcher::stop`, so the scheduler keeps the capacity held and retries.
 
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: the defeat run here says the unenrolled replica's first call is refused with `401`; it is refused at the QUIC connection, not with a 401 reply. -->
 Tier observed: advisory, the developer host (`docs/design/deploy.md`, "Replica credentials", lists each test). Defeat run: `defeat_run_skipping_enrollment_the_replicas_first_queue_api_call_is_refused` runs the same replica with enrollment skipped, and the real API server refuses its first call, `worker.register`, with `401`.
 
 ## Wake delivery
@@ -297,7 +296,6 @@ Every refusal, reset, lost connection and lost claim aborts the upload, so an ab
 
 A transient failure, such as an API server restart mid-stream, makes the worker resend the whole payload from byte zero under the same live token (`PayloadRetry`: `MELT_PAYLOAD_ATTEMPTS`, default 5, and `MELT_PAYLOAD_BACKOFF_MS`, default 250, doubling to 5 s). A resend whose first send was committed but whose reply was lost gets `payload_already_committed`, which the worker returns as a receipt with `already_committed` set. A cancel ends the stream with an error, and the server stores nothing. A killed server that held a live QUIC connection is noticed by the worker only at the QUIC idle timeout (30 s), so a retry after a crash waits that long.
 
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: this line goes stale if a per-operation default cap or a smaller pre-authorization buffer replaces the 16 MiB `DEFAULT_MAX_BODY`. -->
 `melt-quic`'s buffered path is unchanged: every other operation still reads at most `DEFAULT_MAX_BODY` (16 MiB) into memory, and a larger body is refused.
 
 `FsPayloadSink` (`crates/melt-queue/src/payload.rs`) is the reference sink used by the tests: staging files under `staging/`, committed payloads under `committed/<task>/<name>`, and a commit by hard link that refuses an existing target. An app implements `PayloadSink` for its own store. Melt does not choose where bytes live.
@@ -332,7 +330,6 @@ A database-free worker sometimes needs app state, such as an ingest cursor, an e
 The worker sends a JSON body with its scope (`tenant`, `agent_type`, `worker_id`, `incarnation`), the `task_id` and claim `token` of the task it holds, and any app fields. The API server checks, in order, before the handler runs. Every refusal is a JSON reply:
 
 1. The name must be registered. An unregistered name answers `404 unsupported_op`, as before.
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: "An unenrolled certificate is `401`" goes stale: an unenrolled certificate is refused at the QUIC connection, not with a 401 reply. -->
 2. The caller is bound to its enrolled worker by the same `authorize_worker_call` every built-in worker op runs. An unenrolled certificate is `401`. A certificate bound to another tenant, agent type, worker or incarnation is `403`.
 3. The bound agent type must be one the op allows. Another is `403 agent_type_not_allowed`, even with a live claim.
 4. The live-claim proof runs: the same `Queue::payload_claim_live` proof (through the same helper) both payload directions run. A wrong token, a completed task, or another worker naming this worker's task and token is `409 invalid_token`.
@@ -349,7 +346,6 @@ Tests: `crates/melt-queue/tests/app_ops.rs`, on real Postgres and real mutual-TL
 
 ## Capability and refusal matrix
 
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: the "Authentication of the report's caller" and "Replica certificate enrolled" rows say an unenrolled or revoked replica gets 401; it is refused at the QUIC connection instead. -->
 | Operation                                   | State                                    | Refusal                                                                               |
 | ------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------- |
 | Registration bound to one incarnation       | Built, tested on Postgres                | `NotAccepting`: other incarnation, other type, stopped                                |

@@ -530,7 +530,6 @@ Feature `melt-deploy-scaled-worker-credentials`. Code: `crates/melt-cli/src/repl
 
 The socket runs inside the scheduler process. A replica whose worker restarts after the scheduler restarted finds no socket and fails, and the scheduler replaces it. The API server keeps enrollments in memory, so a restarted API server holds none until the replicas are replaced (unchanged by this feature).
 
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: the revoked and enrollment-skipped rows below say `401 unauthenticated_peer`; update them if the QUIC connection is refused at the transport admit check instead. -->
 | Request | Outcome | Evidence |
 | --- | --- | --- |
 | Enrolled after `prepare`, before `activate`; revoked once stopped | Built, advisory against the launcher's provider double | `a_replica_is_enrolled_after_prepare_and_before_activate_and_revoked_once_stopped` (`melt-runtime/tests/scheduler_launcher.rs`) |

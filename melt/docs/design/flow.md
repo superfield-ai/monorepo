@@ -42,7 +42,7 @@ A park does not use up the task's failure budget (`scheduler.md`, "Parked tasks"
 
 <!-- SCOUT(melt-protocol-dead-surface-removal) DOC: drop `StepRequest::Batch` from the next sentence and the "A `Batch` is a one-item batch" list item below if the variant is removed. -->
 
-The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call`, `StepRequest::Batch` or `StepRequest::Items` with the `InferenceRequest`. A flow file carries no model detail.
+The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call`, `StepRequest::Batch` or `StepRequest::Items` with the `InferenceRequest`. A flow file carries no model detail. The port calls the builder only when it may send a request. A wake that resumes a logged batch handle builds nothing. A builder that cannot build returns a `BuildError`: `SourceChanged` (the source the step reads changed identity) answers `Refused`, and `Other` answers `Failed` (`decisions.md`, 2026-11-12).
 
 * A call answers `Finished`, `Refused`, or `Failed` in the task. A completion with `StopReason::Refused` is `Refused`: a conclusion, never retried. Spend is the usage tokens and the settled cost, and the driver's budget check reads it.
 * A `Batch` is a one-item batch. An `Items` step is a batch of many items keyed by custom id (see "Many items" below). The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.

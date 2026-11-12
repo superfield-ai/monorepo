@@ -32,9 +32,9 @@ struct Inner {
 }
 
 impl ContextStore for MemoryStore {
-    fn snapshot(&self) -> StoreSnapshot {
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
         let s = self.inner.lock().unwrap();
-        StoreSnapshot::new(
+        Ok(StoreSnapshot::new(
             "memory",
             s.seq,
             s.heads.clone(),
@@ -42,11 +42,11 @@ impl ContextStore for MemoryStore {
                 .iter()
                 .map(|(p, (d, _))| (p.clone(), d.clone()))
                 .collect(),
-        )
+        ))
     }
 
-    fn head(&self, key: &str) -> Option<String> {
-        self.inner.lock().unwrap().heads.get(key).cloned()
+    fn head(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(self.inner.lock().unwrap().heads.get(key).cloned())
     }
 
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
@@ -111,13 +111,19 @@ fn put(store: &MemoryStore, path: &str, content: &str) {
 impl ContentSource for StoreSource<'_> {
     fn provenance(&self) -> Provenance {
         Provenance::Caller {
-            revision: format!("memory@{}", self.store.snapshot().current_at),
+            revision: format!(
+                "memory@{}",
+                self.store
+                    .snapshot()
+                    .expect("the memory store reads")
+                    .current_at
+            ),
         }
     }
 
     /// The digest of every retained object's path and content digest, in path order.
     fn source_digest(&self) -> String {
-        let snap = self.store.snapshot();
+        let snap = self.store.snapshot().expect("the memory store reads");
         let mut text = String::new();
         for path in snap.retained_paths() {
             text.push_str(path);

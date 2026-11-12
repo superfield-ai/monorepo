@@ -40,9 +40,9 @@ impl ProductStore {
 }
 
 impl ContextStore for ProductStore {
-    fn snapshot(&self) -> StoreSnapshot {
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
         let t = self.tables.lock().unwrap();
-        StoreSnapshot::new(
+        Ok(StoreSnapshot::new(
             "product",
             t.seq,
             t.heads.clone(),
@@ -50,11 +50,11 @@ impl ContextStore for ProductStore {
                 .iter()
                 .map(|(p, (d, _))| (p.clone(), d.clone()))
                 .collect(),
-        )
+        ))
     }
 
-    fn head(&self, key: &str) -> Option<String> {
-        self.tables.lock().unwrap().heads.get(key).cloned()
+    fn head(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(self.tables.lock().unwrap().heads.get(key).cloned())
     }
 
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {

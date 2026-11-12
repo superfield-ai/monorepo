@@ -37,9 +37,9 @@ struct MemoryStore {
 }
 
 impl ContextStore for MemoryStore {
-    fn snapshot(&self) -> StoreSnapshot {
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
         let s = self.inner.lock().unwrap();
-        StoreSnapshot::new(
+        Ok(StoreSnapshot::new(
             "memory",
             s.seq,
             s.heads.clone(),
@@ -47,11 +47,11 @@ impl ContextStore for MemoryStore {
                 .iter()
                 .map(|(p, (d, _))| (p.clone(), d.clone()))
                 .collect(),
-        )
+        ))
     }
 
-    fn head(&self, key: &str) -> Option<String> {
-        self.inner.lock().unwrap().heads.get(key).cloned()
+    fn head(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(self.inner.lock().unwrap().heads.get(key).cloned())
     }
 
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
@@ -118,10 +118,10 @@ impl ContextStore for MemoryStore {
 struct IgnoresExpectedHeads(MemoryStore);
 
 impl ContextStore for IgnoresExpectedHeads {
-    fn snapshot(&self) -> StoreSnapshot {
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
         self.0.snapshot()
     }
-    fn head(&self, key: &str) -> Option<String> {
+    fn head(&self, key: &str) -> StoreResult<Option<String>> {
         self.0.head(key)
     }
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
@@ -135,6 +135,34 @@ impl ContextStore for IgnoresExpectedHeads {
     ) -> StoreResult<CommitAck> {
         request.expected_heads.clear();
         self.0.commit_object(path, bytes, request)
+    }
+}
+
+/// A store whose backend cannot be read: every read and every commit fails,
+/// as a database that is down does.
+struct Unreadable;
+
+fn backend_down() -> StoreError {
+    StoreError::Io(std::io::Error::other("backend unreachable"))
+}
+
+impl ContextStore for Unreadable {
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
+        Err(backend_down())
+    }
+    fn head(&self, _key: &str) -> StoreResult<Option<String>> {
+        Err(backend_down())
+    }
+    fn read_object(&self, _path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
+        Err(backend_down())
+    }
+    fn commit_object(
+        &self,
+        _path: ObjectPath,
+        _bytes: &[u8],
+        _request: CommitRequest,
+    ) -> StoreResult<CommitAck> {
+        Err(backend_down())
     }
 }
 
@@ -314,6 +342,7 @@ fn a_projection_is_retained_loaded_and_refreshed_on_the_in_memory_store() {
     publish(&store, "src-1");
     let digest = store
         .snapshot()
+        .unwrap()
         .retained_digest("sources/src-1/revisions/r1.jsonl")
         .unwrap()
         .to_string();
@@ -325,7 +354,7 @@ fn a_projection_is_retained_loaded_and_refreshed_on_the_in_memory_store() {
     retain_pinned(&store, &first, None, "alice").unwrap();
     assert_eq!(load_pinned(&store, "dossier").unwrap(), Some(first.clone()));
     assert_eq!(
-        store.head("projections/dossier").as_deref(),
+        store.head("projections/dossier").unwrap().as_deref(),
         Some(first.projection.revision.as_str())
     );
 
@@ -364,7 +393,7 @@ fn a_projection_is_retained_loaded_and_refreshed_on_the_in_memory_store() {
     )
     .unwrap();
     assert_eq!(
-        store.head("projections/dossier").as_deref(),
+        store.head("projections/dossier").unwrap().as_deref(),
         Some(second.projection.revision.as_str())
     );
     assert_eq!(load_pinned(&store, "dossier").unwrap(), Some(second));
@@ -376,6 +405,7 @@ fn a_rejected_patch_leaves_the_in_memory_head_unchanged() {
     publish(&store, "src-1");
     let digest = store
         .snapshot()
+        .unwrap()
         .retained_digest("sources/src-1/revisions/r1.jsonl")
         .unwrap()
         .to_string();
@@ -384,7 +414,7 @@ fn a_rejected_patch_leaves_the_in_memory_head_unchanged() {
     retain_pinned(&store, &first, None, "alice").unwrap();
     publish(&store, "src-2");
     let snapshot = pin(&store, None).unwrap();
-    let before = store.head("projections/dossier");
+    let before = store.head("projections/dossier").unwrap();
 
     let outcome = refresh_at(
         &enabled(),
@@ -406,7 +436,7 @@ fn a_rejected_patch_leaves_the_in_memory_head_unchanged() {
     )
     .unwrap();
     assert!(matches!(outcome, Outcome::Rejected { .. }), "{outcome:?}");
-    assert_eq!(store.head("projections/dossier"), before);
+    assert_eq!(store.head("projections/dossier").unwrap(), before);
     assert_eq!(load_pinned(&store, "dossier").unwrap(), Some(first));
 }
 
@@ -422,4 +452,31 @@ fn a_read_behind_the_acknowledged_commit_is_refused_through_the_port() {
             current_at: 1
         })
     ));
+}
+
+#[test]
+fn a_failed_store_read_is_an_error_never_an_absent_projection() {
+    let store = Unreadable;
+    let err = load_pinned(&store, "dossier").unwrap_err();
+    assert!(
+        matches!(err, LifecycleError::Store(StoreError::Io(_))),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("backend unreachable"), "{err}");
+
+    let digest = contextctl::sha256_hex(b"src-1/r1");
+    let pinned = as_pinned(&maintained_head(digest).projection);
+    let err = retain_pinned(&store, &pinned, None, "alice").unwrap_err();
+    assert!(err.to_string().contains("backend unreachable"), "{err}");
+
+    match pin(&store, None) {
+        Err(FreshnessError::Store(why)) => assert!(why.contains("backend unreachable"), "{why}"),
+        other => panic!("a failed snapshot read must be refused: {other:?}"),
+    }
+}
+
+#[test]
+fn the_conformance_function_reports_a_failed_read() {
+    let err = conformance(&Unreadable, 1).unwrap_err();
+    assert!(err.contains("backend unreachable"), "{err}");
 }

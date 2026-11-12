@@ -2898,9 +2898,6 @@ mod real_queue_tests {
         );
 
         // A caller that is not an enrolled controller reads nothing and drains nothing.
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: `other_id` is enrolled as neither worker nor
-        // controller. Once the transport admit check closes an unenrolled fingerprint's connection, `pending` is no
-        // longer Unknown with `forbidden_caller`; assert the transport refusal instead.
         let stranger = connect(&other_id);
         assert!(
             matches!(stranger.pending("render"), Observed::Unknown { operation } if operation.contains("forbidden_caller"))
@@ -3094,8 +3091,6 @@ mod real_queue_tests {
             "the enrolled replica's first call: {:?}",
             run.register
         );
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: if revocation closes the open connection at the
-        // transport admit check, this call fails as a transport error, not `Rejected("unauthenticated_peer")`.
         match run.after_revoke {
             Some(Err(melt_worker::ApiError::Rejected(m))) => {
                 assert!(m.contains("unauthenticated_peer"), "{m}")
@@ -3116,8 +3111,6 @@ mod real_queue_tests {
         let Some(run) = replica_against_the_real_api(true) else {
             return;
         };
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: once the transport admit check closes an
-        // unenrolled fingerprint's connection, this call fails as a transport error, not a 401 `Rejected` reply.
         match run.register {
             Err(melt_worker::ApiError::Rejected(m)) => {
                 assert!(m.contains("unauthenticated_peer"), "{m}")
