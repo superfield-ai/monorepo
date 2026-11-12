@@ -15,6 +15,13 @@
 //!   [`BlockingClient::call_streaming`]. An operation the server names as reply-streamed is the reverse: its
 //!   handler writes the response through [`ReplyStream`], and a blocking client reads it with
 //!   [`BlockingClient::call_reading`]. A response abandoned midway is reset, never ended as if whole.
+//! - Each handshake runs in a task of its own and must finish within [`HANDSHAKE_TIMEOUT`], so a peer that
+//!   stalls its handshake delays no other connection.
+//! - A blocking server checks each call's peer with [`Routes::admit`] before it reads any of the call's body.
+//!   A refused call gets the check's reply, and its body is never read. What a peer the check refuses can hold
+//!   in the server is bounded per connection: at most [`CONNECTION_RECEIVE_WINDOW`] bytes of unread stream data,
+//!   which QUIC flow control enforces, plus one request head (at most `58 +` [`MAX_OP_LEN`] bytes) on each of
+//!   at most [`MAX_STREAMS`] open streams.
 //!
 //! Frame layout (all integers big-endian):
 //!
@@ -40,16 +47,16 @@ pub use frame::{RequestHead, TraceContext, MAX_OP_LEN};
 pub use identity::{Identity, Trust};
 pub use peer::Peer;
 pub use quinn::{RecvStream, SendStream};
-pub use server::{Call, Responder, ResponseWriter, Server, ServerConnection};
+pub use server::{
+    Call, Responder, ResponseWriter, Server, ServerConnection, CONNECTION_RECEIVE_WINDOW,
+    HANDSHAKE_TIMEOUT, MAX_STREAMS,
+};
 
 // SCOUT(melt-protocol-dead-surface-removal) DOC: the ALPN already fixes the protocol version, so the frame version
 // byte in frame.rs repeats it. If the byte goes, change the "Frame layout" block in the module doc above to drop
 // `version:u8 (1)` from both frames; keep the ALPN as the one version marker.
 /// The ALPN protocol id. A peer that does not offer it cannot connect.
 pub const ALPN: &[u8] = b"melt-quic/1";
-// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: the module doc above says a blocking server buffers an
-// ordinary call up to this cap. State the bound per not-yet-authorized connection (streams times cap) and the
-// fingerprint check that now runs before any body is buffered.
 /// Largest body `read_body` and `Connection::call` accept unless the caller gives another limit.
 pub const DEFAULT_MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest piece of a streamed body a handler or a client holds at once.

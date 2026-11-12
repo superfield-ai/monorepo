@@ -19,11 +19,13 @@ use super::{CommitAck, CommitRequest, NamespaceStore, ObjectPath, StoreResult, S
 /// An authoritative backend for one namespace.
 pub trait ContextStore {
     /// Heads, retained digests and purge markers at one commit position. A
-    /// snapshot never sees a commit made after it was taken.
-    fn snapshot(&self) -> StoreSnapshot;
+    /// snapshot never sees a commit made after it was taken. A backend that
+    /// cannot read its state answers an error, never an empty snapshot.
+    fn snapshot(&self) -> StoreResult<StoreSnapshot>;
 
-    /// The committed head revision of `key`, or `None`.
-    fn head(&self, key: &str) -> Option<String>;
+    /// The committed head revision of `key`, or `None` when no revision is
+    /// committed. A failed read is an error, never `None`.
+    fn head(&self, key: &str) -> StoreResult<Option<String>>;
 
     /// A committed object's bytes; an unknown or purged path is `None`.
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>>;
@@ -44,12 +46,12 @@ pub trait ContextStore {
 /// The baseline: stage under the namespace directory, then commit through the
 /// journal, exactly as callers did with the inherent methods.
 impl ContextStore for NamespaceStore {
-    fn snapshot(&self) -> StoreSnapshot {
-        NamespaceStore::snapshot(self)
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
+        Ok(NamespaceStore::snapshot(self))
     }
 
-    fn head(&self, key: &str) -> Option<String> {
-        NamespaceStore::head(self, key)
+    fn head(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(NamespaceStore::head(self, key))
     }
 
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
