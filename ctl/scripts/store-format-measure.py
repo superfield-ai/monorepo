@@ -86,8 +86,6 @@ def synthetic_feature(i):
         "spec_quality": None,
         "adhoc": False,
         "bumped_now": False,
-        "parallel_safe": False,
-        "parallel_group": None,
         "dependencies": [],
         "acceptance_criteria": [prose(25) for _ in range(5)],
         "test_plan": [prose(12) for _ in range(5)],

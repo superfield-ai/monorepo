@@ -5,17 +5,21 @@
 //! include-claimed is a superset) is proved over generated plans in
 //! `crates/core/src/dag_tests/view.rs`. What only exists at binary scale is the
 //! text and JSON a reader gets, so these are golden-output tests on one plan
-//! that has everything the owner's decision names: touchpoint conflicts, an
+//! that has everything the owner's decision names: a touchpoint overlap, an
 //! unblocked feature another caller has claimed, a blocked feature and a done
 //! one.
 //!
 //! The plan, by group and feature (touchpoints in brackets):
 //!
-//! - `g1`: `base` [src/lib.rs] (done), `lead` [src/lib.rs, not parallel-safe],
+//! - `g1`: `base` [src/lib.rs] (done), `lead` [src/lib.rs],
 //!   `after-lead` [docs/a.md] (needs `lead`)
-//! - `g2`: `clash` [src/lib.rs] (parallel-safe, same file as `lead`)
-//! - `g3`: `docs` [docs/b.md] (parallel-safe)
-//! - `g4`: `held` [web/x.ts] (parallel-safe, claimed by `worker`)
+//! - `g2`: `clash` [src/lib.rs] (same file as `lead`)
+//! - `g3`: `docs` [docs/b.md]
+//! - `g4`: `held` [web/x.ts] (claimed by `worker`)
+//!
+//! Since the owner decisions of 12 November 2026 (`ctl/docs/decisions.md`)
+//! forgectl stores and reports, and integrators enforce: `clash` is picked
+//! beside `lead`, and the overlap is reported rather than refused.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -83,7 +87,7 @@ fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-fn add(repo: &Path, store: &Path, group: &str, id: &str, touch: &str, safe: bool, deps: &[&str]) {
+fn add(repo: &Path, store: &Path, group: &str, id: &str, touch: &str, deps: &[&str]) {
     if !out(&run(repo, store, Some("tester"), &["list-groups"])).contains(&format!("{group} ")) {
         ok(
             repo,
@@ -93,29 +97,25 @@ fn add(repo: &Path, store: &Path, group: &str, id: &str, touch: &str, safe: bool
     }
     let problem = format!("problem of {id}");
     let branch = format!("feature/{id}");
-    ok(
-        repo,
-        store,
-        &[
-            "add-feature",
-            id,
-            &problem,
-            &branch,
-            "--touchpoints",
-            touch,
-            "--acceptance-criteria",
-            "c",
-            "--test-plan",
-            "t",
-        ],
-    );
+    let mut args = vec![
+        "add-feature",
+        id,
+        &problem,
+        &branch,
+        "--acceptance-criteria",
+        "c",
+        "--test-plan",
+        "t",
+    ];
+    // An empty `touch` declares nothing: the undeclared case.
+    if !touch.is_empty() {
+        args.extend_from_slice(&["--touchpoints", touch]);
+    }
+    ok(repo, store, &args);
     for d in deps {
         ok(repo, store, &["add-dependency", id, "--depends-on", d]);
     }
     ok(repo, store, &["group-add-feature", group, id]);
-    if safe {
-        ok(repo, store, &["set-parallel-safe", id, "--safe", "true"]);
-    }
 }
 
 fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -131,20 +131,12 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         "echo one > tracked.txt && git add -A && git commit -qm init",
     );
     let store = root.join("work.plan");
-    add(&repo, &store, "g1", "base", "src/lib.rs", false, &[]);
-    add(&repo, &store, "g1", "lead", "src/lib.rs", false, &["base"]);
-    add(
-        &repo,
-        &store,
-        "g1",
-        "after-lead",
-        "docs/a.md",
-        false,
-        &["lead"],
-    );
-    add(&repo, &store, "g2", "clash", "src/lib.rs", true, &[]);
-    add(&repo, &store, "g3", "docs", "docs/b.md", true, &[]);
-    add(&repo, &store, "g4", "held", "web/x.ts", true, &[]);
+    add(&repo, &store, "g1", "base", "src/lib.rs", &[]);
+    add(&repo, &store, "g1", "lead", "src/lib.rs", &["base"]);
+    add(&repo, &store, "g1", "after-lead", "docs/a.md", &["lead"]);
+    add(&repo, &store, "g2", "clash", "src/lib.rs", &[]);
+    add(&repo, &store, "g3", "docs", "docs/b.md", &[]);
+    add(&repo, &store, "g4", "held", "web/x.ts", &[]);
     ok(&repo, &store, &["set-status", "base", "wontfix"]);
     let claimed = run(&repo, &store, Some("worker"), &["claim", "held"]);
     assert!(
@@ -325,7 +317,7 @@ fn next_is_one_by_default_and_a_subset_of_show_ready() {
 }
 
 #[test]
-fn next_n_skips_a_touchpoint_conflict_and_a_claim_and_says_why() {
+fn next_n_picks_a_touchpoint_overlap_reports_it_and_skips_only_the_claim() {
     let (root, repo, store) = fixture("next-three");
     let o = run(
         &repo,
@@ -336,16 +328,15 @@ fn next_n_skips_a_touchpoint_conflict_and_a_claim_and_says_why() {
     let text = out(&o);
     assert!(o.status.success(), "{text}");
     assert!(text.contains("PRIMARY lead"), "{text}");
+    assert!(
+        text.contains("SPEC clash"),
+        "clash shares src/lib.rs with lead and is picked anyway:\n{text}"
+    );
     assert!(text.contains("SPEC docs"), "{text}");
-    assert!(
-        !text.contains("SPEC clash"),
-        "clash shares src/lib.rs with lead:\n{text}"
-    );
-    assert!(text.contains("Asked for 3, found 2."), "{text}");
-    assert!(
-        text.contains("SKIP (conflict) clash: touchpoints overlap lead at src/lib.rs"),
-        "{text}"
-    );
+    assert!(!text.contains("Asked for 3"), "{text}");
+    assert!(text.contains("OVERLAP lead clash: src/lib.rs"), "{text}");
+    assert!(text.contains("OVERLAP clash lead: src/lib.rs"), "{text}");
+    assert!(!text.contains("SKIP (conflict)"), "{text}");
     assert!(text.contains("SKIP (claimed) held: claimed by"), "{text}");
     assert!(
         text.contains("SKIP (blocked) after-lead: waits on lead"),
@@ -353,14 +344,14 @@ fn next_n_skips_a_touchpoint_conflict_and_a_claim_and_says_why() {
     );
     // Every pick is in `show --ready`.
     let ready = show(&repo, &store, &["--ready"]);
-    for id in ["lead", "docs"] {
+    for id in ["lead", "clash", "docs"] {
         assert!(ready.contains(&format!("> {id} ")), "{ready}");
     }
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn next_n_larger_than_the_ready_set_returns_every_safe_feature_and_does_not_claim() {
+fn next_n_larger_than_the_ready_set_returns_every_ready_feature_and_does_not_claim() {
     let (root, repo, store) = fixture("next-big");
     let o = run(
         &repo,
@@ -375,7 +366,7 @@ fn next_n_larger_than_the_ready_set_returns_every_safe_feature_and_does_not_clai
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert_eq!(picks, vec!["lead", "docs"]);
+    assert_eq!(picks, vec!["lead", "clash", "docs"]);
     // Read-only without --claim: the plan is unchanged.
     let after = show(&repo, &store, &["--claimed"]);
     assert!(after.contains("1 feature(s)"), "{after}");
@@ -405,9 +396,12 @@ fn next_claim_takes_every_pick_and_the_picks_leave_the_ready_set() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(
-        text.contains("Claimed lead for") && text.contains("Claimed docs for"),
-        "{text}"
+        text.contains("Claimed lead for")
+            && text.contains("Claimed clash for")
+            && text.contains("Claimed docs for"),
+        "every pick is claimed as picked, overlap included:\n{text}"
     );
+    assert!(text.contains("OVERLAP lead clash: src/lib.rs"), "{text}");
     // Claimed by the caller itself, they still show as its own ready work;
     // a different caller sees them as unblocked but claimed.
     let other = out(&run(
@@ -417,7 +411,7 @@ fn next_claim_takes_every_pick_and_the_picks_leave_the_ready_set() {
         &["show", "--claimed"],
     ));
     assert!(
-        other.contains("= lead") && other.contains("= docs"),
+        other.contains("= lead") && other.contains("= clash") && other.contains("= docs"),
         "{other}"
     );
     let _ = std::fs::remove_dir_all(root);
@@ -503,7 +497,7 @@ fn show_plan_is_show_full_plus_the_alias_note() {
     for part in [
         "PLAN \u{2014}",
         "NEXT\n  lead (risk 5)",
-        "READY NOW (3 ready, wave of 2)",
+        "READY NOW (3 ready, wave of 3)",
         "THE PLAN",
         "HOW TO WORK THIS",
     ] {
@@ -559,11 +553,14 @@ fn the_next_line_of_show_plan_is_the_first_row_of_next() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A feature whose files a claimed one holds is still offered (owner
+/// decisions of 12 November 2026): the overlap with the claim is reported on
+/// the pick, `claimed`, and `show` keeps its conflict column as a report.
 #[test]
-fn next_does_not_offer_a_feature_that_overlaps_a_claimed_one() {
+fn next_offers_a_feature_that_overlaps_a_claimed_one_and_reports_the_claim() {
     let (root, repo, store) = fixture("claimed-overlap");
-    add(&repo, &store, "g5", "inflight", "api", true, &[]);
-    add(&repo, &store, "g6", "sibling", "api/x.rs", true, &[]);
+    add(&repo, &store, "g5", "inflight", "api", &[]);
+    add(&repo, &store, "g6", "sibling", "api/x.rs", &[]);
     let claimed = run(&repo, &store, Some("worker"), &["claim", "inflight"]);
     assert!(claimed.status.success(), "{}", out(&claimed));
     let o = run(
@@ -574,13 +571,28 @@ fn next_does_not_offer_a_feature_that_overlaps_a_claimed_one() {
     );
     let text = out(&o);
     assert!(o.status.success(), "{text}");
-    assert!(!text.contains("SPEC sibling"), "{text}");
-    assert!(!text.contains("PRIMARY sibling"), "{text}");
+    assert!(text.contains("SPEC sibling"), "{text}");
     assert!(
-        text.contains(
-            "SKIP (conflict) sibling: touchpoints overlap inflight (claimed, in flight) at api/x.rs"
-        ),
+        text.contains("OVERLAP sibling inflight: api/x.rs (claimed, in flight)"),
         "{text}"
+    );
+    assert!(!text.contains("SKIP (conflict)"), "{text}");
+    let json = out(&run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "-n", "5", "--json", "--allow-dirty"],
+    ));
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let sibling = v["picks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "sibling")
+        .unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(
+        sibling["overlaps"],
+        serde_json::json!([{"with": "inflight", "paths": ["api/x.rs"], "claimed": true}])
     );
     let ready = show(&repo, &store, &["--ready"]);
     let line = ready
@@ -657,5 +669,117 @@ fn external_dependency_unresolved_keeps_a_feature_out_of_next_and_show_ready() {
     let text = out(&o);
     assert!(text.contains("SPEC docs"), "{text}");
     assert!(!text.contains("external:web:login-page"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// One group, no dependencies: `a` and `b` both declare `src/lib.rs`, `c`
+/// declares nothing, `d` declares `docs/d.md`. Plan order inside the group is
+/// id order, since every risk is equal.
+fn same_group_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let root = scratch(name);
+    let repo = root.join("work");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -qb main && git config user.email t@t.t && git config user.name t",
+    );
+    sh(
+        &repo,
+        "echo one > tracked.txt && git add -A && git commit -qm init",
+    );
+    let store = root.join("work.plan");
+    add(&repo, &store, "one", "a", "src/lib.rs", &[]);
+    add(&repo, &store, "one", "b", "src/lib.rs", &[]);
+    add(&repo, &store, "one", "c", "", &[]);
+    add(&repo, &store, "one", "d", "docs/d.md", &[]);
+    (root, repo, store)
+}
+
+/// Owner decisions of 12 November 2026: depends_on is the only ordering, and
+/// forgectl reports overlaps and empty declarations rather than refusing them.
+/// A same-group plan therefore yields a full wave, each pick carrying its
+/// report, and none of the retired refusals is printed anywhere.
+#[test]
+fn a_same_group_overlapping_wave_is_full_and_reports_instead_of_refusing() {
+    let (root, repo, store) = same_group_fixture("same-group");
+
+    let o = run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "-n", "3", "--json", "--allow-dirty"],
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    let picks = v["picks"].as_array().unwrap();
+    let ids: Vec<&str> = picks.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["a", "b", "c"], "one group is no longer serial");
+    for p in picks {
+        assert!(p["overlaps"].is_array(), "every pick carries overlaps: {p}");
+    }
+    let pick = |id: &str| picks.iter().find(|p| p["id"] == id).unwrap();
+    assert_eq!(
+        pick("a")["overlaps"],
+        serde_json::json!([{"with": "b", "paths": ["src/lib.rs"], "claimed": false}])
+    );
+    assert_eq!(
+        pick("b")["overlaps"],
+        serde_json::json!([{"with": "a", "paths": ["src/lib.rs"], "claimed": false}])
+    );
+    assert_eq!(pick("c")["overlaps"], serde_json::json!([]));
+    assert_eq!(pick("a")["touchpoints_declared"], true);
+    assert_eq!(pick("c")["touchpoints_declared"], false);
+
+    let retired = |text: &str| {
+        assert!(!text.contains("same group as the primary"), "{text}");
+        assert!(!text.contains("not parallel-safe"), "{text}");
+        assert!(!text.contains("SKIP (conflict)"), "{text}");
+        assert!(
+            !text.contains("touchpoints overlap"),
+            "no touchpoint SKIP line:\n{text}"
+        );
+        assert!(!text.contains("no expected_touchpoints"), "{text}");
+    };
+
+    let next = out(&run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "-n", "3", "--allow-dirty"],
+    ));
+    assert!(next.contains("OVERLAP a b: src/lib.rs"), "{next}");
+    assert!(next.contains("OVERLAP b a: src/lib.rs"), "{next}");
+    assert!(next.contains("UNDECLARED c"), "{next}");
+    retired(&next);
+
+    let explain = out(&run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["select-batch", "--explain", "--allow-dirty"],
+    ));
+    assert!(explain.contains("OVERLAP a b: src/lib.rs"), "{explain}");
+    assert!(explain.contains("UNDECLARED c"), "{explain}");
+    assert!(
+        explain.contains("d: max_speculative was already filled"),
+        "{explain}"
+    );
+    retired(&explain);
+
+    let sb = out(&run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["select-batch", "--json", "--allow-dirty"],
+    ));
+    let v: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert_eq!(v["picks"][1]["overlaps"][0]["with"], "a", "{sb}");
+    assert_eq!(v["picks"][2]["touchpoints_declared"], false, "{sb}");
+
+    for id in ["a", "c"] {
+        let shown = out(&ok(&repo, &store, &["show-feature", id]));
+        assert!(!shown.contains("Parallel safe"), "{shown}");
+        assert!(!shown.contains("Parallel group"), "{shown}");
+    }
     let _ = std::fs::remove_dir_all(root);
 }

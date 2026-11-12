@@ -468,8 +468,11 @@ pub(super) fn execute(
             let n = n as usize;
             let sel = db.next_n(Some(caller), now, n);
             if json {
+                // `overlaps` and `touchpoints_declared` are forgectl's report,
+                // not a refusal: an integrator applies its own file policy.
                 let pick = |i: usize, id: &String| {
                     let f = &db.features[id];
+                    let report = &sel.reports[i];
                     serde_json::json!({
                         "id": id,
                         "role": if i == 0 { "primary" } else { "speculative" },
@@ -478,6 +481,8 @@ pub(super) fn execute(
                         "problem": f.problem,
                         "branch": f.branch_name,
                         "touchpoints": f.expected_touchpoints,
+                        "touchpoints_declared": report.touchpoints_declared,
+                        "overlaps": report.overlaps,
                         "position": db.group_position(id),
                     })
                 };
@@ -511,6 +516,9 @@ pub(super) fn execute(
                     if let Some(pos) = db.group_position(id) {
                         println!("    {}", pos);
                     }
+                }
+                for line in sel.reports.iter().flat_map(|r| r.lines()) {
+                    println!("  {}", line);
                 }
                 if sel.picks.len() < n {
                     println!(
@@ -606,6 +614,7 @@ pub(super) fn execute(
             allow_dirty,
             claim,
             explain,
+            json,
         } => {
             super::plan::deprecated("select-batch", "next -n N");
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
@@ -613,73 +622,62 @@ pub(super) fn execute(
             }
             let caller = caller_of(agent);
             let selection = db.select_batch_with_skips(Some(caller), now, max_speculative);
-            let batch = selection.picks;
-            if batch.is_empty() {
-                println!("No features ready to develop.");
-                return CommandOutcome::ok();
-            }
-            for (i, id) in batch.iter().enumerate() {
-                let f = &db.features[id];
-                let label = if i == 0 { "PRIMARY" } else { "SPEC" };
-                println!(
-                    "  {} {} [{}] {} (risk={})",
-                    label,
-                    id,
-                    f.status,
-                    one_line(&f.problem),
-                    f.risk
-                );
-            }
-            // A wave that came back narrow says why. Silence here is what let
-            // two features that both edit src/lib.rs be proposed together.
-            for skip in &selection.skipped {
-                println!("  SKIP {}", skip);
-            }
-            if explain {
-                // The full accounting: every ready candidate the wave left
-                // out, not only the touchpoint-tested ones printed above.
-                // `select_batch_explain` reuses `select_batch_with_skips` and
-                // the selectors' own predicates rather than re-deriving any
-                // of this — see its doc comment in `dag.rs`.
+            let batch = selection.picks.clone();
+            if json {
+                // The wave and forgectl's report on each pick, and every ready
+                // feature the wave left out. `--claim` still claims the
+                // primary below.
                 let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
-                if explanation.skipped.is_empty() {
-                    println!("EXPLAIN: nothing else was ready.");
-                } else {
-                    println!("EXPLAIN");
-                    for skip in &explanation.skipped {
-                        println!("  {}", skip);
-                    }
-                }
-                // The ordering inputs per eligible candidate, in the order
-                // the selector ranked them: bump first, then priority_rank,
-                // then the legacy plan order, then id. See `forge_core::rank`.
-                println!("ORDER (bump, then rank, then plan_order, then id)");
-                for key in &explanation.ordering {
-                    println!("  {}", key.explain());
-                }
+                let picks: Vec<serde_json::Value> = batch
+                    .iter()
+                    .zip(selection.reports.iter())
+                    .enumerate()
+                    .map(|(i, (id, r))| {
+                        serde_json::json!({
+                            "id": id,
+                            "role": if i == 0 { "primary" } else { "speculative" },
+                            "touchpoints": db.features[id].expected_touchpoints,
+                            "touchpoints_declared": r.touchpoints_declared,
+                            "overlaps": r.overlaps,
+                        })
+                    })
+                    .collect();
+                let skipped: Vec<serde_json::Value> = explanation
+                    .skipped
+                    .iter()
+                    .map(|s| serde_json::json!({"id": s.feature_id, "reason": s.reason.explain()}))
+                    .collect();
+                let out = serde_json::json!({"picks": picks, "skipped": skipped});
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else if batch.is_empty() {
+                println!("No features ready to develop.");
             } else {
-                // When the wave narrowed all the way to one and more than one
-                // feature was actually ready, name the single most common
-                // cause in one line. `--explain` gives the full breakdown;
-                // this gives the one thing worth knowing without it.
-                let ready = db.ready_ordered(Some(caller), now);
-                if batch.len() == 1 && ready.len() > 1 {
-                    let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
-                    let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
-                    let relevant: Vec<ExplainedSkip> = explanation
-                        .skipped
-                        .into_iter()
-                        .filter(|s| ready_set.contains(s.feature_id.as_str()))
-                        .collect();
-                    if let Some((cause, count)) = dominant_skip_cause(&relevant) {
-                        println!(
-                            "  Wave is 1 of {} ready: most ({}) are {} — see --explain.",
-                            ready.len(),
-                            count,
-                            cause
-                        );
-                    }
+                for (i, id) in batch.iter().enumerate() {
+                    let f = &db.features[id];
+                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                    println!(
+                        "  {} {} [{}] {} (risk={})",
+                        label,
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
+                    );
                 }
+                // forgectl's report on the wave's files: one OVERLAP line per
+                // pair of declarations that meet, one UNDECLARED line per pick
+                // with none. Reported, not refused: the integrator decides.
+                for line in selection.reports.iter().flat_map(|r| r.lines()) {
+                    println!("  {}", line);
+                }
+                print_select_batch_accounting(
+                    db,
+                    caller,
+                    now,
+                    max_speculative,
+                    explain,
+                    batch.len(),
+                );
             }
             // Only the primary is claimed: the speculative picks stay open
             // for whoever actually runs select-next/select-batch on them —
@@ -1329,6 +1327,8 @@ fn lease_batch_json(result: &forge_core::LeaseBatchResult) -> String {
                 "problem": a.problem,
                 "risk": a.risk,
                 "lease_expires_at": a.lease_expires_at,
+                "touchpoints_declared": a.touchpoints_declared,
+                "overlaps": a.overlaps,
             })
         })
         .collect();
@@ -1394,6 +1394,18 @@ fn print_lease_batch_report(result: &forge_core::LeaseBatchResult) {
             a.risk
         );
     }
+    // The same report `next` prints: claimed as picked, overlaps and empty
+    // declarations named for the integrator to act on.
+    for a in &result.assignments {
+        let report = forge_core::PickReport {
+            feature_id: a.feature_id.clone(),
+            touchpoints_declared: a.touchpoints_declared,
+            overlaps: a.overlaps.clone(),
+        };
+        for line in report.lines() {
+            println!("  {}", line);
+        }
+    }
     for m in &result.merge_ready {
         println!("  MERGE-READY {} ({})", m.feature_id, m.branch_name);
     }
@@ -1432,5 +1444,61 @@ fn release_gate(db: &mut Database, allow: bool) -> Option<Option<String>> {
 fn record_claim_override(db: &mut Database, id: &str, note: Option<String>) {
     if let Some(f) = db.features.get_mut(id) {
         f.claim_override = note;
+    }
+}
+
+/// The part of `select-batch`'s text output that accounts for what the wave
+/// left out: with `--explain`, every ready feature and why plus the ordering
+/// inputs; without it, the single most common cause when the wave is down to
+/// one of several ready.
+fn print_select_batch_accounting(
+    db: &Database,
+    caller: &str,
+    now: u64,
+    max_speculative: usize,
+    explain: bool,
+    wave: usize,
+) {
+    if explain {
+        // `select_batch_explain` reuses `select_batch_with_skips` and the
+        // selectors' own predicates rather than re-deriving any of this —
+        // see its doc comment in `dag.rs`.
+        let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
+        if explanation.skipped.is_empty() {
+            println!("EXPLAIN: nothing else was ready.");
+        } else {
+            println!("EXPLAIN");
+            for skip in &explanation.skipped {
+                println!("  {}", skip);
+            }
+        }
+        // The ordering inputs per eligible candidate, in the order the
+        // selector ranked them: bump first, then priority_rank, then the
+        // legacy plan order, then id. See `forge_core::rank`.
+        println!("ORDER (bump, then rank, then plan_order, then id)");
+        for key in &explanation.ordering {
+            println!("  {}", key.explain());
+        }
+        return;
+    }
+    // When the wave narrowed all the way to one and more than one feature was
+    // actually ready, name the single most common cause in one line.
+    let ready = db.ready_ordered(Some(caller), now);
+    if wave == 1 && ready.len() > 1 {
+        let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
+        let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
+        let relevant: Vec<ExplainedSkip> = explanation
+            .skipped
+            .into_iter()
+            .filter(|s| ready_set.contains(s.feature_id.as_str()))
+            .collect();
+        if let Some((cause, count)) = dominant_skip_cause(&relevant) {
+            println!(
+                "  Wave is 1 of {} ready: most ({}) are {} — see --explain.",
+                ready.len(),
+                count,
+                cause
+            );
+        }
     }
 }

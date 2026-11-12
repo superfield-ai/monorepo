@@ -733,11 +733,6 @@
         assert!(db.feature_deps_closed("b"));
     }
 
-    #[test]
-    fn parallel_safe_default_is_false() {
-        assert!(!make_feature("a").parallel_safe);
-    }
-
     // --- Select next (pure DB query) ---
 
     #[test]
@@ -955,43 +950,22 @@
         );
     }
 
-    /// `parallel_safe` with nothing to check it against is its own finding,
-    /// and it names the flag — an assertion of disjointness nothing can
-    /// verify is a different problem from missing data.
+    /// An empty declaration on a specced feature is one finding, `missing
+    /// expected_touchpoints`, and nothing else: since the owner decisions of
+    /// 12 November 2026 there is no parallel flag for it to contradict.
     #[test]
-    fn audit_features_names_parallel_safe_when_the_touchpoints_are_empty() {
+    fn audit_features_names_only_the_missing_touchpoints() {
         let mut db = Database::new();
-        let mut f = make_feature("claims-safe");
+        let mut f = make_feature("blind");
         f.status = FeatureStatus::Specced;
-        f.parallel_safe = true;
         f.expected_touchpoints = Vec::new();
         db.add_feature(f);
-        let issues = db.audit_features_pure();
-        assert!(
-            issues
-                .iter()
-                .any(|i| i == "claims-safe: parallel_safe=true with empty expected_touchpoints"),
-            "issues were {:?}",
-            issues
-        );
-        assert!(
-            issues
-                .iter()
-                .any(|i| i == "claims-safe: missing expected_touchpoints"),
-            "the plain finding stays too, so the two are distinct lines: {:?}",
-            issues
-        );
-
-        // Clear the flag and only the plain finding is left, so the second
-        // line is the flag's and not a duplicate of the first.
-        db.features.get_mut("claims-safe").unwrap().parallel_safe = false;
-        assert!(
-            !db.audit_features_pure()
-                .iter()
-                .any(|i| i.contains("parallel_safe")),
-            "issues were {:?}",
-            db.audit_features_pure()
-        );
+        let issues: Vec<String> = db
+            .audit_features_pure()
+            .into_iter()
+            .filter(|i| i.starts_with("blind:") && i.contains("touchpoints"))
+            .collect();
+        assert_eq!(issues, vec!["blind: missing expected_touchpoints".to_string()]);
     }
 
     /// A proposed feature is not flagged for touchpoints, because the audit
@@ -1012,7 +986,6 @@
         f.status = FeatureStatus::Proposed;
         f.acceptance_criteria = Vec::new();
         f.branch_sha = None;
-        f.parallel_safe = true;
         f.expected_touchpoints = Vec::new();
         let mut probe = f.clone();
         db.add_feature(f);
@@ -1054,10 +1027,7 @@
         assert!(
             issues
                 .iter()
-                .any(|i| i == "idea: missing expected_touchpoints")
-                && issues
-                    .iter()
-                    .any(|i| i == "idea: parallel_safe=true with empty expected_touchpoints"),
+                .any(|i| i == "idea: missing expected_touchpoints"),
             "issues were {:?}",
             issues
         );
@@ -1070,7 +1040,6 @@
         let mut db = Database::new();
         let mut f = make_feature("blind");
         f.status = FeatureStatus::Specced;
-        f.parallel_safe = true;
         f.expected_touchpoints = Vec::new();
         db.add_feature(f);
         db.add_group({
@@ -1080,10 +1049,7 @@
         });
         let errs = db.validate_feature("blind");
         assert!(
-            errs.iter().any(|e| e == "missing expected_touchpoints")
-                && errs
-                    .iter()
-                    .any(|e| e == "parallel_safe=true with empty expected_touchpoints"),
+            errs.iter().any(|e| e == "missing expected_touchpoints"),
             "errs were {:?}",
             errs
         );
@@ -1112,17 +1078,17 @@
         assert!(issues.iter().any(|i| i.contains("goal")));
     }
 
-    /// The two references only a group can hold, neither of which is a
-    /// `GroupChild`: the scout feature, and a named parallel group's member
-    /// list. Both are feature ids stored on a `Group`, so both are places a
-    /// delete can leave a dangling id, and neither is reachable through
-    /// `group-remove-feature`.
+    /// The one reference only a group can hold that is not a `GroupChild`:
+    /// the scout feature. It is a feature id stored on a `Group`, so it is a
+    /// place a delete can leave a dangling id, and it is not reachable through
+    /// `group-remove-feature`. (Parallel group membership was the other,
+    /// until the owner decisions of 12 November 2026 removed it.)
     ///
-    /// Two-phase in both halves: the removal is refused while the reference
+    /// Two-phase: the removal is refused while the reference
     /// stands and accepted once it is cleared, so a guard that refused
     /// everything would fail the second half.
     #[test]
-    fn a_scout_feature_and_a_parallel_group_membership_each_hold_the_id() {
+    fn a_scout_feature_holds_the_id() {
         let mut db = Database::new();
         db.add_feature(make_feature("aa"));
         let mut group = make_group("e1-core");
@@ -1140,31 +1106,6 @@
         assert!(db.features.contains_key("aa"), "and must change nothing");
 
         db.groups.get_mut("e1-core").unwrap().scout_feature_id = None;
-        db.groups
-            .get_mut("e1-core")
-            .unwrap()
-            .parallel_groups
-            .push(crate::types::ParallelGroup {
-                name: "wave-1".to_string(),
-                feature_ids: vec!["aa".to_string()],
-                depends_on: Vec::new(),
-            });
-
-        let refused = db
-            .remove_feature("aa")
-            .expect_err("a parallel group membership is a reference too");
-        assert!(
-            refused.contains("'e1-core'") && refused.contains("'wave-1'"),
-            "the refusal must name the group and the parallel group: {}",
-            refused
-        );
-        assert!(db.features.contains_key("aa"));
-
-        db.groups
-            .get_mut("e1-core")
-            .unwrap()
-            .parallel_groups
-            .clear();
         db.remove_feature("aa")
             .expect("with every reference cleared the same call must go through");
         assert!(!db.features.contains_key("aa"));

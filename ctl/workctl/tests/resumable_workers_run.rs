@@ -223,8 +223,6 @@ impl Fixture {
             test_plan: vec!["n/a".to_string()],
             agent_handoff: "n/a".to_string(),
             dependencies: Vec::new(),
-            parallel_safe: true,
-            parallel_group: None,
             kind: forge_core::FeatureKind::Feature,
             risk: 1,
             expected_touchpoints: vec![format!("src/{id}.rs")],

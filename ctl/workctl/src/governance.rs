@@ -53,6 +53,46 @@ impl BatchReport {
     }
 }
 
+/// The `workctl loop --parallel` top-up: forgectl's wave in plan order,
+/// each pick added to `batch` up to `parallel` only if workctl's own file
+/// policy admits it: no overlap with another caller's live claim on the
+/// pick's report ([`claimed_overlap_refusal`]), and [`beside_running_refusal`]
+/// against the batch as it grows. forgectl's wave refuses nothing on files
+/// (owner decisions of 12 November 2026, `ctl/docs/decisions.md`): it may
+/// hold two picks whose touchpoints overlap, or one with none. Returns each
+/// pick held back with the reason its SKIP line names. A pick already
+/// merge-ready goes to `finished` instead, and one `passed_over` names is
+/// ignored.
+fn loop_top_up(
+    db: &Database,
+    wave: forge_core::SelectedBatch,
+    parallel: usize,
+    batch: &mut Vec<String>,
+    finished: &mut Vec<String>,
+    passed_over: &dyn Fn(&String) -> bool,
+    done_here: &dyn Fn(&Database, &String) -> bool,
+) -> Vec<(String, String)> {
+    let mut held = Vec::new();
+    for (id, report) in wave.picks.into_iter().zip(wave.reports) {
+        if batch.len() >= parallel {
+            break;
+        }
+        if passed_over(&id) || batch.contains(&id) || finished.contains(&id) {
+            continue;
+        }
+        if done_here(db, &id) {
+            finished.push(id);
+        } else if let Some(reason) =
+            claimed_overlap_refusal(&report).or_else(|| beside_running_refusal(db, &id, batch))
+        {
+            held.push((id, reason));
+        } else {
+            batch.push(id);
+        }
+    }
+    held
+}
+
 /// Drive several features through a flow at once.
 ///
 /// Only the slow part runs concurrently. Prompt building, flow advancement, and
@@ -1417,24 +1457,18 @@ fn run_loop_with(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str
             }
         }
         if args.parallel > 1 {
-            // `select_batch` is `select_batch_with_skips(..).picks`: the
-            // touchpoint refusals it recorded are dropped on the way out, so a
-            // round that comes back short here says nothing about why. That is
-            // a real gap in this loop's reporting, not a claim that the
-            // narrowing does not happen — `forgectl select-batch` and `forgectl tick`
-            // print a `SKIP <id>: <reason>` line off the same selection.
-            for id in db.select_batch(Some(caller), now, args.parallel - 1) {
-                if batch.len() >= args.parallel {
-                    break;
-                }
-                if skip.contains(&id) || batch.contains(&id) || finished.contains(&id) {
-                    continue;
-                }
-                if done_here(db, &id) {
-                    finished.push(id);
-                } else {
-                    batch.push(id);
-                }
+            let wave = db.select_batch_with_skips(Some(caller), now, args.parallel - 1);
+            let held = loop_top_up(
+                db,
+                wave,
+                args.parallel,
+                &mut batch,
+                &mut finished,
+                &|id: &String| skip.contains(id),
+                &done_here,
+            );
+            for (id, reason) in held {
+                println!("[loop] SKIP {}: {}", id, reason);
             }
         }
 

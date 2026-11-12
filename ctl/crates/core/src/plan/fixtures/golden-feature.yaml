@@ -1,4 +1,4 @@
-format_version: 5
+format_version: 6
 id: 'plan-file-format'
 problem: |-
   The plan is one opaque binary blob.
@@ -16,8 +16,6 @@ external_dependencies:
 spec_quality: 'good'
 adhoc: true
 bumped_now: true
-parallel_safe: true
-parallel_group: 'e2-storage'
 dependencies:
 - 'derive-merged-from-trunk'
 acceptance_criteria:

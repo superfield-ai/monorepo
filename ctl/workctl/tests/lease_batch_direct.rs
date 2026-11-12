@@ -31,8 +31,6 @@ fn make_feature(id: &str) -> Feature {
         test_plan: vec!["test 1".to_string()],
         agent_handoff: "do stuff".to_string(),
         dependencies: Vec::new(),
-        parallel_safe: false,
-        parallel_group: None,
         kind: FeatureKind::Feature,
         risk: 5,
         expected_touchpoints: Vec::new(),

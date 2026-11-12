@@ -605,7 +605,7 @@ fn add_feature_with_no_store_bootstraps_it_and_commits_once() {
             touchpoints: Vec::new(),
 
             test_surfaces: Vec::new(),
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         None,
         0,
@@ -657,7 +657,7 @@ fn add_feature_refuses_an_id_that_is_not_a_file_name() {
                 touchpoints: Vec::new(),
 
                 test_surfaces: Vec::new(),
-                parallel_safe: false,
+                removed_safety_flag: None,
             },
             None,
             0,
@@ -698,7 +698,7 @@ fn add_feature_refuses_an_id_that_is_not_a_file_name() {
             touchpoints: Vec::new(),
 
             test_surfaces: Vec::new(),
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         None,
         0,

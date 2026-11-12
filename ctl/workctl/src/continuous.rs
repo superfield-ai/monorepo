@@ -959,6 +959,9 @@ fn install_sigterm_handler() -> &'static std::sync::atomic::AtomicBool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ContinuousEvent {
     NoReadyWork,
+    /// A pick forgectl's wave offered that workctl's own file policy
+    /// ([`beside_running_refusal`]) holds back for now, and why.
+    HeldBack { id: String, reason: String },
     Waiting { secs: u64 },
     Dispatching { id: String },
     Progressed { id: String },
@@ -1039,10 +1042,10 @@ fn pick_candidate(
     execs: &ExecutionStore,
     parking: &ParkingStore,
 ) -> Option<String> {
-    // The whole pick order, not `select_batch`: its speculative slots drop
-    // blind and same-group candidates, so a second ready feature can be
-    // missing from it. `ready_ordered`'s head is `select_next`, so the first
-    // admitted entry is the same pick whenever the primary is admitted.
+    // The whole pick order, not `select_batch`: a wave is cut at its width,
+    // so a second ready feature can be missing from it. `ready_ordered`'s
+    // head is `select_next`, so the first admitted entry is the same pick
+    // whenever the primary is admitted.
     db.ready_ordered(Some(caller), now)
         .into_iter()
         .find(|id| candidate_admitted(db, id, now, needs_operator, retry_state, execs, parking))
@@ -1059,34 +1062,52 @@ const HIDDEN_CLAIMANT: &str = "\u{0}workctl-run-hidden";
 /// lies past it is offered again at the next pick.
 const MAX_WAVE_LOOKS: usize = 8;
 
-/// Whether `id` may start while `occupied` run: the rule `select_batch`
-/// applies to a speculative slot, applied against units already in flight,
-/// which a selector cannot see. Not parallel-safe, undeclared touchpoints on
-/// either side, overlapping touchpoints, or a shared group all refuse.
-/// Nothing running accepts anything, as `select_batch` accepts its head.
-fn fits_beside_running(db: &Database, id: &str, occupied: &[String]) -> bool {
+/// Why `id` may not start while `occupied` run, or `None` when it may.
+///
+/// This is workctl's own file-conflict policy, an integrator's policy: since
+/// the owner decisions of 12 November 2026 (`ctl/docs/decisions.md`) forgectl
+/// stores and reports touchpoints and refuses nothing on them, so a forgectl
+/// wave may overlap itself, and workctl is where the refusal lives. Undeclared
+/// touchpoints on either side or overlapping touchpoints refuse; plan groups
+/// and the retired per-feature parallel flag play no part, because `depends_on` is
+/// the only ordering. Nothing running accepts anything, as `select_batch`
+/// accepts its head. The reason is what workctl's SKIP line prints.
+fn beside_running_refusal(db: &Database, id: &str, occupied: &[String]) -> Option<String> {
     if occupied.is_empty() {
-        return true;
+        return None;
     }
     let Some(candidate) = db.features.get(id) else {
-        return false;
+        return Some("not in the plan".to_string());
     };
-    if !candidate.parallel_safe || candidate.expected_touchpoints.is_empty() {
-        return false;
+    if candidate.expected_touchpoints.is_empty() {
+        return Some("no expected_touchpoints, so nothing shows it disjoint from running work".to_string());
     }
-    let group_of = |feature_id: &str| {
-        let target = forge_core::GroupChild::Feature(feature_id.to_string());
-        db.groups.values().find(|g| g.children.contains(&target)).map(|g| g.id.clone())
-    };
-    let group = group_of(id);
-    occupied.iter().all(|running| {
-        let Some(other) = db.features.get(running) else {
-            return true;
-        };
-        !other.expected_touchpoints.is_empty()
-            && !(group.is_some() && group == group_of(running))
-            && forge_core::shared_touchpoints(candidate, other).is_empty()
+    occupied.iter().find_map(|running| {
+        let other = db.features.get(running)?;
+        if other.expected_touchpoints.is_empty() {
+            return Some(format!(
+                "{} has no expected_touchpoints, so no overlap with it can be ruled out",
+                running
+            ));
+        }
+        let paths = forge_core::shared_touchpoints(candidate, other);
+        (!paths.is_empty()).then(|| format!("touchpoints overlap {} at {}", running, paths.join(", ")))
     })
+}
+
+/// Why a forgectl pick may not start because its declared files meet a
+/// feature another caller holds a live claim on, or `None`. forgectl names
+/// the claim on the pick's report (`claimed: true`) and no longer drops the
+/// pick; workctl keeps refusing it, as the selector did before the owner
+/// decisions of 12 November 2026, so the loop behaves as it did.
+fn claimed_overlap_refusal(report: &forge_core::PickReport) -> Option<String> {
+    report.overlaps.iter().find(|o| o.claimed).map(|o| o.explain())
+}
+
+/// Whether `id` may start while `occupied` run: [`beside_running_refusal`]
+/// found nothing.
+fn fits_beside_running(db: &Database, id: &str, occupied: &[String]) -> bool {
+    beside_running_refusal(db, id, occupied).is_none()
 }
 
 /// Everything `pick_wave` reads besides the plan.
@@ -1109,20 +1130,33 @@ struct PickCtx<'a> {
     stack_depth: usize,
 }
 
+/// What [`pick_wave`] chose, and each forgectl pick it held back with the
+/// reason its SKIP line names.
+#[derive(Debug, Default)]
+struct WavePick {
+    chosen: Vec<String>,
+    held_back: Vec<(String, String)>,
+}
+
 /// Up to `free` features to start now, in the plan's pick order.
 ///
-/// They come from the plan's ready wave, `select_batch`: the head, and
-/// parallel-safe work of other groups whose declared touchpoints are
-/// disjoint from every other pick. The selector is shown a view of the plan
-/// in which everything this run must not offer — what its own bookkeeping
-/// excludes, what already runs — is held by someone else, so what it returns
-/// is what may be started, and `fits_beside_running` then holds each pick
-/// against the units already in flight, whose declarations the selector
-/// cannot compare. With nothing running and one slot this is the head of the
-/// pick order, the pick the serial loop always made.
-fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
+/// They come from the plan's ready wave, `select_batch`: the head, then every
+/// other eligible feature in plan order, with no file test, because forgectl
+/// stores and reports and integrators enforce. The selector is shown a view
+/// of the plan in which everything this run must not offer — what its own
+/// bookkeeping excludes, what already runs — is held by someone else, so what
+/// it returns is what may be started as far as the plan goes. Then workctl's
+/// own policy, [`beside_running_refusal`], holds each pick against
+/// `occupied`: the units already in flight and every pick accepted before it
+/// in this call, as `occupied` grows. A forgectl wave is no longer disjoint
+/// from itself, so comparing against a snapshot taken before the wave would
+/// start two overlapping picks together. Each pick held back is recorded with
+/// its reason. With nothing running and one slot this is the head of the pick
+/// order, the pick the serial loop always made.
+fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> WavePick {
+    let mut out = WavePick::default();
     if free == 0 {
-        return Vec::new();
+        return out;
     }
     let mut view = db.features.clone();
     let hide = |view: &mut HashMap<String, Feature>, id: &str| {
@@ -1138,11 +1172,12 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
         if !admitted {
             hide(&mut view, &id);
         }
-        // The hidden claim keeps the selector from offering the feature. Only
-        // work in flight may also occupy its files: `select_batch` drops any
-        // candidate whose touchpoints meet a claimed feature's, so a parked or
-        // operator-held feature that kept its declaration would starve every
-        // feature overlapping it, though nothing of it is running.
+        // The hidden claim keeps the selector from offering the feature, and
+        // forgectl reports a pick overlapping it as a claimed overlap, which
+        // `claimed_overlap_refusal` holds back. Only work in flight may
+        // occupy its files that way: a parked or operator-held feature that
+        // kept its declaration would starve every feature overlapping it,
+        // though nothing of it is running.
         if !admitted && !in_flight {
             if let Some(f) = view.get_mut(&id) {
                 f.expected_touchpoints.clear();
@@ -1151,12 +1186,12 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
     }
 
     let mut occupied: Vec<String> = ctx.running.to_vec();
-    let mut chosen: Vec<String> = Vec::new();
+    let WavePick { chosen, held_back } = &mut out;
     for _ in 0..MAX_WAVE_LOOKS {
         if chosen.len() >= free {
             break;
         }
-        let wave = forge_core::select_batch(
+        let wave = forge_core::select_batch_with_skips(
             &view,
             &db.gated(),
             &db.select_history,
@@ -1164,24 +1199,33 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
             ctx.now,
             free - 1,
         );
-        if wave.is_empty() {
+        if wave.picks.is_empty() {
             break;
         }
-        // A wave is disjoint from itself; it is held against what was
-        // already in flight before it, not against its own members.
-        let before = occupied.clone();
-        for id in wave {
+        // A forgectl wave may overlap itself, so each member is held against
+        // `occupied` as it grows: what was in flight plus every pick taken.
+        // A pick whose files meet another caller's live claim is held back
+        // too, off forgectl's own report.
+        for (id, report) in wave.picks.into_iter().zip(wave.reports) {
             hide(&mut view, &id);
-            if chosen.len() < free && fits_beside_running(db, &id, &before) {
-                occupied.push(id.clone());
-                chosen.push(id);
+            if chosen.len() >= free {
+                continue;
+            }
+            let refusal = claimed_overlap_refusal(&report)
+                .or_else(|| beside_running_refusal(db, &id, &occupied));
+            match refusal {
+                None => {
+                    occupied.push(id.clone());
+                    chosen.push(id);
+                }
+                Some(reason) => held_back.push((id, reason)),
             }
         }
     }
     // Free slots the ready wave left empty go to features that could start on
     // the branch of a dependency that is still in CI. They are offered after
-    // every ready feature, and held to the same touchpoint, parallel-safe and
-    // group rules against everything already running.
+    // every ready feature, and held to the same touchpoint policy against
+    // everything already running.
     if ctx.stack_depth > 0 && chosen.len() < free {
         for id in stack_candidates(db, ctx) {
             if chosen.len() >= free {
@@ -1193,7 +1237,7 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
             }
         }
     }
-    chosen
+    out
 }
 
 /// Drive `db_path`'s plan continuously: WAIT on no ready work instead of
@@ -1765,7 +1809,7 @@ fn run_continuous(
         if let Some(limit) = cfg.limit {
             free = free.min(limit.saturating_sub(units_done) as usize);
         }
-        let picks = pick_wave(
+        let wave = pick_wave(
             db,
             &PickCtx {
                 caller,
@@ -1781,6 +1825,13 @@ fn run_continuous(
             },
             free,
         );
+        for (id, reason) in &wave.held_back {
+            on_event(&ContinuousEvent::HeldBack {
+                id: id.clone(),
+                reason: reason.clone(),
+            });
+        }
+        let picks = wave.chosen;
         if picks.is_empty() {
             // Units running means the run is busy, not idle: nothing is
             // reported or counted, and the plan is looked at again when one

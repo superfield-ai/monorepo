@@ -6,7 +6,6 @@
         let mut feature = ready_to_work_feature();
         feature.id = id.to_string();
         feature.branch_name = format!("feature/{id}");
-        feature.parallel_safe = true;
         feature.expected_touchpoints = touchpoints.iter().map(|t| t.to_string()).collect();
         feature
     }
@@ -350,7 +349,6 @@
         let mut bad = green_feature();
         bad.id = "bad".to_string();
         bad.branch_name = "feature/bad".to_string();
-        bad.parallel_safe = true;
         bad.expected_touchpoints = vec!["src/bad.rs".into()];
         let (_plan, db_path) = plan_with_script_vendor(
             "workers-refusal-isolated-plan",
@@ -426,7 +424,6 @@
         let mut stuck = green_feature();
         stuck.id = "stuck".to_string();
         stuck.branch_name = "feature/stuck".to_string();
-        stuck.parallel_safe = true;
         stuck.expected_touchpoints = vec!["src/stuck.rs".into()];
         let (_plan, db_path) = plan_with_script_vendor(
             "workers-timeout-isolated-plan",
@@ -482,12 +479,10 @@
         let mut first = green_feature();
         first.id = "first".to_string();
         first.branch_name = "feature/first".to_string();
-        first.parallel_safe = true;
         first.expected_touchpoints = vec!["src/first.rs".into()];
         let mut second = green_feature();
         second.id = "second".to_string();
         second.branch_name = "feature/second".to_string();
-        second.parallel_safe = true;
         second.expected_touchpoints = vec!["src/second.rs".into()];
         let (_plan, db_path) =
             plan_with_script_vendor("workers-merges-serial-plan", "echo '{\"novel\": true}'", vec![first, second]);
@@ -571,9 +566,18 @@
                 stack_depth,
             },
             free,
-        );
+        )
+        .chosen;
         picked.sort();
         picked
+    }
+
+    /// [`wave_plan`] for a database built by hand, groups and all.
+    fn wave_plan_from(name: &str, db: Database) -> (TempStore, std::path::PathBuf, Database) {
+        let store = TempStore::new(name);
+        let db_path = store.path();
+        db.save(&db_path).unwrap();
+        (store, db_path, db)
     }
 
     fn wave_plan(name: &str, features: Vec<Feature>) -> (TempStore, std::path::PathBuf, Database) {
@@ -603,6 +607,141 @@
         assert!(wave_of(&p, &db, 0, &[], &[]).is_empty());
     }
 
+    /// The pick a forgectl wave no longer refuses, held back by workctl's own
+    /// policy: two features in one group that overlap at a path. forgectl
+    /// offers both; `pick_wave` starts only the first and records a SKIP for
+    /// the second naming the shared path. Defeat target: compare against a
+    /// snapshot taken before the wave instead of `occupied` and both start.
+    #[test]
+    fn pick_wave_starts_only_the_first_of_an_overlapping_same_group_pair() {
+        let mut db = Database::new();
+        db.add_feature(parallel_feature("a", &["src/lib.rs"]));
+        db.add_feature(parallel_feature("b", &["src/lib.rs"]));
+        db.add_group_simple("g", "one group");
+        let g = db.groups.get_mut("g").unwrap();
+        g.children.push(forge_core::GroupChild::Feature("a".to_string()));
+        g.children.push(forge_core::GroupChild::Feature("b".to_string()));
+        let (_s, p, db) = wave_plan_from("wave-same-group-overlap", db);
+        assert_eq!(
+            forge_core::select_batch(&db.features, &db.gated(), &[], Some(TEST_CALLER), now_secs(), 1),
+            vec!["a".to_string(), "b".to_string()],
+            "forgectl offers both: it reports overlaps, it does not refuse them"
+        );
+        let execs = ExecutionStore::at(&p);
+        let parking = ParkingStore::at(&p);
+        let none = HashMap::new();
+        let no_retries = HashMap::new();
+        let held = HashSet::new();
+        let wave = pick_wave(
+            &db,
+            &PickCtx {
+                caller: TEST_CALLER,
+                now: now_secs(),
+                needs_operator: &none,
+                retry_state: &no_retries,
+                execs: &execs,
+                parking: &parking,
+                held: &held,
+                running: &[],
+                db_path: &p,
+                stack_depth: 0,
+            },
+            2,
+        );
+        assert_eq!(wave.chosen, vec!["a".to_string()]);
+        assert_eq!(wave.held_back.len(), 1, "{:?}", wave.held_back);
+        assert_eq!(wave.held_back[0].0, "b");
+        assert!(
+            wave.held_back[0].1.contains("a") && wave.held_back[0].1.contains("src/lib.rs"),
+            "the SKIP names the overlap and the shared path: {}",
+            wave.held_back[0].1
+        );
+    }
+
+    /// `fits_beside_running` under the owner decisions of 12 November 2026:
+    /// a same-group feature with disjoint touchpoints may start beside a
+    /// running one; an overlapping one and an undeclared one still may not.
+    #[test]
+    fn fits_beside_running_accepts_a_disjoint_same_group_feature_and_refuses_overlap_and_blind() {
+        let mut db = Database::new();
+        db.add_feature(parallel_feature("running", &["src/running.rs"]));
+        db.add_feature(parallel_feature("sibling", &["src/sibling.rs"]));
+        db.add_feature(parallel_feature("clash", &["src/running.rs"]));
+        db.add_feature(parallel_feature("blind", &[]));
+        db.add_group_simple("g", "one group");
+        let g = db.groups.get_mut("g").unwrap();
+        for id in ["running", "sibling", "clash", "blind"] {
+            g.children.push(forge_core::GroupChild::Feature(id.to_string()));
+        }
+        let running = vec!["running".to_string()];
+        assert!(fits_beside_running(&db, "sibling", &running), "a shared group orders nothing");
+        assert!(!fits_beside_running(&db, "clash", &running));
+        assert!(beside_running_refusal(&db, "clash", &running).unwrap().contains("src/running.rs"));
+        assert!(!fits_beside_running(&db, "blind", &running));
+        assert!(beside_running_refusal(&db, "blind", &running)
+            .unwrap()
+            .contains("no expected_touchpoints"));
+    }
+
+    /// The `workctl loop --parallel` top-up applies the same policy to its
+    /// `select_batch` picks: an overlapping pair in one group, both offered
+    /// by forgectl, tops the batch up with neither the second nor anything
+    /// that overlaps the batch, and names what it held back.
+    #[test]
+    fn the_loop_top_up_refuses_an_overlapping_pair() {
+        let mut db = Database::new();
+        db.add_feature(parallel_feature("a", &["src/lib.rs"]));
+        db.add_feature(parallel_feature("b", &["src/lib.rs"]));
+        db.add_feature(parallel_feature("c", &["src/c.rs"]));
+        db.add_group_simple("g", "one group");
+        let g = db.groups.get_mut("g").unwrap();
+        for id in ["a", "b", "c"] {
+            g.children.push(forge_core::GroupChild::Feature(id.to_string()));
+        }
+        let wave = db.select_batch_with_skips(Some(TEST_CALLER), now_secs(), 2);
+        assert_eq!(wave.picks, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        let mut batch = vec!["a".to_string()];
+        let mut finished = Vec::new();
+        let held = loop_top_up(&db, wave, 3, &mut batch, &mut finished, &|_| false, &|_, _| false);
+        assert_eq!(batch, vec!["a".to_string(), "c".to_string()]);
+        assert!(finished.is_empty());
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].0, "b");
+        assert!(held[0].1.contains("src/lib.rs"), "{}", held[0].1);
+
+        // A pick whose files meet another caller's live claim is held back
+        // too, though forgectl now offers it: the loop behaves as it did.
+        let theirs = db.features.get_mut("c").unwrap();
+        theirs.claimed_by = Some("someone-else".to_string());
+        theirs.claimed_at = Some(now_secs());
+        db.add_feature(parallel_feature("d", &["src/c.rs"]));
+        db.groups.get_mut("g").unwrap().children.push(forge_core::GroupChild::Feature("d".to_string()));
+        let wave = db.select_batch_with_skips(Some(TEST_CALLER), now_secs(), 2);
+        assert!(wave.picks.contains(&"d".to_string()), "forgectl offers it: {:?}", wave.picks);
+        let mut batch = vec!["a".to_string()];
+        let mut finished = Vec::new();
+        let held = loop_top_up(&db, wave, 3, &mut batch, &mut finished, &|_| false, &|_, _| false);
+        assert!(!batch.contains(&"d".to_string()), "{batch:?}");
+        assert!(
+            held.iter().any(|(id, why)| id == "d" && why.contains("claimed") && why.contains("src/c.rs")),
+            "{held:?}"
+        );
+    }
+
+    /// `pick_wave` keeps a pick off another caller's claimed files, off
+    /// forgectl's report, as forgectl's selector used to.
+    #[test]
+    fn pick_wave_holds_back_a_pick_overlapping_another_callers_claim() {
+        let mut theirs = parallel_feature("theirs", &["src/shared.rs"]);
+        theirs.claimed_by = Some("someone-else".to_string());
+        theirs.claimed_at = Some(now_secs());
+        let (_s, p, db) = wave_plan(
+            "wave-claimed-overlap",
+            vec![theirs, parallel_feature("clash", &["src/shared.rs"]), parallel_feature("free", &["src/free.rs"])],
+        );
+        assert_eq!(wave_of(&p, &db, 3, &[], &[]), vec!["free".to_string()]);
+    }
+
     #[test]
     fn a_wave_never_holds_two_features_whose_touchpoints_overlap() {
         let (_s, p, db) = wave_plan(
@@ -617,15 +756,18 @@
     }
 
     #[test]
-    fn beside_a_running_unit_only_a_declared_parallel_safe_disjoint_feature_starts() {
-        let mut blind = parallel_feature("blind", &[]);
-        blind.parallel_safe = true;
-        let mut solo = parallel_feature("solo", &["src/solo.rs"]);
-        solo.parallel_safe = false;
-        let (_s, p, db) = wave_plan("wave-alone", vec![blind, solo, parallel_feature("c", &["src/c.rs"])]);
-        assert!(
-            wave_of(&p, &db, 3, &["c"], &[]).is_empty(),
-            "an undeclared feature and a feature that is not parallel-safe wait for the running unit"
+    fn beside_a_running_unit_only_a_declared_disjoint_feature_starts() {
+        let blind = parallel_feature("blind", &[]);
+        let clash = parallel_feature("clash", &["src/c.rs"]);
+        let solo = parallel_feature("solo", &["src/solo.rs"]);
+        let (_s, p, db) = wave_plan(
+            "wave-alone",
+            vec![blind, clash, solo, parallel_feature("c", &["src/c.rs"])],
+        );
+        assert_eq!(
+            wave_of(&p, &db, 3, &["c"], &[]),
+            vec!["solo".to_string()],
+            "an undeclared feature and an overlapping one wait for the running unit"
         );
     }
 
@@ -688,7 +830,8 @@
                 stack_depth: 0,
             },
             2,
-        );
+        )
+        .chosen;
         assert_eq!(picked, vec!["b".to_string()]);
     }
 

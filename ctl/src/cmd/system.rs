@@ -553,8 +553,6 @@ mod tests {
             test_plan: vec!["test".to_string()],
             agent_handoff: String::new(),
             dependencies: Vec::new(),
-            parallel_safe: false,
-            parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 5,
             expected_touchpoints: Vec::new(),

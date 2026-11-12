@@ -307,7 +307,7 @@ fn cmd_add_feature_invalid_risk() {
             risk: 0,
             touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         None,
         0,
@@ -384,20 +384,22 @@ fn cmd_group_remove_child() {
     assert!(db.group_parents("p1").is_empty());
 }
 
+/// `set-parallel-safe` is a refusing stub (owner decision, 12 November
+/// 2026): it changes nothing, so the outcome is not dirty.
 #[test]
-fn cmd_set_parallel_safe() {
+fn cmd_set_serial_flag_is_refused() {
     let mut db = Database::new();
     db.add_feature(make_feature("a"));
-    let _ = execute_command(
+    let outcome = execute_command(
         &mut db,
-        Commands::SetParallelSafe {
-            id: "a".to_string(),
-            safe: true,
+        Commands::RemovedSerialFlag {
+            args: vec!["a".to_string(), "--safe".to_string(), "true".to_string()],
         },
         None,
         0,
     );
-    assert!(db.features["a"].parallel_safe);
+    assert!(!outcome.is_dirty());
+    assert!(!outcome.succeeded());
 }
 
 #[test]
@@ -528,7 +530,7 @@ fn cmd_add_feature_rejects_a_blank_problem() {
                 risk: 5,
                 touchpoints: Vec::new(),
                 test_surfaces: Vec::new(),
-                parallel_safe: false,
+                removed_safety_flag: None,
             },
             None,
             0,
@@ -669,7 +671,7 @@ fn cmd_add_feature_rejects_duplicate() {
             risk: 5,
             touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         None,
         0,
@@ -688,7 +690,7 @@ fn cmd_add_feature_rejects_duplicate() {
             risk: 5,
             touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         None,
         0,

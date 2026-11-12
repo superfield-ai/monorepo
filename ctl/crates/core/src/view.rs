@@ -10,9 +10,13 @@
 //! - [`show_view`] classifies every live feature into one [`ReadyState`] and
 //!   applies a [`ShowFilter`]. The header counts are computed from the rows it
 //!   returns, so a count cannot differ from the list printed under it.
-//! - [`next_n`] picks the next N touchpoint-safe, parallel-safe features with
-//!   the same selector `select-batch` uses ([`dag::select_batch_with_skips`]),
-//!   and says why anything else was left out.
+//! - [`next_n`] picks the next N eligible features in plan order with the
+//!   same selector `select-batch` uses ([`dag::select_batch_with_skips`]),
+//!   reports each pick's touchpoint overlaps and empty declarations, and says
+//!   why anything else was left out. Plan order is priority, `depends_on` is
+//!   the only ordering, and touchpoints are reported, never enforced by
+//!   forgectl: forgectl stores and reports, integrators enforce (owner
+//!   decisions of 12 November 2026, `ctl/docs/decisions.md`).
 //! - [`ready_ids`] is the one ready set: unblocked, barrier-complete,
 //!   unclaimed by anyone else, not spinning, in pick order. Its
 //!   `include_claimed` variant adds the features that are unblocked and held
@@ -26,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::barrier::{self, Gates};
-use crate::dag::{self, ExplainReason};
+use crate::dag::{self, ExplainReason, PickReport};
 use crate::model::FeatureStatus;
 use crate::types::{Feature, SelectRecord};
 
@@ -79,8 +83,8 @@ pub struct FeatureRow {
     pub bumped: bool,
     pub priority_rank: i64,
     /// Set on a [`ReadyState::Ready`] row whose declared files a claimed
-    /// feature already holds: the same reason `next` lists as a conflict
-    /// and does not offer the feature.
+    /// feature already holds: the same overlap `next` reports on the pick
+    /// with `claimed: true`. A report; `next` still offers the feature.
     pub conflict: Option<String>,
 }
 
@@ -325,15 +329,13 @@ pub fn show_view(
     Ok(ShowView { rows, counts })
 }
 
-/// Why a feature that `next` could have named was left out.
+/// Why a feature that `next` could have named was left out. Touchpoints are
+/// never a reason: they are reported on the picks ([`PickReport`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextSkipReason {
     /// Another caller holds a live claim.
     Claimed { by: String },
-    /// Touchpoints meet a pick already in the wave (or are undeclared).
-    Conflict(String),
-    /// Ready, but not parallel-safe, in the primary's group, spinning, or
-    /// beyond `n`.
+    /// Ready, but spinning or beyond `n`.
     Other(String),
 }
 
@@ -341,14 +343,13 @@ impl NextSkipReason {
     pub fn kind(&self) -> &'static str {
         match self {
             NextSkipReason::Claimed { .. } => "claimed",
-            NextSkipReason::Conflict(_) => "conflict",
             NextSkipReason::Other(_) => "skipped",
         }
     }
     pub fn explain(&self) -> String {
         match self {
             NextSkipReason::Claimed { by } => format!("claimed by {by}"),
-            NextSkipReason::Conflict(s) | NextSkipReason::Other(s) => s.clone(),
+            NextSkipReason::Other(s) => s.clone(),
         }
     }
 }
@@ -364,6 +365,9 @@ pub struct NextSkip {
 pub struct NextSelection {
     /// At most `n`, primary first. Always a subset of `ready_ids(.., false)`.
     pub picks: Vec<String>,
+    /// One per pick, in the same order: the touchpoint overlaps and empty
+    /// declarations forgectl reports and does not enforce.
+    pub reports: Vec<PickReport>,
     /// Unblocked features left out, with the reason.
     pub skipped: Vec<NextSkip>,
     /// Open features that are blocked, with what each waits on.
@@ -373,10 +377,10 @@ pub struct NextSelection {
     pub beyond: usize,
 }
 
-/// `next -n N`: the next N non-conflicting parallelizable features. The wave
-/// is [`dag::select_batch_with_skips`] with `max_speculative = n - 1`, the
-/// same call `select-batch` and `lease-batch` make, so the three cannot name
-/// different work.
+/// `next -n N`: the next N eligible features in plan order. The wave is
+/// [`dag::select_batch_with_skips`] with `max_speculative = n - 1`, the same
+/// call `select-batch` and `lease-batch` make, so the three cannot name
+/// different work. Overlaps are reported on the picks, not refused.
 pub fn next_n(
     features: &HashMap<String, Feature>,
     gates: &impl Gates,
@@ -404,7 +408,6 @@ pub fn next_n(
         }
         let reason = match &s.reason {
             ExplainReason::Claimed { by } => NextSkipReason::Claimed { by: by.clone() },
-            ExplainReason::Touchpoint(t) => NextSkipReason::Conflict(t.explain()),
             ExplainReason::WaveFull => NextSkipReason::Other(format!("beyond -n {n}")),
             other => NextSkipReason::Other(other.explain()),
         };
@@ -414,7 +417,7 @@ pub fn next_n(
         });
     }
     // A full wave needs no per-feature account of why the rest are not in
-    // it; claimed and conflicting features are still named.
+    // it; claimed features are still named.
     let mut beyond = 0;
     if picks.len() >= n {
         skipped.retain(|s| {
@@ -429,8 +432,12 @@ pub fn next_n(
         .map(|(id, _)| (id.clone(), waits_on(features, gates, id)))
         .collect();
     blocked.sort();
+    // Reported over the wave as `next` hands it out, after the bump prefix
+    // was cut to `n`, so an overlap never names a feature that is not a pick.
+    let reports = dag::wave_report(features, caller, now, &picks);
     NextSelection {
         picks,
+        reports,
         skipped,
         blocked,
         beyond,
