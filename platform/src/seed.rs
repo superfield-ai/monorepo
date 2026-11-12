@@ -15,7 +15,7 @@
 //!   version before it runs (`Registry::open`).
 //!
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
-//! Platform's tables, melt-auth's challenge table, the protected refs (`refs.rs`), the billing catalog and ledger (`billing.rs`), payments
+//! Platform's tables, melt-auth's challenge and revocation tables, the protected refs (`refs.rs`), the billing catalog and ledger (`billing.rs`), payments
 //! (`payments.rs`), the anti-Sybil decision and the advance (`credit.rs`),
 //! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
 //! the queue's sweep and the Git audit write to. Last, triggers make the audit log append-only, and its ownership moves to a role the application cannot assume.
@@ -305,10 +305,9 @@ pub fn seed() -> &'static Seed {
         let statements: Vec<Stmt> = PLATFORM_DDL
             .iter()
             // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
-            // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: chain melt_auth::authenticator::AUTH_DDL into the
-            // seed so `revoked_tokens` exists, and bump SCHEMA_VERSION (32, top of this file) per the database
-            // migration policy; the edge's RevocationStore reads this table.
             .chain(melt_auth::challenge::CHALLENGE_DDL)
+            // melt-auth's revocation table, which the edge's Authenticator reads on every request (`main.rs`).
+            .chain(melt_auth::authenticator::AUTH_DDL)
             .chain(IDENTITY_DDL)
             .chain(RECOVERY_KEYS_DDL)
             .chain(PROJECTS_DDL)

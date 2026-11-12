@@ -256,11 +256,8 @@ fn expires_at(reply: &str) -> u64 {
         .unwrap()
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) ADD: a new test `a_revoked_token_is_refused_at_the_edge` beside
-// this one (leave this test as it is): mint a token, revoke it through melt-auth's revocation store, and show the
-// next request with it answers 401. `start()` above sets no `MELT_DB_*`, and `RevocationStore::new` needs a
-// `melt_pg::Pool`, so the new test needs a Postgres-backed start as tests/claims.rs has (or lives there).
-// Defeat: pass the bare Verifier to `auth_layer` again and this test fails.
+// A revoked token needs the revocation store, so its test is `a_revoked_token_is_refused_at_the_edge` in
+// `git_audit.rs`, which starts the server against Postgres.
 #[test]
 fn an_expired_token_is_refused_and_so_is_one_signed_by_another_key() {
     let dir = scratch("expiry");

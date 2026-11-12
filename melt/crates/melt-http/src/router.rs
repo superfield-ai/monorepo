@@ -18,9 +18,6 @@ struct Route {
     template: String,
     segs: Vec<Seg>,
     handler: Handler,
-    // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: the stored permission goes with `Router::require` (EDIT
-    // instead if `require` is kept and reads verified `ctx.claims` scopes).
-    permission: Option<String>,
 }
 
 #[derive(Default)]
@@ -35,10 +32,6 @@ pub struct RouteListing<'a> {
     pub method: &'a Method,
     /// The pattern as written, with one leading `/`, which is also the `http.route` of its spans.
     pub template: &'a str,
-    // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: `RouteListing::permission` goes with `Router::require`
-    // (EDIT instead if `require` reads verified scopes); update app tests that walk it for a `require` tag.
-    /// The permission `Router::require` tagged the route with, or `None` for an open route.
-    pub permission: Option<&'a str>,
 }
 
 fn parse(pattern: &str) -> Vec<Seg> {
@@ -108,8 +101,6 @@ impl Router {
             template: format!("/{}", pattern.trim_matches('/')),
             segs: parse(pattern),
             handler,
-            // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: drop this initialiser with the `permission` field.
-            permission: None,
         });
         self
     }
@@ -130,29 +121,15 @@ impl Router {
         self.route(Method::POST, pattern, f)
     }
 
-    // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: `require` trusts `ctx.roles`, which only the unsigned
-    // `cookie_roles` cookie fills (MELT-N-7). Delete it, or make it check the verified `ctx.claims` scopes only.
-    /// Tag the most recently added route with a required permission. A request whose
-    /// `ctx.roles` lacks it gets 403 before the handler runs. Panics when no route exists yet.
-    pub fn require(mut self, permission: &str) -> Router {
-        let route = self.routes.last_mut().expect("require follows a route");
-        route.permission = Some(permission.to_string());
-        self
-    }
-
-    // SCOUT(melt-http-bearer-auth-checks-revocation) DOC: drop "carries a `require` tag" from this doc if `require`
-    // and `RouteListing::permission` are deleted.
     /// Every route the router serves, in the order it was added, which is also the order the router
-    /// tries them. An app test walks this to check that each route outside its exemptions carries a
-    /// `require` tag.
+    /// tries them. An app test walks this to check its route table against what it expects. The router grants
+    /// no permission: a route checks the verified claims `bearer_auth` or `session_auth` put in `ctx.claims`.
     pub fn routes(&self) -> Vec<RouteListing<'_>> {
         self.routes
             .iter()
             .map(|r| RouteListing {
                 method: &r.method,
                 template: &r.template,
-                // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: drop with `RouteListing::permission`.
-                permission: r.permission.as_deref(),
             })
             .collect()
     }
@@ -174,8 +151,6 @@ impl Router {
                     })
                     .collect(),
                 handler: r.handler.clone(),
-                // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: drop with the `Route::permission` field.
-                permission: r.permission.clone(),
             })
             .collect();
         Router { routes }.into_handler()
@@ -190,15 +165,6 @@ impl Router {
             for route in &router.routes {
                 if let Some(params) = matches(&route.segs, req.path()) {
                     if route.method == req.head.method {
-                        // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: this gate reads `ctx.roles` from an
-                        // unsigned cookie. Remove it with `require`, or read the permission from `ctx.claims` scopes.
-                        if let Some(need) = &route.permission {
-                            if !req.ctx.roles.iter().any(|r| r == need) {
-                                return Box::pin(async {
-                                    refusal(StatusCode::FORBIDDEN, "forbidden")
-                                });
-                            }
-                        }
                         req.ctx.params = params;
                         let template = RouteTemplate(route.template.clone());
                         let fut = (route.handler)(req);
@@ -229,48 +195,28 @@ mod tests {
         text(StatusCode::OK, "ok")
     }
 
-    fn listed(router: &Router) -> Vec<(Method, String, Option<String>)> {
+    fn listed(router: &Router) -> Vec<(Method, String)> {
         router
             .routes()
             .into_iter()
-            .map(|r| {
-                (
-                    r.method.clone(),
-                    r.template.to_string(),
-                    // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: drop this tuple element with
-                    // `RouteListing::permission`.
-                    r.permission.map(str::to_string),
-                )
-            })
+            .map(|r| (r.method.clone(), r.template.to_string()))
             .collect()
     }
 
-    // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test and the next tag routes with `require`. Update
-    // or delete them with `require` and the `RouteListing::permission` field.
     #[test]
-    fn a_router_lists_every_route_with_its_tag_in_the_order_added() {
+    fn a_router_lists_every_route_in_the_order_added() {
         let router = Router::new()
             .get("/health", ok)
             .get("/admin/users", ok)
-            .require("admin")
             .post("items/:id/", ok)
-            .require("editor")
             .route(Method::DELETE, "/items/:id", ok)
             .get("/files/*rest", ok);
         let want = vec![
-            (Method::GET, "/health".to_string(), None),
-            (
-                Method::GET,
-                "/admin/users".to_string(),
-                Some("admin".to_string()),
-            ),
-            (
-                Method::POST,
-                "/items/:id".to_string(),
-                Some("editor".to_string()),
-            ),
-            (Method::DELETE, "/items/:id".to_string(), None),
-            (Method::GET, "/files/*rest".to_string(), None),
+            (Method::GET, "/health".to_string()),
+            (Method::GET, "/admin/users".to_string()),
+            (Method::POST, "/items/:id".to_string()),
+            (Method::DELETE, "/items/:id".to_string()),
+            (Method::GET, "/files/*rest".to_string()),
         ];
         assert_eq!(listed(&router), want);
         // The listing is stable: a second call gives the same routes in the same order.
@@ -279,18 +225,11 @@ mod tests {
 
     #[test]
     fn the_listing_is_complete_against_the_routes_the_router_serves() {
-        let router = Router::new()
-            .get("/a", ok)
-            .post("/a", ok)
-            // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: drop .require("writer") with Router::require
-            .require("writer")
-            .get("/b/:x", ok);
+        let router = Router::new().get("/a", ok).post("/a", ok).get("/b/:x", ok);
         assert_eq!(router.routes().len(), router.routes.len());
         for (listing, route) in router.routes().iter().zip(&router.routes) {
             assert_eq!(listing.method, &route.method);
             assert_eq!(listing.template, route.template);
-            // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: drop this assertion with `RouteListing::permission`.
-            assert_eq!(listing.permission, route.permission.as_deref());
         }
     }
 

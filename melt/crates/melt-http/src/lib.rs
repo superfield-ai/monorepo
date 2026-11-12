@@ -37,12 +37,11 @@ pub use body::{read_limited, BodyLimitError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 #[cfg(feature = "auth")]
 pub use cookie::{clear_session_cookie, set_session_cookie};
-// SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: `cookie_roles` is exported with no feature gate and fills
-// permissions from an unsigned cookie. Drop it from this export (delete it, or move it behind a `demo` feature).
-pub use cookie::{cookie_roles, parse_cookies, SetCookie};
+pub use cookie::{parse_cookies, SetCookie};
 #[cfg(feature = "auth")]
 pub use middleware::{
-    bearer_auth, rate_limit, session_auth, session_auth_with, session_logout, SessionAuthOptions,
+    bearer_auth, rate_limit, session_auth, session_auth_with, session_logout, BearerRefusal,
+    SessionAuthOptions,
 };
 pub use middleware::{Span, SpanObserver};
 pub use multipart::{
@@ -96,18 +95,11 @@ pub struct Ctx {
     /// Set by `bearer_auth` or `session_auth` after the token verifies. Present with the `auth` feature.
     #[cfg(feature = "auth")]
     pub claims: Option<melt_auth::token::Claims>,
-    // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: `roles` is filled only from an unsigned cookie. Delete
-    // it with `cookie_roles` and `Router::require`, or fill it only from verified token claims.
-    /// Roles of the caller. Filled by `cookie_roles`, empty otherwise. Routes tagged with
-    /// `Router::require` need their permission here.
-    pub roles: Vec<String>,
     pub params: Vec<(String, String)>,
 }
 
 impl Ctx {
-    // SCOUT(melt-http-bearer-auth-checks-revocation) DOC: drop "no roles" from this doc comment if the `roles` field
-    // is deleted.
-    /// A context with no caller identity: no claims, no roles and no route parameters. Client callers that
+    /// A context with no caller identity: no claims and no route parameters. Client callers that
     /// build a `Ctx` for an outgoing request use this, so they compile with the `auth` feature on or off.
     pub fn new(request_id: String, trace: TraceContext, peer: Option<SocketAddr>) -> Self {
         Ctx {
@@ -116,9 +108,6 @@ impl Ctx {
             peer,
             #[cfg(feature = "auth")]
             claims: None,
-            // SCOUT(melt-http-bearer-auth-checks-revocation) REMOVE: drop this initialiser with the `roles` field (or
-            // keep it only if roles are filled from verified claims).
-            roles: Vec::new(),
             params: Vec::new(),
         }
     }

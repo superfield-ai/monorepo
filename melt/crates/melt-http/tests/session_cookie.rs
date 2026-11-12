@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use melt_auth::authenticator::{apply as apply_auth, RevocationStore};
+use melt_auth::authenticator::{apply as apply_auth, Authenticator, RevocationStore};
 use melt_auth::passkey::{apply as apply_passkeys, GrantRequest, PasskeyConfig, Passkeys};
 use melt_auth::ratelimit::LoginGuard;
 use melt_auth::session::{Sessions, DEFAULT_COOKIE_NAME};
@@ -17,7 +17,8 @@ use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_http::{
-    session_auth, session_logout, set_session_cookie, text, Request, Router, Server, StatusCode,
+    bearer_auth, session_auth, session_logout, set_session_cookie, text, Request, Router, Server,
+    StatusCode,
 };
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
@@ -865,5 +866,85 @@ async fn an_operator_grant_enrolls_a_first_passkey_over_http_and_it_signs_in() {
     assert_eq!(signed_in.status, 200, "{}", signed_in.body);
     let me = call(srv.addr, "GET", "/me", "t", Some(&signed_in.session()), "").await;
     assert_eq!((me.status, me.body.as_str()), (200, "alice|orders:read"));
+    srv.stop().await;
+}
+
+/// One bare HTTP/1.1 GET with an `Authorization: Bearer` header. The status code only.
+async fn bearer_get(addr: std::net::SocketAddr, path: &str, token: &str) -> u16 {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw))
+        .await
+        .expect("reply in time")
+        .ok();
+    String::from_utf8_lossy(&raw)
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `bearer_auth` checks revocation on every request: a token that worked answers the same 401 as a forged one once
+/// it is revoked, and the handler never runs for it. A revocation store it cannot reach answers 503, never 200.
+/// Defeat: check the token with the bare `Verifier` again in `bearer_auth` and the revoked token answers 200.
+#[tokio::test]
+async fn a_revoked_bearer_token_gets_the_same_401() {
+    let env = Env::new().await;
+    let verifier = || Verifier::new(vec![("k1".into(), *env.key.verifying_key())]);
+    let auth = Arc::new(
+        Authenticator::new(verifier(), RevocationStore::new(env.pool()))
+            .with_cache_ttl(Duration::ZERO)
+            .with_clock(move || NOW),
+    );
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = reached.clone();
+    let router = Router::new().get("/orders", move |_req: Request| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { text(StatusCode::OK, "orders") }
+    });
+    let srv = start(Server::new(router).layer(bearer_auth(auth.clone(), None))).await;
+    let issuer = Issuer::new(env.key.clone(), "k1");
+    let (token, claims) = issuer
+        .issue(&IssueRequest::new(TokenKind::Agent, "agent-1", 600, NOW).scopes(&["orders:read"]))
+        .unwrap();
+    assert_eq!(bearer_get(srv.addr, "/orders", &token).await, 200);
+    let a = auth.clone();
+    tokio::task::spawn_blocking(move || a.revoke(&claims, "test"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bearer_get(srv.addr, "/orders", &token).await, 401);
+    assert_eq!(bearer_get(srv.addr, "/orders", "abc.def.ghi").await, 401);
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    srv.stop().await;
+
+    // The revocation store refuses the connection: the request is denied with 503.
+    let down = Arc::new(
+        Authenticator::new(
+            verifier(),
+            RevocationStore::new(Pool::new(
+                opts(
+                    &env.pg,
+                    &env.pg.name("app_rw"),
+                    "not-the-password",
+                    &env.pg.name("superfield_app"),
+                ),
+                1,
+            )),
+        )
+        .with_clock(move || NOW),
+    );
+    let (fresh, _) = issuer
+        .issue(&IssueRequest::new(TokenKind::Agent, "agent-1", 600, NOW))
+        .unwrap();
+    let router = Router::new().get("/orders", |_req: Request| async {
+        text(StatusCode::OK, "orders")
+    });
+    let srv = start(Server::new(router).layer(bearer_auth(down, None))).await;
+    assert_eq!(bearer_get(srv.addr, "/orders", &fresh).await, 503);
     srv.stop().await;
 }

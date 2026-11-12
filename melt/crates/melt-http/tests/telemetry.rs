@@ -6,16 +6,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anomaly::conventions::{check_span, report, Resource};
+use melt_auth::authenticator::{Authenticator, RevocationStore};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
 use melt_http::{bearer_auth, text, Client, Router, Server, Span, StatusCode};
 
 use common::start;
 
+/// The one bearer check needs an Authenticator. These tests are not about revocation, so it has no database
+/// (`RevocationStore::without_database`); `session_cookie.rs` drives revocation against Postgres.
+fn authenticator(issuer: &Issuer) -> Arc<Authenticator> {
+    Arc::new(Authenticator::new(
+        Verifier::new(vec![("k1".into(), issuer.verifying_key())]),
+        RevocationStore::without_database(),
+    ))
+}
+
 fn resource() -> Resource {
     Resource::new("melt-http-test", "0.1.0", "acme", "shop").with_deployment("dep-1")
 }
 
-async fn serve(layer_auth: Option<Arc<Verifier>>) -> (common::Running, Arc<Mutex<Vec<Span>>>) {
+async fn serve(layer_auth: Option<Arc<Authenticator>>) -> (common::Running, Arc<Mutex<Vec<Span>>>) {
     let spans: Arc<Mutex<Vec<Span>>> = Arc::default();
     let sink = spans.clone();
     let app = Router::new()
@@ -29,8 +39,6 @@ async fn serve(layer_auth: Option<Arc<Verifier>>) -> (common::Running, Arc<Mutex
             sink.lock().unwrap().push(s.clone())
         }));
     if let Some(v) = layer_auth {
-        // SCOUT(melt-http-bearer-auth-checks-revocation) TEST: `bearer_auth` takes an `Authenticator`; this helper's
-        // `layer_auth` argument changes type with it.
         server = server.layer(bearer_auth(v, None));
     }
     (start(server).await, spans)
@@ -76,12 +84,10 @@ async fn ok_unmatched_and_failing_requests_conform_and_the_route_is_the_template
     srv.stop().await;
 }
 
-// SCOUT(melt-http-bearer-auth-checks-revocation) TEST: this test builds a bare Verifier and calls
-// serve(Some(verifier)); build an Authenticator with a RevocationStore here once serve and bearer_auth take one.
 #[tokio::test]
 async fn an_authenticated_request_carries_a_pseudonym_never_the_subject() {
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
-    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let verifier = authenticator(&issuer);
     let (srv, spans) = serve(Some(verifier)).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
