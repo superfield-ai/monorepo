@@ -2883,6 +2883,10 @@ impl Relay {
         self.mark_live(e, at, true);
         if self.revoked_mid_connect() {
             self.mark_live(e, at, false);
+            self.note_refusal(&refuse(
+                RELAY_REVOKED,
+                "the relay grant was revoked while this pair was connecting; it never opened",
+            ));
             // SAFETY: a shutdown of a descriptor this relay owns for its whole
             // life. The accepted connection is dropped unserved.
             unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };

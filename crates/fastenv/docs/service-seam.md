@@ -3110,7 +3110,8 @@ never come to mean another socket that a later `shutdown` would reach.
 **A slot waits for the job's whole life, and a revoke reaches a pair that is
 still connecting.** An egress slot's thread waits for the job's open with no
 deadline of its own: it ticks every `FRAME_TIMEOUT` (30 seconds) and only
-`close` ends the wait, so a job may call out for the first time at any point
+`close` ends the wait. `close` shuts every pair, so a waiting slot wakes at
+once on end of file and does not wait out a tick. A job may call out for the first time at any point
 before its grant expires. Before `fastenv-egress-slots-survive-and-revoke` the
 wait was one 30 second read after `prepare`. A job that opened its first
 connection 31 seconds after setup then found both slot threads returned
