@@ -1,5 +1,3 @@
-// SCOUT(anomaly-receiver-token-before-body) DOC: the module doc below says a bad token is refused "before the body is
-// looked at", but `respond` reads the whole body first. Make the code match it, and name the read deadline here.
 //! OTLP/HTTP receiver (blueprint OBS-P-001, OBS-P-003, OBS-D-001). Accepts standard OTLP traces, logs and metrics over
 //! HTTP, as protobuf or JSON, and hands them to a [`Sink`] such as the episodes [`Store`](crate::store::Store).
 //! Any tool that speaks OTLP can report into a Melt app with no collector in between.
@@ -9,13 +7,24 @@
 //! [`Receiver::handle`] is transport-agnostic, so another HTTP server can route a request to it.
 //!
 //! Every request needs `Authorization: Bearer <token>` with a configured token. Anything else is refused with 401
-//! before the body is looked at. Each token belongs to one tenant, and every row the request carries is stamped
+//! before the body is looked at. [`Receiver::serve`] checks the token from the headers alone, before it reads any
+//! body byte (tiny_http itself buffers a body of at most 1024 bytes on its own connection thread before the request
+//! is handed over, so no larger body is read). Each token belongs to one tenant, and every row the request carries is stamped
 //! with that tenant (the [`TENANT_KEY`] resource attribute) before it reaches the sink. A tenant named in the
 //! payload is overwritten, so a client can only ever write under the tenant its credential names. A malformed request is refused: unknown path 404, wrong method 405, unsupported
 //! content type or encoding 415, oversized body 413, undecodable body 400. A well formed request whose records
 //! cannot become valid rows is answered 200 with a partial success count, as the OTLP specification asks. When
 //! the sink cannot take the rows the answer is 503 with `Retry-After`, which an OTLP client treats as retryable,
 //! and nothing is written. The sink scrubs PII before it writes; the receiver stores nothing itself.
+//!
+//! [`Receiver::serve`] runs a fixed pool of worker threads, and no worker ever blocks on a client. The body is read
+//! on a thread of its own, and a worker waits for it at most [`ReceiverConfig::read_timeout`] (default
+//! [`DEFAULT_READ_TIMEOUT`]). A body that is not in by then is dropped: the worker returns to the pool at once, and
+//! the client is answered 408 if its bytes ever arrive. A refusal (401, 413) is written on a thread of its own as
+//! well, because tiny_http reads the rest of a declared body when a request is dropped. tiny_http 0.12 never hands
+//! out its sockets, so the stalled socket itself stays open on that thread until the client sends or closes, and
+//! tiny_http reads the request line and headers on its own per-connection threads with no deadline. Neither holds a
+//! worker, so stalled uploads never stop ingestion.
 
 use crate::exporter::Sink;
 use crate::model::{
@@ -40,9 +49,10 @@ use prost::Message;
 use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub use crate::otlp::{LOGS_PATH, METRICS_PATH, TRACES_PATH};
@@ -51,6 +61,9 @@ pub const PROTOBUF: &str = "application/x-protobuf";
 pub const JSON: &str = "application/json";
 /// Largest request body, after decompression, that is accepted.
 pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
+/// How long a worker waits for a request body before it drops the upload. A full 4 MiB body needs about
+/// 1.1 Mbit/s to arrive in time.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One bearer token and the tenant it writes for. A tenant may hold several tokens, so one can be rotated
 /// while the other still works. A token belongs to exactly one tenant.
@@ -92,8 +105,9 @@ pub struct ReceiverConfig {
     pub max_body_bytes: usize,
     /// Threads that take requests when the receiver serves its own listener.
     pub workers: usize,
-    // SCOUT(anomaly-receiver-token-before-body) ADD: proposed `pub read_timeout: Duration` with a small default, the
-    // deadline after which a stalled upload is dropped and its worker thread returns to the pool.
+    /// How long a worker waits for a request body. A body that is not in by then is dropped, and the worker returns
+    /// to the pool.
+    pub read_timeout: Duration,
 }
 
 impl ReceiverConfig {
@@ -102,8 +116,7 @@ impl ReceiverConfig {
             credentials,
             max_body_bytes: DEFAULT_MAX_BODY,
             workers: 4,
-            // SCOUT(anomaly-receiver-token-before-body) ADD: set the default `read_timeout` here, and carry it into
-            // `Receiver` (a new `read_timeout` field beside `workers`) so `serve` can apply it.
+            read_timeout: DEFAULT_READ_TIMEOUT,
         }
     }
 
@@ -147,6 +160,9 @@ impl ReceiverConfig {
         }
         if self.workers == 0 {
             problems.push("workers must be at least one".into());
+        }
+        if self.read_timeout.is_zero() {
+            problems.push("read_timeout must be larger than zero".into());
         }
         problems
     }
@@ -222,9 +238,7 @@ pub struct Receiver {
     sink: Mutex<Box<dyn Sink>>,
     credentials: Vec<Credential>,
     max_body: usize,
-    // SCOUT(anomaly-receiver-token-before-body) ADD: field `read_timeout: Duration`, the deadline `respond` enforces
-    // on the body read. tiny_http 0.12 never hands accepted sockets to the caller, so it cannot be a socket timeout
-    // unless `serve` replaces tiny_http's accept path (see the note on `serve`).
+    read_timeout: Duration,
     workers: usize,
     label_drops: Mutex<LabelDrops>,
 }
@@ -263,7 +277,7 @@ impl Receiver {
             sink: Mutex::new(Box::new(sink)),
             credentials: cfg.credentials,
             max_body: cfg.max_body_bytes,
-            // SCOUT(anomaly-receiver-token-before-body) ADD: `read_timeout: cfg.read_timeout,`
+            read_timeout: cfg.read_timeout,
             workers: cfg.workers,
             label_drops: Mutex::new(LabelDrops::default()),
         })
@@ -281,12 +295,15 @@ impl Receiver {
         self.max_body
     }
 
-    // SCOUT(anomaly-receiver-token-before-body) EDIT: let this read headers alone (proposed
-    // `fn authorized_headers(&self, authorization: Option<&str>) -> Option<&str>`) so `respond` can call it before
-    // reading any body byte. `handle` keeps its check for other transports.
     /// The tenant whose token the request carries, or nothing.
     fn authorized(&self, req: &Request) -> Option<&str> {
-        let value = req.header("authorization")?;
+        self.authorized_header(req.header("authorization"))
+    }
+
+    /// The tenant whose token an `Authorization` header value carries, or nothing. Reads no body, so a transport can
+    /// call it before the body arrives.
+    fn authorized_header(&self, value: Option<&str>) -> Option<&str> {
+        let value = value?.trim();
         let (scheme, token) = value.split_once(char::is_whitespace)?;
         if !scheme.eq_ignore_ascii_case("bearer") {
             return None;
@@ -303,12 +320,8 @@ impl Receiver {
 
     /// Answer one request. Never panics on hostile input.
     pub fn handle(&self, req: &Request) -> Response {
-        // SCOUT(anomaly-receiver-token-before-body) EDIT: call the header-only token check here (same 401 +
-        // WWW-Authenticate answer) so `handle` stays correct for other transports once `authorized` stops taking a
-        // `Request`.
         let Some(tenant) = self.authorized(req) else {
-            return Response::refuse(401, "a valid bearer token is required")
-                .with("WWW-Authenticate", "Bearer");
+            return unauthorized();
         };
         let path = req.path.split(['?', '#']).next().unwrap_or("");
         let signal = match path {
@@ -457,14 +470,9 @@ impl Receiver {
         }
     }
 
-    // SCOUT(anomaly-receiver-token-before-body) EDIT: tiny_http 0.12 sets no socket read timeout, so four stalled
-    // uploads hold every worker (MELT-N-3). `from_listener` runs its own accept loop (tiny_http lib.rs:292-340) and
-    // never hands the accepted sockets out, and `set_read_timeout` on the listener does not reach them. So either
-    // enforce the deadline on the body read in `respond` (it runs on these worker threads), or replace this accept
-    // path with one that sets `set_read_timeout` on each accepted `TcpStream`. Only a socket timeout makes tiny_http
-    // answer a stalled header read with 408 (client.rs:207); a body-read deadline alone leaves header reads unbounded
-    // on tiny_http's own task pool.
-    /// Serve this receiver on `listener` with the configured worker threads. Dropping the [`Server`] stops it.
+    /// Serve this receiver on `listener` with the configured worker threads. Dropping the [`Server`] stops it. The
+    /// token is checked before any body byte is read, and a worker waits for a body at most the read timeout (see
+    /// the module doc).
     pub fn serve(self, listener: TcpListener) -> Result<Server, String> {
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let server =
@@ -489,47 +497,89 @@ impl Receiver {
         })
     }
 
-    // SCOUT(anomaly-receiver-token-before-body) EDIT: check the `Authorization` header here, first, and answer 401
-    // before the size check and before `read_to_end` reads any body byte.
-    fn respond(&self, mut request: tiny_http::Request) {
-        let too_large = request.body_length().is_some_and(|len| len > self.max_body);
-        let response = if too_large {
-            Response::refuse(413, "request body is too large")
-        } else {
+    fn respond(&self, request: tiny_http::Request) {
+        let headers: Vec<(String, String)> = request
+            .headers()
+            .iter()
+            .map(|h| (h.field.as_str().to_string(), h.value.to_string()))
+            .collect();
+        let authorization = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str());
+        // The token first, from the headers alone. No body byte has been read yet.
+        if self.authorized_header(authorization).is_none() {
+            return detach(move || answer(request, unauthorized()));
+        }
+        if request.body_length().is_some_and(|len| len > self.max_body) {
+            return detach(move || {
+                answer(request, Response::refuse(413, "request body is too large"))
+            });
+        }
+        let (method, path) = (
+            request.method().as_str().to_string(),
+            request.url().to_string(),
+        );
+        // The body is read on a thread of its own, so a stalled upload never holds this worker past the deadline.
+        let (body_tx, body_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Response>(1);
+        let max_body = self.max_body;
+        detach(move || {
+            let mut request = request;
             let mut body = Vec::new();
             let read = request
                 .as_reader()
-                .take(self.max_body as u64 + 1)
+                .take(max_body as u64 + 1)
                 .read_to_end(&mut body);
-            match read {
+            let response = match read {
                 Err(_) => Response::refuse(400, "request body could not be read"),
-                Ok(_) if body.len() > self.max_body => {
+                Ok(_) if body.len() > max_body => {
                     Response::refuse(413, "request body is too large")
                 }
-                Ok(_) => self.handle(&Request {
-                    method: request.method().as_str().to_string(),
-                    path: request.url().to_string(),
-                    headers: request
-                        .headers()
-                        .iter()
-                        .map(|h| (h.field.as_str().to_string(), h.value.to_string()))
-                        .collect(),
-                    body,
-                }),
-            }
-        };
-        let mut out = tiny_http::Response::from_data(response.body)
-            .with_status_code(response.status)
-            .with_header(
-                tiny_http::Header::from_bytes("Connection", "close").expect("static header"),
-            );
-        for (name, value) in response.headers {
-            if let Ok(header) = tiny_http::Header::from_bytes(name, value) {
-                out = out.with_header(header);
-            }
+                Ok(_) => match body_tx.send(body).ok().and_then(|()| reply_rx.recv().ok()) {
+                    Some(response) => response,
+                    None => Response::refuse(408, "the request body did not arrive in time"),
+                },
+            };
+            answer(request, response);
+        });
+        // Dropping `reply_tx` on a timeout tells the reading thread the upload was dropped.
+        if let Ok(body) = body_rx.recv_timeout(self.read_timeout) {
+            let response = self.handle(&Request {
+                method,
+                path,
+                headers,
+                body,
+            });
+            let _ = reply_tx.send(response);
         }
-        let _ = request.respond(out);
     }
+}
+
+fn unauthorized() -> Response {
+    Response::refuse(401, "a valid bearer token is required").with("WWW-Authenticate", "Bearer")
+}
+
+/// Run `f` on a thread of its own. A request that must still be read or answered goes there, because tiny_http
+/// blocks on the client both while reading a body and while dropping a request whose declared body is unread.
+fn detach(f: impl FnOnce() + Send + 'static) {
+    // If no thread can be made, `f` is dropped here: tiny_http then answers 500 on this thread.
+    let _ = std::thread::Builder::new()
+        .name("otlp-receiver-io".into())
+        .spawn(f);
+}
+
+/// Write `response` and close the connection.
+fn answer(request: tiny_http::Request, response: Response) {
+    let mut out = tiny_http::Response::from_data(response.body)
+        .with_status_code(response.status)
+        .with_header(tiny_http::Header::from_bytes("Connection", "close").expect("static header"));
+    for (name, value) in response.headers {
+        if let Ok(header) = tiny_http::Header::from_bytes(name, value) {
+            out = out.with_header(header);
+        }
+    }
+    let _ = request.respond(out);
 }
 
 /// A running receiver. Stops when dropped.
@@ -1166,13 +1216,13 @@ mod tests {
         cfg.workers = 0;
         assert!(cfg.problems().iter().any(|p| p.contains("workers")));
         cfg.workers = 1;
+        cfg.read_timeout = Duration::ZERO;
+        assert!(cfg.problems().iter().any(|p| p.contains("read_timeout")));
+        cfg.read_timeout = Duration::from_millis(1);
         assert!(cfg.problems().is_empty());
         assert!(Receiver::new(Discard, cfg).is_ok());
     }
 
-    // SCOUT(anomaly-receiver-token-before-body) TEST: the `r.authorized(&req(..))` calls below change with the
-    // header-only token check; keep every case (bearer case-insensitive, whitespace, wrong token, Basic, no scheme,
-    // no header).
     #[test]
     fn authorization_header_forms() {
         let r = Receiver::new(
@@ -1196,6 +1246,12 @@ mod tests {
         assert_eq!(r.authorized(&req("Basic a1")), None);
         assert_eq!(r.authorized(&req("a1")), None);
         assert_eq!(r.authorized(&Request::default()), None);
+        // The header-only check `serve` uses before any body byte is read gives the same answers.
+        assert_eq!(r.authorized_header(Some("Bearer a1")), Some("acme"));
+        assert_eq!(r.authorized_header(Some(" bearer  b2 ")), Some("bolt"));
+        assert_eq!(r.authorized_header(Some("Bearer a1x")), None);
+        assert_eq!(r.authorized_header(Some("Basic a1")), None);
+        assert_eq!(r.authorized_header(None), None);
     }
 
     #[test]

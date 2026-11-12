@@ -21,7 +21,7 @@ use anomaly::store::{Database, Session, Store, StoreError};
 use prost::Message;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -546,11 +546,83 @@ fn unauthenticated_requests_are_refused_and_write_nothing() {
     );
 }
 
-// SCOUT(anomaly-receiver-token-before-body) TEST: add `a_bad_token_with_a_large_declared_body_is_refused_before_the_body_is_read`:
-// headers with a wrong token and `Content-Length: 4000000`, count the body bytes the server read (zero) and expect 401.
-// Defeat run: move the token check back after the body read and this test fails.
-// SCOUT(anomaly-receiver-token-before-body) TEST: add `four_stalled_connections_do_not_block_a_fifth_valid_upload`:
-// four sockets send headers and no body; a fifth valid upload is answered within the read deadline.
+/// Send `head` (request line and headers, no body) on a fresh socket.
+fn open_upload(server: &Server, head: &str) -> TcpStream {
+    let mut socket = TcpStream::connect(server.addr()).unwrap();
+    socket.write_all(head.as_bytes()).unwrap();
+    socket
+}
+
+fn upload_head(token: &str, content_length: usize) -> String {
+    format!(
+        "POST {TRACES_PATH} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: {PROTOBUF}\r\nContent-Length: {content_length}\r\n\r\n"
+    )
+}
+
+#[test]
+fn a_bad_token_with_a_large_declared_body_is_refused_before_the_body_is_read() {
+    // A long read deadline, so a server that waited for the body would not answer within the client's timeout.
+    let mut cfg = config();
+    cfg.read_timeout = Duration::from_secs(30);
+    let (server, log) = start(false, cfg);
+    let mut socket = open_upload(&server, &upload_head("not-the-token", 4_000_000));
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // Zero body bytes are sent, so the server can have read none of them when it answers.
+    let body_bytes_sent = 0;
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&reply).contains("\r\n\r\n") {
+        match socket.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                panic!("no answer before the body was sent ({body_bytes_sent} body bytes): {e}")
+            }
+        }
+    }
+    let reply = String::from_utf8_lossy(&reply).to_string();
+    assert!(
+        reply.starts_with("HTTP/1.1 401"),
+        "refused with 401 after {body_bytes_sent} body bytes: {reply}"
+    );
+    assert!(reply
+        .to_ascii_lowercase()
+        .contains("www-authenticate: bearer"));
+    assert!(
+        log.lock().unwrap().statements.is_empty(),
+        "nothing reached the store"
+    );
+}
+
+#[test]
+fn four_stalled_connections_do_not_block_a_fifth_valid_upload() {
+    let deadline = Duration::from_millis(500);
+    let mut cfg = config();
+    cfg.workers = 4;
+    cfg.read_timeout = deadline;
+    let (server, log) = start(false, cfg);
+    // Four valid uploads declare a body larger than tiny_http buffers itself, then send none of it.
+    let stalled: Vec<TcpStream> = (0..4)
+        .map(|_| open_upload(&server, &upload_head(TOKEN, 64 * 1024)))
+        .collect();
+    // Let every worker take one of them.
+    std::thread::sleep(Duration::from_millis(100));
+    let body = traces(vec![span(vec![0xab; 16], vec![0x01; 8], "after-stall")]).encode_to_vec();
+    let started = std::time::Instant::now();
+    let reply = post(&server, TRACES_PATH, &authed(PROTOBUF), &body);
+    let waited = started.elapsed();
+    assert_eq!(reply.status, 200);
+    assert!(
+        waited < deadline + Duration::from_secs(2),
+        "the fifth upload waited {waited:?}, past the {deadline:?} read deadline"
+    );
+    assert!(log.lock().unwrap().text().contains("after-stall"));
+    drop(stalled);
+}
+
 #[test]
 fn malformed_requests_are_refused_with_the_otlp_statuses() {
     let mut cfg = config();
