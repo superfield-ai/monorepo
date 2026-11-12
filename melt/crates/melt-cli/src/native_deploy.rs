@@ -420,6 +420,7 @@ fn map_as(
             );
         }
     }
+    let broker_mounts = broker_mounts(w, &mut refuse);
     // A fastenv server admits no workload without a disk and a cpu bound (`unbounded-limit` at prepare). Refuse
     // here, at plan time, by the spec field to set (`docs/design/deploy.md`, "Native resource bounds").
     if w.native.disk_mb.is_none() {
@@ -448,6 +449,13 @@ fn map_as(
         (None, None)
     } else {
         (cpus, disk_bytes)
+    };
+    // DEFEAT HOOK (test build only): drop the broker endpoint mounts, so the mapping assertions must fail.
+    #[cfg(test)]
+    let broker_mounts = if tests::DROP_BROKER_MOUNT.with(|d| d.get()) {
+        Vec::new()
+    } else {
+        broker_mounts
     };
     #[allow(unused_mut)]
     let mut env = w.env.clone();
@@ -510,11 +518,127 @@ fn map_as(
                 path: path.clone(),
                 read_only: false,
             })
+            .chain(broker_mounts)
             .collect(),
         files,
         readiness,
         incarnation_env: None,
     })
+}
+
+/// A workload's broker database entries as read-only provider volume mounts (feature
+/// `melt-deploy-native-provider-broker-database-entry`, `docs/design/deploy.md`, "Database passwords"). Each entry
+/// names `volume`, the provider volume the operator registered over its `endpoint` directory, and the workload mounts
+/// it read-only at `endpoint`. So the workload dials `<endpoint>/.s.PGSQL.<socket>` with the same `MELT_DB_*`
+/// settings the legacy launcher sets, and holds no password. Two entries whose sockets share a directory get one
+/// mount. The mount carries a volume name and a path only, so the provider's journal and the deployment record hold
+/// no credential.
+fn broker_mounts(w: &Workload, refuse: &mut impl FnMut(&str, &str)) -> Vec<VolumeMount> {
+    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+    for d in &w.databases {
+        let DbCredentials::Broker {
+            endpoint, volume, ..
+        } = &d.credentials
+        else {
+            continue;
+        };
+        let path = endpoint.display().to_string();
+        let Some(v) = volume else {
+            refuse(
+                "database.volume",
+                &format!(
+                    "a native broker entry names the provider volume the operator registered over its endpoint directory {path}, which the workload mounts read-only at that path"
+                ),
+            );
+            continue;
+        };
+        let clash = w.volumes.values().find(|p| {
+            let p = std::path::Path::new(p.as_str());
+            p.starts_with(endpoint) || endpoint.starts_with(p)
+        });
+        if let Some(p) = clash {
+            refuse(
+                "database.endpoint",
+                &format!(
+                    "{path} overlaps the volume path {p}. A broker endpoint is mounted read-only at a path of its own"
+                ),
+            );
+            continue;
+        }
+        match by_path.get(&path) {
+            Some(other) if other != v => refuse(
+                "database.volume",
+                &format!(
+                    "the endpoint directory {path} is named with two volumes, {other} and {v}. One directory is one provider volume"
+                ),
+            ),
+            Some(_) => {}
+            None => {
+                by_path.insert(path, v.clone());
+            }
+        }
+    }
+    by_path
+        .into_iter()
+        .map(|(path, name)| VolumeMount {
+            name,
+            path,
+            read_only: true,
+        })
+        .collect()
+}
+
+/// Why a workload's broker endpoints are not ready, before any change, as the legacy launcher checks them
+/// (`deploy::refuse_database_credentials`): the directory behind each broker volume holds only broker sockets, and a
+/// broker listens on each entry's socket. Reads only.
+pub(crate) fn database_broker_refusals(spec: &Spec) -> Vec<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let is_socket = |p: &std::path::Path| {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for w in spec.jobs.iter().chain(&spec.services) {
+        for d in &w.databases {
+            let c @ DbCredentials::Broker { endpoint, .. } = &d.credentials else {
+                continue;
+            };
+            if seen.insert(endpoint.clone()) {
+                match fs::read_dir(endpoint) {
+                    Err(e) => out.push(format!(
+                        "{}: database endpoint {}: {e}. It is the directory role {}'s broker listens in",
+                        w.name,
+                        endpoint.display(),
+                        d.role
+                    )),
+                    Ok(rd) => {
+                        for e in rd.flatten() {
+                            if !is_socket(&e.path()) {
+                                out.push(format!(
+                                    "{}: database endpoint {} holds {}, which is not a socket. A broker volume holds only broker sockets",
+                                    w.name,
+                                    endpoint.display(),
+                                    e.file_name().to_string_lossy()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let path = c.socket_path().expect("a broker has a socket");
+            if !is_socket(&path) {
+                out.push(format!(
+                    "{}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for role {} on that endpoint first",
+                    w.name,
+                    path.display(),
+                    d.role
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The whole desired state of a native spec. Every refusal is returned at once.
@@ -1276,8 +1400,10 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             return Ok(Report { code: 2, lines });
         }
     };
-    // A snapshot's brokers are checked before any change, so a deploy whose snapshot cannot be taken changes nothing.
-    let brokers = snapshot::native_broker_refusals(spec);
+    // A snapshot's brokers and each workload's are checked before any change, so a deploy whose snapshot cannot be
+    // taken or whose workload has no broker changes nothing.
+    let mut brokers = snapshot::native_broker_refusals(spec);
+    brokers.extend(database_broker_refusals(spec));
     if !brokers.is_empty() {
         return Ok(refused(brokers));
     }
@@ -1386,8 +1512,9 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
         Ok(c) => c,
         Err(rs) => return Ok(refused(rs)),
     };
-    // The deploy refuses a snapshot whose brokers are not ready, so the plan does too.
-    let brokers = snapshot::native_broker_refusals(spec);
+    // The deploy refuses a snapshot or a workload whose brokers are not ready, so the plan does too.
+    let mut brokers = snapshot::native_broker_refusals(spec);
+    brokers.extend(database_broker_refusals(spec));
     if !brokers.is_empty() {
         return Ok(refused(brokers));
     }
@@ -1475,6 +1602,25 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
                 "{}: create (scaled: the melt deploy scheduler process runs its loop, min {}, max {})",
                 w.name, s.min, s.max
             ));
+        }
+    }
+    // The broker mapping of each workload, as `map_as` mounts it: the workload holds no password.
+    for w in spec.jobs.iter().chain(&spec.services) {
+        for d in &w.databases {
+            if let DbCredentials::Broker {
+                endpoint,
+                socket,
+                volume: Some(v),
+            } = &d.credentials
+            {
+                lines.push(format!(
+                    "{}: database {} as role {} through its CCSD broker: volume {v} mounted read-only at {}, socket {socket}, no password",
+                    w.name,
+                    d.name,
+                    d.role,
+                    endpoint.display()
+                ));
+            }
         }
     }
     if let Some(st) = &state {
@@ -1643,6 +1789,8 @@ mod tests {
     thread_local! {
         /// Drop the disk and cpu mapping in `map_as` on this thread. Defeat runs only.
         pub(super) static DROP_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Drop the broker endpoint mounts in `map_as` on this thread. Defeat runs only.
+        pub(super) static DROP_BROKER_MOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
@@ -3378,3 +3526,6 @@ mod tests {
 
 #[cfg(test)]
 mod env_opt_in_tests;
+
+#[cfg(test)]
+mod broker_entry_tests;
