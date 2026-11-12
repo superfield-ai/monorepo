@@ -33,6 +33,15 @@ The audit log lives in a separate database, written by `audit_w`, which can only
 - `audit_log.outbox_key` holds the staged row's key and is unique. The insert uses `ON CONFLICT DO NOTHING` with no conflict target. Postgres asks for SELECT on a named target, and `audit_w` has only INSERT. A drain that crashes after the audit insert and before its delete leaves the rows staged. The retry writes nothing twice.
 - `audit_log.at` keeps the time the entry was staged, not the time it was drained.
 
+## Staging with no audit key
+
+`AuditStager` stages an entry in `audit_outbox` on the caller's transaction, with no audit pool and no audit key. It writes the same row as `AuditLog::stage`, through the same insert. A drain by any `AuditLog` delivers it.
+
+- Use it when the caller holds only the app role's settings, such as an operator command. The API server's drain delivers the entry.
+- It refuses an entry that carries a justification with `AuditError::UnsealedJustification`, and stages nothing. It has no key to seal one, and the app database never holds a justification in the clear.
+- Use `AuditLog::stage` instead when the entry has a justification, or when the caller already holds an `AuditLog`.
+- It needs no new grant: the app role already inserts into `audit_outbox`.
+
 ## Who drains
 
 The app drains. Call `Registry::drain_audit_outbox` after a transaction that used `create_in_tx` commits, and on a timer, so an entry left by a crash still arrives. A staged entry is already durable. Draining only delivers it to the audit database.
@@ -51,3 +60,5 @@ The app drains. Call `Registry::drain_audit_outbox` after a transaction that use
 - Rollback: an injected fault after both writes. No app row, no entity, no staged entry, and no audit row.
 - Read: `get_in_tx` sees the caller's uncommitted entity, and its read entry stays after a rollback.
 - Defeat run: with `create_in_tx` writing its entry straight to the audit database, the rollback test fails, because an audit row of a write that never committed exists.
+
+`crates/melt-data/tests/audit.rs` covers `AuditStager` on real Postgres: a committed entry drains once with every field unchanged, a rollback leaves no outbox row, and a justification is refused with no row written.

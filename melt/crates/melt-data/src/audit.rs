@@ -13,6 +13,10 @@
 //! database. Its entry is staged instead: [`AuditLog::stage`] writes it to the `audit_outbox` table of the app
 //! database, in the caller's transaction, so it commits or rolls back with the write. [`AuditLog::drain_outbox`]
 //! moves committed entries to `audit_log` exactly once, keyed by the outbox row's key (`docs/design/data.md`).
+//!
+//! A caller that holds neither the audit pool nor the audit key, such as an operator command run with only the app
+//! role's settings, stages through [`AuditStager`]. It writes the same outbox row. It refuses an entry with a
+//! justification, because it has no key to seal one.
 
 use melt_core::AuditEntry;
 use melt_cred::kms::{Kms, KmsError};
@@ -77,6 +81,9 @@ pub fn apply_audit(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
 pub enum AuditError {
     Pg(PgError),
     Kms(KmsError),
+    /// An [`AuditStager`] was given an entry with a justification. It holds no audit key, so staging it would store
+    /// the justification unsealed. Nothing was staged.
+    UnsealedJustification,
 }
 
 impl fmt::Display for AuditError {
@@ -84,6 +91,10 @@ impl fmt::Display for AuditError {
         match self {
             AuditError::Pg(e) => write!(f, "audit store: {e}"),
             AuditError::Kms(e) => write!(f, "audit key: {e}"),
+            AuditError::UnsealedJustification => write!(
+                f,
+                "the entry carries a justification, which would be stored unsealed: this stager holds no audit key, so nothing was staged"
+            ),
         }
     }
 }
@@ -118,6 +129,48 @@ fn justification_context(
         part(resource_type),
         part(resource_id)
     )
+}
+
+/// The one outbox insert. `sealed` is the justification already sealed with the audit key, or `None`.
+fn insert_outbox<X: Exec + ?Sized>(
+    x: &mut X,
+    e: &AuditEntry,
+    sealed: Option<&str>,
+    detail: Option<&serde_json::Value>,
+) -> Result<(), AuditError> {
+    let detail = detail.map(serde_json::Value::to_string);
+    x.run(
+        "insert into audit_outbox (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+        &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), sealed, e.on_behalf_of.as_deref(), detail.as_deref()],
+    )?;
+    Ok(())
+}
+
+/// Stages audit entries in `audit_outbox` with no audit pool and no audit key. For a caller that holds only the app
+/// role, such as an operator command. The entry reaches `audit_log` when an [`AuditLog`] next drains the outbox.
+/// Use [`AuditLog::stage`] when the entry has a justification: this handle refuses one, since it cannot seal it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuditStager;
+
+impl AuditStager {
+    pub fn new() -> AuditStager {
+        AuditStager
+    }
+
+    /// Stage one entry in the caller's transaction on the app database, as [`AuditLog::stage`] does. The entry is
+    /// durable if and only if that transaction commits. An entry with a justification is refused with
+    /// [`AuditError::UnsealedJustification`], and nothing is staged.
+    pub fn stage(
+        &self,
+        tx: &mut Transaction<'_>,
+        e: &AuditEntry,
+        detail: Option<&serde_json::Value>,
+    ) -> Result<(), AuditError> {
+        if e.justification.is_some() {
+            return Err(AuditError::UnsealedJustification);
+        }
+        insert_outbox(tx, e, None, detail)
+    }
 }
 
 pub struct AuditLog {
@@ -189,12 +242,7 @@ impl AuditLog {
         detail: Option<&serde_json::Value>,
     ) -> Result<(), AuditError> {
         let justification = self.seal_justification(e)?;
-        let detail = detail.map(serde_json::Value::to_string);
-        x.run(
-            "insert into audit_outbox (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
-            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref(), detail.as_deref()],
-        )?;
-        Ok(())
+        insert_outbox(x, e, justification.as_deref(), detail)
     }
 
     /// Move every committed staged entry from `app` (the app database, as the app role) to `audit_log`. Returns how

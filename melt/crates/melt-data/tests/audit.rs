@@ -3,7 +3,7 @@
 
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
-use melt_data::audit::{apply_audit, AuditLog};
+use melt_data::audit::{apply_audit, AuditError, AuditLog, AuditStager};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_data::registry::{Accessor, DataError, Registry};
 use melt_data::schema::apply_app;
@@ -603,4 +603,137 @@ fn structured_detail_is_stored_in_the_clear_and_queryable() {
     assert_eq!(rows[0][1].as_deref(), Some("refs/heads/main"));
     assert_eq!(rows[1][0].as_deref(), Some("git.fetch"));
     assert_eq!(rows[1][2], None, "an entry without detail stores null");
+}
+
+/// The app role's connection to the app database: all a keyless operator command holds.
+fn app_role(env: &Env) -> Connection {
+    Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap()
+}
+
+fn operator_entry(justification: Option<&str>) -> melt_core::AuditEntry {
+    use melt_core::{ActorKind, AuditEntry, AuditResult};
+    AuditEntry {
+        action: "user.disable".into(),
+        actor_id: "operator-2".into(),
+        actor_kind: ActorKind::User,
+        resource_type: "user".into(),
+        resource_id: "user-41".into(),
+        result: AuditResult::Allowed,
+        justification: justification.map(String::from),
+        on_behalf_of: Some("tenant-admin-9".into()),
+    }
+}
+
+fn outbox_count(env: &Env) -> String {
+    env.app_admin()
+        .query("select count(*)::text from audit_outbox", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap()
+}
+
+#[test]
+fn a_keyless_stager_entry_committed_is_drained_once_unchanged() {
+    let env = Env::new();
+    let mut app = app_role(&env);
+    app.transaction(|tx| -> Result<(), AuditError> {
+        AuditStager::new().stage(
+            tx,
+            &operator_entry(None),
+            Some(&json!({"reason_code": "offboarding"})),
+        )
+    })
+    .unwrap();
+    let key = env
+        .app_admin()
+        .query("select key::text from audit_outbox", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+
+    assert_eq!(env.audit.drain_outbox(&mut app).unwrap(), 1);
+    assert_eq!(
+        env.audit.drain_outbox(&mut app).unwrap(),
+        0,
+        "a second drain moves nothing"
+    );
+    assert_eq!(outbox_count(&env), "0");
+
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
+    let rows = c
+        .query(
+            "select action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail->>'reason_code', outbox_key::text from audit_log",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0],
+        vec![
+            Some("user.disable".into()),
+            Some("operator-2".into()),
+            Some("user".into()),
+            Some("user".into()),
+            Some("user-41".into()),
+            Some("allowed".into()),
+            None,
+            Some("tenant-admin-9".into()),
+            Some("offboarding".into()),
+            Some(key),
+        ]
+    );
+}
+
+#[test]
+fn a_keyless_stager_entry_rolled_back_leaves_no_outbox_row() {
+    let env = Env::new();
+    let mut app = app_role(&env);
+    let result = app.transaction(|tx| -> Result<(), AuditError> {
+        AuditStager::new().stage(tx, &operator_entry(None), None)?;
+        Err(AuditError::Pg(melt_pg::PgError::Protocol(
+            "injected fault".into(),
+        )))
+    });
+    assert!(result.is_err());
+    assert_eq!(outbox_count(&env), "0");
+    assert_eq!(env.audit.drain_outbox(&mut app).unwrap(), 0);
+    assert!(env.audit_rows().is_empty());
+}
+
+#[test]
+fn a_keyless_stager_refuses_a_justification_and_stages_nothing() {
+    let env = Env::new();
+    let mut app = app_role(&env);
+    let result = app.transaction(|tx| -> Result<(), AuditError> {
+        let refused = AuditStager::new().stage(
+            tx,
+            &operator_entry(Some("ticket 1182: left the company")),
+            None,
+        );
+        assert!(
+            matches!(refused, Err(AuditError::UnsealedJustification)),
+            "refused by name: {refused:?}"
+        );
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("unsealed"), "{message}");
+        // The caller's transaction is still usable, and commits with nothing staged.
+        Ok(())
+    });
+    result.unwrap();
+    assert_eq!(outbox_count(&env), "0");
 }
