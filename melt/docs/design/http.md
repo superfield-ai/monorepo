@@ -76,6 +76,19 @@ A route's permission is a scope in a verified token. `bearer_auth(auth, Some(sco
 
 `Router::routes()` lists every route the router serves as a `RouteListing`: the method and the path template as written with one leading `/`. The order is the order the routes were added, which is also the order the router tries them, so two calls give the same list. The listing is read-only. An app test walks it to check its route table, with no route table kept beside the router. Tests in `src/router.rs` check the listing against the router's own routes one for one. Defeat run, 5 November 2026: with the first route dropped from the listing, both tests fail.
 
+## Origin check
+
+`origin_check(web_origin)` is required in front of every route a browser session cookie reaches. The session cookie is `SameSite=Strict`, and that treats a sibling subdomain as the same site: a page on `evil.example.test` can post to `app.example.test` and the browser sends the cookie. The layer stops that request before `session_auth` runs. Add it first, so it is the outer layer: `Server::new(router).layer(origin_check("https://app.example.test")?).layer(session_auth(sessions, public))`. The web origin is product configuration. A value that is not one origin (`http://` or `https://`, a host, an optional port, nothing after it) is an `InvalidOrigin` error at startup.
+
+GET, HEAD, and OPTIONS pass untouched: they must change nothing. Every other method is refused with 403 (`{"error":"forbidden"}`) when:
+
+- any `Origin` header is not exactly the configured origin, compared the way a browser serializes it (lowercase, no trailing `/`). `Origin: null` is refused.
+- any `Sec-Fetch-Site` header is not `same-origin` or `none`. `same-site`, `cross-site`, and an unknown value are refused. `none` is a request the person started, such as a typed address.
+
+A request with neither header passes. Every browser melt supports sends `Origin` on a request that is not GET or HEAD, and `Sec-Fetch-Site` on every request. So only a non-browser client sends neither, and such a client cannot borrow a person's cookie. It still has to pass the authentication layers behind this one.
+
+Studio's own origin gate is separate (`studio-token-gate-origin-and-baseline`). Tests in `tests/origin_check.rs`: a POST from a sibling subdomain with a valid session gets 403 and the handler never runs, a POST from the configured origin passes, `same-site` and `cross-site` are refused with no `Origin`, GET and a request with neither header pass, and a malformed configured origin is an error. Defeat run, 12 November 2026: with the check disabled in a scratch change, the sibling-subdomain test and the `Sec-Fetch-Site` test fail with 200, not 403. The test `defeat_run_without_the_layer_the_sibling_subdomain_post_passes` keeps that run: without the layer, the same POST reaches the handler.
+
 ## Bearer tokens
 
 `bearer_auth(auth, scope)` is melt-http's one bearer check. It takes melt-auth's `Authenticator` and runs `Authenticator::authenticate_claims` on every request, off the async workers. That checks the signature and expiry, revocation, the twin-versus-production rule, and the class: a delegated token is refused, since it is single use and only `Authenticator::authenticate_delegated` takes one. A revoked token gets the same 401 as a forged one (AUTH-C-032). A revocation store it cannot reach answers 503: the request is denied, never allowed (AUTH-D-009). Each refusal carries a `BearerRefusal` response extension (`Missing`, `Invalid`, `MissingScope`, `Unavailable`), so an outer layer can record why without checking the token again. Platform's edge writes its audit row from it.
@@ -89,6 +102,7 @@ Every refusal melt-http answers itself is `application/json` with the body `{"er
 - `bearer_auth` and `session_auth` (and `session_logout` with no session): 401, `unauthorized`. `bearer_auth` also sends `WWW-Authenticate: Bearer`.
 - `session_auth_with` with `forbid_restricted`, for a valid restricted session on a route not named for it: 403, `password change required`.
 - `bearer_auth` with a scope the token lacks: 403, `forbidden`.
+- `origin_check`, for a state-changing request from another origin: 403, `forbidden`.
 - The router, for a path no route matches: 404, `not found`.
 
 The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit`, the 503s (among them `bearer_auth` and `session_auth` when the revocation store is down), and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
@@ -181,7 +195,7 @@ Not built: HTTP routes for the password path in melt-http, a `melt` command that
 
 ## Features
 
-melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+melt-http has one feature, `auth`, on by default (`origin_check` builds without it). `auth` brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
 
 With `default-features = false`, the client, the server, the router, request ids, spans, the cookie helpers, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 
@@ -206,6 +220,7 @@ The tests live in `crates/melt-http/tests`. They run on real loopback sockets wi
 - `http.rs`: routing, auth, rate limiting, request ids and trace context, streaming bodies, TLS, and HTTP/2 over ALPN.
 - `http.rs` also covers cookies and the 403 guard. Defeat run, 14 October 2026: with the guard disabled, `wrong_role_gets_403_and_the_handler_never_runs` fails.
 - `refusal_bodies.rs`: each refusal above answers `application/json` with the parsed `error` field: the router 404 and 403, and the bearer 401 and 403. The session 401 needs a revocation store, so `session_cookie.rs` checks its content type and body, with no cookie and with forged cookies, against the testpg Postgres. Defeat run, 4 November 2026: with `text()` on both 403 paths, `the_router_403_is_json` and `the_bearer_401_and_the_middleware_403_are_json` fail on content type (`text/plain; charset=utf-8`, not `application/json`).
+- `origin_check.rs`: the origin check in front of a session, "Origin check" above.
 - `client.rs`: the client against melt-http's own server.
 - `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, and the body, part, and count limits. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.
