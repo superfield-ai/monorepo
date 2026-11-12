@@ -765,6 +765,198 @@ pub fn apply(
     })
 }
 
+// --- text diff -----------------------------------------------------------
+
+/// One line of a replaced section's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLine {
+    /// The line is in both revisions.
+    Same(String),
+    /// The line is only in the later revision.
+    Added(String),
+    /// The line is only in the earlier revision.
+    Removed(String),
+}
+
+/// How one section differs between two revisions of a projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionChange {
+    /// The section's text is byte for byte the same, or it is absent from both.
+    Unchanged,
+    /// The section is only in the later revision. These are all its lines.
+    Added { lines: Vec<String> },
+    /// The section is only in the earlier revision. These are all its lines.
+    Removed { lines: Vec<String> },
+    /// The section is in both with different text: its line diff.
+    Replaced { lines: Vec<DiffLine> },
+}
+
+/// One section of a [`KnowledgeDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionDiff {
+    pub section: String,
+    /// `literal` or `reference`: only trusted assembly writes it, so a patch
+    /// never changes it.
+    pub fixed: bool,
+    pub change: SectionChange,
+}
+
+/// The text difference between two revisions of a projection, section by
+/// section: the template's sections in template order, then any section the
+/// template does not name, by id. Every section is listed, changed or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeDiff {
+    pub sections: Vec<SectionDiff>,
+}
+
+impl KnowledgeDiff {
+    /// Whether no section changed.
+    pub fn is_empty(&self) -> bool {
+        self.sections
+            .iter()
+            .all(|s| s.change == SectionChange::Unchanged)
+    }
+
+    /// The sections that changed, in order.
+    pub fn changed(&self) -> impl Iterator<Item = &SectionDiff> {
+        self.sections
+            .iter()
+            .filter(|s| s.change != SectionChange::Unchanged)
+    }
+
+    /// A unified-style text rendering of the changed sections for an approver:
+    /// a `## <section> (<change>)` heading, then each line prefixed with `+`,
+    /// `-` or a space. An empty diff renders as the empty string.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for s in self.changed() {
+            let (label, lines): (&str, Vec<(char, &str)>) = match &s.change {
+                SectionChange::Unchanged => continue,
+                SectionChange::Added { lines } => {
+                    ("added", lines.iter().map(|l| ('+', l.as_str())).collect())
+                }
+                SectionChange::Removed { lines } => {
+                    ("removed", lines.iter().map(|l| ('-', l.as_str())).collect())
+                }
+                SectionChange::Replaced { lines } => (
+                    "replaced",
+                    lines
+                        .iter()
+                        .map(|l| match l {
+                            DiffLine::Same(t) => (' ', t.as_str()),
+                            DiffLine::Added(t) => ('+', t.as_str()),
+                            DiffLine::Removed(t) => ('-', t.as_str()),
+                        })
+                        .collect(),
+                ),
+            };
+            out.push_str(&format!("## {} ({label})\n", s.section));
+            for (mark, line) in lines {
+                out.push(mark);
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn text_lines(content: &str) -> Vec<String> {
+    content.lines().map(str::to_string).collect()
+}
+
+/// The line diff of two texts, over their lines as [`str::lines`] splits
+/// them, so a last line with or without a newline is the same line. The diff
+/// algorithm is bought, not written (`similar`, Myers; "Buy versus build"
+/// step 5, `ctl/docs/decisions.md`).
+fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
+    let before: Vec<&str> = before.lines().collect();
+    let after: Vec<&str> = after.lines().collect();
+    similar::TextDiff::configure()
+        .diff_slices(&before, &after)
+        .iter_all_changes()
+        .map(|c| {
+            let text = c.value().to_string();
+            match c.tag() {
+                similar::ChangeTag::Equal => DiffLine::Same(text),
+                similar::ChangeTag::Insert => DiffLine::Added(text),
+                similar::ChangeTag::Delete => DiffLine::Removed(text),
+            }
+        })
+        .collect()
+}
+
+fn section_change(before: Option<&String>, after: Option<&String>) -> SectionChange {
+    match (before, after) {
+        (None, None) => SectionChange::Unchanged,
+        (Some(b), Some(a)) if b == a => SectionChange::Unchanged,
+        (None, Some(a)) => SectionChange::Added {
+            lines: text_lines(a),
+        },
+        (Some(b), None) => SectionChange::Removed {
+            lines: text_lines(b),
+        },
+        (Some(b), Some(a)) => SectionChange::Replaced {
+            lines: line_diff(b, a),
+        },
+    }
+}
+
+/// The text difference between two revisions of a projection, section by
+/// section. Fixed sections are compared like any other: trusted assembly
+/// writes the same text into both, so they report as unchanged.
+pub fn diff_projections(
+    template: &TemplateDef,
+    before: &Projection,
+    after: &Projection,
+) -> KnowledgeDiff {
+    let mut sections = Vec::new();
+    let mut seen = BTreeSet::new();
+    for s in &template.sections {
+        seen.insert(s.id.as_str());
+        sections.push(SectionDiff {
+            section: s.id.clone(),
+            fixed: s.fixed_kind(),
+            change: section_change(before.sections.get(&s.id), after.sections.get(&s.id)),
+        });
+    }
+    let extra: BTreeSet<&str> = before
+        .sections
+        .keys()
+        .chain(after.sections.keys())
+        .map(String::as_str)
+        .filter(|id| !seen.contains(id))
+        .collect();
+    for id in extra {
+        sections.push(SectionDiff {
+            section: id.to_string(),
+            fixed: false,
+            change: section_change(before.sections.get(id), after.sections.get(id)),
+        });
+    }
+    KnowledgeDiff { sections }
+}
+
+/// What `patch` would change in `state`, as text: [`apply`] it, then
+/// [`diff_projections`] the base against the result. A patch [`apply`] rejects
+/// is rejected here the same way, with every reason, and has no diff.
+pub fn diff_patch(
+    template: &TemplateDef,
+    state: &ProjectionState,
+    patch: &Patch,
+    ctx: &Context,
+) -> Result<KnowledgeDiff, Rejection> {
+    let next = apply(template, state, patch, ctx)?;
+    Ok(diff_projections(
+        template,
+        &state.projection,
+        &next.projection,
+    ))
+}
+
 // --- lifecycles --------------------------------------------------------
 
 #[derive(Debug)]
