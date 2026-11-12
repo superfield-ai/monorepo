@@ -1709,7 +1709,7 @@ impl Spec {
                 ));
             }
             // A scaled replica reaches data through the queue API and holds no database credential
-            // (`docs/design/deploy.md`, "Worker scaling"), so a scaled service names no broker entry.
+            // (`docs/design/deploy.md`, "Worker scaling"), so a scaled service names no database entry.
             if provider.is_some() && w.native.scale.is_some() && !w.databases.is_empty() {
                 return Err(format!(
                     "service {}: scale with a database entry is refused. A scaled replica reaches data through the queue API and holds no database credential; drop database or scale",
