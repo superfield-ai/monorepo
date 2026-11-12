@@ -66,6 +66,7 @@
 //! | 71      | `ActivationReceiptEnv` (carried to fastenv; never a request to the daemon) | CCSD → runtime |
 //! | 72      | `WatcherSessionBindEnv` (answered by `ControlOk`) | client → daemon |
 //! | 73, 74  | `PasswordHashRelease`, `PasswordHashReleased` | client → daemon, daemon → client |
+//! | 75      | `WatcherSessionBindScramVerifier` (answered by `ControlOk`) | client → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -186,6 +187,21 @@
 //! offline-attackable material, so its `Debug` output never shows it either.
 //! A refusal is `RuntimeRefused` whose reason names `unknown secret` or
 //! `unauthorized peer`.
+//!
+//! The SCRAM verifier at activation, added 12 November 2026 (feature
+//! `ccsd-watcher-bind-releases-scram-verifier-at-activation`, ADR 0013 step
+//! 10). It takes the next free type number, 75, in version 1.
+//! `WatcherSessionBindScramVerifier` body is the eight fields of
+//! `WatcherSessionBind` followed by `variable` and `path`, ten items in all:
+//! the environment variable the workload reads and the Postgres provider's
+//! vault entry whose verifier CCSD computes. The daemon binds as for type 67,
+//! core releases a SCRAM-SHA-256 verifier of the entry's active version under
+//! typed policy that names the `scram-verifier` delivery mode, and the daemon
+//! presents it to its enrolled fastenv itself as the one entry of a type 71
+//! `ActivationReceiptEnv`, then answers `ControlOk`. The verifier never goes
+//! back to the caller. A refusal is `RuntimeRefused` naming the fault, and
+//! nothing is presented. It is a separate type from 72, so the
+//! development-only environment opt-in and the verifier never share a rule.
 //!
 // SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: extend this paragraph: `KeyDelete` removes a key its
 // owner UID holds, and `KeyCreate` is refused once the peer's UID holds its per-UID quota of keys.
@@ -314,6 +330,7 @@ pub mod message_type {
     pub const WATCHER_SESSION_BIND_ENV: u64 = 72;
     pub const PASSWORD_HASH_RELEASE: u64 = 73;
     pub const PASSWORD_HASH_RELEASED: u64 = 74;
+    pub const WATCHER_SESSION_BIND_SCRAM_VERIFIER: u64 = 75;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -541,6 +558,23 @@ pub enum Message {
         nonce: [u8; 16],
         env: Vec<EnvBinding>,
     },
+    /// As `WatcherSessionBind`, then sets `variable` at the bound
+    /// incarnation's activation to a SCRAM-SHA-256 verifier of the Postgres
+    /// provider's vault entry `path` (ADR 0013 step 10). The daemon presents
+    /// the type 71 release to its enrolled fastenv itself; answered by
+    /// `ControlOk`. Only names travel here, never a value.
+    WatcherSessionBindScramVerifier {
+        session_id: [u8; 16],
+        domain: String,
+        deployment: String,
+        service_id: [u8; 16],
+        generation: u64,
+        incarnation_id: [u8; 16],
+        digest: [u8; 32],
+        nonce: [u8; 16],
+        variable: String,
+        path: String,
+    },
     /// Extends a bound session within its policy-approved window; answered by `SessionRenewed`.
     SessionRenew {
         session_id: [u8; 16],
@@ -767,6 +801,9 @@ impl Message {
             Self::WatcherSessionBind { .. } => message_type::WATCHER_SESSION_BIND,
             Self::ActivationReceiptEnv(_) => message_type::ACTIVATION_RECEIPT_ENV,
             Self::WatcherSessionBindEnv { .. } => message_type::WATCHER_SESSION_BIND_ENV,
+            Self::WatcherSessionBindScramVerifier { .. } => {
+                message_type::WATCHER_SESSION_BIND_SCRAM_VERIFIER
+            }
             Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
@@ -1352,6 +1389,29 @@ impl Frame {
                         })
                         .collect(),
                 ),
+            ]),
+            Message::WatcherSessionBindScramVerifier {
+                session_id,
+                domain,
+                deployment,
+                service_id,
+                generation,
+                incarnation_id,
+                digest,
+                nonce,
+                variable,
+                path,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(domain.clone()),
+                Value::Text(deployment.clone()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Integer((*generation).into()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Bytes(nonce.to_vec()),
+                Value::Text(variable.clone()),
+                Value::Text(path.clone()),
             ]),
             Message::WatcherSessionBindEnv {
                 session_id,
@@ -1992,6 +2052,23 @@ impl Frame {
                     digest: fixed(dig_v)?,
                     nonce: fixed(nonce_v)?,
                     env,
+                }
+            }
+            message_type::WATCHER_SESSION_BIND_SCRAM_VERIFIER => {
+                let [sid_v, dom_v, dep_v, srv_v, gen_v, inc_v, dig_v, nonce_v, var_v, path_v] =
+                    array_n(body)?;
+                Message::WatcherSessionBindScramVerifier {
+                    session_id: fixed(sid_v)?,
+                    domain: text_val(dom_v)?,
+                    deployment: text_val(dep_v)?,
+                    service_id: fixed(srv_v)?,
+                    generation: as_u64(&gen_v)
+                        .ok_or(DecodeError::Shape("generation is not a uint"))?,
+                    incarnation_id: fixed(inc_v)?,
+                    digest: fixed(dig_v)?,
+                    nonce: fixed(nonce_v)?,
+                    variable: text_val(var_v)?,
+                    path: text_val(path_v)?,
                 }
             }
             message_type::RUNTIME_REFUSED => {
@@ -3035,6 +3112,79 @@ mod tests {
             message,
         };
         assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+    }
+
+    #[test]
+    fn the_watcher_bind_with_a_scram_verifier_is_typed_message_75_with_golden_bytes() {
+        let message = Message::WatcherSessionBindScramVerifier {
+            session_id: [5; 16],
+            domain: "d".into(),
+            deployment: "e".into(),
+            service_id: [1; 16],
+            generation: 2,
+            incarnation_id: [2; 16],
+            digest: [4; 32],
+            nonce: [3; 16],
+            variable: "V".into(),
+            path: "/p".into(),
+        };
+        assert_eq!(message.message_type(), 75);
+        assert_eq!(message_type::WATCHER_SESSION_BIND_SCRAM_VERIFIER, 75);
+        // 72 to 74 are taken: an appended number, no existing type renumbered.
+        assert_eq!(message_type::PASSWORD_HASH_RELEASED, 74);
+        let frame = Frame {
+            request_id: rid(),
+            message,
+        };
+        // array(4), 1, uint 75, bytes(16) request ID, then array(10): the
+        // eight fields of type 67, text(1) "V", text(2) "/p". Only names.
+        let mut expected = vec![0x84, 0x01, 0x18, 0x4b, 0x50];
+        expected.extend(0u8..16);
+        expected.push(0x8a);
+        expected.push(0x50);
+        expected.extend([5u8; 16]);
+        expected.extend([0x61, b'd', 0x61, b'e', 0x50]);
+        expected.extend([1u8; 16]);
+        expected.extend([0x02, 0x50]);
+        expected.extend([2u8; 16]);
+        expected.extend([0x58, 0x20]);
+        expected.extend([4u8; 32]);
+        expected.push(0x50);
+        expected.extend([3u8; 16]);
+        expected.extend([0x61, b'V', 0x62, b'/', b'p']);
+        let bytes = frame.encode();
+        assert_eq!(&bytes[4..], &expected[..]);
+        assert_eq!(Frame::decode_payload(&expected), Ok(frame));
+        // The peer is never a field: a body that names a UID too is malformed.
+        let mut items = vec![
+            Value::Bytes(vec![5; 16]),
+            Value::Text("d".into()),
+            Value::Text("e".into()),
+            Value::Bytes(vec![1; 16]),
+            Value::Integer(2.into()),
+            Value::Bytes(vec![2; 16]),
+            Value::Bytes(vec![4; 32]),
+            Value::Bytes(vec![3; 16]),
+            Value::Text("V".into()),
+            Value::Text("/p".into()),
+        ];
+        let ok = payload(&frame_value(
+            1,
+            message_type::WATCHER_SESSION_BIND_SCRAM_VERIFIER,
+            Value::Array(items.clone()),
+        ));
+        assert_eq!(ok, expected);
+        items.push(Value::Integer(1000.into()));
+        let extra = payload(&frame_value(
+            1,
+            message_type::WATCHER_SESSION_BIND_SCRAM_VERIFIER,
+            Value::Array(items),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&extra),
+            Err(DecodeError::Shape(_))
+        ));
+        assert_eq!(VERSION, 1);
     }
 
     #[test]

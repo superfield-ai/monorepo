@@ -755,6 +755,7 @@ fn main() -> ExitCode {
         Some(w) => {
             let w1 = Arc::clone(w);
             let w2 = Arc::clone(w);
+            let w3 = Arc::clone(w);
             daemon
                 .with_watcher(Arc::new(move |rt: &Runtime, intent: &BindingIntent| {
                     w1.bind(rt, intent)
@@ -762,6 +763,11 @@ fn main() -> ExitCode {
                 .with_env_watcher(Arc::new(
                     move |rt: &Runtime, intent: &BindingIntent, env: &[(String, String)]| {
                         w2.bind_with_env(rt, intent, env)
+                    },
+                ))
+                .with_verifier_watcher(Arc::new(
+                    move |rt: &Runtime, intent: &BindingIntent, variable: &str, path: &str| {
+                        w3.bind_with_verifier(rt, intent, variable, path)
                     },
                 ))
         }
