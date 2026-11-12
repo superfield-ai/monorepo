@@ -310,10 +310,8 @@ pub enum Commands {
         #[arg(long)]
         evidence: String,
     },
-    /// Removed by owner decision 12 November 2026 (ctl/docs/decisions.md):
-    /// `set-parallel-safe`, `set-group-parallel` and
-    /// `set-group-serialization-reason` refuse, exit nonzero and write
-    /// nothing. Hidden stubs, so an old script fails loudly.
+    /// Removed by owner decision 12 November 2026 (ctl/docs/decisions.md): a
+    /// hidden stub for three old setters that refuses and writes nothing.
     #[command(
         name = "set-parallel-safe",
         hide = true,

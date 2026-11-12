@@ -1062,16 +1062,11 @@ const HIDDEN_CLAIMANT: &str = "\u{0}workctl-run-hidden";
 /// lies past it is offered again at the next pick.
 const MAX_WAVE_LOOKS: usize = 8;
 
-/// Why `id` may not start while `occupied` run, or `None` when it may.
-///
-/// This is workctl's own file-conflict policy, an integrator's policy: since
-/// the owner decisions of 12 November 2026 (`ctl/docs/decisions.md`) forgectl
-/// stores and reports touchpoints and refuses nothing on them, so a forgectl
-/// wave may overlap itself, and workctl is where the refusal lives. Undeclared
-/// touchpoints on either side or overlapping touchpoints refuse; plan groups
-/// and the retired per-feature parallel flag play no part, because `depends_on` is
-/// the only ordering. Nothing running accepts anything, as `select_batch`
-/// accepts its head. The reason is what workctl's SKIP line prints.
+/// Why `id` may not start while `occupied` run, or `None`: workctl's own
+/// file policy. forgectl reports touchpoints and refuses nothing on them
+/// (owner decisions of 12 November 2026, `ctl/docs/decisions.md`). Undeclared
+/// touchpoints on either side, or an overlap, refuse; groups play no part.
+/// Nothing running accepts anything. The reason is the SKIP line's.
 fn beside_running_refusal(db: &Database, id: &str, occupied: &[String]) -> Option<String> {
     if occupied.is_empty() {
         return None;
@@ -1095,11 +1090,8 @@ fn beside_running_refusal(db: &Database, id: &str, occupied: &[String]) -> Optio
     })
 }
 
-/// Why a forgectl pick may not start because its declared files meet a
-/// feature another caller holds a live claim on, or `None`. forgectl names
-/// the claim on the pick's report (`claimed: true`) and no longer drops the
-/// pick; workctl keeps refusing it, as the selector did before the owner
-/// decisions of 12 November 2026, so the loop behaves as it did.
+/// A pick whose report names an overlap with another caller's live claim
+/// (`claimed: true`): workctl holds it back, as forgectl's selector used to.
 fn claimed_overlap_refusal(report: &forge_core::PickReport) -> Option<String> {
     report.overlaps.iter().find(|o| o.claimed).map(|o| o.explain())
 }
@@ -1140,19 +1132,13 @@ struct WavePick {
 
 /// Up to `free` features to start now, in the plan's pick order.
 ///
-/// They come from the plan's ready wave, `select_batch`: the head, then every
-/// other eligible feature in plan order, with no file test, because forgectl
-/// stores and reports and integrators enforce. The selector is shown a view
-/// of the plan in which everything this run must not offer — what its own
-/// bookkeeping excludes, what already runs — is held by someone else, so what
-/// it returns is what may be started as far as the plan goes. Then workctl's
-/// own policy, [`beside_running_refusal`], holds each pick against
-/// `occupied`: the units already in flight and every pick accepted before it
-/// in this call, as `occupied` grows. A forgectl wave is no longer disjoint
-/// from itself, so comparing against a snapshot taken before the wave would
-/// start two overlapping picks together. Each pick held back is recorded with
-/// its reason. With nothing running and one slot this is the head of the pick
-/// order, the pick the serial loop always made.
+/// They come from the plan's ready wave, `select_batch`, shown a view in
+/// which everything this run must not offer is held by someone else. workctl's
+/// own policy then holds each pick against `occupied` — units in flight plus
+/// every pick taken so far, as it grows, because a forgectl wave may overlap
+/// itself — and against claimed overlaps on its report. Each pick held back is
+/// recorded with its reason. With nothing running and one slot this is the
+/// head of the pick order, the pick the serial loop always made.
 fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> WavePick {
     let mut out = WavePick::default();
     if free == 0 {
