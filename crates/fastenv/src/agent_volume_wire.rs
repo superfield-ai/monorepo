@@ -135,7 +135,7 @@ fn open_dir_at<Fd: AsFd, P: rustix::path::Arg>(dir: Fd, name: P) -> Result<Owned
 }
 
 /// Open the volume's tree directory. It is fastenv's own, and never a link.
-fn open_tree(tree: &Path) -> Result<OwnedFd, VolumeFail> {
+fn open_volume_tree(tree: &Path) -> Result<OwnedFd, VolumeFail> {
     open_dir_at(CWD, tree).map_err(|e| failed("the volume", e))
 }
 
@@ -151,7 +151,7 @@ fn kind_at<Fd: AsFd>(dir: Fd, name: &str) -> Option<FileType> {
 /// the opened descriptor, so a symlink swapped in after the walk is refused and never followed.
 fn open_walked_file(tree: &Path, rel: &str) -> Result<fs::File, VolumeFail> {
     let comps: Vec<&str> = rel.split('/').collect();
-    let mut dir = open_tree(tree)?;
+    let mut dir = open_volume_tree(tree)?;
     for c in &comps[..comps.len() - 1] {
         dir = open_dir_at(&dir, *c).map_err(|e| match e {
             Errno::LOOP | Errno::NOTDIR => refuse(
@@ -463,7 +463,7 @@ impl VolumeStore {
         let tree = vol.join("tree");
         // Every parent must already exist as a real directory. Each is opened relative to the one before
         // with O_NOFOLLOW, so a symlink on the way is never followed, even one swapped in mid-frame.
-        let mut parent = open_tree(&tree)?;
+        let mut parent = open_volume_tree(&tree)?;
         for c in &comps[..comps.len() - 1] {
             parent = match open_dir_at(&parent, c.as_str()) {
                 Ok(fd) => fd,
@@ -656,7 +656,7 @@ impl VolumeStore {
         let tree = vol.join("tree");
         let mut found: Vec<(String, TreeItem)> = Vec::new();
         let mut bytes = 0u64;
-        walk(open_tree(&tree)?, "", &mut found, &mut bytes)?;
+        walk(open_volume_tree(&tree)?, "", &mut found, &mut bytes)?;
         if found.len() as u64 > MAX_ENTRIES {
             return Err(refuse(
                 "volume-entries-exceeded",
