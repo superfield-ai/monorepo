@@ -160,11 +160,13 @@ double.load_results_file("tests/fixtures/batch_results.jsonl")?; // a recorded r
 let submitted = double.requests()[0].json(); // the exact batch request the client sent
 ```
 
-`load_results` and `load_results_file` read a recorded Message Batches results file, one `{"custom_id", "result"}` object per line. Each line's result is served for its custom id, and the results are served in the file's own order, which need not be the submitted order. A malformed line is refused with its line number. `with` reaches the rest of the state: queued single-call replies, polls before a batch ends, per-item results, and which items a cancel leaves as already run.
+`load_results` and `load_results_file` read a recorded Message Batches results file, one `{"custom_id", "result"}` object per line. Each line's result is served for its custom id, and the results are served in the file's own order, which need not be the submitted order. A malformed line is refused with its line number. `push` queues a reply for the next single call. `push_batch_create` queues a reply for the next batch create, such as a 400 or a 529 that rejects the whole batch. A queued batch-create reply is served as it is and creates no batch, and the default 200 returns once the queue is empty. `with` reaches the rest of the state: queued single-call replies, polls before a batch ends, per-item results, and which items a cancel leaves as already run.
 
 melt-inference's own tests use this one copy through `tests/common/mod.rs`, which holds only the client wiring they share. `tests/batch_recorded.rs` loads a shuffled recorded results file and gets each item by custom id, and asserts the recorded batch request.
 
 Defeat run, 4 November 2026: with the double no longer recording requests, `a_recorded_shuffled_results_file_gives_each_item_by_custom_id` fails at the recorded requests, and all three request-bytes tests in `tests/request_shape.rs` fail.
+
+`melt-test`'s `tests/model_double_batch_create.rs` queues a 400 and a 529 for batch create. The first two creates get them and leave no batch, and the third gets 200 and creates `batch_0001`. Defeat run, 12 November 2026: with the double ignoring the batch-create queue, the test fails at the first create, which gets 200 instead of 400.
 
 ## Dropped
 
