@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The only crates this crate may name in `[dependencies]`. clap is optional and behind `harness`.
-const ALLOWED_DIRECT: &[&str] = &["serde", "serde_json", "sha2", "clap"];
+const ALLOWED_DIRECT: &[&str] = &["serde", "serde_json", "sha2", "similar", "clap"];
 
 /// Crates that must not appear anywhere in the normal-dependency tree with the feature off.
 const FORBIDDEN: &[&str] = &[
