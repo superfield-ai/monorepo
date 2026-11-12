@@ -20,6 +20,14 @@
 //! refused and errored items included. An adopted batch carries no request modes, so `text` is the model's text and
 //! no structured value is decoded.
 //!
+//! # Building the request
+//!
+//! The port calls the host's [`RequestBuilder`] only when it may send a request: a first issue, or a reissue with no
+//! handle or a looking handle, which may submit. A reissue with a logged batch handle resumes that batch and builds
+//! nothing, so a product never builds a request the port will not send. That wake reads the reply shape from the
+//! logged record (one item under the id `one` is a one-item batch, which is why an `Items` step may not use `one`
+//! as its only id). A [`BuildError`] ends the step: `SourceChanged` answers `Refused`, `Other` answers `Failed`.
+//!
 //! # The attempt key on the wire
 //!
 //! Every item's provider custom id is `{tag}_{id}`. The tag is 16 hex characters of the SHA-256 of the attempt key,
@@ -91,8 +99,54 @@ enum Shape {
     Many,
 }
 
-/// Builds the model request of a prompt step from the step and its bound prompt. An `Err` fails the step.
-pub type RequestBuilder = dyn Fn(&FlowStep, &str) -> Result<StepRequest, String> + Send + Sync;
+/// Builds the model request of a prompt step from the step and its bound prompt. The port calls it only when it may
+/// send a request: a wake that resumes a logged batch handle does not call it (module docs, "Building the request").
+/// A [`BuildError`] ends the step with the reply its variant names.
+pub type RequestBuilder = dyn Fn(&FlowStep, &str) -> Result<StepRequest, BuildError> + Send + Sync;
+
+/// Why a [`RequestBuilder`] built no request. The port maps each variant to one [`PortReply`] (`reply`), so a
+/// product matches the variant and never the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    /// The source the step reads is no longer the source the execution began with. Asking again reads the same
+    /// changed source, so the port answers `Refused`: a conclusion that ends the run and is never retried. The text
+    /// says what changed.
+    SourceChanged(String),
+    /// Any other failure. The port answers `Failed`, as an `Err` did before this type.
+    Other(String),
+}
+
+impl BuildError {
+    /// The reply a step ends with when its request could not be built.
+    pub fn reply(self) -> PortReply {
+        match self {
+            BuildError::SourceChanged(why) => PortReply::Refused {
+                reason: format!("the step's source changed identity: {why}"),
+            },
+            BuildError::Other(reason) => PortReply::Failed { reason },
+        }
+    }
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::SourceChanged(why) => {
+                write!(f, "the step's source changed identity: {why}")
+            }
+            BuildError::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// A plain message is [`BuildError::Other`], so a builder can still use `?` on a `String` error.
+impl From<String> for BuildError {
+    fn from(reason: String) -> Self {
+        BuildError::Other(reason)
+    }
+}
 
 /// Batch handles this process already holds, by provider batch id. A wake in the same process reuses the handle, so
 /// a batch that is still running does not take a new reservation on every look.
@@ -266,13 +320,9 @@ impl<'a> InferencePromptPort<'a> {
         match handle {
             None if self.adopt => self.first_or_lookup(call.key, &tag, wire, shape),
             None => self.submit(call.key, wire),
-            Some(logged) => {
-                if is_looking(logged) {
-                    self.lookup(call.key, &tag, wire, shape)
-                } else {
-                    self.resume(logged, &tag, shape)
-                }
-            }
+            Some(logged) if is_looking(logged) => self.lookup(call.key, &tag, wire, shape),
+            // `prompt` resumes a logged batch before it builds anything, so this arm is not reached from there.
+            Some(logged) => self.resume(logged, &tag, Some(shape)),
         }
     }
 
@@ -333,7 +383,7 @@ impl<'a> InferencePromptPort<'a> {
                     let logged =
                         serde_json::to_string(&handle.record()).expect("a record serializes");
                     self.hold(handle);
-                    self.resume(&logged, tag, shape)
+                    self.resume(&logged, tag, Some(shape))
                 }
                 Err(e) => from_error(e),
             };
@@ -364,7 +414,9 @@ impl<'a> InferencePromptPort<'a> {
             .insert(handle.batch_id().to_string(), handle);
     }
 
-    fn resume(&self, logged: &str, tag: &str, shape: Shape) -> PortReply {
+    /// Poll a logged batch and answer with its results once it ends. With no `shape` (a wake that built no request)
+    /// the shape is read from the record ([`shape_of`]).
+    fn resume(&self, logged: &str, tag: &str, shape: Option<Shape>) -> PortReply {
         let record: BatchRecord = match serde_json::from_str(logged) {
             Ok(r) => r,
             Err(e) => {
@@ -373,6 +425,7 @@ impl<'a> InferencePromptPort<'a> {
                 }
             }
         };
+        let shape = shape.unwrap_or_else(|| shape_of(&record, tag));
         let held = self
             .held
             .lock()
@@ -411,8 +464,16 @@ impl<'a> InferencePromptPort<'a> {
 
 impl PromptPort for InferencePromptPort<'_> {
     fn prompt(&mut self, call: &PortCall<'_>) -> PortReply {
+        // A logged batch handle is resumed without building: the batch was sent, and no request is sent again. A call
+        // never answers `Pending`, so a step with a logged batch handle is a batch step.
+        // defeat-anchor: lazy-build
+        if self.adopt {
+            if let Some(logged) = call.handle.filter(|h| !is_looking(h)) {
+                return self.resume(logged, &attempt_tag(call.key), None);
+            }
+        }
         match (self.build)(call.step, call.prompt) {
-            Err(reason) => PortReply::Failed { reason },
+            Err(e) => e.reply(),
             Ok(StepRequest::Call(request)) => self.call(request),
             // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this arm goes with `StepRequest::Batch`.
             Ok(StepRequest::Batch(request)) => {
@@ -429,7 +490,23 @@ impl PromptPort for InferencePromptPort<'_> {
 // SCOUT(melt-protocol-dead-surface-removal) REMOVE: only the `StepRequest::Batch` arm uses this fixed id.
 /// The one item of a one-item batch: the tag and a fixed word.
 fn item_id(_call: &PortCall<'_>) -> String {
-    "one".to_string()
+    ONE_ITEM_ID.to_string()
+}
+
+// SCOUT(melt-protocol-dead-surface-removal) REMOVE: goes with `StepRequest::Batch`, with `shape_of` and the `check_ids`
+// refusal of a lone `one`.
+/// The fixed host id of a one-item batch's item. An `Items` step may not use it as its only id, so a record read on a
+/// wake that built nothing tells the two shapes apart.
+const ONE_ITEM_ID: &str = "one";
+
+/// The reply shape of a logged batch, read from its record: one item under the one-item batch's id is `One`.
+fn shape_of(record: &BatchRecord, tag: &str) -> Shape {
+    let one = format!("{tag}_{ONE_ITEM_ID}");
+    let mut ids = record.reserved_micros.keys();
+    match (ids.next(), ids.next()) {
+        (Some(id), None) if *id == one => Shape::One,
+        _ => Shape::Many,
+    }
 }
 
 /// A custom id is `[A-Za-z0-9_-]{1,47}`, unique, and a batch has at least one item. Checked before any request.
@@ -452,6 +529,11 @@ fn check_ids(items: &[(String, InferenceRequest)]) -> Result<(), String> {
         if !seen.insert(id.as_str()) {
             return Err(format!("item id {id:?} repeats"));
         }
+    }
+    if items.len() == 1 && items[0].0 == ONE_ITEM_ID {
+        return Err(format!(
+            "item id {ONE_ITEM_ID:?} alone is the one-item batch's id; name the item otherwise"
+        ));
     }
     Ok(())
 }

@@ -17,8 +17,8 @@ use forge_flow_model::reduce::AttemptKey;
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
 use melt_flow::prompt_port::{
-    attempt_tag, HeldBatches, InferencePromptPort, IntentStore, MemoryIntents, RequestBuilder,
-    StepRequest,
+    attempt_tag, BuildError, HeldBatches, InferencePromptPort, IntentStore, MemoryIntents,
+    RequestBuilder, StepRequest,
 };
 // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
@@ -567,11 +567,12 @@ fn items_bad_ids_fail_before_submit() {
     let (build, held) = (builder(), HeldBatches::default());
     let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
     let long = "x".repeat(48);
-    let cases: [(&str, &str); 4] = [
+    let cases: [(&str, &str); 5] = [
         ("repeat", "a,b,a"),
         ("bad character", "a,b c"),
         ("too long", long.as_str()),
         ("empty list", ""),
+        ("the one-item batch's id alone", "one"),
     ];
     for (name, prompt) in cases {
         match ask(&mut port, "i1", prompt, None) {
@@ -739,5 +740,85 @@ fn items_first_issue_records_an_intent_and_submits() {
             .all(|r| !(r.method == "GET" && r.path == BATCHES)),
         "a first issue lists nothing"
     );
+    rig.stop();
+}
+
+/// A builder that panics when called: the port must not call it.
+fn panicking_builder() -> Box<RequestBuilder> {
+    Box::new(
+        |step: &FlowStep, _prompt: &str| -> Result<StepRequest, BuildError> {
+            panic!(
+                "the builder was called for step {} on a wake that resumes a logged batch",
+                step.id
+            )
+        },
+    )
+}
+
+/// A wake that resumes a logged batch handle never calls the builder: in the same process (the port holds the
+/// handle), and on a new client that adopts the batch. Both batch shapes keep their reply.
+#[test]
+fn a_resumed_batch_never_calls_the_builder() {
+    let rig = Rig::new();
+    rig.double.with(|s| s.polls_before_end = 5);
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let never = panicking_builder();
+    let items = {
+        let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+        pending(ask(&mut port, "i1", "a,b", None)).unwrap()
+    };
+    let one = {
+        let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+        pending(ask(&mut port, "b1", "hello", None)).unwrap()
+    };
+
+    // Same process: the batch is still running, so the wake answers Pending with the same handle.
+    let mut port = InferencePromptPort::new(&client, &*never, &rig.port_rt, &held);
+    let again = pending(ask(&mut port, "i1", "a,b", Some(&items))).expect("still running");
+    assert_eq!(again, items);
+    rig.double
+        .with(|s| s.batches.values_mut().for_each(|b| b.polls_left = 0));
+
+    // A new client adopts each ended batch, and the reply keeps its shape with nothing built.
+    let (client2, _) = rig.client();
+    let held2 = HeldBatches::default();
+    let mut port = InferencePromptPort::new(&client2, &*never, &rig.port_rt, &held2);
+    let (text, _, _) = finished(ask(&mut port, "i1", "a,b", Some(&items))).expect("items end");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["a", "b"], "the many-item reply");
+    let (text, _, _) = finished(ask(&mut port, "b1", "hello", Some(&one))).expect("one item ends");
+    assert_eq!(text, format!("answer {}_one", attempt_tag(&key_of("b1"))));
+    assert_eq!(rig.posts(), 2, "a resume submits nothing");
+    rig.stop();
+}
+
+/// A builder error ends the step with the reply its variant maps to, before any provider request.
+#[test]
+fn a_build_error_maps_to_its_reply_by_variant() {
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let held = HeldBatches::default();
+    let changed: Box<RequestBuilder> = Box::new(|_: &FlowStep, _: &str| {
+        Err(BuildError::SourceChanged(
+            "doc-7 is now revision 3".to_string(),
+        ))
+    });
+    let mut port = InferencePromptPort::new(&client, &*changed, &rig.port_rt, &held);
+    match ask(&mut port, "i1", "a,b", None) {
+        PortReply::Refused { reason } => {
+            assert!(reason.contains("doc-7 is now revision 3"), "{reason}")
+        }
+        other => panic!("a source identity change is Refused, got {other:?}"),
+    }
+    let other: Box<RequestBuilder> =
+        Box::new(|_: &FlowStep, _: &str| Err(BuildError::from("no template".to_string())));
+    let mut port = InferencePromptPort::new(&client, &*other, &rig.port_rt, &held);
+    match ask(&mut port, "i1", "a,b", None) {
+        PortReply::Failed { reason } => assert_eq!(reason, "no template"),
+        other => panic!("another build failure is Failed, got {other:?}"),
+    }
+    assert_eq!(rig.double.count(), 0, "no provider request");
     rig.stop();
 }
