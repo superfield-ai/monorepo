@@ -50,6 +50,9 @@ pub enum FreshnessError {
     /// A read admitted after commit `acknowledged` was acknowledged cannot be
     /// answered from an older position.
     BehindAcknowledged { acknowledged: u64, current_at: u64 },
+    /// The store could not read its snapshot. The read is refused, never
+    /// answered from an empty snapshot.
+    Store(String),
 }
 
 impl std::fmt::Display for FreshnessError {
@@ -63,6 +66,7 @@ impl std::fmt::Display for FreshnessError {
                 "this store is at commit {current_at}, behind the acknowledged commit {acknowledged}; \
                  a read after that acknowledgement cannot be served from an older position"
             ),
+            FreshnessError::Store(e) => write!(f, "store: {e}"),
         }
     }
 }
@@ -89,7 +93,9 @@ pub fn pin<S: ContextStore + ?Sized>(
     store: &S,
     acknowledged: Option<u64>,
 ) -> Result<ReadSnapshot, FreshnessError> {
-    let snapshot = store.snapshot();
+    let snapshot = store
+        .snapshot()
+        .map_err(|e| FreshnessError::Store(e.to_string()))?;
     if let Some(s) = acknowledged {
         if snapshot.current_at < s {
             return Err(FreshnessError::BehindAcknowledged {

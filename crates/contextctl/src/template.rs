@@ -1053,7 +1053,7 @@ pub fn load_pinned<S: ContextStore + ?Sized>(
     store: &S,
     id: &str,
 ) -> Result<Option<ProjectionState>, LifecycleError> {
-    let Some(revision) = store.head(&format!("projections/{id}")) else {
+    let Some(revision) = store.head(&format!("projections/{id}"))? else {
         return Ok(None);
     };
     let path = ObjectPath::revision("projections", id, &revision)?;
