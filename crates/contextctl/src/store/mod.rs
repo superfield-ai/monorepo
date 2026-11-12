@@ -471,7 +471,8 @@ impl StoreSnapshot {
     /// A snapshot a backend other than the file store builds: the namespace,
     /// the commit position it was taken at, the visible heads and the digest
     /// of every retained object (by `<kind>/<id>/revisions/<revision>.jsonl`).
-    /// It records no purge markers.
+    /// It records no purge markers until [`StoreSnapshot::with_purge_markers`]
+    /// adds them.
     pub fn new(
         namespace: impl Into<String>,
         current_at: u64,
@@ -486,6 +487,53 @@ impl StoreSnapshot {
             purged: BTreeSet::new(),
             salt: Vec::new(),
         }
+    }
+
+    /// Record the purge markers a backend has committed and the salt it hashes
+    /// them with. Every head whose revision object is withdrawn and every
+    /// withdrawn retained object is dropped, as the file store drops them, so
+    /// a reader of this snapshot never sees what a barrier withdrew.
+    pub fn with_purge_markers(mut self, salt: Vec<u8>, markers: BTreeSet<String>) -> Self {
+        self.salt = salt;
+        self.purged = markers;
+        let withdrawn = |relative: &str| {
+            self.purged
+                .contains(&purge_marker(&self.salt, "p", relative))
+        };
+        let heads: BTreeMap<String, String> = self
+            .heads
+            .iter()
+            .filter(|(key, rev)| match key.split_once('/') {
+                Some((kind, id)) => !withdrawn(&format!("{kind}/{id}/revisions/{rev}.jsonl")),
+                None => true,
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let retained: BTreeMap<String, String> = self
+            .retained
+            .iter()
+            .filter(|(path, _)| !withdrawn(path))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.heads = heads;
+        self.retained = retained;
+        self
+    }
+
+    /// The marker a barrier commits to withdraw the object at `relative`.
+    pub fn path_marker(&self, relative: &str) -> String {
+        purge_marker(&self.salt, "p", relative)
+    }
+
+    /// The marker a barrier commits to withdraw content with this digest.
+    pub fn digest_marker(&self, digest: &str) -> String {
+        purge_marker(&self.salt, "d", digest)
+    }
+
+    /// A salted hash of `value` in `domain`, under this store's salt, so a
+    /// caller can recognise a name later without keeping it.
+    pub fn salted_ref(&self, domain: &str, value: &str) -> String {
+        purge_marker(&self.salt, domain, value)
     }
 
     pub fn head(&self, key: &str) -> Option<&str> {

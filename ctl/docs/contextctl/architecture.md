@@ -800,9 +800,21 @@ refuses it by name (`LifecycleError::NoInputEvidence`) rather than loading a hea
 with no inputs, and purge planning reads the certificate of either record. The contract is a library item,
 `store::contract::conformance`, compiled only under the `store-contract` cargo
 feature, so a product runs it against its own store from a test;
-`tests/store_port.rs` runs it against the file and in-memory stores. Retrieval, compaction, continuation,
-change feeds, channels and purge still take `NamespaceStore` until a product needs
-them ported. Adding the seam adopts no alternative authority. A relational
+`tests/store_port.rs` runs it against the file and in-memory stores. Withdrawal is
+part of the port. `ContextStore::commit_withdrawal` commits a purge barrier's
+salted markers with no object, and from that commit `head`, `read_object` and
+`snapshot` treat every withdrawn path or digest as absent. A backend records its
+markers in a snapshot with `StoreSnapshot::with_purge_markers`, which drops the
+withdrawn heads and objects. `purge::plan` and `purge::withdraw` take the port, and
+the contract purges a source and checks that the source, a dependent projection
+and a projection derived from it are gone at the next read while an unrelated
+one stays. Dependency checking already runs on the port (`freshness::pin` and
+`freshness::validate`). A store that passes the contract therefore sets
+`maintained::Prerequisites::dependency_checking` and `immediate_withdrawal`
+truthfully. The cleanup ledger, physical erasure, retrieval, compaction,
+continuation, change feeds and channels still take `NamespaceStore` until a
+product needs them ported. `purge::commit_barrier` is `purge::withdraw` with the
+ledger around it. Adding the seam adopts no alternative authority. A relational
 or graph database can replace it only after passing the same contract; one namespace
 has one configured authority at a time. Migration stops source writes, drains or
 pins operations, exports a consistent snapshot, validates identities/digests/heads,

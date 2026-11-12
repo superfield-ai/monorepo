@@ -44,12 +44,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Evidence that the §13 prerequisites hold for this deployment.
+///
+/// Both store prerequisites run on any [`ContextStore`]: a deployment whose
+/// store passes the exported contract (`store::contract::conformance`, which
+/// checks withdrawal) sets them truthfully, whether that store is the file
+/// store or a product's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prerequisites {
-    /// Current-read dependency checking (`freshness::validate`) is wired.
+    /// Current-read dependency checking ([`validate`] over a snapshot pinned
+    /// from the store with [`crate::freshness::pin`]) is wired.
     pub dependency_checking: bool,
     /// Purge and revocation withdraw dependent projections immediately
-    /// (`purge::plan` and the barrier).
+    /// ([`crate::purge::plan`] and [`crate::purge::withdraw`] on the store).
     pub immediate_withdrawal: bool,
     /// A supported consumer other than workctl receives the projection.
     pub real_consumer: bool,
