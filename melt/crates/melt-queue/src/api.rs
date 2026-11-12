@@ -553,10 +553,51 @@ impl WorkerApiHandler {
             .insert(fp, binding);
     }
 
-    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: proposed `pub fn admits(&self, fingerprint: &str) ->
-    // bool`, true when `workers_by_peer` or `controllers_by_peer` holds the fingerprint; the transport admit check
-    // calls it. Revocation below removes only the binding, and the certificate still passes mutual TLS, so after this
-    // change a revoked fingerprint must fail `admits` (and its open connections be closed).
+    /// Whether a certificate with `fingerprint` is enrolled as a worker or a scheduler controller. Every operation
+    /// needs one of the two, so the server runs this before it reads any of a call's body. A revoked fingerprint
+    /// fails it from its next call on, even on a connection it already holds.
+    pub fn admits(&self, fingerprint: &str) -> bool {
+        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the defeat switch also opens the transport admit check.
+        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(fingerprint)
+            || self
+                .controllers_by_peer
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(fingerprint)
+    }
+
+    /// The transport admit check: `Ok` for an enrolled peer, else the refusal the handler itself would give an
+    /// unenrolled caller of `op` (`403 forbidden_caller` for a controller operation, `401 unauthenticated_peer`
+    /// for every other), sent before any of the call's body is read.
+    pub fn admit_call(&self, peer: &Peer, op: &str) -> Result<(), (u16, Vec<u8>)> {
+        if self.admits(&peer.fingerprint) {
+            return Ok(());
+        }
+        let controller_op = matches!(
+            op,
+            OP_PENDING | OP_WORKERS | OP_IDLE | OP_ENROLL | OP_REVOKE | OP_DRAIN | OP_FINISH
+        );
+        Err(if controller_op {
+            self.reject(
+                403,
+                "forbidden_caller",
+                "peer certificate is not enrolled as a scheduler controller",
+            )
+        } else {
+            self.reject(
+                401,
+                "unauthenticated_peer",
+                "peer certificate is not enrolled as a worker",
+            )
+        })
+    }
+
     /// Remove a worker peer fingerprint binding and drop any open wake listener for that worker.
     pub fn revoke_worker_peer(&self, peer_fingerprint: &str) {
         let removed = self
@@ -1339,10 +1380,8 @@ impl WorkerApiHandler {
                 "the certificate is not enrolled for this worker binding",
             ),
             Some(_) => {
-                // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this only removes the binding, so a
-                // revoked peer's open connection can still buffer bodies before the handler's 401. Close the peer's
-                // open connections too (the handler holds no server, so give it a hook to
-                // `WorkerApiServer::disconnect_peer` / `BlockingServer::close_peer_connections`), or re-run admit per call.
+                // The transport admit check runs on every call, so the revoked peer's open connection is refused
+                // from its next call on, before any body is read.
                 self.revoke_worker_peer(&fp);
                 json_response(200, json!({ "revoked": true }))
             }
@@ -2215,14 +2254,13 @@ impl WorkerApiServer {
         trust: &Trust,
         handler: Arc<WorkerApiHandler>,
     ) -> Result<WorkerApiServer, QuicError> {
-        let (h, streamed, read) = (
+        let (h, streamed, read, admitted) = (
+            Arc::clone(&handler),
             Arc::clone(&handler),
             Arc::clone(&handler),
             Arc::clone(&handler),
         );
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: add the transport admit check to these routes
-        // (proposed `.admit(move |peer: &Peer| admitted.admits(&peer.fingerprint))`) and per-operation body caps,
-        // so an unenrolled or revoked fingerprint is refused before any body is buffered.
+        // An unenrolled or revoked fingerprint is refused before any of its body is read.
         let routes = Routes::new(move |peer, head, body| h.handle(peer, head, body))
             .streamed_request(
                 |op: &str| op == OP_PAYLOAD,
@@ -2235,7 +2273,8 @@ impl WorkerApiServer {
                 move |peer: Peer, _head: RequestHead, body: Vec<u8>, reply: &mut ReplyStream| {
                     read.handle_payload_read(peer, &body, reply)
                 },
-            );
+            )
+            .admit(move |peer: &Peer, head: &RequestHead| admitted.admit_call(peer, &head.op));
         let quic = BlockingServer::bind_routes(addr, identity, trust, routes)?;
         Ok(WorkerApiServer {
             handler,

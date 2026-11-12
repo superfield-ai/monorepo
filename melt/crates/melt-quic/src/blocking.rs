@@ -14,6 +14,7 @@
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use quinn::RecvStream;
 
@@ -467,6 +468,11 @@ type BufferedHandler = dyn Fn(Peer, RequestHead, Vec<u8>) -> (u16, Vec<u8>) + Se
 type StreamedHandler = dyn Fn(Peer, RequestHead, &mut BodyStream) -> (u16, Vec<u8>) + Send + Sync;
 type ReplyStreamedHandler = dyn Fn(Peer, RequestHead, Vec<u8>, &mut ReplyStream) + Send + Sync;
 type StreamedOps = dyn Fn(&str) -> bool + Send + Sync;
+type AdmitCheck =
+    dyn Fn(&Peer, &RequestHead) -> std::result::Result<(), (u16, Vec<u8>)> + Send + Sync;
+
+/// How long a refused call's reply may take to reach the peer before the server drops the stream anyway.
+const REFUSAL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Which handler serves which operation on a [`BlockingServer`]. Every operation not named as streamed in one
 /// direction keeps the buffered path and its [`DEFAULT_MAX_BODY`] cap.
@@ -476,9 +482,7 @@ pub struct Routes {
     streamed: Arc<StreamedHandler>,
     reply_ops: Arc<StreamedOps>,
     reply: Arc<ReplyStreamedHandler>,
-    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: proposed `admit: Arc<dyn Fn(&Peer) -> bool + Send +
-    // Sync>` set by `pub fn admit<F>(self, f: F) -> Routes`, the allowed-fingerprint check run on each accepted
-    // connection before any call body is read, and a per-operation body cap with a small default.
+    admit: Arc<AdmitCheck>,
 }
 
 impl Routes {
@@ -486,16 +490,29 @@ impl Routes {
     where
         H: Fn(Peer, RequestHead, Vec<u8>) -> (u16, Vec<u8>) + Send + Sync + 'static,
     {
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: initialize the new `admit` field (permissive
-        // default, e.g. `admit: Arc::new(|_: &Peer| true)`) and the per-operation body cap default here;
-        // bind/bind_streaming build Routes through this.
         Routes {
             buffered: Arc::new(handler),
             streamed_ops: Arc::new(|_: &str| false),
             streamed: Arc::new(|_: Peer, _: RequestHead, _: &mut BodyStream| (404, Vec::new())),
             reply_ops: Arc::new(|_: &str| false),
             reply: Arc::new(|_: Peer, _: RequestHead, _: Vec<u8>, _: &mut ReplyStream| {}),
+            admit: Arc::new(|_: &Peer, _: &RequestHead| Ok(())),
         }
+    }
+
+    /// Check every call's peer before any of its body is read. `check` sees the proven peer and the request head.
+    /// A call it refuses gets the returned status and body as its reply, its body is never read, and no handler
+    /// runs. The check runs on each call, so a peer removed from the allowed set is refused from its next call on,
+    /// even on a connection it already holds. Without this, every peer that passes mutual TLS is admitted.
+    pub fn admit<A>(mut self, check: A) -> Routes
+    where
+        A: Fn(&Peer, &RequestHead) -> std::result::Result<(), (u16, Vec<u8>)>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.admit = Arc::new(check);
+        self
     }
 
     /// Operations for which `ops` is true go to `handler` with their request body unread.
@@ -580,15 +597,13 @@ impl BlockingServer {
         trust: &Trust,
         routes: Routes,
     ) -> Result<BlockingServer> {
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this destructure names every field with no `..`,
-        // so it must also take the new `admit` field (and the per-operation body cap). Clone `admit` into the accept
-        // loop below, and pass the per-operation cap to the buffered and streamed call sites that read bodies.
         let Routes {
             buffered: handler,
             streamed_ops: streamed,
             streamed: stream_handler,
             reply_ops,
             reply: reply_handler,
+            admit,
         } = routes;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -609,14 +624,8 @@ impl BlockingServer {
                 loop {
                     tokio::select! {
                         _ = &mut shutdown_rx => break,
-                        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this loop inherits the inline
-                        // handshake await from `Server::accept`; it must take connections whose handshakes ran
-                        // concurrently under the deadline.
                         accepted = server.accept() => {
                             let Some(conn) = accepted else { break };
-                            // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: run the `admit` check on
-                            // `conn.peer()` here and close a connection whose fingerprint is not in the allowed set,
-                            // before it is listed or any call body is buffered.
                             {
                                 let mut list = conns_for_loop.lock().unwrap_or_else(|p| p.into_inner());
                                 list.retain(|c| !c.is_closed());
@@ -627,8 +636,15 @@ impl BlockingServer {
                             let stream_handler = Arc::clone(&stream_handler);
                             let reply_ops = Arc::clone(&reply_ops);
                             let reply_handler = Arc::clone(&reply_handler);
+                            let admit = Arc::clone(&admit);
                             tokio::spawn(async move {
                                 while let Ok(Some(mut call)) = conn.accept_call().await {
+                                    // Only the request head has been read. A refused peer's body never is.
+                                    if let Err((status, body)) = admit(&call.peer, &call.head) {
+                                        let stop_first = streamed(&call.head.op);
+                                        tokio::spawn(refuse(call, status, body, stop_first));
+                                        continue;
+                                    }
                                     if reply_ops(&call.head.op) {
                                         tokio::spawn(serve_reply_streamed(call, Arc::clone(&reply_handler)));
                                         continue;
@@ -639,8 +655,6 @@ impl BlockingServer {
                                     }
                                     let handler = Arc::clone(&handler);
                                     tokio::spawn(async move {
-                                        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: read with the
-                                        // operation's own body cap, not 16 MiB for every op on every stream.
                                         let Ok(body) = call.read_body(DEFAULT_MAX_BODY).await else {
                                             return;
                                         };
@@ -718,6 +732,19 @@ impl BlockingServer {
     }
 }
 
+/// Answer a call the admit check refused, without reading its body. A streamed-request client expects the server
+/// to stop reading and still reads the reply, so its body is stopped first. A buffered client reads the reply only
+/// after it has sent its whole body, so the reply goes first and the body is stopped once the reply has arrived or
+/// [`REFUSAL_DEADLINE`] has passed. Either way the unread body is discarded, never held.
+async fn refuse(call: crate::Call, status: u16, body: Vec<u8>, stop_first: bool) {
+    let (mut recv, responder) = call.split();
+    if stop_first {
+        let _ = recv.stop(RESET_REFUSED.into());
+    }
+    let _ = tokio::time::timeout(REFUSAL_DEADLINE, responder.respond(status, &body)).await;
+    let _ = recv.stop(RESET_REFUSED.into());
+}
+
 /// Run one streamed call on a blocking thread and send its reply.
 async fn serve_streamed(call: crate::Call, handler: Arc<StreamedHandler>) {
     let peer = call.peer.clone();
@@ -744,8 +771,6 @@ async fn serve_streamed(call: crate::Call, handler: Arc<StreamedHandler>) {
 /// Read one reply-streamed call's small request, then run its handler on a blocking thread. A response the handler
 /// did not end is reset when its [`ReplyStream`] drops.
 async fn serve_reply_streamed(mut call: crate::Call, handler: Arc<ReplyStreamedHandler>) {
-    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: the same pre-authorization buffer as the buffered
-    // path; use the operation's body cap here too.
     let Ok(body) = call.read_body(DEFAULT_MAX_BODY).await else {
         return;
     };

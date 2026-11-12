@@ -4,8 +4,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use melt_quic::{
-    BlockingClient, BlockingServer, BodyStream, Client, Identity, Peer, RequestHead, Server,
-    TraceContext, Trust, DEFAULT_MAX_BODY, STREAM_CHUNK,
+    read_status, BlockingClient, BlockingServer, BodyStream, Client, Identity, Peer, RequestHead,
+    Routes, Server, TraceContext, Trust, DEFAULT_MAX_BODY, STREAM_CHUNK,
 };
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -141,6 +141,58 @@ impl Pki {
     }
     fn trust(&self) -> Trust {
         Trust::from_ca_pem(&self.ca).unwrap()
+    }
+
+    /// Another leaf signed by the same authority: a valid chain with a different fingerprint.
+    fn sibling_identity(&self, name: &str) -> Identity {
+        let p = &self._dir.0;
+        let (key, csr, pem) = (
+            format!("{name}.key"),
+            format!("{name}.csr"),
+            format!("{name}.pem"),
+        );
+        openssl(
+            p,
+            &[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &key,
+                "-out",
+                &csr,
+                "-subj",
+                "/CN=localhost",
+            ],
+        );
+        openssl(
+            p,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                &csr,
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                &pem,
+                "-days",
+                "2",
+                "-extfile",
+                "ext.cnf",
+            ],
+        );
+        Identity::from_pem(
+            &std::fs::read(p.join(&pem)).unwrap(),
+            &std::fs::read(p.join(&key)).unwrap(),
+        )
+        .unwrap()
     }
 }
 
@@ -291,12 +343,203 @@ async fn a_peer_with_a_certificate_from_another_authority_is_refused() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
 
-// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: add `a_stalled_handshake_delays_no_other_connection`:
-// hold one QUIC handshake open (Initial with a ClientHello, never finished) and show a second client connects and gets
-// a reply within the deadline. Defeat run: restore the inline handshake await and this test times out.
-// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: add
-// `an_unenrolled_fingerprint_with_a_valid_chain_is_refused_before_its_body_is_read`: a peer signed by the trusted
-// authority but outside the `admit` set is closed before any byte of its call body is buffered.
+/// A client certificate resolver that does not answer until released. The client's handshake stops after the
+/// server's flight, so the server waits for a certificate that does not come.
+#[derive(Debug)]
+struct StalledCert {
+    entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl rustls::client::ResolvesClientCert for StalledCert {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        _: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(60));
+        None
+    }
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Start a handshake with `addr` that never finishes until the returned sender is dropped. Returns once the server
+/// has answered the ClientHello, so the server holds the stalled handshake open from then on.
+fn stall_a_handshake(
+    addr: std::net::SocketAddr,
+    ca_pem: &[u8],
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let mut roots = rustls::RootCertStore::empty();
+    use rustls::pki_types::pem::PemObject;
+    for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let resolver = Arc::new(StalledCert {
+        entered: std::sync::Mutex::new(entered_tx),
+        release: std::sync::Mutex::new(release_rx),
+    });
+    let thread = std::thread::spawn(move || {
+        // Its own runtime: the stalled resolver blocks this thread, never the test's.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_cert_resolver(resolver);
+            tls.alpn_protocols = vec![melt_quic::ALPN.to_vec()];
+            let quic = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+            let connecting = endpoint.connect(addr, "localhost").unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(60), connecting).await;
+        });
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the server answered the stalled ClientHello");
+    (release_tx, thread)
+}
+
+/// Defeat run: put back the inline `incoming.await` in `Server::accept` and this test times out, because the
+/// server waits on the stalled handshake before it takes the second client.
+#[tokio::test]
+async fn a_stalled_handshake_delays_no_other_connection() {
+    let _resident = RESIDENT.read().await;
+    let pki = pki();
+    let (addr, stop, task) = start(&pki).await;
+    let ca = pki.ca.clone();
+    // Off the test runtime: it also runs the server, which must answer the ClientHello meanwhile.
+    let (release, stalled) = tokio::task::spawn_blocking(move || stall_a_handshake(addr, &ca))
+        .await
+        .unwrap();
+
+    // The deadline for the second client is half the handshake deadline, so only concurrent handshakes meet it.
+    let client = Client::new(&pki.identity(), &pki.trust()).unwrap();
+    let second = async {
+        let conn = client.connect(addr, "localhost").await?;
+        conn.call("echo", &TraceContext::new_root(), b"next").await
+    };
+    let reply = tokio::time::timeout(melt_quic::HANDSHAKE_TIMEOUT / 2, second)
+        .await
+        .expect("a stalled handshake must not delay the second client")
+        .expect("the second client gets a reply");
+    assert_eq!(reply.status, 200);
+    assert!(reply.body.ends_with(b"|next"));
+
+    drop(release);
+    tokio::task::spawn_blocking(move || stalled.join().unwrap())
+        .await
+        .unwrap();
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+/// A peer whose chain is valid but whose fingerprint the admit check does not allow is refused before the server
+/// reads its body. Flow control then holds the rest of its body at the client: it can send no more than the
+/// stream's receive window, far less than the body. An allowed peer on the same server is served.
+#[test]
+fn a_peer_with_a_valid_chain_but_not_enrolled_is_refused_before_its_body_is_read() {
+    let _resident = shares_resident_memory();
+    let pki = pki();
+    let enrolled = pki.identity();
+    let stranger = pki.sibling_identity("stranger");
+    assert_ne!(enrolled.fingerprint(), stranger.fingerprint());
+    let allowed = enrolled.fingerprint();
+    let handled = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&handled);
+    let routes = Routes::new(move |_: Peer, _: RequestHead, body: Vec<u8>| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        (200, body.len().to_string().into_bytes())
+    })
+    .admit(move |peer: &Peer, _: &RequestHead| {
+        if peer.fingerprint == allowed {
+            Ok(())
+        } else {
+            Err((401, b"not enrolled".to_vec()))
+        }
+    });
+    let mut server = BlockingServer::bind_routes(
+        "127.0.0.1:0".parse().unwrap(),
+        &pki.identity(),
+        &pki.trust(),
+        routes,
+    )
+    .unwrap();
+    let addr = server.local_addr();
+
+    const BODY: u64 = 64 * 1024 * 1024;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = Client::new(&stranger, &pki.trust()).unwrap();
+        let conn = client.connect(addr, "localhost").await.unwrap();
+        let (mut send, mut recv) = conn
+            .start("ping", &TraceContext::new_root())
+            .await
+            .unwrap()
+            .into_streams();
+        let sent = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&sent);
+        let writer = tokio::spawn(async move {
+            let chunk = vec![7u8; STREAM_CHUNK];
+            while counted.load(Ordering::SeqCst) < BODY {
+                if send.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                counted.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+            }
+            let _ = send.finish();
+        });
+        let status = tokio::time::timeout(Duration::from_secs(10), read_status(&mut recv))
+            .await
+            .expect("the refusal arrives while the body is still unsent")
+            .unwrap();
+        assert_eq!(status, 401);
+
+        let reason = recv.read_to_end(1024).await.unwrap();
+        assert_eq!(reason, b"not enrolled");
+        tokio::time::timeout(Duration::from_secs(15), writer)
+            .await
+            .expect("the server stops the refused body")
+            .unwrap();
+        let at_most = sent.load(Ordering::SeqCst);
+        assert!(
+            at_most < 4 * 1024 * 1024,
+            "the refused peer sent {at_most} of {BODY} bytes: the server must not read a refused body"
+        );
+
+        let ok = Client::new(&enrolled, &pki.trust()).unwrap();
+        let conn = ok.connect(addr, "localhost").await.unwrap();
+        let reply = conn
+            .call("ping", &TraceContext::new_root(), b"hello")
+            .await
+            .unwrap();
+        assert_eq!((reply.status, reply.body), (200, b"5".to_vec()));
+    });
+    assert_eq!(
+        handled.load(Ordering::SeqCst),
+        1,
+        "only the enrolled peer's call reached the handler"
+    );
+    server.shutdown();
+}
 #[tokio::test]
 async fn a_server_with_an_untrusted_certificate_is_refused_by_the_client() {
     let _resident = RESIDENT.read().await;
