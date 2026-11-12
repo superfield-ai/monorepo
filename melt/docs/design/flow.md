@@ -80,7 +80,7 @@ The provider names a batch only in its reply, and a batch has no key. The port p
 
 ## The task result
 
-A finished task's payload is `{"execution", "outcome", "replies"}`. `replies` holds every answered step in log order as `{step, attempt, verdict, response}`. Each response is whole, read from the log's `StepFinished` events. The persisted `ExecState` still cuts its own copy at `MAX_PERSISTED_STEP_RESPONSE_CHARS` (4000), so a product reads a long reply here and needs no `output:` in its flow. See `docs/decisions.md`, "a finished flow task returns every step reply whole".
+A finished task's payload is `{"execution", "outcome", "replies"}`. `replies` holds every answered step in log order as `{step, attempt, verdict, response}`. Each response is whole, read from the log's `StepFinished` events. The persisted `ExecState` still cuts its own copy at `MAX_PERSISTED_STEP_RESPONSE_CHARS` (4000), so a product reads a long reply here and needs no `output:` in its flow. See `docs/decisions.md`, "a finished flow task returns every step reply whole". A product decodes the payload with one call, `melt_flow::host::DonePayload::decode`, into typed `DoneReply` values. A product reads a logged pending handle with `melt_flow::prompt_port::PendingHandle::parse`, which tells a looking handle (`{"looking_for": "<key>"}`) from a `BatchRecord`. Neither type changes the bytes: golden tests in `host.rs` and `prompt_port.rs` hold them.
 
 ## What stays with the product
 

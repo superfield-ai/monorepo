@@ -21,14 +21,14 @@ use std::time::Duration;
 
 use forge_flow::event_log::{step_replies, LogRecord};
 use forge_flow::{Driver, DriverError, Ended, LogStore, PortCall, PortReply, RunPort, Start};
-use forge_flow_model::reduce::ExecState;
+use forge_flow_model::reduce::{ExecState, Verdict};
 use forge_flow_model::spend::Budget;
 use forge_flow_model::types::{Flow, StepKind};
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-inference delete forces this use to change (see the melt-inference line in Cargo.toml).
 use melt_inference::{parent_from_traceparent, InferenceClient};
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::{current_trace, Handler, Outcome, Task};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
 use crate::log_store::{AppOpLogStore, AppOps, LogRefusal};
 use crate::prompt_port::{
@@ -174,7 +174,7 @@ impl FlowHandler {
             Ok(report) => match report.ended {
                 Ended::Done { outcome } => match log.replay() {
                     Ok(records) => {
-                        Outcome::Done(done_payload(&task.id, &outcome, &records).into_bytes())
+                        Outcome::Done(DonePayload::from_log(&task.id, &outcome, &records).encode())
                     }
                     Err(why) => Outcome::Retry(format!("event log: {why}")),
                 },
@@ -209,22 +209,67 @@ impl Handler for FlowHandler {
     }
 }
 
-/// The payload of a finished task: `{execution, outcome, replies}`. `replies` holds every answered step in log order
-/// as `{step, attempt, verdict, response}`, each response whole. The persisted `ExecState` caps its copy at
+/// The payload of a finished task, as `Outcome::Done` carries it: `{execution, outcome, replies}`. `replies` holds
+/// every answered step in log order, each response whole. The persisted `ExecState` caps its copy at
 /// `MAX_PERSISTED_STEP_RESPONSE_CHARS`. The log event does not, so the cap and the event format are untouched.
-pub fn done_payload(execution: &str, outcome: &Option<String>, log: &[LogRecord]) -> String {
-    let replies: Vec<_> = step_replies(log)
-        .into_iter()
-        .map(|r| {
-            json!({
-                "step": r.step_id,
-                "attempt": r.attempt,
-                "verdict": r.verdict,
-                "response": r.reply,
+///
+/// A product decodes the task's result with one call: [`DonePayload::decode`]. The fields are declared in key order,
+/// so the bytes equal the untyped payload this type replaced (the golden test holds them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DonePayload {
+    /// The execution id, which is the task id.
+    pub execution: String,
+    /// The flow's conclusion, if it named one.
+    pub outcome: Option<String>,
+    /// Every answered step in log order. A retried step appears once per attempt.
+    pub replies: Vec<DoneReply>,
+}
+
+/// One answered step of a [`DonePayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneReply {
+    pub attempt: u32,
+    /// The step's whole reply.
+    pub response: String,
+    /// The step id.
+    pub step: String,
+    pub verdict: Verdict,
+}
+
+impl DonePayload {
+    /// The payload of an execution that concluded with `outcome`, read from its log.
+    pub fn from_log(execution: &str, outcome: &Option<String>, log: &[LogRecord]) -> Self {
+        let replies = step_replies(log)
+            .into_iter()
+            .map(|r| DoneReply {
+                attempt: r.attempt,
+                response: r.reply,
+                step: r.step_id,
+                verdict: r.verdict,
             })
-        })
-        .collect();
-    json!({ "execution": execution, "outcome": outcome, "replies": replies }).to_string()
+            .collect();
+        DonePayload {
+            execution: execution.to_string(),
+            outcome: outcome.clone(),
+            replies,
+        }
+    }
+
+    /// The bytes `Outcome::Done` carries.
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a done payload serializes")
+    }
+
+    /// Read the bytes of a finished task's `Outcome::Done`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+}
+
+/// The payload of a finished task as JSON text. See [`DonePayload`].
+pub fn done_payload(execution: &str, outcome: &Option<String>, log: &[LogRecord]) -> String {
+    serde_json::to_string(&DonePayload::from_log(execution, outcome, log))
+        .expect("a done payload serializes")
 }
 
 /// The first step a product worker cannot perform, as a refusal that names it.
@@ -259,7 +304,7 @@ impl RunPort for NoRunPort {
 mod tests {
     use super::*;
     use forge_flow_model::event_log::Entry;
-    use forge_flow_model::reduce::{AttemptKey, Event, Verdict, MAX_PERSISTED_STEP_RESPONSE_CHARS};
+    use forge_flow_model::reduce::{AttemptKey, Event, MAX_PERSISTED_STEP_RESPONSE_CHARS};
     use forge_flow_model::spend::Spend;
 
     fn finished(seq: u64, step: &str, reply: &str) -> LogRecord {
@@ -293,6 +338,74 @@ mod tests {
         assert_eq!(replies[0]["step"], "a");
         assert_eq!(replies[1]["response"].as_str().unwrap(), long);
         assert_eq!(replies[1]["verdict"], "finished");
+    }
+
+    /// Golden: the done payload's bytes. Keys sort, because the workspace never turns on serde_json's
+    /// `preserve_order`.
+    #[test]
+    fn the_done_payload_bytes_are_unchanged() {
+        let log = [finished(0, "a", "short"), finished(1, "b", "two\nlines")];
+        assert_eq!(
+            done_payload("x", &Some("ok".into()), &log),
+            r#"{"execution":"x","outcome":"ok","replies":[{"attempt":1,"response":"short","step":"a","verdict":"finished"},{"attempt":1,"response":"two\nlines","step":"b","verdict":"finished"}]}"#
+        );
+        assert_eq!(
+            done_payload("x", &None, &[]),
+            r#"{"execution":"x","outcome":null,"replies":[]}"#
+        );
+    }
+
+    /// A prompt port that answers each step with its own text, so every reply is told apart.
+    struct Echo;
+
+    impl forge_flow::PromptPort for Echo {
+        fn prompt(&mut self, call: &PortCall<'_>) -> PortReply {
+            PortReply::Finished {
+                reply: format!("reply of {}", call.key.step_id),
+                spend: Spend::default(),
+                node: None,
+            }
+        }
+    }
+
+    /// A finished three-step flow: `Outcome::Done`'s bytes decode with one call to the typed payload, every reply in
+    /// log order. The defeat run (dropping one reply in `DonePayload::from_log`) fails this test.
+    #[test]
+    fn a_finished_multi_step_flow_decodes_to_the_typed_payload_with_every_reply() {
+        let flow = forge_flow::parse_flow_yaml(
+            "name: three\nsteps:\n  - id: s1\n    prompt: one\n    default: s2\n  - id: s2\n    prompt: two\n    default: s3\n  - id: s3\n    prompt: three\n",
+        )
+        .expect("the fixture parses");
+        let mut log = forge_flow::MemLog::default();
+        let start = Start {
+            exec_id: "exec-1".into(),
+            ..Start::default()
+        };
+        let report = Driver::new(&flow, &mut Echo, None, &mut log)
+            .run(&start)
+            .expect("the flow runs");
+        let Ended::Done { outcome } = report.ended else {
+            panic!("the flow did not finish: {:?}", report.ended);
+        };
+        let bytes = DonePayload::from_log("exec-1", &outcome, &log.replay().unwrap()).encode();
+
+        let payload = DonePayload::decode(&bytes).expect("the done bytes decode");
+        assert_eq!(payload.execution, "exec-1");
+        assert_eq!(payload.outcome, outcome);
+        let want: Vec<DoneReply> = ["s1", "s2", "s3"]
+            .iter()
+            .map(|step| DoneReply {
+                attempt: 1,
+                response: format!("reply of {step}"),
+                step: step.to_string(),
+                verdict: Verdict::Finished,
+            })
+            .collect();
+        assert_eq!(payload.replies, want);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            done_payload("exec-1", &outcome, &log.replay().unwrap())
+        );
     }
 
     /// Defeat run: a payload built from a capped copy would lose the tail, so the equality above would fail.

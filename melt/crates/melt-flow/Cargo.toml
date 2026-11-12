@@ -19,6 +19,8 @@ forge-flow-model = { version = "0.20.0", path = "../../../crates/flow-model" }
 # these two dependency lines to change (melt-flow is melt-inference's only dependent).
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 melt-inference = { version = "=0.1.0", path = "../melt-inference" }
+# The typed done payload (`host::DonePayload`) and pending handle (`prompt_port::PendingHandle`).
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 # One small runtime drives the async InferenceClient from the worker's handler threads.
