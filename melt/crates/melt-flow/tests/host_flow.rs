@@ -9,6 +9,9 @@
 //! - A model refusal ends the flow as refused, with one request for the step.
 //! - `flow.log.append` is idempotent on `(seq, event)`, refuses another event or another flow digest with 409, and
 //!   refuses a caller with no live claim with 409 `invalid_token`, storing nothing.
+//! - Step replies at rest: with encryption (melt-data's key service, the default every other test here takes) no
+//!   `flow_events` row holds a reply's text and the done payload has every reply whole. With replies kept out, the
+//!   rows hold a digest and a reference, and a two-step flow and a parked batch's adoption on replay both finish.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,9 +25,11 @@ use forge_flow_model::event_log::{decode_line, encode_line, fold, Entry, LogReco
 use forge_flow_model::reduce::Event;
 use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
-use melt_flow::host::{FlowHandler, FlowSource};
+use melt_flow::host::{DonePayload, FlowHandler, FlowSource};
 use melt_flow::log_store::{AppOps, OP_APPEND, OP_REPLAY};
 use melt_flow::prompt_port::{RequestBuilder, StepRequest};
+use melt_flow::reply_protection::{ReplyAt, ReplyProtection, ReplyVault};
+use std::collections::HashMap;
 // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
     ApiKey, ClientConfig, InferenceClient, InferenceRequest, Rates, ReferenceProvider, RetryPolicy,
@@ -257,8 +262,42 @@ struct Env {
     keys: std::cell::Cell<u32>,
 }
 
+/// A product-side reply store, in memory.
+#[derive(Default)]
+struct Vault(Mutex<HashMap<String, String>>);
+
+impl ReplyVault for Vault {
+    fn put(&self, at: &ReplyAt<'_>, reply: &str) -> Result<String, String> {
+        let reference = format!("{}/{}/{}", at.tenant, at.execution, at.seq);
+        self.0
+            .lock()
+            .unwrap()
+            .insert(reference.clone(), reply.into());
+        Ok(reference)
+    }
+    fn get(&self, _: &ReplyAt<'_>, reference: &str) -> Result<String, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| format!("no reply {reference}"))
+    }
+}
+
+/// Replies encrypted with melt-data's key service: the choice a product takes by default.
+fn encrypted() -> ReplyProtection {
+    ReplyProtection::encrypted(Arc::new(
+        melt_cred::kms::Kms::new(vec![(1, [5u8; melt_cred::kms::KEY_LEN])]).unwrap(),
+    ))
+}
+
 impl Env {
     fn new() -> Env {
+        Env::with(encrypted())
+    }
+
+    fn with(replies: ReplyProtection) -> Env {
         let pg = shared().scope();
         let roles = default_roles_for(&pg.suffix)
             .into_iter()
@@ -279,7 +318,7 @@ impl Env {
             )
         };
         let handler = WorkerApiHandler::new(Arc::new(Queue::new(app())));
-        melt_flow::log_ops::register(&handler, app(), &[AGENT]).unwrap();
+        melt_flow::log_ops::register(&handler, app(), &[AGENT], replies).unwrap();
         let dir = scratch("mf-host");
         let pki = Pki::new(&dir);
         let id = pki.issue(WORKER);
@@ -517,7 +556,10 @@ fn batch_step_parks_the_task() {
 /// Run the batch flow to its park, end the batch at the double, and run the woken task on a new handler with a new
 /// client. Returns the second outcome, the number of batch submissions and the number of adopt spans.
 fn park_then_wake(defeat_adopt: bool) -> (Outcome, usize, usize) {
-    let env = Env::new();
+    park_then_wake_with(Env::new(), defeat_adopt)
+}
+
+fn park_then_wake_with(env: Env, defeat_adopt: bool) -> (Outcome, usize, usize) {
     env.double.with(|s| s.polls_before_end = 1000);
     let (first_client, _) = env.client();
     let first = env.handler(first_client, BATCH_THEN_CALL);
@@ -669,4 +711,91 @@ fn append_needs_a_live_claim() {
         "{body}"
     );
     assert_eq!(env.rows(&task), 0, "nothing was stored");
+}
+
+/// Every `flow_events` row of `task`, as Postgres holds it.
+fn stored_rows(env: &Env, task: &Task) -> Vec<String> {
+    admin(&env.pg)
+        .query(
+            "select record::text from flow_events where execution_id = $1 order by seq",
+            &[Some(&task.id)],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone().unwrap())
+        .collect()
+}
+
+/// Run TWO_PROMPTS with distinctive replies. Returns the done payload, the stored rows, and the replies.
+fn two_secret_replies(env: &Env) -> (DonePayload, Vec<String>, [&'static str; 2]) {
+    let secrets = [
+        "confidential knowledge base answer one",
+        "confidential knowledge base answer two",
+    ];
+    for text in secrets {
+        env.double.push(Reply::json(200, stopped(text, "end_turn")));
+    }
+    let (client, _) = env.client();
+    let handler = env.handler(client, TWO_PROMPTS);
+    let task = env.claimed();
+    let outcome = handler.handle(&task);
+    let Outcome::Done(body) = &outcome else {
+        panic!("{outcome:?}")
+    };
+    let payload = DonePayload::decode(body).unwrap();
+    let flow = parse_flow_yaml(TWO_PROMPTS).unwrap();
+    assert_eq!(
+        fold(&flow, &env.replayed(&task)),
+        handler.last_state().unwrap(),
+        "the replayed log folds to the driver's state"
+    );
+    (payload, stored_rows(env, &task), secrets)
+}
+
+#[test]
+fn encrypted_replies_are_ciphertext_in_postgres_and_whole_in_the_payload() {
+    let env = Env::new();
+    let (payload, rows, secrets) = two_secret_replies(&env);
+    let responses: Vec<&str> = payload
+        .replies
+        .iter()
+        .map(|r| r.response.as_str())
+        .collect();
+    assert_eq!(responses, secrets);
+    let sealed = rows
+        .iter()
+        .filter(|r| r.contains("reply_protection"))
+        .count();
+    assert_eq!(sealed, 2, "{rows:?}");
+    for row in &rows {
+        assert!(!row.contains("confidential"), "a row holds a reply: {row}");
+    }
+}
+
+#[test]
+fn kept_out_replies_leave_a_digest_in_postgres_and_replay_whole() {
+    let vault = Arc::new(Vault::default());
+    let env = Env::with(ReplyProtection::kept_out(vault.clone()));
+    let (payload, rows, secrets) = two_secret_replies(&env);
+    let responses: Vec<&str> = payload
+        .replies
+        .iter()
+        .map(|r| r.response.as_str())
+        .collect();
+    assert_eq!(responses, secrets);
+    for row in &rows {
+        assert!(!row.contains("confidential"), "a row holds a reply: {row}");
+    }
+    assert_eq!(rows.iter().filter(|r| r.contains("\"sha256\"")).count(), 2);
+    assert_eq!(vault.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn kept_out_replies_still_adopt_the_batch_on_replay() {
+    let env = Env::with(ReplyProtection::kept_out(Arc::new(Vault::default())));
+    let (outcome, submissions, adopts) = park_then_wake_with(env, false);
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(submissions, 1);
+    assert_eq!(adopts, 1);
 }

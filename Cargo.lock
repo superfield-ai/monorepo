@@ -4898,6 +4898,7 @@ dependencies = [
  "forge-flow",
  "forge-flow-model",
  "melt-core",
+ "melt-cred",
  "melt-data",
  "melt-http",
  "melt-inference",

@@ -2,7 +2,7 @@
 
 Status: built by `melt-flow-product-worker-host`, 10 November 2026. This is design step 12 of `ctl/docs/technical/control-flow-design.md`, the fourth use case, "a product flow on a task queue". The decision is the entry of 10 November 2026 in `docs/decisions.md`.
 
-Code: `crates/melt-flow/src/host.rs`, `prompt_port.rs`, `log_store.rs`, and `log_ops.rs` (feature `api-server`). Tests: `crates/melt-flow/tests/host_flow.rs`, `tests/boundary.rs`, and the compile-fail doctests in `src/lib.rs`.
+Code: `crates/melt-flow/src/host.rs`, `prompt_port.rs`, `log_store.rs`, `reply_protection.rs`, and `log_ops.rs` (feature `api-server`). Tests: `crates/melt-flow/tests/host_flow.rs`, `tests/reply_protection.rs`, `tests/boundary.rs`, and the compile-fail doctests in `src/lib.rs`.
 
 Evidence is advisory: a developer host with the rootless Postgres of `melt-runtime::testpg`, a real API server over mutual-TLS QUIC, the real `melt-inference` client, and the model-service double. No protected profile has run it, and no real model account has been called.
 
@@ -77,6 +77,8 @@ The provider names a batch only in its reply, and a batch has no key. The port p
 | no live claim | `409 invalid_token`, before the op runs |
 
 `flow.log.replay` answers the digest and every record in order. The worker refuses a replay whose digest is not its flow's, so a flow edited while the task is parked is never folded over another flow's log.
+
+A step reply is never stored in the clear. `log_ops::register` takes a `reply_protection::ReplyProtection`: `encrypted` (the default, melt-data's key service, the row as authenticated context) or `kept_out` (a product-side `ReplyVault`, with only the reply's SHA-256 and the vault's reference in the row). The server seals each `step_finished` record before insert and opens it on replay and before the `seq_conflict` comparison, so the worker, the reducer, adoption and the done payload see plain lines. A sealed record replaces `reply` with a versioned `reply_protection` object (version 1). A record without one, stored before this change, still replays. See `docs/decisions.md`, "step replies are never stored in the clear in the flow event log".
 
 ## The task result
 
