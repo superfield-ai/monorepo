@@ -94,6 +94,20 @@ pub const QUEUE_DDL: &[&str] = &[
     // the backoff of `fail` and `sweep` read it. Added, not created, so a database that already holds task_queue
     // gains it on the next apply, at 0 for every row.
     "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS parks INTEGER NOT NULL DEFAULT 0 CHECK (parks >= 0)",
+    // The dead-task notice: one row per task that went dead, written in the same transaction as the dead
+    // transition by `Queue::fail` and `Queue::sweep`. A product reads it only through `Queue::take_dead_tasks` or
+    // `Queue::take_dead_tasks_in`, never `task_queue` itself. The primary key makes a second notice for a task
+    // impossible. `taken_at` marks the notice a product has taken; a taken notice is never handed out again.
+    "CREATE TABLE IF NOT EXISTS task_dead_notices (
+        task_id     UUID PRIMARY KEY,
+        agent_type  TEXT NOT NULL,
+        job_type    TEXT NOT NULL,
+        created_by  TEXT,
+        cause       TEXT NOT NULL CHECK (cause IN ('failed', 'terminal', 'claim_expired')),
+        dead_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+        taken_at    TIMESTAMPTZ
+    )",
+    "CREATE INDEX IF NOT EXISTS task_dead_notices_untaken ON task_dead_notices (agent_type, dead_at, task_id) WHERE taken_at IS NULL",
 ];
 
 /// Layer-two DDL. Run as the admin in the app database. The app role gets the default table privileges from
@@ -404,6 +418,87 @@ struct EnqueueDefeats {
 }
 
 /// The one enqueue implementation. `run` executes a statement on whichever connection or transaction the caller holds.
+/// A claimed task's row, read in the claim-proof query ([`Queue::live_claim_task`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveTask {
+    pub created_by: Option<String>,
+    pub job_type: String,
+    pub payload: Value,
+}
+
+/// Why a task went dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadCause {
+    /// [`Queue::fail`] with attempts used up.
+    Failed,
+    /// [`Queue::fail`] with `terminal` set.
+    Terminal,
+    /// [`Queue::sweep`] found the claim expired with attempts used up.
+    ClaimExpired,
+}
+
+/// The dead-task notice: one per task that went dead, from a failure or a claim expiry. The product interface for
+/// dead tasks. `task_queue` columns are not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeadTask {
+    pub task_id: String,
+    pub agent_type: String,
+    pub job_type: String,
+    pub created_by: Option<String>,
+    pub cause: DeadCause,
+    /// When the task went dead, RFC 3339 in UTC.
+    pub dead_at: String,
+}
+
+fn take_dead_with(
+    agent_type: &str,
+    limit: u32,
+    mut query: impl FnMut(&str, &[Option<&str>]) -> Result<Rows, PgError>,
+) -> Result<Vec<DeadTask>, QueueError> {
+    if !valid_agent_type(agent_type) {
+        return Err(QueueError::Invalid("bad agent type".into()));
+    }
+    if limit == 0 || limit > 500 {
+        return Err(QueueError::Invalid("limit must be 1 to 500".into()));
+    }
+    let limit = limit.to_string();
+    let r = query(
+        "update task_dead_notices set taken_at = now()
+         where task_id in (
+             select task_id from task_dead_notices
+             where agent_type = $1 and taken_at is null
+             order by dead_at, task_id
+             for update skip locked limit $2::int)
+         returning task_id::text, agent_type, job_type, created_by, cause,
+                   to_char(dead_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+        &[Some(agent_type), Some(&limit)],
+    )?;
+    let mut out = Vec::with_capacity(r.rows.len());
+    for row in r.rows {
+        let col = |i: usize| {
+            row[i]
+                .clone()
+                .ok_or_else(|| QueueError::Invalid("null column".into()))
+        };
+        let cause = match col(4)?.as_str() {
+            "failed" => DeadCause::Failed,
+            "terminal" => DeadCause::Terminal,
+            "claim_expired" => DeadCause::ClaimExpired,
+            _ => return Err(QueueError::Invalid("unknown dead cause".into())),
+        };
+        out.push(DeadTask {
+            task_id: col(0)?,
+            agent_type: col(1)?,
+            job_type: col(2)?,
+            created_by: row[3].clone(),
+            cause,
+            dead_at: col(5)?,
+        });
+    }
+    out.sort_by(|a, b| (&a.dead_at, &a.task_id).cmp(&(&b.dead_at, &b.task_id)));
+    Ok(out)
+}
+
 fn enqueue_with(
     t: &NewTask<'_>,
     defeats: EnqueueDefeats,
@@ -497,6 +592,8 @@ pub struct Queue {
     defeats: EnqueueDefeats,
     /// [`Queue::defeat_park_counter_for_test`]: a park leaves `parks` as it is. False on every real path.
     defeat_park_counter: bool,
+    /// [`Queue::defeat_sweep_dead_notice_for_test`]: a sweep that kills a task writes no notice. False on every real path.
+    defeat_sweep_dead_notice: bool,
 }
 
 impl Queue {
@@ -508,6 +605,7 @@ impl Queue {
             sweep_hooks: schedules::SweepHooks::default(),
             defeats: EnqueueDefeats::default(),
             defeat_park_counter: false,
+            defeat_sweep_dead_notice: false,
         }
     }
 
@@ -516,6 +614,12 @@ impl Queue {
     /// budget must then fail.
     pub fn defeat_park_counter_for_test(&mut self) {
         self.defeat_park_counter = true;
+    }
+
+    /// Defeat testing only: a sweep that moves an expired claim to `dead` writes no dead-task notice, so a test that
+    /// expects the claim-expiry path to emit one must fail.
+    pub fn defeat_sweep_dead_notice_for_test(&mut self) {
+        self.defeat_sweep_dead_notice = true;
     }
 
     /// Defeat testing only: every enqueue leaves `created_by` out of its insert, so a test that expects the
@@ -804,14 +908,22 @@ impl Queue {
         require_uuid(token)?;
         let terminal = terminal.to_string();
         let error: String = error.chars().filter(|c| *c != '\0').take(2000).collect();
+        // One statement: the dead transition and its notice commit together or not at all.
         let r = self.pool.get(self.wait)?.query(
-            "update task_queue set
-                 status = case when $4::boolean or attempts - parks >= max_attempts then 'dead' else 'pending' end,
-                 run_after = case when $4::boolean or attempts - parks >= max_attempts then run_after
-                                  else now() + make_interval(secs => least(power(2, attempts - parks), 900)::int) end,
-                 last_error = $3, claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
-             where id = $1::uuid and claim_token = $2::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at > now()
-             returning (status = 'dead')::text",
+            "with moved as (
+                 update task_queue set
+                     status = case when $4::boolean or attempts - parks >= max_attempts then 'dead' else 'pending' end,
+                     run_after = case when $4::boolean or attempts - parks >= max_attempts then run_after
+                                      else now() + make_interval(secs => least(power(2, attempts - parks), 900)::int) end,
+                     last_error = $3, claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
+                 where id = $1::uuid and claim_token = $2::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at > now()
+                 returning id, agent_type, job_type, created_by, status),
+             notice as (
+                 insert into task_dead_notices (task_id, agent_type, job_type, created_by, cause)
+                 select id, agent_type, job_type, created_by, case when $4::boolean then 'terminal' else 'failed' end
+                 from moved where status = 'dead'
+                 on conflict (task_id) do nothing)
+             select (status = 'dead')::text from moved",
             &[Some(id), Some(token), Some(&error), Some(&terminal)],
         )?;
         match r.rows.first() {
@@ -884,6 +996,16 @@ impl Queue {
                 continue;
             };
             let outcome = SweepOutcome::try_from(status)?;
+            if matches!(outcome, SweepOutcome::Dead) && !self.defeat_sweep_dead_notice {
+                // The notice commits with the dead transition and its audit row, or rolls back with them.
+                c.query(
+                    "insert into task_dead_notices (task_id, agent_type, job_type, created_by, cause)
+                     select id, agent_type, job_type, created_by, 'claim_expired' from task_queue
+                     where id = $1::uuid and status = 'dead'
+                     on conflict (task_id) do nothing",
+                    &[Some(&id)],
+                )?;
+            }
             if let Err(e) = audit.record(&AuditEntry {
                 action: if matches!(outcome, SweepOutcome::Dead) {
                     "task.sweep_dead"
@@ -944,18 +1066,71 @@ impl Queue {
         worker_id: &str,
         incarnation: &str,
     ) -> Result<Option<Option<String>>, QueueError> {
+        Ok(self
+            .live_claim_task(task_id, token, agent_type, worker_id, incarnation)?
+            .map(|t| t.created_by))
+    }
+
+    /// The proof of [`Queue::payload_claim_live`], in the same one query, that also returns the claimed task's
+    /// `created_by`, `job_type` and `payload` from its row. `None` when the claim is not live. An app op hands them to
+    /// the app as [`api::AppOpCall`] fields, so the app needs no SQL against `task_queue`.
+    pub fn live_claim_task(
+        &self,
+        task_id: &str,
+        token: &str,
+        agent_type: &str,
+        worker_id: &str,
+        incarnation: &str,
+    ) -> Result<Option<LiveTask>, QueueError> {
         if require_uuid(task_id).is_err() || require_uuid(token).is_err() {
             return Ok(None);
         }
         let r = self.pool.get(self.wait)?.query(
-            "select t.created_by from task_queue t
+            "select t.created_by, t.job_type, t.payload::text from task_queue t
              where t.id = $1::uuid and t.claim_token = $2::uuid and t.agent_type = $3 and t.claimed_by = $4
                and t.status in ('claimed', 'running', 'submitting') and t.claim_expires_at > now()
                and ($5 = '' or exists (select 1 from worker_registry r
                                        where r.worker_id = $4 and r.incarnation = $5 and r.agent_type = $3))",
             &[Some(task_id), Some(token), Some(agent_type), Some(worker_id), Some(incarnation)],
         )?;
-        Ok(r.rows.first().map(|row| row[0].clone()))
+        let Some(row) = r.rows.first() else {
+            return Ok(None);
+        };
+        let job_type = row[1]
+            .clone()
+            .ok_or_else(|| QueueError::Invalid("null column".into()))?;
+        let payload = serde_json::from_str(row[2].as_deref().unwrap_or(""))
+            .map_err(|_| QueueError::Invalid("stored payload is not JSON".into()))?;
+        Ok(Some(LiveTask {
+            created_by: row[0].clone(),
+            job_type,
+            payload,
+        }))
+    }
+
+    /// Take up to `limit` (1 to 500) dead-task notices of `agent_type` that no one has taken, oldest first, on a
+    /// pooled connection committed alone. Each notice is handed out once: a taken notice is never returned again. A
+    /// product whose cleanup writes rows should use [`Queue::take_dead_tasks_in`] instead, so the take and the
+    /// cleanup commit or roll back together.
+    pub fn take_dead_tasks(
+        &self,
+        agent_type: &str,
+        limit: u32,
+    ) -> Result<Vec<DeadTask>, QueueError> {
+        let mut c = self.pool.get(self.wait)?;
+        take_dead_with(agent_type, limit, |sql, params| c.query(sql, params))
+    }
+
+    /// [`Queue::take_dead_tasks`] inside the caller's transaction on its app-role connection. The notices count as
+    /// taken only if that transaction commits. A rolled-back transaction leaves them for the next take. Two
+    /// concurrent takes get disjoint notices (`FOR UPDATE SKIP LOCKED`).
+    pub fn take_dead_tasks_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        agent_type: &str,
+        limit: u32,
+    ) -> Result<Vec<DeadTask>, QueueError> {
+        take_dead_with(agent_type, limit, |sql, params| tx.query(sql, params))
     }
 
     /// Dead tasks per agent type and job type, for the `task_queue_dead_total` alert (TQ-C-003).
