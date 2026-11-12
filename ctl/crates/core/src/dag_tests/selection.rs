@@ -2,9 +2,9 @@
 
     /// Declare a feature's files. `make_feature` leaves
     /// `expected_touchpoints` empty on purpose — that is what `add-feature`
-    /// writes — and `select_batch` refuses a blind candidate a speculative
-    /// slot, so any fixture that wants its parallel work offered has to say
-    /// what it edits.
+    /// writes — and `select_batch` reports an empty declaration as
+    /// `touchpoints_declared: false`, so a fixture that wants a clean report
+    /// has to say what it edits.
     fn touching(mut f: Feature, paths: &[&str]) -> Feature {
         f.expected_touchpoints = paths.iter().map(|p| p.to_string()).collect();
         f
@@ -22,8 +22,6 @@
             test_plan: vec!["test 1".to_string()],
             agent_handoff: "do stuff".to_string(),
             dependencies: Vec::new(),
-            parallel_safe: false,
-            parallel_group: None,
             kind: crate::model::FeatureKind::Feature,
             risk: 5,
             expected_touchpoints: Vec::new(),
@@ -85,9 +83,6 @@
             children: Vec::new(),
             depends_on: Vec::new(),
             completion: CompletionRule::AllChildrenDone,
-            parallelizable: true,
-            serialization_reason: None,
-            parallel_groups: Vec::new(),
             scout_feature_id: None,
             paths: Vec::new(),
         }
@@ -342,8 +337,7 @@
         features.insert("gate".to_string(), make_feature("gate"));
         features.insert("blocker".to_string(), make_feature("blocker"));
         for id in ["bumped", "dep-open", "spun", "held"] {
-            let mut f = touching(make_feature(id), &[&format!("src/{}.rs", id)]);
-            f.parallel_safe = true;
+            let f = touching(make_feature(id), &[&format!("src/{}.rs", id)]);
             features.insert(id.to_string(), f);
         }
         features.get_mut("bumped").unwrap().bumped_now = true;
@@ -359,9 +353,7 @@
             g.children = vec![GroupChild::Feature("gate".to_string())];
             g
         });
-        // A group each, so that in phase two the three that are not primary
-        // are still speculative candidates rather than being skipped as
-        // "same group as the primary". Only g1 waits on g0: g2, g3 and g4 are
+        // A group each, so that only g1 can wait on g0: g2, g3 and g4 are
         // clear from the start, so their features' sole disqualification is
         // the one the fixture gave them.
         for (gid, fid, blocked) in [
@@ -1159,12 +1151,9 @@
     fn select_batch_returns_primary_and_speculative() {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
-        let mut a = touching(make_feature("a"), &["src/a.rs"]);
-        a.parallel_safe = false;
-        let mut b = touching(make_feature("b"), &["src/b.rs"]);
-        b.parallel_safe = true;
-        let mut c = touching(make_feature("c"), &["src/c.rs"]);
-        c.parallel_safe = true;
+        let a = touching(make_feature("a"), &["src/a.rs"]);
+        let b = touching(make_feature("b"), &["src/b.rs"]);
+        let c = touching(make_feature("c"), &["src/c.rs"]);
         features.insert("a".to_string(), a);
         features.insert("b".to_string(), b);
         features.insert("c".to_string(), c);
@@ -1182,79 +1171,188 @@
         assert_eq!(batch[0], "a");
     }
 
-    /// One feature per group, in the argument's order: `sorted_leaf_group_ids`
-    /// sorts by group id and these are `g0`, `g1`, … so plan order is the
-    /// order written here. The first entry is the primary and is not
-    /// `parallel_safe`; every later one is, so the only rule left that can
-    /// keep a candidate out is the touchpoint comparison under test.
-    fn wave(specs: &[(&str, &[&str])]) -> (HashMap<String, Feature>, HashMap<String, Group>) {
+    /// Every feature in one group, `g`, listed in the argument's order, with
+    /// no dependency edges between them. The owner decisions of 12 November
+    /// 2026 (`ctl/docs/decisions.md`) make this the case that matters: the
+    /// group says nothing about order, so nothing here may serialise.
+    fn one_group(specs: &[(&str, &[&str])]) -> (HashMap<String, Feature>, HashMap<String, Group>) {
         let mut features = HashMap::new();
-        let mut groups = HashMap::new();
-        for (i, (id, paths)) in specs.iter().enumerate() {
-            let mut f = touching(make_feature(id), paths);
-            f.parallel_safe = i > 0;
-            features.insert((*id).to_string(), f);
-            let gid = format!("g{}", i);
-            let mut g = make_group(&gid);
-            g.children = vec![GroupChild::Feature((*id).to_string())];
-            groups.insert(gid, g);
+        let mut g = make_group("g");
+        for (id, paths) in specs {
+            features.insert((*id).to_string(), touching(make_feature(id), paths));
+            g.children.push(GroupChild::Feature((*id).to_string()));
         }
+        let mut groups = HashMap::new();
+        groups.insert("g".to_string(), g);
         (features, groups)
     }
 
-    /// The reproduction, from the plan on 2026-08-24: two ready features that
-    /// both edit `src/lib.rs` were offered as one wave, and only a
-    /// hand-written dependency edge kept them apart.
-    ///
-    /// Two phases. Phase one requires the collision refused *and named*;
-    /// phase two moves the same candidate to a file of its own and requires
-    /// it back in the wave — so a pass cannot mean the candidate was never
-    /// schedulable in the first place.
+    /// The reproduction from a Melt product, 12 November 2026: ready work in
+    /// one group came back one feature wide. Three ready features with
+    /// disjoint touchpoints, one group, no edges: `select_batch` with
+    /// `max_speculative` 2 returns all three. Defeat target: restore the
+    /// same-group `continue` in `select_batch_with_skips` and this fails.
     #[test]
-    fn select_batch_refuses_a_candidate_that_shares_a_file_with_the_primary() {
-        let (mut features, groups) = wave(&[
-            ("primary", &["src/lib.rs"]),
-            ("collider", &["src/lib.rs"]),
-            ("clear", &["docs/x.md"]),
+    fn one_group_with_disjoint_touchpoints_and_no_edges_fills_the_wave() {
+        let (features, groups) = one_group(&[
+            ("a", &["src/a.rs"]),
+            ("b", &["src/b.rs"]),
+            ("c", &["src/c.rs"]),
         ]);
-
-        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
         assert_eq!(
-            batch.picks,
-            vec!["primary".to_string(), "clear".to_string()],
-            "the shared file costs collider its slot, and only its slot"
+            batch,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "sharing a group orders nothing; only depends_on does"
         );
-        assert_eq!(
-            batch.skipped,
-            vec![SpeculativeSkip {
-                feature_id: "collider".to_string(),
-                reason: SkipReason::Overlap {
-                    with: "primary".to_string(),
-                    paths: vec!["src/lib.rs".to_string()],
-                },
-            }],
-            "and the refusal names the path rather than happening silently"
-        );
-        assert_eq!(
-            batch.skipped[0].to_string(),
-            "collider: touchpoints overlap primary at src/lib.rs"
-        );
-
-        // Phase two: one declaration changed, nothing else.
-        features.get_mut("collider").unwrap().expected_touchpoints = vec!["src/other.rs".into()];
-        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
-        assert_eq!(
-            batch.picks,
-            vec![
-                "primary".to_string(),
-                "collider".to_string(),
-                "clear".to_string()
-            ],
-            "with the overlap gone the same candidate fills the same slot"
-        );
-        assert!(batch.skipped.is_empty(), "and nothing is refused");
     }
 
+    /// Two ready features in one group that both declare `src/lib.rs`, no
+    /// edges: both are picked, and the result reports the overlap on each
+    /// side, naming the path. forgectl reports; the integrator decides.
+    /// Defeat target: restore the overlap refusal in
+    /// `select_batch_with_skips` and this fails.
+    #[test]
+    fn an_overlapping_pair_is_picked_together_and_the_overlap_is_reported() {
+        let (features, groups) = one_group(&[("a", &["src/lib.rs"]), ("b", &["src/lib.rs"])]);
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 1);
+        assert_eq!(batch.picks, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            batch.reports,
+            vec![
+                PickReport {
+                    feature_id: "a".to_string(),
+                    touchpoints_declared: true,
+                    overlaps: vec![Overlap {
+                        with: "b".to_string(),
+                        paths: vec!["src/lib.rs".to_string()],
+                        claimed: false,
+                    }],
+                },
+                PickReport {
+                    feature_id: "b".to_string(),
+                    touchpoints_declared: true,
+                    overlaps: vec![Overlap {
+                        with: "a".to_string(),
+                        paths: vec!["src/lib.rs".to_string()],
+                        claimed: false,
+                    }],
+                },
+            ]
+        );
+        assert_eq!(batch.reports[1].lines(), vec!["OVERLAP b a: src/lib.rs".to_string()]);
+    }
+
+    /// A ready feature with no touchpoints beside a declared one is picked,
+    /// and reported as undeclared rather than refused.
+    #[test]
+    fn an_undeclared_feature_is_picked_and_reported_as_undeclared() {
+        let (features, groups) = one_group(&[("a-declared", &["src/a.rs"]), ("b-blind", &[])]);
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(batch.picks, vec!["a-declared".to_string(), "b-blind".to_string()]);
+        assert!(batch.reports[0].touchpoints_declared);
+        assert!(batch.reports[0].overlaps.is_empty());
+        assert!(!batch.reports[1].touchpoints_declared);
+        assert_eq!(batch.reports[1].lines(), vec!["UNDECLARED b-blind".to_string()]);
+    }
+
+    /// A feature whose touchpoints meet a feature another caller has claimed
+    /// is still eligible, as the primary even, and the report names the
+    /// claimed feature with `claimed: true` and the shared paths. It used to
+    /// be dropped from every position.
+    #[test]
+    fn a_feature_overlapping_a_live_claim_can_be_the_primary_and_the_claim_is_reported() {
+        let (mut features, groups) = one_group(&[
+            ("held", &["src/lib.rs"]),
+            ("next", &["src/lib.rs", "src/next.rs"]),
+        ]);
+        let held = features.get_mut("held").unwrap();
+        held.claimed_by = Some("someone-else".to_string());
+        held.claimed_at = Some(1_000);
+        let batch = select_batch_with_skips(&features, &groups, &[], Some("me"), 1_000, 0);
+        assert_eq!(batch.picks, vec!["next".to_string()], "the claim itself is not offered");
+        assert_eq!(
+            batch.reports[0].overlaps,
+            vec![Overlap {
+                with: "held".to_string(),
+                paths: vec!["src/lib.rs".to_string()],
+                claimed: true,
+            }]
+        );
+        assert_eq!(
+            batch.reports[0].lines(),
+            vec!["OVERLAP next held: src/lib.rs (claimed, in flight)".to_string()]
+        );
+    }
+
+    /// `depends_on` is the one thing that serialises: with `b` waiting on `a`
+    /// the two are never picked together, and `b` is not eligible while `a`
+    /// is open. Once `a` is done, `b` is offered.
+    #[test]
+    fn a_dependency_edge_is_the_only_thing_that_keeps_a_pair_apart() {
+        let (mut features, groups) = one_group(&[
+            ("a", &["src/a.rs"]),
+            ("b", &["src/b.rs"]),
+            ("c", &["src/c.rs"]),
+        ]);
+        features.get_mut("b").unwrap().dependencies = vec!["a".to_string()];
+        for max in 0..4 {
+            let batch = select_batch(&features, &groups, &[], None, 0, max);
+            assert!(
+                !(batch.contains(&"a".to_string()) && batch.contains(&"b".to_string())),
+                "a and b are never picked together (max_speculative {max}): {batch:?}"
+            );
+            assert!(!batch.contains(&"b".to_string()), "b waits on a");
+        }
+        assert!(!ready_ordered(&features, &groups, &[], None, 0).contains(&"b".to_string()));
+        features.get_mut("a").unwrap().status = FeatureStatus::Merged;
+        assert_eq!(
+            select_batch(&features, &groups, &[], None, 0, 2),
+            vec!["b".to_string(), "c".to_string()]
+        );
+    }
+
+    /// The reproduce case at full size, through `next`: one group, 21 ready
+    /// features with pairwise disjoint touchpoints and no edges, `next -n 3`
+    /// gives 3 picks. The same fixture with all 21 declaring one shared path
+    /// also gives 3 picks, each reporting its overlaps with the other two.
+    #[test]
+    fn twenty_one_ready_in_one_group_give_a_wave_of_three_with_or_without_overlap() {
+        let ids: Vec<String> = (0..21).map(|i| format!("f{:02}", i)).collect();
+        let disjoint: Vec<(String, String)> =
+            ids.iter().map(|id| (id.clone(), format!("src/{id}.rs"))).collect();
+        let build = |path_of: &dyn Fn(&str) -> String| {
+            let mut features = HashMap::new();
+            let mut g = make_group("g");
+            for id in &ids {
+                features.insert(id.clone(), touching(make_feature(id), &[&path_of(id)]));
+                g.children.push(GroupChild::Feature(id.clone()));
+            }
+            let mut groups = HashMap::new();
+            groups.insert("g".to_string(), g);
+            (features, groups)
+        };
+        let path_for = |id: &str| -> String {
+            disjoint.iter().find(|(i, _)| i == id).map(|(_, p)| p.clone()).unwrap()
+        };
+        let none = |_: &str| false;
+
+        let (features, groups) = build(&path_for);
+        let sel = crate::view::next_n(&features, &groups, &[], None, 0, 3, &none);
+        assert_eq!(sel.picks.len(), 3, "{:?}", sel.picks);
+        assert!(sel.reports.iter().all(|r| r.overlaps.is_empty() && r.touchpoints_declared));
+
+        let (features, groups) = build(&|_: &str| "src/shared.rs".to_string());
+        let sel = crate::view::next_n(&features, &groups, &[], None, 0, 3, &none);
+        assert_eq!(sel.picks.len(), 3, "{:?}", sel.picks);
+        for report in &sel.reports {
+            assert_eq!(report.overlaps.len(), 2, "{report:?}");
+            assert!(report
+                .overlaps
+                .iter()
+                .all(|o| o.paths == vec!["src/shared.rs".to_string()] && !o.claimed));
+        }
+    }
 
     // --- priority_rank ---
 
@@ -1588,7 +1686,6 @@
         let mut features = HashMap::new();
         features.insert("a".to_string(), touching(make_feature("a"), &["src/a.rs"]));
         let mut z = touching(make_feature("z"), &["src/z.rs"]);
-        z.parallel_safe = true;
         z.barriers = vec!["m".to_string()];
         features.insert("z".to_string(), z);
         let groups: HashMap<String, Group> = HashMap::new();

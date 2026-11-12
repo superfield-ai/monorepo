@@ -1,6 +1,11 @@
 //! `lease-batch`: one atomic operation that reconciles a caller's existing
-//! claims, renews the leases it still owns, selects a touchpoint-safe wave of
-//! new work, and claims everything the wave returns.
+//! claims, renews the leases it still owns, selects a wave of new work, and
+//! claims everything the wave returns, as picked. The wave is the selector's:
+//! eligible features in plan order, with each pick's touchpoint overlaps and
+//! empty declaration reported on its assignment and never refused. forgectl
+//! stores and reports; an integrator that holds a pick back on that report
+//! releases its claim (owner decisions of 12 November 2026,
+//! `ctl/docs/decisions.md`).
 //!
 //! This is the operation `forgectl lease-batch` wraps and that `workctl`
 //! links to directly (see `workctl/tests/lease_batch_direct.rs`) — the
@@ -38,7 +43,7 @@
 
 use std::collections::HashSet;
 
-use crate::dag::{self, ClaimState, ExplainReason};
+use crate::dag::{self, ClaimState, ExplainReason, Overlap};
 use crate::model::FeatureStatus;
 use crate::Database;
 
@@ -59,6 +64,11 @@ pub struct LeaseAssignment {
     pub risk: u8,
     /// Unix seconds the new lease runs out: `now + ClaimState::lease_secs()`.
     pub lease_expires_at: u64,
+    /// False when the feature declares no touchpoints. Reported, not refused.
+    pub touchpoints_declared: bool,
+    /// Every other pick in this wave, and every feature claimed by another
+    /// caller, whose declaration meets this one's. Reported, not refused.
+    pub overlaps: Vec<Overlap>,
 }
 
 /// A feature the caller already held that reconciled to zero merge blockers.
@@ -83,8 +93,8 @@ pub struct LeaseBlocker {
     pub reason: String,
     /// Set only when the reason is a live claim someone else holds — the one
     /// case where waiting is a plan rather than a hope. Every other reason
-    /// (spinning, not parallel-safe, same group, a touchpoint conflict, the
-    /// wave already full) is structural: nothing about the clock changes it.
+    /// (spinning, a barrier, the wave already full) is structural: nothing
+    /// about the clock changes it.
     pub retry_after_secs: Option<u64>,
 }
 
@@ -183,7 +193,7 @@ impl Database {
             }
         }
 
-        // --- 3 & 4. Select a touchpoint-safe wave of new work and claim
+        // --- 3 & 4. Select a wave of new work and claim
         // every id it returns, in the same loop that records the pick — see
         // the module doc comment on why that ordering is what keeps the spin
         // guard from ever seeing a pick this run did not actually claim.
@@ -196,7 +206,12 @@ impl Database {
         let mut assignments = Vec::new();
         if capacity > 0 {
             let selection = self.select_batch_with_skips(Some(caller), now, max_speculative);
-            for (i, id) in selection.picks.iter().enumerate() {
+            for (i, (id, report)) in selection
+                .picks
+                .iter()
+                .zip(selection.reports.iter())
+                .enumerate()
+            {
                 let Some(f) = self.features.get_mut(id) else {
                     continue;
                 };
@@ -217,6 +232,8 @@ impl Database {
                     problem: f.problem.clone(),
                     risk: f.risk,
                     lease_expires_at: now + ClaimState::lease_secs(),
+                    touchpoints_declared: report.touchpoints_declared,
+                    overlaps: report.overlaps.clone(),
                 });
                 // The spin guard's whole input. This sits inside the claim
                 // loop, not after it, on purpose: nothing is ever recorded
@@ -227,8 +244,7 @@ impl Database {
 
         // --- 5. Everything else ready and why it is not in the wave — the
         // full breakdown `select_batch_explain` already knows how to build,
-        // not only the touchpoint-tested slice `select_batch_with_skips`
-        // reports, so a run that claimed nothing can still say why.
+        // so a run that claimed nothing can still say why.
         let explanation = self.select_batch_explain(Some(caller), now, max_speculative);
         let claimed_ids: HashSet<&str> =
             assignments.iter().map(|a| a.feature_id.as_str()).collect();

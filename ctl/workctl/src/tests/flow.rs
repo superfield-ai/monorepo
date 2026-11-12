@@ -1328,8 +1328,6 @@ steps:
             test_plan: vec!["integration test".into()],
             agent_handoff: "start with the session store".to_string(),
             dependencies: vec!["scout".into()],
-            parallel_safe: false,
-            parallel_group: None,
             kind: forge_core::FeatureKind::Feature,
             risk: 7,
             expected_touchpoints: vec!["src/auth.rs".into()],

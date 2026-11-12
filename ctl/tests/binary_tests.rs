@@ -11,8 +11,6 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
-#[path = "add_feature_parallel_safe.rs"]
-mod add_feature_parallel_safe;
 #[path = "adopt_merged_command.rs"]
 mod adopt_merged_command;
 #[path = "auto_loop.rs"]
@@ -121,6 +119,8 @@ mod relative_store_path;
 mod release_hygiene_gate;
 #[path = "release_set.rs"]
 mod release_set;
+#[path = "removed_parallel_flags.rs"]
+mod removed_parallel_flags;
 #[path = "revoke_everywhere_wiring.rs"]
 mod revoke_everywhere_wiring;
 #[path = "sandbox_gate_release.rs"]

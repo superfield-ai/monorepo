@@ -44,7 +44,9 @@
 //!
 //! [`Passkeys::list`] shows the signed-in subject its own passkeys: credential id, created time, and last use.
 //! [`Passkeys::remove`] removes one of them. Both refuse a restricted session. Every registration and every removal
-//! writes an audit row, refusals included. A removal that cannot be audited is rolled back.
+//! writes an audit row, refusals included. A removal that cannot be audited is rolled back. An administrator removes
+//! another subject's passkeys, one or all, with [`crate::password::Passwords::remove_passkeys_of`], under the
+//! administrator rule and the administrator's own step-up, audited as `passkey.admin_remove`.
 //!
 //! Passkey sign-in is [`crate::password::Passwords::passkey_sign_in`], never [`Passkeys::finish_assertion`] followed
 //! by [`crate::session::Sessions::issue`]. It finishes the assertion here, then issues the session through
@@ -765,6 +767,12 @@ impl Passkeys {
     /// Audit a refusal of `claims.sub` acting on `resource`, best effort, and hand the error back. Nothing was
     /// granted, so a lost audit row refuses nothing more.
     fn deny(&self, action: &str, claims: &Claims, resource: &str, e: PasskeyError) -> PasskeyError {
+        self.deny_note(action, claims, resource, describe(&e));
+        e
+    }
+
+    /// Audit a refusal of `claims.sub` acting on `resource` with the note `why`, best effort.
+    pub(crate) fn deny_note(&self, action: &str, claims: &Claims, resource: &str, why: String) {
         let _ = self.audit.record(&AuditEntry {
             action: action.into(),
             actor_id: claims.sub.clone(),
@@ -772,10 +780,9 @@ impl Passkeys {
             resource_type: "passkey".into(),
             resource_id: resource.into(),
             result: AuditResult::Denied,
-            justification: Some(describe(&e)),
+            justification: Some(why),
             on_behalf_of: None,
         });
-        e
     }
 
     /// Whether `subject` has a password credential. An app that never applied the password DDL has none.
@@ -806,7 +813,7 @@ impl Passkeys {
     /// Check the step-up a sensitive change presents. A subject with no password needs none, and `None` is
     /// returned. Otherwise the step-up must exist, belong to `claims`' subject and session, and be fresh. Its time
     /// is returned.
-    fn check_step_up(
+    pub(crate) fn check_step_up(
         &self,
         claims: &Claims,
         step_up: Option<&StepUp>,
@@ -1173,6 +1180,70 @@ impl Passkeys {
         })
     }
 
+    /// The administrator half of [`crate::password::Passwords::remove_passkeys_of`], which has already checked that
+    /// `admin` is an administrator with a fresh step-up. Removes `credential_id` of `subject`, or every passkey of
+    /// `subject` when it is `None`, and returns the removed credential ids. A credential id of another subject is
+    /// refused ([`Refusal::CredentialOfAnotherUser`]) and left in place. The removal and its `passkey.admin_remove`
+    /// audit row, with the administrator as actor and the subject and credential ids as resource, commit together.
+    pub(crate) fn remove_of_subject(
+        &self,
+        admin: &Claims,
+        subject: &str,
+        credential_id: Option<&str>,
+    ) -> Result<Vec<String>, PasskeyError> {
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            let removed: Vec<String> = match credential_id {
+                Some(id) => {
+                    let r = tx.query(
+                        "delete from passkey_credentials where credential_id = $1 and subject = $2",
+                        &[Some(id), Some(subject)],
+                    )?;
+                    if r.affected() != Some(1) {
+                        let held = tx.query(
+                            "select exists (select 1 from passkey_credentials where credential_id = $1)::text",
+                            &[Some(id)],
+                        )?;
+                        return Err(refused(
+                            if held.rows.first().and_then(|r| r[0].as_deref()) == Some("true") {
+                                Refusal::CredentialOfAnotherUser
+                            } else {
+                                Refusal::UnknownCredential
+                            },
+                        ));
+                    }
+                    vec![id.to_string()]
+                }
+                None => tx
+                    .query(
+                        "delete from passkey_credentials where subject = $1 returning credential_id",
+                        &[Some(subject)],
+                    )?
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.first().and_then(|v| v.clone()))
+                    .collect(),
+            };
+            self.audit
+                .record(&AuditEntry {
+                    action: "passkey.admin_remove".into(),
+                    actor_id: admin.sub.clone(),
+                    actor_kind: ActorKind::User,
+                    resource_type: "passkey".into(),
+                    resource_id: admin_resource(subject, &removed.join(",")),
+                    result: AuditResult::Allowed,
+                    justification: Some(format!(
+                        "administrator {} removed {} passkey(s) of subject {subject}",
+                        admin.sub,
+                        removed.len()
+                    )),
+                    on_behalf_of: None,
+                })
+                .map_err(PasskeyError::AuditUnavailable)?;
+            Ok(removed)
+        })
+    }
+
     // ---- first-enrollment grants ----
 
     /// Issue a first-enrollment grant for `req.subject`. Call it only from an operator path that has already
@@ -1405,6 +1476,11 @@ impl Passkeys {
 }
 
 /// One line for the audit justification and the log. Never sent to a client.
+/// The audit resource of an administrator's removal: the subject, then the credential ids (`*` for all of them).
+pub(crate) fn admin_resource(subject: &str, credentials: &str) -> String {
+    format!("{subject}/{credentials}")
+}
+
 fn describe(e: &PasskeyError) -> String {
     match e {
         PasskeyError::Refused(r) => format!("refused: {r:?}"),

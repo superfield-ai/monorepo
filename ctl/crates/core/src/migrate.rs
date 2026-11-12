@@ -91,15 +91,14 @@ pub struct GroupGate {
     pub gated_features: Vec<String>,
 }
 
-/// What keeps a feature out of a speculative slot beside other work, read
-/// off the same fields the selector reads.
+/// What forgectl reports about a feature running beside other work. Nothing
+/// here keeps it out of a wave: `depends_on` is the only ordering, and an
+/// integrator applies its own file policy to the report (owner decisions of
+/// 12 November 2026, `ctl/docs/decisions.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConcurrencyNote {
     pub feature: String,
-    pub parallel_safe: bool,
     pub declares_touchpoints: bool,
-    /// Same-group members the legacy selector refuses to run beside it.
-    pub same_group_peers: Vec<String>,
 }
 
 /// A feature listed directly by more than one group.
@@ -397,19 +396,9 @@ fn enumerate_legacy(db: &Database) -> LegacyEnumeration {
         if f.bumped_now {
             bumped.push(entry.id.clone());
         }
-        let mut peers: BTreeSet<String> = BTreeSet::new();
-        for gid in &entry.groups {
-            for peer in direct_feature_children(&groups[gid]) {
-                if peer != entry.id && !features.get(&peer).is_some_and(|x| x.status.is_done()) {
-                    peers.insert(peer);
-                }
-            }
-        }
         concurrency.push(ConcurrencyNote {
             feature: entry.id.clone(),
-            parallel_safe: f.parallel_safe,
             declares_touchpoints: !f.expected_touchpoints.is_empty(),
-            same_group_peers: peers.into_iter().collect(),
         });
         if entry.groups.len() > 1 {
             let blockers_by_parent = entry
@@ -915,7 +904,6 @@ mod tests {
         f.archived_at = None;
         f.status = FeatureStatus::Proposed;
         f.risk = risk;
-        f.parallel_safe = false;
         f
     }
 

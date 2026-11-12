@@ -893,7 +893,7 @@ pub fn select_next(
 /// [`features_claiming`] is what `check-clean` and `tree-status` attribute a
 /// dirty path with — `forgectl::features_claiming` is a one-line forward to
 /// it rather than a second implementation — and [`shared_touchpoints`] is
-/// what [`select_batch_with_skips`] refuses a speculative slot with. Grep
+/// what [`select_batch_with_skips`] reports a wave's overlaps with. Grep
 /// `touchpoint_covers` to check that list; outside the tests below there are
 /// no other call sites.
 ///
@@ -937,7 +937,8 @@ pub fn features_claiming(features: &HashMap<String, Feature>, path: &str) -> Vec
 /// and the result is sorted and deduplicated so the message is stable.
 ///
 /// An empty result is not a promise of disjointness when either list is
-/// empty; that case is the caller's to refuse, and `select_batch` does.
+/// empty; that case is reported on its own, as `touchpoints_declared: false`
+/// in [`PickReport`].
 pub fn shared_touchpoints(a: &Feature, b: &Feature) -> Vec<String> {
     let mut shared: Vec<String> = Vec::new();
     for ta in &a.expected_touchpoints {
@@ -954,25 +955,28 @@ pub fn shared_touchpoints(a: &Feature, b: &Feature) -> Vec<String> {
     shared
 }
 
-/// Whether `id` would edit files a feature in flight already holds.
+/// Every feature in flight whose declared touchpoints meet `id`'s.
 ///
 /// "In flight" is a live claim by anyone other than `caller` on a feature that
-/// is not done: exactly [`is_claim_blocking`]. The first such claimant, by id,
-/// whose declared touchpoints meet `id`'s is named, with the shared paths. A
-/// feature or claimant with no declared touchpoints is never reported: an
-/// empty list is the absence of evidence, and blind work is already refused
-/// beside other work by the speculative tests. `select_batch_with_skips`
-/// drops these candidates and `show` marks them from this one function, so
-/// the two cannot name different conflicts.
-pub fn claimed_conflict(
+/// is not done: exactly [`is_claim_blocking`]. Each such claimant whose
+/// declaration meets `id`'s is named, by id, with the shared paths. A feature
+/// or claimant with no declared touchpoints is never named: an empty list is
+/// the absence of evidence, reported on its own as `touchpoints_declared:
+/// false`. This is a report, never a refusal: forgectl stores and reports,
+/// and integrators enforce (owner decisions of 12 November 2026,
+/// `ctl/docs/decisions.md`). [`wave_report`] and `show` both read it, so the
+/// two cannot name different overlaps.
+pub fn claimed_overlaps(
     features: &HashMap<String, Feature>,
     caller: Option<&str>,
     now: u64,
     id: &str,
-) -> Option<SkipReason> {
-    let candidate = features.get(id)?;
+) -> Vec<Overlap> {
+    let Some(candidate) = features.get(id) else {
+        return Vec::new();
+    };
     if candidate.expected_touchpoints.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut claimants: Vec<&String> = features
         .iter()
@@ -985,110 +989,167 @@ pub fn claimed_conflict(
         .map(|(oid, _)| oid)
         .collect();
     claimants.sort();
-    claimants.into_iter().find_map(|oid| {
-        let paths = shared_touchpoints(candidate, &features[oid]);
-        (!paths.is_empty()).then(|| SkipReason::ClaimedOverlap {
-            with: oid.clone(),
-            paths,
+    claimants
+        .into_iter()
+        .filter_map(|oid| {
+            let paths = shared_touchpoints(candidate, &features[oid]);
+            (!paths.is_empty()).then(|| Overlap {
+                with: oid.clone(),
+                paths,
+                claimed: true,
+            })
         })
-    })
+        .collect()
 }
 
-/// Why a candidate that was otherwise eligible did not get a speculative slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SkipReason {
-    /// The candidate declares no touchpoints, so nothing shows it disjoint
-    /// from the wave. Blind is unschedulable beside other work, not safe.
-    Blind,
-    /// A pick already in the wave declares no touchpoints, so no overlap with
-    /// it can be ruled out either.
-    BlindNeighbour { with: String },
-    /// Both sides declared, and the declarations meet at these paths.
-    Overlap { with: String, paths: Vec<String> },
-    /// A feature another caller holds a live claim on declares these paths
-    /// too. That work is in flight, so the files are occupied: the candidate
-    /// is not offered at any position, primary included.
-    ClaimedOverlap { with: String, paths: Vec<String> },
+/// The first of [`claimed_overlaps`], by claimant id: what `show`'s conflict
+/// column names. A report, not a filter.
+pub fn claimed_conflict(
+    features: &HashMap<String, Feature>,
+    caller: Option<&str>,
+    now: u64,
+    id: &str,
+) -> Option<Overlap> {
+    claimed_overlaps(features, caller, now, id)
+        .into_iter()
+        .next()
 }
 
-/// One rejected speculative candidate and the reason, so a wave that comes
-/// back narrow can say what it left out instead of just being short.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpeculativeSkip {
-    pub feature_id: String,
-    pub reason: SkipReason,
+/// One place a pick's declared touchpoints meet another feature's: another
+/// pick in the same wave, or (`claimed`) a feature another caller holds a
+/// live claim on. Reported, never refused by forgectl.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Overlap {
+    pub with: String,
+    pub paths: Vec<String>,
+    pub claimed: bool,
 }
 
-impl SkipReason {
-    /// The reason on its own, without the candidate's id in front of it.
+impl Overlap {
+    /// The finding on its own, without the pick's id in front of it.
     pub fn explain(&self) -> String {
-        match self {
-            SkipReason::Blind => {
-                "no expected_touchpoints, so nothing shows it disjoint from the wave".to_string()
-            }
-            SkipReason::BlindNeighbour { with } => format!(
-                "{} has no expected_touchpoints, so no overlap with it can be ruled out",
-                with
-            ),
-            SkipReason::Overlap { with, paths } => {
-                format!("touchpoints overlap {} at {}", with, paths.join(", "))
-            }
-            SkipReason::ClaimedOverlap { with, paths } => format!(
+        if self.claimed {
+            format!(
                 "touchpoints overlap {} (claimed, in flight) at {}",
-                with,
-                paths.join(", ")
-            ),
+                self.with,
+                self.paths.join(", ")
+            )
+        } else {
+            format!(
+                "touchpoints overlap {} at {}",
+                self.with,
+                self.paths.join(", ")
+            )
         }
     }
 }
 
-impl std::fmt::Display for SpeculativeSkip {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.feature_id, self.reason.explain())
+/// What forgectl reports about one pick's files. An integrator reads it and
+/// applies its own policy; forgectl picked the feature either way.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PickReport {
+    pub feature_id: String,
+    /// False when the pick declares no touchpoints, so nothing shows it
+    /// disjoint from anything.
+    pub touchpoints_declared: bool,
+    /// Every other pick, and every feature claimed by another caller, whose
+    /// declaration meets this one's, by [`shared_touchpoints`].
+    pub overlaps: Vec<Overlap>,
+}
+
+impl PickReport {
+    /// One text line per finding: `UNDECLARED <id>` for an empty declaration
+    /// and `OVERLAP <id> <with>: <paths>` for each overlap. Empty when there
+    /// is nothing to report.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.touchpoints_declared {
+            lines.push(format!("UNDECLARED {}", self.feature_id));
+        }
+        for o in &self.overlaps {
+            let mut line = format!(
+                "OVERLAP {} {}: {}",
+                self.feature_id,
+                o.with,
+                o.paths.join(", ")
+            );
+            if o.claimed {
+                line.push_str(" (claimed, in flight)");
+            }
+            lines.push(line);
+        }
+        lines
     }
 }
 
-/// What [`select_batch_with_skips`] answers: the wave, and the eligible
-/// candidates touchpoints kept out of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedBatch {
-    /// Primary first, then the speculative picks that survived.
-    pub picks: Vec<String>,
-    /// Candidates that passed every other test and lost the slot on
-    /// touchpoints. Not a record of every rejection: a candidate that is not
-    /// `parallel_safe`, or sits in the primary's group, never reaches the
-    /// touchpoint test and is not listed here.
-    pub skipped: Vec<SpeculativeSkip>,
+/// The touchpoint report for a wave: one [`PickReport`] per pick, in pick
+/// order. Each pick is compared with every other pick in both directions and
+/// with every feature another caller has claimed ([`claimed_overlaps`]).
+pub fn wave_report(
+    features: &HashMap<String, Feature>,
+    caller: Option<&str>,
+    now: u64,
+    picks: &[String],
+) -> Vec<PickReport> {
+    picks
+        .iter()
+        .map(|id| {
+            let declared = features
+                .get(id)
+                .is_some_and(|f| !f.expected_touchpoints.is_empty());
+            let mut overlaps: Vec<Overlap> = Vec::new();
+            if let Some(f) = features.get(id) {
+                for other_id in picks {
+                    if other_id == id {
+                        continue;
+                    }
+                    let Some(other) = features.get(other_id) else {
+                        continue;
+                    };
+                    let paths = shared_touchpoints(f, other);
+                    if !paths.is_empty() {
+                        overlaps.push(Overlap {
+                            with: other_id.clone(),
+                            paths,
+                            claimed: false,
+                        });
+                    }
+                }
+            }
+            overlaps.extend(claimed_overlaps(features, caller, now, id));
+            PickReport {
+                feature_id: id.clone(),
+                touchpoints_declared: declared,
+                overlaps,
+            }
+        })
+        .collect()
 }
 
-/// The primary pick plus whatever speculative work can run alongside it.
+/// What [`select_batch_with_skips`] answers: the wave, and what forgectl
+/// reports about each pick's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedBatch {
+    /// The bumped prefix or the head of the plan first, then every other
+    /// eligible feature in plan order, up to `max_speculative + 1`.
+    pub picks: Vec<String>,
+    /// One per pick, in the same order: [`wave_report`] over `picks`. A
+    /// report, not a refusal — forgectl stores and reports, integrators
+    /// enforce.
+    pub reports: Vec<PickReport>,
+}
+
+/// The primary pick plus every other eligible feature, up to the wave size.
 ///
 /// The primary pick is `ready_ordered`'s head — the same value `select_next`
-/// returns, because it is the same call. It used to be a second traversal:
-/// walk `sorted_leaf_group_ids`, take the first eligible entry of each
-/// group's `children` vector. That agreed with `select_next` only by
-/// coincidence, since `plan_score` ranks *within* a group by risk while
-/// `children` is in the order someone typed the `group-add-feature` commands.
-/// Give a group a risk-9 feature listed before a risk-1 one and `select-next`
-/// said one thing while `tick` (which goes through here) started the other —
-/// two live entry points disagreeing about the same plan.
-///
-/// Which of the two orderings is *right* is not settled here: risk-within-group
-/// is what `plan_score` has always meant by plan order, so it wins by being the
-/// definition already in use. Where plan priority should come from at all is
-/// `docs/technical/grouping-vs-scheduling.md`'s open question.
-///
-/// Taking the head of `ready_ordered` widens what may be primary, and that is
-/// intended rather than incidental. The old walk could only ever reach a
-/// `GroupChild::Feature` of a leaf group, so an ungrouped feature — or one in
-/// a group that also holds a sub-group, which `sorted_leaf_group_ids` skips —
-/// was work `tick` refused to start however ready it was, while `select-next`
-/// handed it out. `plan_score` already scores both (ungrouped work sorts last,
-/// at `UNGROUPED_ORDER`), so ranking them is not a new decision; only acting
-/// on the rank in this entry point is.
+/// returns, because it is the same call. Plan order is priority, and it is
+/// the only thing that decides which eligible features make the wave:
+/// `depends_on` (with group dependencies and barriers, its other forms) is
+/// the only ordering, and `selectable` has already applied it, so a pair
+/// joined by a dependency never reaches the wave together.
 ///
 /// The picks alone. [`select_batch_with_skips`] is the same call and also
-/// hands back the candidates touchpoints kept out.
+/// hands back the touchpoint report.
 pub fn select_batch(
     features: &HashMap<String, Feature>,
     gates: &impl Gates,
@@ -1100,46 +1161,27 @@ pub fn select_batch(
     select_batch_with_skips(features, gates, history, caller, now, max_speculative).picks
 }
 
-/// [`select_batch`], plus why each eligible candidate lost its slot.
+/// [`select_batch`], plus the touchpoint report for every pick.
 ///
-/// **Touchpoints gate the speculative slots and nothing else.** The head of the
-/// wave is whatever plan order says it is, declared or blind, because plan
-/// order owns that pick; touchpoints only decide what may run *beside* it.
-/// `bumped_now` work is the one case where that head is more than one feature,
-/// and it is not filtered here either — `result` is built from
-/// `ordered[..bumped_count]` before the loop below runs, so two `bump-now`
-/// features declaring the same path are both returned and neither appears in
-/// `skipped`. Nor is this a promise the wave cannot conflict: the check
-/// compares two *declarations*, so a file neither feature listed in
-/// `expected_touchpoints` is a collision neither this nor any other selector
-/// can see.
+/// **forgectl stores and reports; integrators enforce.** Owner decisions of
+/// 12 November 2026 (`ctl/docs/decisions.md`): every feature is presumed
+/// parallel safe, and anything that must not run beside another needs a
+/// dependency. So a wave is bounded only by `max_speculative`, the ready set
+/// and the bump prefix:
 ///
-/// A candidate has to clear three things, in this order, and only the last two
-/// are recorded as skips:
+/// 1. Every eligible `bumped_now` feature, whatever `max_speculative` says,
+///    or else the head of plan order.
+/// 2. Then the next eligible features in plan order until the wave holds
+///    `max_speculative + 1`.
 ///
-/// 1. `parallel_safe`, and a different group from the primary — unchanged, and
-///    silent, because a same-group candidate lost on plan order rather than on
-///    files.
-/// 2. It declares touchpoints at all. An empty list is not disjointness; it is
-///    the absence of the evidence disjointness would be read off. `add-feature`
-///    leaves that list empty when nobody passes `--touchpoints`, so treating it
-///    as conflict-free would hand out the widest parallelism for the least
-///    information. `audit-features` is only a partial backstop here: it reports
-///    `missing expected_touchpoints` through [`touchpoint_findings`], but that
-///    function returns early on `FeatureStatus::Proposed`, while [`selectable`]
-///    asks only `!status.is_done()` — so the bare `add-feature` record this
-///    step refuses is precisely the one the audit is silent about. Checked on
-///    the built binary against all three commands that could have named it:
-///    `audit-features` and `validate-feature` print `missing
-///    acceptance_criteria` and no touchpoint line, and `show-feature` omits
-///    its `Touchpoints:` line entirely when the list is empty. The
-///    [`SkipReason::Blind`] line is what names it instead.
-/// 3. Its declaration does not meet any already-accepted pick's, by
-///    [`shared_touchpoints`] — the same [`touchpoint_covers`] rule `check-clean`
-///    attributes a dirty path with, so directory-vs-file containment counts.
-///
-/// Every accepted pick is compared against, not just the primary, so a wave of
-/// three is pairwise disjoint rather than merely disjoint from its head.
+/// Nothing else is tested. A feature in the primary's group, a feature with
+/// no declared touchpoints, a feature whose touchpoints meet another pick's
+/// or a live claim's: each is picked when plan order reaches it, and the
+/// report names the overlap or the empty declaration. The comparison is the
+/// same [`touchpoint_covers`] rule `check-clean` attributes a dirty path
+/// with, through [`shared_touchpoints`]. Enforcing a file policy on that
+/// report is the integrator's call (workctl keeps its own; see
+/// `workctl/src/continuous.rs` `fits_beside_running`).
 pub fn select_batch_with_skips(
     features: &HashMap<String, Feature>,
     gates: &impl Gates,
@@ -1148,22 +1190,7 @@ pub fn select_batch_with_skips(
     now: u64,
     max_speculative: usize,
 ) -> SelectedBatch {
-    // Files held by work in flight are occupied for every position, primary
-    // included. Dropped here, before the head is read, and recorded as skips.
-    let mut skipped: Vec<SpeculativeSkip> = Vec::new();
-    let ordered: Vec<String> = ready_ordered(features, gates, history, caller, now)
-        .into_iter()
-        .filter(|id| match claimed_conflict(features, caller, now, id) {
-            Some(reason) => {
-                skipped.push(SpeculativeSkip {
-                    feature_id: id.clone(),
-                    reason,
-                });
-                false
-            }
-            None => true,
-        })
-        .collect();
+    let ordered: Vec<String> = ready_ordered(features, gates, history, caller, now);
 
     // Immediately: every feature marked for immediate execution and eligible.
     // Otherwise the head of the plan. `ready_ordered` puts exactly the bumped
@@ -1181,88 +1208,30 @@ pub fn select_batch_with_skips(
         ordered[..bumped_count].to_vec()
     };
 
-    let primary_group = result
-        .first()
-        .and_then(|fid| direct_parent(gates.groups(), fid))
-        .map(|g| g.id.clone());
-
-    // Speculative: parallel-safe work from a different group, in the same plan
-    // order. Eligibility is not re-tested — `ordered` is already filtered by
-    // `selectable`, which is the point: a speculative slot cannot offer a
-    // feature the primary slot would have refused.
+    // The rest of the wave, in the same plan order. Eligibility is not
+    // re-tested — `ordered` is already filtered by `selectable`, which is the
+    // point: a speculative slot cannot offer a feature the primary slot would
+    // have refused.
     for id in ordered {
         if result.len() > max_speculative {
             break;
         }
-        if result.contains(&id) {
-            continue;
-        }
-        let Some(candidate) = features.get(&id) else {
-            continue;
-        };
-        if !candidate.parallel_safe {
-            continue;
-        }
-        // Same group as the primary means it lost the primary slot on plan
-        // order; running it in parallel with the winner is exactly what the
-        // group's ordering said not to do. Ungrouped work has no such claim
-        // on it and is always a candidate.
-        if primary_group.is_some()
-            && direct_parent(gates.groups(), &id).map(|g| &g.id) == primary_group.as_ref()
-        {
-            continue;
-        }
-        // Files. See this function's doc comment for why an empty declaration
-        // is a refusal rather than a pass.
-        if candidate.expected_touchpoints.is_empty() {
-            skipped.push(SpeculativeSkip {
-                feature_id: id,
-                reason: SkipReason::Blind,
-            });
-            continue;
-        }
-        let mut refused: Option<SkipReason> = None;
-        for taken in &result {
-            let Some(other) = features.get(taken) else {
-                continue;
-            };
-            if other.expected_touchpoints.is_empty() {
-                refused = Some(SkipReason::BlindNeighbour {
-                    with: taken.clone(),
-                });
-                break;
-            }
-            let paths = shared_touchpoints(candidate, other);
-            if !paths.is_empty() {
-                refused = Some(SkipReason::Overlap {
-                    with: taken.clone(),
-                    paths,
-                });
-                break;
-            }
-        }
-        match refused {
-            Some(reason) => skipped.push(SpeculativeSkip {
-                feature_id: id,
-                reason,
-            }),
-            None => result.push(id),
+        if !result.contains(&id) {
+            result.push(id);
         }
     }
 
+    let reports = wave_report(features, caller, now, &result);
     SelectedBatch {
         picks: result,
-        skipped,
+        reports,
     }
 }
 
 /// Every way an otherwise-not-done candidate can end up outside the wave
-/// [`select_batch_with_skips`] returns — not just the touchpoint tests
-/// [`SpeculativeSkip`] records, which is silent on the far more common
-/// causes: `parallel_safe = false` (the default `add-feature` leaves every
-/// feature with) and sitting in the primary's own group. `select-batch
-/// --explain` is what prints this; the plain command keeps printing only
-/// [`SpeculativeSkip`], unchanged.
+/// [`select_batch_with_skips`] returns. Touchpoints are not one of them: they
+/// are reported on the picks ([`PickReport`]), never a reason to leave a
+/// feature out. `select-batch --explain` and `next` print this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplainReason {
     /// Another caller holds an active claim, so `selectable` dropped it
@@ -1271,17 +1240,8 @@ pub enum ExplainReason {
     /// Picked `SPIN_THRESHOLD` times running with no branch movement; see
     /// `is_spinning`. Also dropped before plan order runs.
     Spinning,
-    /// `parallel_safe` is false, so it may only ever be a primary pick.
-    NotParallelSafe,
-    /// Same group as the primary: plan order already ruled between them, and
-    /// running both is what that ruling said not to do.
-    SameGroup { primary: String },
-    /// Cleared `parallel_safe` and group; a touchpoint test refused it. Wraps
-    /// the exact [`SkipReason`] [`select_batch_with_skips`] recorded for it —
-    /// not a second computation of the same test.
-    Touchpoint(SkipReason),
-    /// Every other test passed, but `max_speculative` picks were already
-    /// filled by the time plan order reached this candidate.
+    /// Eligible, but `max_speculative` picks were already filled by the time
+    /// plan order reached this candidate.
     WaveFull,
     /// A milestone barrier the feature lists is not complete, so it is not
     /// dependency-ready at all. Named by barrier id; `show-barrier` says
@@ -1297,11 +1257,6 @@ impl ExplainReason {
             ExplainReason::Spinning => {
                 "selected repeatedly with no branch movement (spin guard)".to_string()
             }
-            ExplainReason::NotParallelSafe => "not parallel-safe".to_string(),
-            ExplainReason::SameGroup { primary } => {
-                format!("same group as the primary ({})", primary)
-            }
-            ExplainReason::Touchpoint(reason) => reason.explain(),
             ExplainReason::WaveFull => {
                 "max_speculative was already filled before plan order reached it".to_string()
             }
@@ -1325,12 +1280,15 @@ impl std::fmt::Display for ExplainedSkip {
     }
 }
 
-/// [`select_batch_with_skips`]'s wave, plus every ready candidate left out of
-/// it and the full reason — the answer to "why is my wave narrow".
+/// [`select_batch_with_skips`]'s wave and report, plus every ready candidate
+/// left out of it and the full reason — the answer to "why is my wave
+/// narrow".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchExplanation {
     /// Same value, same call, as [`SelectedBatch::picks`].
     pub picks: Vec<String>,
+    /// Same value, same call, as [`SelectedBatch::reports`].
+    pub reports: Vec<PickReport>,
     /// Every candidate `ready_features` counts as dependency-ready that did
     /// not end up in `picks`, each with the full reason. Sorted by id, so two
     /// runs over the same store print the same order.
@@ -1342,17 +1300,15 @@ pub struct BatchExplanation {
 }
 
 /// [`select_batch_with_skips`], plus the full reason for every ready
-/// candidate the wave left out — not only the touchpoint-tested ones
-/// [`SpeculativeSkip`] names.
+/// candidate the wave left out.
 ///
 /// The candidate pool is [`ready_features`], not [`ready_ordered`]: the
 /// latter has already dropped anything claimed by someone else or spinning,
 /// which is exactly the information an operator asking "why is my wave
 /// narrow" needs named rather than silently absent. Every reason below is
-/// read off the same predicates the selectors already use — `is_claim_blocking`,
-/// `is_spinning`, `candidate.parallel_safe`, `direct_parent` — or, for
-/// touchpoints, off [`select_batch_with_skips`]'s own `skipped` list. None of
-/// it is reimplemented.
+/// read off the same predicates the selectors already use —
+/// `is_claim_blocking`, `is_spinning`, the barrier gate — and none of it is
+/// reimplemented. Whatever is left was eligible and lost on wave size.
 pub fn select_batch_explain(
     features: &HashMap<String, Feature>,
     gates: &impl Gates,
@@ -1362,16 +1318,6 @@ pub fn select_batch_explain(
     max_speculative: usize,
 ) -> BatchExplanation {
     let selection = select_batch_with_skips(features, gates, history, caller, now, max_speculative);
-    let touchpoint: HashMap<&str, &SkipReason> = selection
-        .skipped
-        .iter()
-        .map(|s| (s.feature_id.as_str(), &s.reason))
-        .collect();
-    let primary_group = selection
-        .picks
-        .first()
-        .and_then(|fid| direct_parent(gates.groups(), fid))
-        .map(|g| g.id.clone());
 
     let mut candidates: Vec<String> = ready_features(features, gates)
         .into_iter()
@@ -1416,16 +1362,6 @@ pub fn select_batch_explain(
             }
         } else if is_spinning(history, &id) {
             ExplainReason::Spinning
-        } else if let Some(r) = touchpoint.get(id.as_str()) {
-            ExplainReason::Touchpoint((*r).clone())
-        } else if !f.parallel_safe {
-            ExplainReason::NotParallelSafe
-        } else if primary_group.is_some()
-            && direct_parent(gates.groups(), &id).map(|g| &g.id) == primary_group.as_ref()
-        {
-            ExplainReason::SameGroup {
-                primary: primary_group.clone().unwrap_or_default(),
-            }
         } else {
             ExplainReason::WaveFull
         };
@@ -1437,6 +1373,7 @@ pub fn select_batch_explain(
 
     BatchExplanation {
         picks: selection.picks,
+        reports: selection.reports,
         skipped,
         ordering: ordering_keys(features, gates, history, caller, now),
     }
@@ -1457,9 +1394,6 @@ pub fn dominant_skip_cause(skipped: &[ExplainedSkip]) -> Option<(String, usize)>
         let label = match &s.reason {
             ExplainReason::Claimed { .. } => "claimed by another caller",
             ExplainReason::Spinning => "spinning with no branch movement",
-            ExplainReason::NotParallelSafe => "not parallel-safe",
-            ExplainReason::SameGroup { .. } => "same group as the primary",
-            ExplainReason::Touchpoint(_) => "touchpoint conflicts",
             ExplainReason::WaveFull => "max_speculative already filled",
             ExplainReason::BarrierOpen { .. } => "waiting on a barrier",
         };
@@ -1613,11 +1547,6 @@ pub fn bump_to_soonest(
 /// reason this function exists — `audit_features` `continue`s on `is_done()`
 /// before it ever gets here, and a body that did not agree would make
 /// `audit-features` and `validate-feature` differ on merged records.
-///
-/// `parallel_safe` earns a second line instead of a longer first one. An
-/// empty list is missing data; an empty list flagged safe to run beside
-/// anything is an assertion of disjointness with nothing behind it, and the
-/// reader has to be told which of the two they are looking at.
 pub fn touchpoint_findings(f: &Feature) -> Vec<String> {
     let mut findings = Vec::new();
     if f.status == FeatureStatus::Proposed || f.status.is_done() {
@@ -1627,34 +1556,7 @@ pub fn touchpoint_findings(f: &Feature) -> Vec<String> {
         return findings;
     }
     findings.push("missing expected_touchpoints".to_string());
-    if f.parallel_safe {
-        findings.push("parallel_safe=true with empty expected_touchpoints".to_string());
-    }
     findings
-}
-
-/// The advisory `validate-feature` prints beside its findings when a specced
-/// feature declares touchpoints yet still carries `parallel_safe=false`.
-///
-/// `add-feature` stores false unless `--parallel-safe true` is passed, so most
-/// records hold the default nobody chose, and `forgectl next` then hands out
-/// one feature per call. Declared touchpoints are the evidence the scheduler
-/// needs to run the feature beside others, so that is the case worth naming.
-/// It is advice, not a finding: false is a legitimate answer for Migrate and
-/// Contract work, so it never joins [`touchpoint_findings`] or the audit, and
-/// it never changes the exit status. Same status window as
-/// [`touchpoint_findings`]: nothing for `Proposed` or done records.
-pub fn parallel_safe_advisory(f: &Feature) -> Option<String> {
-    if f.status == FeatureStatus::Proposed || f.status.is_done() {
-        return None;
-    }
-    if f.parallel_safe || f.expected_touchpoints.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "advisory: parallel_safe=false with declared touchpoints; if this is additive Expand work, run `forgectl set-parallel-safe {} --safe true` (Expand-Migrate-Contract, ctl/docs/architecture.md)",
-        f.id
-    ))
 }
 
 pub fn audit_features(

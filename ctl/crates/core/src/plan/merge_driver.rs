@@ -816,18 +816,6 @@ fn merge_feature(
             &theirs.bumped_now,
             ctx,
         ),
-        parallel_safe: resolve_scalar(
-            ancestor.as_ref().map(|a| &a.parallel_safe),
-            &ours.parallel_safe,
-            &theirs.parallel_safe,
-            ctx,
-        ),
-        parallel_group: resolve_scalar(
-            ancestor.as_ref().map(|a| &a.parallel_group),
-            &ours.parallel_group,
-            &theirs.parallel_group,
-            ctx,
-        ),
         dependencies,
         acceptance_criteria: resolve_list(
             &ours.acceptance_criteria,
@@ -1268,8 +1256,6 @@ mod tests {
              spec_quality: null\n\
              adhoc: false\n\
              bumped_now: false\n\
-             parallel_safe: false\n\
-             parallel_group: null\n\
              dependencies: []\n\
              acceptance_criteria: []\n\
              test_plan: []\n\

@@ -100,8 +100,6 @@ pub struct Feature {
     pub agent_handoff: String,
 
     pub dependencies: Vec<String>,
-    pub parallel_safe: bool,
-    pub parallel_group: Option<String>,
     pub kind: FeatureKind,
     pub risk: u8,
     /// Explicit scheduling rank among eligible work: lower first, default 0,
@@ -347,13 +345,6 @@ pub struct AdoptedCiEvidence {
     pub sha: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParallelGroup {
-    pub name: String,
-    pub feature_ids: Vec<String>,
-    pub depends_on: Vec<String>,
-}
-
 /// A child of a `Group`: either a leaf `Feature` or a nested `Group`.
 ///
 /// This is what makes grouping recursive instead of a fixed two-level
@@ -405,9 +396,6 @@ pub struct Group {
     pub children: Vec<GroupChild>,
     pub depends_on: Vec<String>,
     pub completion: CompletionRule,
-    pub parallelizable: bool,
-    pub serialization_reason: Option<String>,
-    pub parallel_groups: Vec<ParallelGroup>,
     pub scout_feature_id: Option<String>,
     /// Path globs this group owns, relative to the code repo root. Empty means
     /// the group declares no ownership, which is how every group began. See
@@ -476,8 +464,6 @@ impl Feature {
             test_plan: Vec::new(),
             agent_handoff: String::new(),
             dependencies: Vec::new(),
-            parallel_safe: false,
-            parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 0,
             priority_rank: 0,
@@ -698,9 +684,6 @@ impl Group {
             children: Vec::new(),
             depends_on: Vec::new(),
             completion: CompletionRule::AllChildrenDone,
-            parallelizable: true,
-            serialization_reason: None,
-            parallel_groups: Vec::new(),
             scout_feature_id: None,
             paths: Vec::new(),
         }

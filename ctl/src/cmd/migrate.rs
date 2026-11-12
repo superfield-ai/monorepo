@@ -209,25 +209,16 @@ fn print_report(report: &MigrationPreview, at_commit: bool) {
         println!("  {} waits on barrier(s) {}", f, ids.join(", "));
     }
     println!("\nBUMPED NOW: {}", list(&legacy.bumped));
-    println!("\nCONCURRENCY RESTRICTIONS");
+    // forgectl refuses no concurrency: depends_on orders work, and overlaps
+    // and undeclared touchpoints are reported for an integrator to act on.
+    println!("\nCONCURRENCY REPORT (nothing refused; depends_on is the only ordering)");
     for c in &legacy.concurrency {
-        let mut why = Vec::new();
-        if !c.parallel_safe {
-            why.push("not parallel-safe".to_string());
-        }
-        if !c.declares_touchpoints {
-            why.push("no touchpoints (blind)".to_string());
-        }
-        if !c.same_group_peers.is_empty() {
-            why.push(format!(
-                "same-group exclusion with {}",
-                c.same_group_peers.join(", ")
-            ));
-        }
-        if why.is_empty() {
-            why.push("none beyond touchpoint overlap".to_string());
-        }
-        println!("  {}: {}", c.feature, why.join("; "));
+        let note = if c.declares_touchpoints {
+            "touchpoints declared; overlaps are reported, not refused"
+        } else {
+            "UNDECLARED touchpoints, reported for the integrator"
+        };
+        println!("  {}: {}", c.feature, note);
     }
     println!("\nAMBIGUOUS MEMBERSHIPS ({})", legacy.ambiguities.len());
     for a in &legacy.ambiguities {

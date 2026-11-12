@@ -2,8 +2,8 @@
 //! `forge_core::types`.
 //!
 //! These types are deliberately *not* the model types. A plan file holds what
-//! a human authored and nothing else: the fifteen authored `Feature` fields,
-//! all ten `Group` fields, and the `format_version` that says how to read
+//! a human authored and nothing else: the authored `Feature` fields, every
+//! `Group` field but `archived_at`, and the `format_version` that says how to read
 //! them. Everything derived — `status`, `branch_sha`, `merge_commit`,
 //! `draft`, `mergeable`, `branch_behind`, the claims, all five `ci_*` and both
 //! `review_*` — is absent by construction, which is what makes a sync
@@ -58,7 +58,6 @@ use crate::plan::yaml;
 use crate::plan::{git, Dormancy, StoreState};
 use crate::types::{
     ChecklistGroup, ChecklistItem, CompletionRule, ExternalDependency, Feature, Group, GroupChild,
-    ParallelGroup,
 };
 
 fn is_false(value: &bool) -> bool {
@@ -81,7 +80,15 @@ fn is_false(value: &bool) -> bool {
 /// 5 added `external_dependencies` to feature files
 /// (`forgectl-external-plan-dependency`); a v4 file has no such key and
 /// upgrades forward with none.
-pub const PLAN_FORMAT_VERSION: u32 = 5;
+/// 6 removed keys rather than adding one (`forgectl-same-group-parallel-by-default`,
+/// owner decisions of 12 November 2026 in `ctl/docs/decisions.md`): feature
+/// files lose `parallel_safe` and `parallel_group`, group files lose
+/// `parallelizable`, `serialization_reason` and `parallel_groups`. A v5 file
+/// still carries them and upgrades forward through [`FeatureFileV0`] and
+/// [`GroupFileV0`], which no longer name them, so serde drops them on read and
+/// the next save writes the file without them. Every feature is presumed
+/// parallel safe, and `depends_on` is the only thing that orders work.
+pub const PLAN_FORMAT_VERSION: u32 = 6;
 
 // --- plan.yaml ---
 
@@ -185,8 +192,6 @@ pub struct FeatureFileV1 {
     pub spec_quality: Option<String>,
     pub adhoc: bool,
     pub bumped_now: bool,
-    pub parallel_safe: bool,
-    pub parallel_group: Option<String>,
     pub dependencies: Vec<String>,
     #[serde(serialize_with = "yaml::prose_list")]
     pub acceptance_criteria: Vec<String>,
@@ -255,10 +260,10 @@ pub struct FeatureFileV0 {
     pub adhoc: bool,
     #[serde(default)]
     pub bumped_now: bool,
-    #[serde(default)]
-    pub parallel_safe: bool,
-    #[serde(default)]
-    pub parallel_group: Option<String>,
+    // `parallel_safe` and `parallel_group` are not named here on purpose. A
+    // v5 file still holds both, and serde ignores a key no field names (no
+    // plan type sets `deny_unknown_fields`), so naming neither is what drops
+    // them at the upgrade to format version 6.
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]
@@ -300,8 +305,6 @@ impl FeatureFileV0 {
             spec_quality: self.spec_quality,
             adhoc: self.adhoc,
             bumped_now: self.bumped_now,
-            parallel_safe: self.parallel_safe,
-            parallel_group: self.parallel_group,
             dependencies: self.dependencies,
             acceptance_criteria: self.acceptance_criteria,
             checklist: self.checklist,
@@ -367,8 +370,6 @@ impl FeatureFileV1 {
             spec_quality: feature.spec_quality.clone(),
             adhoc: feature.adhoc,
             bumped_now: feature.bumped_now,
-            parallel_safe: feature.parallel_safe,
-            parallel_group: feature.parallel_group.clone(),
             dependencies: feature.dependencies.clone(),
             acceptance_criteria: feature.acceptance_criteria.clone(),
             checklist: feature
@@ -453,8 +454,6 @@ impl FeatureFileV1 {
             test_plan: self.test_plan,
             agent_handoff: self.agent_handoff,
             dependencies: self.dependencies,
-            parallel_safe: self.parallel_safe,
-            parallel_group: self.parallel_group,
             kind,
             risk: self.risk,
             priority_rank: self.priority_rank,
@@ -671,43 +670,16 @@ impl CompletionSpec {
     }
 }
 
-/// A named subset of a group's features that may run at the same time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ParallelGroupFile {
-    pub name: String,
-    pub feature_ids: Vec<String>,
-    /// Dead in the tree today, and written anyway: dropping a field at
-    /// migration destroys data that no test would catch. Deleting it is a
-    /// one-line follow-up once the model is fair game.
-    pub depends_on: Vec<String>,
-}
-
-impl ParallelGroupFile {
-    fn from_parallel_group(pg: &ParallelGroup) -> Self {
-        ParallelGroupFile {
-            name: pg.name.clone(),
-            feature_ids: pg.feature_ids.clone(),
-            depends_on: pg.depends_on.clone(),
-        }
-    }
-
-    fn into_parallel_group(self) -> ParallelGroup {
-        ParallelGroup {
-            name: self.name,
-            feature_ids: self.feature_ids,
-            depends_on: self.depends_on,
-        }
-    }
-}
-
-/// One group, as it is written down: **all eleven** `Group` fields.
-/// (`paths` is the eleventh and is optional on disk.)
+/// One group, as it is written down: **all eight** `Group` fields.
+/// (`paths` is the eighth and is optional on disk.)
 ///
-/// All ten, and the count is worth stating: `parallelizable`,
-/// `serialization_reason`, `parallel_groups` and `scout_feature_id` each have
-/// a live setter command, so omitting any of them destroys real data at
-/// migration and no test catches it unless the round-trip fixture populates
-/// every one. The round-trip test below populates every one.
+/// The count is worth stating: `scout_feature_id` and `paths` each have a
+/// live setter command, so omitting either destroys real data at migration
+/// and no test catches it unless the round-trip fixture populates every one.
+/// The round-trip test populates every one. `parallelizable`,
+/// `serialization_reason` and `parallel_groups` were removed at format
+/// version 6 by owner decision (see [`PLAN_FORMAT_VERSION`]);
+/// [`GroupFileV0`] drops them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupFileV1 {
     pub format_version: u32,
@@ -718,10 +690,6 @@ pub struct GroupFileV1 {
     pub children: Vec<ChildRef>,
     pub depends_on: Vec<String>,
     pub completion: CompletionSpec,
-    pub parallelizable: bool,
-    #[serde(serialize_with = "prose_opt")]
-    pub serialization_reason: Option<String>,
-    pub parallel_groups: Vec<ParallelGroupFile>,
     pub scout_feature_id: Option<String>,
     /// Optional, and left out of the file while empty: a group that owns no
     /// paths writes the same bytes it always did, and a file without the key
@@ -750,12 +718,8 @@ pub struct GroupFileV0 {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub completion: Option<CompletionSpec>,
-    #[serde(default)]
-    pub parallelizable: bool,
-    #[serde(default)]
-    pub serialization_reason: Option<String>,
-    #[serde(default)]
-    pub parallel_groups: Vec<ParallelGroupFile>,
+    // `parallelizable`, `serialization_reason` and `parallel_groups` are not
+    // named, so serde drops them from a v5 file at the upgrade to version 6.
     #[serde(default)]
     pub scout_feature_id: Option<String>,
     #[serde(default)]
@@ -780,9 +744,6 @@ impl GroupFileV0 {
             completion: self
                 .completion
                 .unwrap_or_else(|| CompletionSpec::from_rule(CompletionRule::AllChildrenDone)),
-            parallelizable: self.parallelizable,
-            serialization_reason: self.serialization_reason,
-            parallel_groups: self.parallel_groups,
             scout_feature_id: self.scout_feature_id,
             paths: self.paths,
             outcome: self.outcome,
@@ -814,13 +775,6 @@ impl GroupFileV1 {
             children: group.children.iter().map(child_ref).collect(),
             depends_on: group.depends_on.clone(),
             completion: CompletionSpec::from_rule(group.completion),
-            parallelizable: group.parallelizable,
-            serialization_reason: group.serialization_reason.clone(),
-            parallel_groups: group
-                .parallel_groups
-                .iter()
-                .map(ParallelGroupFile::from_parallel_group)
-                .collect(),
             scout_feature_id: group.scout_feature_id.clone(),
             paths: group.paths.clone(),
             outcome: completed_at.map(|_| "merged".to_string()),
@@ -860,13 +814,6 @@ impl GroupFileV1 {
             children,
             depends_on: self.depends_on,
             completion,
-            parallelizable: self.parallelizable,
-            serialization_reason: self.serialization_reason,
-            parallel_groups: self
-                .parallel_groups
-                .into_iter()
-                .map(ParallelGroupFile::into_parallel_group)
-                .collect(),
             scout_feature_id: self.scout_feature_id,
             paths: self.paths,
         })
@@ -1478,8 +1425,8 @@ pub fn render(
     Ok(out)
 }
 
-/// `serialize_with` for an optional prose field — `serialization_reason` is
-/// the only one, and it is prose when it is present at all.
+/// `serialize_with` for an optional prose field — a checklist item's
+/// `evidence` is the only one, and it is prose when it is present at all.
 fn prose_opt<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,

@@ -14,7 +14,9 @@ The plan is not a single opaque database file. It lives in a **plan repo** — a
 
 ## Per-File Format Versions
 
-Every plan file stamps a `format_version` — `PLAN_FORMAT_VERSION` (currently `2`, in `crates/core/src/plan/schema.rs`), a **per-file** version distinct from the old whole-database `SCHEMA_VERSION`. A file at the current version reads with the current reader; an older one (or one with the key absent) reads with the ancestor shape and upgrades forward; a newer one still loads with the current reader — unknown keys ignored, missing keys defaulted — but is not eligible to be rewritten by this build until it knows the new shape. A version bump therefore never refuses to load, which is the specific failure this replaces: `SCHEMA_VERSION` (`crates/core/src/db_header.rs`) still exists, but now names only the `export`/`import` JSON envelope version (see [Schema versioning](#schema-versioning) below) — nothing on disk carries it, and it gates nothing on the load path.
+Every plan file stamps a `format_version` — `PLAN_FORMAT_VERSION` (currently `6`, in `crates/core/src/plan/schema.rs`, whose doc comment keeps the history), a **per-file** version distinct from the old whole-database `SCHEMA_VERSION`. A file at the current version reads with the current reader; an older one (or one with the key absent) reads with the ancestor shape and upgrades forward; a newer one still loads with the current reader — unknown keys ignored, missing keys defaulted — but is not eligible to be rewritten by this build until it knows the new shape. A version bump therefore never refuses to load, which is the specific failure this replaces: `SCHEMA_VERSION` (`crates/core/src/db_header.rs`) still exists, but now names only the `export`/`import` JSON envelope version (see [Schema versioning](#schema-versioning) below) — nothing on disk carries it, and it gates nothing on the load path.
+
+Version 6 removed keys rather than adding one (`forgectl-same-group-parallel-by-default`, owner decisions of 12 November 2026 in [decisions.md](decisions.md)): feature files lose the parallel-safe flag and the parallel-group name, and group files lose the group's parallel flag, its serialization reason and its parallel groups. [decisions.md](decisions.md) names each key and quotes every stored value before it went. A v5 file upgrades on load through the ancestor readers, which no longer name those keys, and the next save writes it without them. The asymmetry runs the other way for an older build: forgectl 0.20.0 reads two of the removed keys as required, so it reads every v6 file as newer and unreadable and skips it. It refuses to save while such a file is present, so nothing is lost, but it sees an empty plan. Every node moves to a v6 build in one step.
 
 ## Write Lock
 
@@ -46,7 +48,7 @@ The closest existing thing to what `forgectl` does is a **merge queue** — GitH
 | Admission gate ("is this landable?") | `check-merge-ready` reason codes | [Merge readiness checks](#merge-readiness-checks) |
 | Land the head of the queue | `merge-feature` | trunk from `show-default-branch` |
 | "Tested against a stale base" | `branch-behind` reason code | rebase before the gate passes |
-| Batching entries whose *declared* files don't overlap (speculative slots only) | `parallel_safe`, parallel groups, `expected_touchpoints` | `dag::select_batch` |
+| Batching entries, with overlaps between *declared* files reported, not refused (forgectl stores and reports; integrators enforce) | `expected_touchpoints`, `depends_on` | `dag::select_batch_with_skips`, `dag::wave_report` |
 | Priority insertion / queue jump | `bump-now` | overrides plan order, never dependencies |
 | Evicting an entry that keeps failing | Spin detection | `dag::is_spinning`, `SPIN_THRESHOLD` |
 
@@ -58,13 +60,13 @@ Two differences are the point of the thing rather than incidental.
 
 **It is active, not a PR-review queue.** There is no draft-to-ready-for-review handoff and no default human approval pause. An agent is responsible for completing the feature's required checklist items and test criteria, recording the evidence, and refreshing the branch facts. `forgectl` is deliberately agnostic about how those obligations were satisfied: a checklist may require human review, but that is a feature requirement rather than a universal platform gate. Once the current, conflict-free branch has the required recorded CI and derived review facts, `check-merge-ready` is green and the queue merges it immediately. A claim, an agent's assertion, or a partially checked checklist never substitutes for those recorded merge facts.
 
-The practical consequence is that "worker lanes" and "merge queue" stop being two systems. A conventional setup needs a planner to decide what to work on and a merge queue to decide what may land, and the two share no state, so nothing prevents four agents being handed four features that all edit the same file. Here both answers are derived from one DAG, and `select_batch` fills a **speculative** slot only from features whose `expected_touchpoints` miss every pick already in the wave — so the parallelism it *volunteers* is parallelism the queue can absorb. Three limits, all real, none of them small enough to leave out:
+The practical consequence is that "worker lanes" and "merge queue" stop being two systems. A conventional setup needs a planner to decide what to work on and a merge queue to decide what may land, and the two share no state, so nothing tells four agents that the four features they were handed all edit the same file. Here both answers are derived from one DAG, and the selector reports, for every pick in a wave, each other pick and each feature another caller has claimed whose `expected_touchpoints` meet it, plus whether it declared any touchpoints at all.
 
-- **The head of the wave is not gated at all.** Plan order owns the primary pick, and `bump-now` can make that head several features at once; `select_batch_with_skips` builds it before the touchpoint loop runs, so two `bump-now` features that both declare `src/lib.rs` are still handed out together, with no `SKIP` line. Verified against the built binary, not inferred.
-- **The check compares two *declarations*, not two diffs.** A file neither feature listed in `expected_touchpoints` is a collision no selector can see, so a thin declaration buys a thin guarantee.
-- **The audit does not backstop every blind record.** `audit-features` reports `missing expected_touchpoints` (and `parallel_safe=true with empty expected_touchpoints`) from `specced` onward, but `dag::touchpoint_findings` returns early on a `proposed` record and says only `missing acceptance_criteria` about it — which is exactly the shape a bare `add-feature` leaves behind. `validate-feature` and `show-feature` are quiet about it too — all three checked against the built binary — so for those records the scheduler's own `SKIP` line is where the emptiness surfaces.
+**forgectl stores and reports; integrators enforce.** Owner decisions of 12 November 2026 ([decisions.md](decisions.md)): every feature is presumed parallel safe, anything that must not run beside another needs a `depends_on` edge, and forgectl sets no file-conflict policy of its own. So a wave is bounded only by `-n`, the ready set and the bump prefix. An overlap or an empty declaration is a line in the report (`OVERLAP <id> <with>: <paths>`, `UNDECLARED <id>`, and `overlaps` / `touchpoints_declared` in `--json`), never a reason to leave a feature out. The integrator — `workctl`, the superfield-auto supervisor, a consumer's loop — reads that report and applies its own policy; `workctl`'s is in [Parallel dispatch](#parallel-dispatch). Three limits of the report, all real:
 
-Where the scheduler can act on blindness it refuses rather than assumes: a candidate declaring nothing loses the speculative slot, though a blind feature can still be the primary, since plan order owns that pick (see [How the waterfall works](#how-the-waterfall-works)).
+- **The report compares two *declarations*, not two diffs.** A file neither feature listed in `expected_touchpoints` is a collision no selector can see, so a thin declaration buys a thin report.
+- **`bump-now` can put more than `-n` features at the head of a wave.** The bump prefix hands out every eligible bumped feature; `next` cuts the wave to `-n` and lists the rest as `beyond -n`, while `select-batch` and `lease-batch` return the whole prefix.
+- **The audit does not backstop every undeclared record.** `audit-features` reports `missing expected_touchpoints` from `specced` onward, but `dag::touchpoint_findings` returns early on a `proposed` record and says only `missing acceptance_criteria` about it — which is exactly the shape a bare `add-feature` leaves behind. `validate-feature` and `show-feature` are quiet about it too, so for those records the wave's own `UNDECLARED` line is where the emptiness surfaces.
 
 **Why workctl on top of forgectl?** forgectl deliberately doesn't know an LLM exists. Everything that follows from actually running an agent against the plan it derives needs its own layer: **scripted skills**, so a procedure runs the same way every time instead of the agent improvising it — this is what makes evaluation less stochastic; **isolation stronger than a worktree**, since a worktree scopes where an agent *starts*, not what it can touch (see [Sandboxing](#sandboxing) below) — containers are the actual boundary; **multi-model routing and failover**, since one hardcoded vendor means one bad model or one outage stalls the whole loop; and **integration with the local, offline forge** itself, rather than re-deriving readiness and dependency logic inside the harness. workctl is that layer.
 
@@ -189,9 +191,7 @@ Feature
   agent_handoff:         String
 
   -- dependency graph --
-  dependencies:          Vec<String>     // feature IDs this depends on
-  parallel_safe:         bool            // eligible for speculative development (default: false)
-  parallel_group:        Option<String>  // named group within its containing Group
+  dependencies:          Vec<String>     // feature IDs this depends on; the only ordering between features
   kind:                  FeatureKind
   risk:                  u8              // 1-10
   expected_touchpoints:  Vec<String>     // files/modules expected to change
@@ -234,15 +234,7 @@ Group                                    // recursive — what used to be Phase 
   children:              Vec<GroupChild>
   depends_on:            Vec<String>     // group IDs this group waits on
   completion:            CompletionRule
-  parallelizable:        bool            // can Feature children run concurrently?
-  serialization_reason:  Option<String>  // why not parallelizable
-  parallel_groups:       Vec<ParallelGroup>
   scout_feature_id:      Option<String>  // optional dev-scout feature
-
-ParallelGroup
-  name:                  String          // e.g. "identity-foundation/additive-1"
-  feature_ids:           Vec<String>
-  depends_on:            Vec<String>     // feature IDs (scout seams etc.)
 
 SelectRecord
   feature_id:            String
@@ -261,6 +253,8 @@ Database
    default_branch:        String              // deprecated: the pre-config-layering trunk, read-only (see Configuration)
 ```
 
+A group orders nothing among its own features: there is no group-level serial flag. The group's parallel flag, serialization reason and parallel groups, and the feature fields that went with them, were removed at plan format 6 by owner decision (see [Per-File Format Versions](#per-file-format-versions)). A group whose features must run one at a time records that with `depends_on` edges between them.
+
 ### How the waterfall works
 
 There is no explicit "waterfall" entity. The execution order is the **implicit result** of the dependency DAG:
@@ -269,19 +263,21 @@ There is no explicit "waterfall" entity. The execution order is the **implicit r
 
 2. **Intra-group ordering**: Feature `dependencies` creates a per-group DAG. Feature Y cannot start until all features it depends on are closed.
 
-3. **Loop selection**: The auto loop picks 1 primary + N speculative features. Only groups eligible to directly hold a feature — those with no nested-`Group` children, i.e. what used to be exclusively "phases" — participate in this ordering; a group of groups (what used to be a "release") never did either:
-   - **Primary**: First feature (in plan order) whose dependencies are all closed and whose group is not blocked — or, when anything eligible carries `bumped_now`, that whole set, which is the one way the head of a wave holds more than one feature. Touchpoints do not enter into either case: plan order owns this pick, declared or not, and two `bump-now` features that name the same file are still both handed out.
-   - **Speculative**: A feature that is eligible on the same rules as the primary, is `parallel_safe = true`, sits in a **different group from the primary** (`dag.rs`, `select_batch_with_skips`) — same-group work lost the primary slot on plan order, and running it alongside the winner is what that order said not to do — and whose `expected_touchpoints` are disjoint from every pick already in the wave — the head and each speculative pick accepted before it, so the speculative part of the wave is pairwise disjoint rather than merely clear of the primary. An empty `expected_touchpoints` is refused rather than passed: it is the absence of the evidence disjointness would be read off, and `add-feature` leaves it empty whenever nobody passes `--touchpoints`. Each refusal is reported by candidate and reason — `select-batch` and `tick` both print a `SKIP <id>: <reason>` line — and the reason carries the shared paths when both sides declared and names the empty declaration when one did not, since a refusal for blindness has no shared path to report. So a narrow wave says why it is narrow.
+3. **Loop selection**: The auto loop picks 1 primary + N speculative features. forgectl stores and reports; integrators enforce: only eligibility (dependencies, group dependencies, barriers, claims, the spin guard) keeps a feature out of a wave. Only groups eligible to directly hold a feature — those with no nested-`Group` children, i.e. what used to be exclusively "phases" — participate in this ordering; a group of groups (what used to be a "release") never did either:
+   - **Primary**: First feature (in plan order) whose dependencies are all closed and whose group is not blocked — or, when anything eligible carries `bumped_now`, that whole set, which is the one way the head of a wave holds more than one feature. Touchpoints do not enter into either case: plan order owns this pick, declared or not.
+   - **Speculative**: Any feature eligible on the same rules as the primary, taken in plan order until the wave holds `-n` (`dag.rs`, `select_batch_with_skips`). A sibling in the primary's group is a candidate like any other: plan order is priority, not an ordering between features, and `depends_on` is the only ordering. A pair joined by `depends_on` never reaches a wave together, because the dependent is not eligible while its dependency is open. Touchpoint overlaps between picks, overlaps with a feature another caller has claimed, and empty declarations are reported, not refused: `dag::wave_report` gives each pick an `overlaps` list (`with`, `paths`, `claimed`) and a `touchpoints_declared` flag, and `next`, `select-batch` and `tick` print one `OVERLAP <id> <with>: <paths>` or `UNDECLARED <id>` line per finding. Whether to start an overlapping or undeclared pick is the integrator's call.
 
-4. **Scout model**: A `dev-scout` feature creates decoupling seams (interfaces, stubs). Only features that consume those seams list the scout in their `dependencies`. Unrelated siblings in the same group are selectable immediately.
+4. **Scout model**: A `dev-scout` feature creates decoupling seams (interfaces, stubs). Only features that consume those seams list the scout in their `dependencies`. Unrelated siblings in the same group are selectable immediately, in the same wave as each other.
 
 ### Expand-Migrate-Contract
 
 Phases follow a parallel-change pattern across boundaries:
 
-- **Expand** (additive): New columns, endpoints, modules — `parallel_safe: true`
+- **Expand** (additive): New columns, endpoints, modules — runs beside other work
 - **Migrate** (adoption): Update consumers to use new surfaces
 - **Contract** (deprecation): Remove old interfaces
+
+Where a Migrate or Contract step must wait for another, that is a `depends_on` edge. Nothing else serialises work.
 
 ### Status lifecycle
 
@@ -589,9 +585,9 @@ flowd is the one system-level daemon in this system — a per-node process, its 
 
 | Command | Mutates | Description |
 |---|---|---|
-| `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated; the problem statement may not be blank). `--parallel-safe <true\|false>` sets `parallel_safe`, chosen by Expand-Migrate-Contract; omitted, it is `false`. `validate-feature` prints an advisory line, exit 0, for a specced feature with declared touchpoints left at `false` |
+| `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated; the problem statement may not be blank). Every feature is presumed parallel safe; record an ordering with `add-dependency`. `--parallel-safe` is a hidden stub that refuses, exit nonzero, nothing written (owner decision of 12 November 2026, [decisions.md](decisions.md)) |
 | `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)). A verdict on real work, not a delete — for a record that should never have existed, see `remove-feature` |
-| `remove-feature <id>` | yes | Delete a feature's record outright — one commit, whose subject is the invocation, so `git -C <store> log` says what went and `git revert` puts it back. Refused while another feature depends on the id, or a group lists it as a child, names it as its scout feature, or has it in a parallel group — the refusal names the holder. There is no `--force`, because the selectors (`feature_deps_closed`, `group_complete`) read a deleted id as work that has not finished: the dependent never becomes ready, the group never completes, and neither stall says why. `validate-feature` *does* name a dangling dependency, but only for the one record you ask it about. Works on an archived record too |
+| `remove-feature <id>` | yes | Delete a feature's record outright — one commit, whose subject is the invocation, so `git -C <store> log` says what went and `git revert` puts it back. Refused while another feature depends on the id, a group lists it as a child or names it as its scout feature, or a barrier lists it as a prerequisite — the refusal names the holder. There is no `--force`, because the selectors (`feature_deps_closed`, `group_complete`) read a deleted id as work that has not finished: the dependent never becomes ready, the group never completes, and neither stall says why. `validate-feature` *does* name a dangling dependency, but only for the one record you ask it about. Works on an archived record too |
 | `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed` (`merged` is refused — merged-ness is read back from git, so it would not stick). The inverse of `set-status`, which can only ever remove work from the selectable set |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current). Needs `gate`: a green stamp is a claim, not a record of git/CI reality on its own |
@@ -600,8 +596,7 @@ flowd is the one system-level daemon in this system — a per-node process, its 
 | `add-external-dependency <feature> --on <plan-or-repo>:<feature-id>` | yes | Declare a dependency on a feature of another plan or repo. A ref with no colon or an empty part is refused. See [External dependencies](#external-dependencies) |
 | `remove-external-dependency <feature> --on <ref>` | yes | Drop an external dependency |
 | `resolve-external-dependency <feature> --on <ref> --evidence <text>` | yes | Mark an external dependency met, with the evidence that shows it. Empty evidence is refused |
-| `set-parallel-safe <id> --safe <true\|false>` | yes | Set parallel_safe flag (default: false) |
-| `set-parallel-group <id> --group <name\|none>` | yes | Set parallel group membership |
+| `set-parallel-safe`, `set-parallel-group` | no | Hidden stubs that refuse, exit nonzero, nothing written: removed by owner decision of 12 November 2026 ([decisions.md](decisions.md)). Record an ordering with `add-dependency` |
 | `set-kind <id> <feature\|dev-scout\|chore>` | yes | Change feature kind |
 | `set-risk <id> <1-10>` | yes | Set risk level |
 | `set-handoff <id> <text>` | yes | Update agent handoff text |
@@ -669,11 +664,8 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `group-remove-child <parent> <child>` | yes | Un-nest a child group |
 | `set-group-depends <group> --depends-on <dep>` | yes | Declare group dependency |
 | `remove-group-depends <group> --depends-on <dep>` | yes | Remove a group dependency |
-| `set-group-parallel <group> --parallel <true\|false>` | yes | Toggle group parallelizability |
-| `set-group-serialization-reason <group> <reason\|none>` | yes | Set why group is serialized |
 | `set-group-scout-feature <group> <feature\|none>` | yes | Set scout feature for group |
-| `add-parallel-group <group> <group-name> <feature-ids>` | yes | Add a parallel group |
-| `remove-parallel-group <group> <group-name>` | yes | Remove a parallel group |
+| `set-group-parallel`, `set-group-serialization-reason`, `add-parallel-group`, `remove-parallel-group` | no | Hidden stubs that refuse, exit nonzero, nothing written: removed by owner decision of 12 November 2026 ([decisions.md](decisions.md)). No group-level serial flag replaces them; record an ordering with `add-dependency` |
 | `list-groups` | no | List groups, status, and child counts |
 | `show-group <id>` | no | Show group with children, dependency info, and derived parents |
 
@@ -723,12 +715,14 @@ Final read and selection subcommand list: `show`, `next`, `show-feature`, `list-
 
 Selection and [merge readiness](#merge-readiness-checks) are the two halves of one queue — see [The DAG is a merge queue, extended backwards](#the-dag-is-a-merge-queue-extended-backwards) for how the pieces map onto a conventional merge queue.
 
+forgectl stores and reports; integrators enforce. Every command below picks from eligible work in plan order, and plan order is priority: `depends_on` (with group dependencies and barriers, its other forms) is the only ordering. Touchpoints are reported on each pick — overlaps with the other picks and with features claimed by another caller, and an empty declaration — and never enforced by forgectl.
+
 | Command | Mutates | Description |
 |---|---|---|
-| `next [-n N] [--claim] [--allow-dirty] [--json]` | with `--claim` | Pick the next N touchpoint-safe, parallel-safe features (default 1) from the same ready set `show --ready` lists; `--claim` claims every pick; prints why a feature was left out (claimed, conflict, blocked) |
+| `next [-n N] [--claim] [--allow-dirty] [--json]` | with `--claim` | Pick the next N eligible features in plan order (default 1) from the same ready set `show --ready` lists; each pick reports `overlaps` and `touchpoints_declared` (`OVERLAP` and `UNDECLARED` lines in text); `--claim` claims every pick as picked; prints why a feature was left out (claimed, spinning, beyond -n, blocked) |
 | `select-next [--allow-dirty] [--claim]` | with `--claim` | Deprecated: prefer `next`. Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
-| `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Deprecated: prefer `next -n N`. Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
-| `lease-batch [--capacity N] [--allow-dirty] [--json]` | yes, unless nothing was owned and nothing was claimed | Atomically reconcile the caller's existing claims, renew whatever leases it still owns, select a `select-batch`-equivalent wave, and claim every feature the wave returns (primary and speculative alike); `--json` reports assignments/merge-ready/renewed/blockers and one overall outcome (`dispatch`/`merge-ready`/`wait`/`needs-operator`), the last two carrying retry timing where a live claim explains the wait |
+| `select-batch [--max-spec N] [--allow-dirty] [--claim] [--explain] [--json]` | with `--claim` | Deprecated: prefer `next -n N`. Pick primary + N speculative features, the next eligible ones in plan order, with the same overlap report as `next`; `--claim` claims only the primary |
+| `lease-batch [--capacity N] [--allow-dirty] [--json]` | yes, unless nothing was owned and nothing was claimed | Atomically reconcile the caller's existing claims, renew whatever leases it still owns, select a `select-batch`-equivalent wave, and claim every feature the wave returns as picked (primary and speculative alike), each assignment carrying the same `overlaps` and `touchpoints_declared` report — an integrator that holds one back releases its claim; `--json` reports assignments/merge-ready/renewed/blockers and one overall outcome (`dispatch`/`merge-ready`/`wait`/`needs-operator`), the last two carrying retry timing where a live claim explains the wait |
 | `claim <id>` | yes | Claim the feature named, rather than the one the selectors would pick; refuses a live claim held by anyone else |
 | `release-claim <id> [--force]` | yes | Give up a claim without merging or waiting out the lease; `--force` is needed for any live claim whose agent id is not the caller's, which for an unnamed caller includes its own |
 | `plan-position <id>` | no | Deprecated: prefer `show --group`. Show where a feature sits in the execution queue |
@@ -1345,6 +1339,8 @@ workctl loop --vendor <id> --flow <id> --parallel 3
 
 Each iteration takes up to `--parallel` features — the primary from `select_next`, topped up with speculative candidates from `select_batch` — and drives them together.
 
+**The file-conflict policy is workctl's, not the selector's.** forgectl stores and reports; integrators enforce (owner decisions of 12 November 2026, [decisions.md](decisions.md)), so a forgectl wave may hold two picks whose touchpoints overlap, or one with none. workctl keeps the refusal as its own integrator policy, `beside_running_refusal` in `workctl/src/continuous.rs`: a candidate with no `expected_touchpoints`, a candidate beside a unit with none, and a candidate whose touchpoints overlap a unit's all wait. A pick whose report names an overlap with a feature another caller holds a live claim on (`claimed: true`) waits too (`claimed_overlap_refusal`), as it did when forgectl's selector dropped it. Plan groups play no part. `workctl loop`'s top-up (`loop_top_up` in `workctl/src/governance.rs`) and `workctl run`'s `pick_wave` both check each pick against everything already taken *as the batch grows* — not against a snapshot from before the wave — and print a `SKIP <id>: <reason>` line naming the overlap or the empty declaration for each pick held back.
+
 **Only the agent calls run concurrently.** Prompt building, flow advancement, and saving stay serial: they all touch one `Database`, which is a single file rewritten wholesale, so concurrent writers would clobber each other. Worktree creation is serial too, since `git worktree add` mutates shared repo state.
 
 Features advance in lockstep, one step per round. A fast feature waits for the slowest in each round — some wasted wall clock in exchange for no shared mutable state during the agent calls, which is where the time actually goes.
@@ -1882,6 +1878,14 @@ of health.
 Each cycle: reload the plan from disk (so work another process just added,
 or a claim it released, becomes visible without restarting this one),
 select the best eligible feature, and dispatch it with a wall-clock timeout.
+With more than one worker, `pick_wave` fills the free slots from forgectl's
+wave and applies workctl's own file-conflict policy, not the selector's:
+each pick is held against `occupied` — the units already running plus every
+pick accepted before it in this call, as that list grows — and refused when
+either side declares no touchpoints or the two overlap. A forgectl wave is
+no longer disjoint from itself, which is why the check cannot use a
+snapshot taken before the wave. Each pick held back prints `[run] SKIP
+<id>: <reason>` (see [Parallel dispatch](#parallel-dispatch)).
 "Eligible" excludes anything this run has itself put in backoff or marked
 needs-operator (below) — bookkeeping local to this process, forgotten on
 restart, which is fine: a forge that is still down fails fast again from
