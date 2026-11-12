@@ -348,6 +348,9 @@ impl Dispatcher {
             }
         }
         cancellation::audit_outcomes(c, self.audit.as_deref())?;
+        // A cancel this sweep ended, or a retention expiry, made a snapshot due. Release it on this schedule, so no
+        // caller has to run the retention cleanup for the disk to come back.
+        requests::release_due_snapshots(c, &self.root)?;
         Ok(ids.len())
     }
 
@@ -898,10 +901,6 @@ fn verify(d: &Row, report: Report) -> Outcome {
     }
 }
 
-// SCOUT(platform-request-storage-released-and-bounded) EDIT: also run the retention cleanup on this loop's schedule;
-// cleanup_retention_op (requests.rs) is scoped to one agent's tenant (dave::tenant), so add a tenant-less entry point
-// that sweeps every tenant, so canceled-request snapshots are released without a caller hitting
-// POST /v1/requests/retention/cleanup.
 /// Run the dispatcher for as long as the worker lives.
 pub fn spawn_loop(dispatcher: Arc<Dispatcher>, pool: melt_pg::Pool, every: Duration) {
     std::thread::spawn(move || loop {

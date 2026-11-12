@@ -1032,10 +1032,190 @@ fn replaying_result_is_idempotent_and_conflicts_are_refused() {
     assert_eq!(late_upload.json()["error"], "result_already_published");
 }
 
-// SCOUT(platform-request-storage-released-and-bounded) TEST: add `an_artifact_upload_over_the_cap_is_refused_unread`:
-// a 32 MiB upload with its `content-length` declared is refused before buffering (count bytes the server read), and
-// `an_incarnation_of_dot_dot_is_refused` (`X-Incarnation: ..` and `"incarnation": ".."` answer 400
-// `invalid_incarnation`). Both apply only to upload paths that survive the caller-route removal.
+/// Send `head` (a request line and headers, no blank line) on a fresh socket, then the blank line and the first
+/// `body_bytes` of the declared body, and read the answer. Answers the status and body. The rest of the declared
+/// body is never sent, so an answer proves the server decided before it read the body.
+fn declared_upload(api: &Api, head: &str, body_bytes: usize) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let addr = api.origin.trim_start_matches("http://");
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    socket
+        .write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes())
+        .unwrap();
+    socket.write_all(&vec![0u8; body_bytes]).unwrap();
+    let mut answer = Vec::new();
+    let mut buf = [0u8; 4096];
+    // Read until the server closes or the answer's body is complete. A server waiting for the rest of the
+    // declared body never answers, and the read times out.
+    loop {
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => answer.extend_from_slice(&buf[..n]),
+            Err(e) => panic!("no answer before the declared body was sent: {e}"),
+        }
+        let text = String::from_utf8_lossy(&answer);
+        if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+            let length = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(usize::MAX);
+            if body.len() >= length {
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&answer).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("no status line: {text}"));
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// An upload that declares more than the artifact cap is refused before the server reads one body byte. The test
+/// sends the headers and nothing else: a server that buffered first would wait for the 32 MiB and never answer.
+/// An undeclared (chunked) body over the cap is cut off at the cap, with the same answer.
+#[test]
+fn an_artifact_upload_over_the_cap_is_refused_unread() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_unread");
+    let scratch = Dir::new("art_unread");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-unread-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+    let declared = 32 * 1024 * 1024;
+
+    for (method, path, kind) in [
+        (
+            "PUT",
+            format!("/v1/requests/{req_id}/artifacts/big.bin"),
+            "application/octet-stream",
+        ),
+        (
+            "POST",
+            format!("/v1/requests/{req_id}/artifacts"),
+            "application/json",
+        ),
+    ] {
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: {kind}\r\nContent-Length: {declared}",
+            api.origin.trim_start_matches("http://"),
+            a.token
+        );
+        // Zero body bytes sent: the bytes the server read are zero.
+        let (status, doc) = declared_upload(&api, &head, 0);
+        assert_eq!(status, 413, "{method} {path}: {doc}");
+        assert_eq!(doc["error"], "quota_exceeded", "{doc}");
+        assert_eq!(doc["limit"], "artifact_max_bytes", "{doc}");
+    }
+
+    // No declared length: the body streams in and the read stops past the cap.
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .build();
+    let over = std::io::Cursor::new(vec![0u8; 11 * 1024 * 1024]);
+    let res = agent
+        .put(&format!(
+            "{}/v1/requests/{req_id}/artifacts/big.bin",
+            api.origin
+        ))
+        .set("Authorization", &format!("Bearer {}", a.token))
+        .send(over);
+    let res = match res {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("chunked upload: {e}"),
+    };
+    assert_eq!(res.status(), 413);
+    let doc: Value = serde_json::from_str(&res.into_string().unwrap()).unwrap();
+    assert_eq!(doc["error"], "quota_exceeded");
+
+    // A body under the cap still streams through whole, in frames that split base64 groups.
+    let bytes: Vec<u8> = (0..(3 * 1024 * 1024 + 2))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let up = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/ok.bin", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[("x-artifact-sha256", &digest)],
+        Some(&bytes),
+    );
+    assert_eq!(up.status, 201, "{}", up.body);
+    assert_eq!(up.json()["sha256"], digest.as_str());
+    assert_eq!(up.json()["size_bytes"], bytes.len());
+    let stored = api
+        .data_dir
+        .join("artifacts")
+        .join(&a.tenant)
+        .join(&req_id)
+        .join("1")
+        .join("ok.bin");
+    assert_eq!(std::fs::read(stored).unwrap(), bytes);
+}
+
+/// An incarnation names a directory under the request's own. `..` and `.` are refused on both upload routes, and
+/// nothing is written outside the request's directory.
+#[test]
+fn an_incarnation_of_dot_dot_is_refused() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_dotdot");
+    let scratch = Dir::new("art_dotdot");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-dotdot-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    for inc in ["..", "."] {
+        let put = call_custom(
+            &format!("{}/v1/requests/{req_id}/artifacts/escape.txt", api.origin),
+            "PUT",
+            Some(&a.token),
+            &[("x-incarnation", inc)],
+            Some(b"outside"),
+        );
+        assert_eq!(put.status, 400, "{inc}: {}", put.body);
+        assert_eq!(put.json()["error"], "invalid_incarnation");
+
+        let post = call(
+            &format!("{}/v1/requests/{req_id}/artifacts", api.origin),
+            "POST",
+            Some(&a.token),
+            None,
+            Some(&json!({ "name": "escape.txt", "content": "outside", "incarnation": inc })),
+        );
+        assert_eq!(post.status, 400, "{inc}: {}", post.body);
+        assert_eq!(post.json()["error"], "invalid_incarnation");
+    }
+    let tenant_dir = api.data_dir.join("artifacts").join(&a.tenant);
+    assert!(!tenant_dir.join("escape.txt").exists());
+    assert!(!tenant_dir.join(&req_id).join("escape.txt").exists());
+}
+
 // SCOUT(platform-remove-caller-as-executor-routes) TEST: uploads through the caller artifacts routes; the quotas must be
 // hit by dispatcher-stored artifacts.
 /// Artifact quotas: single artifact limit and quota boundaries are strictly enforced.
@@ -1067,9 +1247,6 @@ fn artifact_quotas_are_enforced() {
         Some(&oversized),
     );
     assert_eq!(res.status, 413, "{}", res.body);
-    // SCOUT(platform-request-storage-released-and-bounded) TEST: once the upload caps its read at the artifact limit
-    // (requests.rs upload markers), a `Limited` read failure must keep the code `quota_exceeded`, or update this
-    // assertion; if platform-remove-caller-as-executor-routes deletes the PUT route first, this case moves or goes.
     assert_eq!(res.json()["error"], "quota_exceeded");
 }
 
@@ -2948,9 +3125,125 @@ fn audit_details(api: &mut Api, request_id: &str, action: &str) -> Vec<Value> {
 
 // SCOUT(platform-remove-caller-as-executor-routes) TEST: this test asserts a caller `/publish` and `/artifacts` on a
 // canceled request answer `409 request_canceled`; with the routes deleted those calls answer 404, update them.
-// SCOUT(platform-request-storage-released-and-bounded) TEST: add `submit_and_cancel_in_a_loop_keeps_disk_bounded`:
-// submit with fresh idempotency keys and cancel, N times, run the cleanup, and assert the tenant's `snapshots/` bytes
-// and `refs/superfield/snapshots/*` count stay bounded. Defeat: drop the release on cancel and the loop grows.
+/// The snapshot directories and pin refs the tenant holds now: (directories, their bytes, refs).
+fn snapshot_footprint(api: &Api, tenant: &str) -> (usize, u64, usize) {
+    fn bytes(p: &Path) -> u64 {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => std::fs::read_dir(p)
+                .map(|d| d.flatten().map(|e| bytes(&e.path())).sum())
+                .unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    let base = api.data_dir.join("snapshots").join(tenant);
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&base)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let size = dirs.iter().map(|d| bytes(d)).sum();
+    let refs = Command::new("git")
+        .arg("--git-dir")
+        .arg(api.data_dir.join("repos").join(tenant).join("app.git"))
+        .args(["for-each-ref", "refs/superfield/snapshots/"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    let refs = String::from_utf8_lossy(&refs.stdout).lines().count();
+    (dirs.len(), size, refs)
+}
+
+/// Submit a queued request and cancel it, `rounds` times. Answers the tenant's snapshot footprint after each cancel.
+fn submit_and_cancel(
+    api: &Api,
+    a: &Agent,
+    sha: &str,
+    tag: &str,
+    rounds: usize,
+) -> Vec<(usize, u64, usize)> {
+    (0..rounds)
+        .map(|i| {
+            let filed = file(
+                api,
+                a,
+                "/v1/audits",
+                &format!("loop-{tag}-{i}"),
+                &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+            );
+            assert_eq!(filed.status, 201, "{}", filed.body);
+            let id = filed.json()["request_id"].as_str().unwrap().to_string();
+            let done = cancel(api, a, &id, None);
+            assert_eq!(done.status, 200, "{}", done.body);
+            assert_eq!(done.json()["status"], "canceled");
+            snapshot_footprint(api, &a.tenant)
+        })
+        .collect()
+}
+
+/// A canceled request releases its snapshot directory and pin ref, so a submit-and-cancel loop holds no disk. The
+/// loop runs past the tenant's concurrent request cap (10), and the cancel outcome stays `canceled`.
+#[test]
+fn submit_and_cancel_in_a_loop_keeps_disk_bounded() {
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "requests_cancel_loop");
+    let scratch = Dir::new("cancel_loop");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let rounds = submit_and_cancel(&api, &a, &sha, "shipped", 12);
+    for (i, footprint) in rounds.iter().enumerate() {
+        assert_eq!(
+            *footprint,
+            (0, 0, 0),
+            "after cancel {i} the tenant still holds a snapshot"
+        );
+    }
+    let held = api
+        .db
+        .query(
+            "select count(*)::text from source_snapshots where tenant_id = $1::uuid and deleted_at is null",
+            &[Some(&a.tenant)],
+        )
+        .unwrap();
+    assert_eq!(held.rows[0][0].as_deref(), Some("0"));
+    let canceled = api
+        .db
+        .query(
+            "select count(*)::text from service_requests
+             where tenant_id = $1::uuid and status = 'canceled' and expires_at is null",
+            &[Some(&a.tenant)],
+        )
+        .unwrap();
+    assert_eq!(
+        canceled.rows[0][0].as_deref(),
+        Some("12"),
+        "the cancel outcome stays"
+    );
+}
+
+/// Defeat run: with `keep-snapshot-on-cancel` a cancel keeps its snapshot, and every round of the same loop adds a
+/// directory and a pin ref.
+#[test]
+fn defeat_run_keeping_the_snapshot_on_cancel_grows_the_disk() {
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "requests_cancel_loop_defeat");
+    let scratch = Dir::new("cancel_loop_defeat");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    api.rearm(&pg, common::defeat::build(), "keep-snapshot-on-cancel");
+
+    let rounds = submit_and_cancel(&api, &a, &sha, "defeat", 6);
+    for (i, (dirs, size, refs)) in rounds.iter().enumerate() {
+        assert_eq!(
+            (*dirs, *refs),
+            (i + 1, i + 1),
+            "round {i} kept its snapshot"
+        );
+        assert!(*size > 0);
+    }
+    assert!(rounds[5].1 > rounds[0].1, "the bytes grow with the loop");
+}
+
 /// Criterion legacy-1: cancel is authorized, idempotent, and names an exact incarnation. Queued work ends
 /// `canceled` at once. Starting work, where a dispatcher holds the claim, waits out the lease before it trusts a
 /// lookup. Running work reports `cancel_pending`, then `cleanup_pending` while a child survives, and ends

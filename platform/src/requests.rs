@@ -52,8 +52,10 @@ pub const RETENTION_POLICY_VERSION: &str = "artifact-retention/1";
 pub const SOURCE_REMOTE: &str = "superfield";
 /// The largest submission body the edge reads.
 const MAX_BODY: usize = 64 * 1024;
-/// The largest artifact upload body the edge reads (32 MiB).
+/// The largest reply the edge reads from a worker that serves artifact bytes (32 MiB).
 const MAX_ARTIFACT_BODY: usize = 32 * 1024 * 1024;
+/// The largest call the worker reads for any request operation but an artifact upload.
+const MAX_WORKER_CALL: usize = 2 * MAX_BODY;
 /// The longest idempotency key. It matches the key Dave takes.
 const MAX_KEY: usize = 128;
 
@@ -366,10 +368,12 @@ pub fn valid_artifact_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-// SCOUT(platform-request-storage-released-and-bounded) EDIT: validate one safe path component: refuse "." and ".."
-// (today any 1-64 of [A-Za-z0-9._-] passes, so ".." writes outside `artifacts/<tenant>/<request>/`).
+/// An incarnation names a directory under `artifacts/<tenant>/<request>/`, so it is one safe path component: 1 to 64
+/// of letters, digits, `.`, `_` and `-`, and never `.` or `..`.
 pub fn valid_incarnation(inc: &str) -> bool {
     (1..=64).contains(&inc.len())
+        && inc != "."
+        && inc != ".."
         && inc
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -677,9 +681,10 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
 
 // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller artifact upload; delete with its route and the
 // `request.artifact_upload` operation (the dispatcher calls `store_artifact` directly).
-// SCOUT(platform-request-storage-released-and-bounded) EDIT: if any upload path survives, refuse on declared
-// `content-length` above the artifact cap before reading, and stream the body once (no 32 MiB collect + base64 + JSON).
 /// `PUT /v1/requests/:id/artifacts/:name`
+///
+/// A declared `content-length` over the artifact cap is refused before any body byte is read. Otherwise the body
+/// streams once, frame by frame, into the worker call as base64, and the read stops at the cap.
 pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -713,27 +718,139 @@ pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    // SCOUT(platform-request-storage-released-and-bounded) EDIT: this collects up to MAX_ARTIFACT_BODY (32 MiB), then
-    // base64-encodes it into a JSON payload; cap the read at the artifact limit (`quota::artifact_limits().0`).
-    let collected = match http_body_util::Limited::new(req.body, MAX_ARTIFACT_BODY)
-        .collect()
-        .await
-    {
-        Ok(c) => c.to_bytes(),
-        Err(_) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "artifact_too_large"),
-    };
-    let content_base64 = BASE64.encode(&collected);
+    let (max_artifact, _, _) = crate::quota::artifact_limits();
+    if declared_length(&req).is_some_and(|n| n > max_artifact) {
+        return over_artifact_cap();
+    }
 
-    let payload = json!({
+    let head = json!({
         "agent": agent,
         "request_id": id,
         "name": name,
         "expected_sha256": sha256_header,
         "incarnation": incarnation,
         "mime_type": mime_type,
-        "content_base64": content_base64,
     });
-    dave::worker(&api, "request.artifact_upload", &payload, &trace).await
+    stream_upload(&api, &head, req.body, max_artifact, &trace).await
+}
+
+/// The `content-length` a request declares, when it declares one.
+fn declared_length(req: &Request) -> Option<u64> {
+    req.header("content-length")
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// The bytes of standard base64 for `n` bytes.
+fn base64_len(n: u64) -> u64 {
+    n.div_ceil(3).saturating_mul(4)
+}
+
+/// The most bytes one artifact upload call to the worker carries: the artifact cap as base64, plus the JSON around it.
+fn artifact_call_limit() -> usize {
+    let (max_artifact, _, _) = crate::quota::artifact_limits();
+    usize::try_from(base64_len(max_artifact))
+        .unwrap_or(usize::MAX)
+        .saturating_add(MAX_BODY)
+}
+
+fn over_artifact_cap() -> Response {
+    dave::respond(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &json!({ "error": "quota_exceeded", "limit": "artifact_max_bytes" }),
+    )
+}
+
+/// Send `head` with the upload body as its `content_base64` to the worker's `request.artifact_upload`. The body is
+/// read once, frame by frame, and each frame is encoded and written on as it arrives, so the edge never holds the
+/// whole artifact. A body past `cap` bytes stops the read and abandons the call, and the worker stores nothing.
+async fn stream_upload(
+    api: &Api,
+    head: &Value,
+    mut body: melt_http::Incoming,
+    cap: u64,
+    trace: &TraceContext,
+) -> Response {
+    enum Stop {
+        OverCap,
+        Body,
+        Worker,
+    }
+    // `head` is a JSON object: open it again to append the content field, then close the string and the object.
+    let mut prefix = head.to_string();
+    prefix.pop();
+    prefix.push_str(",\"content_base64\":\"");
+    let answer = async {
+        let mut call = api
+            .link
+            .start("request.artifact_upload", trace)
+            .await
+            .map_err(|_| Stop::Worker)?;
+        call.request()
+            .write_all(prefix.as_bytes())
+            .await
+            .map_err(|_| Stop::Worker)?;
+        let mut read = 0u64;
+        // Base64 encodes three bytes at a time. The one or two bytes a frame leaves over wait for the next frame.
+        let mut carry: Vec<u8> = Vec::with_capacity(2);
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame.map_err(|_| Stop::Body)?.into_data() else {
+                continue;
+            };
+            read += data.len() as u64;
+            if read > cap {
+                return Err(Stop::OverCap);
+            }
+            let mut chunk = &data[..];
+            if !carry.is_empty() {
+                let take = (3 - carry.len()).min(chunk.len());
+                carry.extend_from_slice(&chunk[..take]);
+                chunk = &chunk[take..];
+                if carry.len() < 3 {
+                    continue;
+                }
+                let encoded = BASE64.encode(&carry);
+                carry.clear();
+                call.request()
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|_| Stop::Worker)?;
+            }
+            let whole = chunk.len() / 3 * 3;
+            if whole > 0 {
+                let encoded = BASE64.encode(&chunk[..whole]);
+                call.request()
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|_| Stop::Worker)?;
+            }
+            carry.extend_from_slice(&chunk[whole..]);
+        }
+        let mut tail = BASE64.encode(&carry);
+        tail.push_str("\"}");
+        call.request()
+            .write_all(tail.as_bytes())
+            .await
+            .map_err(|_| Stop::Worker)?;
+        call.finish_request().map_err(|_| Stop::Worker)?;
+        let status = call.status().await.map_err(|_| Stop::Worker)?;
+        let reply = call
+            .response()
+            .read_to_end(1 << 20)
+            .await
+            .map_err(|_| Stop::Worker)?;
+        let doc = serde_json::from_slice::<Value>(&reply).map_err(|_| Stop::Worker)?;
+        Ok((status, doc))
+    }
+    .await;
+    match answer {
+        Ok((status, doc)) => dave::respond(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            &doc,
+        ),
+        Err(Stop::OverCap) => over_artifact_cap(),
+        Err(Stop::Body) => refuse(StatusCode::BAD_REQUEST, "body_unreadable"),
+        Err(Stop::Worker) => refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
+    }
 }
 
 // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller JSON artifact upload; delete with its route.
@@ -751,9 +868,14 @@ pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    // SCOUT(platform-request-storage-released-and-bounded) EDIT: refuse on a declared content-length above
-    // `quota::artifact_limits().0` before buffering; only if this route survives the caller-route removal.
-    let Some(doc) = dave::body_json(req, MAX_ARTIFACT_BODY).await else {
+    // The body carries the artifact as base64 inside JSON, so its bound is the artifact cap as base64 plus the JSON
+    // around it. A declared length past that is refused before any body byte is read.
+    let (max_artifact, _, _) = crate::quota::artifact_limits();
+    let limit = artifact_call_limit();
+    if declared_length(&req).is_some_and(|n| n > limit as u64) {
+        return over_artifact_cap();
+    }
+    let Some(doc) = dave::body_json(req, limit).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
     let Some(name) = doc["name"].as_str() else {
@@ -764,8 +886,14 @@ pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
     }
     let content_base64 = if let Some(b64) = doc["content_base64"].as_str().or(doc["data"].as_str())
     {
+        if b64.len() as u64 > base64_len(max_artifact) {
+            return over_artifact_cap();
+        }
         b64.to_string()
     } else if let Some(text) = doc["content"].as_str() {
+        if text.len() as u64 > max_artifact {
+            return over_artifact_cap();
+        }
         BASE64.encode(text.as_bytes())
     } else {
         return refuse(StatusCode::BAD_REQUEST, "missing_content");
@@ -1281,12 +1409,31 @@ struct UsageInput {
 
 /// The worker's side of the request operations.
 pub async fn worker_op(config: &Config, mut call: Call) {
-    // SCOUT(platform-request-storage-released-and-bounded) EDIT: the worker reads up to MAX_ARTIFACT_BODY and parses
-    // it to a `Value` before the artifact cap is checked; once caller uploads are gone, read at MAX_BODY.
-    let Ok(body) = call.read_body(MAX_ARTIFACT_BODY).await else {
+    let op = call.head.op.clone();
+    // Only an artifact upload carries artifact bytes, bounded by the artifact cap as base64. Every other call is small.
+    let upload = op == "request.artifact_upload";
+    let limit = if upload {
+        artifact_call_limit()
+    } else {
+        MAX_WORKER_CALL
+    };
+    let Ok(body) = call.read_body(limit).await else {
         return;
     };
-    let op = call.head.op.clone();
+    if upload {
+        // Parsed straight into its input, with no `Value` copy of the bytes in between.
+        let parsed = serde_json::from_slice::<ArtifactUploadInput>(&body);
+        drop(body);
+        let (status, doc) = match (config.billing.clone(), parsed) {
+            (None, _) => (503, json!({ "error": "requests_unavailable" })),
+            (Some(_), Err(_)) => (400, json!({ "error": "bad_request" })),
+            (Some(ledger), Ok(up)) => artifact_upload_op(config, &ledger.pool, up)
+                .await
+                .unwrap_or_else(|e| e),
+        };
+        let _ = call.respond(status, doc.to_string().as_bytes()).await;
+        return;
+    }
     let (status, doc) = match (
         config.billing.clone(),
         serde_json::from_slice::<Value>(&body),
@@ -1315,14 +1462,11 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id, c.incarnation).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: the `request.usage`, `request.artifact_upload` and
-        // `request.publish` arms (here) and `request.execute` and `request.dispatch` (below) go with their routes.
+        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: the `request.usage` and `request.publish` arms (here),
+        // the `request.artifact_upload` branch of `worker_op`, and `request.execute` and `request.dispatch` (below) go
+        // with their routes.
         "request.usage" => match serde_json::from_value::<UsageInput>(input) {
             Ok(u) => usage_op(pool, &u.agent, u.post).await,
-            Err(_) => Err((400, json!({ "error": "bad_request" }))),
-        },
-        "request.artifact_upload" => match serde_json::from_value::<ArtifactUploadInput>(input) {
-            Ok(up) => artifact_upload_op(config, pool, up).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.publish" => match serde_json::from_value::<PublishInput>(input) {
@@ -1444,6 +1588,8 @@ async fn submit_op(
         // reservation takes a per-tenant lock (`payments::reserve`), so parallel submits of one tenant are counted
         // and charged one after another, and a submit that loses the idempotency race rolls its reservation back.
         c.batch_execute("begin").map_err(dave::pg)?;
+        // The snapshot this admission materialized, if it got that far. A submit that is not recorded removes it.
+        let mut materialized: Option<String> = None;
         let admitted = (|| -> Result<bool, Answer> {
             // Bounded concurrent work quota check
             let max_concurrent = crate::quota::tenant_concurrent_request_limit();
@@ -1561,10 +1707,9 @@ async fn submit_op(
                 .first()
                 .and_then(|row| row[0].clone());
 
-            // SCOUT(platform-request-storage-released-and-bounded) EDIT: before materializing (up to 25 MiB plus a pin ref),
-            // either set an expiry on the snapshot at admission or count the tenant's live snapshot bytes against a tenant
-            // quota and refuse (`429 quota_exceeded`, limit `snapshot_bytes`) when it is full.
-            // Materialize or durably pin an authorized immutable source snapshot before accepting executable work
+            // Materialize or durably pin an authorized immutable source snapshot before accepting executable work.
+            // The concurrency quota above bounds how many live requests hold one. A request that ends by a cancel
+            // releases its snapshot (`release_due_snapshots`), and a submit that is not recorded removes it below.
             let snap_manifest = pin_and_materialize_snapshot(
                 &root,
                 &tenant,
@@ -1572,6 +1717,7 @@ async fn submit_op(
                 &sub.repository,
                 &sub.commit_sha,
             )?;
+            materialized = Some(snap_manifest.snapshot_id.clone());
 
             let content_manifest_json = serde_json::to_string(&snap_manifest.files)
                 .unwrap_or_else(|_| "[]".to_string());
@@ -1643,23 +1789,32 @@ async fn submit_op(
             )?;
             Ok(true)
         })();
+        // A submit that records nothing rolls back its `source_snapshots` row, so nothing would ever release the
+        // snapshot directory and pin ref it made. Remove them here.
+        let orphaned = |recorded: bool| {
+            if !recorded {
+                if let Some(snapshot_id) = &materialized {
+                    remove_snapshot_files(&root, &tenant, &sub.repository, snapshot_id);
+                }
+            }
+        };
         let is_new = match admitted {
             Ok(is_new) => {
-                c.batch_execute(if is_new { "commit" } else { "rollback" })
-                    .map_err(dave::pg)?;
+                let ended = c.batch_execute(if is_new { "commit" } else { "rollback" });
+                orphaned(is_new && ended.is_ok());
+                ended.map_err(dave::pg)?;
                 is_new
             }
             // A 402 wrote only the tenant's billing page link, which its answer names, so it commits. It holds no
             // reservation: `payments::reserve` reserves only when it admits.
             Err(e) if e.0 == 402 => {
                 c.batch_execute("commit").map_err(dave::pg)?;
+                orphaned(false);
                 return Err(e);
             }
-            // SCOUT(platform-request-storage-released-and-bounded) EDIT: an Err from the admitted transaction also orphans
-            // the snapshot dir, pin ref and source_snapshots row; release them (or set expires_at on the row) before
-            // returning Err(e).
             Err(e) => {
                 let _ = c.batch_execute("rollback");
+                orphaned(false);
                 return Err(e);
             }
         };
@@ -1669,11 +1824,6 @@ async fn submit_op(
             doc["replayed"] = false.into();
             return Ok((201, doc));
         }
-        // SCOUT(platform-request-storage-released-and-bounded) EDIT: this request lost the idempotency race, so no request
-        // points at the snapshot materialized above; its `source_snapshots` row ('materialized', inserted before `begin`
-        // and not rolled back) has no `expires_at`, so cleanup never selects it. Release all three here: remove the
-        // dir, delete `refs/superfield/snapshots/<id>`, and mark the row `status = 'released', deleted_at = now()` (or
-        // delete it).
         // Another request with this key was recorded first. Its record is the one that counts.
         let mut doc = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
@@ -1692,6 +1842,7 @@ async fn cancel_op(
 ) -> Result<Answer, Answer> {
     let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
     let (dispatcher, audit) = (config.dispatcher.clone(), config.audit.clone());
+    let root = config.root.clone();
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = dave::tenant(&mut c, &agent)?;
@@ -1716,6 +1867,10 @@ async fn cancel_op(
             }
         }
         crate::cancellation::audit_outcomes(&mut c, audit.as_deref())?;
+        // A cancel that ended made its snapshot due. Release it now rather than at the next sweep.
+        if let Err((status, e)) = release_due_snapshots(&mut c, &root) {
+            eprintln!("cancel: release snapshots: {status} {e}");
+        }
         let mut doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
         doc["replayed"] = (!recorded.new).into();
@@ -1965,8 +2120,7 @@ async fn artifact_upload_op(
 }
 
 /// Check one artifact's bytes against its quotas and its expected digest, write them under
-/// `artifacts/<tenant>/<request>/<incarnation>/<name>`, and record them. The caller has checked the name and the
-/// incarnation. Answers the stored SHA-256 and size.
+/// `artifacts/<tenant>/<request>/<incarnation>/<name>`, and record them. Answers the stored SHA-256 and size.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_artifact(
     c: &mut Connection,
@@ -1980,6 +2134,14 @@ pub(crate) fn store_artifact(
     bytes: &[u8],
     expected_sha256: Option<&str>,
 ) -> Result<(String, i64), Answer> {
+    // `incarnation` and `name` join the path. They are checked here, whoever the caller is, so no value places a file
+    // outside this request's directory.
+    if !valid_incarnation(incarnation) {
+        return Err((400, json!({ "error": "invalid_incarnation" })));
+    }
+    if !valid_artifact_name(name) {
+        return Err((400, json!({ "error": "invalid_artifact_name" })));
+    }
     let (max_artifact, max_request, max_tenant) = crate::quota::artifact_limits();
     if bytes.len() as u64 > max_artifact {
         return Err((
@@ -2040,8 +2202,6 @@ pub(crate) fn store_artifact(
         }
     }
 
-    // SCOUT(platform-request-storage-released-and-bounded) EDIT: `incarnation` joins the path; recheck it with the
-    // tightened `valid_incarnation` here too, so ".." can never place a file where another request's directory belongs.
     let dir = root
         .join("artifacts")
         .join(tenant)
@@ -2304,14 +2464,15 @@ pub(crate) fn record_result(
     )
     .map_err(dave::pg)?;
 
-    // SCOUT(platform-request-storage-released-and-bounded) EDIT: today only a recorded result gives a snapshot an
-    // expiry, and the error is discarded; the cancel and expiry paths (`cancellation.rs`) must set it as well.
-    let _ = c.query(
-            "update source_snapshots
+    // A recorded result keeps its snapshot for the retention window. A cancel makes it due at once
+    // (`expire_snapshot_of`). Either way `release_due_snapshots` frees it.
+    c.query(
+        "update source_snapshots
              set expires_at = now() + $1::interval
              where snapshot_id = (select snapshot_id from service_requests where request_id = $2::uuid)",
-            &[Some(&expires_interval), Some(request_id)],
-        );
+        &[Some(&expires_interval), Some(request_id)],
+    )
+    .map_err(dave::pg)?;
 
     for item in &sorted_artifacts {
         c.query(
@@ -2640,6 +2801,96 @@ async fn logs_get_op(
     .await
 }
 
+/// Remove one snapshot's directory and its pin ref `refs/superfield/snapshots/<id>`. Either may be gone already.
+pub(crate) fn remove_snapshot_files(
+    root: &Path,
+    tenant: &str,
+    repository: &str,
+    snapshot_id: &str,
+) {
+    if uuid_shape(snapshot_id).is_none() || !valid_component(tenant) || !valid_component(repository)
+    {
+        return;
+    }
+    let _ = fs::remove_dir_all(root.join("snapshots").join(tenant).join(snapshot_id));
+    let repo = root
+        .join("repos")
+        .join(tenant)
+        .join(format!("{repository}.git"));
+    let _ = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .args([
+            "update-ref",
+            "-d",
+            &format!("refs/superfield/snapshots/{snapshot_id}"),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Make the snapshot of `request_id` due for release now. A cancel calls it in the transaction that ends the
+/// request (`cancellation.rs`): nothing of a canceled run is published, so nothing reads its source again. The
+/// request keeps its own status and no `expires_at`, so its cancel outcome stays.
+pub(crate) fn expire_snapshot_of(c: &mut Connection, request_id: &str) -> Result<(), Answer> {
+    if defeat::on(Hook::KeepSnapshotOnCancel) {
+        return Ok(());
+    }
+    c.query(
+        "update source_snapshots set expires_at = now()
+         where deleted_at is null
+           and (expires_at is null or expires_at > now())
+           and snapshot_id = (select snapshot_id from service_requests where request_id = $1::uuid)",
+        &[Some(request_id)],
+    )
+    .map_err(dave::pg)?;
+    Ok(())
+}
+
+/// The most snapshots one sweep releases.
+const RELEASE_BATCH: u32 = 200;
+
+/// Release every snapshot that is due, across all tenants: remove its directory and pin ref, then mark its row
+/// released. A snapshot a live request still names is kept. The files go first, so a crash between the two leaves
+/// the row due and the next sweep finishes it. The cancel path and the dispatcher's loop call this, so a
+/// submit-and-cancel loop never needs a caller to run the retention cleanup. Answers how many it released.
+pub(crate) fn release_due_snapshots(c: &mut Connection, root: &Path) -> Result<usize, Answer> {
+    let due = c
+        .query(
+            &format!(
+                "select s.snapshot_id::text, s.tenant_id::text, s.repository from source_snapshots s
+                 where s.deleted_at is null and s.expires_at is not null and s.expires_at <= now()
+                   and not exists (select 1 from service_requests r
+                       where r.snapshot_id = s.snapshot_id and r.status in {})
+                 order by s.expires_at limit $1::int",
+                crate::payments::ACTIVE_REQUEST_STATES
+            ),
+            &[Some(&RELEASE_BATCH.to_string())],
+        )
+        .map_err(dave::pg)?;
+    let mut released = 0;
+    for row in &due.rows {
+        let (Some(snapshot_id), Some(tenant), Some(repository)) =
+            (row[0].as_deref(), row[1].as_deref(), row[2].as_deref())
+        else {
+            continue;
+        };
+        remove_snapshot_files(root, tenant, repository, snapshot_id);
+        c.query(
+            "update source_snapshots set status = 'released', deleted_at = now()
+             where snapshot_id = $1::uuid and deleted_at is null",
+            &[Some(snapshot_id)],
+        )
+        .map_err(dave::pg)?;
+        released += 1;
+    }
+    Ok(released)
+}
+
 async fn cleanup_retention_op(
     config: &Config,
     pool: &melt_pg::Pool,
@@ -2681,10 +2932,6 @@ async fn cleanup_retention_op(
         }
 
         // Find expired requests
-        // SCOUT(platform-request-storage-released-and-bounded) EDIT: once cancellation.rs sets `expires_at` on a
-        // canceled, interrupted or unknown request, this select and the loop below rewrite its status to `expired` and
-        // lose the cancel outcome (`409 request_canceled`); exclude those states from the status rewrite, or release the
-        // snapshot without setting the request's `expires_at`.
         let r = c
             .query(
                 "select request_id::text from service_requests
@@ -2704,10 +2951,8 @@ async fn cleanup_retention_op(
             );
         }
 
-        // SCOUT(platform-request-storage-released-and-bounded) EDIT: also select snapshots of canceled, interrupted
-        // and unknown requests (no `expires_at` today), so a submit-and-cancel loop is released; this cleanup runs only
-        // on `POST /v1/requests/retention/cleanup`, so it must also run on the worker's schedule.
-        // Find expired snapshots
+        // Find expired snapshots. A request that ends by a cancel makes its snapshot due at once
+        // (`expire_snapshot_of`), and the worker's own sweep (`release_due_snapshots`) releases those too.
         let snap_q = c
             .query(
                 "select snapshot_id::text, repository, coalesce(size_bytes, 0)::text
@@ -2729,17 +2974,7 @@ async fn cleanup_retention_op(
             let repo_name = row[1].as_deref().unwrap_or("");
             let sz: u64 = row[2].as_deref().unwrap_or("0").parse().unwrap_or(0);
 
-            let snap_path = root.join("snapshots").join(&tenant).join(snap_id);
-            let _ = fs::remove_dir_all(snap_path);
-
-            let repo_path = root.join("repos").join(&tenant).join(format!("{repo_name}.git"));
-            let _ = Command::new("git")
-                .arg("--git-dir")
-                .arg(&repo_path)
-                .args(["update-ref", "-d", &format!("refs/superfield/snapshots/{snap_id}")])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output();
+            remove_snapshot_files(&root, &tenant, repo_name, snap_id);
 
             bytes_reclaimed += sz;
             cleaned_snapshots += 1;
@@ -3551,8 +3786,6 @@ mod tests {
         assert!(scrubbed_pem.contains("[REDACTED PRIVATE KEY]"));
     }
 
-    // SCOUT(platform-request-storage-released-and-bounded) TEST: extend with `assert!(!valid_incarnation("."))` and
-    // `assert!(!valid_incarnation(".."))`; keep "1" and "run-2" valid.
     #[test]
     fn artifact_and_incarnation_names_are_checked() {
         assert!(valid_artifact_name("report.json"));
@@ -3564,5 +3797,8 @@ mod tests {
         assert!(valid_incarnation("1"));
         assert!(valid_incarnation("run-2"));
         assert!(!valid_incarnation("../bad"));
+        assert!(!valid_incarnation("."));
+        assert!(!valid_incarnation(".."));
+        assert!(!valid_incarnation(""));
     }
 }

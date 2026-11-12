@@ -94,6 +94,8 @@ pub enum Hook {
     SkipCredentialReceiptCheck,
     /// Never dial the native server again after its socket drops (`task_executor.rs`, `native_job.rs`).
     SkipReconnect,
+    /// Keep a canceled request's source snapshot and pin ref instead of releasing them (`requests.rs`).
+    KeepSnapshotOnCancel,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -125,7 +127,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 29] = [
+    const NAMES: [(&str, Hook); 30] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -177,6 +179,7 @@ mod armed {
             Hook::SkipCredentialReceiptCheck,
         ),
         ("skip-reconnect", Hook::SkipReconnect),
+        ("keep-snapshot-on-cancel", Hook::KeepSnapshotOnCancel),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {
