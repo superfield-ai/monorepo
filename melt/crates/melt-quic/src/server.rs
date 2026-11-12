@@ -16,10 +16,31 @@ use crate::{Error, Identity, Peer, RequestHead, Result, Trust, ALPN};
 /// Reset code sent when a stream breaks the frame layout, for example a missing trace context.
 const RESET_PROTOCOL: u32 = 1;
 
-// SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: add the handshake-result receiver field here (handshakes
-// run in spawned tasks with a deadline), and set it where `bind` builds `Ok(Server { endpoint })`.
+/// The longest a peer may take to finish the QUIC and mutual TLS handshake. A handshake still open at this
+/// deadline is dropped, which closes it. Handshakes run concurrently, so a stalled one delays no other.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most streams a peer may hold open on one connection at once.
+pub const MAX_STREAMS: u32 = 128;
+
+/// The most unread request bytes the server holds for one connection, across all its streams. QUIC flow
+/// control stops the peer from sending more until a handler reads them. With the request heads of at most
+/// [`MAX_STREAMS`] open streams, this bounds what a peer that is not yet authorized holds in the server.
+pub const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// Finished handshakes waiting for `accept`, beyond which a finished handshake waits for room.
+const READY_QUEUE: usize = 64;
+
 pub struct Server {
     endpoint: quinn::Endpoint,
+    ready: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<ServerConnection>>,
+    pump: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
 }
 
 impl Server {
@@ -40,22 +61,22 @@ impl Server {
             QuicServerConfig::try_from(Arc::new(tls)).map_err(|e| Error::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
         let mut transport = quinn::TransportConfig::default();
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: 128 streams times a 16 MiB buffered body is
-        // 2 GiB per connection before any handler authorizes the peer (MELT-N-5). Bound and document what a
-        // not-yet-authorized peer can hold (streams times the pre-authorization body cap, and a connection cap).
-        transport.max_concurrent_bidi_streams(128u32.into());
+        transport.max_concurrent_bidi_streams(MAX_STREAMS.into());
         transport.max_concurrent_uni_streams(0u32.into());
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) ADD: a handshake deadline shorter than this 30 s idle
-        // timeout (proposed `pub const HANDSHAKE_TIMEOUT: Duration`), applied to each spawned handshake in `accept`.
+        transport.receive_window(CONNECTION_RECEIVE_WINDOW.into());
         transport.max_idle_timeout(Some(
             Duration::from_secs(30).try_into().expect("idle timeout"),
         ));
         cfg.transport_config(Arc::new(transport));
         let endpoint =
             quinn::Endpoint::server(cfg, addr).map_err(|e| Error::Config(e.to_string()))?;
-        // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: build the handshake-result channel and spawn
-        // the accept pump here when `Server` gains its receiver field; `serve` then reads that receiver.
-        Ok(Server { endpoint })
+        let (tx, rx) = tokio::sync::mpsc::channel(READY_QUEUE);
+        let pump = tokio::spawn(pump_handshakes(endpoint.clone(), tx));
+        Ok(Server {
+            endpoint,
+            ready: tokio::sync::Mutex::new(rx),
+            pump,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -64,27 +85,11 @@ impl Server {
             .expect("bound endpoint has an address")
     }
 
-    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) EDIT: this awaits each handshake inline, so one stalled
-    // ClientHello blocks every new connection (MELT-N-4). Spawn a task per `Incoming` with the handshake deadline and
-    // hand finished connections to `accept` through a channel (the `Server` struct gains its receiver).
-    /// The next connection whose handshake succeeds. A peer that fails mutual TLS never appears here.
+    /// The next connection whose handshake succeeds. A peer that fails mutual TLS, or does not finish within
+    /// [`HANDSHAKE_TIMEOUT`], never appears here.
     pub async fn accept(&self) -> Option<ServerConnection> {
-        loop {
-            let incoming = self.endpoint.accept().await?;
-            match incoming.await {
-                Ok(conn) => {
-                    // The handshake verified the chain, so an absent identity is a bug, not a peer.
-                    let Some(peer) = Peer::from_connection(&conn) else {
-                        conn.close(RESET_PROTOCOL.into(), b"no identity");
-                        continue;
-                    };
-                    return Some(ServerConnection { conn, peer });
-                }
-                Err(_) => continue,
-            }
-        }
+        self.ready.lock().await.recv().await
     }
-
     /// Run `handler` for every call until `shutdown` completes.
     pub async fn serve<H, Fut>(self, handler: H, shutdown: impl Future<Output = ()>)
     where
@@ -111,6 +116,29 @@ impl Server {
         }
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
+    }
+}
+
+/// Take every incoming connection and run its handshake in a task of its own under [`HANDSHAKE_TIMEOUT`], so a
+/// peer that never finishes holds up only itself. Finished connections go to `ready`.
+async fn pump_handshakes(
+    endpoint: quinn::Endpoint,
+    ready: tokio::sync::mpsc::Sender<ServerConnection>,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        let ready = ready.clone();
+        tokio::spawn(async move {
+            // A handshake that fails or misses the deadline is dropped here, which closes it.
+            let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
+                return;
+            };
+            // The handshake verified the chain, so an absent identity is a bug, not a peer.
+            let Some(peer) = Peer::from_connection(&conn) else {
+                conn.close(RESET_PROTOCOL.into(), b"no identity");
+                return;
+            };
+            let _ = ready.send(ServerConnection { conn, peer }).await;
+        });
     }
 }
 

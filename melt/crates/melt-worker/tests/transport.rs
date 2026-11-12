@@ -591,9 +591,8 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         })
         .unwrap();
 
-    // Unenrolled certificate (valid CA, not bound in WorkerApiHandler) is refused with 401 before queue calls.
-    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: with the transport admit check this unenrolled
-    // certificate's connection is closed before any call, so the expected error below changes from `Rejected`.
+    // Unenrolled certificate (valid CA, not bound in WorkerApiHandler) is refused with 401 by the transport admit
+    // check, before its body is read and before any queue call.
     let api_stranger = QuicWorkerApi::connect(
         env.addr(),
         "localhost",
@@ -709,8 +708,6 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
 
     // Confirm the task is still untouched in pending and worker-a is still Accepting!
     assert_eq!(env.task_status(&task_id), ("pending".into(), None));
-    // SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) TEST: this count includes the stranger's 401 refusals,
-    // which drop out once unenrolled peers are refused at the transport; recount it.
     assert!(env.handler.rejected_calls() >= 8);
 
     // --- DEFEAT RUN 1: Remove caller/incarnation authorization before queue calls ---

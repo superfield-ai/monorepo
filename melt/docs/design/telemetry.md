@@ -61,7 +61,6 @@ A worker has zero database connectivity (WORKER-P-001, TQ-X-006). It links no `m
 The path: the worker builds `melt_worker::TelemetryBatch` rows (`WorkerSpan`, `WorkerLog`, in the field names of `anomaly::model::SpanRow` and `LogRow`) and calls `Api::export_telemetry`. `QuicWorkerApi` sends one buffered `worker.telemetry` call on its existing mutual-TLS QUIC connection. The API server (`melt_queue::api::WorkerApiHandler`, `melt_queue::telemetry`) then, in order:
 
 1. Refuses a body over `TelemetryLimits::max_batch_bytes` with `413 telemetry_batch_too_large`, before it parses the body.
-<!-- SCOUT(melt-quic-bounded-handshake-and-preauth-buffer) DOC: an unenrolled caller is refused at the QUIC connection, not with `401`. -->
 2. Binds the caller to its enrolled `WorkerBinding`, as for every worker op (`docs/design/scheduler.md`). A foreign or unenrolled caller gets `401` or `403`.
 3. Answers `501 telemetry_unavailable` when the app installed no sink.
 4. Refuses more than `max_batch_rows` rows with `413 telemetry_batch_too_large`, and a malformed row or one that fails `validate` with `422 invalid_telemetry_row`. The whole batch is refused.
