@@ -1,14 +1,16 @@
 //! `contextctl-store-port`: pinning, retaining and refreshing go through the
 //! [`ContextStore`] port (`docs/contextctl/architecture.md` §12.1), not through
 //! the file store. The in-memory store below holds only maps and constructs no
-//! `NamespaceStore`. One conformance function runs against it and against the
-//! file store, and a broken store proves the function can fail.
+//! `NamespaceStore`. The exported conformance function
+//! (`contextctl::store::contract`, feature `store-contract`) runs against it and
+//! against the file store, and a broken store proves the function can fail.
 
 use contextctl::freshness::{pin, FreshnessError};
 use contextctl::maintained::{
     refresh_at, Delta, MaintainedState, Outcome, Prerequisites, Selector,
 };
 use contextctl::schema::{Identifier, NamespaceId, ProjectionLifecycle, SectionKind};
+use contextctl::store::contract::conformance;
 use contextctl::store::{
     CommitAck, CommitRequest, ContextStore, IdempotencyKey, NamespaceStore, ObjectPath, StoreError,
     StoreResult, StoreSnapshot,
@@ -134,129 +136,6 @@ impl ContextStore for IgnoresExpectedHeads {
         request.expected_heads.clear();
         self.0.commit_object(path, bytes, request)
     }
-}
-
-// --- the conformance function ---------------------------------------------
-
-fn put(
-    store: &dyn ContextStore,
-    kind: &str,
-    id: &str,
-    rev: &str,
-    expected: Option<Option<&str>>,
-    key: Option<IdempotencyKey>,
-) -> StoreResult<CommitAck> {
-    let path = ObjectPath::revision(kind, id, rev).unwrap();
-    let body = format!("{id}/{rev}");
-    let mut expected_heads = BTreeMap::new();
-    if let Some(e) = expected {
-        expected_heads.insert(path.head_key(), e.map(String::from));
-    }
-    store.commit_object(
-        path,
-        body.as_bytes(),
-        CommitRequest {
-            principal: "conformance".into(),
-            idempotency: key,
-            request_digest: contextctl::sha256_hex(body.as_bytes()),
-            expected_heads,
-            result: json!({"id": id, "rev": rev}),
-            ..CommitRequest::default()
-        },
-    )
-}
-
-/// The contract every backend passes. `epoch` is an idempotency epoch the
-/// backend accepts. The first failed expectation is the error.
-fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
-    fn check(ok: bool, what: &str) -> Result<(), String> {
-        ok.then_some(()).ok_or_else(|| what.to_string())
-    }
-    let first = put(store, "sources", "a", "r1", Some(None), None).map_err(|e| e.to_string())?;
-    check(!first.replayed, "a first commit is not a replay")?;
-    check(
-        store.head("sources/a").as_deref() == Some("r1"),
-        "the head moves to the committed revision",
-    )?;
-    let obj = ObjectPath::revision("sources", "a", "r1").unwrap();
-    check(
-        store.read_object(&obj).map_err(|e| e.to_string())? == Some(b"a/r1".to_vec()),
-        "the committed bytes read back",
-    )?;
-    check(
-        store
-            .read_object(&ObjectPath::revision("sources", "a", "r9").unwrap())
-            .map_err(|e| e.to_string())?
-            .is_none(),
-        "an uncommitted revision reads as absent",
-    )?;
-
-    // A snapshot taken before a commit does not see it.
-    let before = store.snapshot();
-    put(store, "sources", "a", "r2", Some(Some("r1")), None).map_err(|e| e.to_string())?;
-    check(
-        before.head("sources/a") == Some("r1"),
-        "a snapshot does not see a later commit",
-    )?;
-    check(
-        before
-            .retained_digest("sources/a/revisions/r2.jsonl")
-            .is_none(),
-        "a snapshot does not retain a later object",
-    )?;
-    let after = store.snapshot();
-    check(
-        after.head("sources/a") == Some("r2"),
-        "a new snapshot sees it",
-    )?;
-    check(
-        after.current_at > before.current_at,
-        "a commit advances the position",
-    )?;
-
-    // A stale expected head is refused, and writes nothing.
-    match put(store, "sources", "a", "r3", Some(Some("r1")), None) {
-        Err(StoreError::ExpectedHeadMismatch { .. }) => {}
-        other => return Err(format!("a stale expected head must be refused: {other:?}")),
-    }
-    check(
-        store.head("sources/a").as_deref() == Some("r2"),
-        "a refused commit leaves the head",
-    )?;
-    check(
-        store.snapshot().current_at == after.current_at,
-        "a refused commit does not advance the position",
-    )?;
-    // A head that must be absent is refused when it exists.
-    check(
-        put(store, "sources", "a", "r4", Some(None), None).is_err(),
-        "an expected-absent head is refused when present",
-    )?;
-
-    // A replayed idempotency key returns the first result.
-    let key = || {
-        Some(IdempotencyKey {
-            epoch,
-            key: "once".into(),
-        })
-    };
-    let one = put(store, "sources", "b", "r1", Some(None), key()).map_err(|e| e.to_string())?;
-    let position = store.snapshot().current_at;
-    let again = put(store, "sources", "b", "r1", Some(None), key()).map_err(|e| e.to_string())?;
-    check(again.replayed, "a replayed key says so")?;
-    check(
-        again.commit_seq == one.commit_seq && again.result == one.result,
-        "a replayed key returns the first result",
-    )?;
-    check(
-        store.snapshot().current_at == position,
-        "a replay writes nothing",
-    )?;
-    check(
-        put(store, "sources", "b", "r2", Some(Some("r1")), key()).is_err(),
-        "a reused key with a different request is a conflict",
-    )?;
-    Ok(())
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
@@ -414,7 +293,19 @@ fn summary_patch(base: &ProjectionState, delta: &Delta) -> Patch {
 }
 
 fn publish(store: &MemoryStore, id: &str) {
-    put(store, "sources", id, "r1", None, None).unwrap();
+    let body = format!("{id}/r1");
+    store
+        .commit_object(
+            ObjectPath::revision("sources", id, "r1").unwrap(),
+            body.as_bytes(),
+            CommitRequest {
+                principal: "test".into(),
+                request_digest: contextctl::sha256_hex(body.as_bytes()),
+                result: json!({"id": id, "rev": "r1"}),
+                ..CommitRequest::default()
+            },
+        )
+        .unwrap();
 }
 
 #[test]

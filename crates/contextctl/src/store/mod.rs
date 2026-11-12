@@ -33,6 +33,8 @@
 //! This is the service module of §15: it depends on the schema layer and the
 //! filesystem, and on nothing above it.
 
+#[cfg(feature = "store-contract")]
+pub mod contract;
 pub mod journal;
 pub mod port;
 pub mod snapshot;
