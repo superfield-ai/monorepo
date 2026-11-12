@@ -78,6 +78,7 @@ use serde::Serialize;
 use crate::pairing;
 use crate::registry::{
     uuid_shape, ClaimOutcome, ClaimTarget, Claimable, RecoveryOutcome, Registry, RestoreOutcome,
+    RotateOutcome,
 };
 // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: drop RecoveryKeyStatus from this import with the deleted status route.
 use crate::wire::{
@@ -735,9 +736,12 @@ fn recovery_key_challenge(
             let Some(target) = &req.target_public_key else {
                 return Ok(refuse(400, "target_public_key_required"));
             };
-            // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: also refuse a rotation target that any agent
-            // holds (`reg.agent_by_key(target)?.is_some()`), as the claim does; recheck it inside the rotation transaction.
-            if pairing::parse_public_key(target).is_none() || target == &req.public_key {
+            // The recovery key never doubles as an agent key: an agent holding it would hold ownership. The rotation
+            // transaction checks this again, for an agent enrolled after this challenge.
+            if pairing::parse_public_key(target).is_none()
+                || target == &req.public_key
+                || reg.key_known(target)?
+            {
                 return Ok(refuse(400, "invalid_target_public_key"));
             }
             format!(
@@ -885,12 +889,18 @@ fn recovery_key_submit(
                 return Ok(refuse(400, ""));
             };
             let new_fingerprint = pairing::address_of(&new_raw);
-            // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: the rotation is now one transaction that also
-            // refuses a `new_key` any agent holds; map that refusal to its own answer here (e.g. `400 invalid_target_public_key`).
             // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the rotation audit below is written after the commit with
             // its error discarded; write it inside the rotation transaction or refuse the rotation.
-            if !reg.complete_recovery_key_rotate(&target.tenant_id, &target.public_key, new_key)? {
-                return Ok(refuse(401, "key_superseded"));
+            match reg.complete_recovery_key_rotate(
+                &target.tenant_id,
+                &target.public_key,
+                new_key,
+            )? {
+                RotateOutcome::Rotated => {}
+                RotateOutcome::KeySuperseded => return Ok(refuse(401, "key_superseded")),
+                RotateOutcome::TargetIsAgentKey => {
+                    return Ok(refuse(400, "invalid_target_public_key"))
+                }
             }
             if let Some(log) = audit {
                 let entry = AuditEntry {
@@ -1172,16 +1182,20 @@ fn agent_enrollment_submit(
             &pairing::address_of(&agent_raw),
         );
     }
-    // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: the active-owner-key check above runs before both
-    // signature checks and is not repeated at insert; pass `owner.public_key` so `complete_enrollment` rechecks it under
-    // the tenant lock in the inserting transaction (an approval by a key rotated away meanwhile is refused 401).
-    match reg.complete_enrollment(
+    // The active-owner-key check above runs before both signature checks. `complete_enrollment` checks it again under
+    // the tenant lock, in the transaction that inserts the agent, so a rotation in between wins.
+    let Some(outcome) = reg.complete_enrollment(
         &agent_id,
         &req.tenant_id,
         &address,
         &agent.public_key,
+        &owner.public_key,
         pairing::now(),
-    )? {
+    )?
+    else {
+        return Ok(refuse(401, "key_superseded"));
+    };
+    match outcome {
         ClaimOutcome::Claimed(agent_id) => {
             let detail = serde_json::json!({
                 "action": "enroll",
@@ -1202,10 +1216,6 @@ fn agent_enrollment_submit(
             );
             Ok(answer(201, &AgentRef { agent_id }))
         }
-        // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: add an arm for the owner-key-no-longer-active outcome from
-        // complete_enrollment, answering 401 as restore does (`key_superseded`, the RestoreOutcome arm below); if
-        // ClaimOutcome gains a variant, the claim route's match on complete_claim (ClaimOutcome::AlreadyYours(id) =>
-        // replay(..)) needs an arm too.
         ClaimOutcome::AlreadyYours(_) => Ok(refuse(409, "already_enrolled")),
         ClaimOutcome::Conflict => Ok(refuse(409, "conflict")),
         ClaimOutcome::Expired => Ok(refuse(410, "expired")),

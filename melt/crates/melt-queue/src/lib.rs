@@ -18,6 +18,9 @@
 //! - A claimed task may park: its claim ends, it waits as `pending` until its wake time, and the park does not use
 //!   its failure budget. The queue counts parks in `parks`, apart from `attempts`, because `attempts` is also the
 //!   claim fence and must keep rising ([`Queue::park`]).
+//! - The failure budget is consecutive: `failures` counts the failed claims since the last park, and a park resets it.
+//!   A task dies when that count reaches `max_attempts`, so a long parked batch survives transient errors spread
+//!   across its wakes ([`Queue::fail`]).
 //! - A worker's large output streams to the API server under its live claim token (`worker.payload`). The row
 //!   never holds it: the app's sink does (payload.rs, [`Queue::payload_claim_live`]).
 
@@ -90,10 +93,14 @@ pub const QUEUE_DDL: &[&str] = &[
     schedules::SCHEDULE_DDL,
     schedules::SCHEDULE_INDEX_DDL,
     // How many claims of this task ended in a park (`Queue::park`). `attempts` still counts every claim, so it
-    // stays the fence. `attempts - parks` is the number of claims that used the failure budget: the dead check and
-    // the backoff of `fail` and `sweep` read it. Added, not created, so a database that already holds task_queue
-    // gains it on the next apply, at 0 for every row.
+    // stays the fence. Added, not created, so a database that already holds task_queue gains it on the next apply,
+    // at 0 for every row.
     "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS parks INTEGER NOT NULL DEFAULT 0 CHECK (parks >= 0)",
+    // The failure budget: how many claims in a row ended in a failure (`Queue::fail`) or an expired claim
+    // (`Queue::sweep`) since the task was enqueued or last parked. A park resets it to 0. The dead check and the
+    // backoff read it. Added, not created, at 0 for every existing row: the seed never rewrites row data, so a task
+    // in flight when the column arrives starts a fresh budget of `max_attempts` failures.
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)",
     // The dead-task notice: one row per task that went dead, written in the same transaction as the dead
     // transition by `Queue::fail` and `Queue::sweep`. A product reads it only through `Queue::take_dead_tasks` or
     // `Queue::take_dead_tasks_in`, never `task_queue` itself. The primary key makes a second notice for a task
@@ -590,8 +597,10 @@ pub struct Queue {
     wait: Duration,
     sweep_hooks: schedules::SweepHooks,
     defeats: EnqueueDefeats,
-    /// [`Queue::defeat_park_counter_for_test`]: a park leaves `parks` as it is. False on every real path.
+    /// [`Queue::defeat_park_counter_for_test`]: a park is charged as a failure. False on every real path.
     defeat_park_counter: bool,
+    /// [`Queue::defeat_failure_reset_for_test`]: a park keeps `failures`. False on every real path.
+    defeat_failure_reset: bool,
     /// [`Queue::defeat_sweep_dead_notice_for_test`]: a sweep that kills a task writes no notice. False on every real path.
     defeat_sweep_dead_notice: bool,
 }
@@ -605,15 +614,23 @@ impl Queue {
             sweep_hooks: schedules::SweepHooks::default(),
             defeats: EnqueueDefeats::default(),
             defeat_park_counter: false,
+            defeat_failure_reset: false,
             defeat_sweep_dead_notice: false,
         }
     }
 
-    /// Defeat testing only: a park releases the claim but does not count itself in `parks`, so the claim it ended
+    /// Defeat testing only: a park releases the claim but does not count itself in `parks`, and the claim it ended
     /// counts against the failure budget, as a retry's does. A test that expects a parked task to keep its full
     /// budget must then fail.
     pub fn defeat_park_counter_for_test(&mut self) {
         self.defeat_park_counter = true;
+    }
+
+    /// Defeat testing only: a park keeps `failures` instead of resetting it, so the budget counts failures over the
+    /// task's whole life. A test that expects a long parked task to survive failures spread across its wakes must
+    /// then fail.
+    pub fn defeat_failure_reset_for_test(&mut self) {
+        self.defeat_failure_reset = true;
     }
 
     /// Defeat testing only: a sweep that moves an expired claim to `dead` writes no dead-task notice, so a test that
@@ -894,8 +911,9 @@ impl Queue {
     }
 
     /// Report a failure. A `terminal` failure (a client error that retrying cannot fix) goes straight to `dead`.
-    /// Otherwise the task returns to `pending` after a backoff until its attempts run out, then goes to `dead`.
-    /// A claim that ended in a park does not count: the budget and the backoff read `attempts - parks`.
+    /// Otherwise the task returns to `pending` after a backoff until it has failed `max_attempts` times in a row,
+    /// then goes to `dead`. The count is `failures`, which a park resets, so the budget and the backoff count only
+    /// the failures since the last park.
     /// Returns true if the task is now dead.
     pub fn fail(
         &self,
@@ -912,9 +930,10 @@ impl Queue {
         let r = self.pool.get(self.wait)?.query(
             "with moved as (
                  update task_queue set
-                     status = case when $4::boolean or attempts - parks >= max_attempts then 'dead' else 'pending' end,
-                     run_after = case when $4::boolean or attempts - parks >= max_attempts then run_after
-                                      else now() + make_interval(secs => least(power(2, attempts - parks), 900)::int) end,
+                     failures = failures + 1,
+                     status = case when $4::boolean or failures + 1 >= max_attempts then 'dead' else 'pending' end,
+                     run_after = case when $4::boolean or failures + 1 >= max_attempts then run_after
+                                      else now() + make_interval(secs => least(power(2, failures + 1), 900)::int) end,
                      last_error = $3, claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
                  where id = $1::uuid and claim_token = $2::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at > now()
                  returning id, agent_type, job_type, created_by, status),
@@ -936,8 +955,9 @@ impl Queue {
 
     /// End a live claim with a park: the task goes back to `pending` with `run_after` at now plus `wake_after_secs`,
     /// so no worker can claim it before then, and the normal poll or wake path claims it after. Its id, payload,
-    /// idempotency key, `created_by` and `traceparent` stay as they are. The park counts in `parks`, so it does not
-    /// use the failure budget, and the next claim still raises `attempts`, the fence. The guard is that of
+    /// idempotency key, `created_by` and `traceparent` stay as they are. The park counts in `parks` and resets
+    /// `failures` to 0: a park is the handler's success, so the failure budget starts again in full. The next claim
+    /// still raises `attempts`, the fence. The guard is that of
     /// [`Queue::fail`]: a wrong token, an expired claim or a task not in flight is refused with
     /// [`QueueError::InvalidTransition`], and a delay above [`MAX_PARK_SECS`] with [`QueueError::Invalid`]. A refused
     /// park changes nothing.
@@ -951,14 +971,25 @@ impl Queue {
         }
         let secs = wake_after_secs.to_string();
         let counted = if self.defeat_park_counter { "0" } else { "1" };
-        let r = self.pool.get(self.wait)?.query(
+        // What a park leaves in `failures`: 0 on every real path.
+        let failures = if self.defeat_park_counter {
+            "failures + 1"
+        } else if self.defeat_failure_reset {
+            "failures"
+        } else {
+            "0"
+        };
+        let sql = format!(
             "update task_queue set status = 'pending', run_after = now() + make_interval(secs => $3::int),
-                 parks = parks + $4::int,
+                 parks = parks + $4::int, failures = {failures},
                  claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
              where id = $1::uuid and claim_token = $2::uuid and status in ('claimed', 'running', 'submitting')
-               and claim_expires_at > now()",
-            &[Some(id), Some(token), Some(&secs), Some(counted)],
-        )?;
+               and claim_expires_at > now()"
+        );
+        let r = self
+            .pool
+            .get(self.wait)?
+            .query(&sql, &[Some(id), Some(token), Some(&secs), Some(counted)])?;
         if r.affected() == Some(1) {
             Ok(())
         } else {
@@ -984,8 +1015,9 @@ impl Queue {
             // The guarded update is the source of truth: a heartbeat or completion that won the race changes no row.
             let changed = c.query(
                 "update task_queue set
-                     status = case when attempts - parks >= max_attempts then 'dead' else 'pending' end,
-                     run_after = case when attempts - parks >= max_attempts then run_after else now() + make_interval(secs => least(power(2, attempts - parks), 900)::int) end,
+                     failures = failures + 1,
+                     status = case when failures + 1 >= max_attempts then 'dead' else 'pending' end,
+                     run_after = case when failures + 1 >= max_attempts then run_after else now() + make_interval(secs => least(power(2, failures + 1), 900)::int) end,
                      last_error = 'claim expired', claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
                  where id = $1::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at < now()
                  returning status",
