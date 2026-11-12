@@ -17,9 +17,6 @@ const REPOS: [(&str, &str); 4] = [
     ("beta", "tool"),
 ];
 
-// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this scenario runs platform("backup", ..) then platform("restore", ..)
-// into a fresh data dir; if restore needs the manifest key, supply it here. It is Stage 3 criterion 4's caller
-// (tests/stage3_acceptance.rs), so the deployed-edge restore changes too.
 /// A restore returns the refs at the backup point.
 ///
 /// `source` is the running Platform whose repositories live under `data_dir` (`data_dir/repos/<owner>/<name>.git`).
@@ -63,10 +60,10 @@ pub fn restore_returns_refs_at_backup_point(
 
     let backup = scratch.join("backup");
     let out = must_succeed(platform("backup", data_dir, &backup));
-    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this asserts the exact completion text; backup.rs
-    // run_cli's `backup complete: {n} repositories` message changes if snapshots and artifacts are counted (see the
-    // backup.rs run_cli marker). Stage 3 criterion 4 (tests/stage3_acceptance.rs) runs this too.
-    assert!(out.contains("backup complete: 4 repositories"), "{out}");
+    assert!(
+        out.contains("backup complete: 4 repositories, 0 snapshots, and 0 artifact files"),
+        "{out}"
+    );
 
     // Pushes after the backup point must not appear in the restore.
     let later = push(source, &agent, &app, "README.md", "third");
@@ -77,10 +74,10 @@ pub fn restore_returns_refs_at_backup_point(
 
     let fresh = scratch.join("fresh");
     let out = must_succeed(platform("restore", &fresh, &backup));
-    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this asserts the exact completion text; backup.rs
-    // run_cli's `restore complete` message changes if snapshots and artifacts are counted (see the backup.rs run_cli
-    // marker).
-    assert!(out.contains("restore complete: 4 repositories"), "{out}");
+    assert!(
+        out.contains("restore complete: 4 repositories, 0 snapshots, and 0 artifact files"),
+        "{out}"
+    );
     for ((owner, name), want) in REPOS.iter().zip(&expected) {
         assert_eq!(&refs(&repo(&fresh, owner, name)), want, "{owner}/{name}");
     }
@@ -168,17 +165,49 @@ pub fn repo(data: &Path, owner: &str, name: &str) -> PathBuf {
     data.join("repos").join(owner).join(format!("{name}.git"))
 }
 
-// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this is the one helper every backup and restore test goes
-// through (git_backup.rs busy test, damaged-backup test, overwrite test, restore scenario). Restore needs the manifest
-// key and the fresh restore data dir has no signing.key, so pass the key (flag or env) here, for restore and backup
-// alike.
-/// Run `superfield-platform <cmd> <dir>` with `data` as its data directory.
+/// Run `superfield-platform <cmd> <dir>` with `data` as its data directory and the backup's own key
+/// ([`backup_key`]) as `PLATFORM_BACKUP_KEY`.
 pub fn platform(cmd: &str, data: &Path, dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
         .args([cmd, s(dir)])
         .env("PLATFORM_DATA_DIR", data)
+        .env("PLATFORM_BACKUP_KEY", backup_key(dir))
         .output()
         .unwrap()
+}
+
+/// The backup key for the backup at `dir`: `<dir>.key.pem` beside it, outside the backup, mode 0600. It is made
+/// on first use, so a backup and its restores share it.
+pub fn backup_key(dir: &Path) -> PathBuf {
+    use p256::pkcs8::{EncodePrivateKey, LineEnding};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.with_extension("key.pem");
+    if !path.exists() {
+        let key = melt_auth::token::generate_signing_key().unwrap();
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(pem.as_bytes())
+            .unwrap();
+    }
+    path
+}
+
+/// Sign the backup at `dir`'s `manifest.json` again with its key, as an attacker who holds the key could.
+pub fn resign(dir: &Path) {
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::pkcs8::DecodePrivateKey;
+    let pem = std::fs::read_to_string(backup_key(dir)).unwrap();
+    let key = SigningKey::from_pkcs8_pem(&pem).unwrap();
+    let sig: Signature = key.sign(&std::fs::read(dir.join("manifest.json")).unwrap());
+    std::fs::write(dir.join("manifest.sig"), sig.to_der().as_bytes()).unwrap();
 }
 
 /// The stdout and stderr of a command, together.

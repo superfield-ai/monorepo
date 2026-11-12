@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::acceptance::restore::{must_succeed, platform, refs, repo, text};
+use common::acceptance::restore::{must_succeed, platform, refs, repo, resign, text};
 use common::acceptance::{restore, Log, Target};
 use sha2::{Digest, Sha256};
 
@@ -314,12 +314,11 @@ fn manifest(backup: &Path) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(backup.join("manifest.json")).unwrap()).unwrap()
 }
 
-// SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: this rewrites manifest.json without re-signing; once restore verifies
-// a signature, the forged-digest, truncated-bundle and other-refs cases in
-// `a_damaged_or_partial_backup_is_reported_as_a_failure` stop at the signature check and never reach their
-// digest, fetch or ref asserts. Re-sign here, or make those cases assert the signature refusal.
+/// Rewrite the manifest and sign it again, as a holder of the backup key could, so the checks past the
+/// signature run. `a_changed_manifest_is_refused` covers a manifest changed without the key.
 fn set_manifest(backup: &Path, doc: &serde_json::Value) {
     std::fs::write(backup.join("manifest.json"), doc.to_string()).unwrap();
+    resign(backup);
 }
 
 fn assert_nothing_placed(fresh: &Path) {
@@ -338,10 +337,66 @@ fn assert_nothing_placed(fresh: &Path) {
     );
 }
 
-// SCOUT(platform-backup-covers-snapshots-and-artifacts) TEST: add `a_changed_manifest_is_refused`: replace a bundle and
-// its digest together (or flip one byte of `manifest.json`) and show restore refuses the unauthenticated manifest. Add a
-// restore test (here or in `common/acceptance/restore.rs`) where a request with a snapshot and an artifact resolves both
-// after restore, or answers the error architecture.md documents.
+/// The defeat run: one flipped byte of the manifest, or a bundle replaced together with its digest by someone
+/// without the backup key, and restore refuses before it places anything. A restore with no key is refused too.
+#[test]
+fn a_changed_manifest_is_refused() {
+    let tmp = Dir::new("changed");
+    let (_data, backup) = one_backup(&tmp);
+    let original = std::fs::read(backup.join("manifest.json")).unwrap();
+
+    let mut flipped = original.clone();
+    let at = original
+        .windows(10)
+        .position(|w| w == b"created_at")
+        .expect("the manifest names its time")
+        + 1;
+    flipped[at] ^= 0x01;
+    std::fs::write(backup.join("manifest.json"), &flipped).unwrap();
+    let fresh = tmp.0.join("flipped");
+    let t = must_fail(platform("restore", &fresh, &backup));
+    assert!(t.contains("signature does not verify"), "{t}");
+    assert_nothing_placed(&fresh);
+
+    // An attacker who can write the backup swaps in another bundle and its digest, without the key.
+    std::fs::write(backup.join("manifest.json"), &original).unwrap();
+    let other = tmp.0.join("other.bundle");
+    let source = repo(&tmp.0.join("data"), "acme", "app");
+    git_ok(&["--git-dir", s(&source), "branch", "older", "main~1"]);
+    git_ok(&[
+        "--git-dir",
+        s(&source),
+        "bundle",
+        "create",
+        "--quiet",
+        s(&other),
+        "refs/heads/older",
+    ]);
+    let swapped = std::fs::read(&other).unwrap();
+    std::fs::write(bundle(&backup), &swapped).unwrap();
+    let mut doc = manifest(&backup);
+    doc["repositories"][0]["sha256"] = Sha256::digest(&swapped)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        .into();
+    std::fs::write(backup.join("manifest.json"), doc.to_string()).unwrap();
+    let fresh = tmp.0.join("swapped");
+    let t = must_fail(platform("restore", &fresh, &backup));
+    assert!(t.contains("signature does not verify"), "{t}");
+    assert_nothing_placed(&fresh);
+
+    // No key: refused, with the setting named.
+    let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
+        .args(["restore", s(&backup)])
+        .env("PLATFORM_DATA_DIR", tmp.0.join("nokey"))
+        .env_remove("PLATFORM_BACKUP_KEY")
+        .output()
+        .unwrap();
+    let t = must_fail(out);
+    assert!(t.contains("PLATFORM_BACKUP_KEY"), "{t}");
+}
+
 #[test]
 fn a_damaged_or_partial_backup_is_reported_as_a_failure() {
     let tmp = Dir::new("damaged");

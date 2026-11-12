@@ -3243,9 +3243,8 @@ pub(crate) fn verify_retained_source(
     // Verify snapshot on disk exists
     let snap_dir = root.join("snapshots").join(tenant).join(snapshot_id);
     let manifest_path = snap_dir.join("manifest.json");
-    // SCOUT(platform-backup-covers-snapshots-and-artifacts) EDIT: after a restore from a backup without `snapshots/`
-    // every queued or running request lands here; either the backup copies snapshots, or this answer is the documented
-    // restore behaviour named in architecture.md's backup scope.
+    // After a restore, a request whose snapshot the backup left out (released during it, or admitted after it) lands
+    // here (architecture.md, "Repository backup and restore").
     if !manifest_path.exists() {
         return Err((500, json!({ "error": "snapshot_storage_missing" })));
     }
