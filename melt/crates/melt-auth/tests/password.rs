@@ -1803,8 +1803,10 @@ fn admin_removals(env: &Env) -> Vec<String> {
         .collect()
 }
 
-/// Whether `subject` signs in with the passkey `a` holds.
-fn signs_in(pk: &Passkeys, subject: &str, a: &mut SoftAuthenticator) -> bool {
+/// Whether `subject` signs in with the passkey `a` holds. Each check gets its own login guard, so the delay a refused
+/// check earns does not refuse the next one.
+fn signs_in(env: &Env, subject: &str, a: &mut SoftAuthenticator) -> bool {
+    let pk = env.passkeys_with(Arc::new(LoginGuard::with_defaults()));
     let options = pk.begin_assertion(subject, IP).unwrap();
     pk.finish_assertion(subject, IP, a.assert(&options).as_bytes())
         .is_ok()
@@ -1828,7 +1830,7 @@ fn an_administrator_with_a_fresh_step_up_removes_a_persons_passkeys() {
     let alices = register_own(&pw, &pk, &alice, &alice_pw, &mut a);
     let first = register_own(&pw, &pk, &bob, &bob_pw, &mut b1);
     let second = register_own(&pw, &pk, &bob, &bob_pw, &mut b2);
-    assert!(signs_in(&pk, "bob", &mut b1));
+    assert!(signs_in(&env, "bob", &mut b1));
 
     let up = pw.step_up(&admin, &red(&admin_pw), IP).unwrap();
     assert_eq!(
@@ -1837,8 +1839,8 @@ fn an_administrator_with_a_fresh_step_up_removes_a_persons_passkeys() {
         vec![first.clone()]
     );
     assert_eq!(credentials_of(&env, "bob"), 1);
-    assert!(!signs_in(&pk, "bob", &mut b1));
-    assert!(signs_in(&pk, "bob", &mut b2));
+    assert!(!signs_in(&env, "bob", &mut b1));
+    assert!(signs_in(&env, "bob", &mut b2));
 
     assert_eq!(
         pw.remove_passkeys_of(&pk, &admin, "bob", None, Some(&up))
@@ -1846,9 +1848,9 @@ fn an_administrator_with_a_fresh_step_up_removes_a_persons_passkeys() {
         vec![second.clone()]
     );
     assert_eq!(credentials_of(&env, "bob"), 0);
-    assert!(!signs_in(&pk, "bob", &mut b2));
+    assert!(!signs_in(&env, "bob", &mut b2));
     assert_eq!(credentials_of(&env, "alice"), 1);
-    assert!(signs_in(&pk, "alice", &mut a));
+    assert!(signs_in(&env, "alice", &mut a));
     assert_eq!(
         pk.list(&alice)
             .unwrap()
@@ -1950,7 +1952,7 @@ fn defeat_run_an_administrator_removal_needs_a_rotated_admin_and_its_own_fresh_s
         passkey::Refusal::StepUpNotThisSession
     );
     assert_eq!(credentials_of(&env, "bob"), 1);
-    assert!(signs_in(&pk, "bob", &mut b));
+    assert!(signs_in(&env, "bob", &mut b));
 
     assert_eq!(
         admin_removals(&env),
@@ -1992,7 +1994,7 @@ fn a_credential_of_another_subject_named_under_the_subject_is_refused_and_stays(
     );
     assert_eq!(credentials_of(&env, "carol"), 1);
     assert_eq!(credentials_of(&env, "bob"), 1);
-    assert!(signs_in(&pk, "carol", &mut c));
+    assert!(signs_in(&env, "carol", &mut c));
     assert_eq!(
         admin_removals(&env),
         vec![
@@ -2048,6 +2050,6 @@ fn if_the_audit_store_is_down_an_administrator_removes_no_passkey() {
         Err(PasswordError::Passkey(PasskeyError::AuditUnavailable(_)))
     ));
     assert_eq!(credentials_of(&env, "bob"), 1);
-    assert!(signs_in(&pk, "bob", &mut b));
+    assert!(signs_in(&env, "bob", &mut b));
     assert!(admin_removals(&env).is_empty());
 }
