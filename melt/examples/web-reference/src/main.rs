@@ -6,6 +6,7 @@
 //! | `WEB_REFERENCE_LISTEN` | `host:port`, default `127.0.0.1:8080` |
 //! | `WEB_REFERENCE_DIST` | the built bundle, the output of `web/tools/build.ts` |
 //! | `WEB_REFERENCE_CHORD_WS` | the Chord server's address, such as `ws://127.0.0.1:7000/ws` |
+//! | `WEB_REFERENCE_CHORD_TICKET_KEY_FILE` | the key Chord join tickets are signed with, at least 32 bytes. The Chord server reads the same key from `CHORD_JOIN_TICKET_KEY_FILE` |
 //! | `WEB_REFERENCE_CHORD_SESSION` | the Chord session name, default `web-reference` |
 //! | `WEB_REFERENCE_USERS_FILE` | one `name:password:chord-role` per line |
 //! | `WEB_REFERENCE_OUTSIDE_URL` | the outside service's base URL |
@@ -26,6 +27,7 @@ use melt_auth::authenticator::RevocationStore;
 use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, Issuer, Verifier};
 use melt_core::{Config, Redacted};
+use melt_example_web_reference::chord_ticket::ChordTicketKey;
 use melt_example_web_reference::dist::Dist;
 use melt_example_web_reference::{App, AppConfig, OutsideService, User};
 use melt_http::Server;
@@ -106,9 +108,9 @@ fn build(
 
     let cfg = AppConfig {
         dist,
-        // SCOUT(web-reference-server-bound-chord-role) EDIT: also read the join-ticket signing key (proposed env
-        // `WEB_REFERENCE_CHORD_TICKET_KEY`, the pair of the Chord server's `CHORD_JOIN_TICKET_KEY`) into
-        // `chord_ticket_key`, and refuse to boot when it is unset.
+        chord_ticket_key: ChordTicketKey::new(
+            read(get("WEB_REFERENCE_CHORD_TICKET_KEY_FILE")?)?.as_bytes(),
+        )?,
         chord_ws: get("WEB_REFERENCE_CHORD_WS")?.to_string(),
         chord_session: config
             .require("WEB_REFERENCE_CHORD_SESSION")

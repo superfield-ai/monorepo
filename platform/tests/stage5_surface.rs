@@ -34,6 +34,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use chord_server_rs::server::{serve as serve_chord, BuildOpts};
+use chord_server_rs::ticket::JoinTicketKey;
 use chord_server_rs::vamp::Contract;
 use common::chromium::Chromium;
 use melt_auth::authenticator::{apply, RevocationStore};
@@ -41,6 +42,7 @@ use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, Issuer, Verifier};
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
+use melt_example_web_reference::chord_ticket::ChordTicketKey;
 use melt_example_web_reference::dist::Dist;
 use melt_example_web_reference::{App, AppConfig, OutsideService, User, SESSION_COOKIE};
 use melt_http::Server;
@@ -193,6 +195,9 @@ async fn serve(server: Server) -> (String, oneshot::Sender<()>) {
     (format!("http://{addr}"), stop)
 }
 
+/// The key the app signs Chord join tickets with and the Chord server verifies them with.
+const CHORD_TICKET_SECRET: &[u8; 32] = b"platform-stage5-chord-ticket-key";
+
 /// The reference app, signed in for by one actor who holds `role`, with a Chord server on `chord_spec`.
 struct Rig {
     base: String,
@@ -210,9 +215,9 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
     let (addr, forever) = serve_chord(
         "127.0.0.1",
         0,
-        // SCOUT(web-reference-server-bound-chord-role) EDIT: set `join_ticket_key` here, and make each join this test
-        // drives carry a ticket minted with that key, or the join binds the lowest role.
+        // The browser joins with the ticket the app signs with the same key (chord/frames.md §4.1.1).
         BuildOpts {
+            join_ticket_key: Some(JoinTicketKey::new(CHORD_TICKET_SECRET).unwrap()),
             base_spec: chord_spec,
             doc_seed: repositories(),
             fixtures_dir: None,
@@ -240,9 +245,8 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
     );
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
     let keys = vec![("k1".to_string(), issuer.verifying_key())];
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: set the new `chord_ticket_key` in this AppConfig (the signing
-    // half of the key given to the Chord server's `join_ticket_key` above), or this test stops compiling.
     let cfg = AppConfig {
+        chord_ticket_key: ChordTicketKey::new(CHORD_TICKET_SECRET).unwrap(),
         dist: Dist::load(dist_dir()).unwrap(),
         chord_ws: format!("ws://{addr}/ws"),
         chord_session: "platform-demo".into(),

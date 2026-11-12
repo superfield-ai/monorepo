@@ -6,6 +6,11 @@
 //!   SF_HOST  — bind host (default 127.0.0.1).
 //!   SF_PROJECT — active project dir (default: the flagship Markdown editor,
 //!                `examples/markdown-editor`, relative to the repo root).
+//!   CHORD_JOIN_TICKET_KEY_FILE — a file holding the key join tickets are
+//!                verified with (at least 32 bytes; surrounding whitespace is
+//!                trimmed). A join binds the role its ticket carries. Unset,
+//!                every join is refused and only `/healthz`, `/chord/*` and
+//!                `/chord/validate` serve (chord/frames.md §4.1.1).
 //!
 //! On successful bind, prints ONE machine-readable JSON line to stdout —
 //! `{"url":"...","port":...}` — before any other output, so a test/CI
@@ -16,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use chord_server_rs::pin::verify_contract_pin;
 use chord_server_rs::server::{serve, BuildOpts};
+use chord_server_rs::ticket::JoinTicketKey;
 use serde_json::Value;
 
 fn repo_root() -> PathBuf {
@@ -60,10 +66,20 @@ async fn main() {
     let base_spec = read_json(&fixtures_dir.join("baseline.json"));
     let doc_seed = read_json(&fixtures_dir.join("seed.json"));
 
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: load the join-ticket verifying key from config/env (e.g.
-    // CHORD_JOIN_TICKET_KEY) and set `join_ticket_key`; refuse to boot, or bind every join to `watch`, when it is unset.
-    // A refusal to boot also breaks studio/test/chord-server-rs-conformance.test.ts, which spawns this binary.
+    let join_ticket_key = std::env::var("CHORD_JOIN_TICKET_KEY_FILE")
+        .ok()
+        .map(|path| {
+            let raw = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                panic!("failed to read CHORD_JOIN_TICKET_KEY_FILE {path}: {err}")
+            });
+            JoinTicketKey::new(raw.trim().as_bytes())
+                .unwrap_or_else(|err| panic!("CHORD_JOIN_TICKET_KEY_FILE {path}: {err}"))
+        });
+    if join_ticket_key.is_none() {
+        eprintln!("[chord-server-rs] CHORD_JOIN_TICKET_KEY_FILE is unset: every join is refused");
+    }
     let opts = BuildOpts {
+        join_ticket_key,
         base_spec,
         doc_seed,
         fixtures_dir: Some(fixtures_dir),

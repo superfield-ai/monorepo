@@ -66,10 +66,16 @@ cargo test -p chord-server-rs
 
 ```bash
 cargo run -p chord-server-rs --bin chord-server
-# PORT=0 SF_HOST=127.0.0.1 SF_PROJECT=examples/markdown-editor cargo run -p chord-server-rs --bin chord-server
+# PORT=0 SF_HOST=127.0.0.1 SF_PROJECT=examples/markdown-editor CHORD_JOIN_TICKET_KEY_FILE=/path/to/key cargo run -p chord-server-rs --bin chord-server
 ```
 
-<!-- SCOUT(web-reference-server-bound-chord-role) DOC: document the new join-ticket verifying key env (proposed CHORD_JOIN_TICKET_KEY) beside PORT, SF_HOST and SF_PROJECT, what happens when it is unset (refuse to boot, or bind every join to the lowest role), and that a join's role comes from its ticket. Add `verify_join_ticket` to the Public API list below. -->
+A join binds the role its app-signed `ticket` carries, never the role the join
+frame names (`chord/frames.md` §4.1.1). `CHORD_JOIN_TICKET_KEY_FILE` names a file
+holding the shared key (at least 32 bytes, surrounding whitespace trimmed). The app
+that holds the user's session mints tickets with the same key. Unset, the server
+still boots, and every join is refused with `bad-join`, so only `/healthz`,
+`/chord/*` and `/chord/validate` serve.
+
 Prints one JSON boot line (`{"url":...,"port":...}`) to stdout, then serves
 `/healthz`, `/ws`, and the frozen `chord/*` artifacts (plus the additive
 `POST /chord/validate` verdict endpoint — see `src/server.rs`) forever.
@@ -91,6 +97,9 @@ Prints one JSON boot line (`{"url":...,"port":...}`) to stdout, then serves
 - `session::{Hub, Session, Authority, is_allowed, op_capability}` — the
   authoritative in-session state and authority gate (frames.md §4/§6/§10).
 - `server::{build_app, serve, BuildOpts}` — the axum HTTP + `/ws` boot.
+  `BuildOpts::join_ticket_key` is the key join tickets are verified with.
+- `ticket::{JoinTicketKey, mint_join_ticket, verify_join_ticket}` — the
+  app-signed join ticket that carries a connection's role (frames.md §4.1.1).
 - `vamp::{run_checks, publish, Contract, Surface, VampReport}` — the
   publication checks and the publish they gate.
 - `path_contain::contained_path` — the shared containment guard (frames.md

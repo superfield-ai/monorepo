@@ -63,8 +63,10 @@ string, is rejected with `bad-message` (§5.1).
 This contract covers the **framework core only**. The core recognizes the following
 concepts:
 
-- An **actor** — an opaque string id supplied by the client at join.
-- A **role** — an opaque string supplied by the client at join (§4). The core assigns
+- An **actor** — an opaque string id named by the client at join, and matched against
+  the join ticket (§4.1.1).
+- A **role** — an opaque string bound by the server at join. It comes from the
+  app-signed join ticket (§4.1.1), never from the join frame alone. The core assigns
   no meaning to specific role strings except:
   - `"watch"` is **observe-only**: excluded from presence (§9) and, like any
     unprivileged role, denied every authority-gated op (§6).
@@ -112,14 +114,15 @@ rejected). Servers MUST NOT coerce types beyond what is stated.
 ### 4.1. `join`
 
 ```json
-{ "t": "join", "session": "<string>", "actor": "<string>",
+{ "t": "join", "session": "<string>", "actor": "<string>", "ticket": "<string?>",
   "role": "<string?>", "seed": "<string?>", "token": "<string?>" }
 ```
 
 - `session` (string, **required**) — the session id to enter.
 - `actor` (string, **required**) — the actor id to bind to this connection.
-- `role` (string, optional) — the **requested** role. If absent or not a string, the
-  bound role is `""` (empty string).
+- `ticket` (string) — the app-signed join ticket (§4.1.1). It names the role to bind.
+- `role` (string, optional) — a role the client asks for. A server that verifies
+  tickets ignores it.
 - `seed` (string, optional) — a version-of-record fixture **base name** that seeds a
   newly-created session's active spec (§10.4). If absent or not a string, treated as
   unset (baseline).
@@ -130,9 +133,14 @@ rejected). Servers MUST NOT coerce types beyond what is stated.
 MUST reply `{ "t": "error", "reason": "bad-join" }` and MUST NOT bind identity or create
 a session.
 
+**Ticket.** The server MUST then verify `ticket` (§4.1.1). If `ticket` is absent, not a
+string, not valid under the server's key, expired, or names another session or actor,
+the server MUST reply `{ "t": "error", "reason": "bad-join" }` and MUST NOT bind identity
+or create a session. A server with no ticket key refuses every join this way.
+
 **Effect (in order).** On a valid join the server MUST:
 1. Bind `client.sessionId = session`, `client.actor = actor`.
-2. Compute requested `role` (string, else `""`).
+2. Take `role` from the verified ticket. The frame's `role` field is never bound.
 3. Resolve `seed` (string, else unset); get-or-create the session (§10.4).
 4. Apply the `beforeJoin` downgrade seam **if an extension is present** (§6.5). The seam
    MAY only downgrade `role`; the resolved role is then bound.
@@ -141,10 +149,30 @@ a session.
    in the session** (§7, §8) — this delivers presence and full state to the joiner and
    updates presence for existing members.
 
-> **Role is asserted exactly once.** The join frame is the **only** place a client's
+> **Role is asserted exactly once.** The join ticket is the **only** place a client's
 > role is accepted. It is bound to the connection and MUST NEVER be re-read from any
 > later `doc-op` / `spec-op` / `nav` frame (C5). A later op that carries a `role` field
 > MUST have that field ignored entirely.
+
+### 4.1.1. Where the role comes from: the join ticket
+
+The browser writes the join frame, so the role cannot come from it. The app that holds
+the user's session (for the Melt reference web app, `GET /api/chord`) mints a **join
+ticket** and hands it to the client, which passes it on unchanged. The Chord server
+verifies it with a key it shares with that app and binds the role the ticket carries.
+
+- **Form.** `<payload hex>.<mac hex>`, lowercase hex. The payload is the UTF-8 JSON
+  object `{ "session": "<string>", "actor": "<string>", "role": "<string>", "exp": <unix seconds> }`.
+  The mac is HMAC-SHA256 of the payload bytes under the shared key (at least 32 bytes).
+- **Valid** when the mac verifies in constant time, the payload has all four fields with
+  those types, `exp` is later than the server's clock, and `session` and `actor` equal
+  the join frame's.
+- **Keys.** `chord-server-rs` reads its key from `CHORD_JOIN_TICKET_KEY_FILE`. The
+  reference web app reads the same key from `WEB_REFERENCE_CHORD_TICKET_KEY_FILE`.
+
+`chord-server-rs` implements this section. The TypeScript studio server
+(`studio/server`) predates it: it binds the requested role and applies its token seam
+(§6.5).
 
 ### 4.2. `doc-op`
 
@@ -358,10 +386,11 @@ policy is: **a tokenless privileged role claim on a token-gated session is downg
 `watch`, never rejected** — the join still succeeds, at reduced authority.
 
 For a **pure framework Chord server with no extension**, `beforeJoin` is inert: the
-requested role is bound as-is (subject to the authority gate at op time). Token
+ticket's role is bound as-is (subject to the authority gate at op time). Token
 interpretation and the downgrade policy itself are **studio tooling, out of the
 normative core** (§12). What IS normative here: the seam may only ever downgrade, and a
-gated join is never converted into a rejection by the core.
+gated join is never converted into a rejection by the core. The seam runs after the
+ticket check (§4.1.1): a join with no valid ticket is refused before it.
 
 ---
 
@@ -567,7 +596,8 @@ An implementation is a conformant Chord core server iff all hold:
 1. Accepts WebSocket upgrades only at `/ws`; one JSON object per message; `bad-json` on
    parse failure without closing (§1).
 2. Blank identity until join; role/actor/session stamped only by `join`, never re-read
-   from later ops (§1.5, §4.1).
+   from later ops (§1.5, §4.1). The role is the verified join ticket's; a join with no
+   valid ticket is refused with `bad-join` (§4.1.1).
 3. Implements the four inbound framework frames with the exact validation and apply
    semantics of §4.
 4. `doc-op` is LWW on `title`/`body` only, string-or-null only, silently skipping other
@@ -600,7 +630,8 @@ An implementation is a conformant Chord core server iff all hold:
 ## Summary
 
 - Chord is one JSON object per WebSocket message on `/ws`; identity is stamped
-  server-side only at `join` and never re-read from later ops.
+  server-side only at `join` and never re-read from later ops. The role comes from an
+  app-signed join ticket, never from the join frame alone.
 - Four inbound framework frames: `join`, `doc-op` (LWW title/body, string-or-null),
   `spec-op` (unvalidated replace, never touches authority), `nav` (NOT authority-gated,
   defaults docId to current / headingId to null).

@@ -49,9 +49,7 @@ function captureErrors(win: ChordGlobals & Window): void {
  */
 async function bootChord(
   mount: HTMLElement,
-  // SCOUT(web-reference-server-bound-chord-role) EDIT: replace `role: string` with `ticket: string` to match the new
-  // `/api/chord` body.
-  config: { ws: string; session: string; actor: string; role: string },
+  config: { ws: string; session: string; actor: string; ticket: string },
 ): Promise<Running> {
   const win = window as ChordGlobals & Window;
   // The client's module starts itself unless told not to. Set the flag before the module is loaded.
@@ -64,9 +62,8 @@ async function bootChord(
   win.Alpine = Alpine;
   Alpine.store("sf", { tick: 0, renderCount: 0, healMode: "valid", ok: true, diagnostics: 0 });
 
-  // SCOUT(web-reference-server-bound-chord-role) EDIT: pass the server-issued join ticket from `/api/chord` to the
-  // Chord store instead of `config.role`; the browser must not choose the role it joins with.
-  const store = new Store({ session: config.session, actor: config.actor, role: config.role, wsUrl: config.ws });
+  // The join carries the server-signed ticket and no role: the browser does not choose the role it joins with.
+  const store = new Store({ session: config.session, actor: config.actor, ticket: config.ticket, wsUrl: config.ws });
   win.__SF_STORE__ = store;
   const runtime = new Runtime({ store, schema, mount });
   win.__SF_RUNTIME_INSTANCE__ = runtime;
