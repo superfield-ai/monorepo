@@ -79,7 +79,19 @@ fn start_api(pg: &TestPg, db: &str, fake: &FakeProvider) -> Api {
 
 /// The Platform command for `db`, with Dave's configured engine at `base_url` serving `model`.
 fn platform_cmd(pg: &TestPg, db: &str, dir: &Path, base_url: &str, model: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    platform_cmd_of(common::defeat::shipped(), pg, db, dir, base_url, model)
+}
+
+/// As [`platform_cmd`], running the build `exe`.
+fn platform_cmd_of(
+    exe: &Path,
+    pg: &TestPg,
+    db: &str,
+    dir: &Path,
+    base_url: &str,
+    model: &str,
+) -> Command {
+    let mut cmd = Command::new(exe);
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir.join("data"))
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -104,6 +116,18 @@ fn platform_cmd(pg: &TestPg, db: &str, dir: &Path, base_url: &str, model: &str) 
 
 /// As [`start_api`], with Dave's provider at `base_url` serving `model`, reached with `provider_key`.
 fn start_api_on(pg: &TestPg, db: &str, base_url: &str, model: &str, provider_key: String) -> Api {
+    start_api_priced(pg, db, base_url, model, provider_key, true)
+}
+
+/// As [`start_api_on`], loading the test price catalog only when `priced`.
+fn start_api_priced(
+    pg: &TestPg,
+    db: &str,
+    base_url: &str,
+    model: &str,
+    provider_key: String,
+    priced: bool,
+) -> Api {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = Dir::new("api");
     let key_file = dir.0.join("provider.key");
@@ -127,13 +151,16 @@ fn start_api_on(pg: &TestPg, db: &str, base_url: &str, model: &str, provider_key
         r#"{"version":1,"currency":"USD","prices":[{"service":"dave","unit":"reply","unit_price_minor":100}]}"#,
     )
     .unwrap();
-    assert!(platform()
-        .arg("prices")
-        .arg("load")
-        .arg(&prices)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        !priced
+            || platform()
+                .arg("prices")
+                .arg("load")
+                .arg(&prices)
+                .status()
+                .unwrap()
+                .success()
+    );
     let (child, port) = common::spawn_ready(&mut platform());
     Api {
         child,
@@ -332,12 +359,155 @@ fn run_dave_command(token: &str, dir: &Path, command: &str) {
 
 // ---- The tests ----
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: add
-// `parallel_replies_on_a_one_cent_balance_admit_at_most_the_documented_number`: fund a tenant with one cent, send N
-// Dave messages at once with distinct `Idempotency-Key`s, and assert at most the bound billing.md states reach the
-// fake provider (the rest answer 402). Defeat: re-run the same test on the defeat build
-// (`common::defeat::build()` with `common::defeat::respawn(.., "skip-admission-reservation")`, or a defeat variant of
-// `start_api`, which today starts the shipped build only) and assert more than the bound reach the fake provider.
+/// How many parallel replies [`parallel_replies_on_a_one_cent_balance`] sends.
+const PARALLEL: usize = 6;
+
+/// Fund a new tenant with one cent, then send [`PARALLEL`] replies at once with distinct keys while the provider
+/// holds each call for a while. Answers the statuses, the provider calls, and the tenant's balance after.
+fn parallel_replies_on_a_one_cent_balance(
+    api: &mut Api,
+    fake: &FakeProvider,
+) -> (Vec<u16>, usize, i64) {
+    let a = claim(&api.origin);
+    let id = open(api, &a, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = say(api, &a, &id, Some("first"), "Hello Dave.");
+    assert_eq!(r.status, 402, "{}", r.body);
+    pay(
+        r.json()["billing_url"].as_str().unwrap(),
+        &a,
+        &api.origin,
+        1,
+    );
+    fake.delay(Duration::from_millis(1500));
+    let before = fake.count();
+    let url = format!("{}/v1/conversations/{id}/messages", api.origin);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(PARALLEL));
+    let threads: Vec<_> = (0..PARALLEL)
+        .map(|i| {
+            let (url, token, barrier) = (url.clone(), a.token.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let key = format!("parallel-{i}");
+                call(
+                    &url,
+                    "POST",
+                    Some(&token),
+                    Some(&key),
+                    Some(&json!({ "text": format!("Reply {i}, please.") })),
+                )
+            })
+        })
+        .collect();
+    let mut statuses: Vec<u16> = threads
+        .into_iter()
+        .map(|t| {
+            let r = t.join().unwrap();
+            assert!(matches!(r.status, 201 | 402), "{} {}", r.status, r.body);
+            r.status
+        })
+        .collect();
+    statuses.sort();
+    let balance: i64 = api
+        .db
+        .query(
+            "select ((select coalesce(sum(amount_minor), 0) from balance_credits where tenant_id = $1)
+                   - (select coalesce(sum(amount_minor), 0) from usage_ledger where tenant_id = $1))::text",
+            &[Some(&a.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (statuses, fake.count() - before, balance)
+}
+
+/// Criterion legacy-2 and the overdraft bound in `billing.md`: admission reserves each reply's estimated cost under a
+/// per-tenant lock, so parallel replies on a one-cent balance admit exactly one. The balance ends past zero by less
+/// than one reply's price, and every reservation has ended once. Defeat: the build that skips the reservation lets
+/// more than one reply reach the provider on the same cent.
+#[test]
+fn parallel_replies_on_a_one_cent_balance_admit_at_most_the_documented_number() {
+    let pg = melt_runtime::testpg::start();
+    let fake = FakeProvider::start();
+    let mut api = start_api(&pg, "dave_parallel", &fake);
+    let (statuses, called, balance) = parallel_replies_on_a_one_cent_balance(&mut api, &fake);
+    // One reply costs 100. The bound: one admitted reply past the one cent.
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 201).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(called, 1, "only the admitted reply reaches the provider");
+    assert_eq!(balance, 1 - 100);
+    assert!(
+        -balance < 100,
+        "the overdraft stays below one reply's price"
+    );
+    let ended = api
+        .db
+        .query(
+            "select status, count(*)::text from admission_reservations group by status order by status",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        ended,
+        vec![vec![Some("settled".to_string()), Some("1".to_string())]],
+        "the admitted reply's reservation settled once, and none is left open"
+    );
+
+    // Defeat run: the same requests on the build that skips the reservation over-admit.
+    let fake = FakeProvider::start();
+    let mut api = start_api(&pg, "dave_parallel_defeat", &fake);
+    let cmd = platform_cmd_of(
+        common::defeat::build(),
+        &pg,
+        "dave_parallel_defeat",
+        &api._dir.0,
+        &fake.base_url,
+        DAVE_MODEL,
+    );
+    let port = common::defeat::respawn(&mut api.child, cmd, "skip-admission-reservation");
+    api.origin = format!("http://127.0.0.1:{port}");
+    let (statuses, called, balance) = parallel_replies_on_a_one_cent_balance(&mut api, &fake);
+    assert!(
+        called > 1,
+        "without the reservation more than one reply reaches the provider: {statuses:?}"
+    );
+    assert!(
+        -balance >= 100,
+        "and the overdraft passes the bound: {balance}"
+    );
+}
+
+/// Criterion legacy-1 for Dave: with no price version loaded, a reply is refused with the same `503
+/// service_not_priced` body every service answers, and the provider is never called.
+#[test]
+fn an_empty_price_catalog_refuses_a_reply_like_every_service() {
+    let pg = melt_runtime::testpg::start();
+    let fake = FakeProvider::start();
+    let key = format!("fake-provider-key-{}", uuid::Uuid::new_v4().simple());
+    let api = start_api_priced(&pg, "dave_unpriced", &fake.base_url, DAVE_MODEL, key, false);
+    let a = claim(&api.origin);
+    let id = open(&api, &a, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = say(&api, &a, &id, Some("k"), "Hello Dave.");
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({ "error": "service_not_priced", "service": "dave", "unit": "reply" })
+    );
+    assert_eq!(fake.count(), 0);
+}
+
 #[test]
 fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_once() {
     let fake = FakeProvider::start();

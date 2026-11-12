@@ -122,8 +122,6 @@ fn create_db(pg: &TestPg, db: &str, data_dir: &Path, env: &[(&str, String)]) {
     );
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: tests other than the one that calls
-// `load_prices` file audits with no price catalog; load one (and fund the tenant) once unpriced admission refuses.
 fn start(pg: &TestPg, db: &str, env: &[(&str, String)]) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
@@ -700,6 +698,8 @@ fn the_pilot_fixture_audits_its_retained_snapshot_from_the_pinned_release() {
     let env = blueprint_env(&release, &digest);
     let db = "blueprint_pilot";
     let mut api = start(&pg, db, &env);
+    // Audits here are billable: load test prices and fund every tenant (`common/billing.rs`).
+    common::billing::price_and_fund_every_tenant(&mut Connection::connect(&opts(&pg, db)).unwrap());
     let a = claim(&api.origin);
     let clone = tenant_with_rules(&api, &a, &scratch);
     let tool = format!("blueprint-release/sha256:{digest}");
@@ -1158,6 +1158,10 @@ fn an_untrusted_evaluator_or_a_changed_release_never_publishes_a_result() {
 
     let env = blueprint_env(&bad_release, &bad_digest);
     let api = start(&pg, "blueprint_untrusted", &env);
+    // Audits here are billable: load test prices and fund every tenant (`common/billing.rs`).
+    common::billing::price_and_fund_every_tenant(
+        &mut Connection::connect(&opts(&pg, "blueprint_untrusted")).unwrap(),
+    );
     let a = claim(&api.origin);
     let clone = tenant_with_rules(&api, &a, &scratch);
     let name = "out-of-scope-and-mixed";
@@ -1187,6 +1191,10 @@ fn an_untrusted_evaluator_or_a_changed_release_never_publishes_a_result() {
     let digest = cut_release(&root, &head, &release);
     let env = blueprint_env(&release, &digest);
     let api = start(&pg, "blueprint_tampered", &env);
+    // Audits here are billable: load test prices and fund every tenant (`common/billing.rs`).
+    common::billing::price_and_fund_every_tenant(
+        &mut Connection::connect(&opts(&pg, "blueprint_tampered")).unwrap(),
+    );
     let a = claim(&api.origin);
     let clone = tenant_with_rules(&api, &a, &scratch);
     let commit = push_scenario(&api, &a, &clone, name);

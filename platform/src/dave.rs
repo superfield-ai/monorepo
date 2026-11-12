@@ -49,7 +49,7 @@ use serde_json::{json, Value};
 
 use crate::billing::{self, BillingError, ModelUsage, Recorded, UsageEvent};
 use crate::edge::{Api, SCOPE_AGENT_SELF, SCOPE_REPO_CREATE};
-use crate::payments::{self, Admission, PaymentError};
+use crate::payments::{self, PaymentError, Reserved};
 use crate::registry::uuid_shape;
 use crate::wire::valid_component;
 use crate::worker::Config;
@@ -1356,15 +1356,115 @@ async fn message_op(
         Err(()) => return Err(fail(500, "content_check_failed")),
     }
 
-    // 3. Admission, before the model is called. Then the prompt.
+    // 3. Admission, before the model is called. The reply's estimated cost is reserved under a per-tenant lock,
+    // so parallel replies cannot together pass a balance that covers one (`payments::reserve`).
+    let reservation = {
+        let (pool, tenant, origin) = (pool.clone(), prepared.tenant.clone(), origin.clone());
+        let identity = format!("dave:{id}:{key}");
+        blocking(move || {
+            let mut c = pool.get(Duration::from_secs(5)).map_err(pg)?;
+            c.batch_execute("begin").map_err(pg)?;
+            let reserved = payments::reserve(
+                &mut c,
+                &origin,
+                &tenant,
+                SERVICE,
+                UNIT,
+                &identity,
+                payments::Hold::Lease(RESERVATION_LEASE),
+            );
+            // A 402 commits too: it wrote only the tenant's billing page link, which its answer names.
+            match reserved {
+                Ok(r) => {
+                    c.batch_execute("commit").map_err(pg)?;
+                    match r {
+                        Reserved::Held(id) => Ok(id),
+                        Reserved::PaymentRequired(p) => Err((402, p.body())),
+                    }
+                }
+                Err(e) => {
+                    let _ = c.batch_execute("rollback");
+                    match e {
+                        PaymentError::Billing(BillingError::NotPriced { .. }) => {
+                            Err(not_priced(SERVICE, UNIT))
+                        }
+                        e => Err(pg(e)),
+                    }
+                }
+            }
+        })
+        .await?
+    };
+
+    // Everything after admission. The turn's record settles the reservation. Any other end releases it, once.
+    let answer = reply_after_admission(
+        config,
+        pool,
+        dave,
+        agent,
+        &prepared,
+        &id,
+        &key,
+        &text,
+        &origin,
+        &scopes,
+        &reservation,
+    )
+    .await;
+    let (pool, reservation) = (pool.clone(), reservation);
+    let released = blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(pg)?;
+        payments::release(&mut c, &reservation).map_err(pg)
+    })
+    .await;
+    if let Err((status, e)) = released {
+        // The lease ends the reservation if this release did not land.
+        eprintln!("dave: release reservation: {status} {e}");
+    }
+    answer
+}
+
+/// How long a Dave reply's reservation holds if Platform stops before the reply ends: longer than the longest
+/// model call (`PLATFORM_DAVE_TIMEOUT_SECS`, at most 300 seconds) plus the reply's actions.
+pub const RESERVATION_LEASE: Duration = Duration::from_secs(900);
+
+/// The answer to a billable request when no price is in force for its service and unit. Every service answers it.
+pub(crate) fn not_priced(service: &str, unit: &str) -> Answer {
+    (
+        503,
+        json!({ "error": "service_not_priced", "service": service, "unit": unit }),
+    )
+}
+
+/// The prompt, the model call, the actions, and the turn's record, for an admitted reply.
+#[allow(clippy::too_many_arguments)]
+async fn reply_after_admission(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    dave: &Arc<Dave>,
+    agent: &str,
+    prepared: &Prepared,
+    id: &str,
+    key: &str,
+    text: &str,
+    origin: &str,
+    scopes: &[String],
+    reservation: &str,
+) -> Result<Answer, Answer> {
+    let (id, key, text, origin) = (
+        id.to_string(),
+        key.to_string(),
+        text.to_string(),
+        origin.to_string(),
+    );
+    let root = config.root.clone();
     let stage = stage_of(&prepared.names, &prepared.pushed);
     let skill = stage.skill(prepared.mode);
     let chat = {
-        let (pool, tenant, id, origin, mode, names, pushed) = (
+        let (pool, tenant, id, mode, names, pushed) = (
             pool.clone(),
             prepared.tenant.clone(),
             id.clone(),
-            origin.clone(),
             prepared.mode,
             prepared.names.clone(),
             prepared.pushed.clone(),
@@ -1372,24 +1472,6 @@ async fn message_op(
         let text = text.clone();
         blocking(move || {
             let mut c = pool.get(Duration::from_secs(5)).map_err(pg)?;
-            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: reserve one reply's estimated cost
-            // under `dave:{id}:{key}` (or cap in-flight replies per tenant), so N parallel replies on a one-cent balance
-            // admit at most the documented number. This closure opens no transaction (autocommit on a pooled
-            // connection), so payments::admit must open its own transaction with the per-tenant lock, or Dave wraps the
-            // call in begin/commit.
-            match payments::admit(&mut c, &origin, &tenant, SERVICE, UNIT) {
-                Ok(Admission::Admitted) => {}
-                Ok(Admission::PaymentRequired(p)) => return Err((402, p.body())),
-                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: answer the same 503
-                // `service_not_priced` body (service, unit) as requests.rs; no test asserts `dave_not_priced` today,
-                // so only this line and any doc naming it change.
-                Err(PaymentError::Billing(BillingError::NotPriced { .. })) => {
-                    return Err(fail(503, "dave_not_priced"))
-                }
-                Err(e) => return Err(pg(e)),
-            }
-            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: release the reservation if `facts` (or `history`
-            // below) fails; these early returns come after admission and before the provider call.
             let facts = facts(&mut c, mode, &tenant, &names, &pushed)?;
             let mut messages = vec![ChatMessage {
                 role: "system",
@@ -1408,8 +1490,6 @@ async fn message_op(
         .await?
     };
 
-    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: a provider failure must release the reply's
-    // reservation exactly once; `record_turn` below settles it.
     // 4. The model call. A failure is not billed.
     let completion = {
         let (dave, chat) = (dave.clone(), chat);
@@ -1425,7 +1505,7 @@ async fn message_op(
     // 5. Dave's actions, under the customer's own principal and grants.
     let mut actions = Vec::new();
     for tool in completion.tool_calls.iter().take(MAX_ACTIONS) {
-        actions.push(act(config, skill, &scopes, agent, &prepared.tenant, tool).await);
+        actions.push(act(config, skill, scopes, agent, &prepared.tenant, tool).await);
     }
     let (names, pushed) = if actions.iter().any(|a| a["status"] == 201) {
         let (pool, root, tenant) = (pool.clone(), root.clone(), prepared.tenant.clone());
@@ -1473,10 +1553,10 @@ async fn message_op(
         model: Some(usage),
     };
     let (pool, id2, key2, text2) = (pool.clone(), id.clone(), key.clone(), text.clone());
-    let stored = doc.clone();
+    let (stored, reservation) = (doc.clone(), reservation.to_string());
     let recorded = blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(pg)?;
-        record_turn(&mut c, &id2, &key2, &text2, &stored, &event)
+        record_turn(&mut c, &id2, &key2, &text2, &stored, &event, &reservation)
     })
     .await?;
     match recorded {
@@ -1499,10 +1579,9 @@ enum Turn {
     Replayed(Value),
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: settle the reply's reservation inside this
-// begin/commit, next to `billing::record`, exactly once; the Replayed branch and the rollback path release it instead.
-/// Store the turn and record its usage in one transaction, so a reply is never kept unbilled or billed
-/// unkept. When the key was taken meanwhile, nothing is written and the stored reply is returned.
+/// Store the turn, record its usage, and settle its admission reservation in one transaction, so a reply is never
+/// kept unbilled or billed unkept. When the key was taken meanwhile, nothing is written and the stored reply is
+/// returned. The caller then releases the reservation.
 fn record_turn(
     c: &mut Connection,
     id: &str,
@@ -1510,6 +1589,7 @@ fn record_turn(
     text: &str,
     doc: &Value,
     event: &UsageEvent,
+    reservation: &str,
 ) -> Result<Turn, Answer> {
     c.batch_execute("begin").map_err(pg)?;
     let outcome = (|| {
@@ -1524,10 +1604,12 @@ fn record_turn(
         if inserted.rows.is_empty() {
             return Ok(None);
         }
-        match billing::record(c, event) {
-            Ok(Recorded::New(entry)) | Ok(Recorded::Replayed(entry)) => Ok(Some(entry)),
-            Err(e) => Err(pg(e)),
-        }
+        let entry = match billing::record(c, event) {
+            Ok(Recorded::New(entry)) | Ok(Recorded::Replayed(entry)) => entry,
+            Err(e) => return Err(pg(e)),
+        };
+        payments::settle(c, reservation).map_err(pg)?;
+        Ok(Some(entry))
     })();
     match outcome {
         Ok(Some(entry)) => {

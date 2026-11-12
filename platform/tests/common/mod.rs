@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod acceptance;
+pub mod billing;
 pub mod browser;
 pub mod ccsd;
 pub mod chromium;

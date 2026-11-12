@@ -1439,53 +1439,69 @@ async fn submit_op(
             return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
         }
 
-        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: this count and the insert below run with
-        // no lock, so parallel submits all pass; take a per-tenant lock (e.g. `pg_advisory_xact_lock(hashtext(tenant))`)
-        // in the same transaction as the balance check, the reservation and the insert.
-        // Bounded concurrent work quota check
-        let max_concurrent = crate::quota::tenant_concurrent_request_limit();
-        let r_count = c
-            .query(
-                "select count(*)::text from service_requests where tenant_id = $1::uuid
-                 and status in ('queued', 'running', 'cancel_pending', 'cleanup_pending')",
-                &[Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        let active_count: u64 = r_count
-            .rows
-            .first()
-            .and_then(|row| row[0].as_deref())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if active_count >= max_concurrent {
-            return Err((
-                429,
-                json!({
-                    "error": "quota_exceeded",
-                    "limit": "concurrent_requests"
-                }),
-            ));
-        }
-
         let id = uuid::Uuid::new_v4().to_string();
-
-        // 402 payment admission gate and price version pinning
-        let (price_version, usage_identity) = if defeat::on(Hook::SkipPaymentGate) {
-            (None, format!("usage:{id}"))
-        } else {
-            let max_v = c
-                .query("select max(version)::text from price_versions", &[])
+        // The quota count, the payment gate's reservation, and the record commit in one transaction. The
+        // reservation takes a per-tenant lock (`payments::reserve`), so parallel submits of one tenant are counted
+        // and charged one after another, and a submit that loses the idempotency race rolls its reservation back.
+        c.batch_execute("begin").map_err(dave::pg)?;
+        let admitted = (|| -> Result<bool, Answer> {
+            // Bounded concurrent work quota check
+            let max_concurrent = crate::quota::tenant_concurrent_request_limit();
+            let r_count = c
+                .query(
+                    &format!(
+                        "select count(*)::text from service_requests where tenant_id = $1::uuid
+                         and status in {}",
+                        crate::payments::ACTIVE_REQUEST_STATES
+                    ),
+                    &[Some(&tenant)],
+                )
                 .map_err(dave::pg)?;
-            let latest_version: Option<u32> = max_v
+            let active_count: u64 = r_count
                 .rows
                 .first()
-                .and_then(|r| r[0].as_deref())
-                .and_then(|s| s.parse().ok());
+                .and_then(|row| row[0].as_deref())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if active_count >= max_concurrent {
+                return Err((
+                    429,
+                    json!({
+                        "error": "quota_exceeded",
+                        "limit": "concurrent_requests"
+                    }),
+                ));
+            }
 
-            if let Some(pv) = latest_version {
+            // 402 payment admission gate and price version pinning. With no price version loaded, or none for this
+            // service, the request is refused before anything is written: a billable request never runs unbilled.
+            let usage_identity = format!("usage:{id}");
+            let price_version = if defeat::on(Hook::SkipPaymentGate) {
+                None
+            } else {
                 let billable_service = sub.kind.billable_service();
                 let default_unit = sub.kind.billable_unit();
-
+                let not_priced = |unit: &str| {
+                    (
+                        503,
+                        json!({
+                            "error": "service_not_priced",
+                            "service": billable_service,
+                            "unit": unit,
+                        }),
+                    )
+                };
+                let max_v = c
+                    .query("select max(version)::text from price_versions", &[])
+                    .map_err(dave::pg)?;
+                let Some(pv) = max_v
+                    .rows
+                    .first()
+                    .and_then(|r| r[0].as_deref())
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    return Err(not_priced(default_unit));
+                };
                 let p_query = c
                     .query(
                         "select unit from prices
@@ -1494,17 +1510,8 @@ async fn submit_op(
                         &[Some(&pv.to_string()), Some(billable_service), Some(default_unit)],
                     )
                     .map_err(dave::pg)?;
-
-                let priced_unit = p_query.rows.first().and_then(|r| r[0].clone());
-                let Some(unit) = priced_unit else {
-                    return Err((
-                        503,
-                        json!({
-                            "error": "service_not_priced",
-                            "service": billable_service,
-                            "unit": default_unit,
-                        }),
-                    ));
+                let Some(unit) = p_query.rows.first().and_then(|r| r[0].clone()) else {
+                    return Err(not_priced(default_unit));
                 };
 
                 let origin = if sub.origin.is_empty() {
@@ -1512,151 +1519,141 @@ async fn submit_op(
                 } else {
                     sub.origin.clone()
                 };
-
-                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: admit must reserve the estimated
-                // cost (one unit at price `pv`) in the same transaction as the balance check, keyed by `usage:{id}`,
-                // so concurrent requests cannot together pass a balance that covers one.
-                match crate::payments::admit(&mut c, &origin, &tenant, billable_service, &unit) {
-                    Ok(crate::payments::Admission::Admitted) => {}
-                    Ok(crate::payments::Admission::PaymentRequired(p)) => {
+                match crate::payments::reserve(
+                    &mut c,
+                    &origin,
+                    &tenant,
+                    billable_service,
+                    &unit,
+                    &usage_identity,
+                    crate::payments::Hold::Request(&id),
+                ) {
+                    Ok(crate::payments::Reserved::Held(_)) => {}
+                    Ok(crate::payments::Reserved::PaymentRequired(p)) => {
                         return Err((402, p.body()));
                     }
                     Err(crate::payments::PaymentError::Billing(
                         crate::billing::BillingError::NotPriced { .. },
-                    )) => {
-                        return Err((
-                            503,
-                            json!({
-                                "error": "service_not_priced",
-                                "service": billable_service,
-                                "unit": unit,
-                            }),
-                        ));
-                    }
+                    )) => return Err(not_priced(&unit)),
                     Err(e) => return Err(dave::pg(e)),
                 }
+                Some(pv)
+            };
 
-                (Some(pv), format!("usage:{id}"))
-            } else {
-                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: no price version loaded must
-                // refuse with `503 service_not_priced`, the same body (service, unit) as the unpriced-unit refusal
-                // above, before any snapshot or dispatch is written. Today the request runs and is never billed. Dave
-                // answers `dave_not_priced` today (dave.rs) and must move to this same body.
-                (None, format!("usage:{id}"))
+            let mut params = serde_json::Map::from_iter([(
+                sub.kind.param().to_string(),
+                Value::from(sub.param.as_str()),
+            )]);
+            // A CI request pins its workflow and the sandbox Platform selects for CI today (`ci_runs.rs`).
+            if let Some(w) = &sub.workflow_digest {
+                params.insert(crate::ci_runs::WORKFLOW_FIELD.into(), w.as_str().into());
+                params.insert("sandbox".into(), crate::ci_runs::SANDBOX.into());
             }
-        };
+            let params = Value::Object(params).to_string();
 
-        let mut params = serde_json::Map::from_iter([(
-            sub.kind.param().to_string(),
-            Value::from(sub.param.as_str()),
-        )]);
-        // A CI request pins its workflow and the sandbox Platform selects for CI today (`ci_runs.rs`).
-        if let Some(w) = &sub.workflow_digest {
-            params.insert(crate::ci_runs::WORKFLOW_FIELD.into(), w.as_str().into());
-            params.insert("sandbox".into(), crate::ci_runs::SANDBOX.into());
-        }
-        let params = Value::Object(params).to_string();
+            let project_id: Option<String> = c
+                .query(
+                    "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
+                    &[Some(&tenant), Some(&sub.repository)],
+                )
+                .map_err(dave::pg)?
+                .rows
+                .first()
+                .and_then(|row| row[0].clone());
 
-        let project_id: Option<String> = c
-            .query(
-                "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
-                &[Some(&tenant), Some(&sub.repository)],
-            )
-            .ok()
-            .and_then(|r| r.rows.first().and_then(|row| row[0].clone()));
-
-        // SCOUT(platform-request-storage-released-and-bounded) EDIT: before materializing (up to 25 MiB plus a pin ref),
-        // either set an expiry on the snapshot at admission or count the tenant's live snapshot bytes against a tenant
-        // quota and refuse (`429 quota_exceeded`, limit `snapshot_bytes`) when it is full.
-        // Materialize or durably pin an authorized immutable source snapshot before accepting executable work
-        let snap_manifest = pin_and_materialize_snapshot(
-            &root,
-            &tenant,
-            project_id.as_deref(),
-            &sub.repository,
-            &sub.commit_sha,
-        )?;
-
-        let content_manifest_json = serde_json::to_string(&snap_manifest.files)
-            .unwrap_or_else(|_| "[]".to_string());
-        let total_size_str = snap_manifest.size_bytes.to_string();
-        c.query(
-            "insert into source_snapshots (snapshot_id, tenant_id, project_id, repository, commit_sha,
-                tree_sha, manifest_digest, content_manifest, pinned_ref, size_bytes, status)
-             values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, 'materialized')
-             on conflict (snapshot_id) do nothing",
-            &[
-                Some(&snap_manifest.snapshot_id),
-                Some(&tenant),
+            // SCOUT(platform-request-storage-released-and-bounded) EDIT: before materializing (up to 25 MiB plus a pin ref),
+            // either set an expiry on the snapshot at admission or count the tenant's live snapshot bytes against a tenant
+            // quota and refuse (`429 quota_exceeded`, limit `snapshot_bytes`) when it is full.
+            // Materialize or durably pin an authorized immutable source snapshot before accepting executable work
+            let snap_manifest = pin_and_materialize_snapshot(
+                &root,
+                &tenant,
                 project_id.as_deref(),
-                Some(&sub.repository),
-                Some(&sub.commit_sha),
-                Some(&snap_manifest.tree_sha),
-                Some(&snap_manifest.manifest_digest),
-                Some(&content_manifest_json),
-                Some(&snap_manifest.pinned_ref),
-                Some(&total_size_str),
-            ],
-        )
-        .map_err(dave::pg)?;
+                &sub.repository,
+                &sub.commit_sha,
+            )?;
 
-        let pv_str = price_version.map(|v| v.to_string());
-        // The record and its dispatch identity commit together. A request is never admitted without the one
-        // executor operation ID every later attempt uses (`dispatch.rs`).
-        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: move this begin above the quota count and the
-        // payments::admit call, so the per-tenant lock, balance check, reservation and the request insert share one
-        // transaction; the rollback on the `!is_new` path then releases the reservation of a lost idempotency race.
-        c.batch_execute("begin").map_err(dave::pg)?;
-        let admitted = (|| -> Result<bool, Answer> {
-        let inserted = c
-            .query(
-                "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
-                    repository, commit_sha, params, request_digest, policy_version, request_version, project_id,
-                    price_version, usage_identity, snapshot_id, manifest_digest)
-                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid, $13::int, $14, $15::uuid, $16)
-                 on conflict (tenant_id, idempotency_key) do nothing returning request_id::text",
+            let content_manifest_json = serde_json::to_string(&snap_manifest.files)
+                .unwrap_or_else(|_| "[]".to_string());
+            let total_size_str = snap_manifest.size_bytes.to_string();
+            c.query(
+                "insert into source_snapshots (snapshot_id, tenant_id, project_id, repository, commit_sha,
+                    tree_sha, manifest_digest, content_manifest, pinned_ref, size_bytes, status)
+                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, 'materialized')
+                 on conflict (snapshot_id) do nothing",
                 &[
-                    Some(&id),
+                    Some(&snap_manifest.snapshot_id),
                     Some(&tenant),
-                    Some(&sub.agent),
-                    Some(&sub.idempotency_key),
-                    Some(sub.kind.as_str()),
+                    project_id.as_deref(),
                     Some(&sub.repository),
                     Some(&sub.commit_sha),
-                    Some(&params),
-                    Some(&digest),
-                    Some(&policy_version),
-                    Some(REQUEST_VERSION),
-                    project_id.as_deref(),
-                    pv_str.as_deref(),
-                    Some(&usage_identity),
-                    Some(&snap_manifest.snapshot_id),
+                    Some(&snap_manifest.tree_sha),
                     Some(&snap_manifest.manifest_digest),
+                    Some(&content_manifest_json),
+                    Some(&snap_manifest.pinned_ref),
+                    Some(&total_size_str),
                 ],
             )
             .map_err(dave::pg)?;
-        if inserted.rows.is_empty() {
-            return Ok(false);
-        }
-        crate::dispatch::admit(
-            &mut c,
-            &crate::dispatch::Admission {
-                request_id: &id,
-                tenant_id: &tenant,
-                tool_version: &tool_version,
-                policy_version: &policy_version,
-                commit_sha: &sub.commit_sha,
-                snapshot_id: &snap_manifest.snapshot_id,
-                manifest_digest: &snap_manifest.manifest_digest,
-            },
-        )?;
-        Ok(true)
+
+            let pv_str = price_version.map(|v| v.to_string());
+            // The record and its dispatch identity commit together. A request is never admitted without the one
+            // executor operation ID every later attempt uses (`dispatch.rs`).
+            let inserted = c
+                .query(
+                    "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
+                        repository, commit_sha, params, request_digest, policy_version, request_version, project_id,
+                        price_version, usage_identity, snapshot_id, manifest_digest)
+                     values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid, $13::int, $14, $15::uuid, $16)
+                     on conflict (tenant_id, idempotency_key) do nothing returning request_id::text",
+                    &[
+                        Some(&id),
+                        Some(&tenant),
+                        Some(&sub.agent),
+                        Some(&sub.idempotency_key),
+                        Some(sub.kind.as_str()),
+                        Some(&sub.repository),
+                        Some(&sub.commit_sha),
+                        Some(&params),
+                        Some(&digest),
+                        Some(&policy_version),
+                        Some(REQUEST_VERSION),
+                        project_id.as_deref(),
+                        pv_str.as_deref(),
+                        Some(&usage_identity),
+                        Some(&snap_manifest.snapshot_id),
+                        Some(&snap_manifest.manifest_digest),
+                    ],
+                )
+                .map_err(dave::pg)?;
+            if inserted.rows.is_empty() {
+                return Ok(false);
+            }
+            crate::dispatch::admit(
+                &mut c,
+                &crate::dispatch::Admission {
+                    request_id: &id,
+                    tenant_id: &tenant,
+                    tool_version: &tool_version,
+                    policy_version: &policy_version,
+                    commit_sha: &sub.commit_sha,
+                    snapshot_id: &snap_manifest.snapshot_id,
+                    manifest_digest: &snap_manifest.manifest_digest,
+                },
+            )?;
+            Ok(true)
         })();
         let is_new = match admitted {
             Ok(is_new) => {
                 c.batch_execute(if is_new { "commit" } else { "rollback" })
                     .map_err(dave::pg)?;
                 is_new
+            }
+            // A 402 wrote only the tenant's billing page link, which its answer names, so it commits. It holds no
+            // reservation: `payments::reserve` reserves only when it admits.
+            Err(e) if e.0 == 402 => {
+                c.batch_execute("commit").map_err(dave::pg)?;
+                return Err(e);
             }
             // SCOUT(platform-request-storage-released-and-bounded) EDIT: an Err from the admitted transaction also orphans
             // the snapshot dir, pin ref and source_snapshots row; release them (or set expires_at on the row) before
@@ -1773,10 +1770,25 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
             quantity: post.quantity.unwrap_or(1),
             model: post.model,
         };
-        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT (conditional): unless
-        // platform-remove-caller-as-executor-routes deletes this caller usage route first, settle the request's admission
-        // reservation in the same transaction as this `billing::record`, under the pinned usage identity.
-        match crate::billing::record(&mut c, &event) {
+        // The usage and the end of the request's admission reservation commit together.
+        c.batch_execute("begin").map_err(dave::pg)?;
+        let recorded = crate::billing::record(&mut c, &event).and_then(|rec| {
+            crate::payments::reconcile_request(&mut c, &post.request_id)
+                .map(|_| rec)
+                .map_err(|e| match e {
+                    crate::payments::PaymentError::Billing(b) => b,
+                    other => crate::billing::BillingError::Invalid(other.to_string()),
+                })
+        });
+        match &recorded {
+            Ok(_) => {
+                c.batch_execute("commit").map_err(dave::pg)?;
+            }
+            Err(_) => {
+                let _ = c.batch_execute("rollback");
+            }
+        }
+        match recorded {
             Ok(rec) => {
                 let entry = match &rec {
                     crate::billing::Recorded::New(e) => e,
@@ -1810,12 +1822,11 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
     .await
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: settle the admission reservation here exactly
-// once (convert it to this usage row under the same identity); a failed, canceled or expired run releases it, and a
-// crash between admission and completion is reconciled by the sweep. The "no price version" early return goes away.
 /// Record the usage event of a request whose dispatched run succeeded, under the usage identity admission pinned
-/// (`billing.md`: every billable operation records one usage event, and a retry never bills twice). A request
-/// admitted with no price version records none. Runs inside the dispatcher's result transaction.
+/// (`billing.md`: every billable operation records one usage event, and a retry never bills twice). Admission
+/// refuses a request when no price is in force, so only a request admitted under the `skip-payment-gate` defeat
+/// hook carries no price version, and it records none. Runs inside the dispatcher's result transaction, which then
+/// settles the request's admission reservation (`payments::reconcile_request`).
 pub(crate) fn record_completion_usage(c: &mut Connection, request_id: &str) -> Result<(), Answer> {
     let r = c
         .query(
@@ -2685,9 +2696,8 @@ async fn cleanup_retention_op(
         let cleaned_requests = r.rows.len();
         for row in &r.rows {
             let req_id = row[0].as_deref().unwrap_or("");
-            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: expiry must not touch reservations; a request
-            // gets `expires_at` only once its result is recorded or it is canceled, and both paths already settled or
-            // released its reservation, so a release here would be a second one.
+            // Expiry leaves admission reservations alone. A request gets `expires_at` only once its result is
+            // recorded or it is canceled, and both paths already ended its reservation.
             let _ = c.query(
                 "update service_requests set status = 'expired' where request_id = $1::uuid",
                 &[Some(req_id)],

@@ -79,8 +79,6 @@ impl Drop for Api {
     }
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: this file files service requests with no price
-// catalog loaded; load one and fund the tenant here once unpriced admission answers 503.
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let platform = || {

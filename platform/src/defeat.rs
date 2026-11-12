@@ -31,9 +31,9 @@ pub enum Hook {
     // `record_completion_usage`.
     /// Post a request's usage under a new identity, so a retry bills again.
     ChangeUsageIdentity,
-    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: add Hook::SkipAdmissionReservation here (doc comment and
-    // variant): payments::admit skips the reservation insert when armed, so the parallel Dave test over-admits on the
-    // defeat build.
+    /// Admit a billable request on the balance check alone: take no per-tenant lock and hold no reservation, so
+    /// concurrent requests all pass a balance that covers one (`payments.rs`).
+    SkipAdmissionReservation,
     // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: this hook's only gate is
     // `defeat::on(Hook::PublishMetadataBeforeBytes)` in `publish_locked`, which is deleted; retire the hook, its NAMES row
     // below, `defeat_run_publish_metadata_before_bytes` in tests/service_requests.rs, tests/common/defeat.rs,
@@ -125,13 +125,11 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 28] = [
+    const NAMES: [(&str, Hook); 29] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
-        // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: add the ("skip-admission-reservation",
-        // Hook::SkipAdmissionReservation) row; the array length 28 grows by one (and tests/defeat_hooks.rs and
-        // architecture.md's hook list name it).
+        ("skip-admission-reservation", Hook::SkipAdmissionReservation),
         // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: retire this row with Hook::ChangeUsageIdentity (its
         // gate in `requests::usage_op` is deleted); the array length shrinks by one.
         ("change-usage-identity", Hook::ChangeUsageIdentity),

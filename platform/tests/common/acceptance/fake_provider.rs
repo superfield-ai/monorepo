@@ -20,6 +20,8 @@ struct FakeState {
     requests: Vec<(Option<String>, Value)>,
     /// Scripted answers, in order. When empty, a plain reply.
     script: VecDeque<(u16, Value)>,
+    /// How long each answer waits after the request is recorded, so a test can hold calls in flight together.
+    delay: Duration,
 }
 
 pub struct FakeProvider {
@@ -69,13 +71,15 @@ impl FakeProvider {
                             .unwrap()
                             .to_bytes();
                         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                        let (status, answer) = {
+                        let (status, answer, delay) = {
                             let mut s = state.lock().unwrap();
                             s.requests.push((auth, body));
-                            s.script.pop_front().unwrap_or_else(|| {
+                            let (status, answer) = s.script.pop_front().unwrap_or_else(|| {
                                 (200, completion("Fake model reply.", Value::Null, 50, 10))
-                            })
+                            });
+                            (status, answer, s.delay)
                         };
+                        tokio::time::sleep(delay).await;
                         let mut res = http::Response::new(full(answer.to_string()));
                         *res.status_mut() = StatusCode::from_u16(status).unwrap();
                         res.headers_mut().insert(
@@ -104,6 +108,11 @@ impl FakeProvider {
             .unwrap()
             .script
             .push_back((status, answer));
+    }
+
+    /// Hold every later answer for `delay` after its request is recorded.
+    pub fn delay(&self, delay: Duration) {
+        self.state.lock().unwrap().delay = delay;
     }
 
     /// Every request so far: its `Authorization` header and its JSON body.
