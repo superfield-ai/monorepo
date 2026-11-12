@@ -1364,6 +1364,10 @@ async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_challenge"),
+        // A rotation to a key that became an agent's after its challenge was issued.
+        Some((400, reply)) if refusal(&reply).reason == "invalid_target_public_key" => {
+            error(StatusCode::BAD_REQUEST, "invalid_target_public_key")
+        }
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_proof"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),

@@ -7,6 +7,9 @@
 //! - No caller can provision a recovery key afterwards: not an outsider who knows a tenant ID, not the tenant's own
 //!   agent. Revocation is gone; rotation is the only way to change the key, and a superseded key is refused.
 //! - Every route that makes or changes a tenant or a key leaves each tenant exactly one active recovery key.
+//! - Rotation is one transaction: a fault after any of its statements keeps the old key active
+//!   (`platform-recovery-key-rotation-one-transaction`). A rotation target that is an agent's key is refused, and
+//!   an enrollment rechecks the owner key in the transaction that inserts the agent.
 //! - Wrong-tenant and replay rejection, and no plaintext secret in any emitted record.
 //!
 //! Defeat run, a temporary code change and never a hook: re-open `action=provision` for a tenant with no active key in
@@ -895,11 +898,260 @@ fn every_route_that_makes_or_changes_a_tenant_or_key_keeps_exactly_one_active_ke
     assert_eq!(check(&mut conn, "a refused restoration"), (2, 1));
 }
 
-// SCOUT(platform-recovery-key-rotation-one-transaction) TEST: add
-// `a_fault_after_any_rotation_statement_leaves_one_active_key` (inject a fault after the supersede and after the insert,
-// e.g. kill the connection or a statement-timeout hook; the tenant still has exactly one active key, checked with
-// `tenants_without_exactly_one_active_key`) and `rotating_to_an_enrolled_agent_key_is_refused` (target = an agent's
-// public key answers 400 and the old key stays active). Defeat: split the transaction and the fault test fails.
+/// The tenant of a claimed agent, read from the database.
+fn tenant_of(conn: &mut Connection, agent_id: &str) -> String {
+    conn.query(
+        "select tenant_id::text from agents where agent_id = $1::uuid",
+        &[Some(agent_id)],
+    )
+    .unwrap()
+    .rows[0][0]
+        .clone()
+        .unwrap()
+}
+
+/// The tenant's active recovery keys.
+fn active_keys(conn: &mut Connection, tenant: &str) -> Vec<String> {
+    conn.query(
+        "select public_key from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
+        &[Some(tenant)],
+    )
+    .unwrap()
+    .rows
+    .into_iter()
+    .map(|r| r[0].clone().unwrap())
+    .collect()
+}
+
+/// `POST /v1/recovery-keys/challenges` with a target key, for `rotate` and `enroll`.
+fn rk_target_challenge(
+    port: u16,
+    tenant: &str,
+    action: &str,
+    owner: &RecoveryKey,
+    target: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "tenant_id": tenant,
+        "action": action,
+        "public_key": owner.public(),
+        "target_public_key": target,
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/v1/recovery-keys/challenges", None, &body);
+    (status, json_of(&body))
+}
+
+/// `POST /v1/recovery-keys` with the owner's signature over `doc`.
+fn rk_submit(port: u16, owner: &RecoveryKey, doc: &serde_json::Value) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "challenge_id": doc["challenge_id"],
+        "public_key": owner.public(),
+        "signature": owner.sign(doc["message"].as_str().unwrap()),
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/v1/recovery-keys", None, &body);
+    (status, json_of(&body))
+}
+
+/// PLAT-N-2: rotation is one transaction. A fault after each of its statements (the tenant lock, the supersede of
+/// the old key, and the insert of the new one, at commit) leaves the tenant exactly one active key: the old one.
+/// Each fault is a trigger that raises, as a dropped connection or a statement timeout would fail the statement.
+///
+/// Defeat run, a temporary code change and never a hook: run the statements of `complete_recovery_key_rotate` on
+/// the bare connection instead of `c.transaction`, and the fault after the supersede leaves the tenant no active key.
+#[test]
+fn a_fault_after_any_rotation_statement_leaves_one_active_key() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_rotation_fault";
+    let api = start_api(&pg, db_name);
+    let port = api.port;
+    let mut conn = db(&pg, db_name);
+    let (address, _) = browser_pairing(port);
+    let claimed = common::recovery::claim(&format!("http://127.0.0.1:{port}"), &address);
+    let tenant = tenant_of(&mut conn, &claimed.agent_id);
+    let owner = claimed.recovery;
+    conn.batch_execute(
+        "create function rotation_fault() returns trigger language plpgsql as $$
+         begin raise exception 'injected rotation fault'; end $$",
+    )
+    .unwrap();
+    let faults = [
+        (
+            "after the tenant lock",
+            "create trigger rotation_fault before update on tenant_recovery_keys
+             for each row execute function rotation_fault()",
+        ),
+        (
+            "after the supersede",
+            "create trigger rotation_fault before insert on tenant_recovery_keys
+             for each row execute function rotation_fault()",
+        ),
+        (
+            "after the insert, at commit",
+            "create constraint trigger rotation_fault after insert on tenant_recovery_keys
+             deferrable initially deferred for each row execute function rotation_fault()",
+        ),
+    ];
+    for (step, trigger) in faults {
+        conn.batch_execute(trigger).unwrap();
+        let next = RecoveryKey::new();
+        let (status, doc) = rk_target_challenge(port, &tenant, "rotate", &owner, &next.public());
+        assert_eq!(status, 201, "{step}: {doc}");
+        let (status, body) = rk_submit(port, &owner, &doc);
+        assert_ne!(
+            status, 200,
+            "{step}: the fault did not fail the rotation: {body}"
+        );
+        conn.batch_execute("drop trigger rotation_fault on tenant_recovery_keys")
+            .unwrap();
+        let bad = tenants_without_exactly_one_active_key(&mut conn);
+        assert!(bad.is_empty(), "a fault {step}: {bad:?}");
+        assert_eq!(
+            active_keys(&mut conn, &tenant),
+            vec![owner.public()],
+            "a fault {step} changed the active key"
+        );
+    }
+    // With no fault, the same key rotates.
+    let next = RecoveryKey::new();
+    let (status, doc) = rk_target_challenge(port, &tenant, "rotate", &owner, &next.public());
+    assert_eq!(status, 201, "{doc}");
+    let (status, body) = rk_submit(port, &owner, &doc);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(active_keys(&mut conn, &tenant), vec![next.public()]);
+    assert!(tenants_without_exactly_one_active_key(&mut conn).is_empty());
+}
+
+/// PLAT-N-9: a rotation target that is an agent's key is refused, at the challenge and again inside the rotation
+/// transaction for an agent enrolled after the challenge. The old key stays active.
+#[test]
+fn rotating_to_an_enrolled_agent_key_is_refused() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_rotation_agent_key";
+    let api = start_api(&pg, db_name);
+    let port = api.port;
+    let mut conn = db(&pg, db_name);
+    let (address, _) = browser_pairing(port);
+    let claimed = common::recovery::claim(&format!("http://127.0.0.1:{port}"), &address);
+    let tenant = tenant_of(&mut conn, &claimed.agent_id);
+    let owner = claimed.recovery;
+
+    // The tenant's own agent key is refused as the target.
+    let (status, body) =
+        rk_target_challenge(port, &tenant, "rotate", &owner, &claimed.agent.public());
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_target_public_key")),
+        "{body}"
+    );
+    assert_eq!(active_keys(&mut conn, &tenant), vec![owner.public()]);
+
+    // A key that becomes an agent's after the challenge was issued is refused at submission.
+    let x = RecoveryKey::new();
+    let (status, doc) = rk_target_challenge(port, &tenant, "rotate", &owner, &x.public());
+    assert_eq!(status, 201, "{doc}");
+    let (other, _) = browser_pairing(port);
+    let other_rk = RecoveryKey::new();
+    let (status, c) = claim_challenge(port, &other, &x, &other_rk.public());
+    assert_eq!(status, 201, "{c}");
+    let (status, body) = claim_submit(port, &c, &x, Some(other_rk.proof(&c)));
+    assert_eq!(status, 201, "x is an agent now: {body}");
+    let (status, body) = rk_submit(port, &owner, &doc);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_target_public_key")),
+        "{body}"
+    );
+    assert_eq!(active_keys(&mut conn, &tenant), vec![owner.public()]);
+    assert!(tenants_without_exactly_one_active_key(&mut conn).is_empty());
+}
+
+/// PLAT-N-9: enrollment checks the owner key in the transaction that inserts the agent. A rotation that commits
+/// after the route's first check, while the proofs are verified, wins: the enrollment answers `401 key_superseded`
+/// and adds no agent. The rotation is injected by a trigger on the consumption of the new agent's challenge, the
+/// last write before the insert.
+///
+/// Defeat run, a temporary code change: drop the owner-key recheck from `complete_enrollment`, and the enrollment
+/// answers 201.
+#[test]
+fn an_enrollment_approved_by_a_key_rotated_away_meanwhile_is_refused() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_enroll_recheck";
+    let api = start_api(&pg, db_name);
+    let port = api.port;
+    let mut conn = db(&pg, db_name);
+    let (address, _) = browser_pairing(port);
+    let claimed = common::recovery::claim(&format!("http://127.0.0.1:{port}"), &address);
+    let tenant = tenant_of(&mut conn, &claimed.agent_id);
+    let owner = claimed.recovery;
+
+    let y = RecoveryKey::new();
+    let (status, approval) = rk_target_challenge(port, &tenant, "enroll", &owner, &y.public());
+    assert_eq!(status, 201, "{approval}");
+    let (address_y, _) = browser_pairing(port);
+    let body = serde_json::json!({
+        "tenant_id": tenant, "pairing_address": address_y, "public_key": y.public(),
+    })
+    .to_string();
+    let (status, c) = http(
+        port,
+        "POST",
+        "/v1/agent-enrollments/challenges",
+        None,
+        &body,
+    );
+    assert_eq!(status, 201, "{c}");
+    let c = json_of(&c);
+
+    let rotated = RecoveryKey::new();
+    conn.batch_execute(&format!(
+        "create function rotate_meanwhile() returns trigger language plpgsql as $$
+         begin
+           update tenant_recovery_keys set status = 'superseded', revoked_at = now()
+             where tenant_id = '{tenant}'::uuid and status = 'active';
+           insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at)
+             values ('{tenant}'::uuid, '{}', 'active', now());
+           return new;
+         end $$;
+         create trigger rotate_meanwhile after update on auth_challenges for each row
+           when (new.id = '{}'::uuid and old.consumed_at is null)
+           execute function rotate_meanwhile();",
+        rotated.public(),
+        c["challenge_id"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let submission = serde_json::json!({
+        "tenant_id": tenant,
+        "owner_proof": {
+            "challenge_id": approval["challenge_id"],
+            "public_key": owner.public(),
+            "signature": owner.sign(approval["message"].as_str().unwrap()),
+        },
+        "agent_proof": {
+            "id": c["challenge_id"],
+            "public_key": y.public(),
+            "signature": y.sign(c["message"].as_str().unwrap()),
+        },
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/v1/agent-enrollments", None, &submission);
+    assert_eq!(
+        (status, json_of(&body)["error"].as_str()),
+        (401, Some("key_superseded")),
+        "an approval by a rotated-away key enrolled an agent: {body}"
+    );
+    assert_eq!(active_keys(&mut conn, &tenant), vec![rotated.public()]);
+    assert_eq!(
+        count(
+            &mut conn,
+            &format!("select count(*)::text from agents where tenant_id = '{tenant}'::uuid")
+        ),
+        1
+    );
+    assert!(tenants_without_exactly_one_active_key(&mut conn).is_empty());
+}
+
 #[test]
 fn owner_recovery_key_rotation_refused_revocation_and_records() {
     let pg = melt_runtime::testpg::start();
