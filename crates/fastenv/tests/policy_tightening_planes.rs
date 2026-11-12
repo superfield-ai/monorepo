@@ -16,6 +16,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fastenv::activation::fixture::FixtureSigner;
 use fastenv::activation::{
@@ -23,7 +24,9 @@ use fastenv::activation::{
 };
 use fastenv::journal::{Clock, Journal, Options, SystemClock};
 use fastenv::ns::nest::tighten::{Narrowing, Plane};
-use fastenv::relay::{Declarations, Setup, SystemResolver};
+use fastenv::relay::{
+    self, Class, Declarations, Declared, Defeat, Open, Setup, SystemResolver, Target, RELAY_FD_BASE,
+};
 use fastenv::socket_grant::{Authority, Enrollment, Grant, Peer, PeerProof, POLICY_FENCED};
 use fastenv::tighten_planes::{CredentialPlane, RelayPlane, TokenPlane};
 
@@ -202,9 +205,6 @@ fn the_credential_plane_withdraws_prepared_records_and_reports_a_consumed_receip
 
 // ---- relays --------------------------------------------------------------------------------------------------
 
-// SCOUT(fastenv-egress-slots-survive-and-revoke) TEST: add an assertion (or a test
-// `the_relay_plane_reports_a_live_pair_after_revoke_as_residue`) that `residual` names a revoked
-// relay whose `live_pairs()` is above zero, and is empty only once no pair is live.
 #[test]
 fn the_relay_plane_fences_revokes_and_releases() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -237,4 +237,85 @@ fn the_relay_plane_fences_revokes_and_releases() {
     plane.release(&n).unwrap();
     assert!(!relay.is_fenced(), "the fence is lifted");
     assert!(relay.is_revoked(), "the revocation is not");
+}
+
+/// The plane reports clean only when the relay is revoked and no pair is live. The relay here is the
+/// defeated one whose revocation shuts nothing, so a pair stays live after the revoke and the plane
+/// must name it as residue until the pair ends.
+#[test]
+fn the_relay_plane_reports_a_live_pair_after_revoke_as_residue() {
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = hold_rx.recv();
+        drop(stream);
+    });
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let decl = Declared {
+        name: "app-db".into(),
+        class: Class::Database,
+        protocol: "tcp".into(),
+        listen_port: Some(free),
+        to: Target::Addr {
+            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        },
+        slots: 1,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    };
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let pairs = Setup {
+        incarnation: "inc-plane-live".into(),
+        declarations: Arc::new(Declarations::load(vec![decl]).unwrap()),
+        granted: vec!["app-db".into()],
+        health: false,
+        expires_unix_ms: clock.now_ms() + 60_000,
+        clock,
+        resolver: Arc::new(SystemResolver),
+        ledger: None,
+        defeat: Defeat::NoExpiryCheck,
+    }
+    .open()
+    .unwrap();
+    let relay = pairs.relay.clone();
+    relay.start().unwrap();
+    let id = relay.endpoint_ids()["app-db"];
+    let row = &pairs.agent.endpoints[0];
+    let fd = pairs.job_ends[(row.first_fd - RELAY_FD_BASE) as usize].as_raw_fd();
+    assert!(relay::job::open(fd, &Open::of(&id, 0)).unwrap().ok);
+    assert_eq!(relay.live_pairs(), 1);
+
+    let plane = RelayPlane {
+        relays: vec![("c1".into(), relay.clone())],
+    };
+    let n = narrowing("t-live", &["c1"], &["c1"]);
+    plane.enforce(&n).unwrap();
+    assert!(relay.is_revoked());
+    let left = plane.residual(&n).unwrap();
+    assert_eq!(
+        left.len(),
+        1,
+        "a revoked relay with a live pair is residue: {left:?}"
+    );
+    assert!(left[0].contains("still live"), "{left:?}");
+
+    // Both sides end the pair; the plane is then clean.
+    let _ = hold_tx.send(());
+    // SAFETY: a shutdown of the job's end, which this test holds.
+    unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !plane.residual(&n).unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(relay.live_pairs(), 0);
+    assert!(plane.residual(&n).unwrap().is_empty());
+    relay.close();
 }
