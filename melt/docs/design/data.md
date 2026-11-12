@@ -46,6 +46,16 @@ The audit log lives in a separate database, written by `audit_w`, which can only
 
 The app drains. Call `Registry::drain_audit_outbox` after a transaction that used `create_in_tx` commits, and on a timer, so an entry left by a crash still arrives. A staged entry is already durable. Draining only delivers it to the audit database.
 
+## Data moves that write entities
+
+A data move (`melt_data::moves`) may seal existing plaintext rows as encrypted entities. Each batch must be atomic: its entities, their staged audit entries, and its journal update commit together or not at all.
+
+- A `TxMove<C>` is a move whose step gets the batch's `melt_pg::Transaction` and a caller context `&C`, such as a `Registry`. The step calls `Registry::create_in_tx` on that transaction. `run_tx_batch` and `run_tx_until_done` run it.
+- The runner opens the batch with `Connection::transaction`. It writes the journal row, runs the step, and advances the journal, all on that one transaction. A step that fails, or a statement in it that fails, rolls back the batch's entities, their staged entries, and the journal update. The failure is then recorded in `data_moves` on its own, as for any move.
+- A `DataMove` is unchanged. Its step is a plain function that gets the connection, so a `const` move still works. Its runner still opens the batch's transaction by hand, because its step needs the connection itself.
+- A move's role holds only what it is granted. `migration_role_sql_for` takes `MoveGrants`, named per move: `select, update`, `select`, `insert`, and sequence `usage`. `MoveGrants::REGISTRY_CREATE` is what `create_in_tx` needs: read `entity_types`, insert into `entities` and `audit_outbox`, and draw from `audit_outbox_id_seq`. The move adds its own tables in `update`. Nothing grants `delete`, a read of `entities`, or a schema change. `migration_role_sql` is the same with only `update` tables.
+- The app drains the staged entries after the move, as after any `create_in_tx`.
+
 ## Limits
 
 - Until it is drained, a staged entry is as protected as the write it records. The app role can delete outbox rows, because the drain must. Once drained, the entry sits in the insert-only audit database.
@@ -60,5 +70,12 @@ The app drains. Call `Registry::drain_audit_outbox` after a transaction that use
 - Rollback: an injected fault after both writes. No app row, no entity, no staged entry, and no audit row.
 - Read: `get_in_tx` sees the caller's uncommitted entity, and its read entry stays after a rollback.
 - Defeat run: with `create_in_tx` writing its entry straight to the audit database, the rollback test fails, because an audit row of a write that never committed exists.
+
+`crates/melt-data/tests/moves_registry.rs` covers a move that seals rows as entities, on real Postgres.
+
+- Every row gets one entity and one drained audit entry. A second run creates none.
+- A step that fails after creating entities leaves no entity, no staged entry, and a journal in state `failed`.
+- The role from `migration_role_sql_for` with `REGISTRY_CREATE` runs the move. A role with no registry grant is refused by Postgres, and nothing is written.
+- Defeat run: with the step committed on its own transaction outside the batch's, the failure test finds orphan entities.
 
 `crates/melt-data/tests/audit.rs` covers `AuditStager` on real Postgres: a committed entry drains once with every field unchanged, a rollback leaves no outbox row, and a justification is refused with no row written.
