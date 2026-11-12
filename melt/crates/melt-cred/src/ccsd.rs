@@ -6,7 +6,9 @@
 //! Argon2id hash release (`PasswordHashRelease`) that hands melt-auth its first administrator's credential without the
 //! password,
 //! and the session prepare and watcher bind with environment (`SessionPrepare`, `WatcherSessionBindEnv`) that
-//! `melt deploy` sends between a fastenv prepare and activate for the lower-security environment opt-in.
+//! `melt deploy` sends between a fastenv prepare and activate for the lower-security environment opt-in,
+//! and the watcher bind with a SCRAM verifier (`WatcherSessionBindScramVerifier`, wire type 75) that sets a Postgres
+//! admin role's verifier in a prepared job's environment at activation without the verifier reaching this process.
 //!
 //! Melt links `ccsd-protocol` for the wire format. That crate owns the framing, the message types, the
 //! error codes, and the deterministic CBOR codec. This module owns only the connection: the timeouts,
@@ -363,6 +365,28 @@ impl CcsdClient {
         }
     }
 
+    /// Bind `session` to the prepared incarnation through CCSD's enrolled lifecycle watcher and set `variable` in
+    /// that incarnation's environment at its activation to a SCRAM-SHA-256 verifier of the Postgres provider's vault
+    /// entry `path` (wire type 75, ccsd ADR 0013 step 10). CCSD presents the receipt and the verifier to fastenv
+    /// itself and answers `ControlOk`: the verifier never comes back to this client, so it is in no spec, file or
+    /// record here. A refusal is CCSD's `RuntimeRefused`, whose reason names the fault, such as a policy without a
+    /// `Release` rule naming the `scram-verifier` delivery mode. The session must have been prepared for `path` at
+    /// its tier ([`CcsdClient::session_prepare`]).
+    pub fn watcher_session_bind_scram_verifier(
+        &mut self,
+        session: [u8; 16],
+        s: &SessionRequest,
+        variable: &str,
+        path: &str,
+    ) -> Result<(), CcsdError> {
+        match self.call(bind_scram_verifier(session, s, variable, path))? {
+            Message::ControlOk => Ok(()),
+            _ => Err(protocol(
+                "WatcherSessionBindScramVerifier did not get ControlOk",
+            )),
+        }
+    }
+
     fn call(&mut self, message: Message) -> Result<Message, CcsdError> {
         let result = self.exchange(message);
         if result.is_err() {
@@ -384,6 +408,26 @@ impl CcsdClient {
         write_frame(stream, &request)?;
         let reply = read_reply(stream)?;
         answer(&request.request_id, reply)
+    }
+}
+
+fn bind_scram_verifier(
+    session: [u8; 16],
+    s: &SessionRequest,
+    variable: &str,
+    path: &str,
+) -> Message {
+    Message::WatcherSessionBindScramVerifier {
+        session_id: session,
+        domain: s.domain.clone(),
+        deployment: s.deployment.clone(),
+        service_id: s.service_id,
+        generation: s.generation,
+        incarnation_id: s.incarnation_id,
+        digest: s.digest,
+        nonce: s.nonce,
+        variable: variable.to_string(),
+        path: path.to_string(),
     }
 }
 
@@ -518,6 +562,96 @@ mod tests {
         expected.extend(0u8..16);
         expected.extend([0x81, 0x62, b'/', b'p']);
         assert_eq!(&frame[4..], &expected[..]);
+    }
+
+    fn session_request() -> SessionRequest {
+        SessionRequest {
+            domain: "d".into(),
+            deployment: "e".into(),
+            service_id: [1; 16],
+            generation: 2,
+            incarnation_id: [2; 16],
+            digest: [4; 32],
+            nonce: [3; 16],
+            path: "/p".into(),
+            tier: 1,
+            local_lifetime_secs: 60,
+        }
+    }
+
+    /// The verifier bind is ccsd wire type 75: the eight fields of the watcher bind, then the variable and the path.
+    /// Only names: nothing in it names this process or carries a value.
+    #[test]
+    fn golden_watcher_session_bind_scram_verifier_is_type_75_with_names_only() {
+        let frame = request(
+            rid(),
+            bind_scram_verifier([5; 16], &session_request(), "V", "/p"),
+        )
+        .encode();
+        // array(4), 1, uint 75, bytes(16) request ID, array(10) [bytes(16) session, text "d", text "e",
+        // bytes(16) service, 2, bytes(16) incarnation, bytes(32) digest, bytes(16) nonce, text "V", text "/p"]
+        let mut expected = vec![0x84, 0x01, 0x18, 0x4b, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x8a, 0x50]);
+        expected.extend([5u8; 16]);
+        expected.extend([0x61, b'd', 0x61, b'e', 0x50]);
+        expected.extend([1u8; 16]);
+        expected.extend([0x02, 0x50]);
+        expected.extend([2u8; 16]);
+        expected.extend([0x58, 0x20]);
+        expected.extend([4u8; 32]);
+        expected.push(0x50);
+        expected.extend([3u8; 16]);
+        expected.extend([0x61, b'V', 0x62, b'/', b'p']);
+        assert_eq!(&frame[4..], &expected[..]);
+        assert_eq!(
+            u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+            expected.len()
+        );
+    }
+
+    /// The call over a socket pair: the daemon's side reads the request's exact bytes and answers. `ControlOk` is
+    /// success and `RuntimeRefused` is the refusal by name; nothing else comes back.
+    #[test]
+    fn the_verifier_bind_returns_only_success_or_the_refusal() {
+        for reply in [
+            Message::ControlOk,
+            Message::RuntimeRefused {
+                code: 4,
+                reason: "Policy(NoApplicableAllow)".into(),
+            },
+        ] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let daemon = std::thread::spawn(move || {
+                let mut theirs = theirs;
+                let got = read_frame(&mut theirs).unwrap();
+                assert_eq!(
+                    got.message,
+                    bind_scram_verifier([5; 16], &session_request(), "V", "/p")
+                );
+                write_frame(
+                    &mut theirs,
+                    &Frame {
+                        request_id: got.request_id,
+                        message: reply,
+                    },
+                )
+                .unwrap();
+            });
+            let mut client = CcsdClient { stream: Some(ours) };
+            let got =
+                client.watcher_session_bind_scram_verifier([5; 16], &session_request(), "V", "/p");
+            daemon.join().unwrap();
+            match got {
+                Ok(()) => assert!(client.stream.is_some()),
+                Err(CcsdError::RuntimeRefused { code, reason }) => {
+                    assert_eq!((code, reason.as_str()), (4, "Policy(NoApplicableAllow)"));
+                    // A refusal closes the client.
+                    assert!(client.stream.is_none());
+                }
+                Err(e) => panic!("unexpected {e}"),
+            }
+        }
     }
 
     #[test]

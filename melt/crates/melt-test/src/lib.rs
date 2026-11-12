@@ -21,12 +21,16 @@
 //! broker). `AdminHashRelease` holds an app's first administrator password in a real CCSD and grants its Argon2id hash
 //! release, so a test drives `Passwords::bootstrap_admin` with no ccsd-core dependency (ccsd ADR 0012).
 //!
+//! `live` is the live recording driver behind `melt fixtures record`: one named request to a real endpoint, with the
+//! credential read from a file the operator names, written through `record`. Only an operator runs it.
+//!
 //! Not built yet: HTTP interception at the transport (waits on the `melt-http` decision) and the scheduled refresh job.
 
 #[cfg(feature = "ccsd-broker")]
 pub mod ccsd;
 pub mod fixtures;
 pub mod lint;
+pub mod live;
 pub mod model;
 pub mod password;
 pub mod shape;

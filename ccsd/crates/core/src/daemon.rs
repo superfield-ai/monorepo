@@ -75,6 +75,17 @@
 //! values never go back to the caller. Without it the message gets
 //! [`ErrorCode::Unavailable`].
 //!
+//! [`Daemon::with_verifier_watcher`] serves `WatcherSessionBindScramVerifier`
+//! (type 75, ADR 0013 step 10, feature
+//! `ccsd-watcher-bind-releases-scram-verifier-at-activation`). The watcher
+//! binds as for type 67, core releases a SCRAM-SHA-256 verifier of a Postgres
+//! provider's entry under a rule naming the scram-verifier delivery mode, and
+//! the watcher presents it to fastenv as the one variable of a type 71
+//! `ActivationReceiptEnv`. The daemon answers `ControlOk`: the verifier never
+//! goes back to the caller. The principal is the connection's kernel UID.
+//! Without a runtime and the watcher the message gets
+//! [`ErrorCode::Unavailable`].
+//!
 //! Not implemented yet: per-peer connection and concurrency limits.
 
 use std::collections::BTreeSet;
@@ -139,11 +150,23 @@ pub type WatcherBindEnv = Arc<
         + Sync,
 >;
 
+/// The enrolled watcher's bind with a SCRAM verifier
+/// ([`crate::fastenv_watch::FastenvWatch::bind_with_verifier`]): binds,
+/// releases a verifier of the entry `path` as the variable `variable` and
+/// presents both to fastenv. Arguments: runtime, intent, variable, path. It
+/// blocks on fastenv.
+pub type WatcherBindVerifier = Arc<
+    dyn Fn(&Runtime, &BindingIntent, &str, &str) -> Result<ActivationReceipt, BindFault>
+        + Send
+        + Sync,
+>;
+
 /// The watcher binds the daemon serves, each optional.
 #[derive(Clone, Default)]
 struct Watchers {
     bind: Option<WatcherBind>,
     bind_env: Option<WatcherBindEnv>,
+    bind_verifier: Option<WatcherBindVerifier>,
 }
 
 /// A bound daemon, ready to accept connections.
@@ -201,6 +224,13 @@ impl Daemon {
     /// Serves `WatcherSessionBindEnv` through `watcher`. Needs a runtime too.
     pub fn with_env_watcher(mut self, watcher: WatcherBindEnv) -> Self {
         self.watcher.bind_env = Some(watcher);
+        self
+    }
+
+    /// Serves `WatcherSessionBindScramVerifier` through `watcher`. Needs a
+    /// runtime too.
+    pub fn with_verifier_watcher(mut self, watcher: WatcherBindVerifier) -> Self {
+        self.watcher.bind_verifier = Some(watcher);
         self
     }
 
@@ -651,6 +681,62 @@ async fn serve_connection(
                     env.into_iter().map(|b| (b.name, b.path)).collect();
                 let (rt, w) = (Arc::clone(rt), Arc::clone(w));
                 match tokio::task::spawn_blocking(move || w(&rt, &intent, &pairs)).await {
+                    Ok(Ok(receipt)) => {
+                        if let Some(h) = &bind_hook {
+                            h(BoundSession {
+                                owner_uid: peer.uid,
+                                service_id: receipt.body.service_id,
+                                session_id,
+                                incarnation_id: receipt.body.incarnation_id,
+                            });
+                        }
+                        Ok(Message::ControlOk)
+                    }
+                    Ok(Err(f)) => Err(DaemonOutcomeError::Bind(f)),
+                    Err(_) => Err(DaemonOutcomeError::Bind(BindFault::SourceUnavailable)),
+                }
+            }
+            Message::WatcherSessionBindScramVerifier {
+                session_id,
+                domain,
+                deployment,
+                service_id,
+                generation,
+                incarnation_id,
+                digest,
+                nonce,
+                variable,
+                path,
+            } => {
+                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.bind_verifier.as_ref())
+                else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // As for type 67: the principal is the kernel's answer, every
+                // other field an intent. The body names a variable and an
+                // entry, never a value; core decides the release under typed
+                // policy, and only fastenv receives the verifier.
+                let intent = BindingIntent {
+                    uid: peer.uid,
+                    session_id,
+                    domain,
+                    deployment,
+                    service_id,
+                    generation,
+                    incarnation_id,
+                    digest,
+                    nonce,
+                };
+                let (rt, w) = (Arc::clone(rt), Arc::clone(w));
+                match tokio::task::spawn_blocking(move || w(&rt, &intent, &variable, &path)).await
+                {
                     Ok(Ok(receipt)) => {
                         if let Some(h) = &bind_hook {
                             h(BoundSession {

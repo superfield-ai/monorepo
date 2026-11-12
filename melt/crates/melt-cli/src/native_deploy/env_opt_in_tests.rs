@@ -226,17 +226,17 @@ fn an_opt_in_the_native_provider_cannot_bind_is_refused_by_field() {
     // A relative socket is refused when the spec parses.
     let e = Spec::parse(&opt_in_spec(NATIVE_TOP, "", ", ccsd_socket: run/core.sock")).unwrap_err();
     assert!(e.contains("ccsd_socket must be the absolute path"), "{e}");
-    // The broker mode has no native mapping yet, and says which mode the native provider maps.
+    // The broker mode maps on the native provider through its provider volume (`broker_entry_tests`), and an entry
+    // that names none is refused by field.
     let broker = opt_in_spec(NATIVE_TOP, "", "").replace(
         "credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 6543",
         "endpoint: /var/lib/ccsd/app/pg/web, socket: 6543",
     );
-    let e = Spec::parse(&broker).unwrap_err();
+    let e = desired(&Spec::parse(&broker).unwrap()).unwrap_err();
     assert!(
-        e.contains(
-            "database is not mapped on the native provider yet with credentials ccsd-broker"
-        ),
-        "{e}"
+        e.iter()
+            .any(|r| r.starts_with("services.web.database.volume:")),
+        "{e:?}"
     );
 }
 

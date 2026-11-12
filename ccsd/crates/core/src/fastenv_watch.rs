@@ -79,7 +79,7 @@ use crate::binding::{
 };
 use crate::fastenv_source::{FastenvSource, PresentFault};
 use crate::fastenv_token::{read_claims, ClaimsFault, TokenFile};
-use crate::runtime::{Clock, Runtime};
+use crate::runtime::{Clock, EnvRelease, Runtime};
 use crate::watcher::{Renewer, RenewerThread};
 
 /// How often the daemon's renewer ticks. Well inside the 5-second
@@ -423,10 +423,40 @@ impl FastenvWatch {
         env: &[(String, String)],
     ) -> Result<ActivationReceipt, BindFault> {
         let (receipt, release) = self.watcher.bind_with_env(rt, intent, env)?;
+        self.present(receipt, &release)
+    }
+
+    /// `WatcherSessionBindScramVerifier` (wire type 75, ADR 0013 step 10):
+    /// binds as [`Self::bind`], releases a SCRAM-SHA-256 verifier of the
+    /// Postgres provider's entry `path` under typed policy
+    /// ([`Watcher::bind_with_verifier`]), then presents the receipt and the
+    /// verifier, as the variable `variable`, to the enrolled fastenv itself
+    /// as one type 71 frame. fastenv holds it in memory until that
+    /// incarnation's barrier release. The verifier never goes back to the
+    /// caller. Any refusal presents nothing.
+    pub fn bind_with_verifier(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+        variable: &str,
+        path: &str,
+    ) -> Result<ActivationReceipt, BindFault> {
+        let (receipt, release) = self
+            .watcher
+            .bind_with_verifier(rt, intent, variable, path)?;
+        self.present(receipt, &release)
+    }
+
+    /// Presents `receipt` and `release` to fastenv as one type 71 frame.
+    fn present(
+        &self,
+        receipt: ActivationReceipt,
+        release: &EnvRelease,
+    ) -> Result<ActivationReceipt, BindFault> {
         match self
             .watcher
             .source()
-            .present_receipt_with_env(&receipt, &release)
+            .present_receipt_with_env(&receipt, release)
         {
             Ok(()) => Ok(receipt),
             Err(PresentFault::Unavailable) => Err(BindFault::SourceUnavailable),
