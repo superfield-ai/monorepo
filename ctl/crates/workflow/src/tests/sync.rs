@@ -1253,11 +1253,18 @@
                 "stdout",
                 "stdout",
                 "stderr",
+                // `ci-shell-gate-writes-no-test-report-reads-as-executed-zero`:
+                // the command wrote no report, so its green run warns.
+                "stderr",
                 "run_end",
                 "ci_cost"
             ],
             "one record per printed line, bracketed by the run: {}",
             text
+        );
+        assert!(
+            text.contains("wrote no test report") && msg.contains("FORGECTL_CI_REPORT"),
+            "the no-report warning reaches the log and the run-ci message: {msg}"
         );
         let cost: serde_json::Value = text
             .lines()

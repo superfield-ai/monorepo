@@ -5,3 +5,5 @@ forge_protocol_version: 1
 trunk: 'main'
 ci:
   command: 'bash scripts/ci-gates.sh'
+  # The gate writes its test counts to FORGECTL_CI_REPORT. A green run with no report is refused at merge.
+  require_test_evidence: true

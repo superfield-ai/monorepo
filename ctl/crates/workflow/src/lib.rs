@@ -1628,8 +1628,16 @@ fn run_ci_attempt(
     } else {
         String::new()
     };
+    // `ci-shell-gate-writes-no-test-report-reads-as-executed-zero`: the
+    // stderr above is cut at 200 characters, so a green run with no report
+    // says so on its own line, where a long gate log cannot hide it.
+    let no_report_note = if ci.green && ci.tests_collected == 0 {
+        format!("\n{}: {}", feature_id, forge_ci::NO_REPORT_WARNING.trim())
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{}: ci={}{}{}{}{}{}{} stdout={} stderr={}",
+        "{}: ci={}{}{}{}{}{}{} stdout={} stderr={}{}",
         feature_id,
         status_label,
         where_label,
@@ -1640,6 +1648,7 @@ fn run_ci_attempt(
         retention_note,
         truncate(&ci.stdout, 200),
         truncate(&ci.stderr, 200),
+        no_report_note,
     ))
 }
 

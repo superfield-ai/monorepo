@@ -16,11 +16,25 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
+/// One libtest summary line, as `cargo test` prints it per test binary.
+fn result_line(passed: u32, ignored: u32) -> String {
+    format!(
+        "test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+    )
+}
+
 /// A bin directory of stubs. `cargo` appends its arguments to `$STUB_LOG` and exits 1 when they contain `$STUB_FAIL`.
+/// `cargo test --lib` prints `$STUB_LIB` and `cargo test --tests` prints `$STUB_INT`; unset, each prints one passing
+/// libtest line.
 fn stubs(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let cargo = "#!/bin/sh\n[ -n \"$STUB_LOG\" ] && echo \"$*\" >> \"$STUB_LOG\"\ncase \"$*\" in *\"${STUB_FAIL:-<none>}\"*) exit 1;; esac\nexit 0\n";
+    let pass = result_line(1, 0);
+    let pass = pass.trim_end();
+    let cargo = format!(
+        "#!/bin/sh\n[ -n \"$STUB_LOG\" ] && echo \"$*\" >> \"$STUB_LOG\"\ncase \"$*\" in *\"${{STUB_FAIL:-<none>}}\"*) exit 1;; esac\ncase \"$*\" in\n  test*--lib*) printf '%s' \"${{STUB_LIB-{pass}\n}}\";;\n  test*--tests*) printf '%s' \"${{STUB_INT-{pass}\n}}\";;\nesac\nexit 0\n"
+    );
+    let cargo = cargo.as_str();
     for (tool, body) in [
         ("cargo", cargo),
         ("git", "#!/bin/sh\nexit 0\n"),
@@ -100,6 +114,9 @@ fn run_gate(app: &Path, bin: &Path, log: &Path, fail: Option<&str>) -> Output {
     cmd.current_dir(app)
         .env("PATH", path_with(bin))
         .env("STUB_LOG", log)
+        .env_remove("STUB_LIB")
+        .env_remove("STUB_INT")
+        .env_remove("FORGECTL_CI_REPORT")
         .arg("scripts/ci-gates.sh");
     match fail {
         Some(f) => cmd.env("STUB_FAIL", f),
@@ -153,5 +170,67 @@ fn the_generated_gate_script_runs_every_check_and_fails_on_a_failure() {
             text(&bad)
         );
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Runs the generated gate with the test steps printing `lib` and `int`, and the report path set.
+fn run_gate_reporting(app: &Path, bin: &Path, report: &Path, lib: &str, int: &str) -> Output {
+    Command::new("bash")
+        .current_dir(app)
+        .env("PATH", path_with(bin))
+        .env_remove("STUB_LOG")
+        .env_remove("STUB_FAIL")
+        .env("STUB_LIB", lib)
+        .env("STUB_INT", int)
+        .env("FORGECTL_CI_REPORT", report)
+        .arg("scripts/ci-gates.sh")
+        .output()
+        .unwrap()
+}
+
+/// `ci-shell-gate-writes-no-test-report-reads-as-executed-zero`: the generated gate sums every libtest `test result:`
+/// line of its test steps into the report forgectl reads, and fails when those steps executed no test.
+#[test]
+fn the_generated_gate_writes_the_summed_test_report_and_refuses_a_hollow_run() {
+    let dir = scratch("report");
+    let bin = stubs(&dir);
+    let out = melt(&dir, &bin, &["new", "demo", "--ci", "forgectl"]);
+    assert!(out.status.success(), "melt new failed: {}", text(&out));
+    let app = dir.join("demo");
+    let report = dir.join("report.json");
+
+    // 5 passed 1 ignored, 3 passed, 0 passed: collected 9, executed 8.
+    let lib = format!(
+        "running 6 tests\n{}{}",
+        result_line(5, 1),
+        result_line(0, 0)
+    );
+    let int = result_line(3, 0);
+    let ok = run_gate_reporting(&app, &bin, &report, &lib, &int);
+    assert!(ok.status.success(), "gate failed: {}", text(&ok));
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).expect("the gate wrote no report"))
+            .unwrap();
+    assert_eq!(written["collected"], 9, "{written}");
+    assert_eq!(written["executed"], 8, "{written}");
+
+    // Only `0 passed` lines: no test executed, so the gate fails, and still says so in the report.
+    let _ = fs::remove_file(&report);
+    let empty = result_line(0, 0);
+    let hollow = run_gate_reporting(&app, &bin, &report, &empty, &empty);
+    assert!(
+        !hollow.status.success(),
+        "a gate whose test steps executed no test passed: {}",
+        text(&hollow)
+    );
+    assert!(
+        text(&hollow).contains("executed no test"),
+        "{}",
+        text(&hollow)
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report).expect("the hollow run wrote no report"))
+            .unwrap();
+    assert_eq!(written["executed"], 0, "{written}");
     let _ = fs::remove_dir_all(&dir);
 }

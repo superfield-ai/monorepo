@@ -1355,10 +1355,12 @@ pub(super) fn execute(
             }
             if let Some(feature) = db.features.get(&id) {
                 println!(
-                    "{}: CI collected={} executed={} skipped={}",
+                    "{}: CI {} skipped={}",
                     id,
-                    feature.ci_tests_collected,
-                    feature.ci_tests_executed,
+                    forge_core::ci_counts::ci_counts_label(
+                        feature.ci_tests_collected,
+                        feature.ci_tests_executed
+                    ),
                     feature.ci_tests_skipped
                 );
             }
