@@ -422,6 +422,35 @@ pub struct SignedIn {
     pub restricted: bool,
 }
 
+/// Proof that a signed-in subject typed its current password again, in one session, at a known time. Only
+/// [`Passwords::step_up`] makes one, and it is never serialized, so it lives only for the request that checked the
+/// password. [`crate::passkey::Passkeys::begin_own_registration`] and [`crate::passkey::Passkeys::remove`] take it
+/// and accept it only for the same subject and session, within the passkey step-up window
+/// ([`crate::passkey::STEP_UP_WINDOW_SECS`] by default).
+#[derive(Debug, Clone)]
+pub struct StepUp {
+    subject: String,
+    session: String,
+    verified_at: u64,
+}
+
+impl StepUp {
+    /// The subject whose password was checked.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// When the password was checked, in seconds since the Unix epoch, by the [`Passwords`] clock.
+    pub fn verified_at(&self) -> u64 {
+        self.verified_at
+    }
+
+    /// The session (`jti`) the password was typed in.
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+}
+
 /// Issue the session a verified `subject` gets: restricted while its password is must-rotate, else full with
 /// `scopes`. Every sign-in path in this module issues through here.
 fn issue_for(
@@ -884,6 +913,38 @@ impl Passwords {
             .check_password(ip, subject, password)
             .and_then(|s| issue_for(sessions, subject, s.must_rotate, scopes));
         self.audited_sign_in("password.sign_in", sessions, subject, ip, out)
+    }
+
+    /// Check the signed-in subject's current password again, for a sensitive change such as adding or removing a
+    /// passkey. `claims` are the request's session, full or restricted (a restricted session registers its first
+    /// passkey this way, with its one-time password). The password is checked under the login guard, as a sign-in
+    /// is, and every outcome is audited as `password.step_up`. A success that cannot be audited is refused.
+    pub fn step_up(
+        &self,
+        claims: &Claims,
+        password: &Redacted<String>,
+        ip: &str,
+    ) -> Result<StepUp, PasswordError> {
+        let subject = claims.sub.as_str();
+        let out = if claims.kind != TokenKind::User {
+            Err(refused(Refusal::NotAUserSession))
+        } else {
+            self.check_password(ip, subject, password).map(|_| StepUp {
+                subject: subject.to_string(),
+                session: claims.jti.clone(),
+                verified_at: (self.clock)(),
+            })
+        };
+        let (result, note) = match &out {
+            Ok(_) => (AuditResult::Allowed, format!("from {ip}")),
+            Err(e) => (AuditResult::Denied, format!("{}, from {ip}", describe(e))),
+        };
+        let audited = self.audit_entry("password.step_up", subject, subject, result, note);
+        match (out, audited) {
+            (Ok(s), Ok(())) => Ok(s),
+            (Ok(_), Err(e)) => Err(PasswordError::AuditUnavailable(e)),
+            (Err(e), _) => Err(e),
+        }
     }
 
     /// Whether `subject`'s password is still must-rotate: the one-time password an administrator assigned, or the

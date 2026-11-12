@@ -31,6 +31,21 @@
 //! and no passkey enrolls through a first-enrollment grant instead ([`Passkeys::begin_enrollment`] and
 //! [`Passkeys::finish_enrollment`]).
 //!
+//! Step-up (`docs/decisions.md`, 2026-11-12, passkey step-up, list, and remove). A session alone cannot add or remove
+//! a passkey on a subject that has a password: a stolen session would otherwise leave a lasting credential behind.
+//! The route first checks the current password again with [`crate::password::Passwords::step_up`], which returns a
+//! [`StepUp`] bound to the subject and the session. [`Passkeys::begin_own_registration`] takes it and records its
+//! time on the ceremony row (`passkey_ceremonies.step_up_at`). [`Passkeys::finish_own_registration`] refuses a
+//! ceremony whose step-up is missing or older than the step-up window. [`Passkeys::remove`] takes a step-up the same
+//! way. The window is [`STEP_UP_WINDOW_SECS`] (five minutes) by default, product policy set with
+//! [`Passkeys::with_step_up_secs`], never more than [`MAX_STEP_UP_WINDOW_SECS`]. A subject with no password (a
+//! passkey-only subject enrolled through a grant) has no password to step up with, so the session alone is enough
+//! for it. A restricted session registers its first passkey through the same step-up, with its one-time password.
+//!
+//! [`Passkeys::list`] shows the signed-in subject its own passkeys: credential id, created time, and last use.
+//! [`Passkeys::remove`] removes one of them. Both refuse a restricted session. Every registration and every removal
+//! writes an audit row, refusals included. A removal that cannot be audited is rolled back.
+//!
 //! Passkey sign-in is [`crate::password::Passwords::passkey_sign_in`], never [`Passkeys::finish_assertion`] followed
 //! by [`crate::session::Sessions::issue`]. It finishes the assertion here, then issues the session through
 //! [`crate::session::Sessions`], so the app's pre-issue hook runs on it too. While the subject's password is still
@@ -55,7 +70,9 @@
 //! - A subject that already holds a passkey is refused unless the operator issued the grant with
 //!   `allow_existing`.
 
+use crate::password::StepUp;
 use crate::ratelimit::{Decision, LoginGuard};
+use crate::session::is_restricted;
 use crate::token::{Claims, TokenKind};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -113,6 +130,8 @@ pub const PASSKEY_DDL: &[&str] = &[
         expires_at  BIGINT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS passkey_ceremonies_expires ON passkey_ceremonies (expires_at)",
+    // When the password step-up that started an own registration was checked. Null for a ceremony with none.
+    "ALTER TABLE passkey_ceremonies ADD COLUMN IF NOT EXISTS step_up_at BIGINT",
     // First-enrollment grants. `verifier` is the SHA-256 of the secret, in hex. The secret itself is never stored.
     "CREATE TABLE IF NOT EXISTS passkey_enrollment_grants (
         grant_id        TEXT PRIMARY KEY,
@@ -139,6 +158,11 @@ pub const MAX_CEREMONY_SECS: u64 = 300;
 pub const MAX_ENROLLMENT_GRANT_SECS: u64 = 900;
 /// Largest accepted response body, before any parsing.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+/// Default step-up window: how old a password step-up may be when an own registration starts or finishes, or a
+/// passkey is removed. Five minutes, so the person types the password and finishes the browser prompt in one sitting.
+pub const STEP_UP_WINDOW_SECS: u64 = 300;
+/// Longest step-up window a product may set.
+pub const MAX_STEP_UP_WINDOW_SECS: u64 = 900;
 
 /// Deploy configuration. Both values are fixed for a deployment and never taken from a request.
 #[derive(Debug, Clone)]
@@ -188,6 +212,14 @@ pub enum Refusal {
     /// A signed-in session asked to register a passkey on a subject other than its own, or the claims are not a
     /// user session's.
     NotOwnSubject,
+    /// The subject has a password, and no password step-up was presented.
+    StepUpRequired,
+    /// The step-up is older than the step-up window.
+    StepUpStale,
+    /// The step-up was made for another subject or in another session.
+    StepUpNotThisSession,
+    /// A restricted session asked to list or remove passkeys.
+    RestrictedSession,
 }
 
 #[derive(Debug)]
@@ -373,6 +405,24 @@ struct StoredCredential {
     sign_count: i64,
 }
 
+/// A taken ceremony row.
+struct Ceremony {
+    state: Vec<u8>,
+    /// The step-up time an own registration recorded, if any.
+    step_up_at: Option<u64>,
+}
+
+/// One of the signed-in subject's passkeys, as [`Passkeys::list`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeySummary {
+    /// The credential id, base64url, as [`Passkeys::remove`] takes it.
+    pub credential_id: String,
+    /// When it was registered, in seconds since the Unix epoch.
+    pub created_at: u64,
+    /// When it last signed in, in seconds since the Unix epoch. `None` if never.
+    pub last_used_at: Option<u64>,
+}
+
 /// Passkey registration and assertion against Postgres.
 pub struct Passkeys {
     pool: Pool,
@@ -381,6 +431,7 @@ pub struct Passkeys {
     rp_id: RpId,
     origin: String,
     ceremony_secs: u64,
+    step_up_secs: u64,
     clock: Clock,
     wait: Duration,
     decoy_key: zeroize::Zeroizing<[u8; 32]>,
@@ -426,6 +477,7 @@ impl Passkeys {
             rp_id: RpId::Domain(domain),
             origin: origin.to_string(),
             ceremony_secs: MAX_CEREMONY_SECS,
+            step_up_secs: STEP_UP_WINDOW_SECS,
             clock: Arc::new(system_clock),
             wait: Duration::from_secs(5),
             decoy_key,
@@ -450,6 +502,22 @@ impl Passkeys {
         }
         self.ceremony_secs = secs.min(MAX_CEREMONY_SECS);
         Ok(self)
+    }
+
+    /// Set the step-up window, product policy. Longer than [`MAX_STEP_UP_WINDOW_SECS`] is clamped. Zero is refused.
+    pub fn with_step_up_secs(mut self, secs: u64) -> Result<Passkeys, PasskeyError> {
+        if secs == 0 {
+            return Err(PasskeyError::Config(
+                "a step-up window must be at least one second",
+            ));
+        }
+        self.step_up_secs = secs.min(MAX_STEP_UP_WINDOW_SECS);
+        Ok(self)
+    }
+
+    /// The step-up window in force, in seconds.
+    pub fn step_up_secs(&self) -> u64 {
+        self.step_up_secs
     }
 
     /// Replace the clock, in seconds since the Unix epoch. Ceremony expiry reads it. For tests.
@@ -561,13 +629,15 @@ impl Passkeys {
         kind: &str,
         subject: &str,
         state: &[u8],
+        step_up_at: Option<u64>,
     ) -> Result<(), PasskeyError> {
         let expires_at = (self.clock)()
             .saturating_add(self.ceremony_secs)
             .to_string();
+        let step_up_at = step_up_at.map(|t| t.to_string());
         self.pool.get(self.wait)?.query(
-            "insert into passkey_ceremonies (challenge, kind, subject, state, expires_at) values ($1, $2, $3, $4, $5::bigint)",
-            &[Some(&challenge_key(challenge)), Some(kind), Some(subject), Some(&b64(state)), Some(&expires_at)],
+            "insert into passkey_ceremonies (challenge, kind, subject, state, expires_at, step_up_at) values ($1, $2, $3, $4, $5::bigint, $6::bigint)",
+            &[Some(&challenge_key(challenge)), Some(kind), Some(subject), Some(&b64(state)), Some(&expires_at), step_up_at.as_deref()],
         )?;
         Ok(())
     }
@@ -580,9 +650,9 @@ impl Passkeys {
         challenge: u128,
         kind: &str,
         subject: &str,
-    ) -> Result<Vec<u8>, PasskeyError> {
+    ) -> Result<Ceremony, PasskeyError> {
         let r = db.run(
-            "delete from passkey_ceremonies where challenge = $1 and kind = $2 returning subject, state, expires_at::text",
+            "delete from passkey_ceremonies where challenge = $1 and kind = $2 returning subject, state, expires_at::text, step_up_at::text",
             &[Some(&challenge_key(challenge)), Some(kind)],
         )?;
         let row = r.rows.first().ok_or(refused(Refusal::UnknownChallenge))?;
@@ -596,12 +666,27 @@ impl Passkeys {
         if (self.clock)() >= expires_at {
             return Err(refused(Refusal::ChallengeExpired));
         }
-        unb64(field(1)).ok_or(refused(Refusal::UnknownChallenge))
+        let step_up_at = match row.get(3).and_then(|v| v.as_deref()) {
+            None => None,
+            Some(t) => Some(t.parse().map_err(|_| refused(Refusal::UnknownChallenge))?),
+        };
+        Ok(Ceremony {
+            state: unb64(field(1)).ok_or(refused(Refusal::UnknownChallenge))?,
+            step_up_at,
+        })
     }
 
     /// Start registering a passkey for `subject`. Returns the `PublicKeyCredentialCreationOptions` JSON to
     /// hand to `navigator.credentials.create`.
     pub fn begin_registration(&self, subject: &str) -> Result<String, PasskeyError> {
+        self.start_registration(subject, None)
+    }
+
+    fn start_registration(
+        &self,
+        subject: &str,
+        step_up_at: Option<u64>,
+    ) -> Result<String, PasskeyError> {
         let name = Username::try_from(subject)
             .map_err(|_| PasskeyError::Config("the subject is not a valid WebAuthn user name"))?;
         let handle = self.user_handle(subject)?;
@@ -624,24 +709,37 @@ impl Passkeys {
         let state = server
             .encode()
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
-        self.store_ceremony(server.sent_challenge().0, "register", subject, &state)?;
+        self.store_ceremony(
+            server.sent_challenge().0,
+            "register",
+            subject,
+            &state,
+            step_up_at,
+        )?;
         Ok(json)
     }
 
     /// Start registering a passkey on the signed-in subject's own subject. `claims` are the request's session, from
     /// [`crate::session::Sessions::authenticate`] or, for a restricted session,
     /// [`crate::session::Sessions::authenticate_for`]. `subject` is the subject the request names. Any subject but
-    /// `claims.sub` is refused with [`Refusal::NotOwnSubject`], and the refusal is audited.
+    /// `claims.sub` is refused with [`Refusal::NotOwnSubject`]. When the subject has a password, `step_up` must be a
+    /// [`crate::password::Passwords::step_up`] of this session within the step-up window, and its time is recorded
+    /// on the ceremony. Every refusal is audited.
     pub fn begin_own_registration(
         &self,
         claims: &Claims,
         subject: &str,
+        step_up: Option<&StepUp>,
     ) -> Result<String, PasskeyError> {
         self.own_subject(claims, subject)?;
-        self.begin_registration(subject)
+        let step_up_at = self
+            .check_step_up(claims, step_up)
+            .map_err(|e| self.deny("passkey.register", claims, subject, e))?;
+        self.start_registration(subject, step_up_at)
     }
 
-    /// Finish a registration started by [`Passkeys::begin_own_registration`], with the same own-subject check.
+    /// Finish a registration started by [`Passkeys::begin_own_registration`], with the same own-subject check. When
+    /// the subject has a password, the ceremony must carry a step-up still within the window.
     pub fn finish_own_registration(
         &self,
         claims: &Claims,
@@ -649,25 +747,79 @@ impl Passkeys {
         response: &[u8],
     ) -> Result<String, PasskeyError> {
         self.own_subject(claims, subject)?;
-        self.finish_registration(subject, response)
+        self.audited_registration(subject, self.register(subject, response, true))
     }
 
     fn own_subject(&self, claims: &Claims, subject: &str) -> Result<(), PasskeyError> {
         if claims.kind == TokenKind::User && claims.sub == subject {
             return Ok(());
         }
-        // Nothing was granted, so a lost audit row refuses nothing more.
+        Err(self.deny(
+            "passkey.register",
+            claims,
+            subject,
+            refused(Refusal::NotOwnSubject),
+        ))
+    }
+
+    /// Audit a refusal of `claims.sub` acting on `resource`, best effort, and hand the error back. Nothing was
+    /// granted, so a lost audit row refuses nothing more.
+    fn deny(&self, action: &str, claims: &Claims, resource: &str, e: PasskeyError) -> PasskeyError {
         let _ = self.audit.record(&AuditEntry {
-            action: "passkey.register".into(),
+            action: action.into(),
             actor_id: claims.sub.clone(),
             actor_kind: ActorKind::User,
             resource_type: "passkey".into(),
-            resource_id: subject.into(),
+            resource_id: resource.into(),
             result: AuditResult::Denied,
-            justification: Some(describe(&refused(Refusal::NotOwnSubject))),
+            justification: Some(describe(&e)),
             on_behalf_of: None,
         });
-        Err(refused(Refusal::NotOwnSubject))
+        e
+    }
+
+    /// Whether `subject` has a password credential. An app that never applied the password DDL has none.
+    fn has_password(&self, subject: &str) -> Result<bool, PasskeyError> {
+        let mut c = self.pool.get(self.wait)?;
+        let table = c.query(
+            "select (to_regclass('password_credentials') is not null)::text",
+            &[],
+        )?;
+        if table.rows.first().and_then(|r| r[0].as_deref()) != Some("true") {
+            return Ok(false);
+        }
+        let r = c.query(
+            "select exists (select 1 from password_credentials where subject = $1)::text",
+            &[Some(subject)],
+        )?;
+        Ok(r.rows.first().and_then(|r| r[0].as_deref()) == Some("true"))
+    }
+
+    /// A step-up time no older than the window.
+    fn fresh(&self, verified_at: u64) -> Result<(), PasskeyError> {
+        if (self.clock)().saturating_sub(verified_at) > self.step_up_secs {
+            return Err(refused(Refusal::StepUpStale));
+        }
+        Ok(())
+    }
+
+    /// Check the step-up a sensitive change presents. A subject with no password needs none, and `None` is
+    /// returned. Otherwise the step-up must exist, belong to `claims`' subject and session, and be fresh. Its time
+    /// is returned.
+    fn check_step_up(
+        &self,
+        claims: &Claims,
+        step_up: Option<&StepUp>,
+    ) -> Result<Option<u64>, PasskeyError> {
+        if !self.has_password(&claims.sub)? {
+            return Ok(None);
+        }
+        let s = step_up.ok_or(refused(Refusal::StepUpRequired))?;
+        if s.subject() != claims.sub || s.session() != claims.jti {
+            return Err(refused(Refusal::StepUpNotThisSession));
+        }
+        self.fresh(s.verified_at())?;
+        Ok(Some(s.verified_at()))
     }
 
     /// Finish a registration with the browser's `RegistrationResponseJSON`. Returns the new credential id,
@@ -677,7 +829,14 @@ impl Passkeys {
         subject: &str,
         response: &[u8],
     ) -> Result<String, PasskeyError> {
-        let out = self.register(subject, response);
+        self.audited_registration(subject, self.register(subject, response, false))
+    }
+
+    fn audited_registration(
+        &self,
+        subject: &str,
+        out: Result<String, PasskeyError>,
+    ) -> Result<String, PasskeyError> {
         let (result, note) = match &out {
             Ok(id) => (AuditResult::Allowed, Some(format!("credential {id}"))),
             Err(e) => (AuditResult::Denied, Some(describe(e))),
@@ -690,7 +849,8 @@ impl Passkeys {
         }
     }
 
-    fn register(&self, subject: &str, response: &[u8]) -> Result<String, PasskeyError> {
+    /// `own`: the ceremony must carry a fresh step-up when the subject has a password.
+    fn register(&self, subject: &str, response: &[u8], own: bool) -> Result<String, PasskeyError> {
         if response.len() > MAX_RESPONSE_BYTES {
             return Err(refused(Refusal::Malformed));
         }
@@ -699,9 +859,18 @@ impl Passkeys {
         let challenge = registration
             .challenge()
             .map_err(|_| refused(Refusal::Malformed))?;
+        let ceremony = {
+            let mut db = self.pool.get(self.wait)?;
+            self.take_ceremony(&mut *db, challenge.0, "register", subject)?
+        };
+        if own && self.has_password(subject)? {
+            let at = ceremony
+                .step_up_at
+                .ok_or(refused(Refusal::StepUpRequired))?;
+            self.fresh(at)?;
+        }
         let mut db = self.pool.get(self.wait)?;
-        let state = self.take_ceremony(&mut *db, challenge.0, "register", subject)?;
-        self.store_credential(&mut *db, subject, &registration, &state)
+        self.store_credential(&mut *db, subject, &registration, &ceremony.state)
     }
 
     /// Verify a registration against its taken ceremony state and store the credential. Returns its id.
@@ -776,7 +945,7 @@ impl Passkeys {
         let state = server
             .encode()
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
-        self.store_ceremony(server.sent_challenge().0, "assert", subject, &state)?;
+        self.store_ceremony(server.sent_challenge().0, "assert", subject, &state, None)?;
         Ok(json)
     }
 
@@ -847,13 +1016,13 @@ impl Passkeys {
         let challenge = authentication
             .challenge()
             .map_err(|_| refused(Refusal::Malformed))?;
-        let state = self.take_ceremony(
+        let ceremony = self.take_ceremony(
             &mut *self.pool.get(self.wait)?,
             challenge.0,
             "assert",
             subject,
         )?;
-        let server = NonDiscoverableAuthenticationServerState::decode(state.as_slice())
+        let server = NonDiscoverableAuthenticationServerState::decode(ceremony.state.as_slice())
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
         let id_text = b64(authentication
             .raw_id()
@@ -906,6 +1075,102 @@ impl Passkeys {
             return Err(refused(Refusal::CounterRace));
         }
         Ok(())
+    }
+
+    // ---- list and remove ----
+
+    /// The claims list and remove act for: a full user session's.
+    fn full_session(&self, claims: &Claims) -> Result<(), PasskeyError> {
+        if claims.kind != TokenKind::User {
+            return Err(refused(Refusal::NotOwnSubject));
+        }
+        if is_restricted(claims) {
+            return Err(refused(Refusal::RestrictedSession));
+        }
+        Ok(())
+    }
+
+    /// The signed-in subject's own passkeys, oldest first. `claims` are a full session's, from
+    /// [`crate::session::Sessions::authenticate`]. Only `claims.sub`'s passkeys are read.
+    pub fn list(&self, claims: &Claims) -> Result<Vec<PasskeySummary>, PasskeyError> {
+        self.full_session(claims)?;
+        let r = self.pool.get(self.wait)?.query(
+            "select credential_id, created_at::text, last_used_at::text from passkey_credentials where subject = $1 order by created_at, credential_id",
+            &[Some(&claims.sub)],
+        )?;
+        let bad = || PasskeyError::Internal("stored credential is malformed".into());
+        r.rows
+            .iter()
+            .map(|row| {
+                let field = |i: usize| row.get(i).and_then(|v| v.as_deref());
+                Ok(PasskeySummary {
+                    credential_id: field(0).ok_or_else(bad)?.to_string(),
+                    created_at: field(1).and_then(|t| t.parse().ok()).ok_or_else(bad)?,
+                    last_used_at: match field(2) {
+                        None => None,
+                        Some(t) => Some(t.parse().map_err(|_| bad())?),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Remove one of the signed-in subject's own passkeys. `claims` are a full session's. When the subject has a
+    /// password, `step_up` must be a [`crate::password::Passwords::step_up`] of this session within the step-up
+    /// window. A passkey of another subject is refused ([`Refusal::CredentialOfAnotherUser`]) and left in place.
+    /// Every outcome is audited as `passkey.remove` on the credential id. The removal and its audit row commit
+    /// together: a removal that cannot be audited is rolled back.
+    pub fn remove(
+        &self,
+        claims: &Claims,
+        credential_id: &str,
+        step_up: Option<&StepUp>,
+    ) -> Result<(), PasskeyError> {
+        let out = self
+            .full_session(claims)
+            .and_then(|()| self.check_step_up(claims, step_up))
+            .and_then(|_| self.remove_inner(claims, credential_id));
+        out.map_err(|e| match e {
+            // The audit row is what failed, so there is nothing more to write.
+            PasskeyError::AuditUnavailable(_) => e,
+            e => self.deny("passkey.remove", claims, credential_id, e),
+        })
+    }
+
+    fn remove_inner(&self, claims: &Claims, credential_id: &str) -> Result<(), PasskeyError> {
+        let subject = claims.sub.as_str();
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            let r = tx.query(
+                "delete from passkey_credentials where credential_id = $1 and subject = $2",
+                &[Some(credential_id), Some(subject)],
+            )?;
+            if r.affected() != Some(1) {
+                let held = tx.query(
+                    "select exists (select 1 from passkey_credentials where credential_id = $1)::text",
+                    &[Some(credential_id)],
+                )?;
+                return Err(refused(
+                    if held.rows.first().and_then(|r| r[0].as_deref()) == Some("true") {
+                        Refusal::CredentialOfAnotherUser
+                    } else {
+                        Refusal::UnknownCredential
+                    },
+                ));
+            }
+            self.audit
+                .record(&AuditEntry {
+                    action: "passkey.remove".into(),
+                    actor_id: subject.into(),
+                    actor_kind: ActorKind::User,
+                    resource_type: "passkey".into(),
+                    resource_id: credential_id.into(),
+                    result: AuditResult::Allowed,
+                    justification: Some(format!("subject {subject}")),
+                    on_behalf_of: None,
+                })
+                .map_err(PasskeyError::AuditUnavailable)
+        })
     }
 
     // ---- first-enrollment grants ----
@@ -1097,8 +1362,8 @@ impl Passkeys {
                 "select 1 from passkey_users where subject = $1 for update",
                 &[Some(subject)],
             )?;
-            let state = self.take_ceremony(tx, challenge.0, "register", subject)?;
-            let id = self.store_credential(tx, subject, &registration, &state)?;
+            let ceremony = self.take_ceremony(tx, challenge.0, "register", subject)?;
+            let id = self.store_credential(tx, subject, &registration, &ceremony.state)?;
             let used = tx.query(
                 "update passkey_enrollment_grants set used_at = $2::bigint where grant_id = $1 and used_at is null",
                 &[Some(&grant.id), Some(&used_at)],
