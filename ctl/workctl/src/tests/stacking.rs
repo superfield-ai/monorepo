@@ -14,7 +14,6 @@
             ci_run_started_at: Some(now_secs()),
             ci_run_pid: Some(std::process::id()),
             expected_touchpoints: vec![format!("src/{id}.rs")],
-            parallel_safe: true,
             ..work_feature()
         };
         feature.acceptance_criteria = vec!["it works".to_string()];
@@ -26,7 +25,6 @@
             id: id.to_string(),
             branch_name: format!("feature/{id}"),
             dependencies: vec![dep.to_string()],
-            parallel_safe: true,
             expected_touchpoints: vec![format!("src/{id}.rs")],
             ..work_feature()
         }
@@ -256,8 +254,7 @@
         let mut a = coded_dependency("a", STACK_HEAD_A);
         a.claimed_by = Some("someone-else".to_string());
         a.claimed_at = Some(now_secs());
-        let mut features = vec![a, stacked_on("b", "a"), stacked_on("c", "a"), parallel_feature("free", &["src/free.rs"])];
-        features.iter_mut().for_each(|f| f.parallel_safe = true);
+        let features = vec![a, stacked_on("b", "a"), stacked_on("c", "a"), parallel_feature("free", &["src/free.rs"])];
         let (store, p, mut db) = stack_plan(name, features, &[("a", STACK_HEAD_A)]);
         mutate(&mut db.features);
         (store, p, db)
@@ -290,8 +287,10 @@
             vec!["b"],
             "beside a running unit, stacked work still has to be disjoint from it"
         );
-        let (_s, p, db) = stack_wave_plan("pick-stacked-parallel-unsafe", |features| {
-            features.get_mut("b").unwrap().parallel_safe = false;
+        // An undeclared stacked feature waits beside a running unit too:
+        // workctl's file policy, not a plan flag.
+        let (_s, p, db) = stack_wave_plan("pick-stacked-undeclared", |features| {
+            features.get_mut("b").unwrap().expected_touchpoints.clear();
         });
         assert_eq!(wave_stacking(&p, &db, 3, &["free"], &[], 2), vec!["c"]);
     }
@@ -305,7 +304,7 @@
             let waiting = features.get_mut("b").unwrap();
             *waiting = Feature {
                 dependencies: vec!["a".to_string()],
-                ..Feature { id: "b".to_string(), branch_name: "feature/b".to_string(), expected_touchpoints: vec!["src/b.rs".to_string()], parallel_safe: true, ..green_feature() }
+                ..Feature { id: "b".to_string(), branch_name: "feature/b".to_string(), expected_touchpoints: vec!["src/b.rs".to_string()], ..green_feature() }
             };
         });
         let store = stacking::StackStore::at(&p);

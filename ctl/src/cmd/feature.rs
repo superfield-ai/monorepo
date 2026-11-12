@@ -1,5 +1,18 @@
 use crate::*;
 
+/// What `set-parallel-safe`, `set-group-parallel`,
+/// `set-group-serialization-reason` and `add-feature --parallel-safe` print
+/// before they refuse. Owner decision, 12 November 2026.
+pub(crate) const REMOVED_SERIAL_FLAG: &str = "removed by owner decision 12 November 2026 \
+     (ctl/docs/decisions.md): every feature is presumed parallel safe; record an ordering \
+     with add-dependency";
+
+/// What `set-parallel-group`, `add-parallel-group` and `remove-parallel-group`
+/// print before they refuse. Owner decision, 12 November 2026.
+pub(crate) const REMOVED_PARALLEL_GROUPS: &str = "removed by owner decision 12 November 2026 \
+     (ctl/docs/decisions.md): forgectl stores and reports, integrators enforce; record an \
+     ordering with add-dependency";
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
@@ -15,8 +28,8 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::AddExternalDependency { .. }
             | Commands::RemoveExternalDependency { .. }
             | Commands::ResolveExternalDependency { .. }
-            | Commands::SetParallelSafe { .. }
-            | Commands::SetParallelGroup { .. }
+            | Commands::RemovedSerialFlag { .. }
+            | Commands::RemovedParallelGroups { .. }
             | Commands::SetKind { .. }
             | Commands::SetRisk { .. }
             | Commands::SetHandoff { .. }
@@ -56,8 +69,13 @@ pub(super) fn execute(
             risk,
             touchpoints,
             test_surfaces,
-            parallel_safe,
+            removed_safety_flag,
         } => {
+            // Refused before anything else is read, so nothing is written.
+            if removed_safety_flag.is_some() {
+                println!("--parallel-safe: {}", REMOVED_SERIAL_FLAG);
+                return CommandOutcome::refused();
+            }
             // The id becomes the name of a file in the plan store, so it is
             // checked here — before anything is added — to give a human the
             // message at the moment they can act on it. The save-time check in
@@ -100,10 +118,6 @@ pub(super) fn execute(
                 test_plan,
                 agent_handoff,
                 dependencies: Vec::new(),
-                // `--parallel-safe`, default false: flipping the default would
-                // change the meaning of every feature added without it.
-                parallel_safe,
-                parallel_group: None,
                 kind,
                 risk,
                 expected_touchpoints: touchpoints,
@@ -523,33 +537,15 @@ pub(super) fn execute(
             }
         }
 
-        Commands::SetParallelSafe { id, safe } => match db.get_feature_mut(&id) {
-            Some(f) => {
-                f.parallel_safe = safe;
-                println!("{} parallel_safe={}", id, safe);
-                CommandOutcome::changed()
-            }
-            None => {
-                println!("Feature {} not found", id);
-                CommandOutcome::refused()
-            }
-        },
+        Commands::RemovedSerialFlag { .. } => {
+            println!("{}", REMOVED_SERIAL_FLAG);
+            CommandOutcome::refused()
+        }
 
-        Commands::SetParallelGroup { id, group } => match db.get_feature_mut(&id) {
-            Some(f) => {
-                f.parallel_group = group.clone();
-                println!(
-                    "{} parallel_group={}",
-                    id,
-                    group.as_deref().unwrap_or("none")
-                );
-                CommandOutcome::changed()
-            }
-            None => {
-                println!("Feature {} not found", id);
-                CommandOutcome::refused()
-            }
-        },
+        Commands::RemovedParallelGroups { .. } => {
+            println!("{}", REMOVED_PARALLEL_GROUPS);
+            CommandOutcome::refused()
+        }
 
         Commands::SetKind { id, kind } => match db.get_feature_mut(&id) {
             Some(f) => {
@@ -831,11 +827,6 @@ pub(super) fn execute(
                             .collect();
                         println!("  Barriers: {}", listed.join(", "));
                     }
-                    println!(
-                        "  Parallel safe: {} | Parallel group: {}",
-                        f.parallel_safe,
-                        f.parallel_group.as_deref().unwrap_or("none")
-                    );
                     if !f.expected_touchpoints.is_empty() {
                         println!("  Touchpoints: {}", f.expected_touchpoints.join(", "));
                     }

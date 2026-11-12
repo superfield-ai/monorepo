@@ -185,8 +185,6 @@ mod tests {
             test_plan: vec!["test".to_string()],
             agent_handoff: "do it".to_string(),
             dependencies: Vec::new(),
-            parallel_safe: true,
-            parallel_group: None,
             kind: crate::model::FeatureKind::Feature,
             risk: 1,
             expected_touchpoints: vec![format!("src/{id}.rs")],

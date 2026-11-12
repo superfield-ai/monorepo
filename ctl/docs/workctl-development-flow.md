@@ -453,6 +453,19 @@ continuous form is `workctl run --vendor claude --flow develop-feature`
 with `--limit`/`--max-idle` bounds; it merges only with `--merge`, which
 needs flowd gate authority (`docs/technical/daemon.md` section 5.2).
 
+The file-conflict policy is workctl's, not forgectl's selector's. forgectl
+stores and reports; integrators enforce (owner decisions of 12 November
+2026, [decisions.md](decisions.md)). So a forgectl wave can hold two
+features whose touchpoints overlap, or one that declares none, and reports
+each. With more than one worker, `workctl run` and `workctl loop --parallel`
+refuse a pick that declares no touchpoints, a pick beside running work that
+declares none, a pick whose touchpoints overlap running work or a pick
+already taken this round, and a pick whose report names an overlap with a
+feature another caller has claimed. Each pick held back prints a `SKIP <id>: <reason>`
+line naming the overlap or the empty declaration. Plan groups play no part:
+an ordering that must hold is a `depends_on` edge. See "Parallel dispatch"
+in [architecture.md](architecture.md#parallel-dispatch).
+
 Green CI does not close a feature by themselves. Before
 `--merge` asks forgectl to merge, workctl holds the merge when:
 

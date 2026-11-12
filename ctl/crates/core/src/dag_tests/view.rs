@@ -38,7 +38,9 @@
             for (i, id) in ids.iter().enumerate() {
                 let mut f = make_feature(id);
                 f.risk = 1 + r.below(9) as u8;
-                f.parallel_safe = r.below(4) != 0;
+                // Was the retired parallel flag; still drawn so every seed
+                // generates the plan it always did.
+                let _ = r.below(4);
                 for _ in 0..r.below(3) {
                     if i > 0 {
                         let dep = ids[r.below(i as u64) as usize].clone();
@@ -164,16 +166,12 @@
                     seen.insert(r.state);
                 }
                 let picked = next_n(&features, &groups, &[], Some(ME), NOW, 1000, &none);
-                conflicts += picked
-                    .skipped
-                    .iter()
-                    .filter(|s| matches!(s.reason, NextSkipReason::Conflict(_)))
-                    .count();
+                conflicts += picked.reports.iter().map(|r| r.overlaps.len()).sum::<usize>();
             }
             for state in [ReadyState::Done, ReadyState::Ready, ReadyState::Claimed, ReadyState::Blocked] {
                 assert!(seen.contains(&state), "no generated plan reached {state:?}");
             }
-            assert!(conflicts > 20, "only {conflicts} touchpoint conflicts across 300 plans");
+            assert!(conflicts > 20, "only {conflicts} reported overlaps across 300 plans");
         }
 
         #[test]
@@ -202,12 +200,9 @@
                             "seed {seed}: next -n {n} picked {id}, which show --ready does not list"
                         );
                     }
-                    // A ready feature whose files a claimed feature holds is
-                    // explained, not offered; anything else ready must be.
-                    if ready
-                        .iter()
-                        .any(|id| dag::claimed_conflict(&features, Some(ME), NOW, id).is_none())
-                    {
+                    // Overlaps are reported, never refused: anything ready
+                    // means something is picked.
+                    if !ready.is_empty() {
                         assert!(!picked.picks.is_empty(), "seed {seed}: something is ready, next named nothing");
                     }
                 }
@@ -277,12 +272,23 @@
                         || picked.skipped.iter().any(|s| &s.id == id);
                     assert!(named, "seed {seed}: ready {id} is neither picked nor explained");
                 }
-                // Beyond the primary, picks are pairwise touchpoint-disjoint.
-                for (i, a) in picked.picks.iter().enumerate().skip(1) {
-                    for b in &picked.picks[..i] {
-                        assert!(
-                            shared_touchpoints(&features[a], &features[b]).is_empty(),
-                            "seed {seed}: {a} and {b} share a touchpoint but were picked together"
+                // Every pair of picks that shares a touchpoint is reported on
+                // both sides, and no other pair is.
+                for (i, a) in picked.picks.iter().enumerate() {
+                    for b in &picked.picks {
+                        if a == b {
+                            continue;
+                        }
+                        let shared = shared_touchpoints(&features[a], &features[b]);
+                        let reported = picked.reports[i]
+                            .overlaps
+                            .iter()
+                            .find(|o| &o.with == b && !o.claimed)
+                            .map(|o| o.paths.clone());
+                        assert_eq!(
+                            reported,
+                            (!shared.is_empty()).then_some(shared),
+                            "seed {seed}: the report on {a} about {b}"
                         );
                     }
                 }
@@ -341,14 +347,13 @@
             assert!(violations(&features, &groups, &ids).is_empty());
         }
 
-        /// The conflict half of the defeat run: two ready features that edit
-        /// the same file are never offered together.
+        /// Two ready features that edit the same file are offered together,
+        /// and the shared file is reported on both.
         #[test]
-        fn next_never_offers_two_features_that_share_a_touchpoint() {
+        fn next_offers_two_features_that_share_a_touchpoint_and_reports_it() {
             let mut features = HashMap::new();
             for (id, path) in [("one", "src/lib.rs"), ("two", "src/lib.rs"), ("three", "docs")] {
                 let mut f = make_feature(id);
-                f.parallel_safe = true;
                 f.expected_touchpoints = vec![path.to_string()];
                 features.insert(id.to_string(), f);
             }
@@ -359,31 +364,35 @@
                 groups.insert(g.id.clone(), g);
             }
             let picked = next_n(&features, &groups, &[], Some(ME), NOW, 3, &none);
-            assert_eq!(picked.picks.len(), 2, "{picked:?}");
-            assert!(picked.picks.contains(&"three".to_string()));
-            let conflict = picked
-                .skipped
-                .iter()
-                .find(|s| matches!(s.reason, NextSkipReason::Conflict(_)))
-                .expect("the conflicting feature is explained as a conflict");
-            assert!(conflict.reason.explain().contains("src/lib.rs"));
+            assert_eq!(picked.picks.len(), 3, "{picked:?}");
+            assert!(picked.skipped.is_empty(), "{picked:?}");
+            for (id, other) in [("one", "two"), ("two", "one")] {
+                let i = picked.picks.iter().position(|p| p == id).unwrap();
+                assert_eq!(picked.reports[i].overlaps.len(), 1);
+                assert_eq!(picked.reports[i].overlaps[0].with, other);
+                assert_eq!(picked.reports[i].overlaps[0].paths, vec!["src/lib.rs".to_string()]);
+            }
         }
 
-        /// Violations of "a claimed feature's files are occupied": a pick that
-        /// shares a declared path with a feature another caller holds.
-        fn claimed_overlap_violations(
+        /// Violations of "every claimed feature whose files a pick meets is
+        /// reported on that pick": a pick that shares a declared path with a
+        /// feature another caller holds, and whose report does not say so.
+        fn unreported_claim_overlaps(
             features: &HashMap<String, Feature>,
-            picks: &[String],
+            picked: &NextSelection,
         ) -> Vec<String> {
             let mut bad = Vec::new();
-            for id in picks {
+            for (i, id) in picked.picks.iter().enumerate() {
                 for (oid, o) in features {
                     if oid != id
                         && !o.status.is_done()
                         && dag::is_claim_blocking(o, Some(ME), NOW)
+                        && !features[id].expected_touchpoints.is_empty()
+                        && !o.expected_touchpoints.is_empty()
                         && !shared_touchpoints(&features[id], o).is_empty()
+                        && !picked.reports[i].overlaps.iter().any(|ov| &ov.with == oid && ov.claimed)
                     {
-                        bad.push(format!("{id} is picked while {oid} holds its files"));
+                        bad.push(format!("{id} meets {oid}'s claimed files and does not say so"));
                     }
                 }
             }
@@ -399,7 +408,6 @@
                 ("apart", "docs"),
             ] {
                 let mut f = make_feature(id);
-                f.parallel_safe = true;
                 f.expected_touchpoints = vec![path.to_string()];
                 features.insert(id.to_string(), f);
             }
@@ -416,21 +424,23 @@
         }
 
         /// Golden: one claimed feature, one overlapping ready feature, one
-        /// disjoint. `next -n 2` offers only the disjoint one and names the
-        /// claimant; `show` prints the same reason on the same row.
+        /// disjoint. `next -n 2` offers both ready ones and reports the claim
+        /// on the overlapping pick; `show` prints the same overlap on the same
+        /// row.
         #[test]
-        fn next_does_not_offer_a_feature_overlapping_a_claimed_one() {
+        fn next_offers_a_feature_overlapping_a_claimed_one_and_reports_the_claim() {
             let (features, groups) = claimed_overlap_plan();
             let picked = next_n(&features, &groups, &[], Some(ME), NOW, 2, &none);
-            assert_eq!(picked.picks, vec!["apart".to_string()], "{picked:?}");
-            let conflict = picked
-                .skipped
-                .iter()
-                .find(|s| s.id == "clash")
-                .expect("the overlapping feature is explained");
-            assert!(matches!(conflict.reason, NextSkipReason::Conflict(_)));
-            let why = conflict.reason.explain();
-            assert!(why.contains("claimant") && why.contains("platform/src/deploy.rs"), "{why}");
+            let mut picks = picked.picks.clone();
+            picks.sort();
+            assert_eq!(picks, vec!["apart".to_string(), "clash".to_string()], "{picked:?}");
+            let i = picked.picks.iter().position(|p| p == "clash").unwrap();
+            let overlap = &picked.reports[i].overlaps;
+            assert_eq!(overlap.len(), 1, "{overlap:?}");
+            assert!(overlap[0].claimed);
+            assert_eq!(overlap[0].with, "claimant");
+            assert_eq!(overlap[0].paths, vec!["platform/src/deploy.rs".to_string()]);
+            let why = overlap[0].explain();
 
             let view = show_view(
                 &features, &groups, &[], Some(ME), NOW,
@@ -444,29 +454,34 @@
         }
 
         /// The primary slot is covered too: a lone overlapping ready feature
-        /// is not offered at all.
+        /// is offered as the primary, with the claim reported.
         #[test]
-        fn next_does_not_offer_an_overlapping_feature_as_the_primary() {
+        fn next_offers_an_overlapping_feature_as_the_primary() {
             let (mut features, groups) = claimed_overlap_plan();
             features.remove("apart");
             let picked = next_n(&features, &groups, &[], Some(ME), NOW, 1, &none);
-            assert!(picked.picks.is_empty(), "{picked:?}");
+            assert_eq!(picked.picks, vec!["clash".to_string()], "{picked:?}");
+            assert!(picked.reports[0].overlaps[0].claimed);
         }
 
-        /// A claim the caller holds itself is its own work, not an occupied
-        /// path: only other callers' claims count.
+        /// A claim the caller holds itself is its own work, not someone
+        /// else's in-flight files: only other callers' claims are reported as
+        /// claimed.
         #[test]
-        fn a_claim_held_by_the_caller_does_not_occupy_its_files() {
+        fn a_claim_held_by_the_caller_is_not_reported_as_claimed() {
             let (mut features, groups) = claimed_overlap_plan();
             features.get_mut("claimant").unwrap().claimed_by = Some(ME.to_string());
             let picked = next_n(&features, &groups, &[], Some(ME), NOW, 3, &none);
-            assert!(picked.picks.contains(&"clash".to_string()) || picked.picks.contains(&"claimant".to_string()));
-            assert!(!picked.skipped.iter().any(|s| s.id == "clash"
-                && s.reason.explain().contains("in flight")));
+            assert!(picked.picks.contains(&"clash".to_string()));
+            assert!(!picked
+                .reports
+                .iter()
+                .flat_map(|r| &r.overlaps)
+                .any(|o| o.claimed));
         }
 
         #[test]
-        fn coherence_next_never_offers_a_feature_overlapping_a_claimed_one() {
+        fn coherence_every_claimed_overlap_is_reported_on_the_pick_and_in_show() {
             let mut checked = 0;
             for seed in 0..300 {
                 let (features, groups) = generated(seed);
@@ -478,20 +493,22 @@
                 .unwrap();
                 for n in [1, 2, 3, 1000] {
                     let picked = next_n(&features, &groups, &[], Some(ME), NOW, n, &none);
-                    let bad = claimed_overlap_violations(&features, &picked.picks);
+                    let bad = unreported_claim_overlaps(&features, &picked);
                     assert!(bad.is_empty(), "seed {seed} -n {n}: {bad:?}");
                     for id in &ready {
-                        let Some(reason) = dag::claimed_conflict(&features, Some(ME), NOW, id) else {
+                        let Some(overlap) = dag::claimed_conflict(&features, Some(ME), NOW, id) else {
                             continue;
                         };
                         checked += 1;
-                        assert!(!picked.picks.contains(id), "seed {seed}: {id} picked");
-                        let skip = picked.skipped.iter().find(|s| &s.id == id).unwrap_or_else(|| {
-                            panic!("seed {seed}: conflicting {id} is not explained")
-                        });
-                        assert_eq!(skip.reason, NextSkipReason::Conflict(reason.explain()));
+                        if let Some(i) = picked.picks.iter().position(|p| p == id) {
+                            assert_eq!(
+                                picked.reports[i].overlaps.iter().find(|o| o.claimed),
+                                Some(&overlap),
+                                "seed {seed}: next and show name different claims for {id}"
+                            );
+                        }
                         let row = view.rows.iter().find(|r| &r.id == id).unwrap();
-                        assert_eq!(row.conflict, Some(reason.explain()), "seed {seed}: show differs");
+                        assert_eq!(row.conflict, Some(overlap.explain()), "seed {seed}: show differs");
                     }
                 }
                 // `show` marks a conflict on no row `next` would offer.
@@ -502,16 +519,18 @@
             assert!(checked > 20, "only {checked} claimed-overlap cases across 300 plans");
         }
 
-        /// The defeat run, kept as a test: a wave built without the claimed
-        /// touchpoints (the first ready features in order) fails the checker
-        /// the real `next` passes.
+        /// The defeat run, kept as a test: a report that leaves out the claimed
+        /// overlap fails the checker the real `next` passes.
         #[test]
-        fn coherence_checker_rejects_a_wave_that_ignores_claimed_touchpoints() {
+        fn coherence_checker_rejects_a_report_that_drops_the_claimed_overlap() {
             let (features, groups) = claimed_overlap_plan();
-            let naive: Vec<String> = ["clash", "apart"].iter().map(|s| s.to_string()).collect();
-            assert!(!claimed_overlap_violations(&features, &naive).is_empty());
             let real = next_n(&features, &groups, &[], Some(ME), NOW, 3, &none);
-            assert!(claimed_overlap_violations(&features, &real.picks).is_empty());
+            assert!(unreported_claim_overlaps(&features, &real).is_empty());
+            let mut silent = real.clone();
+            for r in &mut silent.reports {
+                r.overlaps.retain(|o| !o.claimed);
+            }
+            assert!(!unreported_claim_overlaps(&features, &silent).is_empty());
         }
 
         #[test]

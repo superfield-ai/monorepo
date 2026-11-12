@@ -817,16 +817,14 @@ fn a_forge_that_exits_0_while_refusing_is_not_read_as_a_merge() {
     // just the half a single-feature fixture can show.
     fx.add_feature("auth", "feature/auth");
     fx.add_feature("widget", "feature/widget");
-    // `select_batch`'s speculative slot (what tops a batch up past the
-    // single primary pick `select_next` returns) only ever offers a
-    // candidate that declares `parallel_safe` and non-overlapping,
-    // non-empty `expected_touchpoints` — and only accepts it if the
-    // primary's own touchpoints are declared too. Neither is about this
-    // scenario's own subject (the lying `--forge`); both are just what it
-    // takes for `widget` to be reachable at all once `auth` is skipped.
+    // The loop's top-up (what fills a batch past the single primary pick
+    // `select_next` returns) holds back, by workctl's own file policy, a
+    // pick with no declared touchpoints or one overlapping the batch.
+    // Neither is about this scenario's own subject (the lying `--forge`);
+    // declaring disjoint files is just what it takes for `widget` to be
+    // reachable at all once `auth` is skipped.
     fx.forgectl_setup(&["set-touchpoints", "auth", "src/auth.rs"]);
     fx.forgectl_setup(&["set-touchpoints", "widget", "src/widget.rs"]);
-    fx.forgectl_setup(&["set-parallel-safe", "widget", "--safe", "true"]);
 
     let trunk_before = fx.head_sha("main");
     let forge = write_lying_forge_stub(&fx.root, "auth");

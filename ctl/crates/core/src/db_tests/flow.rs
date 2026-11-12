@@ -14,8 +14,6 @@
             test_plan: vec!["test 1".to_string()],
             agent_handoff: "do stuff".to_string(),
             dependencies: Vec::new(),
-            parallel_safe: false,
-            parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 5,
             expected_touchpoints: Vec::new(),
@@ -85,9 +83,6 @@
             children: Vec::new(),
             depends_on: Vec::new(),
             completion: crate::types::CompletionRule::AllChildrenDone,
-            parallelizable: true,
-            serialization_reason: None,
-            parallel_groups: Vec::new(),
             scout_feature_id: None,
             paths: Vec::new(),
         }

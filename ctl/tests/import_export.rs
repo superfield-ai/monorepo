@@ -191,9 +191,9 @@ fn import_tolerates_json_from_a_field_removal_bump() {
 
         "status": "Proposed", "acceptance_criteria": [], "test_plan": [],
 
-        "agent_handoff": "", "dependencies": [], "parallel_safe": false,
+        "agent_handoff": "", "dependencies": [],
 
-        "parallel_group": null, "kind": "Feature", "risk": 5,
+        "kind": "Feature", "risk": 5,
 
         "expected_touchpoints": [], "test_surfaces": [],
 
@@ -256,9 +256,9 @@ fn import_defaults_fields_missing_from_an_older_export() {
 
         "status": "Proposed", "acceptance_criteria": [], "test_plan": [],
 
-        "agent_handoff": "", "dependencies": [], "parallel_safe": false,
+        "agent_handoff": "", "dependencies": [],
 
-        "parallel_group": null, "kind": "Feature", "risk": 5,
+        "kind": "Feature", "risk": 5,
 
         "expected_touchpoints": [], "test_surfaces": [],
 

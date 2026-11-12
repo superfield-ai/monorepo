@@ -22,7 +22,7 @@ fn add_feature(db: &mut Database, id: &str, criteria: &[&str]) {
             risk: 5,
             touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         None,
         0,

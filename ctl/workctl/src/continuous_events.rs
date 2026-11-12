@@ -9,6 +9,7 @@
 fn print_continuous_event(event: &ContinuousEvent) {
     match event {
         ContinuousEvent::NoReadyWork => println!("[run] no ready work"),
+        ContinuousEvent::HeldBack { id, reason } => println!("[run] SKIP {}: {}", id, reason),
         ContinuousEvent::Waiting { secs } => println!("[run] waiting {}s before rechecking", secs),
         ContinuousEvent::Dispatching { id } => println!("[run] dispatching {}", id),
         ContinuousEvent::Progressed { id } => println!("[run] {} progressed", id),

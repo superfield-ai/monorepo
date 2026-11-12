@@ -308,23 +308,18 @@
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),
-            // `parallel_safe: true` and a distinct touchpoint from
-            // "healthy"'s below: `select_batch`'s speculative slots require
-            // both (`parallel_safe`, and no shared touchpoint with an
-            // already-accepted pick) — `work_feature()`'s defaults
-            // (`parallel_safe: false`) would otherwise make "ready"
-            // unreachable once "healthy" is `select_next`'s primary pick,
-            // for reasons that have nothing to do with what this test means
-            // to exercise: `pick_candidate`'s own fallback to `select_batch`
-            // once the primary is excluded by *this run's* bookkeeping.
-            parallel_safe: true,
+            // A distinct touchpoint from "healthy"'s below: workctl's own
+            // file policy holds a pick with no declaration or an overlapping
+            // one back beside running work, for reasons that have nothing to
+            // do with what this test means to exercise: `pick_candidate`'s
+            // own fallback once the primary is excluded by *this run's*
+            // bookkeeping.
             expected_touchpoints: vec!["src/ready.rs".into()],
             ..work_feature()
         });
         let mut healthy = ready_to_work_feature();
         healthy.id = "healthy".to_string();
         healthy.branch_name = "feature/healthy".to_string();
-        healthy.parallel_safe = true;
         healthy.expected_touchpoints = vec!["src/healthy.rs".into()];
         db.add_feature(healthy);
         db.save(&db_path).unwrap();
@@ -477,18 +472,14 @@
             ci_head_sha: Some("a".repeat(40)),
             // See the matching comment in
             // `a_permanent_refusal_is_isolated_and_healthy_work_still_runs`:
-            // both `parallel_safe` and a distinct touchpoint from
-            // "healthy"'s are what let `pick_candidate`'s `select_batch`
-            // fallback ever reach the other feature, once one of the two
-            // is excluded by this run's own bookkeeping.
-            parallel_safe: true,
+            // a distinct touchpoint from "healthy"'s keeps workctl's file
+            // policy out of what this test exercises.
             expected_touchpoints: vec!["src/stuck.rs".into()],
             ..work_feature()
         });
         let mut healthy = ready_to_work_feature();
         healthy.id = "healthy".to_string();
         healthy.branch_name = "feature/healthy".to_string();
-        healthy.parallel_safe = true;
         healthy.expected_touchpoints = vec!["src/healthy.rs".into()];
         db.add_feature(healthy);
         db.save(&db_path).unwrap();

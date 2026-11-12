@@ -14,8 +14,6 @@ fn make_feature(id: &str) -> Feature {
         test_plan: vec!["test 1".to_string()],
         agent_handoff: "do stuff".to_string(),
         dependencies: Vec::new(),
-        parallel_safe: false,
-        parallel_group: None,
         kind: FeatureKind::Feature,
         risk: 5,
         expected_touchpoints: Vec::new(),
@@ -61,15 +59,12 @@ fn make_group(id: &str) -> Group {
         children: Vec::new(),
         depends_on: Vec::new(),
         completion: CompletionRule::AllChildrenDone,
-        parallelizable: true,
-        serialization_reason: None,
-        parallel_groups: Vec::new(),
         scout_feature_id: None,
         paths: Vec::new(),
     }
 }
 
-/// Two disjoint, parallel-safe, cross-group features: the wave claims both
+/// Two disjoint, cross-group features: the wave claims both
 /// and returns them primary-then-speculative, and both actually carry a
 /// live claim on the database afterward — the "atomic" half of the
 /// contract, checked on the mutation the caller would otherwise have to
@@ -79,10 +74,8 @@ fn claims_the_whole_wave_atomically() {
     let mut db = Database::new();
     let mut primary = make_feature("primary");
     primary.expected_touchpoints = vec!["a.rs".to_string()];
-    primary.parallel_safe = true;
     let mut spec = make_feature("spec");
     spec.expected_touchpoints = vec!["b.rs".to_string()];
-    spec.parallel_safe = true;
     db.features.insert("primary".to_string(), primary);
     db.features.insert("spec".to_string(), spec);
     let mut g1 = make_group("g1");

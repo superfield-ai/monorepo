@@ -668,11 +668,6 @@ pub(super) fn execute(
                     println!("  {}: {}", id, i);
                 }
             }
-            // Advice, not an issue: printed after the verdict so "validated
-            // OK" still means the record is complete.
-            if let Some(advice) = forge_core::parallel_safe_advisory(&db.features[&id]) {
-                println!("  {}: {}", id, advice);
-            }
             // Exit 0 either way, like `check-merge-ready` and the audits: this
             // reports on a record, it does not gate anything, and
             // `/forgectl:add` and `/forgectl:spec` both run it expecting a
@@ -1074,19 +1069,17 @@ pub(super) fn execute(
                     }
                     db.record_select(id);
                 }
-                // Why the wave is as wide as it is. `select-batch` prints
-                // the same lines from the same `SelectedBatch.skipped`, so the
-                // two surfaces a human reads agree. They are not the only
-                // callers of the selector: `workctl loop --parallel` calls
-                // `Database::select_batch`, which returns `.picks` alone, so
-                // that loop still narrows without saying so — see the comment
-                // on its selection block. One blank line ahead of the block
-                // rather than one per line: the picks above are stanzas, the
-                // skips are a list.
-                if !selection.skipped.is_empty() {
+                // What forgectl reports about the wave's files: overlaps and
+                // empty declarations, never refused here (owner decisions of
+                // 12 November 2026). `select-batch` and `next` print the same
+                // lines from the same `SelectedBatch.reports`. One blank line
+                // ahead of the block rather than one per line: the picks
+                // above are stanzas, the report is a list.
+                let lines: Vec<String> = selection.reports.iter().flat_map(|r| r.lines()).collect();
+                if !lines.is_empty() {
                     println!();
-                    for skip in &selection.skipped {
-                        println!("  SKIP {}", skip);
+                    for line in &lines {
+                        println!("  {}", line);
                     }
                 }
                 // Phase 5: Compact — agent handles commit/push

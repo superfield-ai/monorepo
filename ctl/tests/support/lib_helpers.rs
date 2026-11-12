@@ -17,8 +17,6 @@ pub fn make_feature(id: &str) -> Feature {
         test_plan: vec!["test 1".to_string()],
         agent_handoff: "do stuff".to_string(),
         dependencies: Vec::new(),
-        parallel_safe: false,
-        parallel_group: None,
         kind: FeatureKind::Feature,
         risk: 5,
         expected_touchpoints: Vec::new(),
@@ -77,9 +75,6 @@ pub fn make_group(id: &str) -> Group {
         children: Vec::new(),
         depends_on: Vec::new(),
         completion: CompletionRule::AllChildrenDone,
-        parallelizable: true,
-        serialization_reason: None,
-        parallel_groups: Vec::new(),
         scout_feature_id: None,
         paths: Vec::new(),
     }
@@ -326,14 +321,8 @@ pub fn every_gated_command() -> Vec<Commands> {
             feature: "a".into(),
             depends_on: "b".into(),
         },
-        Commands::SetParallelSafe {
-            id: "a".into(),
-            safe: true,
-        },
-        Commands::SetParallelGroup {
-            id: "a".into(),
-            group: None,
-        },
+        Commands::RemovedSerialFlag { args: vec![] },
+        Commands::RemovedParallelGroups { args: vec![] },
         Commands::GroupRemoveFeature {
             group_id: "g".into(),
             feature_id: "a".into(),
@@ -350,22 +339,9 @@ pub fn every_gated_command() -> Vec<Commands> {
             group_id: "g".into(),
             depends_on: "h".into(),
         },
-        Commands::SetGroupParallel {
-            group_id: "g".into(),
-            parallel: true,
-        },
         Commands::SetGroupScoutFeature {
             group_id: "g".into(),
             feature_id: None,
-        },
-        Commands::AddParallelGroup {
-            group_id: "g".into(),
-            group_name: "p".into(),
-            feature_ids: vec![],
-        },
-        Commands::RemoveParallelGroup {
-            group_id: "g".into(),
-            group_name: "p".into(),
         },
         Commands::Bump { id: "a".into() },
         Commands::BumpNow { id: "a".into() },
@@ -406,7 +382,7 @@ pub fn every_gated_command() -> Vec<Commands> {
             risk: 5,
             touchpoints: vec![],
             test_surfaces: vec![],
-            parallel_safe: false,
+            removed_safety_flag: None,
         },
         Commands::AddGroup {
             id: "g".into(),
@@ -450,10 +426,6 @@ pub fn every_gated_command() -> Vec<Commands> {
             push: false,
             dry_run: true,
             pathspecs: vec![],
-        },
-        Commands::SetGroupSerializationReason {
-            group_id: "g".into(),
-            reason: Some("why".into()),
         },
         Commands::SetCriteria {
             id: "a".into(),

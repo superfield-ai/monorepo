@@ -170,9 +170,6 @@ impl Database {
             children: Vec::new(),
             depends_on: Vec::new(),
             completion: crate::types::CompletionRule::AllChildrenDone,
-            parallelizable: false,
-            serialization_reason: None,
-            parallel_groups: Vec::new(),
             scout_feature_id: None,
             paths: Vec::new(),
         });
@@ -663,20 +660,13 @@ impl Database {
     /// Four fields are checked, and they are named here rather than described
     /// as "all of them": `Feature::dependencies`, `Group::children` through
     /// its `GroupChild::Feature` variant, `Group::scout_feature_id`, and
-    /// `ParallelGroup::feature_ids` on each of a group's parallel groups.
+    /// `Barrier::prerequisites`.
     ///
     /// The fields that look like they belong here and do not, each for its own
     /// reason.
     ///
-    /// - `Feature::parallel_group` is a parallel group's *name*: `set-parallel-group`
-    ///   writes whatever `--group` says straight onto it, and no id is looked up.
     /// - `Group::depends_on` and `GroupChild::Group` hold **group** ids —
     ///   `set-group-depends` refuses a value that is not in `db.groups`.
-    /// - `ParallelGroup::depends_on` is the field `schema.rs` pins as "dead in
-    ///   the tree and still written". `add-parallel-group` is the only thing
-    ///   that constructs a `ParallelGroup` outside tests and it sets that field
-    ///   to `Vec::new()`; the only other code touching it is `schema.rs`'s
-    ///   round-trip, which copies it. So no command can put a feature id there.
     /// - `Database::select_history` and `Database::remediation_attempts` do
     ///   hold feature ids, and are deliberately not consulted: both are
     ///   node-local derived state, written to `derived.json` by
@@ -1194,8 +1184,6 @@ impl Database {
             test_plan: Vec::new(),
             agent_handoff: String::new(),
             dependencies: Vec::new(),
-            parallel_safe: true,
-            parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 3,
             expected_touchpoints: Vec::new(),
