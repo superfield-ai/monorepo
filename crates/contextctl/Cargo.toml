@@ -21,6 +21,9 @@ required-features = ["harness"]
 # no clap, no libc, no ctl crate, and no process spawned (`tests/boundary.rs` holds that line).
 default = ["harness"]
 harness = ["dep:clap"]
+# `store-contract` (off by default) exports `store::contract::conformance`, the `ContextStore` contract of
+# `architecture.md` §12.1, so a product runs it against its own store from a test. It adds no dependency.
+store-contract = []
 
 # Run-time reads (ci/affected-packages.py): tests/continuation_e2e.rs includes flowd's protected_install_support by
 # #[path], which runs ctl/scripts/install-flowd.sh, and tests/boundary.rs (MOVED_READS) reads the rest. contextctl
@@ -51,6 +54,9 @@ path = "src/bin/contextctl-coding.rs"
 required-features = ["harness"]
 
 [dev-dependencies]
+# `tests/store_port.rs` runs the exported `store::contract::conformance`, so the crate's own tests turn
+# `store-contract` on. A dev-dependency only: `cargo build` and a product's normal link never see it.
+contextctl = { path = ".", default-features = false, features = ["store-contract"] }
 # The protected-install support the e2e test includes by path calls getuid and kill. Test-only: the library links no libc.
 libc = "0.2"
 # `tests/support_profile.rs` scores the support profile's fixed-seed fixture
