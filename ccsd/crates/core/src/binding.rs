@@ -641,6 +641,37 @@ impl<S: LifecycleSource> Watcher<S> {
         Ok((receipt, release))
     }
 
+    /// Binds as [`Self::bind`], then releases a SCRAM-SHA-256 verifier of the
+    /// Postgres provider's entry `path` as the one variable `variable` of the
+    /// bound incarnation (ADR 0013 step 10, wire type 75). Core checks and
+    /// audits the release against the session just bound
+    /// ([`Runtime::release_scram_verifier_env`]), under a policy rule that
+    /// names the scram-verifier delivery mode. The result names the
+    /// incarnation and nonce the receipt names, so the runtime sets the
+    /// variable only at that incarnation's barrier release.
+    ///
+    /// A refused release returns the refusal and no receipt, so nothing is
+    /// presented and the workload is never activated.
+    pub fn bind_with_verifier(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+        variable: &str,
+        path: &str,
+    ) -> Result<(ActivationReceipt, EnvRelease), BindFault> {
+        let receipt = self.bind(rt, intent)?;
+        let entry = rt
+            .release_scram_verifier_env(intent.uid, intent.session_id, variable, path)
+            .map_err(BindFault::Runtime)?;
+        let release = EnvRelease {
+            session_id: intent.session_id,
+            incarnation_id: receipt.body.incarnation_id,
+            nonce: receipt.body.nonce,
+            entries: vec![entry],
+        };
+        Ok((receipt, release))
+    }
+
     /// Records one event from the stream. Events never bind anything. A
     /// sequence that is not exactly the next one opens a gap that only
     /// [`Self::reconcile`] closes. An exit event stops the incarnation's use.

@@ -36,6 +36,18 @@
 //!   The codec's own SASLprep copy and salted password are not zeroized, as
 //!   ADR 0013 step 4 states for the broker's exchange.
 //!
+//! At activation (ADR 0013 step 10, feature
+//! `ccsd-watcher-bind-releases-scram-verifier-at-activation`):
+//! [`Runtime::release_scram_verifier_env`] releases the same verifier for one
+//! session the lifecycle watcher just bound, as the value of one environment
+//! variable fastenv sets at that incarnation's barrier release (wire type 75,
+//! carried to fastenv in a type 71 `ActivationReceiptEnv`). Every rule above
+//! holds, and the session is also checked as for an environment release: it
+//! is the caller's, `Bound`, live, undenied and at the current policy epoch.
+//! The release and its audit record name that session. The verifier then
+//! never comes back to the caller, so the peer that bootstraps the server
+//! never needs a spec, a file or a log line that holds it.
+//!
 //! What the verifier exposes: an attacker who holds it can mount an offline
 //! guessing attack on the password, which a long random password
 //! defeats, and can impersonate the server to a client of that role. It
@@ -44,6 +56,7 @@
 
 use zeroize::Zeroizing;
 
+use super::env_release::{valid_env_name, EnvEntry};
 use super::static_secret::secret_name_digest;
 use super::*;
 use crate::policy::{names_scram_verifier, DeliveryMode};
@@ -80,6 +93,7 @@ impl Inner {
     fn refuse_verifier<T>(
         &mut self,
         uid: u32,
+        session_id: [u8; 16],
         digest: [u8; 32],
         why: Refusal,
     ) -> Result<T, Refusal> {
@@ -87,7 +101,7 @@ impl Inner {
         let meta = Meta::new(
             uid,
             AuditAction::ScramVerifierRelease,
-            [0; 16],
+            session_id,
             epoch,
             refusal_code(&why),
         )
@@ -113,10 +127,77 @@ impl Runtime {
         let digest = secret_name_digest(path);
         let now = match g.now() {
             Ok(t) => t,
-            Err(r) => return g.refuse_verifier(peer_uid, digest, r),
+            Err(r) => return g.refuse_verifier(peer_uid, [0; 16], digest, r),
         };
-        if g.is_denied(&Scope::Principal(peer_uid)) || g.is_denied(&Scope::Store) {
-            return g.refuse_verifier(peer_uid, digest, Refusal::Denied);
+        g.verifier_of(peer_uid, [0; 16], path, digest, now)
+            .map(|(version, verifier)| ReleasedVerifier {
+                path: path.to_string(),
+                version,
+                verifier,
+            })
+    }
+
+    /// Releases a SCRAM-SHA-256 verifier of the active version of the
+    /// Postgres broker entry `path`, to be set as the environment variable
+    /// `env_name` at the activation of the incarnation that session
+    /// `session_id` of `uid` is bound to (ADR 0013 step 10, wire type 75).
+    ///
+    /// Checked before any decryption: the store is normal and the vault
+    /// ready; the session is `uid`'s, `Bound`, live, undenied and at the
+    /// current policy epoch; the name is a valid variable name; then every
+    /// check of [`Self::release_scram_verifier`], with `uid` as the peer. The
+    /// release is journaled and audited against the session before the
+    /// password is opened. The result carries the verifier, never the
+    /// password, and zeroizes it on drop.
+    pub fn release_scram_verifier_env(
+        &self,
+        uid: u32,
+        session_id: [u8; 16],
+        env_name: &str,
+        path: &str,
+    ) -> Result<EnvEntry, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        g.vault_ready()?;
+        let digest = secret_name_digest(path);
+        // The session's owner, liveness, denials and policy epoch. A
+        // principal or store denial refuses here, by name.
+        let now = g.check_session(uid, &session_id, AuditAction::ScramVerifierRelease)?;
+        if g.sessions[&session_id].status != Status::Bound {
+            // Only a session bound to the prepared incarnation names a workload.
+            return g.refuse_verifier(uid, session_id, digest, Refusal::Replay);
+        }
+        if !valid_env_name(env_name) {
+            return g.refuse_verifier(uid, session_id, digest, Refusal::Vault(VaultFault::BadName));
+        }
+        let (version, verifier) = g.verifier_of(uid, session_id, path, digest, now)?;
+        // The verifier is ASCII text. The copy is zeroized on drop with the
+        // entry, and the source is zeroized here.
+        let value = Zeroizing::new(verifier.as_bytes().to_vec());
+        drop(verifier);
+        Ok(EnvEntry::new(env_name, path, version, value))
+    }
+}
+
+impl Inner {
+    /// The checks both verifier releases share, then the release: the entry
+    /// is `uid`'s and a configured Postgres provider's; typed policy allows
+    /// `Release` for `uid`, `path` and the entry's tier, and the effective
+    /// constraints name the scram-verifier mode; the release is journaled and
+    /// audited (against `session_id`, all zero for a socket release) before
+    /// the password is opened; the password is zeroized once the verifier
+    /// exists. Returns the version and the verifier.
+    fn verifier_of(
+        &mut self,
+        uid: u32,
+        session_id: [u8; 16],
+        path: &str,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<(u64, Zeroizing<String>), Refusal> {
+        let g = self;
+        if g.is_denied(&Scope::Principal(uid)) || g.is_denied(&Scope::Store) {
+            return g.refuse_verifier(uid, session_id, digest, Refusal::Denied);
         }
         let found = g
             .vault
@@ -132,8 +213,13 @@ impl Runtime {
             provider != super::password_hash::PASSWORD_HASH_PROVIDER
                 && g.cfg.pg_providers.contains(provider)
         };
-        let Some((_, tier, version, _)) = found.filter(|f| f.0 == peer_uid && pg(&f.3)) else {
-            return g.refuse_verifier(peer_uid, digest, Refusal::Vault(VaultFault::NoSuchSecret));
+        let Some((_, tier, version, _)) = found.filter(|f| f.0 == uid && pg(&f.3)) else {
+            return g.refuse_verifier(
+                uid,
+                session_id,
+                digest,
+                Refusal::Vault(VaultFault::NoSuchSecret),
+            );
         };
         #[cfg(test)]
         let defeat = g.cfg.defeat_verifier_policy;
@@ -141,11 +227,11 @@ impl Runtime {
         let defeat = false;
         if !defeat {
             let Some(policy) = g.policy.as_ref() else {
-                return g.refuse_verifier(peer_uid, digest, Refusal::NoPolicy);
+                return g.refuse_verifier(uid, session_id, digest, Refusal::NoPolicy);
             };
             let request = policy::Request {
                 action: policy::Action::Release,
-                uid: peer_uid,
+                uid,
                 path: path.to_string(),
                 tier,
                 assurance: 0,
@@ -159,11 +245,12 @@ impl Runtime {
                 delivery_mode: DeliveryMode::ScramVerifier,
             };
             match policy.evaluate(&request) {
-                Err(d) => return g.refuse_verifier(peer_uid, digest, Refusal::Policy(d)),
+                Err(d) => return g.refuse_verifier(uid, session_id, digest, Refusal::Policy(d)),
                 // Explicit only: an unbounded rule does not grant a verifier.
                 Ok(eff) if !names_scram_verifier(&eff) => {
                     return g.refuse_verifier(
-                        peer_uid,
+                        uid,
+                        session_id,
                         digest,
                         Refusal::Policy(Denial::DeliveryMode),
                     )
@@ -175,9 +262,9 @@ impl Runtime {
         // password is not opened.
         let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(
-            peer_uid,
+            uid,
             AuditAction::ScramVerifierRelease,
-            [0; 16],
+            session_id,
             epoch,
             OUTCOME_ALLOWED,
         )
@@ -185,8 +272,8 @@ impl Runtime {
         g.commit(
             Event::SecretReleased {
                 time: now,
-                session_id: [0; 16],
-                broker_uid: peer_uid,
+                session_id,
+                broker_uid: uid,
                 path: path.to_string(),
                 version,
             },
@@ -204,11 +291,7 @@ impl Runtime {
                     password.as_slice(),
                 ));
                 drop(password);
-                Ok(ReleasedVerifier {
-                    path: path.to_string(),
-                    version,
-                    verifier,
-                })
+                Ok((version, verifier))
             }
             Err(f) => {
                 if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {

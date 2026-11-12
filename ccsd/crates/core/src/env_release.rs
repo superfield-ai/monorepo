@@ -89,6 +89,17 @@ pub struct EnvEntry {
 }
 
 impl EnvEntry {
+    /// An entry another release of this runtime made, such as a SCRAM
+    /// verifier ([`Runtime::release_scram_verifier_env`]).
+    pub(super) fn new(name: &str, path: &str, version: u64, value: Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            name: name.to_string(),
+            path: path.to_string(),
+            version,
+            value,
+        }
+    }
+
     pub fn expose(&self) -> &[u8] {
         &self.value
     }

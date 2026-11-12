@@ -30,6 +30,16 @@
 //! - `an_opted_in_workload_sees_its_variable_after_activation_and_never_before`
 //! - `a_workload_without_the_opt_in_gets_no_release_and_sees_no_variable`
 //! - `defeat_run_a_variable_released_before_the_barrier_fails_the_before_activation_check`
+//!
+//! The SCRAM verifier at activation (wire type 75, ADR 0013 step 10, feature
+//! `ccsd-watcher-bind-releases-scram-verifier-at-activation`) rides the same
+//! type 71 hand-off. The no-copy scan: after the release reached the job,
+//! no file under the CCSD store or fastenv's state directory (`specs/`
+//! included), no daemon log line, and neither fastenv's prepared record nor
+//! its `attest` answer holds the verifier or the password.
+//!
+//! - `a_verifier_reaches_only_the_activation_environment_and_no_file_or_log_holds_it`
+//! - `defeat_run_a_verifier_carried_in_the_spec_fails_the_specs_scan`
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,12 +47,12 @@ use fastenv::launcher::barrier::conformance::Defeat as HoldDefeat;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED_WEAK_PATH};
-use ccsd_core::binding::{ActivationReceipt, BindingIntent, ReceiptSigner};
-use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
+use ccsd_core::binding::{ActivationReceipt, BindingIntent, LifecycleSource, ReceiptSigner};
+use ccsd_core::daemon::{Config as DaemonConfig, Daemon, LogSink};
 use ccsd_core::fastenv_source::FastenvSource;
 use ccsd_core::fastenv_watch::{self, FastenvWatch, RENEW_PERIOD};
 use ccsd_core::policy::{
@@ -72,6 +82,14 @@ const UPSTREAM: &str = "127.0.0.1:1";
 const ENV_PATH: &str = "/melt/db-env/app_rw";
 const VAR: &str = "MELT_DB_PASSWORD";
 const SECRET: &[u8] = b"SYNTHETIC-DB-PASSWORD-wire-71-5be2c0-do-not-leak";
+/// The Postgres provider's admin entry CCSD computes a verifier of.
+const PG_PROVIDER: &str = "melt-pg";
+const PG_PATH: &str = "/melt/db/postgres";
+const PG_PASSWORD: &[u8] = b"SYNTHETIC-PG-ADMIN-PASSWORD-wire-75-0d9a41";
+/// The variable the verifier is set in.
+const VERIFIER_VAR: &str = "MELT_PG_ADMIN_VERIFIER";
+/// What every SCRAM-SHA-256 verifier starts with.
+const VERIFIER_PREFIX: &[u8] = b"SCRAM-SHA-256$";
 
 fn me() -> u32 {
     // SAFETY: getuid cannot fail.
@@ -331,6 +349,19 @@ impl Fastenv {
     /// Creates and prepares one `ccsd-proxy` service whose entrypoint records
     /// `$MELT_DB_PASSWORD` the moment it runs.
     fn prepare(&self, service: &str, base: u64) -> IncarnationId {
+        self.prepare_with(service, base, VAR, BTreeMap::new(), "")
+    }
+
+    /// As [`Self::prepare`], recording `$var`, with `env` in the spec and
+    /// `word` as a quoted no-op word in its command line.
+    fn prepare_with(
+        &self,
+        service: &str,
+        base: u64,
+        var: &str,
+        env: BTreeMap<String, String>,
+        word: &str,
+    ) -> IncarnationId {
         let spec = ServiceSpec {
             image: ImageRef {
                 repository: "acme/render".into(),
@@ -340,12 +371,12 @@ impl Fastenv {
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "printf '%s' \"${{{VAR}-<none>}}\" > {dir}/env-{service}.tmp; \
+                    ": '{word}'; printf '%s' \"${{{var}-<none>}}\" > {dir}/env-{service}.tmp; \
                      mv {dir}/env-{service}.tmp {dir}/env-{service}; exec sleep 300",
                     dir = self.inside.display()
                 ),
             ],
-            env: BTreeMap::new(),
+            env,
             network: NetworkSpec::default(),
             limits: Limits {
                 memory_bytes: Some(256 << 20),
@@ -434,6 +465,16 @@ impl Fastenv {
         service: &str,
         inc: &IncarnationId,
     ) -> Result<(), String> {
+        self.nothing_has_before_activation(service, inc, SECRET)
+    }
+
+    /// As [`Self::nothing_has_the_value_before_activation`], for `value`.
+    fn nothing_has_before_activation(
+        &self,
+        service: &str,
+        inc: &IncarnationId,
+        value: &[u8],
+    ) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(200));
         if self.seen_now(service).is_some() {
             return Err("code ran before activation".into());
@@ -444,7 +485,7 @@ impl Fastenv {
         }
         for pid in chain {
             let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-            if contains(&environ, SECRET) {
+            if contains(&environ, value) {
                 return Err(format!(
                     "held process {pid} had the value before its release"
                 ));
@@ -462,6 +503,8 @@ struct Core {
     socket: PathBuf,
     watch: Arc<FastenvWatch>,
     tokio: Option<tokio::runtime::Runtime>,
+    /// Every line the daemon logged.
+    lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for Core {
@@ -478,10 +521,69 @@ impl Drop for Core {
 /// [`ENV_PATH`]. The daemon serves it with fastenv enrolled from its file, as
 /// `ccsd --fastenv FILE` does.
 fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
+    let mut extra = Vec::new();
+    // The opt-in names the mode explicitly. Without it no release rule exists.
+    if opt_in {
+        extra.push(Rule {
+            id: "app-env".into(),
+            kind: RuleKind::Allow,
+            selectors: Selectors {
+                actions: BTreeSet::from([Action::Release]),
+                uids: BTreeSet::from([me()]),
+                paths: BTreeSet::from([ENV_PATH.to_string()]),
+                tiers: BTreeSet::from([0]),
+            },
+            constraints: Constraints {
+                delivery_modes: Some(BTreeSet::from([DeliveryMode::Environment])),
+                ..Default::default()
+            },
+        });
+    }
+    core_with(tag, fe, extra)
+}
+
+/// The two rules a SCRAM verifier at activation needs (ADR 0013 step 10):
+/// session prepare's `Authorize` for the admin entry's exact path and tier,
+/// which grants no release, and the `Release` rule naming `scram-verifier`.
+fn verifier_rules() -> Vec<Rule> {
+    let selectors = |action| Selectors {
+        actions: BTreeSet::from([action]),
+        uids: BTreeSet::from([me()]),
+        paths: BTreeSet::from([PG_PATH.to_string()]),
+        tiers: BTreeSet::from([1]),
+    };
+    vec![
+        Rule {
+            id: "pg-session".into(),
+            kind: RuleKind::Allow,
+            selectors: selectors(Action::Authorize),
+            constraints: Constraints {
+                max_local_lifetime_secs: Some(60),
+                delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+                ..Default::default()
+            },
+        },
+        Rule {
+            id: "pg-boot".into(),
+            kind: RuleKind::Allow,
+            selectors: selectors(Action::Release),
+            constraints: Constraints {
+                delivery_modes: Some(BTreeSet::from([DeliveryMode::ScramVerifier])),
+                ..Default::default()
+            },
+        },
+    ]
+}
+
+/// As [`core`], with `extra` rules after the proxy session's rule. The store
+/// also holds the Postgres provider's admin entry at [`PG_PATH`] for this
+/// UID, and the daemon serves type 75 too.
+fn core_with(tag: &str, fe: &Fastenv, extra: Vec<Rule>) -> Core {
     let store = private_dir(&format!("st-{tag}"));
     let sock_dir = private_dir(&format!("so-{tag}"));
     let mut cfg = RuntimeConfig::new(store.path(), STORE);
     cfg.admins = BTreeSet::from([me()]);
+    cfg.pg_providers = BTreeSet::from([PG_PROVIDER.to_string()]);
     let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
     let mut rules = vec![Rule {
         id: "app-session".into(),
@@ -500,23 +602,7 @@ fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
             ..Default::default()
         },
     }];
-    // The opt-in names the mode explicitly. Without it no release rule exists.
-    if opt_in {
-        rules.push(Rule {
-            id: "app-env".into(),
-            kind: RuleKind::Allow,
-            selectors: Selectors {
-                actions: BTreeSet::from([Action::Release]),
-                uids: BTreeSet::from([me()]),
-                paths: BTreeSet::from([ENV_PATH.to_string()]),
-                tiers: BTreeSet::from([0]),
-            },
-            constraints: Constraints {
-                delivery_modes: Some(BTreeSet::from([DeliveryMode::Environment])),
-                ..Default::default()
-            },
-        });
-    }
+    rules.extend(extra);
     let policy = Policy {
         store_id: STORE,
         policy_epoch: 1,
@@ -534,6 +620,20 @@ fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
         zeroize::Zeroizing::new(SECRET.to_vec()),
     )
     .unwrap();
+    rt.import_secret(
+        me(),
+        me(),
+        PG_PATH,
+        1,
+        PG_PROVIDER,
+        zeroize::Zeroizing::new(PG_PASSWORD.to_vec()),
+    )
+    .unwrap();
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink: LogSink = {
+        let lines = Arc::clone(&lines);
+        Arc::new(move |args| lines.lock().unwrap().push(args.to_string()))
+    };
 
     let socket = sock_dir.path().join("core.sock");
     let tokio = tokio::runtime::Builder::new_multi_thread()
@@ -550,10 +650,11 @@ fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
         })
         .unwrap()
     }
-    .with_runtime(Arc::clone(&rt));
+    .with_runtime(Arc::clone(&rt))
+    .with_log_sink(sink);
     let enrolled = fastenv_watch::enroll(&fe.enrollment, system_clock()).expect("enroll");
     let watch = Arc::new(enrolled.start(Arc::clone(&rt), RENEW_PERIOD).unwrap());
-    let (w1, w2) = (Arc::clone(&watch), Arc::clone(&watch));
+    let (w1, w2, w3) = (Arc::clone(&watch), Arc::clone(&watch), Arc::clone(&watch));
     let daemon = daemon
         .with_watcher(Arc::new(move |rt: &Runtime, i: &BindingIntent| {
             w1.bind(rt, i)
@@ -561,6 +662,11 @@ fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
         .with_env_watcher(Arc::new(
             move |rt: &Runtime, i: &BindingIntent, env: &[(String, String)]| {
                 w2.bind_with_env(rt, i, env)
+            },
+        ))
+        .with_verifier_watcher(Arc::new(
+            move |rt: &Runtime, i: &BindingIntent, variable: &str, path: &str| {
+                w3.bind_with_verifier(rt, i, variable, path)
             },
         ));
     tokio.spawn(daemon.run());
@@ -570,6 +676,7 @@ fn core(tag: &str, fe: &Fastenv, opt_in: bool) -> Core {
         socket,
         watch,
         tokio: Some(tokio),
+        lines,
     }
 }
 
@@ -629,6 +736,50 @@ impl Core {
                 name: VAR.into(),
                 path: ENV_PATH.into(),
             }],
+        })
+    }
+
+    /// The admin's session for `rec`, prepared over the wire as melt-cred's
+    /// `session_prepare` sends it: `Authorize` on [`PG_PATH`] at its tier.
+    fn prepare_pg(&self, rec: &fastenv::activation::PreparedRecord) -> [u8; 16] {
+        match self.call(Message::SessionPrepare {
+            service_id: rec.service_id,
+            incarnation_id: rec.incarnation_id,
+            nonce: rec.nonce,
+            digest: rec.digest,
+            job_deadline: None,
+            path: PG_PATH.into(),
+            tier: 1,
+            assurance: 0,
+            local_lifetime_secs: 60,
+            upstream_lifetime_secs: None,
+            scopes: vec![],
+            destination: None,
+            delivery_mode: DeliveryMode::CcsdProxy as u8,
+        }) {
+            Message::SessionPrepared { session_id } => session_id,
+            other => panic!("prepare: {other:?}"),
+        }
+    }
+
+    /// `WatcherSessionBindScramVerifier` (type 75) for `rec`, asking for a
+    /// verifier of [`PG_PATH`] in [`VERIFIER_VAR`].
+    fn bind_verifier(
+        &self,
+        session: [u8; 16],
+        rec: &fastenv::activation::PreparedRecord,
+    ) -> Message {
+        self.call(Message::WatcherSessionBindScramVerifier {
+            session_id: session,
+            domain: rec.domain.clone(),
+            deployment: rec.deployment.clone(),
+            service_id: rec.service_id,
+            generation: rec.generation,
+            incarnation_id: rec.incarnation_id,
+            digest: rec.digest,
+            nonce: rec.nonce,
+            variable: VERIFIER_VAR.into(),
+            path: PG_PATH.into(),
         })
     }
 
@@ -788,4 +939,146 @@ fn defeat_run_a_variable_released_before_the_barrier_fails_the_before_activation
         "the defeat must be caught: {caught:?}"
     );
     fe.stop("db-app", 20, &inc);
+}
+
+// ---- the SCRAM verifier at activation (type 75) ---------------------------------
+
+/// The no-copy scan: every file under the CCSD store and fastenv's state
+/// directory (its `specs/` included), and every daemon log line, for each of
+/// `needles`. The job's own directory is not scanned: the probe there records
+/// what the workload saw. Names every holder it finds.
+fn no_copy_scan(fe: &Fastenv, c: &Core, needles: &[&[u8]]) -> Result<(), String> {
+    let mut found = Vec::new();
+    for dir in [c.store.path(), &fe.root.path().join("state")] {
+        for f in files_under(dir) {
+            let bytes = std::fs::read(&f).unwrap_or_default();
+            if needles.iter().any(|n| contains(&bytes, n)) {
+                found.push(f.display().to_string());
+            }
+        }
+    }
+    for l in c.lines.lock().unwrap().iter() {
+        if needles.iter().any(|n| contains(l.as_bytes(), n)) {
+            found.push(format!("log line {l:?}"));
+        }
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("held by {found:?}"))
+    }
+}
+
+/// The spec files fastenv wrote.
+fn spec_files(fe: &Fastenv) -> Vec<PathBuf> {
+    files_under(&fe.root.path().join("state").join("specs"))
+}
+
+#[test]
+fn a_verifier_reaches_only_the_activation_environment_and_no_file_or_log_holds_it() {
+    let fe = fastenv("sv", Launch::Ns);
+    let c = core_with("sv", &fe, verifier_rules());
+    let inc = fe.prepare_with("pg-init", 10, VERIFIER_VAR, BTreeMap::new(), "");
+    let rec = fe
+        .server
+        .prepared_activation(&inc)
+        .expect("a prepared record");
+    let session = c.prepare_pg(&rec);
+
+    // Type 75: the daemon binds, releases the verifier and presents type 71
+    // to fastenv itself. The caller gets `ControlOk`, never the verifier.
+    let reply = c.bind_verifier(session, &rec);
+    assert_eq!(reply, Message::ControlOk, "bind with a verifier");
+    assert!(!contains(format!("{reply:?}").as_bytes(), VERIFIER_PREFIX));
+
+    // Presented and held: the job has not run, no held environment has it,
+    // and neither fastenv's prepared record nor its attest answer holds it.
+    fe.nothing_has_before_activation("pg-init", &inc, VERIFIER_PREFIX)
+        .unwrap();
+    let held = fe.server.prepared_activation(&inc).expect("still prepared");
+    assert!(!contains(format!("{held:?}").as_bytes(), VERIFIER_PREFIX));
+    let attested = FastenvSource::new(fe.sock.clone(), fe.token.clone(), system_clock())
+        .attest(&rec.incarnation_id)
+        .expect("attest");
+    assert!(!contains(
+        format!("{attested:?}").as_bytes(),
+        VERIFIER_PREFIX
+    ));
+
+    let a = fe.activate("pg-init", 20, &inc);
+    assert_eq!(a["ok"], json!(true), "activate: {a}");
+    let verifier = fe.seen("pg-init").expect("the job ran");
+    assert!(verifier.starts_with(b"SCRAM-SHA-256$4096:"), "{verifier:?}");
+    assert!(!contains(&verifier, PG_PASSWORD));
+    // The activate result names the variable, never the value.
+    let rec_env = &a["result"]["result"]["release_env"];
+    assert_eq!(rec_env["names"], json!([VERIFIER_VAR]), "{a}");
+    assert!(!contains(a.to_string().as_bytes(), VERIFIER_PREFIX));
+
+    // Audited by name digest only, against this session.
+    let mut audits = Vec::new();
+    ccsd_core::journal::replay_readonly(&c.store.path().join("journal.log"), |_, x| {
+        if let Some(sa) = x {
+            audits.push(AuditRecord::decode(&sa.bytes).unwrap());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let ok: Vec<_> = audits
+        .iter()
+        .filter(|r| r.action == AuditAction::ScramVerifierRelease as u8)
+        .collect();
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].detail, secret_name_digest(PG_PATH));
+    assert_eq!(ok[0].session_id, session);
+
+    // The no-copy scan: fastenv did write its spec, and no file or log line
+    // holds the verifier or the password.
+    assert!(!spec_files(&fe).is_empty(), "fastenv wrote no spec");
+    let stored_key = verifier.split(|b| *b == b'$').nth(2).unwrap().to_vec();
+    no_copy_scan(&fe, &c, &[&stored_key, VERIFIER_PREFIX, PG_PASSWORD]).unwrap();
+    fe.stop("pg-init", 21, &inc);
+    println!("ran: type 75 to type 71 under {}", fe.launcher);
+}
+
+#[test]
+fn defeat_run_a_verifier_carried_in_the_spec_fails_the_specs_scan() {
+    // What the type 75 hand-off avoids: a caller that fetched the verifier
+    // (type 68) and put it in the service's own spec, as a native provider
+    // without type 75 would have to. The same scan the test above passes
+    // must find it in fastenv's specs/.
+    let fe = fastenv("svd", Launch::Ns);
+    let c = core_with("svd", &fe, verifier_rules());
+    let verifier = match c.call(Message::ScramVerifierRelease {
+        path: PG_PATH.into(),
+    }) {
+        Message::ScramVerifierReleased { verifier, .. } => {
+            String::from_utf8(verifier.expose().to_vec()).unwrap()
+        }
+        other => panic!("type 68: {other:?}"),
+    };
+    // The spec's env when the launcher delivers one (the throwaway
+    // fastenv-ns); `PlainHold` refuses a spec env at create, so there the
+    // verifier rides in the spec's command line, the other spec field a
+    // caller could carry it in.
+    let inc = if fe.launcher == "plain-hold" {
+        println!("defeat: the verifier in the spec's command line");
+        fe.prepare_with("pg-init", 10, VERIFIER_VAR, BTreeMap::new(), &verifier)
+    } else {
+        println!("defeat: the verifier in the spec's env");
+        fe.prepare_with(
+            "pg-init",
+            10,
+            VERIFIER_VAR,
+            BTreeMap::from([(VERIFIER_VAR.to_string(), verifier.clone())]),
+            "",
+        )
+    };
+    let stored_key = verifier.split('$').nth(2).unwrap().as_bytes().to_vec();
+    let caught = no_copy_scan(&fe, &c, &[&stored_key, VERIFIER_PREFIX, PG_PASSWORD]);
+    assert!(
+        caught.as_ref().is_err_and(|e| e.contains("specs")),
+        "the defeat must be caught in specs/: {caught:?}"
+    );
+    fe.stop("pg-init", 20, &inc);
 }
