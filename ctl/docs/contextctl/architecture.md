@@ -784,7 +784,10 @@ idempotency lookup, exact selector/dependency evaluation, ordered change cursors
 retention/purge and export/restore. JSONL is the baseline implementation. The
 library names the part of that contract it consumes as the `ContextStore` trait
 (`crates/contextctl/src/store/port.rs`): snapshot, head and object reads, and an
-atomic expected-head, idempotent object commit. `NamespaceStore` implements it,
+atomic expected-head, idempotent object commit. Every read is fallible: `snapshot`,
+`head` and `read_object` return a `StoreResult`, so a database-backed store reports
+a failed read as an error. A caller propagates it and never treats it as an absent
+head or an empty snapshot. `NamespaceStore` implements it,
 and `freshness::pin`, `template::retain_pinned` and `template::load_pinned` take
 it, so a maintained projection can be pinned, retained and refreshed against any
 backend that passes the contract. The contract is a library item,

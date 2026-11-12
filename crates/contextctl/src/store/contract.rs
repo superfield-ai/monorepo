@@ -9,6 +9,7 @@
 
 use super::{
     CommitAck, CommitRequest, ContextStore, IdempotencyKey, ObjectPath, StoreError, StoreResult,
+    StoreSnapshot,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -48,6 +49,14 @@ fn check(ok: bool, what: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| what.to_string())
 }
 
+fn head(store: &dyn ContextStore, key: &str) -> Result<Option<String>, String> {
+    store.head(key).map_err(|e| e.to_string())
+}
+
+fn snapshot(store: &dyn ContextStore) -> Result<StoreSnapshot, String> {
+    store.snapshot().map_err(|e| e.to_string())
+}
+
 fn revision(kind: &str, id: &str, rev: &str) -> Result<ObjectPath, String> {
     ObjectPath::revision(kind, id, rev).map_err(|e| e.to_string())
 }
@@ -59,7 +68,7 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
     let first = put(store, "sources", "a", "r1", Some(None), None).map_err(|e| e.to_string())?;
     check(!first.replayed, "a first commit is not a replay")?;
     check(
-        store.head("sources/a").as_deref() == Some("r1"),
+        head(store, "sources/a")?.as_deref() == Some("r1"),
         "the head moves to the committed revision",
     )?;
     let obj = revision("sources", "a", "r1")?;
@@ -76,7 +85,7 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
     )?;
 
     // A snapshot taken before a commit does not see it.
-    let before = store.snapshot();
+    let before = snapshot(store)?;
     put(store, "sources", "a", "r2", Some(Some("r1")), None).map_err(|e| e.to_string())?;
     check(
         before.head("sources/a") == Some("r1"),
@@ -88,7 +97,7 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
             .is_none(),
         "a snapshot does not retain a later object",
     )?;
-    let after = store.snapshot();
+    let after = snapshot(store)?;
     check(
         after.head("sources/a") == Some("r2"),
         "a new snapshot sees it",
@@ -104,11 +113,11 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
         other => return Err(format!("a stale expected head must be refused: {other:?}")),
     }
     check(
-        store.head("sources/a").as_deref() == Some("r2"),
+        head(store, "sources/a")?.as_deref() == Some("r2"),
         "a refused commit leaves the head",
     )?;
     check(
-        store.snapshot().current_at == after.current_at,
+        snapshot(store)?.current_at == after.current_at,
         "a refused commit does not advance the position",
     )?;
     // A head that must be absent is refused when it exists.
@@ -125,7 +134,7 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
         })
     };
     let one = put(store, "sources", "b", "r1", Some(None), key()).map_err(|e| e.to_string())?;
-    let position = store.snapshot().current_at;
+    let position = snapshot(store)?.current_at;
     let again = put(store, "sources", "b", "r1", Some(None), key()).map_err(|e| e.to_string())?;
     check(again.replayed, "a replayed key says so")?;
     check(
@@ -133,7 +142,7 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
         "a replayed key returns the first result",
     )?;
     check(
-        store.snapshot().current_at == position,
+        snapshot(store)?.current_at == position,
         "a replay writes nothing",
     )?;
     check(
