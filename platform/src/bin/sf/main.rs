@@ -620,17 +620,17 @@ fn claim_recovery_context(origin: &str, address: &str, agent_key: &str, claim_id
     )
 }
 
-/// What a session challenge must bind: its kind, the stored origin, the protocol, and the stored agent.
-fn session_context(origin: &str, agent: &str) -> String {
-    format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}")
+/// What a session challenge must bind: its kind, the stored origin, and the protocol. The challenge store binds the
+/// key. Platform names no agent in it, so its open challenge route answers an enrolled key and an unknown one alike;
+/// `POST /v1/sessions` says, after the proof, when no agent holds the key.
+fn session_context(origin: &str) -> String {
+    format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}")
 }
 
-/// What a recovery challenge must bind: its kind, the stored origin, the protocol, the stored agent, and
-/// the new address.
-fn recovery_context(origin: &str, agent: &str, address: &str) -> String {
-    format!(
-        "superfield-recovery\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}\naddress={address}"
-    )
+/// What a recovery challenge must bind: its kind, the stored origin, the protocol, and the new address. It names
+/// no agent, for the same reason as [`session_context`].
+fn recovery_context(origin: &str, address: &str) -> String {
+    format!("superfield-recovery\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}")
 }
 
 /// The challenge must carry exactly the context this agent expects, and its key. A claim challenge is
@@ -696,30 +696,25 @@ fn refusal(step: &str, r: &Reply) -> Fail {
             "this claim already completed for agent {} and no new credential is issued. Run sf whoami with the state file that claimed it.",
             r.body.get("agent_id").and_then(Value::as_str).unwrap_or("(unknown)")
         ),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: the CLI keys its advice on oracle answers that this
-        // feature makes uniform; update or remove this arm (and the unknown_agent -> pair_again path), with the
-        // `recovery_not_provisioned` and `invalid_recovery_public_key` arms below, for the new single refusal.
+        // `POST /v1/sessions` says so after the key's proof: no live agent holds this key.
         (404, "unknown_agent") => {
             return pair_again("Platform no longer knows this agent.")
         }
         (409, "conflicting_key") => "another key holds this address, or this key already belongs to another agent. Ask for a new pairing URL and pair with a new --state file.".into(),
         (403, "agent_has_no_tenant") => "this agent has no tenant, and Platform never makes a tenant without a recovery key. Do a fresh first claim: ask the person for a new pairing URL and run sf pair <pairing-url> --recovery-key <PATH> with a new --state file (agent_has_no_tenant).".into(),
-        (401, "key_mismatch") => "recovery key does not match the active recovery key for this tenant (key_mismatch).".into(),
+        (401, "key_mismatch") => "the recovery key is not the active recovery key of this tenant, or no such tenant exists. Check --tenant and the key path (key_mismatch).".into(),
         (401, "key_superseded") => "this recovery key has been superseded by a newer key (key_superseded).".into(),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: an oracle answer the open recovery-key challenge stops
-        // sending once it answers one refusal; update or remove this arm with it.
-        (404, "recovery_not_provisioned") => "no recovery key has been provisioned for this tenant yet (recovery_not_provisioned).".into(),
         // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: Platform no longer sends this code once the claims.rs
         // `provision` branches are deleted.
         (403, "recovery_key_bound_at_claim") => "a recovery key is bound only at the first claim, never later; use rotate to replace an active one (recovery_key_bound_at_claim).".into(),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: if the open claim challenge drops or defers this refusal
-        // (so enrolled and unknown keys answer alike), update or remove this arm with it.
+        // From the claim challenge (the agent key itself) or, after both proofs, the claim (another agent's key).
         (400, "invalid_recovery_public_key") => "the recovery key is refused: it must be its own P-256 key, never an agent key. Pass another --recovery-key path (invalid_recovery_public_key).".into(),
         (401, "recovery_proof_mismatch") => "Platform refused the recovery key's proof for this claim. Run sf pair again for a fresh challenge (recovery_proof_mismatch).".into(),
         (401, _) => "Platform rejected the proof of possession. Run sf pair again for a fresh challenge. If it repeats, check that ccsd and sf match.".into(),
         (402, _) => {
             return payment_required(&r.body).map_or_else(|f| f, Fail::new);
         }
+        (429, _) => "Platform is limiting requests from this network address. Wait a minute and run the command again.".into(),
         (503, _) => return claims_unavailable(),
         (status, code) => format!(
             "{step} failed with HTTP {status}{}. Try again later, or ask the Superfield operator.",
@@ -979,9 +974,9 @@ fn renew(socket: &std::path::Path, path: &std::path::Path, mut st: State) -> R<S
     };
     check_binding(
         &message,
-        &session_context(&origin, &agent),
+        &session_context(&origin),
         &key.public_key,
-        "Check that the state file names the right origin and agent.",
+        "Check that the state file names the right origin.",
     )?;
 
     let signature = ccsd
@@ -1087,9 +1082,9 @@ fn recover(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()>
     };
     check_binding(
         &message,
-        &recovery_context(&origin, &agent, &address),
+        &recovery_context(&origin, &address),
         &key.public_key,
-        "Check that the state file names the right origin and agent.",
+        "Check that the state file names the right origin.",
     )?;
 
     let signature = ccsd
@@ -1446,23 +1441,47 @@ fn recovery_key_rotate(
     Ok(())
 }
 
+/// The tenant's recovery-key status, from `GET /v1/me` with this agent's session: Platform has no open status route,
+/// so only a member of the tenant reads it. `--tenant`, when given, must be this agent's own tenant.
 fn recovery_key_status(
     flag_origin: Option<String>,
     flag_tenant: Option<String>,
     socket: Option<PathBuf>,
     state_path: &std::path::Path,
 ) -> R<()> {
-    let (origin, tenant_id) =
-        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
-    let http = Http::new(&origin)?;
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: the open status route is deleted; read `recovery_ready`
-    // and the key fingerprint from `GET /v1/me` with the agent session instead.
-    let path = format!("/v1/recovery-keys/status?tenant_id={tenant_id}");
-    let res = http.call("GET", &path, None, None)?;
-    if res.status != 200 {
-        return Err(refusal(&path, &res));
+    let st = live_session(socket, state_path)?;
+    let origin = flag_origin
+        .or(st.origin)
+        .ok_or_else(|| Fail::new("session holds no origin. Run sf pair first or pass --origin."))?;
+    let token = st
+        .token
+        .ok_or_else(|| Fail::new("session holds no token. Run sf pair first."))?;
+    let me = Http::new(&origin)?.call("GET", "/v1/me", Some(&token), None)?;
+    if me.status != 200 {
+        return Err(refusal("GET /v1/me", &me));
     }
-    println!("{}", res.body);
+    let tenant_id = text(&me.body, "/tenant_id")
+        .ok_or_else(|| Fail::new("agent has no tenant assigned yet"))?
+        .to_string();
+    if flag_tenant.is_some_and(|t| t != tenant_id) {
+        return Err(Fail::new(format!(
+            "this agent belongs to tenant {tenant_id}, and sf reads the recovery-key status of its own tenant only. Drop --tenant, or use the state file of an agent in that tenant."
+        )));
+    }
+    let ready = me
+        .body
+        .get("recovery_ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut status = serde_json::json!({
+        "tenant_id": tenant_id,
+        "recovery_ready": ready,
+        "status": if ready { "active" } else { "none" },
+    });
+    if let Some(fp) = text(&me.body, "/recovery_key_fingerprint") {
+        status["active_key_fingerprint"] = fp.into();
+    }
+    println!("{status}");
     Ok(())
 }
 
@@ -2169,40 +2188,34 @@ mod tests {
     }
 
     #[test]
-    fn a_session_challenge_must_bind_origin_protocol_and_agent() {
+    fn a_session_challenge_must_bind_origin_and_protocol() {
         let key = [4u8; 65];
-        let agent = "6f1c2e7a-0000-4000-8000-000000000001";
         let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
-        let ok = msg(&format!(
-            "superfield-session\norigin={ORIGIN}\nprotocol=1\nagent={agent}"
-        ));
-        assert!(check_binding(&ok, &session_context(ORIGIN, agent), &key, "").is_ok());
-        assert!(check_binding(&ok, &session_context("https://other", agent), &key, "").is_err());
-        assert!(check_binding(&ok, &session_context(ORIGIN, "someone-else"), &key, "").is_err());
+        let ok = msg(&format!("superfield-session\norigin={ORIGIN}\nprotocol=1"));
+        assert!(check_binding(&ok, &session_context(ORIGIN), &key, "").is_ok());
+        assert!(check_binding(&ok, &session_context("https://other"), &key, "").is_err());
+        assert!(check_binding(&ok, &session_context(ORIGIN), &[5u8; 65], "").is_err());
         // Another protocol version, or a claim challenge, is never signed as a session challenge.
-        let v2 = msg(&format!(
-            "superfield-session\norigin={ORIGIN}\nprotocol=2\nagent={agent}"
-        ));
-        assert!(check_binding(&v2, &session_context(ORIGIN, agent), &key, "").is_err());
+        let v2 = msg(&format!("superfield-session\norigin={ORIGIN}\nprotocol=2"));
+        assert!(check_binding(&v2, &session_context(ORIGIN), &key, "").is_err());
         let claim = msg(&claim_context(ORIGIN, ADDR, RK));
-        assert!(check_binding(&claim, &session_context(ORIGIN, agent), &key, "").is_err());
+        assert!(check_binding(&claim, &session_context(ORIGIN), &key, "").is_err());
     }
 
     #[test]
-    fn a_recovery_challenge_must_bind_agent_and_new_address() {
+    fn a_recovery_challenge_must_bind_the_new_address() {
         let key = [4u8; 65];
-        let agent = "6f1c2e7a-0000-4000-8000-000000000001";
         let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
-        let ctx = recovery_context(ORIGIN, agent, ADDR);
+        let ctx = recovery_context(ORIGIN, ADDR);
         assert!(ctx.starts_with("superfield-recovery\norigin="));
         assert!(check_binding(&msg(&ctx), &ctx, &key, "").is_ok());
-        // Another address, another agent, or a claim or session challenge is never signed as recovery.
-        let other = recovery_context(ORIGIN, agent, &"B".repeat(43));
+        // Another address, another origin, or a claim or session challenge is never signed as recovery.
+        let other = recovery_context(ORIGIN, &"B".repeat(43));
         assert!(check_binding(&msg(&other), &ctx, &key, "").is_err());
-        let stranger = recovery_context(ORIGIN, "someone-else", ADDR);
-        assert!(check_binding(&msg(&stranger), &ctx, &key, "").is_err());
+        let elsewhere = recovery_context("https://other", ADDR);
+        assert!(check_binding(&msg(&elsewhere), &ctx, &key, "").is_err());
         assert!(check_binding(&msg(&claim_context(ORIGIN, ADDR, RK)), &ctx, &key, "").is_err());
-        assert!(check_binding(&msg(&session_context(ORIGIN, agent)), &ctx, &key, "").is_err());
+        assert!(check_binding(&msg(&session_context(ORIGIN)), &ctx, &key, "").is_err());
     }
 
     #[test]
@@ -2276,6 +2289,7 @@ mod tests {
             (503, "claims_unavailable", "does not take claims"),
             (404, "unknown_agent", "Pair again"),
             (410, "pairing_address_revoked", "revoked by a recovery"),
+            (429, "", "Wait a minute"),
         ] {
             let m = refusal("x", &r(status, code)).message;
             assert!(m.contains(want), "{status} {code}: {m}");
@@ -2299,7 +2313,7 @@ mod tests {
         .is_err());
         assert!(check_binding(&msg(&device_context(ORIGIN, "someone")), &ctx, &key, "").is_err());
         // A session challenge is never signed as a device challenge.
-        assert!(check_binding(&msg(&session_context(ORIGIN, agent)), &ctx, &key, "").is_err());
+        assert!(check_binding(&msg(&session_context(ORIGIN)), &ctx, &key, "").is_err());
     }
 
     #[test]

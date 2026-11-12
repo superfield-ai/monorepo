@@ -95,6 +95,10 @@ Studio's own origin gate is separate (`studio-token-gate-origin-and-baseline`). 
 
 A process with no database builds its Authenticator on `RevocationStore::without_database()`. Nothing can be revoked there, so nothing is, and no delegated token is ever used. The other checks still run. A process with a database uses `RevocationStore::new(pool)`. Tests: `a_revoked_bearer_token_gets_the_same_401` in `tests/session_cookie.rs` (Postgres), and `without_a_database_nothing_is_revoked_and_no_delegated_token_is_used` in melt-auth. Defeat run, 12 November 2026: with `authenticate_claims` reduced to the bare `Verifier`, the revoked token answered 200 and the test failed.
 
+## Rate limits
+
+`rate_limit` takes one token per request from a `melt_auth::ratelimit::RateLimiter`, keyed by the verified subject, or by the peer address before authentication. `rate_limit_paths(limiter, paths)` limits only the exact canonical paths it names, keyed by the peer address alone, and every other path passes and costs no token. It is for open routes that take no credential and write a row, such as pairing or sign-up: it can sit before any authentication layer, because it never trusts a claimed subject. Both answer a request past the limit 429 with `Retry-After` in whole seconds, and the handler never runs. The limits are the product's. The counters are in memory and per process, and behind a proxy the peer is the proxy. Test: `rate_limit_paths_limits_only_the_named_paths_per_peer` in `tests/http.rs`.
+
 ## Refusal bodies
 
 Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:
@@ -105,7 +109,7 @@ Every refusal melt-http answers itself is `application/json` with the body `{"er
 - `origin_check`, for a state-changing request from another origin: 403, `forbidden`.
 - The router, for a path no route matches: 404, `not found`.
 
-The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit`, the 503s (among them `bearer_auth` and `session_auth` when the revocation store is down), and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
+The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit` and `rate_limit_paths`, the 503s (among them `bearer_auth` and `session_auth` when the revocation store is down), and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
 
 ## Testing passkey sign-in
 
@@ -195,7 +199,7 @@ Not built: HTTP routes for the password path in melt-http, a `melt` command that
 
 ## Features
 
-melt-http has one feature, `auth`, on by default (`origin_check` builds without it). `auth` brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+melt-http has one feature, `auth`, on by default (`origin_check` builds without it). `auth` brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `rate_limit_paths`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
 
 With `default-features = false`, the client, the server, the router, request ids, spans, the cookie helpers, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 

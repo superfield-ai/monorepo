@@ -116,9 +116,44 @@ pub fn tenant_concurrent_request_limit() -> u64 {
     .unwrap_or(DEFAULT_TENANT_MAX_CONCURRENT_REQUESTS)
 }
 
-// SCOUT(platform-onboarding-rate-limit-and-purge) ADD: `pub struct OpenRouteRate` with
-// `pub fn from_env() -> Result<OpenRouteRate, String>` reading `PLATFORM_OPEN_ROUTE_RATE`, plus a limiter built from it
-// for the open-route layer.
+/// The default open-route rate: requests one source may make, at once and per minute, to the open routes that
+/// write a row (`edge::RATE_LIMITED_OPEN_ROUTES`).
+pub const DEFAULT_OPEN_ROUTE_RATE: u32 = 60;
+
+/// Most sources the open-route limiter tracks. More share one overflow bucket.
+const MAX_TRACKED_SOURCES: usize = 100_000;
+
+/// The per-source rate cap on the open onboarding routes that write a row (`platform/docs/onboarding.md`,
+/// section 2, and `platform/docs/architecture.md`, "Open-route rate limit"). One number is both the burst and the
+/// sustained rate per minute. The edge enforces it with melt-http's `rate_limit_paths`, keyed by the peer address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenRouteRate {
+    pub per_minute: u32,
+}
+
+impl OpenRouteRate {
+    /// From `PLATFORM_OPEN_ROUTE_RATE`.
+    pub fn from_env() -> Result<OpenRouteRate, String> {
+        Ok(OpenRouteRate {
+            per_minute: env_number(
+                "PLATFORM_OPEN_ROUTE_RATE",
+                DEFAULT_OPEN_ROUTE_RATE.into(),
+                1,
+                1_000_000,
+            )? as u32,
+        })
+    }
+
+    /// The limiter the edge's open-route layer takes.
+    pub fn limiter(self) -> RateLimiter {
+        RateLimiter::new(BucketConfig {
+            capacity: self.per_minute,
+            refill_per_sec: f64::from(self.per_minute) / 60.0,
+            max_keys: MAX_TRACKED_SOURCES,
+        })
+    }
+}
+
 /// The push rate cap. A push is one `POST .../git-receive-pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushRate {
