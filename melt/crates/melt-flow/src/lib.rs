@@ -8,6 +8,8 @@
 //!   custom id) that parks the task, through `melt-inference`. A reissued batch step adopts the recorded batch and submits nothing.
 //! * [`log_store::AppOpLogStore`]: the event log in the product's Postgres, through the queue API's app ops. The
 //!   worker holds no database credentials. `log_ops` (feature `api-server`) is the API server half.
+//! * [`reply_protection::ReplyProtection`]: how the API server half keeps step replies out of the clear at rest,
+//!   encrypted with melt-data's key service or kept in a product-side vault.
 //! * No run port. A flow with a `run` step is refused by step id before any step starts.
 //!
 //! [`host::FlowHandler`] ties them together as a `melt_worker::Handler`.
@@ -42,3 +44,4 @@ pub mod host;
 pub mod log_ops;
 pub mod log_store;
 pub mod prompt_port;
+pub mod reply_protection;

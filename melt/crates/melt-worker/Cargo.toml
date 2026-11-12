@@ -22,6 +22,7 @@ melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
 # SCOUT(melt-protocol-dead-surface-removal) EDIT: tests/transport.rs and tests/payload_read.rs call the queue's defeat
 # switches; add `features = ["defeat"]` here once they are gated.
-melt-queue = { version = "0.1.0", path = "../melt-queue" }
+# recorded-audits: the tests read the API server's bounded copy of accepted worker.audit records.
+melt-queue = { version = "0.1.0", path = "../melt-queue", features = ["recorded-audits"] }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
