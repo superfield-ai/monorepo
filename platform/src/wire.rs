@@ -234,19 +234,6 @@ pub struct RecoveryKeySubmitRequest {
     pub signature: String,
 }
 
-// SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: only the deleted open status route uses this struct; delete
-// it and its import in claims.rs.
-/// Status of tenant recovery-key authority.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryKeyStatus {
-    pub tenant_id: String,
-    pub recovery_ready: bool,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_key_fingerprint: Option<String>,
-}
-
 /// Result of a recovery-key operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

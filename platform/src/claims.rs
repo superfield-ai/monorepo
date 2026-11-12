@@ -80,11 +80,9 @@ use crate::registry::{
     uuid_shape, ClaimOutcome, ClaimTarget, Claimable, RecoveryOutcome, Registry, RestoreOutcome,
     RotateOutcome,
 };
-// SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: drop RecoveryKeyStatus from this import with the deleted status route.
 use crate::wire::{
     self, AddressChallenge, Agent, AgentRef, BrowserRole, Challenge, KeyChallenge, Proof,
-    Recovered, RecoveryKeyChallengeRequest, RecoveryKeyResult, RecoveryKeyStatus,
-    RecoveryKeySubmitRequest, Refusal,
+    Recovered, RecoveryKeyChallengeRequest, RecoveryKeyResult, RecoveryKeySubmitRequest, Refusal,
 };
 
 /// How long a claim or session challenge lives.
@@ -167,7 +165,7 @@ pub fn handle(
             claim_submit(reg, challenges, audit, r)
         }),
         "session.challenge" => with(body, |r: KeyChallenge| {
-            session_challenge(reg, challenges, &r.origin, &r.public_key)
+            session_challenge(challenges, &r.origin, &r.public_key)
         }),
         "session.submit" => with(body, |r: Proof| {
             session_submit(reg, challenges, &r.id, &r.public_key, &r.signature)
@@ -196,11 +194,6 @@ pub fn handle(
         }),
         "recovery_key.submit" => with(body, |r: RecoveryKeySubmitRequest| {
             recovery_key_submit(reg, challenges, audit, r)
-        }),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: `recovery_key.status` goes with the open status route
-        // (and its name in `worker.rs` handle).
-        "recovery_key.status" => with(body, |r: RecoveryKeyStatusQuery| {
-            recovery_key_status(reg, &r.tenant_id)
         }),
         "agent_enrollment.challenge" => with(body, |r: wire::AgentEnrollmentChallengeRequest| {
             agent_enrollment_challenge(reg, challenges, r, Purpose::Enroll)
@@ -243,6 +236,18 @@ pub fn claim_recovery_context(
     )
 }
 
+/// The context a session challenge binds: the origin and the protocol. It names no agent, so a challenge for an
+/// enrolled key and one for an unknown key look alike. The challenge store binds the key itself.
+pub fn session_context(origin: &str) -> String {
+    format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}")
+}
+
+/// The context a browser-recovery challenge binds: the origin, the protocol, and the new pairing address. It names
+/// no agent, for the same reason as [`session_context`]. The recovery record names the agent.
+pub fn recovery_context(origin: &str, address: &str) -> String {
+    format!("superfield-recovery\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}")
+}
+
 fn claim_challenge(
     reg: &Registry,
     challenges: &ChallengeStore,
@@ -255,15 +260,14 @@ fn claim_challenge(
     if !pairing::is_address(address) || !origin_ok(origin) {
         return Ok(refuse(400, ""));
     }
-    // The recovery key is a separate key: never the agent key, and never any agent's key.
+    // The recovery key is a separate key: never the agent key, and never any agent's key. Whether it is an agent's
+    // key is checked at the submission, after both proofs: this open route answers an enrolled key and an unknown
+    // one alike, so it tells nobody which keys are enrolled.
     let recovery_key = &req.recovery_public_key;
     let Some(recovery_raw) = pairing::parse_public_key(recovery_key) else {
         return Ok(refuse(400, "invalid_recovery_public_key"));
     };
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: this open route answers `invalid_recovery_public_key` only
-    // for an enrolled agent key, which tells anyone whether a key is enrolled; answer the same for enrolled and unknown
-    // keys (keep the refusal, drop the distinguishing reason, or defer the check to submit).
-    if recovery_key == key || reg.agent_by_key(recovery_key)?.is_some() {
+    if recovery_key == key {
         return Ok(refuse(400, "invalid_recovery_public_key"));
     }
     match reg.claimable(address, pairing::now())? {
@@ -375,6 +379,11 @@ fn claim_submit(
             ChallengeError::Replayed => refuse(401, ""),
             other => proof_failure(other),
         });
+    }
+    // Only the holder of both keys gets here, so this refusal discloses nothing to anyone else. The challenge route
+    // answers an agent's key and an unknown key alike.
+    if reg.key_known(recovery_key)? {
+        return Ok(refuse(400, "invalid_recovery_public_key"));
     }
     let agent_id = uuid::Uuid::new_v4().to_string();
     let tenant_id = uuid::Uuid::new_v4().to_string();
@@ -515,30 +524,16 @@ fn browser_submit(
     })
 }
 
-fn session_challenge(
-    reg: &Registry,
-    challenges: &ChallengeStore,
-    origin: &str,
-    key: &str,
-) -> Result<Answer> {
+fn session_challenge(challenges: &ChallengeStore, origin: &str, key: &str) -> Result<Answer> {
     let Some(raw) = pairing::parse_public_key(key) else {
         return Ok(refuse(400, ""));
     };
     if !origin_ok(origin) {
         return Ok(refuse(400, ""));
     }
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: 404 here versus 201 below is an enrollment oracle on an
-    // open route; answer the same for an unknown key and an enrolled one (e.g. issue a challenge that can never verify).
-    let Some(agent) = reg.agent_by_key(key)? else {
-        return Ok(refuse(404, ""));
-    };
-    // An agent with no tenant gets no session, and no tenant is made for it: a tenant exists only with the
-    // recovery key a first claim binds. Its way in is a fresh first claim.
-    if reg.agent_tenant(&agent)?.is_none() {
-        return Ok(refuse(403, "agent_has_no_tenant"));
-    }
-    let context =
-        format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}");
+    // Any well-formed key gets a challenge, enrolled or not, and the challenge names no agent: this open route
+    // answers an enrolled key and an unknown one alike. The submission decides, after the key holder's proof.
+    let context = session_context(origin);
     Ok(
         match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
             Ok(c) => challenge(&c),
@@ -570,10 +565,12 @@ fn session_submit(
             other => proof_failure(other),
         });
     }
+    // Only the key's holder gets this far, so telling it that Platform knows no agent for its key discloses nothing.
     let Some(agent) = reg.agent_by_key(key)? else {
-        return Ok(refuse(401, ""));
+        return Ok(refuse(404, "agent"));
     };
-    // Checked again here, so a challenge issued earlier never renews a tenantless agent.
+    // An agent with no tenant gets no session, and no tenant is made for it: a tenant exists only with the
+    // recovery key a first claim binds. Its way in is a fresh first claim.
     if reg.agent_tenant(&agent)?.is_none() {
         return Ok(refuse(403, "agent_has_no_tenant"));
     }
@@ -593,25 +590,23 @@ fn recovery_challenge(
     if !pairing::is_address(address) || !origin_ok(origin) {
         return Ok(refuse(400, ""));
     }
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `404 agent` on this open route reveals whether a key is
-    // enrolled; answer the same refusal for unknown and enrolled keys.
-    let Some(agent) = reg.agent_by_key(key)? else {
-        return Ok(refuse(404, "agent"));
-    };
     match reg.claimable(address, pairing::now())? {
         Claimable::Yes => {}
         Claimable::Claimed => return Ok(refuse(409, "claimed")),
         Claimable::Expired => return Ok(refuse(410, "expired")),
         Claimable::Unknown => return Ok(refuse(404, "")),
     }
-    let context = format!(
-        "superfield-recovery\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}\naddress={address}"
-    );
+    // An enrolled key and an unknown one get the same challenge, which names no agent, so this open route tells
+    // nobody which keys are enrolled. Only an enrolled key's challenge is recorded as a recovery: an unknown key's
+    // can never complete one.
+    let context = recovery_context(origin, address);
     let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
         Ok(c) => c,
         Err(e) => return Ok(proof_failure(e)),
     };
-    reg.record_recovery(&issued.id, &agent, address, key)?;
+    if let Some(agent) = reg.agent_by_key(key)? {
+        reg.record_recovery(&issued.id, &agent, address, key)?;
+    }
     Ok(challenge(&issued))
 }
 
@@ -646,9 +641,8 @@ fn recovery_submit(
     }
     Ok(match reg.complete_recovery(id, &target, pairing::now())? {
         RecoveryOutcome::Recovered(old) => answer(200, &recovered(&target, &old)),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `404 agent` here is the same enrollment oracle; answer
-        // the refusal an enrolled key would get.
-        RecoveryOutcome::UnknownAgent => refuse(404, "agent"),
+        // The agent was retired after its challenge was issued. The same refusal as a key with no recovery.
+        RecoveryOutcome::UnknownAgent => refuse(401, ""),
         RecoveryOutcome::Claimed => refuse(409, "claimed"),
         RecoveryOutcome::Expired => refuse(410, "expired"),
     })
@@ -707,18 +701,12 @@ fn recovery_key_challenge(
     if req.action == "provision" {
         return Ok(refuse(403, "recovery_key_bound_at_claim"));
     }
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `unknown_tenant` here and `key_mismatch` below tell an
-    // anonymous caller whether a tenant exists and which key is active; answer one refusal for both (e.g. `401
-    // key_mismatch`, which existing tests already expect for a wrong key).
-    if !reg.tenant_exists(&req.tenant_id)? {
-        return Ok(refuse(404, "unknown_tenant"));
-    }
+    // An unknown tenant and a key that is not the tenant's active recovery key get the one refusal, `401
+    // key_mismatch`, so this open route tells nobody whether a tenant exists or which key is active.
+    let active = reg.active_recovery_key(&req.tenant_id)?;
     let context = match req.action.as_str() {
         "prove" => {
-            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
-                return Ok(refuse(404, "recovery_not_provisioned"));
-            };
-            if active != req.public_key {
+            if active.as_deref() != Some(req.public_key.as_str()) {
                 return Ok(refuse(401, "key_mismatch"));
             }
             format!(
@@ -727,21 +715,16 @@ fn recovery_key_challenge(
             )
         }
         "rotate" => {
-            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
-                return Ok(refuse(404, "recovery_not_provisioned"));
-            };
-            if active != req.public_key {
+            if active.as_deref() != Some(req.public_key.as_str()) {
                 return Ok(refuse(401, "key_mismatch"));
             }
             let Some(target) = &req.target_public_key else {
                 return Ok(refuse(400, "target_public_key_required"));
             };
-            // The recovery key never doubles as an agent key: an agent holding it would hold ownership. The rotation
-            // transaction checks this again, for an agent enrolled after this challenge.
-            if pairing::parse_public_key(target).is_none()
-                || target == &req.public_key
-                || reg.key_known(target)?
-            {
+            // The recovery key never doubles as an agent key: an agent holding it would hold ownership. Whether the
+            // target is an agent's key is checked only in the rotation transaction, after the owner's proof, so this
+            // open route answers an agent's key and an unknown one alike.
+            if pairing::parse_public_key(target).is_none() || target == &req.public_key {
                 return Ok(refuse(400, "invalid_target_public_key"));
             }
             format!(
@@ -752,10 +735,7 @@ fn recovery_key_challenge(
         // `enroll` approves one more agent. `restore` approves the agent that replaces every agent of the tenant
         // after their keys are lost. Both name the tenant and the agent's exact key.
         action @ ("enroll" | "restore") => {
-            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
-                return Ok(refuse(404, "recovery_not_provisioned"));
-            };
-            if active != req.public_key {
+            if active.as_deref() != Some(req.public_key.as_str()) {
                 return Ok(refuse(401, "key_mismatch"));
             }
             let Some(target) = &req.target_public_key else {
@@ -765,10 +745,9 @@ fn recovery_key_challenge(
             if pairing::parse_public_key(target).is_none() || target == &req.public_key {
                 return Ok(refuse(400, "invalid_target_public_key"));
             }
-            // A replacement is a new key. A lost key that a restoration retires never comes back.
-            if action == "restore" && reg.key_known(target)? {
-                return Ok(refuse(409, "already_enrolled"));
-            }
+            // A replacement is a new key, and a lost key that a restoration retires never comes back. Both are
+            // checked at the submission, after the proofs (`Registry::complete_restore`, `agent_enrollment_submit`),
+            // so this open route answers an agent's key and an unknown one alike.
             format!(
                 "superfield-recovery-key-{action}\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}\nnew_key={}",
                 req.origin, req.tenant_id, target
@@ -937,37 +916,6 @@ fn recovery_key_submit(
     }
 }
 
-// SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: `RecoveryKeyStatusQuery` and `recovery_key_status` serve
-// only the open status route; delete them with it.
-#[derive(serde::Deserialize)]
-struct RecoveryKeyStatusQuery {
-    tenant_id: String,
-}
-
-fn recovery_key_status(reg: &Registry, tenant_id: &str) -> Result<Answer> {
-    if uuid_shape(tenant_id).is_none() {
-        return Ok(refuse(400, "invalid_tenant_id"));
-    }
-    match reg.recovery_key_status(tenant_id)? {
-        Some((ready, status, active_key)) => {
-            let active_key_fingerprint = active_key
-                .as_deref()
-                .and_then(pairing::parse_public_key)
-                .map(|raw| pairing::address_of(&raw));
-            Ok(answer(
-                200,
-                &RecoveryKeyStatus {
-                    tenant_id: tenant_id.to_string(),
-                    recovery_ready: ready,
-                    status,
-                    active_key_fingerprint,
-                },
-            ))
-        }
-        None => Ok(refuse(404, "unknown_tenant")),
-    }
-}
-
 /// Why a new agent joins a tenant: beside its agents, or in place of all of them after their keys are lost.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
@@ -1011,18 +959,6 @@ fn agent_enrollment_challenge(
     {
         return Ok(refuse(400, "invalid_request"));
     }
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: `unknown_tenant`, `recovery_not_provisioned` and
-    // `409 already_enrolled` on this open route reveal tenant and key existence; answer one refusal.
-    if !reg.tenant_exists(&req.tenant_id)? {
-        return Ok(refuse(404, "unknown_tenant"));
-    }
-    if reg.active_recovery_key(&req.tenant_id)?.is_none() {
-        return Ok(refuse(404, "recovery_not_provisioned"));
-    }
-    // Any key an agent ever held, a retired one included, is refused.
-    if reg.key_known(&req.public_key)? {
-        return Ok(refuse(409, "already_enrolled"));
-    }
     match reg.claimable(&req.pairing_address, pairing::now())? {
         Claimable::Yes => {}
         Claimable::Claimed => return Ok(refuse(409, "claimed")),
@@ -1040,13 +976,18 @@ fn agent_enrollment_challenge(
         Ok(c) => c,
         Err(e) => return Ok(proof_failure(e)),
     };
-    reg.record_agent_enrollment_challenge(
-        &issued.id,
-        &req.tenant_id,
-        &req.pairing_address,
-        &req.public_key,
-        purpose.action(),
-    )?;
+    // Any tenant ID and any key get the same challenge, so this open route tells nobody whether a tenant exists or a
+    // key is enrolled. Only a challenge for a tenant with an active recovery key is recorded: any other can never
+    // complete. A key an agent ever held is refused at the submission, after both proofs.
+    if reg.active_recovery_key(&req.tenant_id)?.is_some() {
+        reg.record_agent_enrollment_challenge(
+            &issued.id,
+            &req.tenant_id,
+            &req.pairing_address,
+            &req.public_key,
+            purpose.action(),
+        )?;
+    }
     Ok(challenge(&issued))
 }
 
@@ -1170,6 +1111,11 @@ fn agent_enrollment_submit(
         return Ok(proof_failure(e));
     }
 
+    // Any key an agent ever held, a retired one included, is refused. Only the holders of both keys get here, so
+    // the refusal discloses nothing to anyone else.
+    if purpose == Purpose::Enroll && reg.key_known(&agent.public_key)? {
+        return Ok(refuse(409, "already_enrolled"));
+    }
     let agent_id = uuid::Uuid::new_v4().to_string();
     if purpose == Purpose::Restore {
         return restore(

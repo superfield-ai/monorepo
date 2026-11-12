@@ -348,9 +348,6 @@ fn cross_origin_write(head: &http::request::Parts, allowed: &str) -> bool {
     foreign_origin || foreign_fetch
 }
 
-// SCOUT(platform-onboarding-rate-limit-and-purge) ADD: Platform must limit its open onboarding routes per source
-// while other routes stay unlimited. Proposed `pub fn rate_limit_paths(limiter: Arc<RateLimiter>, paths: &[&str])
-// -> Middleware`, keyed by peer address and matched against the canonical `Request::path`. The limits are Platform's.
 /// Token-bucket rate limit keyed by the verified subject, or by the peer address before
 /// authentication. Place it after `bearer_auth` to limit per subject.
 #[cfg(feature = "auth")]
@@ -363,16 +360,51 @@ pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
         };
         match limiter.check(&key, Instant::now()) {
             Decision::Allowed => next.run(req),
-            Decision::Denied { retry_after } => Box::pin(async move {
-                let mut res = text(StatusCode::TOO_MANY_REQUESTS, "rate limited");
-                let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
-                if let Ok(v) = header::HeaderValue::from_str(&secs.max(1).to_string()) {
-                    res.headers_mut().insert(header::RETRY_AFTER, v);
-                }
-                res
-            }),
+            Decision::Denied { retry_after } => {
+                Box::pin(async move { too_many_requests(retry_after) })
+            }
         }
     })
+}
+
+/// Token-bucket rate limit on the exact paths `paths` only, keyed by the peer address. Every other path passes
+/// untouched and costs no token. It is for open routes that take no credential, such as sign-up or pairing routes
+/// that write a row: the key is the source, never a claimed subject, so it can sit before any authentication layer.
+/// A request past the limit gets the same 429 with `Retry-After` as [`rate_limit`], and never reaches the handler.
+///
+/// `paths` are matched exactly against `Request::path`, the canonical path the router matches, so another spelling
+/// of a limited route never reaches its handler unlimited (`docs/design/http.md`, "One path reading"). The limits
+/// are the product's: melt supplies the layer. Behind a proxy the peer is the proxy, so the limit is shared by every
+/// client behind it.
+#[cfg(feature = "auth")]
+pub fn rate_limit_paths(limiter: Arc<RateLimiter>, paths: &[&str]) -> Middleware {
+    let paths: Arc<Vec<String>> = Arc::new(paths.iter().map(|p| p.to_string()).collect());
+    Arc::new(move |req: Request, next: Next| -> BoxFuture<Response> {
+        if !paths.iter().any(|p| p == req.path()) {
+            return next.run(req);
+        }
+        let key = match req.ctx.peer {
+            Some(p) => format!("ip:{}", p.ip()),
+            None => "anonymous".to_string(),
+        };
+        match limiter.check(&key, Instant::now()) {
+            Decision::Allowed => next.run(req),
+            Decision::Denied { retry_after } => {
+                Box::pin(async move { too_many_requests(retry_after) })
+            }
+        }
+    })
+}
+
+/// 429 with `Retry-After` in whole seconds, at least one.
+#[cfg(feature = "auth")]
+fn too_many_requests(retry_after: std::time::Duration) -> Response {
+    let mut res = text(StatusCode::TOO_MANY_REQUESTS, "rate limited");
+    let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
+    if let Ok(v) = header::HeaderValue::from_str(&secs.max(1).to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
 }
 
 /// Require a browser session cookie (`melt_auth::session`). The token in the cookie is checked for signature,

@@ -705,16 +705,7 @@ fn catalogs_are_scoped_to_the_audience_and_match_what_the_routes_authorize() {
     let oc = r.json();
     assert_eq!(oc["audience"], json!({ "kind": "owner", "role": "owner" }));
     assert_eq!(oc["tenant_id"], json!(a.tenant));
-    assert_eq!(
-        ids(&oc),
-        set(&[
-            // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: drop "recovery_key.status" from the owner catalog id
-            // set once the entry is removed.
-            "recovery_key.status",
-            "recovery_key.rotate",
-            "agents.enroll"
-        ])
-    );
+    assert_eq!(ids(&oc), set(&["recovery_key.rotate", "agents.enroll"]));
     assert!(oc.get("projects").is_none());
     // The owner's catalog is not a member's: the owner has no session, and a member has no recovery key.
     assert!(!ids(&oc).contains("ci.submit") && !ids(&cat).contains("agents.enroll"));

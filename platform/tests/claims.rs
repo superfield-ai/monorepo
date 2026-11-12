@@ -73,6 +73,11 @@ impl Drop for Api {
 }
 
 fn start_api(pg: Option<(&TestPg, &str)>, tag: &str) -> Api {
+    start_api_with(pg, tag, &[])
+}
+
+/// As [`start_api`], with extra settings for the API process.
+fn start_api_with(pg: Option<(&TestPg, &str)>, tag: &str, env: &[(&str, &str)]) -> Api {
     let dir = std::env::temp_dir().join(format!("platform-claims-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -89,7 +94,9 @@ fn start_api(pg: Option<(&TestPg, &str)>, tag: &str) -> Api {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let (child, port) = common::spawn_ready(&mut platform(pg, &dir));
+    let mut cmd = platform(pg, &dir);
+    cmd.envs(env.iter().copied());
+    let (child, port) = common::spawn_ready(&mut cmd);
     Api { child, port, dir }
 }
 
@@ -330,9 +337,8 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
         http(api.port, "POST", "/v1/sessions", None, &body).status,
         401
     );
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this asserts the enrollment oracle (404 for an unknown
-    // key, 201 above for an enrolled one); once both answer alike, assert the stranger's challenge never yields a session.
-    // A key that never claimed gets no session challenge.
+    // A key that never claimed gets the same challenge an enrolled key gets, so the open route tells nobody which
+    // keys are enrolled. Its proof never yields a session: only its own holder learns that no agent holds it.
     let stranger = http(
         api.port,
         "POST",
@@ -340,7 +346,34 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
         None,
         &serde_json::json!({ "public_key": b64(&other.public_key) }),
     );
-    assert_eq!(stranger.status, 404);
+    assert_eq!(stranger.status, 201, "{}", stranger.body);
+    let stranger = stranger.json();
+    let shape = |doc: &serde_json::Value| {
+        let mut keys: Vec<String> = doc.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(shape(&stranger), shape(&s));
+    let text = String::from_utf8_lossy(
+        &URL_SAFE_NO_PAD
+            .decode(stranger["message"].as_str().unwrap())
+            .unwrap(),
+    )
+    .to_string();
+    assert!(!text.contains("agent="), "{text}");
+    let sig = sign(&mut ccsd, &other, stranger["message"].as_str().unwrap());
+    let refused = http(
+        api.port,
+        "POST",
+        "/v1/sessions",
+        None,
+        &serde_json::json!({
+            "challenge_id": stranger["challenge_id"], "public_key": b64(&other.public_key), "signature": sig,
+        }),
+    );
+    assert_eq!(refused.status, 404, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "unknown_agent");
+    assert!(!refused.body.contains("token"));
 
     // The first claim made a tenant. An agent session creates repositories only in it: an owner outside
     // the tenant is not found.
@@ -482,11 +515,216 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     );
 }
 
-// SCOUT(platform-onboarding-rate-limit-and-purge) TEST: add `a_burst_past_the_open_route_limit_answers_429` (from one
-// peer, `POST /v1/pairings` and `POST /v1/claims/challenges` past the limit answer 429 and insert no `pairings`,
-// `claims` or `auth_challenges` row) and `expired_onboarding_rows_are_purged` (with a short TTL and purge interval,
-// expired pairing, challenge and claim rows are gone after the purge runs). Defeat: remove the limiter and the burst
-// test inserts every row.
+fn rows(db: &mut Connection, table: &str) -> usize {
+    db.query(&format!("select count(*)::text from {table}"), &[])
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Every open route that writes a row is rate limited per source (`platform/docs/onboarding.md`, section 2). From
+/// one peer, a burst past `PLATFORM_OPEN_ROUTE_RATE` answers 429, and the refused requests write no `pairings`,
+/// `claims` or `auth_challenges` row: the limit runs before the handler. Routes that write nothing stay open.
+///
+/// Defeat run, 12 November 2026: with the `rate_limit_paths` layer removed from `run_api` in `src/main.rs`, all ten
+/// requests in the burst answered 201 and wrote a pairing, and this test failed on the count of 201s (10, not 4).
+#[test]
+fn a_burst_past_the_open_route_limit_answers_429_and_writes_nothing() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api_with(
+        Some((&pg, "claims_burst")),
+        "burst",
+        &[("PLATFORM_OPEN_ROUTE_RATE", "4")],
+    );
+    let mut db = Connection::connect(&opts(&pg, "claims_burst")).unwrap();
+    let ccsd = Ccsd::start();
+    let key = ccsd.client().create_key().unwrap();
+
+    let mut statuses = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..10 {
+        let raw = melt_auth::token::generate_signing_key()
+            .unwrap()
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec();
+        let r = http(
+            api.port,
+            "POST",
+            "/v1/pairings",
+            None,
+            &serde_json::json!({ "public_key": b64(&raw) }),
+        );
+        if r.status == 201 {
+            addresses.push(r.json()["address"].as_str().unwrap().to_string());
+        }
+        statuses.push(r.status);
+    }
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 201).count(),
+        4,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 429).count(),
+        6,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        rows(&mut db, "pairings"),
+        4,
+        "a refused pairing writes no row"
+    );
+
+    // The bucket is the source's, not the route's: a claim challenge from the same peer is refused too, and
+    // issues no challenge and records no claim.
+    let refused = challenge(api.port, &addresses[0], &key, &RecoveryKey::new());
+    assert_eq!(refused.status, 429, "{}", refused.body);
+    let refused = http(
+        api.port,
+        "POST",
+        "/v1/sessions/challenges",
+        None,
+        &serde_json::json!({ "public_key": b64(&key.public_key) }),
+    );
+    assert_eq!(refused.status, 429, "{}", refused.body);
+    assert_eq!(rows(&mut db, "claims"), 0);
+    assert_eq!(rows(&mut db, "auth_challenges"), 0);
+
+    // An open route that writes nothing, and the health check, are not limited.
+    for _ in 0..5 {
+        let page = http(
+            api.port,
+            "GET",
+            &format!("/{}", addresses[0]),
+            None,
+            &serde_json::Value::Null,
+        );
+        assert_eq!(page.status, 200, "{}", page.body);
+    }
+    assert_eq!(
+        http(api.port, "GET", "/health", None, &serde_json::Value::Null).status,
+        200
+    );
+}
+
+/// Expired pairing, challenge and claim rows are purged on the worker's schedule (`PLATFORM_ONBOARDING_PURGE_SECS`,
+/// `Registry::purge_expired_onboarding`). A live pairing, a live challenge, its claim record, and a claimed
+/// address stay.
+#[test]
+fn expired_onboarding_rows_are_purged() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api_with(
+        Some((&pg, "claims_purge")),
+        "purge",
+        &[("PLATFORM_ONBOARDING_PURGE_SECS", "1")],
+    );
+    let mut db = Connection::connect(&opts(&pg, "claims_purge")).unwrap();
+    let ccsd = Ccsd::start();
+    let mut ccsd = ccsd.client();
+
+    // A completed claim: its address is the agent's, and is kept past its pairing expiry.
+    let (agent_key, rk) = (ccsd.create_key().unwrap(), RecoveryKey::new());
+    let claimed = pair(api.port);
+    let c = challenge(api.port, &claimed, &agent_key, &rk).json();
+    let sig = sign(&mut ccsd, &agent_key, c["message"].as_str().unwrap());
+    let done = submit(
+        api.port,
+        c["claim_id"].as_str().unwrap(),
+        &agent_key,
+        &sig,
+        &rk.proof(&c),
+    );
+    assert_eq!(done.status, 201, "{}", done.body);
+    let token = done.json()["session"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // An abandoned attempt: a pairing and a claim challenge nobody answers.
+    let stale = pair(api.port);
+    let other = ccsd.create_key().unwrap();
+    let c = challenge(api.port, &stale, &other, &RecoveryKey::new());
+    assert_eq!(c.status, 201, "{}", c.body);
+    let stale_claim = c.json()["claim_id"].as_str().unwrap().to_string();
+    // Everything so far expires: the pairings and every challenge issued.
+    db.batch_execute(&format!(
+        "update pairings set expires_at = 1 where address in ('{claimed}', '{stale}');
+         update auth_challenges set expires_at = 1;"
+    ))
+    .unwrap();
+
+    // A live attempt, made after: it stays.
+    let live = pair(api.port);
+    let third = ccsd.create_key().unwrap();
+    let c = challenge(api.port, &live, &third, &RecoveryKey::new());
+    assert_eq!(c.status, 201, "{}", c.body);
+    let live_claim = c.json()["claim_id"].as_str().unwrap().to_string();
+
+    let count = |db: &mut Connection, sql: &str| -> usize {
+        db.query(sql, &[]).unwrap().rows[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = count(
+            &mut db,
+            &format!(
+                "select (select count(*) from pairings where address = '{stale}')
+                      + (select count(*) from claims where claim_id::text = '{stale_claim}')
+                      + (select count(*) from auth_challenges where expires_at = 1)"
+            ),
+        );
+        if left == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{left} expired onboarding rows were never purged"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // What can still be used is kept.
+    let kept = |db: &mut Connection, sql: &str| count(db, sql);
+    assert_eq!(
+        kept(
+            &mut db,
+            &format!(
+                "select count(*)::text from pairings where address in ('{claimed}', '{live}')"
+            )
+        ),
+        2
+    );
+    assert_eq!(
+        kept(
+            &mut db,
+            &format!("select count(*)::text from claims where claim_id::text = '{live_claim}'")
+        ),
+        1
+    );
+    assert_eq!(
+        rows(&mut db, "auth_challenges"),
+        2,
+        "the live claim's two challenges"
+    );
+    let me = http(
+        api.port,
+        "GET",
+        "/v1/me",
+        Some(&token),
+        &serde_json::Value::Null,
+    );
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json()["pairing_address"], claimed.as_str());
+}
+
 #[test]
 fn without_a_database_claims_are_unavailable_and_say_so() {
     let api = start_api(None, "nodb");
