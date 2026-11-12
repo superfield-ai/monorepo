@@ -968,6 +968,14 @@ pub enum LifecycleError {
         requires: &'static str,
     },
     NotPinned(ProjectionLifecycle),
+    /// Only a maintained head is retained by `maintained::retain_maintained`.
+    NotMaintained(ProjectionLifecycle),
+    /// The record at a maintained head is a bare projection, as
+    /// [`retain_pinned`] writes it: it carries no input evidence and no
+    /// `covered_through`, so it is refused rather than read as an empty head.
+    NoInputEvidence {
+        id: String,
+    },
     Store(StoreError),
     Corrupt(String),
 }
@@ -984,6 +992,17 @@ impl std::fmt::Display for LifecycleError {
             LifecycleError::NotPinned(l) => {
                 write!(f, "only a pinned projection is retained, not {l:?}")
             }
+            LifecycleError::NotMaintained(l) => {
+                write!(
+                    f,
+                    "only a maintained projection is retained as a head, not {l:?}"
+                )
+            }
+            LifecycleError::NoInputEvidence { id } => write!(
+                f,
+                "projection {id} was retained without input evidence (a pinned record), \
+                 not as a maintained head"
+            ),
             LifecycleError::Store(e) => write!(f, "store: {e}"),
             LifecycleError::Corrupt(why) => write!(f, "retained projection is unreadable: {why}"),
         }

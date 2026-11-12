@@ -2,10 +2,16 @@
 //! `docs/contextctl/architecture.md` §§5, 9.2, 13).
 //!
 //! A maintained projection is a saved head that refresh advances through
-//! accepted patches. This module is pure: it works out what changed against
+//! accepted patches. Refresh is pure: it works out what changed against
 //! the cumulative evidence of the head, asks an executor for a typed patch and
 //! applies it through [`template::apply`]. It never writes the store, so a
 //! pinned revision stays exactly as it was retained.
+//!
+//! [`retain_maintained`] and [`load_maintained`] are the one place a maintained
+//! head touches the store. The whole [`MaintainedState`] (projection, input
+//! evidence and `covered_through`) is committed through [`ContextStore`] with an
+//! expected head and read back after a restart, so the next refresh diffs
+//! against the same evidence it would have had without the restart.
 //!
 //! Three rules shape every outcome:
 //! - A failed retrieval is not an empty input set. It preserves the head and
@@ -30,18 +36,26 @@ use crate::freshness::{
     Reason as FreshnessReason, SelectorDependency,
 };
 use crate::schema::ProjectionLifecycle;
-use crate::store::ObjectPath;
-use crate::template::{apply, Context, Patch, Projection, ProjectionState, Rejection, TemplateDef};
+use crate::store::{CommitRequest, ContextStore, ObjectPath};
+use crate::template::{
+    apply, Context, LifecycleError, Patch, Projection, ProjectionState, Rejection, TemplateDef,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Evidence that the §13 prerequisites hold for this deployment.
+///
+/// Both store prerequisites run on any [`ContextStore`]: a deployment whose
+/// store passes the exported contract (`store::contract::conformance`, which
+/// checks withdrawal) sets them truthfully, whether that store is the file
+/// store or a product's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prerequisites {
-    /// Current-read dependency checking (`freshness::validate`) is wired.
+    /// Current-read dependency checking ([`validate`] over a snapshot pinned
+    /// from the store with [`crate::freshness::pin`]) is wired.
     pub dependency_checking: bool,
     /// Purge and revocation withdraw dependent projections immediately
-    /// (`purge::plan` and the barrier).
+    /// ([`crate::purge::plan`] and [`crate::purge::withdraw`] on the store).
     pub immediate_withdrawal: bool,
     /// A supported consumer other than workctl receives the projection.
     pub real_consumer: bool,
@@ -491,4 +505,141 @@ pub fn serve(snapshot: &ReadSnapshot, state: &MaintainedState, now: u64) -> Serv
         freshness,
         covered_through: state.covered_through,
     }
+}
+
+// --- the maintained head on the store port --------------------------------
+
+/// A maintained head as the store holds it: the head revision to pass as the
+/// next `expected_head`, and the state committed at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHead {
+    pub revision: String,
+    pub state: MaintainedState,
+}
+
+/// What [`retain_maintained`] committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retained {
+    /// The new head revision. A later retain passes it as `expected_head`.
+    pub revision: String,
+    pub commit_seq: u64,
+}
+
+/// The revision a maintained head is committed at: derived from its exact
+/// bytes, so a no-op that only advances `covered_through` is a new immutable
+/// revision and an identical state is the same one.
+fn head_revision(body: &[u8]) -> String {
+    format!("m-{}", crate::sha256_hex(body))
+}
+
+/// A projection record as written under `projections/<id>`.
+enum Record {
+    /// Written by [`retain_maintained`]: it carries `schema_version`.
+    Maintained(MaintainedState),
+    /// Written by [`crate::template::retain_pinned`]: a bare projection.
+    Pinned(ProjectionState),
+}
+
+fn decode(bytes: &[u8]) -> Result<Record, LifecycleError> {
+    let corrupt = |e: serde_json::Error| LifecycleError::Corrupt(e.to_string());
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(corrupt)?;
+    if value.get("schema_version").is_some() {
+        serde_json::from_value(value)
+            .map(Record::Maintained)
+            .map_err(corrupt)
+    } else {
+        serde_json::from_value(value)
+            .map(Record::Pinned)
+            .map_err(corrupt)
+    }
+}
+
+/// Commit `state` as the next revision of its maintained head
+/// (`projections/<id>`, the head key a pinned projection uses too, since a
+/// projection id has one lifecycle). `expected_head` is the revision the
+/// caller last saw (`None`: no head yet). A stale one is refused by the store
+/// and nothing is written. Only a maintained projection is retained here.
+pub fn retain_maintained<S: ContextStore + ?Sized>(
+    store: &S,
+    state: &MaintainedState,
+    expected_head: Option<&str>,
+    principal: &str,
+) -> Result<Retained, LifecycleError> {
+    let lifecycle = state.projection.projection.lifecycle;
+    if lifecycle != ProjectionLifecycle::Maintained {
+        return Err(LifecycleError::NotMaintained(lifecycle));
+    }
+    let body =
+        serde_json::to_vec_pretty(state).map_err(|e| LifecycleError::Corrupt(e.to_string()))?;
+    let revision = head_revision(&body);
+    let id = &state.projection.projection.id;
+    let path = ObjectPath::revision("projections", id, &revision)?;
+    let key = path.head_key();
+    let ack = store.commit_object(
+        path,
+        &body,
+        CommitRequest {
+            principal: principal.to_string(),
+            request_digest: crate::sha256_hex(&body),
+            expected_heads: BTreeMap::from([(key, expected_head.map(String::from))]),
+            events: vec![serde_json::json!({
+                "kind": "projection-maintained",
+                "projection": id,
+                "revision": revision,
+                "projection_revision": state.projection.projection.revision,
+                "covered_through": state.covered_through,
+            })],
+            ..CommitRequest::default()
+        },
+    )?;
+    Ok(Retained {
+        revision,
+        commit_seq: ack.commit_seq,
+    })
+}
+
+/// The bytes at `id`'s current projection head, with the head revision.
+fn read_head<S: ContextStore + ?Sized>(
+    store: &S,
+    id: &str,
+) -> Result<Option<(String, Vec<u8>)>, LifecycleError> {
+    let Some(revision) = store.head(&format!("projections/{id}"))? else {
+        return Ok(None);
+    };
+    let path = ObjectPath::revision("projections", id, &revision)?;
+    Ok(store.read_object(&path)?.map(|bytes| (revision, bytes)))
+}
+
+/// The maintained head with id `id`, with its inputs and `covered_through`
+/// exactly as retained. `None` when no head is committed or its revision is no
+/// longer readable. A record [`crate::template::retain_pinned`] wrote has no
+/// input evidence and is refused as [`LifecycleError::NoInputEvidence`], never
+/// read as a head with no inputs.
+pub fn load_maintained<S: ContextStore + ?Sized>(
+    store: &S,
+    id: &str,
+) -> Result<Option<StoredHead>, LifecycleError> {
+    let Some((revision, bytes)) = read_head(store, id)? else {
+        return Ok(None);
+    };
+    match decode(&bytes)? {
+        Record::Maintained(state) => Ok(Some(StoredHead { revision, state })),
+        Record::Pinned(_) => Err(LifecycleError::NoInputEvidence { id: id.to_string() }),
+    }
+}
+
+/// The projection state at `id`'s head, whichever lifecycle retained it. Purge
+/// planning reads certificates through this, so a retained maintained head is
+/// withdrawn like a pinned one.
+pub(crate) fn load_any_projection<S: ContextStore + ?Sized>(
+    store: &S,
+    id: &str,
+) -> Result<Option<ProjectionState>, LifecycleError> {
+    let Some((_, bytes)) = read_head(store, id)? else {
+        return Ok(None);
+    };
+    Ok(Some(match decode(&bytes)? {
+        Record::Maintained(state) => state.projection,
+        Record::Pinned(state) => state,
+    }))
 }
