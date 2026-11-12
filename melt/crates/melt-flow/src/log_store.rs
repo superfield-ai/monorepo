@@ -4,6 +4,10 @@
 //! Both ops are bound by the API server to the worker's live claim of the task, so a worker that lost its claim
 //! stores nothing. The execution is the task: its id is the execution id, taken from the proven claim, never from the
 //! body. The body carries the flow's digest, so a log is only ever extended by the flow that began it.
+//!
+//! The host reads the log before it chooses a flow ([`AppOpLogStore::started_digest`]), so a resumed execution runs
+//! under the digest it began with, then binds the store to that flow ([`AppOpLogStore::bind`]). The records read
+//! then answer the driver's first replay, so a claim costs no second read.
 
 use forge_flow::LogStore;
 use forge_flow_model::event_log::{decode_line, encode_line, LogRecord};
@@ -62,17 +66,43 @@ pub struct AppOpLogStore<'a> {
     ops: &'a dyn AppOps,
     task: &'a Task,
     digest: String,
+    /// What [`Self::started_digest`] read: the stored digest and the records, kept for the next replay.
+    read: Option<(Option<String>, Vec<LogRecord>)>,
     refusal: Option<LogRefusal>,
 }
 
 impl<'a> AppOpLogStore<'a> {
+    /// A store bound to `flow`'s digest.
     pub fn new(ops: &'a dyn AppOps, task: &'a Task, flow: &Flow) -> Self {
+        let mut store = Self::unbound(ops, task);
+        store.bind(flow);
+        store
+    }
+
+    /// A store not yet bound to a flow. Call [`Self::started_digest`], choose the flow, then [`Self::bind`] it before
+    /// the driver runs: an unbound store refuses every replay and append.
+    pub fn unbound(ops: &'a dyn AppOps, task: &'a Task) -> Self {
         AppOpLogStore {
             ops,
             task,
-            digest: flow_digest(flow),
+            digest: String::new(),
+            read: None,
             refusal: None,
         }
+    }
+
+    /// Bind the store to `flow`'s digest. Returns that digest.
+    pub fn bind(&mut self, flow: &Flow) -> &str {
+        self.digest = flow_digest(flow);
+        &self.digest
+    }
+
+    /// The digest the execution began with, read from the log, or `None` for an execution with no log yet. The
+    /// records read answer the next replay.
+    pub fn started_digest(&mut self) -> Result<Option<String>, String> {
+        let (digest, records) = self.read_log()?;
+        self.read = Some((digest.clone(), records));
+        Ok(digest)
     }
 
     /// The refusal the last failed call ended with, if it was one.
@@ -93,17 +123,13 @@ impl<'a> AppOpLogStore<'a> {
         }
         Err(format!("{op} answered {status} {code}"))
     }
-}
 
-impl LogStore for AppOpLogStore<'_> {
-    fn replay(&mut self) -> Result<Vec<LogRecord>, String> {
+    fn read_log(&mut self) -> Result<(Option<String>, Vec<LogRecord>), String> {
         let reply = self.call(OP_REPLAY, json!({}))?;
-        if let Some(stored) = reply.get("flow_digest").and_then(Value::as_str) {
-            if stored != self.digest {
-                self.refusal = Some(LogRefusal::FlowChanged);
-                return Err("the log was begun by another flow".to_string());
-            }
-        }
+        let digest = reply
+            .get("flow_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let lines = reply
             .get("records")
             .and_then(Value::as_array)
@@ -114,10 +140,36 @@ impl LogStore for AppOpLogStore<'_> {
                 let text = line.as_str().ok_or("a replayed record is not text")?;
                 decode_line(text).map_err(|e| format!("a replayed record: {e:?}"))
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()
+            .map(|records| (digest, records))
+    }
+
+    fn unbound_refusal(&self) -> Result<(), String> {
+        if self.digest.is_empty() {
+            return Err("the log store is not bound to a flow".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl LogStore for AppOpLogStore<'_> {
+    fn replay(&mut self) -> Result<Vec<LogRecord>, String> {
+        self.unbound_refusal()?;
+        let (stored, records) = match self.read.take() {
+            Some(read) => read,
+            None => self.read_log()?,
+        };
+        if let Some(stored) = stored {
+            if stored != self.digest {
+                self.refusal = Some(LogRefusal::FlowChanged);
+                return Err("the log was begun by another flow".to_string());
+            }
+        }
+        Ok(records)
     }
 
     fn append(&mut self, records: &[LogRecord]) -> Result<(), String> {
+        self.unbound_refusal()?;
         let lines: Vec<String> = records.iter().map(encode_line).collect();
         self.call(
             OP_APPEND,

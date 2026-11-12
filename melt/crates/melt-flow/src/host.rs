@@ -8,12 +8,22 @@
 //!   durable before the next command is issued.
 //! * A step that submits a model batch answers pending. The driver returns `Waiting`, and the handler ends the task
 //!   with [`Outcome::Parked`]. The queue wakes it. The next claim replays the log and the port adopts the batch.
-//! * A flow with a `run` or `wait` step is refused by step id before the log is read and before any model call. A
+//! * A flow with a `run` or `wait` step is refused by step id before any event is logged and before any model call. A
 //!   product never runs a shell.
 //! * A refusal by the model is a conclusion. It ends the flow as refused and the step is not retried.
 //!
-//! Flow versions, drafts and approval of a version stay with the product. The product's [`FlowSource`] returns the
-//! approved flow for a task. The log is bound to that flow's digest, so a flow edited mid-run is refused, not folded.
+//! Flow versions, drafts and approval of a version stay with the product. An execution runs under the flow it began
+//! with. On each claim the host reads the log first. A task with no log asks the product's [`FlowSource`] for the
+//! approved flow ([`FlowWanted::Approved`]). A task whose log holds events asks for the flow of the digest the log
+//! was begun with ([`FlowWanted::Started`]), so a newer approved flow never ends an execution already in flight, and
+//! a batch it parked on is adopted and used. The log stays bound to that digest, so no execution is ever folded over
+//! another flow's log.
+//!
+//! A product that can no longer supply the started flow (or supplies a flow with another digest) ends the task with
+//! [`FlowLoadError::StartedFlowUnavailable`], before any model call. A batch the execution parked on is then never
+//! adopted by the host: it runs to its end at the provider and is paid for. Its handle stays on the log as the last
+//! `StepPending` event, so the product can read it ([`crate::prompt_port::PendingHandle::parse`]) and fetch or cancel
+//! the batch itself.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -30,13 +40,62 @@ use melt_inference::{parent_from_traceparent, InferenceClient};
 use melt_worker::{current_trace, Handler, Outcome, Task};
 use serde::{Deserialize, Serialize};
 
-use crate::log_store::{AppOpLogStore, AppOps, LogRefusal};
+use crate::log_store::{flow_digest, AppOpLogStore, AppOps, LogRefusal};
 use crate::prompt_port::{
     HeldBatches, InferencePromptPort, IntentStore, MemoryIntents, RequestBuilder,
 };
 
-/// The approved flow a task runs. An `Err` ends the task as terminal.
-pub type FlowSource = dyn Fn(&Task) -> Result<Flow, String> + Send + Sync;
+/// Which flow the host asks the product for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowWanted<'a> {
+    /// The current approved flow. Asked for a task whose log is empty: a new execution.
+    Approved,
+    /// The flow whose [`flow_digest`] is this one: the flow the execution began with, read from its log. The product
+    /// keeps every version an execution may still run under, approved or since replaced.
+    Started(&'a str),
+}
+
+/// The flow a task runs, as the product supplies it. An `Err` ends the task as terminal: for
+/// [`FlowWanted::Started`] with [`FlowLoadError::StartedFlowUnavailable`].
+pub type FlowSource = dyn Fn(&Task, FlowWanted<'_>) -> Result<Flow, String> + Send + Sync;
+
+/// Why the host could not load the flow a task runs. Each ends the task as terminal, and the message starts with the
+/// error's [`code`](FlowLoadError::code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowLoadError {
+    /// The product could not supply the approved flow for a new execution.
+    ApprovedFlowUnavailable { why: String },
+    /// The product could not supply the flow the execution began with, or supplied one with another digest.
+    StartedFlowUnavailable { digest: String, why: String },
+}
+
+impl FlowLoadError {
+    /// The stable name of the error.
+    pub fn code(&self) -> &'static str {
+        match self {
+            FlowLoadError::ApprovedFlowUnavailable { .. } => "approved_flow_unavailable",
+            FlowLoadError::StartedFlowUnavailable { .. } => "started_flow_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for FlowLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FlowLoadError::ApprovedFlowUnavailable { why } => {
+                write!(f, "{}: the flow could not be loaded: {why}", self.code())
+            }
+            FlowLoadError::StartedFlowUnavailable { digest, why } => write!(
+                f,
+                "{}: the flow this execution began with (digest {digest}) could not be loaded, so the execution \
+                 ends and a batch it waits on is not adopted: {why}",
+                self.code()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FlowLoadError {}
 
 /// How long a parked task waits before the queue wakes it, unless the product sets another.
 pub const DEFAULT_WAKE_AFTER: Duration = Duration::from_secs(30);
@@ -128,11 +187,37 @@ impl FlowHandler {
             .clone()
     }
 
-    fn run(&self, task: &Task) -> Outcome {
-        let flow = match (self.flow)(task) {
-            Ok(flow) => flow,
-            Err(why) => return Outcome::Terminal(format!("the flow could not be loaded: {why}")),
+    /// The flow for this claim: the approved one for a new execution, else the one the log was begun with.
+    fn load_flow(&self, task: &Task, started: Option<&str>) -> Result<Flow, FlowLoadError> {
+        let Some(digest) = started else {
+            return (self.flow)(task, FlowWanted::Approved)
+                .map_err(|why| FlowLoadError::ApprovedFlowUnavailable { why });
         };
+        let unavailable = |why| FlowLoadError::StartedFlowUnavailable {
+            digest: digest.to_string(),
+            why,
+        };
+        let flow = (self.flow)(task, FlowWanted::Started(digest)).map_err(unavailable)?;
+        let supplied = flow_digest(&flow);
+        if supplied != digest {
+            return Err(unavailable(format!(
+                "the product supplied a flow with digest {supplied}"
+            )));
+        }
+        Ok(flow)
+    }
+
+    fn run(&self, task: &Task) -> Outcome {
+        let mut log = AppOpLogStore::unbound(&*self.ops, task);
+        let started = match log.started_digest() {
+            Ok(started) => started,
+            Err(why) => return Outcome::Retry(format!("event log: {why}")),
+        };
+        let flow = match self.load_flow(task, started.as_deref()) {
+            Ok(flow) => flow,
+            Err(why) => return Outcome::Terminal(why.to_string()),
+        };
+        log.bind(&flow);
         // SCOUT(melt-protocol-dead-surface-removal) EDIT: reads the defeat_run_check field. Once the field is gated, this read and the
         // `let mut refusing = NoRunPort;` block below must be gated or restructured so a release build compiles.
         if !self.defeat_run_check {
@@ -153,7 +238,6 @@ impl FlowHandler {
         if self.defeat_adopt {
             port = port.without_adopt_for_test();
         }
-        let mut log = AppOpLogStore::new(&*self.ops, task, &flow);
         let start = Start {
             exec_id: task.id.clone(),
             budget: self.budget,

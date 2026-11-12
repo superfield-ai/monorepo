@@ -22,7 +22,7 @@ A worker has no database credentials. The ops run in the API server (`log_ops::r
 
 The task is the execution. Its id is the execution id. The queue API reads the id from the live claim it proves for every app op, never from the request body. A worker that lost its claim gets `409 invalid_token` and stores nothing.
 
-1. The handler asks the product's `FlowSource` for the approved flow. A flow with a `run` or `wait` step is refused as `Outcome::Terminal` that names the step and its kind. This runs before the log is read and before any model call.
+1. The handler reads the log, then asks the product's `FlowSource` for a flow. A task with no log asks for the approved flow (`FlowWanted::Approved`). A task whose log holds events asks for the flow of the digest the log was begun with (`FlowWanted::Started(digest)`), so an execution keeps running under the flow it began with after a newer flow is approved (see "Flow versions in flight" below). A flow with a `run` or `wait` step is refused as `Outcome::Terminal` that names the step and its kind. This runs before any event is logged and before any model call.
 2. The driver replays the log. A finished step is not issued again. A step issued with no reply is issued again under its original attempt key.
 3. The driver performs the command in flight, appends the event through `flow.log.append`, and reduces. Every event is durable before the next command is issued.
 4. The run ends in one of these ways.
@@ -35,6 +35,7 @@ The task is the execution. Its id is the execution id. The queue API reads the i
 | `Waiting` (a batch is pending) | `Outcome::Parked`, woken after the product's `wake_after` |
 | a port aborted, the log could not be reached, the step limit | `Outcome::Retry` |
 | the log was begun by another flow | `Outcome::Terminal` |
+| the product cannot supply the flow the execution began with | `Outcome::Terminal`, `started_flow_unavailable` |
 
 A park does not use up the task's failure budget (`scheduler.md`, "Parked tasks"). The queue row stores no handle. The event log is the authority on what the task waits for.
 
@@ -80,13 +81,19 @@ The provider names a batch only in its reply, and a batch has no key. The port p
 
 A step reply is never stored in the clear. `log_ops::register` takes a `reply_protection::ReplyProtection`: `encrypted` (the default, melt-data's key service, the row as authenticated context) or `kept_out` (a product-side `ReplyVault`, with only the reply's SHA-256 and the vault's reference in the row). The server seals each `step_finished` record before insert and opens it on replay and before the `seq_conflict` comparison, so the worker, the reducer, adoption and the done payload see plain lines. A sealed record replaces `reply` with a versioned `reply_protection` object (version 1). A record without one, stored before this change, still replays. See `docs/decisions.md`, "step replies are never stored in the clear in the flow event log".
 
+## Flow versions in flight
+
+A release that changes a flow file does not end the executions already in flight. The host reads the log before it loads a flow, and the first replay reuses that read. An empty log is a new execution, which runs the current approved flow. A log with events asks the product for the flow whose `log_store::flow_digest` equals the digest stored with the log, and the host checks the digest of what it gets. A task parked on a batch, woken after the change, adopts its batch and finishes on the old flow.
+
+The product keeps every flow version an execution may still run under. When it cannot supply one (`Err`, or a flow with another digest), the task ends `Outcome::Terminal` with `FlowLoadError::StartedFlowUnavailable`, whose message starts `started_flow_unavailable` and names the digest. This happens before any model call and logs nothing. A batch the execution parked on is then never adopted by the host: it runs to its end at the provider and is paid for. Its handle stays on the log as the last `StepPending` event, so the product can read it with `PendingHandle::parse` and fetch or cancel the batch itself. The stored log format and the app ops are unchanged: `flow.log.replay` already answered the digest. See `docs/decisions.md`, "an execution runs under the flow digest it began with".
+
 ## The task result
 
 A finished task's payload is `{"execution", "outcome", "replies"}`. `replies` holds every answered step in log order as `{step, attempt, verdict, response}`. Each response is whole, read from the log's `StepFinished` events. The persisted `ExecState` still cuts its own copy at `MAX_PERSISTED_STEP_RESPONSE_CHARS` (4000), so a product reads a long reply here and needs no `output:` in its flow. See `docs/decisions.md`, "a finished flow task returns every step reply whole". A product decodes the payload with one call, `melt_flow::host::DonePayload::decode`, into typed `DoneReply` values. A product reads a logged pending handle with `melt_flow::prompt_port::PendingHandle::parse`, which tells a looking handle (`{"looking_for": "<key>"}`) from a `BatchRecord`. Neither type changes the bytes: golden tests in `host.rs` and `prompt_port.rs` hold them.
 
 ## What stays with the product
 
-Flow versions, drafts, and approval of a version. The `FlowSource` returns only an approved flow. Idempotency for a single call. A durable spend ledger. Any shell, container step, or flowd client: a product worker links none.
+Flow versions, drafts, and approval of a version. The `FlowSource` returns the approved flow for a new execution, and a kept version by digest for one in flight. How long a version is kept is the product's choice. Idempotency for a single call. A durable spend ledger. Any shell, container step, or flowd client: a product worker links none.
 
 ## Removed
 
