@@ -14,13 +14,15 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 <!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below says "Do not run `workctl` or `flowd`", yet the `forgectl adopt-merged` step further down starts flowd when its socket refuses. After the owner decision, either adopt-merged needs no flowd, or this file says that adopt-merged starts it. -->
 
-forgectl is the planner only. Do not run `workctl` or `flowd`. Do not use `forgectl run-ci`, `sync-all`, `check-merge-ready`, or `merge-feature`. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+forgectl is the planner only. Do not run `workctl` or `flowd`. The one exception is the read-only `workctl queue`, once it exists. See "Owner decision 12 November 2026" under "Planner only" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4. Do not use `forgectl run-ci`, `sync-all`, `check-merge-ready`, or `merge-feature`. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 
 Run every command from the repository root. Build a feature in a git worktree under `~/tmp/superfield-worktrees/monorepo/<name>`, never in the main checkout.
 
 ```sh
 export PATH=~/.local/bin:~/.bun/bin:$PATH
-forgectl show --ready                # what is ready, in pick order (`forgectl show` is the whole plan, `forgectl next -n 3` the next three safe to run together)
+forgectl next -n 3                   # pick: the next three safe to run together
+# once workctl-dev-queue-from-forgectl-scores lands, pick with `workctl queue --json` instead
+forgectl show --ready                # what is ready (`forgectl show` is the whole plan)
 forgectl show-feature <id>           # criteria, test plan, handoff
 git worktree add ~/tmp/superfield-worktrees/monorepo/<name> -b feature/<id> main
 (cd blueprint && bun install --frozen-lockfile)   # once per fresh worktree, or the fast gate fails on a missing package
