@@ -1,0 +1,11 @@
+[package]
+name = "melt-lease"
+description = "The client half of the melt-cred lease socket: its wire types and a client that issues, reads and revokes one lease. No store, no keys, no vault."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+zeroize = "1.9.0"

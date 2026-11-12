@@ -475,7 +475,7 @@ check melt_check
 check bash scripts/check-melt-inference-deps.sh
 check bash tests/melt-inference-deps-selftest.sh
 # A worker's export path links no database crate and no telemetry store: `cargo tree -p melt-worker` names no
-# melt-auth, melt-data, melt-pg, postgres-protocol, melt-telemetry or melt-queue (WORKER-P-001, TQ-X-006;
+# melt-auth, melt-data, melt-pg, postgres-protocol, melt-telemetry, melt-queue, melt-cred or ccsd-protocol (WORKER-P-001, TQ-X-006;
 # melt/docs/design/telemetry.md, "Workers"). Offline: cargo tree only.
 # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: melt-worker is not linked by Platform; if it is deleted,
 # this check and its selftest leave the fast gate.

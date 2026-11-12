@@ -4822,6 +4822,7 @@ dependencies = [
  "hkdf 0.13.0",
  "libc",
  "melt-core",
+ "melt-lease",
  "p256 0.14.0",
  "sha2 0.11.0",
  "subtle",
@@ -4959,6 +4960,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "melt-lease"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
  "zeroize",
 ]
 
@@ -5129,6 +5138,7 @@ dependencies = [
  "melt-core",
  "melt-cred",
  "melt-data",
+ "melt-lease",
  "melt-pg",
  "melt-queue",
  "melt-quic",
@@ -5136,6 +5146,8 @@ dependencies = [
  "melt-telemetry",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]
