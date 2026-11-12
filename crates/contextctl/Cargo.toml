@@ -39,6 +39,9 @@ clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# The line diff behind `template::diff_projections`. Inert computation, bought ("Buy versus build" step 5,
+# `ctl/docs/decisions.md`). `text` only: no dependency of its own.
+similar = { version = "2", default-features = false, features = ["text"] }
 
 # An independent harness adapter: it drives the coding profile through the
 # library's public contract and knows nothing about workctl.

@@ -100,12 +100,21 @@ impl Plane for RelayPlane {
         Ok(())
     }
     fn residual(&self, n: &Narrowing) -> Result<Vec<String>, String> {
-        // SCOUT(fastenv-egress-slots-survive-and-revoke) EDIT: the revoked flag alone reports clean
-        // while a pair that was mid-connect at revoke goes live afterwards (FENV-N-5). Also report a
-        // residue while `r.live_pairs() > 0`, so the plane is clean only when no pair is live.
+        // Clean only when the relay is revoked and no pair is live: the flag
+        // alone says nothing of a pair still carrying bytes.
         Ok(pick(&self.relays, &n.revoke_scopes)
-            .filter(|r| !r.is_revoked())
-            .map(|r| format!("relay of {} is not revoked", r.incarnation()))
+            .filter_map(|r| {
+                if !r.is_revoked() {
+                    return Some(format!("relay of {} is not revoked", r.incarnation()));
+                }
+                match r.live_pairs() {
+                    0 => None,
+                    live => Some(format!(
+                        "relay of {} is revoked and {live} pair(s) are still live",
+                        r.incarnation()
+                    )),
+                }
+            })
             .collect())
     }
     fn not_claimed(&self, n: &Narrowing) -> Vec<String> {

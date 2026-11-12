@@ -3,6 +3,22 @@
 Entries record a build that a library could have covered, and the step of "Buy versus build"
 (`docs/engineering-strategy.md`, section 3) that decided it. Newest first.
 
+## 12 November 2026: contextctl buys its line diff (`contextctl-knowledge-base-text-diff`)
+
+- **Question.** An approver of a knowledge-base patch needs the text that will change, section by section.
+  `template::diff_projections` and `template::diff_patch` render it. Build the line diff, or buy it?
+- **Decision.** Buy `similar` (2.x, MIT OR Apache-2.0), with `default-features = false` and only its `text`
+  feature, which pulls no dependency of its own. Step 5 of "Buy versus build" decided it: a line diff (Myers) is
+  inert computation. It holds no state, schema, clock or identity (steps 1 and 2), it is not a hard part (step 3),
+  and it changes only with the algorithm (step 4). `similar` is the mature, widely used Rust implementation.
+  Correctness is the whole risk, so it is never hand-written. It is a plain function library, not a framework
+  or a macro layer (step 6).
+- **What stays ours.** The section walk, the fixed-section flag and the approver rendering are contextctl's,
+  in `crates/contextctl/src/template.rs`. The diff runs over `str::lines`, so a last line with or without a
+  newline is the same line, and a section whose bytes differ only there is still reported as replaced.
+- **Boundary.** `crates/contextctl/tests/boundary.rs` adds `similar` to the direct allowlist. The
+  `default-features = false` tree gains `similar` alone, which names no forbidden crate.
+
 ## 10 November 2026: `forge-flow-model` and `forge-flow` move to the shared `crates/` directory (`flow-crates-move-to-shared-crates`)
 
 - **Question.** Design owner decision 1: may a product worker link the flow engine and the driver? Both crates lived in
