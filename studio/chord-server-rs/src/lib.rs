@@ -25,6 +25,7 @@
 //! - [`server`] — the axum HTTP + `/ws` boot.
 //! - [`path_contain`] — the shared containment guard.
 //! - [`pin`] — the check that `chord/` is exactly the pinned `runtimeVersion` 1.
+//! - [`ticket`] — the app-signed join ticket that carries a connection's role.
 //! - [`vamp`] — the publication checks a surface passes before Studio publishes it.
 
 use std::collections::BTreeSet;
@@ -36,6 +37,7 @@ pub mod path_contain;
 pub mod pin;
 pub mod server;
 pub mod session;
+pub mod ticket;
 pub mod vamp;
 
 /// The accept/reject verdict a conformant implementation observes for a spec

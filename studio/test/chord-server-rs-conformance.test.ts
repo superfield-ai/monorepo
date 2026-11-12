@@ -77,12 +77,12 @@ async function waitForHealthz(url: string, timeoutMs = 10000): Promise<void> {
 
 /** Spawn the binary and resolve once it prints its machine-readable boot
  * line (`{"url":...,"port":...}`) — the FIRST stdout line (src/bin/chord-server.rs). */
-function bootChordServerRs(bin: string): Promise<{ child: ChildProcessByStdio<null, Readable, Readable>; url: string }> {
+function bootChordServerRs(bin: string, keyFile: string): Promise<{ child: ChildProcessByStdio<null, Readable, Readable>; url: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, [], {
-      // SCOUT(web-reference-server-bound-chord-role) EDIT: pass CHORD_JOIN_TICKET_KEY here if src/bin/chord-server.rs
-      // refuses to boot without it (the verdict vectors use /chord/validate, so no join ticket is needed).
-      env: { PORT: '0', SF_HOST: '127.0.0.1', PATH: process.env.PATH ?? '' },
+      // The server binds only a ticket's role (chord/frames.md §4.1.1). The ws-endpoint client mints its
+      // driving join's ticket from the same key file.
+      env: { PORT: '0', SF_HOST: '127.0.0.1', PATH: process.env.PATH ?? '', CHORD_JOIN_TICKET_KEY_FILE: keyFile },
       stdio: ['ignore', 'pipe', 'pipe'],
     }) as ChildProcessByStdio<null, Readable, Readable>;
 
@@ -124,9 +124,15 @@ describe('chord-server-rs conformance — the built-in WS client over a REAL com
   let httpUrl: string;
   let wsUrl: string;
 
+  let keyDir: string;
+
   beforeAll(async () => {
     const bin = resolveBinary();
-    const booted = await bootChordServerRs(bin);
+    keyDir = mkdtempSync(join(tmpdir(), 'chord-ticket-key-'));
+    const keyFile = join(keyDir, 'key');
+    writeFileSync(keyFile, 'chord-server-rs-conformance-ticket-key-0123456789', { mode: 0o600 });
+    process.env.CHORD_JOIN_TICKET_KEY_FILE = keyFile;
+    const booted = await bootChordServerRs(bin, keyFile);
     child = booted.child;
     httpUrl = booted.url;
     wsUrl = `${httpUrl.replace(/^http/, 'ws')}/ws`;
@@ -135,6 +141,8 @@ describe('chord-server-rs conformance — the built-in WS client over a REAL com
 
   afterAll(() => {
     child?.kill();
+    delete process.env.CHORD_JOIN_TICKET_KEY_FILE;
+    if (keyDir) rmSync(keyDir, { recursive: true, force: true });
   });
 
   it('probes /healthz for HTTP 200', async () => {

@@ -14,7 +14,7 @@
     "conformance/vectors/verdict/unknown-component.json": "9116112e2297ee090064744c816aa6bdba9e568271de11caf7b096d0eb1886ee",
     "conformance/vectors/verdict/wrong-version.expected.json": "9fa6d9b825210e228e11cc83d04d6d13f9bd2f3ba641ca2911c6192e35c43ca8",
     "conformance/vectors/verdict/wrong-version.json": "ec680c201f147b866b4c610effb6e6ca5008d3cbd6edb1f48ff6d0d4cffb3318",
-    "frames.md": "445130cb9066051e046da36058af41d230391db4e912d868dc95baecaf370fcc",
+    "frames.md": "ebde6d1afd627d43807a28f461b7b1f0f0c1ed7eb10323ff2d89ab8bee6939c9",
     "schema.json": "ded4d2102bd82bdfe8b590a4104e24a86e74e1c86afa31275110a0fcc4449803"
   }
 }
