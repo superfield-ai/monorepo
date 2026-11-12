@@ -166,8 +166,6 @@ impl HoldLauncher for CapturingHold {
             status: status_r,
             wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
             output: Some(out_r),
-            // SCOUT(fastenv-every-release-confirms-cleanup) TEST: delete this initialiser if
-            // Held.relay_agent is removed. It is the rig most wire_agent_job tests use.
             relay_agent: None,
         })
     }

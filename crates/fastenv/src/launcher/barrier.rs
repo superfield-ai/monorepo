@@ -423,17 +423,14 @@ pub struct Held {
     /// (`fastenv-runtime-log-pipeline`, `fastenv-wire-event-log-streams`).
     /// `None` is a launcher that leaves the job the descriptors it inherited.
     pub output: Option<File>,
-    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the launcher-side pid the daemon feeds to
-    // kill_relay_agent (wire_server.rs destructures it in two places). On the pidfd route retype it
-    // to a pin. On the delete route remove it, and every `Held { .. relay_agent .. }` constructor
-    // changes: the fixture below, launcher/ns_hold.rs, tests/grant_host.rs, tests/support/agent_rig.rs,
-    // tests/wire_streams.rs and tests/network_relay.rs (which reports a real agent pid).
-    /// The pid of the relay agent, when the launcher started one outside the
-    /// job's own PID namespace. The daemon kills it when the incarnation ends.
+    /// A pidfd for the relay agent, when the launcher started one outside the
+    /// job's own PID namespace. The launcher opens it while the agent is its
+    /// unreaped child, so it names that process and no reuse of its number.
+    /// The daemon kills it through this pidfd when the incarnation ends.
     /// `None` is every launcher that starts no agent, and also the fastenv-ns
     /// path, where the agent is a child of the job's PID 1 and the kernel
     /// reaps it with the namespace (`ns::start_relay_agent`).
-    pub relay_agent: Option<u32>,
+    pub relay_agent: Option<OwnedFd>,
 }
 
 /// Read one line from `f` within `timeout`. `Ok(None)` is EOF.
@@ -960,8 +957,6 @@ pub mod conformance {
                 // This fixture leaves the job the descriptors it inherited, so
                 // there is no capture pipe to hand over.
                 output: None,
-                // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: delete this initialiser if
-                // Held.relay_agent is removed with kill_relay_agent.
                 relay_agent: None,
             })
         }

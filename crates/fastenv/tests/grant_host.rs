@@ -1433,8 +1433,6 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
             // The installed launcher leaves the job the descriptors it
             // inherited, so there is no capture pipe to hand over.
             output: None,
-            // SCOUT(fastenv-every-release-confirms-cleanup) TEST: delete this initialiser if
-            // Held.relay_agent is removed.
             // On the fastenv-ns path the relay agent is a child of the job's
             // own PID 1, so the kernel reaps it with the namespace.
             relay_agent: None,

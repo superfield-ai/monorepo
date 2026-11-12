@@ -424,9 +424,6 @@ impl NsHold {
             wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
             // fastenv-ns leaves the job the descriptors it inherited, so there is no capture pipe.
             output: None,
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: delete this initialiser if
-            // Held.relay_agent is removed with kill_relay_agent. It still compiles on the pidfd route
-            // if the field becomes an Option of a pin.
             // The relay agent is a child of the job's own PID 1, which the kernel reaps with the
             // namespace (`ns::start_relay_agent`).
             relay_agent: None,
