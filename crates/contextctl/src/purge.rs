@@ -19,12 +19,20 @@
 //! do is rewrite earlier commits: the hash-chained journal still holds the
 //! publication records of the data it described, which retention and export
 //! (`ctx-retention-export`) must minimise under policy.
+//!
+//! Planning ([`plan`]) and the barrier itself ([`withdraw`]) run on any
+//! [`ContextStore`] (`contextctl-maintained-enable-on-store-port`), so a product
+//! on its own store withdraws dependent projections at once. The cleanup ledger,
+//! physical erasure and guarded streaming stay on [`NamespaceStore`]:
+//! [`commit_barrier`] is [`withdraw`] with the ledger around it.
 
 use crate::freshness::{AccessCheck, DependencyCertificate};
 use crate::sha256_hex;
 use crate::store::{
-    CommitRequest, EraseReport, IdempotencyKey, NamespaceStore, ObjectPath, StoreError,
+    CommitRequest, ContextStore, EraseReport, IdempotencyKey, NamespaceStore, ObjectPath,
+    StoreError,
 };
+use crate::template::LifecycleError;
 use crate::template::ProjectionState;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -127,11 +135,16 @@ fn touches_head(cert: &DependencyCertificate, key: &str) -> bool {
 }
 
 /// Work out what purging `subject` withdraws: the source's revisions and every
-/// projection that depends on it, directly or through another projection.
-pub fn plan(store: &NamespaceStore, subject: &PurgeSubject) -> Result<PurgePlan, PurgeError> {
+/// projection that depends on it, directly or through another projection. A
+/// store that cannot read a projection head fails the plan: a dependent that
+/// could not be read is never left out of it.
+pub fn plan<S: ContextStore + ?Sized>(
+    store: &S,
+    subject: &PurgeSubject,
+) -> Result<PurgePlan, PurgeError> {
     crate::schema::validate_identifier("source", &subject.source_id)
         .map_err(|_| PurgeError::NotFound)?;
-    let snapshot = store.snapshot();
+    let snapshot = store.snapshot()?;
     let prefix = format!("sources/{}/revisions/", subject.source_id);
     let objects: Vec<String> = snapshot
         .retained_paths()
@@ -155,11 +168,12 @@ pub fn plan(store: &NamespaceStore, subject: &PurgeSubject) -> Result<PurgePlan,
         .filter(|k| k.starts_with("projections/"))
     {
         let id = key.trim_start_matches("projections/").to_string();
-        if let Some(state) = crate::maintained::load_any_projection(store, &id)
-            .ok()
-            .flatten()
-        {
-            states.push((id, state));
+        match crate::maintained::load_any_projection(store, &id) {
+            Ok(Some(state)) => states.push((id, state)),
+            Ok(None) => {}
+            Err(LifecycleError::Store(e)) => return Err(PurgeError::Store(e)),
+            // A record that is not a projection carries no certificate.
+            Err(_) => {}
         }
     }
     let mut affected: BTreeSet<String> = BTreeSet::new();
@@ -204,7 +218,7 @@ pub fn plan(store: &NamespaceStore, subject: &PurgeSubject) -> Result<PurgePlan,
         })
         .collect();
     Ok(PurgePlan {
-        source_ref: store.salted_ref("s", &format!("source:{}", subject.source_id)),
+        source_ref: snapshot.salted_ref("s", &format!("source:{}", subject.source_id)),
         objects,
         digests: digests.into_iter().collect(),
         artifacts: subject.artifact_digests.clone(),
@@ -391,56 +405,46 @@ fn ensure_epoch(store: &NamespaceStore) -> u64 {
     }
 }
 
-/// Commit the visibility barrier for `plan` in one store commit. Idempotent on
-/// `barrier_id`: a retry after a crash returns the same commit.
-pub fn commit_barrier(
-    store: &NamespaceStore,
-    ledger: &Ledger,
+/// Commit the visibility barrier for `plan` in one commit on any
+/// [`ContextStore`], through [`ContextStore::commit_withdrawal`]. The markers
+/// withdraw the source's revisions, every dependent projection's revisions and
+/// every content digest they held. Idempotent on `barrier_id` under `epoch`, an
+/// idempotency epoch the store accepts: a retry after a crash returns the same
+/// commit.
+pub fn withdraw<S: ContextStore + ?Sized>(
+    store: &S,
     plan: &PurgePlan,
     barrier_id: &str,
     principal: &str,
+    epoch: u64,
 ) -> Result<BarrierReceipt, PurgeError> {
+    let snapshot = store.snapshot()?;
     let projection_paths: Vec<&String> =
         plan.projections.iter().flat_map(|p| &p.revisions).collect();
-    ledger.append(&LedgerEntry::Planned {
-        barrier: barrier_id.to_string(),
-        objects: plan.objects.len() + projection_paths.len(),
-        artifacts: plan.artifacts.len(),
-        projections: plan.projections.len(),
-        source_ref: plan.source_ref.clone(),
-    })?;
     let mut markers: BTreeSet<String> = BTreeSet::new();
     for p in plan.objects.iter().chain(projection_paths.iter().copied()) {
-        markers.insert(store.path_marker(p));
+        markers.insert(snapshot.path_marker(p));
     }
     for d in plan.digests.iter().chain(&plan.artifacts) {
-        markers.insert(store.digest_marker(d));
+        markers.insert(snapshot.digest_marker(d));
     }
-    let tx = store.begin()?;
-    let ack = store.commit(
-        tx,
-        CommitRequest {
-            principal: principal.to_string(),
-            idempotency: Some(IdempotencyKey {
-                epoch: ensure_epoch(store),
-                key: format!("purge/{barrier_id}"),
-            }),
-            request_digest: sha256_hex(barrier_id.as_bytes()),
-            purge_markers: markers.into_iter().collect(),
-            // Counts only: the event names nothing that was purged.
-            events: vec![serde_json::json!({
-                "kind": "purge-barrier",
-                "barrier": barrier_id,
-                "objects": plan.objects.len() + projection_paths.len(),
-                "projections": plan.projections.len(),
-            })],
-            result: serde_json::json!({ "barrier": barrier_id }),
-            ..CommitRequest::default()
-        },
-    )?;
-    ledger.append(&LedgerEntry::Barrier {
-        barrier: barrier_id.to_string(),
-        commit_seq: ack.commit_seq,
+    let ack = store.commit_withdrawal(CommitRequest {
+        principal: principal.to_string(),
+        idempotency: Some(IdempotencyKey {
+            epoch,
+            key: format!("purge/{barrier_id}"),
+        }),
+        request_digest: sha256_hex(barrier_id.as_bytes()),
+        purge_markers: markers.into_iter().collect(),
+        // Counts only: the event names nothing that was purged.
+        events: vec![serde_json::json!({
+            "kind": "purge-barrier",
+            "barrier": barrier_id,
+            "objects": plan.objects.len() + projection_paths.len(),
+            "projections": plan.projections.len(),
+        })],
+        result: serde_json::json!({ "barrier": barrier_id }),
+        ..CommitRequest::default()
     })?;
     Ok(BarrierReceipt {
         barrier_id: barrier_id.to_string(),
@@ -449,6 +453,32 @@ pub fn commit_barrier(
         withdrawn_projections: plan.projections.len(),
         replayed: ack.replayed,
     })
+}
+
+/// Commit the visibility barrier for `plan` on the file store, recording it in
+/// the cleanup ledger: [`withdraw`] under the store's current epoch, between a
+/// `Planned` and a `Barrier` ledger entry. Idempotent on `barrier_id`.
+pub fn commit_barrier(
+    store: &NamespaceStore,
+    ledger: &Ledger,
+    plan: &PurgePlan,
+    barrier_id: &str,
+    principal: &str,
+) -> Result<BarrierReceipt, PurgeError> {
+    let revisions: usize = plan.projections.iter().map(|p| p.revisions.len()).sum();
+    ledger.append(&LedgerEntry::Planned {
+        barrier: barrier_id.to_string(),
+        objects: plan.objects.len() + revisions,
+        artifacts: plan.artifacts.len(),
+        projections: plan.projections.len(),
+        source_ref: plan.source_ref.clone(),
+    })?;
+    let receipt = withdraw(store, plan, barrier_id, principal, ensure_epoch(store))?;
+    ledger.append(&LedgerEntry::Barrier {
+        barrier: barrier_id.to_string(),
+        commit_seq: receipt.commit_seq,
+    })?;
+    Ok(receipt)
 }
 
 /// Physically remove everything the committed barriers withdraw, recording

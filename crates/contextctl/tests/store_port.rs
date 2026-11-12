@@ -5,15 +5,17 @@
 //! (`contextctl::store::contract`, feature `store-contract`) runs against it and
 //! against the file store, and a broken store proves the function can fail.
 
-use contextctl::freshness::{pin, FreshnessError};
+use contextctl::freshness::{pin, validate, Freshness, FreshnessError};
 use contextctl::maintained::{
-    refresh_at, Delta, MaintainedState, Outcome, Prerequisites, Selector,
+    load_maintained, refresh_at, retain_maintained, Delta, MaintainedState, Missing, Outcome,
+    Prerequisites, Selector,
 };
+use contextctl::purge::{self, PurgeSubject};
 use contextctl::schema::{Identifier, NamespaceId, ProjectionLifecycle, SectionKind};
 use contextctl::store::contract::conformance;
 use contextctl::store::{
-    CommitAck, CommitRequest, ContextStore, IdempotencyKey, NamespaceStore, ObjectPath, StoreError,
-    StoreResult, StoreSnapshot,
+    purge_marker, CommitAck, CommitRequest, ContextStore, IdempotencyKey, NamespaceStore,
+    ObjectPath, StoreError, StoreResult, StoreSnapshot,
 };
 use contextctl::template::*;
 use serde_json::json;
@@ -29,6 +31,39 @@ struct Inner {
     /// relative path to (digest, bytes)
     objects: BTreeMap<String, (String, Vec<u8>)>,
     saved: BTreeMap<IdempotencyKey, (String, CommitAck)>,
+    /// Purge markers a withdrawal committed, salted with [`SALT`].
+    markers: BTreeSet<String>,
+}
+
+/// The salt this store hashes purge markers with.
+const SALT: &[u8] = b"memory-store-salt";
+
+impl Inner {
+    /// Whether a committed barrier withdrew the object at `relative`.
+    fn withdrawn(&self, relative: &str) -> bool {
+        self.markers.contains(&purge_marker(SALT, "p", relative))
+    }
+
+    /// The visible head of `key`: none once its revision is withdrawn.
+    fn visible_head(&self, key: &str) -> Option<String> {
+        let rev = self.heads.get(key)?;
+        let (kind, id) = key.split_once('/')?;
+        (!self.withdrawn(&format!("{kind}/{id}/revisions/{rev}.jsonl"))).then(|| rev.clone())
+    }
+
+    /// A saved result for `request`'s key: its replay, or a conflict.
+    fn replay(&self, request: &CommitRequest) -> Option<StoreResult<CommitAck>> {
+        let key = request.idempotency.as_ref()?;
+        let (digest, ack) = self.saved.get(key)?;
+        Some(if *digest == request.request_digest {
+            Ok(CommitAck {
+                replayed: true,
+                ..ack.clone()
+            })
+        } else {
+            Err(StoreError::IdempotencyConflict { key: key.clone() })
+        })
+    }
 }
 
 #[derive(Default)]
@@ -47,16 +82,38 @@ impl ContextStore for MemoryStore {
                 .iter()
                 .map(|(p, (d, _))| (p.clone(), d.clone()))
                 .collect(),
-        ))
+        )
+        .with_purge_markers(SALT.to_vec(), s.markers.clone()))
     }
 
     fn head(&self, key: &str) -> StoreResult<Option<String>> {
-        Ok(self.inner.lock().unwrap().heads.get(key).cloned())
+        Ok(self.inner.lock().unwrap().visible_head(key))
     }
 
     fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
         let s = self.inner.lock().unwrap();
+        if s.withdrawn(&path.relative()) {
+            return Ok(None);
+        }
         Ok(s.objects.get(&path.relative()).map(|(_, b)| b.clone()))
+    }
+
+    fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck> {
+        let mut s = self.inner.lock().unwrap();
+        if let Some(replay) = s.replay(&request) {
+            return replay;
+        }
+        s.seq += 1;
+        s.markers.extend(request.purge_markers.iter().cloned());
+        let ack = CommitAck {
+            commit_seq: s.seq,
+            result: request.result.clone(),
+            replayed: false,
+        };
+        if let Some(k) = request.idempotency {
+            s.saved.insert(k, (request.request_digest, ack.clone()));
+        }
+        Ok(ack)
     }
 
     fn commit_object(
@@ -66,17 +123,8 @@ impl ContextStore for MemoryStore {
         request: CommitRequest,
     ) -> StoreResult<CommitAck> {
         let mut s = self.inner.lock().unwrap();
-        if let Some(key) = &request.idempotency {
-            if let Some((digest, ack)) = s.saved.get(key) {
-                return if *digest == request.request_digest {
-                    Ok(CommitAck {
-                        replayed: true,
-                        ..ack.clone()
-                    })
-                } else {
-                    Err(StoreError::IdempotencyConflict { key: key.clone() })
-                };
-            }
+        if let Some(replay) = s.replay(&request) {
+            return replay;
         }
         let key = path.head_key();
         let actual = s.heads.get(&key).cloned();
@@ -136,6 +184,37 @@ impl ContextStore for IgnoresExpectedHeads {
         request.expected_heads.clear();
         self.0.commit_object(path, bytes, request)
     }
+    fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck> {
+        self.0.commit_withdrawal(request)
+    }
+}
+
+/// A store that acknowledges a withdrawal and advances its position but
+/// installs no marker: everything the barrier withdrew stays readable.
+struct IgnoresWithdrawal(MemoryStore);
+
+impl ContextStore for IgnoresWithdrawal {
+    fn snapshot(&self) -> StoreResult<StoreSnapshot> {
+        self.0.snapshot()
+    }
+    fn head(&self, key: &str) -> StoreResult<Option<String>> {
+        self.0.head(key)
+    }
+    fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
+        self.0.read_object(path)
+    }
+    fn commit_object(
+        &self,
+        path: ObjectPath,
+        bytes: &[u8],
+        request: CommitRequest,
+    ) -> StoreResult<CommitAck> {
+        self.0.commit_object(path, bytes, request)
+    }
+    fn commit_withdrawal(&self, mut request: CommitRequest) -> StoreResult<CommitAck> {
+        request.purge_markers.clear();
+        self.0.commit_withdrawal(request)
+    }
 }
 
 /// A store whose backend cannot be read: every read and every commit fails,
@@ -162,6 +241,9 @@ impl ContextStore for Unreadable {
         _bytes: &[u8],
         _request: CommitRequest,
     ) -> StoreResult<CommitAck> {
+        Err(backend_down())
+    }
+    fn commit_withdrawal(&self, _request: CommitRequest) -> StoreResult<CommitAck> {
         Err(backend_down())
     }
 }
@@ -191,6 +273,13 @@ fn the_file_store_passes_the_conformance_function() {
 #[test]
 fn the_in_memory_store_passes_the_conformance_function() {
     conformance(&MemoryStore::default(), 1).unwrap();
+}
+
+#[test]
+fn a_store_that_ignores_withdrawal_fails_the_conformance_function() {
+    let broken = IgnoresWithdrawal(MemoryStore::default());
+    let err = conformance(&broken, 1).unwrap_err();
+    assert!(err.contains("withdrawn"), "{err}");
 }
 
 #[test]
@@ -479,4 +568,113 @@ fn a_failed_store_read_is_an_error_never_an_absent_projection() {
 fn the_conformance_function_reports_a_failed_read() {
     let err = conformance(&Unreadable, 1).unwrap_err();
     assert!(err.contains("backend unreachable"), "{err}");
+}
+
+// --- withdrawal and enabling on the in-memory store -------------------------
+
+/// A source purged on the in-memory store withdraws the maintained head built
+/// over it before the next read: the head, its object and its load are all
+/// absent from the barrier commit on, and dependency checking over a snapshot
+/// pinned from the same store reports the certificate stale.
+#[test]
+fn a_purge_withdraws_the_dependent_maintained_head_on_the_in_memory_store() {
+    let store = MemoryStore::default();
+    publish(&store, "src-1");
+    let digest = store
+        .snapshot()
+        .unwrap()
+        .retained_digest("sources/src-1/revisions/r1.jsonl")
+        .unwrap()
+        .to_string();
+    let head = maintained_head(digest);
+
+    // Refresh over the store certifies the head's selector dependency.
+    publish(&store, "src-2");
+    let snapshot = pin(&store, None).unwrap();
+    let Outcome::Advanced { state: next, .. } = refresh_at(
+        &enabled(),
+        &template(),
+        &head,
+        Ok(&snapshot),
+        &selectors(),
+        &ctx(),
+        &|d, s| summary_patch(&s.projection, d),
+    )
+    .unwrap() else {
+        panic!("the refresh advances")
+    };
+    let cert = next
+        .projection
+        .certificate
+        .clone()
+        .expect("an examined refresh certifies the head");
+    let retained = retain_maintained(&store, &next, None, "alice").unwrap();
+    assert_eq!(
+        load_maintained(&store, "dossier").unwrap().map(|h| h.state),
+        Some(next.clone())
+    );
+    assert!(validate(&pin(&store, None).unwrap(), &cert, 0).is_current());
+
+    // Purge src-1: the plan names the head, and the barrier withdraws it.
+    let plan = purge::plan(
+        &store,
+        &PurgeSubject {
+            source_id: "src-1".into(),
+            artifact_digests: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan.projections
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["dossier"]
+    );
+    let receipt = purge::withdraw(&store, &plan, "b-1", "purger", 1).unwrap();
+    assert_eq!(receipt.withdrawn_projections, 1);
+
+    // The very next read of every kind sees it gone.
+    assert_eq!(load_maintained(&store, "dossier").unwrap(), None);
+    assert_eq!(store.head("projections/dossier").unwrap(), None);
+    let path = ObjectPath::revision("projections", "dossier", &retained.revision).unwrap();
+    assert_eq!(store.read_object(&path).unwrap(), None);
+    assert_eq!(store.head("sources/src-1").unwrap(), None);
+    assert_eq!(store.head("sources/src-2").unwrap().as_deref(), Some("r1"));
+    let after = pin(&store, None).unwrap();
+    assert!(after.store().is_purged(&path.relative()));
+    assert_eq!(after.head("projections/dossier"), None);
+    assert!(
+        matches!(validate(&after, &cert, 0), Freshness::Stale(_)),
+        "dependency checking over the port sees the purge"
+    );
+}
+
+/// A store that passes the extended contract sets both store prerequisites
+/// truthfully, and only then does `enable` hand out the token.
+#[test]
+fn a_store_that_passes_the_contract_obtains_enabled() {
+    let passes = |store: &dyn ContextStore| conformance(store, 1).is_ok();
+    let honest = passes(&MemoryStore::default());
+    assert!(honest);
+    assert!(Prerequisites {
+        dependency_checking: honest,
+        immediate_withdrawal: honest,
+        real_consumer: true,
+    }
+    .enable()
+    .is_ok());
+
+    let broken = passes(&IgnoresWithdrawal(MemoryStore::default()));
+    assert!(!broken);
+    assert_eq!(
+        Prerequisites {
+            dependency_checking: true,
+            immediate_withdrawal: broken,
+            real_consumer: true,
+        }
+        .enable()
+        .unwrap_err(),
+        vec![Missing::ImmediateWithdrawal]
+    );
 }
