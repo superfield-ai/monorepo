@@ -140,8 +140,9 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
-    // SCOUT(melt-http-one-path-normalization) EDIT: return the one canonical path the server fixed before any
-    // middleware ran, the same string the router matches. Today it is the raw `uri.path()` (MELT-N-1).
+    /// The request path. The server refuses every path that is not canonical ([`is_canonical_path`]) before any
+    /// middleware runs, so every middleware and the router read this same string (`docs/design/http.md`, "One path
+    /// reading").
     pub fn path(&self) -> &str {
         self.head.uri.path()
     }
@@ -205,6 +206,27 @@ pub fn refusal(status: StatusCode, reason: &str) -> Response {
         header::HeaderValue::from_static("application/json"),
     );
     res
+}
+
+/// Whether `path` is in melt-http's one canonical form: `/`, or `/` followed by segments joined by single `/`, with
+/// no empty segment (so no trailing slash and no `//`) and no dot segment (`.`, `..`, or either percent-encoded).
+/// The server answers 404 to any other path before the health endpoints, any middleware, or the router read it, and
+/// the router matches only a canonical path. So no middleware decides on one spelling of a path while the router
+/// serves another (`docs/design/http.md`, "One path reading").
+pub fn is_canonical_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    rest.split('/')
+        .all(|seg| !seg.is_empty() && !is_dot_segment(seg))
+}
+
+fn is_dot_segment(seg: &str) -> bool {
+    let decoded = seg.to_ascii_lowercase().replace("%2e", ".");
+    decoded == "." || decoded == ".."
 }
 
 pub fn text(status: StatusCode, msg: &str) -> Response {

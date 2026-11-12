@@ -538,6 +538,7 @@ async fn run_api() -> BoxResult<()> {
         verifier: verifier.clone(),
         push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
+        bootstrap: token.clone(),
     });
     // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: add the per-peer open-route rate limit layer here (or
     // inside `edge::auth_layer`'s open arm) so every open route that writes a row answers 429 past the limit.

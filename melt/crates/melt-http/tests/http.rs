@@ -155,6 +155,61 @@ fn app() -> Router {
         })
 }
 
+/// Feature `melt-http-one-path-normalization` (MELT-N-1): a middleware and the router read one path. A path that
+/// is not canonical gets 404 before any middleware runs, so no middleware decides on one spelling while the router
+/// serves another. A canonical path reaches the middleware and the handler as the same string.
+#[tokio::test]
+async fn middleware_and_router_see_the_same_path_for_odd_paths() {
+    let seen_by_layer = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_by_route = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (layer_log, route_log) = (seen_by_layer.clone(), seen_by_route.clone());
+    let layer: melt_http::Middleware =
+        Arc::new(move |req: melt_http::Request, next: melt_http::Next| {
+            layer_log.lock().unwrap().push(req.path().to_string());
+            next.run(req)
+        });
+    let router = Router::new().get("/v1/tokens", move |req| {
+        route_log.lock().unwrap().push(req.path().to_string());
+        async { text(StatusCode::OK, "minted") }
+    });
+    let srv = start(Server::new(router).layer(layer)).await;
+    for odd in [
+        "/v1/tokens/",
+        "//v1/tokens",
+        "/v1//tokens",
+        "/v1/./tokens",
+        "/v1/x/../tokens",
+        "/v1/%2E/tokens",
+        "/v1/tokens/..",
+    ] {
+        let r = get(srv.addr, odd, "").await;
+        assert_eq!(r.status, 404, "{odd}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.header("content-type"), Some("application/json"), "{odd}");
+    }
+    assert!(
+        seen_by_layer.lock().unwrap().is_empty(),
+        "no middleware read an odd path"
+    );
+    assert!(
+        seen_by_route.lock().unwrap().is_empty(),
+        "no handler ran for an odd path"
+    );
+    let r = get(srv.addr, "/v1/tokens", "").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        *seen_by_layer.lock().unwrap(),
+        vec!["/v1/tokens".to_string()]
+    );
+    assert_eq!(
+        *seen_by_route.lock().unwrap(),
+        vec!["/v1/tokens".to_string()]
+    );
+    // The health endpoints answer only their canonical spelling too.
+    assert_eq!(get(srv.addr, "/healthz", "").await.status, 200);
+    assert_eq!(get(srv.addr, "/healthz/", "").await.status, 404);
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn routes_params_404_and_405() {
     let srv = start(Server::new(app())).await;

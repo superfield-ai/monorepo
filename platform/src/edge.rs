@@ -93,6 +93,9 @@ pub struct Api {
     pub push_limit: Arc<crate::quota::PushLimiter>,
     /// Records every request the edge refuses. `None` without a database, which records nothing.
     pub audit: Option<Arc<AuditLog>>,
+    /// The bootstrap token `auth_layer` admits to `POST /v1/tokens`. `mint_token` checks it again, so a request
+    /// that reaches the handler past the layer still mints nothing without it.
+    pub bootstrap: String,
 }
 
 /// Write the denied audit row for a request the edge refused. It does nothing without an audit log. The write
@@ -146,9 +149,9 @@ pub fn auth_layer(
     // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: build the one melt-http bearer check from the
     // Authenticator (`bearer_auth(authenticator, ..)`); the bare-Verifier path is deleted or test-only.
     let tokens = bearer_auth(verifier.clone(), None);
-    // SCOUT(melt-http-one-path-normalization) EDIT: match on the canonical path melt-http produces before any
-    // middleware runs, the same form the router matches; `POST /v1/tokens/` and `POST //v1/tokens` must not fall to
-    // the ordinary-token arm below and still reach `mint_token`.
+    // melt-http answers 404 to a path that is not canonical before this layer runs, and its router matches only the
+    // canonical path. So `req.path()` here is the string the router matches: `POST /v1/tokens/` or `POST //v1/tokens`
+    // never reaches `mint_token` through the ordinary-token arm below (melt/docs/design/http.md, "One path reading").
     Arc::new(move |req: Request, next: Next| match req.path() {
         // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: an open route that writes a row (pairings, every
         // `*/challenges`, claims, sessions, recoveries, enrollments, restores, browser sessions) passes a per-peer
@@ -1650,11 +1653,15 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
-// SCOUT(melt-http-one-path-normalization) EDIT: defence in depth: refuse here (401) unless the request carries the
-// bootstrap token (`authorized(&req, bootstrap)`), even when reached; needs the bootstrap token on `Api` or a ctx flag.
 /// `POST /v1/tokens` with `{"sub": "agent-1", "scopes": ["git:read"], "ttl_secs": 3600}`. Only the bootstrap token
-/// reaches this. It mints an agent token, capped by `melt-auth` at 24 hours.
+/// reaches this. It mints an agent token, capped by `melt-auth` at 24 hours. It checks the bootstrap token itself
+/// too, as defence in depth: a caller that reached it some other way gets 401 and nothing is minted.
 async fn mint_token(api: Arc<Api>, req: Request) -> Response {
+    if !authorized(&req, &api.bootstrap) {
+        let status = StatusCode::UNAUTHORIZED;
+        record_refusal(api.audit.as_ref(), &req, status, "bootstrap_token_required").await;
+        return text(status, "unauthorized");
+    }
     let doc = match read_json::<TokenBody>(req, 4096).await {
         Ok(doc) => doc,
         Err(None) => return text(StatusCode::BAD_REQUEST, "the body must be JSON"),

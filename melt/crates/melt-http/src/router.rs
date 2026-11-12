@@ -64,15 +64,16 @@ fn parse(pattern: &str) -> Vec<Seg> {
         .collect()
 }
 
-// SCOUT(melt-http-one-path-normalization) EDIT: this trims '/' and drops empty segments, so `/v1/tokens/` and
-// `//v1/tokens` match `/v1/tokens` while every middleware reads the raw path (MELT-N-1). Match only a canonical
-// path: no trailing slash, no empty segment, no `.` or `..` segment, by the one documented rule the server applies.
+/// Match `path` against a route's segments. Only a canonical path matches (`crate::is_canonical_path`): the router
+/// reads the same string every middleware read, and never trims or drops a segment to find a route.
 fn matches(segs: &[Seg], path: &str) -> Option<Vec<(String, String)>> {
-    let parts: Vec<&str> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    if !crate::is_canonical_path(path) {
+        return None;
+    }
+    let parts: Vec<&str> = match path {
+        "/" => Vec::new(),
+        _ => path[1..].split('/').collect(),
+    };
     let mut params = Vec::new();
     for (i, seg) in segs.iter().enumerate() {
         match seg {
@@ -187,9 +188,7 @@ impl Router {
             let router = router.clone();
             let mut path_known = false;
             for route in &router.routes {
-                // SCOUT(melt-http-one-path-normalization) EDIT: match the same canonical path the server fixed before
-                // any middleware ran (`Request::path`), not a second reading of `uri.path()`.
-                if let Some(params) = matches(&route.segs, req.head.uri.path()) {
+                if let Some(params) = matches(&route.segs, req.path()) {
                     if route.method == req.head.method {
                         // SCOUT(melt-http-bearer-auth-checks-revocation) EDIT: this gate reads `ctx.roles` from an
                         // unsigned cookie. Remove it with `require`, or read the permission from `ctx.claims` scopes.
@@ -300,7 +299,35 @@ mod tests {
         assert!(Router::new().routes().is_empty());
     }
 
-    // SCOUT(melt-http-one-path-normalization) TEST: add `middleware_and_router_see_the_same_path_for_odd_paths`: a
-    // table of `/v1/tokens/`, `//v1/tokens`, `/v1/./tokens`, `/v1/x/../tokens` shows the path a middleware reads and
-    // the path the router matches are one string, and each odd form is refused (404) or redirected by the one rule.
+    /// The router matches only the canonical path the server lets through, so it never serves a route under a
+    /// spelling a middleware read differently (MELT-N-1). Defeat: trim '/' and drop empty segments in `matches`
+    /// again, and the odd spellings here match `/v1/tokens`.
+    #[test]
+    fn the_router_matches_only_the_canonical_path_a_middleware_reads() {
+        let segs = parse("/v1/tokens");
+        assert_eq!(matches(&segs, "/v1/tokens"), Some(Vec::new()));
+        for odd in [
+            "/v1/tokens/",
+            "//v1/tokens",
+            "/v1//tokens",
+            "/v1/./tokens",
+            "/v1/x/../tokens",
+            "/v1/%2e/tokens",
+            "/v1/tokens/.",
+            "v1/tokens",
+        ] {
+            assert!(!crate::is_canonical_path(odd), "{odd} is not canonical");
+            assert_eq!(matches(&segs, odd), None, "{odd} must not match /v1/tokens");
+        }
+        let rest = parse("/files/*rest");
+        assert_eq!(
+            matches(&rest, "/files/a/b"),
+            Some(vec![("rest".to_string(), "a/b".to_string())])
+        );
+        assert_eq!(matches(&rest, "/files/a//b"), None);
+        assert_eq!(matches(&rest, "/files/"), None);
+        assert_eq!(matches(&parse("/"), "/"), Some(Vec::new()));
+        assert!(crate::is_canonical_path("/"));
+        assert!(crate::is_canonical_path("/a.b/..c/.well-known"));
+    }
 }
