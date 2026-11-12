@@ -3,6 +3,15 @@
 //! Recording keeps only what a test needs. Headers pass an allowlist, so an `Authorization` or `Set-Cookie` header
 //! never reaches disk. The body passes the telemetry scrubber (emails, card and SSN patterns, bearer tokens, and
 //! sensitive keys). The URL loses its credentials, query, and fragment. The shape is taken from the scrubbed body.
+//!
+//! One exemption applies to fixture bodies only, never to telemetry: a model reply's usage counts. `token` is a
+//! sensitive word to the scrubber, so `usage.input_tokens` would lose its count, and a recorded model exchange could
+//! not test cost or usage. [`scrub_fixture`] keeps a value under a key that ends in `_tokens`, directly inside an
+//! object under the key `usage` (top level, or anywhere deeper such as a batch result's `result.message.usage`), when
+//! the value is a non-negative JSON integer and the rest of the key holds no other sensitive word. A string, float,
+//! negative number, object, or array under such a key is still redacted. The kept integer still passes through the
+//! scrubber's number rule, so a count that looks like a payment card is redacted. The anomaly scrubber's own key rule
+//! is unchanged; `record` and `check_dir` both use [`scrub_fixture`].
 
 use crate::shape::{drift, shape_of, Drift, Shape};
 use anomaly::scrub::{scrub_str, scrub_value};
@@ -63,10 +72,84 @@ pub fn safe_url(url: &str) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
+/// True when `key` names a model usage count that a fixture may keep: `<name>_tokens`, where `<name>` is lowercase
+/// letters, digits, and `_`, and the scrubber would not redact `<name>` on its own (so `password_tokens` is refused).
+fn usage_count_key(key: &str) -> bool {
+    let Some(name) = key.strip_suffix("_tokens") else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && name.chars().any(|c| c.is_ascii_lowercase())
+        && scrub_value(&json!({ name: 0 })).get(name) == Some(&json!(0))
+}
+
+/// Collect the path of every usage count in `v` that [`scrub_fixture`] keeps, with the raw integer. Every key on the
+/// path must survive the scrubber unchanged, so a count is only put back where it was.
+fn usage_counts(v: &Value, path: &mut Vec<Value>, out: &mut Vec<(Vec<Value>, Value)>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                if scrub_str(k) != *k {
+                    continue;
+                }
+                path.push(Value::String(k.clone()));
+                if k == "usage" {
+                    if let Value::Object(usage) = child {
+                        for (name, count) in usage {
+                            if count.is_u64() && usage_count_key(name) {
+                                let mut at = path.clone();
+                                at.push(Value::String(name.clone()));
+                                out.push((at, count.clone()));
+                            }
+                        }
+                    }
+                }
+                usage_counts(child, path, out);
+                path.pop();
+            }
+        }
+        Value::Array(a) => {
+            for (i, child) in a.iter().enumerate() {
+                path.push(json!(i));
+                usage_counts(child, path, out);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn slot<'a>(v: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
+    path.iter().try_fold(v, |at, step| match step {
+        Value::String(k) => at.as_object_mut()?.get_mut(k),
+        _ => at.as_array_mut()?.get_mut(step.as_u64()? as usize),
+    })
+}
+
+/// The telemetry scrubber, with the one fixture exemption described in the module doc: model usage counts survive.
+/// A count is restored only where the scrubber left exactly the redaction marker, and it is restored as the
+/// scrubber's own verdict on the bare number, so a card-like count stays redacted.
+pub fn scrub_fixture(v: &Value) -> Value {
+    let mut counts = Vec::new();
+    usage_counts(v, &mut Vec::new(), &mut counts);
+    let mut out = scrub_value(v);
+    for (path, count) in counts {
+        if let Some(at) = slot(&mut out, &path) {
+            if at.as_str() == Some(anomaly::scrub::REDACTED) {
+                *at = scrub_value(&count);
+            }
+        }
+    }
+    out
+}
+
 fn scrub_stably(value: &Value) -> Result<Value, String> {
     let mut current = value.clone();
     for _ in 0..8 {
-        let next = scrub_value(&current);
+        let next = scrub_fixture(&current);
         if next == current {
             return Ok(current);
         }
@@ -327,7 +410,7 @@ pub fn check_dir(dir: &Path, now: u64, max_age_days: u64) -> Vec<Problem> {
                 age
             ));
         }
-        if scrub_value(&fixture.body) != fixture.body {
+        if scrub_fixture(&fixture.body) != fixture.body {
             bad("the body holds data the scrubber removes, such as an email or a token".into());
         }
         if fixture
@@ -725,4 +808,129 @@ mod tests {
             assert_eq!(Fixture::from_json(&v).is_ok(), ok, "{status}");
         }
     }
+
+    fn messages_reply(usage: Value) -> String {
+        json!({
+            "id": "msg_01", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [{"type": "text", "text": "write to ada@example.com"}],
+            "stop_reason": "end_turn", "usage": usage,
+        })
+        .to_string()
+    }
+
+    fn record_body(body: &str) -> Fixture {
+        record(
+            "reply",
+            "https://api.example.com/v1/messages",
+            &live(200, &[], body),
+            NOW,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_model_reply_keeps_its_usage_counts_and_check_dir_accepts_it() {
+        let usage = json!({
+            "input_tokens": 1200, "output_tokens": 345,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 77,
+        });
+        let f = record_body(&messages_reply(usage.clone()));
+        assert_eq!(f.body["usage"], usage, "the counts survive as integers");
+        assert_eq!(
+            f.body["content"][0]["text"],
+            json!("write to [redacted]"),
+            "the rest of the body is still scrubbed"
+        );
+        let dir = scratch("usage-counts");
+        f.write(&dir).unwrap();
+        assert_eq!(check_dir(&dir, NOW, MAX_AGE_DAYS), vec![]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_usage_token_key_holding_anything_but_a_count_is_still_redacted() {
+        for bad in [
+            json!("Bearer sk-ant-abcdefghijklmnopqrstuvwxyz0123456789"),
+            json!("1200"),
+            json!(12.5),
+            json!(-3),
+            json!({"n": 1}),
+            json!([1]),
+        ] {
+            let f = record_body(&messages_reply(
+                json!({"input_tokens": bad, "output_tokens": 5}),
+            ));
+            assert_eq!(
+                f.body["usage"]["input_tokens"],
+                json!(REDACTED_MARK),
+                "{bad}"
+            );
+            assert_eq!(f.body["usage"]["output_tokens"], json!(5));
+        }
+    }
+
+    #[test]
+    fn only_counts_inside_a_usage_object_with_a_clean_name_survive() {
+        let f = record_body(
+            &json!({
+                "input_tokens": 9,
+                "meta": {"output_tokens": 9},
+                "usage": {"password_tokens": 9, "tokens": 9, "Input_Tokens": 9, "_tokens": 9, "input_tokens": 9},
+            })
+            .to_string(),
+        );
+        assert_eq!(f.body["input_tokens"], json!(REDACTED_MARK));
+        assert_eq!(f.body["meta"]["output_tokens"], json!(REDACTED_MARK));
+        for key in ["password_tokens", "tokens", "Input_Tokens", "_tokens"] {
+            assert_eq!(f.body["usage"][key], json!(REDACTED_MARK), "{key}");
+        }
+        assert_eq!(f.body["usage"]["input_tokens"], json!(9));
+    }
+
+    #[test]
+    fn a_card_like_count_is_still_redacted() {
+        let f = record_body(&messages_reply(
+            json!({"input_tokens": 4111111111111111u64, "output_tokens": 5}),
+        ));
+        assert_eq!(f.body["usage"]["input_tokens"], json!(REDACTED_MARK));
+        assert_eq!(f.body["usage"]["output_tokens"], json!(5));
+    }
+
+    #[test]
+    fn a_batch_result_message_keeps_its_usage_counts() {
+        let line = json!({
+            "custom_id": "req-1",
+            "result": {"type": "succeeded", "message": serde_json::from_str::<Value>(
+                &messages_reply(json!({"input_tokens": 10, "output_tokens": 20})),
+            ).unwrap()},
+        });
+        let f = record_body(&line.to_string());
+        assert_eq!(
+            f.body["result"]["message"]["usage"],
+            json!({"input_tokens": 10, "output_tokens": 20})
+        );
+        let f = record_body(&json!([line]).to_string());
+        assert_eq!(
+            f.body[0]["result"]["message"]["usage"]["output_tokens"],
+            json!(20)
+        );
+    }
+
+    #[test]
+    fn check_dir_still_refuses_anything_else_the_scrubber_removes() {
+        let dir = scratch("usage-leak");
+        let mut f = record_body(&messages_reply(
+            json!({"input_tokens": 1, "output_tokens": 2}),
+        ));
+        f.body["usage"]["input_tokens"] = json!("sk-secret-value");
+        f.write(&dir).unwrap();
+        assert_eq!(check_dir(&dir, NOW, MAX_AGE_DAYS).len(), 1);
+        f.body["usage"]["input_tokens"] = json!(1);
+        f.body["content"][0]["text"] = json!("ada@example.com");
+        f.write(&dir).unwrap();
+        assert_eq!(check_dir(&dir, NOW, MAX_AGE_DAYS).len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const REDACTED_MARK: &str = anomaly::scrub::REDACTED;
 }
