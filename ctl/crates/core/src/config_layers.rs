@@ -200,6 +200,12 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
             layer: Layer::Project,
         };
     }
+    if project.ci.memory_flag_basis != MemoryFlagBasis::default() {
+        config.ci_memory_flag_basis = Resolved {
+            value: project.ci.memory_flag_basis,
+            layer: Layer::Project,
+        };
+    }
     if let Some(v) = project.ci.memory_headroom {
         config.ci_memory_headroom = Resolved {
             value: v,

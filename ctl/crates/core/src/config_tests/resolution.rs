@@ -181,6 +181,26 @@
         assert_eq!(set.ci_min_free_disk_bytes.layer, Layer::Project);
     }
 
+    /// `forgectl-ci-memory-limit-binary-units-and-working-set-flag`: the memory
+    /// flag's basis is `docker_stats` unless the project file names another,
+    /// and an unknown value is refused by name when the file is read.
+    #[test]
+    fn the_memory_flag_basis_defaults_to_docker_stats_and_an_unknown_one_is_refused() {
+        let none = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert_eq!(none.ci_memory_flag_basis.value, MemoryFlagBasis::DockerStats);
+        assert_eq!(none.ci_memory_flag_basis.layer, Layer::Default);
+        let project = ProjectConfig::parse("ci:\n  memory_flag_basis: working_set\n").unwrap();
+        let set = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None).unwrap();
+        assert_eq!(set.ci_memory_flag_basis.value, MemoryFlagBasis::WorkingSet);
+        assert_eq!(set.ci_memory_flag_basis.layer, Layer::Project);
+        let back = ProjectConfig::parse(&project.render().unwrap()).unwrap();
+        assert_eq!(back, project);
+
+        let err = ProjectConfig::parse("ci:\n  memory_flag_basis: rss\n").unwrap_err();
+        assert!(err.contains("rss"), "the refusal names the value: {err}");
+        assert!(err.contains("working_set"), "and the values it takes: {err}");
+    }
+
     /// `rustc-cache-provided-by-forgectl`: the key parses from YAML and
     /// resolves at the project layer; absent, it is off.
     #[test]

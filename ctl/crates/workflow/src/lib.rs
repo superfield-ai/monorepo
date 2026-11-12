@@ -1024,8 +1024,10 @@ fn run_ci_attempt(
             run_id: identity_run_id.clone(),
             log: run_log.clone(),
             note: Some(forge_ci::slots::live_path(slot.path())),
+            // docker reads `--memory` units as binary: `12g` is 12 GiB.
             limit_hint: forge_sandbox::flag_value(&sandbox.docker_args, &["--memory", "-m"])
-                .and_then(|v| forge_ci::watch::parse_size(&v)),
+                .and_then(|v| forge_ci::watch::parse_memory_flag(&v)),
+            memory_flag_basis: cfg.ci_memory_flag_basis.value,
             interval: std::time::Duration::from_secs(3),
         },
         std::sync::Arc::new(forge_ci::watch::CliDocker),
@@ -1613,7 +1615,8 @@ fn run_ci_attempt(
         )
     } else if watched.memory_high() {
         format!(
-            " memory=HIGH(peak {} of {} bytes, working set {} bytes, above {}%)",
+            " memory=HIGH(basis {}, peak {} of {} bytes, working set {} bytes, above {}%)",
+            watched.memory_flag_basis.as_str(),
             watched.peak_memory_bytes.unwrap_or(0),
             watched.memory_limit_bytes.unwrap_or(0),
             watched
