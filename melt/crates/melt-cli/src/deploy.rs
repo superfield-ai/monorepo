@@ -167,8 +167,15 @@ pub struct DatabaseSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DbCredentials {
     /// The default, `ccsd-broker`: the CCSD Postgres broker's endpoint `<endpoint>/.s.PGSQL.<socket>`, which serves
-    /// this workload alone. The workload never holds the password (ccsd ADR 0013).
-    Broker { endpoint: PathBuf, socket: u16 },
+    /// this workload alone. The workload never holds the password (ccsd ADR 0013). `volume` is the native provider's
+    /// form of the endpoint mount: the provider volume the operator registered over the `endpoint` directory, which
+    /// the workload mounts read-only at `endpoint` (feature `melt-deploy-native-provider-broker-database-entry`). The
+    /// native provider needs it, and the legacy launcher, which mounts the directory itself, refuses it.
+    Broker {
+        endpoint: PathBuf,
+        socket: u16,
+        volume: Option<String>,
+    },
     /// The opt-in, `ccsd-env-lower-security`: CCSD sets `MELT_DB_PASSWORD` in the workload's environment at
     /// activation, and the workload connects to Postgres at `host:port` with it (ccsd ADR 0012). Lower security, and
     /// development-only (ccsd ADR 0008). Only the native provider delivers it, through the CCSD daemon at
@@ -197,9 +204,9 @@ impl DbCredentials {
     /// The broker's socket, `<endpoint>/.s.PGSQL.<socket>`, as libpq derives it from `host=<dir> port=<n>`.
     pub fn socket_path(&self) -> Option<PathBuf> {
         match self {
-            DbCredentials::Broker { endpoint, socket } => {
-                Some(endpoint.join(format!(".s.PGSQL.{socket}")))
-            }
+            DbCredentials::Broker {
+                endpoint, socket, ..
+            } => Some(endpoint.join(format!(".s.PGSQL.{socket}"))),
             DbCredentials::EnvLowerSecurity { .. } => None,
         }
     }
@@ -218,7 +225,9 @@ impl DatabaseSpec {
     /// is a password.
     pub fn env(&self) -> Vec<(String, String)> {
         let (host, port) = match &self.credentials {
-            DbCredentials::Broker { endpoint, socket } => (endpoint.display().to_string(), *socket),
+            DbCredentials::Broker {
+                endpoint, socket, ..
+            } => (endpoint.display().to_string(), *socket),
             DbCredentials::EnvLowerSecurity { host, port, .. } => (host.clone(), *port),
         };
         // In the order of DB_ENV_KEYS: credentials, host, port, user, name.
@@ -357,7 +366,17 @@ fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
             // Required: the number is part of the broker's socket name, so the spec states it.
             let socket = port_of(&mut f, "socket")?
                 .ok_or_else(|| format!("{what} database: socket is required"))?;
-            let c = DbCredentials::Broker { endpoint, socket };
+            let volume = f.string("volume")?;
+            if volume.as_deref().is_some_and(|v| !valid_file_name(v)) {
+                return Err(format!(
+                    "{what}: database volume must be a plain provider volume name"
+                ));
+            }
+            let c = DbCredentials::Broker {
+                endpoint,
+                socket,
+                volume,
+            };
             let path = c.socket_path().expect("a broker has a socket");
             if path.as_os_str().len() > MAX_SOCKET_PATH {
                 return Err(format!(
@@ -1668,6 +1687,7 @@ impl Spec {
         // Each workload gets its own broker endpoints, so no two name the same one. One workload never names one
         // twice either (`parse_databases`).
         let mut endpoints: BTreeMap<PathBuf, &str> = BTreeMap::new();
+        let mut broker_volumes: BTreeMap<String, (PathBuf, &str)> = BTreeMap::new();
         for w in jobs.iter().chain(&services) {
             for path in w
                 .databases
@@ -1688,19 +1708,63 @@ impl Spec {
                     w.name
                 ));
             }
-            // The native provider maps only the lower-security opt-in: CCSD sets its variable at the fastenv
-            // activation (`native_deploy::EnvOptIn`). The broker endpoint mount has no native mapping yet.
-            if provider.is_some()
-                && w.databases
-                    .iter()
-                    .any(|d| matches!(d.credentials, DbCredentials::Broker { .. }))
+            // A scaled replica reaches data through the queue API and holds no database credential
+            // (`docs/design/deploy.md`, "Worker scaling"), so a scaled service names no database entry.
+            if provider.is_some() && w.native.scale.is_some() && !w.databases.is_empty() {
+                return Err(format!(
+                    "service {}: scale with a database entry is refused. A scaled replica reaches data through the queue API and holds no database credential; drop database or scale",
+                    w.name
+                ));
+            }
+            // The broker endpoint's provider volume (`native_deploy::map_as` mounts it read-only at the endpoint).
+            for d in &w.databases {
+                let DbCredentials::Broker {
+                    endpoint,
+                    volume: Some(v),
+                    ..
+                } = &d.credentials
+                else {
+                    continue;
+                };
+                if provider.is_none() {
+                    return Err(format!(
+                        "{}: database volume {v} names a provider volume, which needs provider: fastenv. The legacy launcher mounts the endpoint directory {} itself",
+                        w.name,
+                        endpoint.display()
+                    ));
+                }
+                match broker_volumes.insert(v.clone(), (endpoint.clone(), &w.name)) {
+                    Some((other, first)) if &other != endpoint => {
+                        return Err(format!(
+                            "{first} and {}: database volume {v} is named over two endpoint directories, {} and {}. A provider volume is one host directory",
+                            w.name,
+                            other.display(),
+                            endpoint.display()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A broker volume is mounted only read-only and holds only broker sockets: it is never a writable volume of
+        // any workload, and never the snapshot's dump volume or the admin role's broker volume.
+        for (v, (_, owner)) in &broker_volumes {
+            if let Some(w) = jobs
+                .iter()
+                .chain(&services)
+                .find(|w| w.volumes.contains_key(v))
             {
                 return Err(format!(
-                    "{}: database is not mapped on the native provider yet with credentials {}. It runs on the legacy launcher. The native provider maps only {}",
-                    w.name,
-                    melt_pg::CredentialMode::BROKER,
-                    melt_pg::CredentialMode::ENVIRONMENT
+                    "{owner}: database volume {v} is mounted writable by {} in volumes. A broker volume holds only broker sockets and is mounted read-only",
+                    w.name
                 ));
+            }
+            if let Some(n) = snapshot.as_ref().and_then(|s| s.native.as_ref()) {
+                if &n.volume == v || &n.brokers.volume == v {
+                    return Err(format!(
+                        "{owner}: database volume {v} is a volume of the snapshot section. A workload's broker volume holds only its own brokers' sockets"
+                    ));
+                }
             }
         }
         for j in &jobs {
@@ -4385,7 +4449,8 @@ mod tests {
             db.credentials,
             DbCredentials::Broker {
                 endpoint: format!("{EP}/web").into(),
-                socket: 6543
+                socket: 6543,
+                volume: None,
             }
         );
         assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
@@ -4459,7 +4524,7 @@ mod tests {
     }
 
     #[test]
-    fn two_workloads_never_share_a_broker_endpoint_and_the_native_provider_maps_none() {
+    fn two_workloads_never_share_a_broker_endpoint_and_the_native_provider_mounts_each() {
         let text = format!(
             "release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    database: {{role: postgres, name: app, endpoint: {EP}/x, socket: 6543}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/x, socket: 6543}}\n"
         );
@@ -4470,10 +4535,58 @@ mod tests {
         );
         let ok = Spec::parse(&text.replacen(&format!("{EP}/x"), &format!("{EP}/seed"), 1)).unwrap();
         assert_eq!(ok.jobs[0].env["MELT_DB_USER"], "postgres");
-        let native = ok_native_text(&text.replacen(&format!("{EP}/x"), &format!("{EP}/seed"), 1));
-        let e = Spec::parse(&native).unwrap_err();
+        // On the native provider the sharing refusal holds as well, with each entry's provider volume named.
+        let with_volumes = |t: &str| {
+            t.replacen("socket: 6543}", "socket: 6543, volume: pg-seed}", 1)
+                .replacen("socket: 6543}", "socket: 6543, volume: pg-web}", 1)
+        };
+        let e = Spec::parse(&ok_native_text(&with_volumes(&text))).unwrap_err();
         assert!(
-            e.contains("database is not mapped on the native provider"),
+            e.contains("seed and web name the same database endpoint"),
+            "{e}"
+        );
+        // Each workload's own endpoint is mapped: its provider volume read-only at the endpoint, the legacy settings,
+        // no password.
+        let native = ok_native_text(&with_volumes(&text.replacen(
+            &format!("{EP}/x"),
+            &format!("{EP}/seed"),
+            1,
+        )))
+        .replace(
+            "    image: registry.example/web:1@",
+            "    entrypoint: [/web]\n    profile: native-service\n    limits: {cpu_millis: 500, disk_mb: 256}\n    image: registry.example/web:1@",
+        );
+        let spec = Spec::parse(&native).unwrap();
+        let d = crate::native_deploy::desired(&spec).unwrap();
+        for (spec, volume, endpoint, role) in [
+            (&d.jobs[0].spec, "pg-seed", format!("{EP}/seed"), "postgres"),
+            (&d.services[0].spec, "pg-web", format!("{EP}/x"), "app_rw"),
+        ] {
+            assert_eq!(
+                spec.volumes,
+                vec![fastenv::backend::VolumeMount {
+                    name: volume.into(),
+                    path: endpoint.clone(),
+                    read_only: true,
+                }]
+            );
+            assert_eq!(spec.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
+            assert_eq!(spec.env["MELT_DB_HOST"], endpoint);
+            assert_eq!(spec.env["MELT_DB_USER"], role);
+            assert!(!spec.env.keys().any(|k| k.contains("PASSWORD")));
+            assert_eq!(spec.credentials.mode, "none");
+        }
+        // The legacy launcher mounts the directory itself and refuses a provider volume by name.
+        let e = Spec::parse(&with_volumes(&text.replacen(
+            &format!("{EP}/x"),
+            &format!("{EP}/seed"),
+            1,
+        )))
+        .unwrap_err();
+        assert!(
+            e.contains(
+                "database volume pg-seed names a provider volume, which needs provider: fastenv"
+            ),
             "{e}"
         );
     }
@@ -4743,10 +4856,13 @@ mod tests {
         let ok_text = text.replacen(&format!("{EP}/x,"), &format!("{EP}/seed,"), 1);
         let ok = Spec::parse(&ok_text).unwrap();
         assert_eq!(ok.services[0].databases.len(), 2);
-        let e = Spec::parse(&ok_native_text(&ok_text)).unwrap_err();
+        // On the native provider each broker entry needs its provider volume, and the refusal names the field.
+        let native = Spec::parse(&ok_native_text(&ok_text)).unwrap();
+        let e = crate::native_deploy::desired(&native).unwrap_err();
         assert!(
-            e.contains("database is not mapped on the native provider"),
-            "{e}"
+            e.iter()
+                .any(|r| r.starts_with("services.web.database.volume:")),
+            "{e:?}"
         );
     }
 
