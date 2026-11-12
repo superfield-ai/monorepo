@@ -38,7 +38,12 @@ use std::collections::HashMap;
 /// executable to 8,133,773 bytes, 0.1% over 7.75 MiB, from workspace growth
 /// with the profile unchanged. Dependency line tables and `debug = 2` still
 /// measure far above 8 MiB.
-const DEBUG_INFO_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+/// Raised to 8.25 MiB on 2026-11-12
+/// (`forgectl-ci-memory-limit-binary-units-and-working-set-flag`): the memory
+/// flag's basis and the binary `--memory` parser brought the trimmed `library`
+/// executable to 8,388,709 bytes, 101 bytes over 8 MiB, from workspace growth
+/// with the profile unchanged.
+const DEBUG_INFO_BUDGET_BYTES: u64 = 8 * 1024 * 1024 + 256 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])

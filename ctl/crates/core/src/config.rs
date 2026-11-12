@@ -661,6 +661,8 @@ pub struct Config {
     pub ci_max_concurrent: Resolved<Option<usize>>,
     pub ci_cpu_headroom: Resolved<f64>,
     pub ci_memory_headroom: Resolved<f64>,
+    /// See [`CiSection::memory_flag_basis`].
+    pub ci_memory_flag_basis: Resolved<MemoryFlagBasis>,
     pub ci_disk_headroom: Resolved<f64>,
     pub ci_cache_budget_bytes: Resolved<u64>,
     pub ci_min_free_disk_bytes: Resolved<u64>,
@@ -752,6 +754,7 @@ impl Default for Config {
             ci_max_concurrent: Resolved::default_of(None),
             ci_cpu_headroom: Resolved::default_of(0.25),
             ci_memory_headroom: Resolved::default_of(0.25),
+            ci_memory_flag_basis: Resolved::default_of(MemoryFlagBasis::DockerStats),
             ci_disk_headroom: Resolved::default_of(0.10),
             ci_cache_budget_bytes: Resolved::default_of(crate::cache_budget::DEFAULT_BUDGET_BYTES),
             ci_min_free_disk_bytes: Resolved::default_of(
