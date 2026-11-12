@@ -12,6 +12,10 @@
 //! - Step replies at rest: with encryption (melt-data's key service, the default every other test here takes) no
 //!   `flow_events` row holds a reply's text and the done payload has every reply whole. With replies kept out, the
 //!   rows hold a digest and a reference, and a two-step flow and a parked batch's adoption on replay both finish.
+//! - An execution runs under the flow digest it began with. A task parked on a batch, woken after the product
+//!   approved a changed flow, finishes on the old flow and uses the batch result; a new task runs the new flow. A
+//!   product that no longer supplies the started flow ends the task with `started_flow_unavailable`, before any model
+//!   call. Defeat run: a source that answers only the current approved flow ends the woken task terminal.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,10 +27,11 @@ use anomaly::model::SpanRow;
 use forge_flow::parse_flow_yaml;
 use forge_flow_model::event_log::{decode_line, encode_line, fold, Entry, LogRecord};
 use forge_flow_model::reduce::Event;
+use forge_flow_model::types::Flow;
 use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
-use melt_flow::host::{DonePayload, FlowHandler, FlowSource};
-use melt_flow::log_store::{AppOps, OP_APPEND, OP_REPLAY};
+use melt_flow::host::{DonePayload, FlowHandler, FlowSource, FlowWanted};
+use melt_flow::log_store::{flow_digest, AppOps, OP_APPEND, OP_REPLAY};
 use melt_flow::prompt_port::{RequestBuilder, StepRequest};
 use melt_flow::reply_protection::{ReplyAt, ReplyProtection, ReplyVault};
 use std::collections::HashMap;
@@ -223,6 +228,19 @@ steps:
     run: echo hi
 ";
 
+/// `BATCH_THEN_CALL` as a product changes it: another prompt for `s2` and a third step.
+const BATCH_THEN_CALL_V2: &str = "name: batch-then-call
+steps:
+  - id: b1
+    prompt: grade the document
+    default: s2
+  - id: s2
+    prompt: summarize the grade in one line
+    default: s3
+  - id: s3
+    prompt: name the next action
+";
+
 const ONE_PROMPT: &str = "name: one
 steps:
   - id: s1
@@ -387,7 +405,12 @@ impl Env {
     /// The handler a product registers: `yaml` is the approved flow, and steps whose id starts with `b` are batches.
     fn handler(&self, client: Arc<InferenceClient>, yaml: &'static str) -> FlowHandler {
         let flow: Arc<FlowSource> =
-            Arc::new(move |_| parse_flow_yaml(yaml).map_err(|e| e.to_string()));
+            Arc::new(move |_, _| parse_flow_yaml(yaml).map_err(|e| e.to_string()));
+        self.handler_with(client, flow)
+    }
+
+    /// The handler a product registers, with its own flow source.
+    fn handler_with(&self, client: Arc<InferenceClient>, flow: Arc<FlowSource>) -> FlowHandler {
         let build: Arc<RequestBuilder> = Arc::new(|step, prompt| {
             let request = InferenceRequest::new("model-a", prompt, 64);
             Ok(if step.id.starts_with('b') {
@@ -798,4 +821,185 @@ fn kept_out_replies_still_adopt_the_batch_on_replay() {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(submissions, 1);
     assert_eq!(adopts, 1);
+}
+
+/// The product's flow versions: every version it keeps, by digest, and the one approved now.
+#[derive(Clone)]
+struct Versions(Arc<Mutex<(String, HashMap<String, Flow>)>>);
+
+impl Versions {
+    fn new(yaml: &str) -> Versions {
+        let versions = Versions(Arc::new(Mutex::new((String::new(), HashMap::new()))));
+        versions.approve(yaml);
+        versions
+    }
+
+    /// Approve `yaml` as the current flow, keeping every earlier version. Returns its digest.
+    fn approve(&self, yaml: &str) -> String {
+        let flow = parse_flow_yaml(yaml).unwrap();
+        let digest = flow_digest(&flow);
+        let mut held = self.0.lock().unwrap();
+        held.0 = digest.clone();
+        held.1.insert(digest.clone(), flow);
+        digest
+    }
+
+    /// Drop a version the product no longer keeps.
+    fn forget(&self, digest: &str) {
+        self.0.lock().unwrap().1.remove(digest);
+    }
+
+    /// The source a product registers: the approved flow for a new task, the started one for a resumed task.
+    fn source(&self) -> Arc<FlowSource> {
+        let versions = self.clone();
+        Arc::new(move |_, wanted| {
+            let held = versions.0.lock().unwrap();
+            let digest = match wanted {
+                FlowWanted::Approved => held.0.as_str(),
+                FlowWanted::Started(digest) => digest,
+            };
+            held.1
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| format!("no flow version {digest} is kept"))
+        })
+    }
+
+    /// Defeat run only: the current-flow load, which answers the approved flow whatever the host asks for.
+    fn current_only(&self) -> Arc<FlowSource> {
+        let versions = self.clone();
+        Arc::new(move |_, _| {
+            let held = versions.0.lock().unwrap();
+            Ok(held.1[&held.0].clone())
+        })
+    }
+}
+
+/// The digests the stored rows of `task` were appended under.
+fn stored_digests(env: &Env, task: &Task) -> Vec<String> {
+    admin(&env.pg)
+        .query(
+            "select distinct flow_digest from flow_events where execution_id = $1",
+            &[Some(&task.id)],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone().unwrap())
+        .collect()
+}
+
+fn steps(outcome: &Outcome) -> Vec<String> {
+    let Outcome::Done(bytes) = outcome else {
+        panic!("the task did not finish: {outcome:?}")
+    };
+    DonePayload::decode(bytes)
+        .unwrap()
+        .replies
+        .into_iter()
+        .map(|r| r.step)
+        .collect()
+}
+
+/// Park a task on the batch of `BATCH_THEN_CALL`, approve `BATCH_THEN_CALL_V2`, end the batch, and wake the task.
+/// Returns the env, the woken task, the product's versions, and the two digests.
+fn park_then_change() -> (Env, Task, Versions, String, String) {
+    let env = Env::new();
+    env.double.with(|s| s.polls_before_end = 1000);
+    let versions = Versions::new(BATCH_THEN_CALL);
+    let old = flow_digest(&parse_flow_yaml(BATCH_THEN_CALL).unwrap());
+    let (client, _) = env.client();
+    let first = env.handler_with(client, versions.source());
+    let task = env.claimed();
+    assert!(matches!(first.handle(&task), Outcome::Parked { .. }));
+    let new = versions.approve(BATCH_THEN_CALL_V2);
+    assert_ne!(old, new, "the change gives another digest");
+    env.end_batches();
+    let woken = env.wake(&task);
+    (env, woken, versions, old, new)
+}
+
+#[test]
+fn a_parked_execution_finishes_on_the_flow_it_began_with_after_a_change() {
+    let (env, woken, versions, old, _) = park_then_change();
+    let (client, spans) = env.client();
+    let second = env.handler_with(client, versions.source());
+    let outcome = second.handle(&woken);
+    assert_eq!(
+        steps(&outcome),
+        ["b1", "s2"],
+        "the old flow's steps, not s3"
+    );
+    let Outcome::Done(bytes) = &outcome else {
+        unreachable!()
+    };
+    let b1 = &DonePayload::decode(bytes).unwrap().replies[0];
+    assert_eq!(b1.verdict, forge_flow_model::reduce::Verdict::Finished);
+    assert!(!b1.response.is_empty(), "the batch result is used");
+    assert_eq!(
+        env.posts("/v1/messages/batches"),
+        1,
+        "the batch is not paid twice"
+    );
+    assert_eq!(
+        batch_adopt_spans(&spans),
+        1,
+        "the woken task adopts the batch"
+    );
+    assert_eq!(
+        stored_digests(&env, &woken),
+        [old],
+        "every event is under the old digest"
+    );
+}
+
+#[test]
+fn a_new_task_after_the_change_runs_the_new_flow() {
+    let (env, woken, versions, _, new) = park_then_change();
+    let (client, _) = env.client();
+    let handler = env.handler_with(client, versions.source());
+    assert!(matches!(handler.handle(&woken), Outcome::Done(_)));
+    let mut task = env.claimed();
+    let outcome = loop {
+        match handler.handle(&task) {
+            Outcome::Parked { .. } => {
+                env.end_batches();
+                task = env.wake(&task);
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(steps(&outcome), ["b1", "s2", "s3"]);
+    assert_eq!(stored_digests(&env, &task), [new]);
+}
+
+#[test]
+fn a_started_flow_the_product_no_longer_keeps_ends_the_task_by_name() {
+    let (env, woken, versions, old, _) = park_then_change();
+    versions.forget(&old);
+    let rows = env.rows(&woken);
+    let (client, spans) = env.client();
+    let second = env.handler_with(client, versions.source());
+    match second.handle(&woken) {
+        Outcome::Terminal(text) => {
+            assert!(text.starts_with("started_flow_unavailable"), "{text}");
+            assert!(text.contains(&old), "names the digest: {text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(batch_adopt_spans(&spans), 0, "no model call");
+    assert_eq!(env.posts("/v1/messages"), 0);
+    assert_eq!(env.rows(&woken), rows, "nothing was logged");
+}
+
+#[test]
+fn defeat_run_the_current_flow_load_ends_the_woken_task_terminal() {
+    // A source that answers only the approved flow is the current-flow load this feature replaced. The first test
+    // then fails: the woken task ends terminal instead of finishing on the old flow.
+    let (env, woken, versions, _, _) = park_then_change();
+    let (client, spans) = env.client();
+    let second = env.handler_with(client, versions.current_only());
+    let outcome = second.handle(&woken);
+    assert!(matches!(outcome, Outcome::Terminal(_)), "{outcome:?}");
+    assert_eq!(batch_adopt_spans(&spans), 0, "the batch result is lost");
 }
