@@ -697,7 +697,7 @@ fn both_retry_paths_cap_the_actual_sql_backoff_at_fifteen_minutes() {
     let id = add(&q, "coder", "failed-high-attempt");
     let claim = q.claim("coder", "w", 60).unwrap().unwrap();
     env.sql(&format!(
-        "update task_queue set attempts = 10, max_attempts = 20 where id = '{id}'"
+        "update task_queue set attempts = 10, failures = 9, max_attempts = 20 where id = '{id}'"
     ));
     assert!(!q.fail(&id, &claim.token, "again", false).unwrap());
     let wait = |id: &str| -> f64 {
@@ -710,7 +710,7 @@ fn both_retry_paths_cap_the_actual_sql_backoff_at_fifteen_minutes() {
 
     let swept = add(&q, "coder", "swept-high-attempt");
     q.claim("coder", "w", 60).unwrap().unwrap();
-    env.sql(&format!("update task_queue set attempts = 10, max_attempts = 20, claim_expires_at = now() - interval '1 second' where id = '{swept}'"));
+    env.sql(&format!("update task_queue set attempts = 10, failures = 9, max_attempts = 20, claim_expires_at = now() - interval '1 second' where id = '{swept}'"));
     assert_eq!(q.sweep(&env.audit()).unwrap().requeued, 1);
     assert!((895.0..=900.0).contains(&wait(&swept)));
 }
@@ -1765,5 +1765,129 @@ fn parks_do_not_lengthen_the_retry_backoff() {
     assert!(
         wait > 0.0 && wait <= 3.0,
         "the first failure after ten parks backs off as a first failure, 2 s: saw {wait}"
+    );
+}
+
+/// Make a backed-off task claimable now, as if its retry delay had passed.
+fn due_now(env: &Env, id: &str) {
+    env.sql(&format!(
+        "update task_queue set run_after = now() - interval '1 second' where id = '{id}'"
+    ));
+}
+
+/// A long parked batch: 50 parks, and one transient failure after every tenth wake. Five failures in all, as many as
+/// `max_attempts`, but never two in a row, so the task is still pending at the end. Returns the status it ends in and
+/// the number of parks it reached.
+fn long_parked_batch(env: &Env, q: &Queue, agent: &str) -> (String, u32) {
+    let id = add_with(q, agent, agent, 5);
+    let mut parks = 0;
+    while parks < 50 {
+        let Some(c) = q.claim(agent, "w", 60).unwrap() else {
+            break;
+        };
+        assert_eq!(c.id, id);
+        q.park(&id, &c.token, 0).unwrap();
+        parks += 1;
+        if parks % 10 == 0 {
+            let Some(c) = q.claim(agent, "w", 60).unwrap() else {
+                break;
+            };
+            q.fail(&id, &c.token, "transient", false).unwrap();
+            due_now(env, &id);
+        }
+    }
+    (env.status_of(&id), parks)
+}
+
+#[test]
+fn a_long_parked_task_survives_failures_spread_across_its_wakes() {
+    let env = Env::new();
+    let q = env.queue();
+    let (status, parks) = long_parked_batch(&env, &q, "long_batch");
+    assert_eq!(parks, 50, "the task parked 50 times");
+    assert_eq!(
+        status, "pending",
+        "five failures, never two in a row, leave a max_attempts 5 task alive"
+    );
+}
+
+/// The defeat run: with the park's reset of `failures` defeated, the budget counts failures over the task's whole
+/// life, and the long parked batch dies at its fifth failure.
+#[test]
+fn defeat_run_a_lifetime_failure_count_kills_the_long_parked_task() {
+    let env = Env::new();
+    let mut q = env.queue();
+    q.defeat_failure_reset_for_test();
+    let (status, _) = long_parked_batch(&env, &q, "long_batch_defeat");
+    assert_eq!(
+        status, "dead",
+        "a lifetime count kills the batch at its fifth failure"
+    );
+}
+
+#[test]
+fn max_attempts_failures_in_a_row_kill_the_task_on_either_path() {
+    let env = Env::new();
+    let audit = env.audit();
+    let q = env.queue();
+    for last in ["fail", "sweep"] {
+        let agent = format!("in_a_row_{last}");
+        let id = add_with(&q, &agent, &agent, 3);
+        // A park first: the budget it resets is already full, so the three failures after it are what count.
+        let c = q.claim(&agent, "w", 60).unwrap().unwrap();
+        q.park(&id, &c.token, 0).unwrap();
+        for n in 1..=3 {
+            let c = q.claim(&agent, "w", 60).unwrap().unwrap();
+            let expired = n == 2 || (n == 3 && last == "sweep");
+            if expired {
+                env.sql(&format!(
+                    "update task_queue set claim_expires_at = now() - interval '1 second' where id = '{id}'"
+                ));
+                q.sweep(&audit).unwrap();
+            } else {
+                q.fail(&id, &c.token, "transient", false).unwrap();
+            }
+            if n < 3 {
+                assert_eq!(env.status_of(&id), "pending", "{last}: failure {n} of 3");
+                due_now(&env, &id);
+            }
+        }
+        assert_eq!(env.status_of(&id), "dead", "{last}: three in a row");
+        assert_eq!(
+            env.admin()
+                .query(
+                    "select count(*)::text from task_dead_notices where task_id = $1::uuid",
+                    &[Some(&id)],
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_deref(),
+            Some("1"),
+            "{last}: the dead transition wrote its one notice"
+        );
+    }
+}
+
+#[test]
+fn a_task_that_just_woke_backs_off_as_a_first_failure() {
+    let env = Env::new();
+    let q = env.queue();
+    let id = add_with(&q, "woke", "woke", 20);
+    // Ten failures in a row push the backoff to its cap.
+    for _ in 0..10 {
+        let c = q.claim("woke", "w", 60).unwrap().unwrap();
+        q.fail(&id, &c.token, "transient", false).unwrap();
+        due_now(&env, &id);
+    }
+    let c = q.claim("woke", "w", 60).unwrap().unwrap();
+    q.park(&id, &c.token, 0).unwrap();
+    let c = q.claim("woke", "w", 60).unwrap().unwrap();
+    assert!(!q
+        .fail(&id, &c.token, "one error after the wake", false)
+        .unwrap());
+    let wait = wait_secs(&env, &id);
+    assert!(
+        wait > 0.0 && wait <= 3.0,
+        "the first failure after a wake backs off 2 s, not the cap: saw {wait}"
     );
 }
