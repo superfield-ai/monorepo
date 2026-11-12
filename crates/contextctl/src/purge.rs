@@ -155,7 +155,10 @@ pub fn plan(store: &NamespaceStore, subject: &PurgeSubject) -> Result<PurgePlan,
         .filter(|k| k.starts_with("projections/"))
     {
         let id = key.trim_start_matches("projections/").to_string();
-        if let Some(state) = crate::template::load_pinned(store, &id).ok().flatten() {
+        if let Some(state) = crate::maintained::load_any_projection(store, &id)
+            .ok()
+            .flatten()
+        {
             states.push((id, state));
         }
     }
