@@ -7,7 +7,9 @@
 # API server with `worker.telemetry` (melt/docs/design/telemetry.md, "Workers"), never into the telemetry store. So
 # `cargo tree -p melt-worker -e normal`, with every feature it offers, must name none of:
 #   - the database crates: melt-auth, melt-data, melt-pg, postgres-protocol;
-#   - the crates that hold the store or the queue on Postgres: melt-telemetry, melt-queue.
+#   - the crates that hold the store or the queue on Postgres: melt-telemetry, melt-queue;
+#   - the credential store and its vault client, which holds database role passwords: melt-cred, ccsd-protocol. A
+#     replica reads its leases with the client crate melt-lease (feature melt-worker-replica-identity-from-lease).
 # Dev-dependencies are not checked: the worker's tests stand up a real API server and store.
 #
 # It runs `cargo tree` offline against Cargo.lock. It builds nothing.
@@ -34,7 +36,7 @@ if [ -z "$tree" ]; then
   cargo tree --offline -q -p melt-worker --all-features -e normal --prefix none >>"$tree"
 fi
 
-BANNED=(melt-auth melt-data melt-pg postgres-protocol melt-telemetry melt-queue)
+BANNED=(melt-auth melt-data melt-pg postgres-protocol melt-telemetry melt-queue melt-cred ccsd-protocol)
 fail=0
 checked=0
 while read -r name version _; do

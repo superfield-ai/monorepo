@@ -18,21 +18,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zeroize::Zeroizing;
-
 use crate::kms::Kms;
+
+// The wire types live in melt-lease, so a process that only leases links no store, no keys and no vault.
+pub use melt_lease::{
+    check_scope, LeaseError, LeaseGrant, LeaseId, Secret, LEASE_ID_BYTES, MAX_LEASES, MAX_SCOPE_LEN,
+};
 
 /// The key id a secret is sealed under when the store seals it itself. The context is the scope name.
 pub const LEASE_KEY_ID: &str = "melt-cred.lease";
-/// The longest scope name. A scope is ASCII letters, digits and `._/:-`.
-pub const MAX_SCOPE_LEN: usize = 128;
-/// The most leases the store tracks at once, live or kept to answer `Expired` and `Revoked`.
-pub const MAX_LEASES: usize = 4096;
 /// How long an expired or revoked lease is kept so a late read gets a typed refusal instead of `UnknownLease`.
 pub const TOMBSTONE_GRACE: Duration = Duration::from_secs(3600);
-/// Length of a lease id in bytes before hex encoding.
-pub const LEASE_ID_BYTES: usize = 16;
-
 /// Where time comes from. Seconds and fractions since the Unix epoch.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
@@ -69,141 +65,12 @@ impl Clock for ManualClock {
     }
 }
 
-/// A secret handed out under a lease. Zeroed on drop. `Debug` shows the length only.
-pub struct Secret(Zeroizing<Vec<u8>>);
-
-impl Secret {
-    pub fn new(bytes: Zeroizing<Vec<u8>>) -> Secret {
-        Secret(bytes)
-    }
-    /// The secret bytes. Never log or format the result.
-    pub fn expose(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Secret(<redacted, {} bytes>)", self.0.len())
-    }
-}
-
-/// An opaque lease handle: hex of [`LEASE_ID_BYTES`] random bytes. It is not a bearer token: a read must also come
-/// from the uid the lease was issued to.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LeaseId(String);
-
-impl LeaseId {
-    /// Parse a handle as sent on the wire. Refuses anything but `2 * LEASE_ID_BYTES` lowercase hex digits.
-    pub fn parse(s: &str) -> Result<LeaseId, LeaseError> {
-        let ok = s.len() == LEASE_ID_BYTES * 2
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if ok {
-            Ok(LeaseId(s.to_string()))
-        } else {
-            Err(LeaseError::Malformed("lease id".into()))
-        }
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-    fn random() -> Result<LeaseId, LeaseError> {
-        let mut b = [0u8; LEASE_ID_BYTES];
-        getrandom::fill(&mut b).map_err(|_| LeaseError::Random)?;
-        Ok(LeaseId(b.iter().map(|x| format!("{x:02x}")).collect()))
-    }
-}
-
-impl fmt::Display for LeaseId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// What the holder learns when a lease is issued. It carries no secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeaseGrant {
-    pub id: LeaseId,
-    pub scope: String,
-    /// Seconds since the Unix epoch, truncated. A read at or after this instant is refused.
-    pub expires_at: u64,
-}
-
-/// Why a lease request was refused. No variant carries secret material.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LeaseError {
-    /// The peer's kernel uid may not lease this scope, or the lease belongs to another uid. Carries the kernel uid.
-    Forbidden { uid: u32 },
-    /// The lease's ttl has elapsed.
-    Expired,
-    /// The lease was revoked.
-    Revoked,
-    /// No such lease, or it was forgotten after [`TOMBSTONE_GRACE`].
-    UnknownLease,
-    /// The store holds no secret under this scope.
-    UnknownScope,
-    /// The ttl asked for is zero or longer than the policy allows for this uid and scope.
-    TtlRefused,
-    /// The store already tracks [`MAX_LEASES`] leases.
-    TooManyLeases,
-    /// A scope name, lease id or request line is not well formed. Carries which part.
-    Malformed(String),
-    /// The sealed secret did not open under the store's keys.
-    Unseal,
-    /// The random source failed.
-    Random,
-}
-
-impl LeaseError {
-    /// The code sent on the wire.
-    pub fn code(&self) -> &'static str {
-        match self {
-            LeaseError::Forbidden { .. } => "forbidden",
-            LeaseError::Expired => "expired",
-            LeaseError::Revoked => "revoked",
-            LeaseError::UnknownLease => "unknown-lease",
-            LeaseError::UnknownScope => "unknown-scope",
-            LeaseError::TtlRefused => "ttl-refused",
-            LeaseError::TooManyLeases => "too-many-leases",
-            LeaseError::Malformed(_) => "malformed",
-            LeaseError::Unseal => "unseal",
-            LeaseError::Random => "random",
-        }
-    }
-}
-
-impl fmt::Display for LeaseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LeaseError::Forbidden { uid } => write!(f, "uid {uid} may not use this lease or scope"),
-            LeaseError::Expired => f.write_str("lease expired"),
-            LeaseError::Revoked => f.write_str("lease revoked"),
-            LeaseError::UnknownLease => f.write_str("unknown lease"),
-            LeaseError::UnknownScope => f.write_str("unknown scope"),
-            LeaseError::TtlRefused => f.write_str("ttl is zero or longer than the policy allows"),
-            LeaseError::TooManyLeases => write!(f, "more than {MAX_LEASES} leases"),
-            LeaseError::Malformed(what) => write!(f, "malformed {what}"),
-            LeaseError::Unseal => f.write_str("sealed secret did not open"),
-            LeaseError::Random => f.write_str("random source failed"),
-        }
-    }
-}
-
-impl std::error::Error for LeaseError {}
-
-/// Check a scope name: 1 to [`MAX_SCOPE_LEN`] bytes of ASCII letters, digits and `._/:-`.
-pub fn check_scope(scope: &str) -> Result<(), LeaseError> {
-    let ok = !scope.is_empty()
-        && scope.len() <= MAX_SCOPE_LEN
-        && scope
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b));
-    if ok {
-        Ok(())
-    } else {
-        Err(LeaseError::Malformed("scope".into()))
-    }
+/// A fresh lease handle from the random source.
+fn random_lease_id() -> Result<LeaseId, LeaseError> {
+    let mut b = [0u8; LEASE_ID_BYTES];
+    getrandom::fill(&mut b).map_err(|_| LeaseError::Random)?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    LeaseId::parse(&hex)
 }
 
 /// Which uid may lease which scope, and the longest ttl for each pair. Empty by default: nothing is allowed.
@@ -344,7 +211,7 @@ impl LeaseStore {
             return Err(LeaseError::TooManyLeases);
         }
         let id = loop {
-            let id = LeaseId::random()?;
+            let id = random_lease_id()?;
             if !st.leases.contains_key(&id) {
                 break id;
             }
@@ -385,7 +252,7 @@ impl LeaseStore {
             .kms
             .decrypt(&sealed.key_id, &sealed.context, &sealed.envelope)
             .map_err(|_| LeaseError::Unseal)?;
-        Ok(Secret(plain))
+        Ok(Secret::new(plain))
     }
 
     /// Revoke a lease held by `uid`. Revoking twice is not an error. Other leases are untouched.
