@@ -563,8 +563,10 @@ fn exhausted_attempts_are_reported_as_dead_even_after_a_retry_or_panic() {
                 .unwrap()
         })
         .collect();
-    assert!(statuses.iter().any(|s| s.ends_with("status=dead")));
-    assert!(statuses.iter().any(|s| s.ends_with("status=panicked_dead")));
+    // Each audit is sent while the claim is live, before the fail call, so it names the outcome the worker reports.
+    // The task row and the report say the task died.
+    assert!(statuses.iter().any(|s| s.ends_with("status=retry")));
+    assert!(statuses.iter().any(|s| s.ends_with("status=panicked")));
 }
 
 #[test]

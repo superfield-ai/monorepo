@@ -351,6 +351,7 @@ impl Api for QuicWorkerApi {
                 "worker_id": self.scope.worker_id,
                 "incarnation": self.scope.incarnation,
                 "task_id": record.task_id,
+                "token": record.token,
                 "record_agent_type": record.agent_type,
                 "operation": record.operation,
                 "input_hash": record.input_hash,

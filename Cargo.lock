@@ -4980,6 +4980,7 @@ dependencies = [
  "melt-cred",
  "melt-data",
  "melt-pg",
+ "melt-queue",
  "melt-quic",
  "melt-runtime",
  "serde_json",
