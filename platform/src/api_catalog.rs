@@ -545,20 +545,6 @@ const OPERATIONS: &[OpDef] = &[
         )
     },
     // ---- owner: the recovery-key holder, by proof of possession ----
-    // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: this catalog entry names the deleted open
-    // `GET /v1/recovery-keys/status`; drop it (the member `GET /v1/me` entry carries the same fields).
-    OpDef {
-        entity: Some("RecoveryKeyStatus"),
-        authority: "none; the tenant is named in the query",
-        ..op(
-            "recovery_key.status",
-            Audience::Owner,
-            "GET",
-            "/v1/recovery-keys/status?tenant_id={tenant_id}",
-            Effect::Read,
-            "Whether the tenant has an active recovery key and its fingerprint.",
-        )
-    },
     OpDef {
         body: Some("recovery_key.challenge"),
         authority: "a fresh challenge signed by the active recovery key",
@@ -678,13 +664,6 @@ fn entity_schema(name: &str) -> Value {
         "BillingPage" => json!({
             "name": "BillingPage",
             "fields": [field("currency", "text"), field("owed_minor", "integer"), field("balance_minor", "integer")],
-        }),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: drop the RecoveryKeyStatus entity schema with the
-        // catalog entry.
-        "RecoveryKeyStatus" => json!({
-            "name": "RecoveryKeyStatus",
-            "fields": [field("tenant_id", "id"), field("recovery_ready", "boolean"), field("status", "text"),
-                field("active_key_fingerprint", "text")],
         }),
         _ => json!({ "name": name, "fields": [] }),
     }

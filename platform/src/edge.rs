@@ -166,9 +166,6 @@ pub fn auth_layer(
     // canonical path. So `req.path()` here is the string the router matches: `POST /v1/tokens/` or `POST //v1/tokens`
     // never reaches `mint_token` through the ordinary-token arm below (melt/docs/design/http.md, "One path reading").
     Arc::new(move |req: Request, next: Next| match req.path() {
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: an open route that writes a row (pairings, every
-        // `*/challenges`, claims, sessions, recoveries, enrollments, restores, browser sessions) passes a per-peer
-        // rate limiter first (reusable melt-http middleware, Platform's limits); a burst past it answers 429.
         path if is_open(path) => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
@@ -223,6 +220,29 @@ pub(crate) fn issue_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The open routes that write a row: a pairing, a challenge, or the record a challenge or a proof leaves. Each takes
+/// no credential, so each is rate limited per source before anything else runs (`quota::OpenRouteRate`, melt-http's
+/// `rate_limit_paths`): a burst past the limit answers 429 and writes nothing (`platform/docs/onboarding.md`,
+/// section 2). Rows the routes leave are purged once their challenge or pairing expires
+/// (`Registry::purge_expired_onboarding`).
+pub const RATE_LIMITED_OPEN_ROUTES: &[&str] = &[
+    "/v1/pairings",
+    "/v1/claims/challenges",
+    "/v1/claims",
+    "/v1/sessions/challenges",
+    "/v1/sessions",
+    "/v1/recoveries/challenges",
+    "/v1/recoveries",
+    "/v1/recovery-keys/challenges",
+    "/v1/recovery-keys",
+    "/v1/agent-enrollments/challenges",
+    "/v1/agent-enrollments",
+    "/v1/organization-restores/challenges",
+    "/v1/organization-restores",
+    "/v1/browser-sessions/challenges",
+    "/v1/browser-sessions",
+];
+
 fn is_open(path: &str) -> bool {
     matches!(
         path,
@@ -236,9 +256,6 @@ fn is_open(path: &str) -> bool {
             | "/v1/recoveries"
             | "/v1/recovery-keys/challenges"
             | "/v1/recovery-keys"
-            // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: the open recovery-key status route is deleted
-            // (`GET /v1/me` answers the same fields to an authenticated caller); drop it from the open list.
-            | "/v1/recovery-keys/status"
             | "/v1/agent-enrollments/challenges"
             | "/v1/agent-enrollments"
             | "/v1/organization-restores/challenges"
@@ -364,8 +381,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s21, s22) = (l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
-    // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: drop rk3; only the deleted `GET /v1/recovery-keys/status` route uses it.
-    let (rk1, rk2, rk3) = (l.clone(), l.clone(), l.clone());
+    let (rk1, rk2) = (l.clone(), l.clone());
     let (en1, en2) = (l.clone(), l.clone());
     let (or1, or2) = (l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
@@ -418,11 +434,6 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/recovery-keys", move |req| {
             recovery_key_submit(rk2.clone(), req)
-        })
-        // SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: delete the open `GET /v1/recovery-keys/status`
-        // route (PLAT-N-12 oracle: it serves any tenant's recovery-key fingerprint with no credential).
-        .get("/v1/recovery-keys/status", move |req| {
-            recovery_key_status(rk3.clone(), req)
         })
         .post("/v1/agent-enrollments/challenges", move |req| {
             agent_enrollment_challenge(en1.clone(), req)
@@ -1069,9 +1080,8 @@ async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
         Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: claims.rs (the open claim challenge) may drop or defer
-        // this refusal so enrolled and unknown keys answer alike; keep this mapping in step (and the sf CLI's
-        // `invalid_recovery_public_key` arm in src/bin/sf/main.rs).
+        // A malformed recovery key, or the agent key itself. Whether it is an agent's key is answered at
+        // `POST /v1/claims`, so this route answers an enrolled key and an unknown one alike.
         Some((400, reply)) if refusal(&reply).reason == "invalid_recovery_public_key" => {
             error(StatusCode::BAD_REQUEST, "invalid_recovery_public_key")
         }
@@ -1146,13 +1156,18 @@ async fn claim_submit(api: Arc<Api>, req: Request) -> Response {
         }
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
+        // Both proofs held, and the recovery key is an agent's key. Only the holder of both keys learns it.
+        Some((400, body)) if refusal(&body).reason == "invalid_recovery_public_key" => {
+            error(StatusCode::BAD_REQUEST, "invalid_recovery_public_key")
+        }
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),
     }
 }
 
-/// `POST /v1/sessions/challenges` with `{"public_key": ".."}`, for an agent that has claimed before.
+/// `POST /v1/sessions/challenges` with `{"public_key": ".."}`, for an agent that has claimed before. Any
+/// well-formed key gets a challenge, enrolled or not: `POST /v1/sessions` decides, after the proof.
 async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
     let body: KeyBody = match json_body(req, "public_key_required").await {
@@ -1165,11 +1180,6 @@ async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "session.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: this is the public enrollment oracle for
-        // POST /v1/sessions/challenges; claims.rs (session challenge) changes what the worker answers, so this arm must
-        // answer what an enrolled key gets (and the sf CLI's pair_again handling follows).
-        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
-        Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),
@@ -1189,6 +1199,8 @@ async fn session_submit(api: Arc<Api>, req: Request) -> Response {
             None => worker_down(),
         },
         Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
+        // The proof held, and no live agent holds the key. Only the key's holder learns it.
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
@@ -1197,8 +1209,9 @@ async fn session_submit(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
-/// `POST /v1/recoveries/challenges` with `{"public_key": "..", "pairing_address": ".."}`. The key must be an
-/// enrolled agent's, and the address a live, unclaimed one from a new browser.
+/// `POST /v1/recoveries/challenges` with `{"public_key": "..", "pairing_address": ".."}`. The address must be a
+/// live, unclaimed one from a new browser. Any well-formed key gets a challenge, enrolled or not, but only an
+/// enrolled agent's can complete a recovery.
 async fn recovery_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
     let body: AddressKeyBody = match json_body(req, "pairing_address_and_public_key_required").await
@@ -1213,11 +1226,6 @@ async fn recovery_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "recovery.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: public `unknown_agent` for POST /v1/recoveries/challenges
-        // is the enrollment oracle; change it with the claims.rs recovery challenge refusal.
-        Some((404, reply)) if refusal(&reply).reason == "agent" => {
-            error(StatusCode::NOT_FOUND, "unknown_agent")
-        }
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
         Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
@@ -1259,9 +1267,6 @@ async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
             json(StatusCode::CONFLICT, &doc)
         }
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: public `unknown_agent` for POST /v1/recoveries is the
-        // enrollment oracle; change it with the claims.rs recovery submit refusal.
-        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
@@ -1297,18 +1302,10 @@ async fn recovery_key_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "recovery_key.challenge", &ask, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
-        // SCOUT(platform-onboarding-rate-limit-and-purge) EDIT: the edge turns the worker's `unknown_tenant` and
-        // `recovery_not_provisioned` into two distinct public codes on an open route (and `409 already_enrolled` below),
-        // which is the tenant-existence oracle; when claims.rs answers one refusal, collapse these arms to the same one.
-        Some((404, reply)) if refusal(&reply).reason == "unknown_tenant" => {
-            error(StatusCode::NOT_FOUND, "unknown_tenant")
-        }
-        Some((404, _)) => error(StatusCode::NOT_FOUND, "recovery_not_provisioned"),
         // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: dead once the claims.rs `provision` branches are
         // deleted; nothing else refuses `403 recovery_key_bound_at_claim`.
         Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
-        // A `restore` approval for a key an agent ever held.
-        Some((409, _)) => error(StatusCode::CONFLICT, "already_enrolled"),
+        // An unknown tenant, and a key that is not the tenant's active recovery key, get this one refusal.
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "key_mismatch"),
         Some((400, reply)) => {
             let r = refusal(&reply).reason;
@@ -1369,56 +1366,6 @@ async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
             error(StatusCode::BAD_REQUEST, "invalid_target_public_key")
         }
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_proof"),
-        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
-        _ => worker_down(),
-    }
-}
-
-// SCOUT(platform-onboarding-rate-limit-and-purge) REMOVE: delete this handler with its route; callers move to
-// `GET /v1/me` (`src/bin/sf/main.rs` recovery-key status, `api_catalog.rs` catalog entry).
-/// `GET /v1/recovery-keys/status?tenant_id=...`
-async fn recovery_key_status(api: Arc<Api>, req: Request) -> Response {
-    let trace = trace_of(&req);
-    let tenant_id = if let Some(q) = req.head.uri.query() {
-        q.split('&')
-            .find_map(|pair| pair.strip_prefix("tenant_id="))
-            .map(str::to_string)
-    } else {
-        None
-    };
-    let tenant_id = match tenant_id {
-        Some(t) => t,
-        None => {
-            if let Some(claims) = &req.ctx.claims {
-                let ask = wire::AgentRef {
-                    agent_id: claims.sub.clone(),
-                };
-                match worker_call(&api, "agent.get", &ask, &trace).await {
-                    Some((200, body)) => match self::reply::<wire::Agent>(&body) {
-                        Some(agent) => match agent.tenant_id {
-                            Some(t) => t,
-                            None => return error(StatusCode::BAD_REQUEST, "agent_has_no_tenant"),
-                        },
-                        None => return worker_down(),
-                    },
-                    _ => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
-                }
-            } else {
-                return error(StatusCode::BAD_REQUEST, "tenant_id_required");
-            }
-        }
-    };
-    let query = serde_json::json!({ "tenant_id": tenant_id });
-    match worker_call(&api, "recovery_key.status", &query, &trace).await {
-        Some((200, reply)) => match self::reply::<wire::RecoveryKeyStatus>(&reply) {
-            Some(status) => json(
-                StatusCode::OK,
-                &serde_json::to_value(status).unwrap_or_default(),
-            ),
-            None => worker_down(),
-        },
-        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_tenant"),
-        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_tenant_id"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),
     }

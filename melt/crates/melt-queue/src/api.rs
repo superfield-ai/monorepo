@@ -33,6 +33,12 @@
 //! type the op does not allow, and runs the same live-claim proof as both payload directions, all before the app's
 //! handler runs. The handler gets the bound [`WorkerBinding`], the proven task id and the JSON body. A name can
 //! never shadow a built-in op, and an unregistered name still answers `404 unsupported_op`.
+//!
+//! `worker.audit` records a worker's hash-only account of one task run in the durable audit log. It binds the caller
+//! like every worker op, refuses a task another worker holds (`403 claim_owner_mismatch`), and refuses a token that is
+//! not the live claim of the task (`409 invalid_token`) with [`crate::Queue::live_claim_task`]. A refused call writes
+//! nothing. The handler keeps no copy of an audit, except the bounded test list behind the `recorded-audits` feature
+//! ([`MAX_RECORDED_AUDITS`]).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -197,7 +203,14 @@ pub struct ControllerBinding {
     pub tenant: String,
 }
 
-/// Hash-only audit record received from an authenticated worker through `worker.audit`.
+/// The most audits [`WorkerApiHandler::recorded_audits`] keeps. The oldest goes first, so a worker that loops
+/// `worker.audit` cannot grow the list.
+#[cfg(any(test, feature = "recorded-audits"))]
+pub const MAX_RECORDED_AUDITS: usize = 1024;
+
+/// Hash-only audit record received from an authenticated worker through `worker.audit`. Kept in memory only for
+/// tests, behind the `recorded-audits` feature.
+#[cfg(any(test, feature = "recorded-audits"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedWorkerAudit {
     pub tenant: String,
@@ -240,7 +253,8 @@ pub struct WorkerApiHandler {
     controllers_by_peer: RwLock<HashMap<String, ControllerBinding>>,
     listeners: Mutex<HashMap<String, ListenerEntry>>,
     claim_memos: Mutex<ClaimMemos>,
-    audits: Mutex<Vec<RecordedWorkerAudit>>,
+    #[cfg(any(test, feature = "recorded-audits"))]
+    audits: Mutex<std::collections::VecDeque<RecordedWorkerAudit>>,
     enforce_caller_binding: AtomicBool,
     wake_reconnect_query: AtomicBool,
     wake_outage: AtomicBool,
@@ -354,7 +368,8 @@ impl WorkerApiHandler {
             controllers_by_peer: RwLock::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
             claim_memos: Mutex::new(HashMap::new()),
-            audits: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "recorded-audits"))]
+            audits: Mutex::new(std::collections::VecDeque::new()),
             enforce_caller_binding: AtomicBool::new(true),
             wake_reconnect_query: AtomicBool::new(true),
             wake_outage: AtomicBool::new(false),
@@ -676,11 +691,15 @@ impl WorkerApiHandler {
         self.reconnect_snapshots.load(Ordering::SeqCst)
     }
 
+    /// The accepted `worker.audit` records, oldest first: at most the last [`MAX_RECORDED_AUDITS`].
+    #[cfg(any(test, feature = "recorded-audits"))]
     pub fn recorded_audits(&self) -> Vec<RecordedWorkerAudit> {
         self.audits
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Whether `worker_id` has an open wake listener. It is true only once `LISTEN` is active on that session, so
@@ -1746,13 +1765,34 @@ impl WorkerApiHandler {
         json_response(200, json!({ "accepted": accepted, "dropped": dropped }))
     }
 
+    /// Serve one `worker.audit`. Every refusal comes before anything is written, in this order: the caller binding
+    /// and the claim owner (`401`/`403`, as for `worker.complete`), the live-claim proof of `task_id` with `token`
+    /// (`409 invalid_token`, [`crate::Queue::live_claim_task`]), a record agent type other than the bound one
+    /// (`403 type_mismatch`), and a malformed hash (`400 invalid_hash`).
     fn handle_audit(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
-        let require_inc = !scope.incarnation.is_empty();
-        let bound = match self.authorize_worker_call(peer, scope, require_inc) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        let bound = match self.authorize_task_call(peer, scope, &task_id) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
-        let task_id = str_field(req, "task_id");
+        match self.queue.live_claim_task(
+            &task_id,
+            &token,
+            &bound.agent_type,
+            &bound.worker_id,
+            &bound.incarnation,
+        ) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return self.reject(
+                    409,
+                    "invalid_token",
+                    "the claim token is not the live claim of this task",
+                )
+            }
+            Err(e) => return map_queue_error(e),
+        }
         let agent_type = str_field(req, "record_agent_type");
         let operation = str_field(req, "operation");
         let input_hash = str_field(req, "input_hash");
@@ -1771,21 +1811,24 @@ impl WorkerApiHandler {
                 json!({ "error": "invalid_hash", "message": "audit hashes must be 64 lowercase hex characters" }),
             );
         }
-        let rec = RecordedWorkerAudit {
-            tenant: bound.tenant.clone(),
-            worker_id: bound.worker_id.clone(),
-            incarnation: bound.incarnation.clone(),
-            task_id: task_id.clone(),
-            agent_type: bound.agent_type.clone(),
-            operation: operation.clone(),
-            input_hash,
-            output_hash,
-            status: status.clone(),
-        };
-        self.audits
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(rec);
+        #[cfg(any(test, feature = "recorded-audits"))]
+        {
+            let mut audits = self.audits.lock().unwrap_or_else(|p| p.into_inner());
+            if audits.len() >= MAX_RECORDED_AUDITS {
+                audits.pop_front();
+            }
+            audits.push_back(RecordedWorkerAudit {
+                tenant: bound.tenant.clone(),
+                worker_id: bound.worker_id.clone(),
+                incarnation: bound.incarnation.clone(),
+                task_id: task_id.clone(),
+                agent_type: bound.agent_type.clone(),
+                operation: operation.clone(),
+                input_hash,
+                output_hash,
+                status: status.clone(),
+            });
+        }
         if let Some(audit) = &self.audit {
             let _ = audit.record(&AuditEntry {
                 action: format!("worker.{operation}.{status}"),

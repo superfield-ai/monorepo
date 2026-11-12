@@ -10,7 +10,8 @@ use melt_auth::authenticator::{Authenticator, RevocationStore};
 use melt_auth::ratelimit::{BucketConfig, RateLimiter};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
 use melt_http::{
-    bearer_auth, full, rate_limit, stream, text, Router, Server, Span, StatusCode, TlsConfig,
+    bearer_auth, full, rate_limit, rate_limit_paths, stream, text, Router, Server, Span,
+    StatusCode, TlsConfig,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -372,6 +373,27 @@ async fn rate_limit_returns_429_with_retry_after() {
     let r = get(srv.addr, "/hello", "").await;
     assert_eq!(r.status, 429);
     assert!(r.header("retry-after").unwrap().parse::<u64>().unwrap() >= 1);
+    srv.stop().await;
+}
+
+/// Only the named paths are limited, by peer: a burst on one answers 429 before its handler runs, while every other
+/// path passes and costs no token. Defeat run: with the path check removed, `/other` is refused too.
+#[tokio::test]
+async fn rate_limit_paths_limits_only_the_named_paths_per_peer() {
+    let limiter = Arc::new(RateLimiter::new(BucketConfig {
+        capacity: 2,
+        refill_per_sec: 0.01,
+        max_keys: 100,
+    }));
+    let srv = start(Server::new(app()).layer(rate_limit_paths(limiter, &["/hello"]))).await;
+    assert_eq!(get(srv.addr, "/hello", "").await.status, 200);
+    assert_eq!(get(srv.addr, "/hello", "").await.status, 200);
+    let r = get(srv.addr, "/hello", "").await;
+    assert_eq!(r.status, 429);
+    assert!(r.header("retry-after").unwrap().parse::<u64>().unwrap() >= 1);
+    for _ in 0..5 {
+        assert_ne!(get(srv.addr, "/other", "").await.status, 429);
+    }
     srv.stop().await;
 }
 

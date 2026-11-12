@@ -14,6 +14,10 @@
 //! * A request that stores nothing on refusal: the whole call runs in one transaction.
 //!
 //! `flow.log.replay` answers every stored record in order, with the digest the execution began with.
+//!
+//! A step reply is never stored in the clear. `register` takes the product's [`ReplyProtection`]: each
+//! `step_finished` record is sealed before insert and opened on replay (and before the `seq_conflict` comparison),
+//! so the worker sends and receives plain `encode_line` text. See `reply_protection` for the stored format.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +29,7 @@ use melt_queue::api::{AppOpCall, AppOpError, WorkerApiHandler};
 use serde_json::{json, Value};
 
 use crate::log_store::{OP_APPEND, OP_REPLAY};
+use crate::reply_protection::{ReplyProtection, SealError};
 
 /// How long an op waits for a pooled connection.
 const POOL_WAIT: Duration = Duration::from_secs(10);
@@ -48,22 +53,26 @@ pub fn apply(admin: &mut Connection, app_role: &str) -> Result<(), PgError> {
     Ok(())
 }
 
-/// Register both ops for `agent_types`. Call it before the server serves.
+/// Register both ops for `agent_types`, storing step replies as `replies` says. Call it before the server serves.
+/// There is no plaintext choice: take [`ReplyProtection::encrypted`] unless the product keeps replies in its own
+/// store.
 pub fn register(
     handler: &WorkerApiHandler,
     pool: Pool,
     agent_types: &[&str],
+    replies: ReplyProtection,
 ) -> Result<(), AppOpError> {
     let append_pool = pool.clone();
+    let append_replies = replies.clone();
     handler.register_app_op(
         OP_APPEND,
         agent_types,
-        Arc::new(move |call: &AppOpCall| answer(append(&append_pool, call))),
+        Arc::new(move |call: &AppOpCall| answer(append(&append_pool, &append_replies, call))),
     )?;
     handler.register_app_op(
         OP_REPLAY,
         agent_types,
-        Arc::new(move |call: &AppOpCall| answer(replay(&pool, call))),
+        Arc::new(move |call: &AppOpCall| answer(replay(&pool, &replies, call))),
     )
 }
 
@@ -76,6 +85,12 @@ enum Refusal {
 impl From<PgError> for Refusal {
     fn from(e: PgError) -> Self {
         Refusal::Pg(e)
+    }
+}
+
+impl From<SealError> for Refusal {
+    fn from(e: SealError) -> Self {
+        Refusal::Status(500, "reply_protection_failed", e.to_string())
     }
 }
 
@@ -102,7 +117,7 @@ fn text_of<'a>(v: &'a Value, key: &str) -> Result<&'a str, Refusal> {
         .ok_or_else(|| bad(format!("{key} must be text")))
 }
 
-fn append(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
+fn append(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Value, Refusal> {
     let digest = text_of(&call.body, "flow_digest")?;
     let mut incoming = Vec::new();
     for line in call
@@ -151,10 +166,9 @@ fn append(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
                      where tenant = $1 and execution_id = $2 and seq = $3::bigint",
                     &[Some(tenant), Some(execution), Some(&seq)],
                 )?;
-                let same = existing.rows[0][0]
-                    .as_deref()
-                    .and_then(|t| decode_line(t).ok())
-                    .is_some_and(|have: LogRecord| &have == record);
+                let stored = existing.rows[0][0].as_deref().unwrap_or_default();
+                let same = decode_line(&replies.open(tenant, execution, stored)?)
+                    .is_ok_and(|have: LogRecord| &have == record);
                 if !same {
                     return Err(Refusal::Status(
                         409,
@@ -164,6 +178,7 @@ fn append(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
                 }
             } else if record.seq == next {
                 let seq = record.seq.to_string();
+                let sealed = replies.seal(tenant, execution, text)?;
                 tx.query(
                     "insert into flow_events (tenant, execution_id, seq, flow_digest, record) \
                      values ($1, $2, $3::bigint, $4, $5::jsonb)",
@@ -172,7 +187,7 @@ fn append(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
                         Some(execution),
                         Some(&seq),
                         Some(digest),
-                        Some(text),
+                        Some(&sealed),
                     ],
                 )?;
                 next += 1;
@@ -189,21 +204,24 @@ fn append(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
     })
 }
 
-fn replay(pool: &Pool, call: &AppOpCall) -> Result<Value, Refusal> {
+fn replay(pool: &Pool, replies: &ReplyProtection, call: &AppOpCall) -> Result<Value, Refusal> {
+    let tenant = call.binding.tenant.as_str();
+    let execution = call.task_id.as_str();
     let mut conn = pool.get(POOL_WAIT)?;
     let rows = conn.query(
         "select flow_digest, record::text from flow_events \
          where tenant = $1 and execution_id = $2 order by seq",
-        &[
-            Some(call.binding.tenant.as_str()),
-            Some(call.task_id.as_str()),
-        ],
+        &[Some(tenant), Some(execution)],
     )?;
     let digest = rows.rows.first().and_then(|r| r[0].clone());
-    let records: Vec<Value> = rows
+    let records = rows
         .rows
         .iter()
-        .map(|r| json!(r[1].clone().unwrap_or_default()))
-        .collect();
+        .map(|r| {
+            replies
+                .open(tenant, execution, r[1].as_deref().unwrap_or_default())
+                .map(Value::String)
+        })
+        .collect::<Result<Vec<Value>, SealError>>()?;
     Ok(json!({ "flow_digest": digest, "records": records }))
 }

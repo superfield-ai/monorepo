@@ -114,7 +114,6 @@ A Git client trusts a private authority through `http.sslCAInfo`. The test `test
 
 This is Platform policy, decided for the `platform-git-quotas` feature. The values are policy defaults. An operator changes them through the settings below. Every tenant gets the same caps. A per-tenant override does not exist yet.
 
-<!-- SCOUT(platform-onboarding-rate-limit-and-purge) DOC: document the per-peer open-route rate limit beside the push limits: its policy default, the `PLATFORM_OPEN_ROUTE_RATE` setting, and that the edge enforces it (as a row of the table below or a section of its own). -->
 | Cap | Default | Setting | Enforced by |
 | --- | --- | --- | --- |
 | Size of one repository | 1 GiB | `PLATFORM_GIT_REPO_MAX_BYTES` | Worker |
@@ -129,6 +128,22 @@ This is Platform policy, decided for the `platform-git-quotas` feature. The valu
 5. **The push rate is counted per tenant.** A push is one `POST .../git-receive-pack`. The edge keeps a token bucket per tenant, from melt-auth's rate limiter. It asks the worker for the pushing agent's tenant, so every agent of one tenant draws on one budget. A development token, or an agent with no tenant yet, has its own bucket. A push over the rate answers `429` with `Retry-After` in whole seconds. The body says the cap and the wait. The worker never carries out a refused push.
 6. **The rate counters live in the edge's memory.** A restart resets them. Several edge processes would each keep their own counters.
 7. **A bad setting stops the server at startup.** Each setting must be a whole number of at least 1.
+
+### Open-route rate limit
+
+This is Platform policy, decided for the `platform-onboarding-rate-limit-and-purge` feature. [Onboarding](onboarding.md#2-cli-and-key-claim) requires rate limits on pairing. Every open route that writes a row takes no credential, so each is limited per source before anything else runs.
+
+| Cap | Default | Setting | Enforced by |
+| --- | --- | --- | --- |
+| Open-route requests from one source | 60 at once, and 60 per minute | `PLATFORM_OPEN_ROUTE_RATE` | Edge |
+
+1. **Which routes.** `POST` to `/v1/pairings`, `/v1/claims/challenges`, `/v1/claims`, `/v1/sessions/challenges`, `/v1/sessions`, `/v1/recoveries/challenges`, `/v1/recoveries`, `/v1/recovery-keys/challenges`, `/v1/recovery-keys`, `/v1/agent-enrollments/challenges`, `/v1/agent-enrollments`, `/v1/organization-restores/challenges`, `/v1/organization-restores`, `/v1/browser-sessions/challenges` and `/v1/browser-sessions` (`edge::RATE_LIMITED_OPEN_ROUTES`). Open routes that write nothing, such as a pairing page or the discovery document, are not limited.
+2. **One budget per source.** The edge keeps one token bucket per peer address, shared by every limited route, from melt-http's `rate_limit_paths` and melt-auth's rate limiter. It is the outermost layer, so a request over the rate answers `429` with `Retry-After` in whole seconds, and its handler never runs: it writes no row. Behind a proxy the peer is the proxy, so every client behind it shares one budget.
+3. **The counters live in the edge's memory.** A restart resets them. Several edge processes would each keep their own.
+4. **Expired rows are purged.** The worker deletes what the open routes left once it can no longer be used, every `PLATFORM_ONBOARDING_PURGE_SECS` seconds (default 300): pairings that expired unclaimed and unrevoked, then the claim, browser-session, recovery-key, enrollment and unfinished recovery records whose challenge expired, then melt-auth's expired challenges (`Registry::purge_expired_onboarding`). A claimed or revoked address, a completed recovery, and a restoration are kept. An expired pairing address that was purged answers `404` instead of `410`, and its browser key may register again.
+5. **A bad setting stops the server at startup.** Each setting must be a whole number of at least 1. The purge interval is at most 86400.
+
+Tests: `a_burst_past_the_open_route_limit_answers_429_and_writes_nothing` and `expired_onboarding_rows_are_purged` in `tests/claims.rs`.
 
 ### Git audit records
 

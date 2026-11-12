@@ -599,13 +599,31 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.error(), "conflict");
     assert_eq!(agents_in(&mut api, &org.tenant), 4);
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: `409 already_enrolled` on the open enrollment challenge
-    // route tells a caller the key exists; once it answers one refusal, assert that refusal here.
-    // A second approval of an enrolled key gets no second agent.
+    // A second approval of an enrolled key gets no second agent. The open challenge route answers an enrolled key
+    // as it answers an unknown one; the submission, with both proofs, refuses it.
     let (_, addr_again, _) = pairing(&api);
+    let fresh = enrollment_challenge(&api, &org.tenant, &addr_again, &public_of(&new_key()));
     let r = enrollment_challenge(&api, &org.tenant, &addr_again, &public_of(&x));
+    assert_eq!((r.status, fresh.status), (201, 201), "{}", r.body);
+    let again = approval(&api, &org.tenant, &org.owner_public, &public_of(&x)).json();
+    let r = call(
+        &api,
+        "POST",
+        "/v1/agent-enrollments",
+        None,
+        Some(&submission(&org.tenant, &again, &org.owner, &r.json(), &x)),
+    );
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.error(), "already_enrolled");
+    assert_eq!(agents_in(&mut api, &org.tenant), 4);
+    // An unknown tenant gets the same challenge as a real one, and nothing is recorded for it.
+    let r = enrollment_challenge(
+        &api,
+        &uuid::Uuid::new_v4().to_string(),
+        &addr_again,
+        &public_of(&new_key()),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
 
     // Replay: the winning submission again is refused, and changes nothing.
     let r = call(&api, "POST", "/v1/agent-enrollments", None, Some(&win));
@@ -673,22 +691,22 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
         &state_b,
     );
     assert!(err.contains("key_mismatch"), "{err}");
-    // SCOUT(platform-onboarding-rate-limit-and-purge) TEST: this reads the deleted open
-    // `GET /v1/recovery-keys/status`; read the same fields from `GET /v1/me` with the owner's agent session.
-    // The owner's key is still the tenant's only, active authority, and still approves.
-    let status = call(
+    // The owner's key is still the tenant's only, active authority, and still approves. Only a member's session
+    // reads it: there is no open status route.
+    let status = call(&api, "GET", "/v1/me", Some(&x_token), None).json();
+    assert_eq!(status["recovery_ready"], true);
+    assert_eq!(
+        status["recovery_key_fingerprint"],
+        json!(org.owner_fingerprint)
+    );
+    let r = call(
         &api,
         "GET",
         &format!("/v1/recovery-keys/status?tenant_id={}", org.tenant),
         None,
         None,
-    )
-    .json();
-    assert_eq!(status["status"], "active");
-    assert_eq!(
-        status["active_key_fingerprint"],
-        json!(org.owner_fingerprint)
     );
+    assert_eq!(r.status, 401, "the open status route is gone: {}", r.body);
     sf_ok(
         &[
             "recovery-key",
