@@ -437,7 +437,10 @@ fn admin_bootstraps_from_ccsd_creates_a_user_who_signs_in_restricted_adds_a_pass
 
     // Alice registers a passkey on her own subject, and it signs her in.
     let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
-    let options = pk.begin_own_registration(&alice, "alice").unwrap();
+    let up = pw.step_up(&alice, &one_time, IP).unwrap();
+    let options = pk
+        .begin_own_registration(&alice, "alice", Some(&up))
+        .unwrap();
     pk.finish_own_registration(&alice, "alice", a.register(&options).as_bytes())
         .unwrap();
     let options = pk.begin_assertion("alice", IP).unwrap();
@@ -543,10 +546,13 @@ fn defeat_run_registering_a_passkey_on_another_subject_is_refused() {
             "{r:?}"
         )
     };
-    not_own(pk.begin_own_registration(&alice, "bob"));
+    not_own(pk.begin_own_registration(&alice, "bob", None));
     // A ceremony alice started for herself cannot finish on bob.
     let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
-    let options = pk.begin_own_registration(&alice, "alice").unwrap();
+    let up = pw.step_up(&alice, &one_time, IP).unwrap();
+    let options = pk
+        .begin_own_registration(&alice, "alice", Some(&up))
+        .unwrap();
     not_own(pk.finish_own_registration(&alice, "bob", a.register(&options).as_bytes()));
     assert_eq!(
         env.admin_conn("superfield_app")
@@ -589,7 +595,10 @@ fn passkey_sign_in_is_restricted_while_the_password_is_must_rotate_and_full_afte
         .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
         .unwrap();
     let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
-    let options = pk.begin_own_registration(&claims, "alice").unwrap();
+    let up = pw.step_up(&claims, &one_time, IP).unwrap();
+    let options = pk
+        .begin_own_registration(&claims, "alice", Some(&up))
+        .unwrap();
     pk.finish_own_registration(&claims, "alice", a.register(&options).as_bytes())
         .unwrap();
 
@@ -690,7 +699,10 @@ fn defeat_run_passkey_sign_in_of_a_must_rotate_subject_reaching_an_ordinary_rout
         .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
         .unwrap();
     let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
-    let options = pk.begin_own_registration(&claims, "alice").unwrap();
+    let up = pw.step_up(&claims, &one_time, IP).unwrap();
+    let options = pk
+        .begin_own_registration(&claims, "alice", Some(&up))
+        .unwrap();
     pk.finish_own_registration(&claims, "alice", a.register(&options).as_bytes())
         .unwrap();
     let options = pk.begin_assertion("alice", IP).unwrap();
@@ -1071,7 +1083,10 @@ fn the_pre_issue_hook_refuses_a_disabled_account_on_every_sign_in_path() {
         .authenticate_for(&restricted.session.token, RestrictedAction::RegisterPasskey)
         .unwrap();
     let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
-    let options = pk.begin_own_registration(&claims, "alice").unwrap();
+    let up = pw.step_up(&claims, &alice_pw, IP).unwrap();
+    let options = pk
+        .begin_own_registration(&claims, "alice", Some(&up))
+        .unwrap();
     pk.finish_own_registration(&claims, "alice", a.register(&options).as_bytes())
         .unwrap();
 
@@ -1471,4 +1486,295 @@ fn create_user_in_commits_or_rolls_back_with_the_callers_transaction() {
     let r: Result<(), PasswordError> =
         app.transaction(|tx| pw.create_user_in(tx, &admin, "dave", &red("short")));
     assert!(matches!(r, Err(PasswordError::Weak(_))));
+}
+
+// ---- passkey step-up, list, and remove (docs/decisions.md, 2026-11-12) ----
+
+/// Create `subject`, rotate its one-time password, and return its full-session claims and its rotated password.
+fn full_user(
+    pw: &Passwords,
+    sessions: &Sessions,
+    admin: &Claims,
+    subject: &str,
+) -> (Claims, Redacted<String>) {
+    let one_time = password::generate_one_time().unwrap();
+    pw.create_user(admin, subject, &one_time).unwrap();
+    let signed = pw.sign_in(sessions, subject, &one_time, IP, &[]).unwrap();
+    let restricted = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RotatePassword)
+        .unwrap();
+    let new = red(&generate(24));
+    let full = pw
+        .rotate(sessions, &restricted, &one_time, &new, IP, &[])
+        .unwrap();
+    (sessions.authenticate(&full.token).unwrap(), new)
+}
+
+fn passkey_refusal(r: Result<impl std::fmt::Debug, PasskeyError>) -> passkey::Refusal {
+    match r {
+        Err(PasskeyError::Refused(why)) => why,
+        other => panic!("expected a passkey refusal, got {other:?}"),
+    }
+}
+
+/// Register one passkey on `subject` from its full session, with a fresh step-up. Returns its credential id.
+fn register_own(
+    pw: &Passwords,
+    pk: &Passkeys,
+    claims: &Claims,
+    password: &Redacted<String>,
+    a: &mut SoftAuthenticator,
+) -> String {
+    let up = pw.step_up(claims, password, IP).unwrap();
+    let options = pk
+        .begin_own_registration(claims, &claims.sub, Some(&up))
+        .unwrap();
+    pk.finish_own_registration(claims, &claims.sub, a.register(&options).as_bytes())
+        .unwrap()
+}
+
+fn credentials_of(env: &Env, subject: &str) -> i64 {
+    env.admin_conn("superfield_app")
+        .query(
+            "select count(*)::text from passkey_credentials where subject = $1",
+            &[Some(subject)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// A session alone cannot add a passkey to a subject that has a password: `begin_own_registration` without a step-up,
+/// with a stale one, or with one from another session is refused and audited, and nothing is stored. The defeat run
+/// for this test drops the step-up check from `Passkeys::begin_own_registration` and `register` in a scratch change.
+#[test]
+fn begin_own_registration_without_a_fresh_step_up_is_refused() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let (alice, alice_pw) = full_user(&pw, &sessions, &admin, "alice");
+    assert_eq!(pk.step_up_secs(), passkey::STEP_UP_WINDOW_SECS);
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+
+    // No step-up at all.
+    assert_eq!(
+        passkey_refusal(pk.begin_own_registration(&alice, "alice", None)),
+        passkey::Refusal::StepUpRequired
+    );
+
+    // A step-up older than the window.
+    let up = pw.step_up(&alice, &alice_pw, IP).unwrap();
+    env.clock
+        .fetch_add(passkey::STEP_UP_WINDOW_SECS + 1, Ordering::SeqCst);
+    assert_eq!(
+        passkey_refusal(pk.begin_own_registration(&alice, "alice", Some(&up))),
+        passkey::Refusal::StepUpStale
+    );
+
+    // A step-up from another session of the same subject.
+    let other = pw.sign_in(&sessions, "alice", &alice_pw, IP, &[]).unwrap();
+    let other = sessions.authenticate(&other.session.token).unwrap();
+    let up = pw.step_up(&other, &alice_pw, IP).unwrap();
+    assert_eq!(
+        passkey_refusal(pk.begin_own_registration(&alice, "alice", Some(&up))),
+        passkey::Refusal::StepUpNotThisSession
+    );
+
+    // A wrong password gives no step-up.
+    assert!(matches!(
+        pw.step_up(&alice, &red(&generate(24)), IP),
+        Err(PasswordError::Refused(Refusal::WrongPassword))
+    ));
+
+    // A ceremony started with no step-up recorded cannot finish as an own registration.
+    let options = pk.begin_registration("alice").unwrap();
+    assert_eq!(
+        passkey_refusal(pk.finish_own_registration(
+            &alice,
+            "alice",
+            a.register(&options).as_bytes()
+        )),
+        passkey::Refusal::StepUpRequired
+    );
+
+    // A step-up that ages past a shorter window between the start and the finish is refused at the finish.
+    let short = env
+        .passkeys_with(Arc::new(LoginGuard::with_defaults()))
+        .with_step_up_secs(60)
+        .unwrap();
+    let up = pw.step_up(&alice, &alice_pw, IP).unwrap();
+    let options = short
+        .begin_own_registration(&alice, "alice", Some(&up))
+        .unwrap();
+    env.clock.fetch_add(61, Ordering::SeqCst);
+    assert_eq!(
+        passkey_refusal(short.finish_own_registration(
+            &alice,
+            "alice",
+            a.register(&options).as_bytes()
+        )),
+        passkey::Refusal::StepUpStale
+    );
+    assert_eq!(credentials_of(&env, "alice"), 0);
+
+    // A fresh step-up in this session registers.
+    register_own(&pw, &pk, &alice, &alice_pw, &mut a);
+    assert_eq!(credentials_of(&env, "alice"), 1);
+
+    let audit = env.audit_actions();
+    assert!(audit.iter().any(|a| a == "password.step_up:alice:allowed"));
+    assert!(audit.iter().any(|a| a == "password.step_up:alice:denied"));
+    assert!(
+        audit
+            .iter()
+            .filter(|a| *a == "passkey.register:alice:denied")
+            .count()
+            >= 5,
+        "{audit:?}"
+    );
+    assert!(audit.iter().any(|a| a == "passkey.register:alice:allowed"));
+}
+
+#[test]
+fn the_step_up_window_is_policy_with_a_ceiling() {
+    let env = Env::new();
+    let pk = env.passkeys_with(Arc::new(LoginGuard::with_defaults()));
+    assert_eq!(pk.step_up_secs(), 300);
+    assert!(matches!(
+        env.passkeys_with(Arc::new(LoginGuard::with_defaults()))
+            .with_step_up_secs(0),
+        Err(PasskeyError::Config(_))
+    ));
+    let long = pk.with_step_up_secs(10_000).unwrap();
+    assert_eq!(long.step_up_secs(), passkey::MAX_STEP_UP_WINDOW_SECS);
+}
+
+/// list shows only the signed-in subject's passkeys. remove of another subject's passkey is refused, audited, and
+/// leaves it in place. remove of one's own needs the step-up, is audited, and the passkey no longer signs in.
+#[test]
+fn list_shows_only_the_subjects_passkeys_and_remove_of_another_subjects_is_refused_and_audited() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let (alice, alice_pw) = full_user(&pw, &sessions, &admin, "alice");
+    let (bob, bob_pw) = full_user(&pw, &sessions, &admin, "bob");
+    let mut a1 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut a2 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut b = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let first = register_own(&pw, &pk, &alice, &alice_pw, &mut a1);
+    env.clock.fetch_add(10, Ordering::SeqCst);
+    let second = register_own(&pw, &pk, &alice, &alice_pw, &mut a2);
+    let bobs = register_own(&pw, &pk, &bob, &bob_pw, &mut b);
+
+    // alice uses her first passkey once.
+    env.clock.fetch_add(10, Ordering::SeqCst);
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    pk.finish_assertion("alice", IP, a1.assert(&options).as_bytes())
+        .unwrap();
+
+    let listed = pk.list(&alice).unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            passkey::PasskeySummary {
+                credential_id: first.clone(),
+                created_at: NOW,
+                last_used_at: Some(NOW + 20),
+            },
+            passkey::PasskeySummary {
+                credential_id: second.clone(),
+                created_at: NOW + 10,
+                last_used_at: None,
+            },
+        ]
+    );
+    assert!(listed.iter().all(|p| p.credential_id != bobs));
+    assert_eq!(
+        pk.list(&bob)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.credential_id)
+            .collect::<Vec<_>>(),
+        vec![bobs.clone()]
+    );
+
+    // alice cannot remove bob's passkey, even with her own fresh step-up.
+    let up = pw.step_up(&alice, &alice_pw, IP).unwrap();
+    assert_eq!(
+        passkey_refusal(pk.remove(&alice, &bobs, Some(&up))),
+        passkey::Refusal::CredentialOfAnotherUser
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+    // Nor with bob's step-up, made in bob's session.
+    let bob_up = pw.step_up(&bob, &bob_pw, IP).unwrap();
+    assert_eq!(
+        passkey_refusal(pk.remove(&alice, &bobs, Some(&bob_up))),
+        passkey::Refusal::StepUpNotThisSession
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+
+    // Removing her own needs the step-up.
+    assert_eq!(
+        passkey_refusal(pk.remove(&alice, &first, None)),
+        passkey::Refusal::StepUpRequired
+    );
+    assert_eq!(credentials_of(&env, "alice"), 2);
+    pk.remove(&alice, &first, Some(&up)).unwrap();
+    assert_eq!(
+        pk.list(&alice)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.credential_id)
+            .collect::<Vec<_>>(),
+        vec![second.clone()]
+    );
+    // A second removal of the same passkey finds nothing.
+    assert_eq!(
+        passkey_refusal(pk.remove(&alice, &first, Some(&up))),
+        passkey::Refusal::UnknownCredential
+    );
+    // The removed passkey no longer signs in.
+    let options = pk.begin_assertion("alice", IP).unwrap();
+    assert!(pk
+        .finish_assertion("alice", IP, a1.assert(&options).as_bytes())
+        .is_err());
+
+    // A restricted session can neither list nor remove.
+    let one_time = password::generate_one_time().unwrap();
+    pw.create_user(&admin, "carol", &one_time).unwrap();
+    let signed = pw.sign_in(&sessions, "carol", &one_time, IP, &[]).unwrap();
+    let carol = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+    assert_eq!(
+        passkey_refusal(pk.list(&carol)),
+        passkey::Refusal::RestrictedSession
+    );
+    let carol_up = pw.step_up(&carol, &one_time, IP).unwrap();
+    assert_eq!(
+        passkey_refusal(pk.remove(&carol, &second, Some(&carol_up))),
+        passkey::Refusal::RestrictedSession
+    );
+
+    let audit = env.audit_actions();
+    assert!(
+        audit
+            .iter()
+            .filter(|a| **a == format!("passkey.remove:{bobs}:denied"))
+            .count()
+            == 2,
+        "{audit:?}"
+    );
+    assert!(audit.contains(&format!("passkey.remove:{first}:allowed")));
+    assert!(audit.contains(&format!("passkey.remove:{first}:denied")));
+    assert!(audit.contains(&format!("passkey.remove:{second}:denied")));
 }
