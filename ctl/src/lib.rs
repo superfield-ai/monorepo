@@ -17,7 +17,7 @@ pub use forge_core::plan;
 pub use forge_core::{
     ChecklistError, ChecklistGroup, ChecklistItem, ChecklistItemState, ChecklistOrdering,
     ClaimState, CompletionRule, Database, Feature, FeatureKind, FeatureStatus, Group, GroupChild,
-    ParallelGroup, SCHEMA_VERSION,
+    SCHEMA_VERSION,
 };
 pub use forge_git;
 
@@ -214,11 +214,11 @@ pub enum Commands {
         touchpoints: Vec<String>,
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_surfaces: Vec<String>,
-        /// Whether the feature may run beside others whose touchpoints are
-        /// disjoint. Choose by Expand-Migrate-Contract (ctl/docs/architecture.md):
-        /// additive Expand work is `true`. Omitted, it stays `false`.
-        #[arg(long, default_value = "false", action = clap::ArgAction::Set)]
-        parallel_safe: bool,
+        /// Removed by owner decision 12 November 2026 (ctl/docs/decisions.md):
+        /// every feature is presumed parallel safe. Kept hidden only so an old
+        /// script that passes it is refused loudly instead of silently.
+        #[arg(long = "parallel-safe", hide = true, allow_hyphen_values = true)]
+        removed_safety_flag: Option<String>,
     },
     SetStatus {
         id: String,
@@ -258,7 +258,8 @@ pub enum Commands {
     /// answers mean.
     ///
     /// Refused while another feature depends on the id, or a group lists it as
-    /// a child, names it as its scout feature, or has it in a parallel group —
+    /// a child, names it as its scout feature, or a barrier lists it as a
+    /// prerequisite —
     /// the refusal says which of those holds it. Undo one with
     /// `git -C <store> revert`: the plan is a git repository and the delete is
     /// one commit.
@@ -309,17 +310,29 @@ pub enum Commands {
         #[arg(long)]
         evidence: String,
     },
-    /// `--safe` takes an explicit true/false: clearing the flag has to be
-    /// expressible, and clap's default `bool` action is a valueless SetTrue.
-    SetParallelSafe {
-        id: String,
-        #[arg(long, action = clap::ArgAction::Set)]
-        safe: bool,
+    /// Removed by owner decision 12 November 2026 (ctl/docs/decisions.md): a
+    /// hidden stub for three old setters that refuses and writes nothing.
+    #[command(
+        name = "set-parallel-safe",
+        hide = true,
+        aliases = ["set-group-parallel", "set-group-serialization-reason"]
+    )]
+    RemovedSerialFlag {
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        args: Vec<String>,
     },
-    SetParallelGroup {
-        id: String,
-        #[arg(long)]
-        group: Option<String>,
+    /// Removed by owner decision 12 November 2026 (ctl/docs/decisions.md):
+    /// `set-parallel-group`, `add-parallel-group` and `remove-parallel-group`
+    /// refuse, exit nonzero and write nothing. Hidden stubs, so an old script
+    /// fails loudly.
+    #[command(
+        name = "set-parallel-group",
+        hide = true,
+        aliases = ["add-parallel-group", "remove-parallel-group"]
+    )]
+    RemovedParallelGroups {
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        args: Vec<String>,
     },
     SetKind {
         id: String,
@@ -462,8 +475,8 @@ pub enum Commands {
     },
     /// Update a group's display name in place, mirroring `set-problem`'s
     /// shape for features: the id is checked, the name is replaced, nothing
-    /// else on the group — children, depends_on, parallel_groups, completion
-    /// — is touched.
+    /// else on the group — children, depends_on, completion, paths — is
+    /// touched.
     SetGroupName {
         id: String,
         #[arg(allow_hyphen_values = true)]
@@ -526,29 +539,9 @@ pub enum Commands {
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
     },
-    SetGroupParallel {
-        group_id: String,
-        #[arg(long, action = clap::ArgAction::Set)]
-        parallel: bool,
-    },
-    SetGroupSerializationReason {
-        group_id: String,
-        #[arg(allow_hyphen_values = true)]
-        reason: Option<String>,
-    },
     SetGroupScoutFeature {
         group_id: String,
         feature_id: Option<String>,
-    },
-    AddParallelGroup {
-        group_id: String,
-        group_name: String,
-        #[arg(value_delimiter = ',')]
-        feature_ids: Vec<String>,
-    },
-    RemoveParallelGroup {
-        group_id: String,
-        group_name: String,
     },
     ListGroups,
     ShowGroup {
@@ -624,9 +617,10 @@ pub enum Commands {
     /// The one read subcommand (owner decision, 31 October 2026). Filters
     /// compose by intersection. See [`ShowArgs`].
     Show(ShowArgs),
-    /// The next N features to work: touchpoint-safe and parallel-safe, by the
-    /// rule `select-batch` always used. Read-only unless `--claim`. See
-    /// [`NextArgs`].
+    /// The next N eligible features in plan order, by the same selector
+    /// `select-batch` uses. Each pick reports its touchpoint overlaps and
+    /// empty declaration (OVERLAP and UNDECLARED); forgectl does not refuse
+    /// on them. Read-only unless `--claim`. See [`NextArgs`].
     Next(NextArgs),
     /// Deprecated alias of `show --ready`; prefer `show`.
     ShowReady,
@@ -1055,19 +1049,25 @@ pub enum Commands {
         #[arg(long)]
         allow_stale_release: bool,
         /// List every ready feature the wave left out and the full reason —
-        /// not parallel-safe, same group as the primary, a touchpoint
-        /// conflict (naming the paths), or claimed by someone else. Answers
-        /// "why is my wave narrow" in full; the plain output only names the
-        /// touchpoint conflicts and, when the wave is down to one, the
-        /// single most common cause.
+        /// claimed by someone else, spinning, a barrier, or the wave already
+        /// full. Answers "why is my wave narrow" in full; the plain output
+        /// names, when the wave is down to one, the single most common cause.
+        /// Touchpoint overlaps and empty declarations are reported on the
+        /// picks (OVERLAP and UNDECLARED lines), never a reason to leave one
+        /// out.
         #[arg(long)]
         explain: bool,
+        /// Print the wave as JSON: each pick with its `overlaps` and
+        /// `touchpoints_declared`, and every ready feature left out.
+        #[arg(long)]
+        json: bool,
     },
     /// Reconcile this caller's existing claims, renew whatever leases it
-    /// still owns, select a touchpoint-safe wave (the same computation
-    /// `select-batch` uses), and claim every feature the wave returns —
-    /// primary and speculative alike, atomically, with nothing claimed
-    /// unless the whole wave is.
+    /// still owns, select a wave (the same computation `select-batch` uses),
+    /// and claim every feature the wave returns as picked — primary and
+    /// speculative alike, atomically, with nothing claimed unless the whole
+    /// wave is. Each assignment reports its touchpoint overlaps and empty
+    /// declaration; an integrator that holds one back releases its claim.
     ///
     /// A thin wrapper over `forge_core::Database::lease_batch`, kept for the
     /// plugin-loop-stopgap's wave dispatch: `select-batch --claim` claims

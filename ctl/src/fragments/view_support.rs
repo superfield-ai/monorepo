@@ -268,8 +268,8 @@ pub fn worktree_claim_note(db: &Database, feature_id: &str, now: u64) -> String 
 /// Every live feature no group contains, in id order.
 ///
 /// Containment is read off the groups rather than off the feature, because
-/// that is where the plan records it: `parallel_group` is a scheduling hint
-/// and says nothing about the tree. Archived work is kept out by the
+/// that is where the plan records it: a feature holds no pointer to its
+/// group. Archived work is kept out by the
 /// `feature_archived` filter below and by nothing else — an archived group is
 /// no help, because it loads as a stub with an empty `children`
 /// (`Group::archived_stub`) and so contains nothing as far as this scan can

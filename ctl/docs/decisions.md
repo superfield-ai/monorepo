@@ -3,6 +3,173 @@
 Entries record a build that a library could have covered, and the step of "Buy versus build"
 (`docs/engineering-strategy.md`, section 3) that decided it. Newest first.
 
+## 12 November 2026: every feature is presumed parallel safe; forgectl stores and reports, integrators enforce (`forgectl-same-group-parallel-by-default`)
+
+This entry records owner decisions, not a buy-versus-build choice. It sits here because it changes what ctl
+builds and what the plan stores.
+
+- **The owner's words, verbatim.**
+  1. "parallel_safe SHOULD NOT EXIST as a plan datum. Everything is presumed parallel safe. Anything that we deem to
+     not be parallel safe, must have a dependency plan task/feature/issue."
+  2. "forgectl needs to be unopinioned, as much as possible. people can set controls at another level of integration"
+  3. "my current thinking is that forgectl should not decide the next task. workctl should decide the next task based
+     on its algorithm. forgectl needs to provide different ranks and scores, which workctl can use to calculate a dev
+     queue. I suggest workctl do this: first filter issues based on having no dependencies. Then pick ones with highest
+     priority marks, of issues with same priortiy pick the ones whose downstream "value" is the highest (meaning that
+     the cumulative priority and risks ("value") of that tasks and its dependents)."
+- **The principle.** forgectl stores and reports; integrators enforce. Eligible means not done, `depends_on` closed
+  (group dependencies and barriers are dependency forms), and not claimed by someone else. `depends_on` is the only
+  thing that serialises work. A wave is bounded only by `-n`, the ready set and the bump prefix.
+- **What went.** The plan data `parallel_safe` and `parallel_group` on features, and `parallelizable`,
+  `serialization_reason` and `parallel_groups` on groups. Plan format version 6 drops them: a v5 file loads through
+  the ancestor readers with the keys ignored, and the next save writes it without them. The selector's
+  `parallel_safe` skip, its same-group skip, its refusals of an empty declaration and of an overlap, and its filter
+  of a feature whose touchpoints meet a live claim are gone. No group-level serial flag replaces them.
+- **What stays as a report.** Each pick in `next --json`, `select-batch --json`, `select-batch --explain` and
+  `lease-batch` carries `overlaps` (`{with, paths, claimed}` for every other pick and every feature another caller
+  claims whose declaration meets it) and `touchpoints_declared`. Text output prints `OVERLAP <id> <with>: <paths>`
+  and `UNDECLARED <id>` lines. `show` keeps its conflict column as a report. `next --claim` and `lease-batch` claim
+  the wave as picked; an integrator that holds a pick back releases it with `release-claim`.
+- **Refused commands.** `add-feature --parallel-safe <bool>`, `set-parallel-safe`, `set-group-parallel` and
+  `set-group-serialization-reason` print "removed by owner decision 12 November 2026 (ctl/docs/decisions.md): every
+  feature is presumed parallel safe; record an ordering with add-dependency". `set-parallel-group`,
+  `add-parallel-group` and `remove-parallel-group` print "removed by owner decision 12 November 2026
+  (ctl/docs/decisions.md): forgectl stores and reports, integrators enforce; record an ordering with add-dependency".
+  Each is a hidden stub that exits nonzero and writes nothing, so an old script fails loudly.
+- **workctl keeps its policy.** Decision 2 allows controls at another level of integration. workctl refuses a pick
+  with no touchpoints, a pick beside a unit with none, a pick whose touchpoints overlap running work or a pick
+  already taken (checked as the wave grows, in `pick_wave` and the `workctl loop` top-up), and a pick whose report
+  names a claimed overlap. Each held-back pick prints a SKIP line. The paused loop behaves as it did when it resumes.
+- **Decision 3 resolves two open questions.** It answers (a) `plan_order` and (b) the most-unblocking request:
+  ordering moves out of forgectl into workctl through the request `workctl-dev-queue-from-forgectl-scores`. This
+  feature changes no ordering and leaves `plan_order` in place until that request lands.
+- **Questions still open, with the default taken.** Each default is "keep a deterministic tie-break; add no new
+  ordering heuristic without an owner call".
+  - Spin detection (`is_spinning`, `SPIN_THRESHOLD` 3) hides eligible work on a select-history heuristic and could
+    move to the integrator. Default: it stays in forgectl, unchanged.
+  - The bump prefix hands out every bumped feature whatever `-n` is, so a wave can exceed `-n`. Default: it stays,
+    unchanged.
+
+### Stored values the migration drops
+
+Re-read at plan commit 6b0990c5 (`monorepo.plan`, branch `plan`), read only, before any v6 file existed:
+
+- 1289 feature files. All 1289 hold `parallel_group: null`. 947 hold `parallel_safe: false` and 342 hold
+  `parallel_safe: true`; of the 47 active features, 12 are false and 35 are true.
+- 82 group files. All 82 hold `parallel_groups: []`. 81 hold `parallelizable: true`; one, the archived
+  `flowd-forgectl-wiring`, holds `parallelizable: false`.
+- Two `serialization_reason` texts, both on archived groups, verbatim:
+  - `flowd-forgectl-wiring`: "flowd-switch-run-executor moves the one enforcement seam and must land alone; the four
+    extensions after it all edit Bound's construction in crates/flowd/src and are not parallel-safe against each
+    other."
+  - `workctl-dev-loop`: "Phase D of docs/plan/phase-flowd.md. workctl-resumable-workers makes the loop restart-safe;
+    eng-plan-integration then pins the whole chain hermetically and waits on flowd-gate-authority because its
+    merge-authority criterion is flowd's contract; eng-plan-tests puts clippy and fmt in the recorded gate last.
+    (Historical note: this group's original reason named retire-forgectl-auto-loop as the first step; that feature
+    is wontfix — tick, auto-loop, retry-stalled and remediate stay in forgectl, and nothing here waits on them
+    leaving.)"
+
+### Intent review
+
+Each of the 12 open `parallel_safe=false` features and each of the six serial Fable review subgroups, by id, with its
+outcome (reviewed at plan commit 6b0990c5):
+
+- chord-rs-schema-gate-frame-limits-and-one-contract: file overlap only, left to the integrator (chord/frames.md with docs-reconcile-canonical-documents-with-code; studio/chord-server-rs/src/server.rs with studio-token-gate-origin-and-baseline). The needed order on orphan-code-keep-or-delete-decisions already exists.
+- contextctl-change-feed-on-store-port: runs in parallel, no real ordering (its one dependency, contextctl-store-port-fallible-reads, is merged; no open feature shares its touchpoints).
+- docs-reconcile-canonical-documents-with-code: file overlap only, left to the integrator (docs/engineering-strategy.md, ccsd/docs/plan.md, chord/frames.md and platform/docs with about 25 open features). Its criterion lets it name the code feature instead of waiting for it. It already depends on orphan-code-keep-or-delete-decisions.
+- fastenv-one-verb-reader-for-gate-and-server: runs in parallel, no real ordering (its fastenv siblings are merged; no open feature shares its touchpoints).
+- flowd-v2-gate-carries-session-and-drops-dead-transports: file overlap only, left to the integrator (docs/engineering-strategy.md). It already depends on forgectl-gate-authority-not-caller-chosen.
+- melt-flow-execution-runs-under-start-digest: reviewed, not rewired until its claim ends (claimed, in progress at review time). No edge would be added: host.rs and log_store.rs overlap with melt-flow-host-logs-send-intent and melt-protocol-dead-surface-removal is file overlap only.
+- melt-flow-host-logs-send-intent: file overlap only, left to the integrator (host.rs:150 and prompt_port.rs lookup and StepRequest::Batch code with melt-protocol-dead-surface-removal; host.rs with melt-flow-execution-runs-under-start-digest).
+- melt-http-trusted-proxy-client-address: file overlap only, left to the integrator (melt-auth password.rs and passkey.rs with melt-auth-administrator-removes-a-persons-passkeys). Platform adopting the client address later is follow-up work, not an edge.
+- melt-protocol-dead-surface-removal: file overlap only, left to the integrator (melt/crates/melt-flow with both melt-flow features; melt-queue/src with melt-queue-tenant-scope-scout). It already depends on melt-queue-tenant-scope-scout.
+- orphan-code-keep-or-delete-decisions: file overlap only, left to the integrator (docs/engineering-strategy.md, scripts/ci-gates.sh, studio, crates/sharp). Six features already depend on it.
+- platform-edge-hygiene-and-dead-surface: file overlap only, left to the integrator (platform/src and platform/docs with Dave routing, the Blueprint audit and the hosted Platform features). It already depends on platform-remove-caller-as-executor-routes.
+- platform-remove-caller-as-executor-routes: file overlap only, left to the integrator (requests.rs, dispatch.rs, edge.rs and onboarding.md with the hosted Platform and Dave features).
+- fable-review-ccsd: file overlap only, left to the integrator (ccsd/crates/core/src/daemon.rs between key-store-quota and monitor-tail; proxy-slot-release has no overlap).
+- fable-review-fastenv: runs in parallel, no real ordering (only fastenv-one-verb-reader-for-gate-and-server is open).
+- fable-review-melt: runs in parallel, no real ordering (open members are melt-queue-tenant-scope-scout and melt-protocol-dead-surface-removal; the existing edge between them covers the only order).
+- fable-review-plan-and-docs: file overlap only, left to the integrator (docs/engineering-strategy.md across orphan-code, docs-reconcile and github-close). The existing edges to orphan-code-keep-or-delete-decisions cover the real order.
+- fable-review-platform: runs in parallel, no real ordering (open members are remove-caller, edge-hygiene and anti-sybil-signals-scout; the existing edge-hygiene to remove-caller edge is the only order).
+- fable-review-suite: file overlap only, left to the integrator (studio/chord-server-rs/src/server.rs between chord-rs-schema-gate and studio-token-gate; blueprint-engine and sharp-land-gate run in parallel).
+
+Edges added: none (plan sha unchanged at 6b0990c5). The six fable-review-* group goals still say "Features here run
+one at a time"; that text is stale under decision 1 and the plan owner updates it with set-group-goal (not done by
+this feature).
+
+### Old-versus-new waves
+
+Plan commit 6b0990c5, each build on its own scratch copy of the store (bare repository, linked worktree and the
+`derived.json` claims sidecar copied from the live store), caller
+`superfield-auto-1-forgectl-same-group-parallel-by-default`. Neither command wrote to either copy.
+
+`forgectl next -n 3 --json`:
+
+```diff
+  pick melt-test-live-recording-driver (primary)
+- pick ccsd-key-store-quota-delete-and-durability
+- pick ccsd-proxy-slot-release-and-timeouts
++ pick melt-deploy-native-provider-scram-verifier       touchpoints_declared true, overlaps []
++ pick melt-auth-administrator-removes-a-persons-passkeys touchpoints_declared true, overlaps []
+- skip forgectl-gate-authority-not-caller-chosen (conflict): overlaps claimed forgectl-same-group-parallel-by-default at ctl/src/cmd/feature.rs
+- skip melt-flow-host-logs-send-intent (conflict): overlaps claimed melt-flow-execution-runs-under-start-digest at melt/crates/melt-flow/src/host.rs
+  skip (claimed) forgectl-same-group-parallel-by-default, melt-data-move-step-registry-in-batch-tx, melt-flow-execution-runs-under-start-digest
+- beyond_n 14
++ beyond_n 16
+```
+
+`forgectl select-batch --max-speculative 5 --explain` (the ORDER block is identical in both builds):
+
+```diff
+  PRIMARY melt-test-live-recording-driver
+- SPEC ccsd-key-store-quota-delete-and-durability
+- SPEC ccsd-proxy-slot-release-and-timeouts
+- SPEC melt-queue-tenant-scope-scout
+- SPEC platform-anti-sybil-signals-scout
+- SPEC blueprint-engine-fails-closed-and-bounds-rule-disclosure
++ SPEC melt-deploy-native-provider-scram-verifier
++ SPEC melt-auth-administrator-removes-a-persons-passkeys
++ SPEC melt-deploy-native-provider-broker-database-entry
++ SPEC melt-deploy-replica-leases-product-scopes
++ SPEC melt-flow-host-logs-send-intent
+- SKIP melt-flow-host-logs-send-intent: touchpoints overlap melt-flow-execution-runs-under-start-digest (claimed, in flight) at melt/crates/melt-flow/src/host.rs
+- SKIP forgectl-gate-authority-not-caller-chosen: touchpoints overlap forgectl-same-group-parallel-by-default (claimed, in flight) at ctl/src/cmd/feature.rs
+- SKIP ccsd-monitor-tail-policy-signature-and-wipes: touchpoints overlap ccsd-key-store-quota-delete-and-durability at ccsd/crates/core/src/daemon.rs
++ OVERLAP melt-deploy-native-provider-scram-verifier melt-deploy-native-provider-broker-database-entry: melt/crates/melt-cli/src/deploy.rs, melt/crates/melt-cli/src/native_deploy.rs, melt/docs/design/deploy.md
++ OVERLAP melt-deploy-native-provider-scram-verifier melt-deploy-replica-leases-product-scopes: melt/crates/melt-cli/src/native_deploy.rs, melt/docs/design/deploy.md
++ OVERLAP melt-deploy-native-provider-broker-database-entry melt-deploy-replica-leases-product-scopes: melt/crates/melt-cli/src/native_deploy.rs, melt/docs/design/deploy.md
++ (and the three mirror lines of those overlaps)
++ OVERLAP melt-flow-host-logs-send-intent melt-flow-execution-runs-under-start-digest: melt/crates/melt-flow/src/host.rs (claimed, in flight)
+  EXPLAIN
+-   5 not parallel-safe: contextctl-change-feed-on-store-port, fastenv-one-verb-reader-for-gate-and-server, melt-http-trusted-proxy-client-address, orphan-code-keep-or-delete-decisions, platform-remove-caller-as-executor-routes
+-   4 same group as the primary (melt): melt-auth-administrator-removes-a-persons-passkeys, melt-deploy-native-provider-broker-database-entry, melt-deploy-native-provider-scram-verifier, melt-deploy-replica-leases-product-scopes
+-   3 touchpoint overlaps (as the SKIP lines above)
+-   1 max_speculative already filled: loop-resume-conditions-checked
++   13 max_speculative already filled: every other eligible feature
+    3 claimed by e69133331ca94ca8b58149c924ea24c80c68c36aba64bcc9c008302c31c50ac3/superfield-auto-1: forgectl-same-group-parallel-by-default, melt-data-move-step-registry-in-batch-tx, melt-flow-execution-runs-under-start-digest
+```
+
+What the diff shows: the wave now follows plan order into the melt group instead of jumping groups, and the
+overlaps that used to be refusals arrive as report lines. The ordering itself is unchanged; decision 3 moves it to
+workctl later.
+
+The workctl pick for the same plan was not run from either build. The repository runs forgectl as the planner only
+and forbids running workctl (`AGENTS.md`, "The loop"), and workctl's wave pick (`pick_wave`) runs only inside
+`workctl run`, which has no read-only or dry-run mode. Derived from the code instead, with nothing running and three
+free slots: the 0.20.0 workctl starts the 0.20.0 `next -n 3` wave as is; the new workctl starts
+melt-test-live-recording-driver, melt-deploy-native-provider-scram-verifier and
+melt-auth-administrator-removes-a-persons-passkeys, because all three declare touchpoints, none overlaps another
+and none overlaps a claim.
+
+### Rollout
+
+The new build does not go on `PATH` until every node switches at once, and until the superfield-auto skill
+(`~/superfield/prompts/skills/superfield-auto/SKILL.md`, outside this repository) also compares picks within one wave
+and holds back undeclared picks. forgectl 0.20.0 reads every v6 file as newer and unreadable and skips it: against a
+scratch copy of the store migrated to v6 it printed "is at plan format version 6 and this forgectl cannot make sense
+of it, so it is being skipped" for 56 files, `show` reported "0 feature(s)", and `next -n 3` reported "No features
+ready to develop." It wrote nothing. A plan migrated by one node is empty to an old binary on another.
+
 ## 12 November 2026: contextctl buys its line diff (`contextctl-knowledge-base-text-diff`)
 
 - **Question.** An approver of a knowledge-base patch needs the text that will change, section by section.

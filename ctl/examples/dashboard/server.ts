@@ -345,7 +345,6 @@ async function snapshot(project: Project) {
       testPlan: f.test_plan ?? f.testPlan ?? [],
       handoff: f.agent_handoff ?? f.handoff ?? null,
       spec: f.spec_quality ?? f.specQuality ?? null,
-      parallelSafe: f.parallel_safe ?? f.parallelSafe ?? false,
       touch: f.expected_touchpoints ?? f.touchpoints ?? f.touch ?? [],
       ready: readyRank.has(id),
       // Distinct from `ready`: nothing blocks it, somebody already has it.

@@ -35,14 +35,6 @@ impl Database {
             if group.scout_feature_id.as_deref() == Some(id) {
                 holders.push(format!("group '{}' has it as its scout feature", group_id));
             }
-            for parallel in &group.parallel_groups {
-                if parallel.feature_ids.iter().any(|fid| fid == id) {
-                    holders.push(format!(
-                        "group '{}' lists it in parallel group '{}'",
-                        group_id, parallel.name
-                    ));
-                }
-            }
         }
         for (barrier_id, barrier) in &self.barriers {
             if barrier.prerequisites.contains(id) {

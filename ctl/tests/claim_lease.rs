@@ -14,9 +14,6 @@ fn cmd_bump_to_soonest() {
     db.add_group_simple("phase3", "P3");
 
     let mut f = make_feature("feat1");
-
-    f.parallel_safe = true;
-
     f.risk = 3;
 
     db.add_feature(f);
@@ -53,10 +50,7 @@ fn cmd_select_batch_picks_bumped_now() {
 
     db.add_group_simple("phase1", "P1");
 
-    let mut f = make_feature("feat1");
-
-    f.parallel_safe = true;
-
+    let f = make_feature("feat1");
     db.add_feature(f);
 
     db.assign_feature("feat1", "phase1").unwrap();
@@ -542,9 +536,6 @@ fn cmd_select_batch_claim_claims_only_the_primary() {
     a.expected_touchpoints = vec!["src/a.rs".into()];
 
     let mut b = make_feature("b");
-
-    b.parallel_safe = true;
-
     b.expected_touchpoints = vec!["src/b.rs".into()];
 
     db.add_feature(a);
@@ -570,6 +561,8 @@ fn cmd_select_batch_claim_claims_only_the_primary() {
                 claim: true,
 
                 explain: false,
+
+                json: false,
 
                 allow_stale_release: false,
             },
@@ -644,11 +637,11 @@ fn tick_agrees_with_select_next_about_an_anonymous_caller() {
 
     f.claimed_at = Some(1_000);
 
-    // Ungrouped, non-parallel-safe features are only ever selected via
+    // `bumped_now` is irrelevant to what's under test: it only puts
 
-    // `bumped_now` — irrelevant to what's under test, just what makes
+    // this feature at the head of the wave, so it reaches the claim
 
-    // this feature reach the claim check at all without a group fixture.
+    // check without a group fixture.
 
     f.bumped_now = true;
 

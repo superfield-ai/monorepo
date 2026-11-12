@@ -39,8 +39,6 @@
             test_plan: Vec::new(),
             agent_handoff: String::new(),
             dependencies: Vec::new(),
-            parallel_safe: false,
-            parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 1,
             expected_touchpoints: Vec::new(),

@@ -99,7 +99,7 @@ export function parseShowPlan(text: string) {
   if (readyAt >= 0) {
     for (const line of lines.slice(readyAt + 1)) {
       if (!line.trim()) break;
-      // A note such as "most (20) are not parallel-safe" sits under the header.
+      // A note such as "most (20) are max_speculative already filled" sits under the header.
       // Skip it; the block ends at the first blank line.
       const m = /^\s+(\S+)\s+\[([^\]]+)\](?:\s+rank=-?\d+)?\s+risk=(\d+)(\s+\(bumped\))?/.exec(line);
       if (!m) continue;

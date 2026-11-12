@@ -337,7 +337,7 @@ and never reaches a plan file at all, so it never conflicts by construction:
 | Prose, last-writer-wins by commit time, node id tiebreak | `problem`, `agent_handoff` |
 | Lists, set union, order from the later writer | `acceptance_criteria`, `test_plan`, `expected_touchpoints`, `test_surfaces` |
 | Structure, union of edges, self-cycle rejected | `dependencies` |
-| Scalars, last-writer-wins | `branch_name`, `kind`, `risk`, `spec_quality`, `adhoc`, `bumped_now`, `parallel_safe`, `parallel_group` |
+| Scalars, last-writer-wins | `branch_name`, `kind`, `risk`, `spec_quality`, `adhoc`, `bumped_now` (two more scalars, the parallel flag and parallel group name, were removed at plan format 6; see [decisions.md](../decisions.md), 12 November 2026) |
 
 Two things learned by actually building this, that the table above does not
 say and that the implementation depends on:
@@ -692,11 +692,15 @@ implicit.
 
    ```
    problem              dependencies       expected_touchpoints
-   branch_name          parallel_safe      test_surfaces
-   acceptance_criteria  parallel_group     adhoc
+   branch_name          (parallel flag)    test_surfaces
+   acceptance_criteria  (parallel group)   adhoc
    test_plan            kind               bumped_now
    agent_handoff        risk               spec_quality
    ```
+
+   The two bracketed fields were removed at plan format 6
+   ([decisions.md](../decisions.md), 12 November 2026); the count below is
+   the one taken when this was written.
 
    Of 31 fields, 13 are derived and never written to plan files (§3), 2 are
    ephemeral and live in refs (§2), and `id` is the filename. The estimate was

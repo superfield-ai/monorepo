@@ -224,9 +224,9 @@ fn full_report(db: &mut Database, agent: Option<&str>, now: u64, json: bool) -> 
     // so the number printed here is what `select-batch` would
     // actually return right now, not an estimate of it — see
     // `wave-width-invisible`: READY NOW used to be read as if it were
-    // dispatch width, and the two can differ by an order of
-    // magnitude once `parallel_safe`/group/touchpoints are accounted
-    // for.
+    // dispatch width. Since the owner decisions of 12 November 2026 only
+    // depends_on, claims, the spin guard and -n narrow it; touchpoints
+    // are reported, not refused.
     let wave = db.next_n(Some(caller), now, 3).picks;
     let trunk = db.effective_default_branch().to_string();
     let dirty = trunk_dirt(db).unwrap_or_default();
@@ -577,11 +577,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::GroupRemoveChild { .. }
             | Commands::SetGroupDepends { .. }
             | Commands::RemoveGroupDepends { .. }
-            | Commands::SetGroupParallel { .. }
-            | Commands::SetGroupSerializationReason { .. }
             | Commands::SetGroupScoutFeature { .. }
-            | Commands::AddParallelGroup { .. }
-            | Commands::RemoveParallelGroup { .. }
             | Commands::ListGroups
             | Commands::ShowGroup { .. }
             | Commands::Show(_)
@@ -628,9 +624,6 @@ pub(super) fn execute(
                 children: Vec::new(),
                 depends_on: Vec::new(),
                 completion: rule,
-                parallelizable: true,
-                serialization_reason: None,
-                parallel_groups: Vec::new(),
                 scout_feature_id: None,
                 paths: Vec::new(),
             });
@@ -854,36 +847,6 @@ pub(super) fn execute(
             }
         },
 
-        Commands::SetGroupParallel { group_id, parallel } => match db.get_group_mut(&group_id) {
-            Some(g) => {
-                g.parallelizable = parallel;
-                println!("Group {} parallelizable={}", group_id, parallel);
-                CommandOutcome::changed()
-            }
-            None => {
-                println!("Group {} not found", group_id);
-                CommandOutcome::refused()
-            }
-        },
-
-        Commands::SetGroupSerializationReason { group_id, reason } => {
-            match db.get_group_mut(&group_id) {
-                Some(g) => {
-                    g.serialization_reason = reason.clone();
-                    println!(
-                        "{} serialization_reason={}",
-                        group_id,
-                        reason.as_deref().unwrap_or("none")
-                    );
-                    CommandOutcome::changed()
-                }
-                None => {
-                    println!("Group {} not found", group_id);
-                    CommandOutcome::refused()
-                }
-            }
-        }
-
         Commands::SetGroupScoutFeature {
             group_id,
             feature_id,
@@ -896,47 +859,6 @@ pub(super) fn execute(
                     feature_id.as_deref().unwrap_or("none")
                 );
                 CommandOutcome::changed()
-            }
-            None => {
-                println!("Group {} not found", group_id);
-                CommandOutcome::refused()
-            }
-        },
-
-        Commands::AddParallelGroup {
-            group_id,
-            group_name,
-            feature_ids,
-        } => match db.get_group_mut(&group_id) {
-            Some(g) => {
-                g.parallel_groups.push(ParallelGroup {
-                    name: group_name.clone(),
-                    feature_ids,
-                    depends_on: Vec::new(),
-                });
-                println!("Added group '{}' to group {}", group_name, group_id);
-                CommandOutcome::changed()
-            }
-            None => {
-                println!("Group {} not found", group_id);
-                CommandOutcome::refused()
-            }
-        },
-
-        Commands::RemoveParallelGroup {
-            group_id,
-            group_name,
-        } => match db.get_group_mut(&group_id) {
-            Some(g) => {
-                let len = g.parallel_groups.len();
-                g.parallel_groups.retain(|pg| pg.name != group_name);
-                if g.parallel_groups.len() == len {
-                    println!("Group {} has no parallel group '{}'", group_id, group_name);
-                    CommandOutcome::ok()
-                } else {
-                    println!("Removed group '{}' from group {}", group_name, group_id);
-                    CommandOutcome::changed()
-                }
             }
             None => {
                 println!("Group {} not found", group_id);
@@ -1007,10 +929,7 @@ pub(super) fn execute(
                     println!("Group: {} ({})", g.id, g.name);
                     println!("  Goal: {}", g.goal);
                     println!("  Completion: {:?}", g.completion);
-                    println!(
-                        "  Status: {} | Parallelizable: {}",
-                        status, g.parallelizable
-                    );
+                    println!("  Status: {}", status);
                     if !blocked.is_empty() {
                         println!("  Blocked by: {}", blocked.join(", "));
                     }
@@ -1026,9 +945,6 @@ pub(super) fn execute(
                             parents.join(", ")
                         }
                     );
-                    if let Some(ref reason) = g.serialization_reason {
-                        println!("  Serialization reason: {}", reason);
-                    }
                     if !g.paths.is_empty() {
                         println!("  Paths: {}", g.paths.join(", "));
                     }
@@ -1066,12 +982,6 @@ pub(super) fn execute(
                                 };
                                 println!("    group {} [{}]", gid, status);
                             }
-                        }
-                    }
-                    if !g.parallel_groups.is_empty() {
-                        println!("  Parallel groups:");
-                        for pg in &g.parallel_groups {
-                            println!("    {}: {}", pg.name, pg.feature_ids.join(", "));
                         }
                     }
                     CommandOutcome::ok()

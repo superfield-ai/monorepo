@@ -1,6 +1,6 @@
     use super::*;
 
-    /// A feature with every one of the fifteen authored fields populated, and
+    /// A feature with every one of the authored fields populated, and
     /// every derived field populated too — with values that are *not* the zero
     /// value, so a derived field leaking into the file, or surviving a
     /// round trip, shows up as a difference rather than as a coincidence.
@@ -70,8 +70,6 @@
                             before the schema is."
                 .to_string(),
             dependencies: vec!["derive-merged-from-trunk".to_string()],
-            parallel_safe: true,
-            parallel_group: Some("e2-storage".to_string()),
             kind: FeatureKind::DevScout,
             risk: 8,
             priority_rank: -2,
@@ -139,27 +137,6 @@
             ],
             depends_on: vec!["e1-model".to_string()],
             completion: CompletionRule::NOfM(2),
-            parallelizable: false,
-            serialization_reason: Some(
-                "Every feature here rewrites db.rs.\nTwo at once is a guaranteed \
-                 conflict."
-                    .to_string(),
-            ),
-            parallel_groups: vec![
-                ParallelGroup {
-                    name: "readers".to_string(),
-                    feature_ids: vec!["plan-file-format".to_string()],
-                    depends_on: vec![],
-                },
-                ParallelGroup {
-                    name: "writers".to_string(),
-                    feature_ids: vec![
-                        "plan-write-lock".to_string(),
-                        "plan-merge-driver".to_string(),
-                    ],
-                    depends_on: vec!["readers".to_string()],
-                },
-            ],
             scout_feature_id: Some("plan-file-format".to_string()),
             paths: Vec::new(),
         }
@@ -199,8 +176,6 @@
         assert_eq!(back.spec_quality, feature.spec_quality);
         assert_eq!(back.adhoc, feature.adhoc);
         assert_eq!(back.bumped_now, feature.bumped_now);
-        assert_eq!(back.parallel_safe, feature.parallel_safe);
-        assert_eq!(back.parallel_group, feature.parallel_group);
         assert_eq!(back.dependencies, feature.dependencies);
         assert_eq!(back.expected_touchpoints, feature.expected_touchpoints);
         assert_eq!(back.test_surfaces, feature.test_surfaces);
@@ -248,19 +223,7 @@
         assert_eq!(back.children, group.children, "both child variants");
         assert_eq!(back.depends_on, group.depends_on);
         assert_eq!(back.completion, group.completion);
-        assert_eq!(back.parallelizable, group.parallelizable);
-        assert_eq!(back.serialization_reason, group.serialization_reason);
         assert_eq!(back.scout_feature_id, group.scout_feature_id);
-        assert_eq!(back.parallel_groups.len(), 2);
-        assert_eq!(back.parallel_groups[1].name, "writers");
-        assert_eq!(
-            back.parallel_groups[1].feature_ids,
-            group.parallel_groups[1].feature_ids
-        );
-        assert_eq!(
-            back.parallel_groups[1].depends_on, group.parallel_groups[1].depends_on,
-            "ParallelGroup.depends_on is dead in the tree and still written"
-        );
         assert_eq!(GroupFileV1::from_group(&back, None), file);
 
         // The shape of the two nested structures, pinned: a child is a
@@ -282,8 +245,10 @@
             "{}",
             text
         );
-        assert!(text.contains("depends_on: []\n"), "{}", text);
-        assert!(text.contains("serialization_reason: |-\n"), "{}", text);
+        let mut no_deps = group.clone();
+        no_deps.depends_on.clear();
+        let bare = yaml::emit(&GroupFileV1::from_group(&no_deps, None)).unwrap();
+        assert!(bare.contains("depends_on: []\n"), "{}", bare);
     }
 
     /// An absent optional is written as `null` and read back as `None`.
@@ -295,10 +260,8 @@
     #[test]
     fn an_absent_optional_renders_as_null_and_reads_back() {
         let mut feature = populated_feature();
-        feature.parallel_group = None;
         feature.spec_quality = None;
         let text = yaml::emit(&FeatureFileV1::from_feature(&feature, None).unwrap()).unwrap();
-        assert!(text.contains("\nparallel_group: null\n"), "{}", text);
         assert!(text.contains("\nspec_quality: null\n"), "{}", text);
         assert!(
             !text.contains("\noutcome:"),
@@ -310,20 +273,16 @@
             FileRead::Current(f) => f.into_feature("plan-file-format").unwrap(),
             other => panic!("{:?}", other),
         };
-        assert_eq!(back.parallel_group, None);
         assert_eq!(back.spec_quality, None);
 
         let mut group = populated_group();
-        group.serialization_reason = None;
         group.scout_feature_id = None;
         let text = yaml::emit(&GroupFileV1::from_group(&group, None)).unwrap();
-        assert!(text.contains("\nserialization_reason: null\n"), "{}", text);
         assert!(text.contains("\nscout_feature_id: null\n"), "{}", text);
         let back = match read_group_file(&text).unwrap() {
             FileRead::Current(g) => g.into_group("e2-storage").unwrap(),
             other => panic!("{:?}", other),
         };
-        assert_eq!(back.serialization_reason, None);
         assert_eq!(back.scout_feature_id, None);
     }
 
@@ -483,7 +442,7 @@
         assert!(parsed.completion_guessed);
 
         let old = text
-            .replace("format_version: 5", "format_version: 1")
+            .replace("format_version: 6", "format_version: 1")
             .replace("completion_guessed: true\n", "");
         let upgraded = match read_feature_file(&old).unwrap() {
             FileRead::Upgraded(file) => file,
@@ -696,7 +655,6 @@
         let group = file.into_group("old-group").unwrap();
         assert_eq!(group.completion, CompletionRule::AllChildrenDone);
         assert!(group.children.is_empty());
-        assert!(group.parallel_groups.is_empty());
     }
 
     /// Criterion 4: a plan file that predates the checklist model — the v0
@@ -759,7 +717,7 @@
     /// `FileRead::Current` rather than falling back to the v0 ancestor.
     #[test]
     fn a_current_version_file_with_no_checklist_key_still_reads_its_criteria() {
-        let text = "format_version: 5\n\
+        let text = "format_version: 6\n\
                     id: 'old-feature'\n\
                     problem: 'a feature that predates the checklist key'\n\
                     branch_name: 'feature/old-feature'\n\
@@ -768,8 +726,6 @@
                     spec_quality: null\n\
                     adhoc: false\n\
                     bumped_now: false\n\
-                    parallel_safe: false\n\
-                    parallel_group: null\n\
                     dependencies: []\n\
                     acceptance_criteria:\n\
                     - 'only criterion'\n\
@@ -797,7 +753,7 @@
         let mut text =
             yaml::emit(&FeatureFileV1::from_feature(&populated_feature(), None).unwrap())
                 .unwrap()
-                .replace("format_version: 5", "format_version: 99");
+                .replace("format_version: 6", "format_version: 99");
         text.push_str("owner: 'someone'\nblast_radius: 4\n");
 
         match read_feature_file(&text).unwrap() {
@@ -871,7 +827,7 @@
         // The same file at a version this build owns is corruption, and still
         // refuses. "Skip it" is a licence a newer version earns, not one that
         // bad syntax earns.
-        let ours = text.replace("format_version: 99", "format_version: 5");
+        let ours = text.replace("format_version: 99", "format_version: 6");
         assert!(
             read_feature_file(&ours).is_err(),
             "a merge key at our own version is corruption, not a skip"
@@ -883,7 +839,7 @@
     /// next save would write out as the truth.
     #[test]
     fn a_corrupt_file_at_our_own_version_is_an_error() {
-        let err = read_feature_file("format_version: 5\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
+        let err = read_feature_file("format_version: 6\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
         assert!(
             err.contains("-->") && err.contains('^'),
             "the caret diagnostic must survive verbatim:\n{}",
@@ -899,7 +855,7 @@
         let text = yaml::emit(&PlanFile::from_database(&db)).unwrap();
         assert_eq!(
             text,
-            "format_version: 5\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
+            "format_version: 6\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
         );
 
         let mut back = Database::new();
@@ -1055,7 +1011,7 @@
         assert!(text.contains("priority_rank: 7\n"), "{text}");
 
         let newer = text
-            .replace("format_version: 5", "format_version: 99")
+            .replace("format_version: 6", "format_version: 99")
             .replace("priority_rank: 7\n", "priority_rank: 7\nblast_radius: 2\n");
         match read_feature_file(&newer).unwrap() {
             FileRead::Newer {
@@ -1114,7 +1070,7 @@
         let text = yaml::emit(&file).unwrap();
         assert_eq!(
             text,
-            "format_version: 5\nid: 'after-storage'\nname: 'after the storage phase'\n\
+            "format_version: 6\nid: 'after-storage'\nname: 'after the storage phase'\n\
              prerequisites:\n- 'alpha'\n- 'zeta'\ncondition: 'all-complete'\n"
         );
         let read = match read_barrier_file(&text).unwrap() {
@@ -1126,7 +1082,7 @@
         // New -> old: a later version with keys this build has no name for
         // still loads here, and the store will not rewrite it.
         let newer = text
-            .replace("format_version: 5", "format_version: 99")
+            .replace("format_version: 6", "format_version: 99")
             .replace("condition: 'all-complete'\n", "condition: 'all-complete'\nphase: 2\n");
         match read_barrier_file(&newer).unwrap() {
             FileRead::Newer {
@@ -1197,7 +1153,7 @@
         let file = FeatureFileV1::from_feature(&feature, None).unwrap();
         let text = yaml::emit(&file).unwrap();
         assert!(text.contains("barriers:\n- 'm1'\n- 'm2'\n"), "{text}");
-        let newer = text.replace("format_version: 5", "format_version: 99");
+        let newer = text.replace("format_version: 6", "format_version: 99");
         match read_feature_file(&newer).unwrap() {
             FileRead::Newer { file, .. } => {
                 assert_eq!(
@@ -1239,4 +1195,175 @@
             Barrier::new("../x", "x", BTreeSet::new()),
         );
         assert!(render(&bad, &CompletedAt::default(), &Dormancy::default()).is_err());
+    }
+
+    // --- format version 5 -> 6: the retired parallel keys -------------------
+
+    /// A v5 feature file as 0.20.0 wrote it, holding both retired keys.
+    const V5_FEATURE: &str = "format_version: 5\n\
+                              id: 'old'\n\
+                              problem: 'written by forgectl 0.20.0'\n\
+                              branch_name: 'feature/old'\n\
+                              kind: 'feature'\n\
+                              risk: 3\n\
+                              spec_quality: null\n\
+                              adhoc: false\n\
+                              bumped_now: false\n\
+                              parallel_safe: false\n\
+                              parallel_group: 'x'\n\
+                              dependencies: []\n\
+                              acceptance_criteria:\n\
+                              - 'it still loads'\n\
+                              test_plan: []\n\
+                              agent_handoff: ''\n\
+                              expected_touchpoints:\n\
+                              - 'src/old.rs'\n\
+                              test_surfaces: []\n";
+
+    /// A v5 group file holding all three retired group keys.
+    const V5_GROUP: &str = "format_version: 5\n\
+                            id: 'g'\n\
+                            name: 'G'\n\
+                            goal: 'one at a time'\n\
+                            children:\n\
+                            - kind: 'feature'\n\
+                            \x20 id: 'old'\n\
+                            depends_on: []\n\
+                            completion:\n\
+                            \x20 rule: 'all'\n\
+                            parallelizable: false\n\
+                            serialization_reason: 'every feature here rewrites db.rs'\n\
+                            parallel_groups:\n\
+                            - name: 'wave-1'\n\
+                            \x20 feature_ids:\n\
+                            \x20 - 'old'\n\
+                            \x20 depends_on: []\n\
+                            scout_feature_id: null\n";
+
+    /// The five keys format version 6 removed (owner decisions of 12
+    /// November 2026, `ctl/docs/decisions.md`).
+    const RETIRED_KEYS: [&str; 5] = [
+        "parallel_safe",
+        "parallel_group",
+        "parallelizable",
+        "serialization_reason",
+        "parallel_groups",
+    ];
+
+    fn assert_no_retired_key(text: &str) {
+        for key in RETIRED_KEYS {
+            assert!(
+                !text.contains(&format!("\n{key}:")),
+                "a v6 file carries no {key} key:\n{text}"
+            );
+        }
+    }
+
+    /// The migration, in the plan store's own convention: a v5 feature file
+    /// holding `parallel_safe` and `parallel_group`, and a v5 group file
+    /// holding `parallelizable`, `serialization_reason` and `parallel_groups`,
+    /// read through the ancestors as `Upgraded` with every retired key
+    /// dropped and every other key kept. What they render to is
+    /// `format_version: 6` with none of the five keys, and a v6 file round
+    /// trips byte-stable. The second feature file is the same v5 file with
+    /// `parallel_safe` already deleted by hand: the ancestor must not need
+    /// the key, so an operator who removes it early is not locked out.
+    /// Defeat target: make `parallel_safe` a required key of `FeatureFileV0`
+    /// and the second half of this test fails.
+    #[test]
+    fn a_v5_file_upgrades_to_v6_with_the_retired_parallel_keys_dropped() {
+        for text in [
+            V5_FEATURE.to_string(),
+            V5_FEATURE.replace("parallel_safe: false\n", ""),
+        ] {
+            let file = match read_feature_file(&text).unwrap() {
+                FileRead::Upgraded(f) => f,
+                other => panic!("a v5 file must upgrade forward: {:?}", other),
+            };
+            assert_eq!(file.format_version, PLAN_FORMAT_VERSION);
+            assert_eq!(PLAN_FORMAT_VERSION, 6);
+            let written = yaml::emit(&file).unwrap();
+            assert!(written.starts_with("format_version: 6\n"), "{written}");
+            assert_no_retired_key(&written);
+            match read_feature_file(&written).unwrap() {
+                FileRead::Current(again) => {
+                    assert_eq!(again, file);
+                    assert_eq!(yaml::emit(&again).unwrap(), written, "byte-stable at v6");
+                }
+                other => panic!("a v6 file reads as current: {:?}", other),
+            }
+            let feature = file.into_feature("old").unwrap();
+            assert_eq!(feature.acceptance_criteria, vec!["it still loads".to_string()]);
+            assert_eq!(feature.expected_touchpoints, vec!["src/old.rs".to_string()]);
+        }
+
+        let group = match read_group_file(V5_GROUP).unwrap() {
+            FileRead::Upgraded(g) => g,
+            other => panic!("a v5 group file must upgrade forward: {:?}", other),
+        };
+        let written = yaml::emit(&group).unwrap();
+        assert!(written.starts_with("format_version: 6\n"), "{written}");
+        assert_no_retired_key(&written);
+        match read_group_file(&written).unwrap() {
+            FileRead::Current(again) => {
+                assert_eq!(again, group);
+                assert_eq!(yaml::emit(&again).unwrap(), written, "byte-stable at v6");
+            }
+            other => panic!("a v6 group file reads as current: {:?}", other),
+        }
+        let group = group.into_group("g").unwrap();
+        assert_eq!(group.goal, "one at a time");
+        assert_eq!(group.children, vec![GroupChild::Feature("old".to_string())]);
+    }
+
+    /// The save that follows a load of a v5 store writes v6 files without the
+    /// retired keys: the upgrade is not only in memory.
+    #[test]
+    fn the_save_after_loading_a_v5_store_writes_v6_files_without_the_retired_keys() {
+        let _guard = crate::plan::test_support::lock_process_env();
+        let root = std::env::temp_dir().join(crate::plan::test_support::scratch_name(
+            "forgectl-plan-v5-to-v6",
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("proj.plan");
+
+        // A real store first, so the files below sit in a git checkout.
+        let mut db = Database::new();
+        db.default_branch = "no-such-trunk-in-a-test".to_string();
+        let mut seed = crate::types::Feature::archived_stub("seed", 0);
+        seed.archived_at = None;
+        seed.status = FeatureStatus::Specced;
+        seed.problem = "seed".to_string();
+        seed.branch_name = "feature/seed".to_string();
+        db.add_feature(seed);
+        db.save(&store).expect("the first save creates the store");
+
+        std::fs::create_dir_all(store.join("groups")).unwrap();
+        std::fs::write(store.join("features/old.yaml"), V5_FEATURE).unwrap();
+        std::fs::write(store.join("groups/g.yaml"), V5_GROUP).unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "a v5 feature and group, as 0.20.0 wrote them"],
+        ] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        let mut db = Database::load(&store).expect("a v5 store loads");
+        db.default_branch = "no-such-trunk-in-a-test".to_string();
+        assert!(db.features.contains_key("old") && db.groups.contains_key("g"));
+        db.save(&store).expect("the save after the load lands");
+
+        for path in ["features/old.yaml", "groups/g.yaml"] {
+            let text = std::fs::read_to_string(store.join(path)).unwrap();
+            assert!(text.starts_with("format_version: 6\n"), "{path}:\n{text}");
+            assert_no_retired_key(&text);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }

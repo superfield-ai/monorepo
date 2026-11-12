@@ -68,11 +68,16 @@ This is a latent bug in the current design, independent of whether we adopt
 anything below.
 
 **Execution concerns live on the semantic container.** `Group`
-(`crates/core/src/types.rs:89-101`) holds `name`/`goal` (semantic) next to
-`parallelizable`, `serialization_reason`, and `parallel_groups` (execution).
-`ParallelGroup` (`types.rs:49-54`) is a second grouping type, and
-`Feature.parallel_group: Option<String>` (`types.rs:18`) is a third spelling of
-the same idea.
+(`crates/core/src/types.rs:89-101`) held `name`/`goal` (semantic) next to a
+parallel flag, a serialization reason and a list of named parallel groups
+(execution). The named parallel group was a second grouping type, and the
+per-feature parallel group name was a third spelling of the same idea.
+
+Update, 12 November 2026: all of these, and the per-feature parallel-safe
+flag, were removed at plan format 6 by owner decision
+([decisions.md](../decisions.md), 12 November 2026). Every feature is
+presumed parallel safe, `depends_on` is the only ordering, and forgectl
+stores and reports touchpoints while integrators enforce a file policy.
 
 **The docs already contradict themselves.** `architecture.md:12` describes
 groups as "semantic human-readable groupings"; `architecture.md:38` says order
@@ -103,11 +108,13 @@ the main open question below.
 
 ### 3. Task grouping becomes explicit
 
-`parallelizable`, `serialization_reason`, `parallel_groups`, and
-`Feature.parallel_group` are one concept spread across three types. Whatever
-shape it takes, it should not be a field on the semantic container — otherwise
-multi-membership immediately raises "which group's `parallelizable` wins?", which
-is the same class of question this proposal exists to eliminate.
+The group parallel flag, its serialization reason, its named parallel groups
+and the per-feature parallel group name were one concept spread across three
+types. Whatever shape it takes, it should not be a field on the semantic
+container — otherwise multi-membership immediately raises "which group's
+parallel flag wins?", which is the same class of question this proposal exists
+to eliminate. (Resolved 12 November 2026 by removing all of them; see the
+update above.)
 
 ### 4. Prior art worth stealing from
 
