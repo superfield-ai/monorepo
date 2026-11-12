@@ -313,11 +313,11 @@ impl Dispatcher {
         cancellation::audit_outcomes(c, self.audit.as_deref())
     }
 
-    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: call the crash-recovery sweep for orphaned admission
-    // reservations from here (or from spawn_loop), so a reservation held by a request that never finished is released.
     /// Visit every record that has work: create records for queued requests that lack one, then step each pending
     /// record, each claim whose lease expired, and each submitted operation. Answers how many it visited.
     pub fn sweep(&self, c: &mut Connection) -> Result<usize, Answer> {
+        // Crash recovery for admission: end every reservation whose request or lease is over (`payments.rs`).
+        crate::payments::reconcile(c, None).map_err(dave::pg)?;
         let missing = c
             .query(
                 "select r.request_id::text from service_requests r
@@ -420,8 +420,8 @@ impl Dispatcher {
                 } else {
                     "failed"
                 };
-                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: the request ended outside the result path;
-                // release (or settle) its admission reservation here, exactly once.
+                // The request ended outside the result path. Its admission reservation ends with it, once.
+                crate::payments::reconcile_request(c, &d.request_id).map_err(dave::pg)?;
                 c.query(
                     "update service_request_dispatches
                      set status = $2, last_error = 'request_ended_elsewhere', claim_token = null,
@@ -781,8 +781,6 @@ impl Dispatcher {
                 &names,
                 30,
             );
-            // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: settle the admission reservation on
-            // success and release it on a failed outcome, in this transaction, exactly once.
             let last_error = match recorded {
                 Ok(_) if outcome.status == "succeeded" => {
                     // A finished run is billed once, under the usage identity admission pinned.
@@ -793,6 +791,9 @@ impl Dispatcher {
                 Err((409, _)) => Some("result_already_published".to_string()),
                 Err(e) => return Err(e),
             };
+            // The admission reservation ends in this transaction, once: settled by the usage just recorded, or
+            // released by a failed run.
+            crate::payments::reconcile_request(c, &d.request_id).map_err(dave::pg)?;
             c.query(
                 "update service_request_dispatches
                  set status = $2, last_error = $3, claim_token = null, claim_expires_at = null,

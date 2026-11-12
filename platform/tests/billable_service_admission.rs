@@ -395,9 +395,78 @@ const DEFAULT_PRICES: &str = r#"{
 // SCOUT(platform-remove-caller-as-executor-routes) TEST: this test and the three below that post
 // `/v1/requests/:id/usage` (`operation_crossing_balance_..`, `concurrent_retries_..`, `defeat_runs_skip_payment_gate_..`)
 // must record usage through dispatcher completion once the caller usage route is deleted.
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: add
-// `an_empty_price_catalog_refuses_every_service_kind`: with no `prices load`, each of audit, CI, task and deployment
-// answers `503 service_not_priced` and writes no `service_request_dispatches` row.
+/// Feature `platform-billing-fails-closed-with-reserved-admission`, criterion legacy-1: with no price version loaded,
+/// each of audit, CI, task and deployment answers `503 service_not_priced`, naming its service and unit, the same
+/// way, and writes no request, no dispatch, and no reservation. Even a funded tenant runs nothing unbilled.
+#[test]
+fn an_empty_price_catalog_refuses_every_service_kind() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_empty_catalog";
+    let mut api = start_api(&pg, db, &[]);
+    let scratch = Dir::new("empty_catalog");
+    let agent = claim(&api.origin);
+    let sha = setup_repo_with_services(&api, &agent, &scratch, "unpriced-box");
+    add_prepaid_credit(&mut api.db, &agent.tenant, 10_000);
+
+    let kinds = [
+        (
+            "/v1/audits",
+            json!({ "repository": "unpriced-box", "commit_sha": sha, "profile": "default" }),
+            "audit",
+            "run",
+        ),
+        (
+            "/v1/ci/runs",
+            json!({ "repository": "unpriced-box", "commit_sha": sha, "operation": "test", "workflow_digest": format!("sha256:{}", "c".repeat(64)) }),
+            "ci",
+            "run",
+        ),
+        (
+            "/v1/tasks",
+            json!({ "repository": "unpriced-box", "commit_sha": sha, "operation": "build" }),
+            "task",
+            "run",
+        ),
+        (
+            "/v1/deployments",
+            json!({ "repository": "unpriced-box", "commit_sha": sha, "artifact_digest": "a".repeat(64) }),
+            "deployment",
+            "deploy",
+        ),
+    ];
+    for (path, body, service, unit) in kinds {
+        let r = call(
+            &format!("{}{path}", api.origin),
+            "POST",
+            Some(&agent.token),
+            Some(&format!("k-unpriced-{service}")),
+            &[],
+            Some(&body),
+        );
+        assert_eq!(r.status, 503, "{path}: {}", r.body);
+        assert_eq!(
+            r.json(),
+            json!({ "error": "service_not_priced", "service": service, "unit": unit }),
+            "{path}"
+        );
+    }
+    for table in [
+        "service_requests",
+        "service_request_dispatches",
+        "admission_reservations",
+        "usage_ledger",
+    ] {
+        let n = api
+            .db
+            .query(&format!("select count(*)::text from {table}"), &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap();
+        assert_eq!(n, "0", "{table} holds nothing for an unpriced request");
+    }
+}
+
 #[test]
 fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     let pg = melt_runtime::testpg::start();
@@ -589,10 +658,6 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     assert_eq!(usage_count, 0, "no usage recorded on denial");
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: re-check the crossing balance (-4) and `amount_owed` asserts
-// below against the overdraft bound billing.md will state (the module doc's 'crossing its balance completes' rule
-// too); `concurrent_retries_and_lost_completion_post_usage_once` below covers the retry and lost-completion cases
-// that must settle the reservation exactly once.
 // SCOUT(platform-remove-caller-as-executor-routes) TEST: posts `/v1/requests/:id/usage`; record usage through the
 // dispatcher's completion instead.
 #[test]
@@ -638,6 +703,8 @@ fn operation_crossing_balance_completes_and_later_requests_get_402() {
 
     let bal = get_balance(&mut api.db, &agent.tenant);
     assert_eq!(bal, -4);
+    // The overdraft bound in billing.md: past zero by less than the one admitted request's price (10).
+    assert!(-bal < 10);
 
     // Later request from the same tenant: balance is negative (-4) and no advance.
     // Must receive 402 Payment Required with amount_owed = 4!

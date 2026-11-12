@@ -103,9 +103,6 @@ impl Drop for Api {
     }
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: most tests here file requests with no price
-// catalog loaded, which today runs free; once that answers `503 service_not_priced`, load a catalog (the file's
-// `load_prices`) and fund the tenant in this helper and in `start_dispatch_api`.
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
@@ -120,6 +117,8 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Requests here are billable: load test prices and fund every tenant (`common/billing.rs`).
+    common::billing::price_and_fund_every_tenant(&mut Connection::connect(&opts(pg, db)).unwrap());
     let (child, port) = common::spawn_ready(&mut platform());
     Api {
         child,
@@ -2336,6 +2335,8 @@ fn start_dispatch_api(pg: &TestPg, db: &str, env: &[(&str, String)]) -> Api {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Requests here are billable: load test prices and fund every tenant (`common/billing.rs`).
+    common::billing::price_and_fund_every_tenant(&mut Connection::connect(&opts(pg, db)).unwrap());
     let (child, port) = common::spawn_ready(&mut dispatch_cmd(pg, db, &data_dir, env));
     Api {
         child,
@@ -3226,39 +3227,6 @@ fn a_pending_cancel_survives_a_restart_and_a_lost_operation_ends_unknown() {
     );
 }
 
-/// Load a price catalog with the shipped binary's `prices load`.
-fn load_prices(pg: &TestPg, db: &str, scratch: &Dir) {
-    let file = scratch.0.join("prices.json");
-    std::fs::write(
-        &file,
-        r#"{"version": 1, "currency": "USD", "prices": [
-            {"service": "audit", "unit": "run", "unit_price_minor": 5},
-            {"service": "ci", "unit": "run", "unit_price_minor": 10},
-            {"service": "task", "unit": "run", "unit_price_minor": 15},
-            {"service": "deployment", "unit": "deploy", "unit_price_minor": 20}]}"#,
-    )
-    .unwrap();
-    let out = Command::new(common::defeat::shipped())
-        .args(["prices", "load", file.to_str().unwrap()])
-        .env("MELT_DB_HOST", pg.host)
-        .env("MELT_DB_PORT", pg.port.to_string())
-        .env("MELT_DB_USER", USER)
-        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
-        .env("MELT_DB_PASSWORD", &pg.password)
-        .env("MELT_DB_NAME", db)
-        .env(
-            "PLATFORM_DB_TIMEOUT_SECS",
-            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-        )
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// A settled prepaid payment for `tenant`, so admission lets billable requests through.
 fn prepay(api: &mut Api, tenant: &str, amount_minor: u64) {
     let payment = uuid::Uuid::new_v4().to_string();
@@ -3307,7 +3275,6 @@ fn a_cancel_racing_completion_ends_with_one_outcome_billed_at_most_once() {
     let db = "cancel_race";
     let mut api = start_dispatch_api(&pg, db, &env);
     let scratch = Dir::new("cancel_race");
-    load_prices(&pg, db, &scratch);
     let a = claim(&api.origin);
     let sha = tenant_with_app(&api, &a, &scratch);
     prepay(&mut api, &a.tenant, 10_000);

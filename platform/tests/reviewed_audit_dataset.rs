@@ -174,8 +174,6 @@ impl Api {
     }
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: this file files audits with no price catalog
-// loaded; load one and fund the tenant here once unpriced admission answers 503.
 fn start(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let release = dir.0.join("release");
@@ -200,6 +198,8 @@ fn start(pg: &TestPg, db: &str) -> Api {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Requests here are billable: load test prices and fund every tenant (`common/billing.rs`).
+    common::billing::price_and_fund_every_tenant(&mut Connection::connect(&opts(pg, db)).unwrap());
     api.rearm(pg, shipped(), "");
     api
 }

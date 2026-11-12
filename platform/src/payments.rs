@@ -9,12 +9,17 @@
 //! counter. Both are keyed by the tenant, so every agent in a tenant draws on one balance and gets one
 //! bill. A row written before the tenant key still counts as its agent's tenant's ([`billing::TENANT_ROWS`]).
 //!
-//! **Admission** ([`admit`]) happens before work starts. A request is admitted while the balance plus the
-//! advance headroom is above zero. The headroom is an accepted advance while it is open (`credit.rs`), and
-//! zero for everyone else: a principal without one pays before its first billable request. The request that
-//! crosses zero completes and is billed, so the balance may go negative. While it is not above zero, every
-//! billable request answers `402 Payment Required` with the amount owed and the billing page URL.
-//! [`billable`] wraps a unit of work in that rule and records its usage on completion.
+//! **Admission** ([`reserve`]) happens before work starts. A request is admitted while the balance plus the
+//! advance headroom, less the open admission reservations, is above zero. The headroom is an accepted advance
+//! while it is open (`credit.rs`), and zero for everyone else: a principal without one pays before its first
+//! billable request. Each admitted request reserves its estimated cost, one unit at the price in force, under a
+//! per-tenant lock in the same transaction as the check. So concurrent requests cannot together pass a balance
+//! that covers one, and the spend past the balance plus the headroom stays below one request's estimated cost.
+//! The request that crosses zero completes and is billed, so the balance may go negative. While it is not above
+//! zero, every billable request answers `402 Payment Required` with the amount owed and the billing page URL.
+//! A reservation ends once: settled when its usage is recorded, released when its work ends unbilled. After a
+//! crash, [`reconcile`] ends the reservations whose work is over. [`billable`] wraps a unit of work in that rule
+//! and records its usage on completion. No price version in force refuses every billable request.
 //!
 //! **Checkout** ([`checkout`]) makes one payment of the amount owed plus any new prepaid amount, for example
 //! 10.01 owed plus 5.00 prepaid is one payment of 15.01. **Settlement** ([`apply_settlement`]) verifies the
@@ -70,10 +75,42 @@ pub const PAYMENTS_DDL: &[&str] = &[
         for each row execute function billing_rows_rekey_only()",
     "create or replace trigger balance_credits_immutable before update or delete on balance_credits
         for each row execute function billing_rows_rekey_only()",
-    // SCOUT(platform-billing-fails-closed-with-reserved-admission) ADD: `create table if not exists admission_reservations
-    // (usage_identity text primary key, tenant_id text not null, amount_minor bigint not null, status text not null check
-    // (status in ('pending','settled','released')), created_at timestamptz not null default now())`; the primary key on
-    // the usage identity makes settle and release happen exactly once.
+    // Admission reservations ([`reserve`]). Each admitted request holds its estimated cost until its work ends. A
+    // reservation is either held by a service request (`request_id`) until that request leaves the active states, or
+    // by a lease (`expires_at`) for work with no durable record, such as a Dave reply. It ends once: `settled` when
+    // its usage is in the ledger, `released` when the work ended unbilled. The trigger refuses any change to an
+    // ended reservation, so no path can end one twice.
+    "create table if not exists admission_reservations (
+        reservation_id uuid primary key,
+        tenant_id text not null check (tenant_id ~ '^[A-Za-z0-9_.:-]{1,128}$'),
+        usage_identity text not null check (length(usage_identity) between 1 and 256),
+        currency text not null check (currency ~ '^[A-Z]{3}$'),
+        amount_minor bigint not null check (amount_minor >= 0),
+        request_id uuid,
+        expires_at timestamptz,
+        status text not null default 'pending' check (status in ('pending', 'settled', 'released')),
+        created_at timestamptz not null default now(),
+        ended_at timestamptz,
+        check ((request_id is null) <> (expires_at is null)),
+        check ((status = 'pending') = (ended_at is null))
+    )",
+    "create index if not exists admission_reservations_open on admission_reservations (tenant_id, currency)
+        where status = 'pending'",
+    "create index if not exists admission_reservations_request on admission_reservations (request_id)
+        where status = 'pending'",
+    "create or replace function admission_reservations_end_once() returns trigger language plpgsql as $$
+    begin
+        if tg_op = 'UPDATE' and old.status = 'pending' and new.status in ('settled', 'released')
+            and new.reservation_id = old.reservation_id and new.tenant_id = old.tenant_id
+            and new.usage_identity = old.usage_identity and new.currency = old.currency
+            and new.amount_minor = old.amount_minor and new.request_id is not distinct from old.request_id
+            and new.expires_at is not distinct from old.expires_at then
+            return new;
+        end if;
+        raise exception 'an admission reservation ends once and never changes otherwise';
+    end $$",
+    "create or replace trigger admission_reservations_end_once before update on admission_reservations
+        for each row execute function admission_reservations_end_once()",
     "create table if not exists billing_links (
         billing_id text primary key check (billing_id ~ '^[A-Za-z0-9_-]{43}$'),
         tenant_id text not null unique,
@@ -334,16 +371,16 @@ pub enum Admission {
     PaymentRequired(PaymentRequired),
 }
 
-/// The currency the version in force prices this service and unit in.
-fn priced_currency(c: &mut Connection, service: &str, unit: &str) -> Result<String> {
+/// The currency and the unit price the version in force prices this service and unit at.
+fn price_in_force(c: &mut Connection, service: &str, unit: &str) -> Result<(String, i64)> {
     let r = c.query(
-        "select v.currency from prices p join price_versions v on v.version = p.price_version
+        "select v.currency, p.unit_price_minor::text from prices p join price_versions v on v.version = p.price_version
          where p.price_version = (select max(version) from price_versions) and p.service = $1 and p.unit = $2",
         &[Some(service), Some(unit)],
     )?;
     r.rows
         .first()
-        .and_then(|row| row[0].clone())
+        .and_then(|row| Some((row[0].clone()?, row[1].as_deref()?.parse().ok()?)))
         .ok_or_else(|| {
             PaymentError::Billing(BillingError::NotPriced {
                 service: service.into(),
@@ -371,11 +408,8 @@ pub fn billing_link(c: &mut Connection, tenant_id: &str) -> Result<String> {
         .ok_or(PaymentError::Unknown)
 }
 
-// SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: admission is a read with no lock or hold. Make
-// it a reservation: take a per-tenant lock, count balance + headroom minus open reservations, and insert a pending
-// reservation keyed by the usage identity, all in the caller's transaction; add `settle_reservation` and
-// `release_reservation` (each exactly once) and a sweep that releases reservations orphaned by a crash.
-/// Decide, before work starts, whether a billable request may run. `origin` builds the billing page URL.
+/// Decide whether a billable request may run, without holding anything: the balance plus the advance headroom,
+/// less what admitted work still holds, must be above zero. Work that will run calls [`reserve`] instead.
 pub fn admit(
     c: &mut Connection,
     origin: &str,
@@ -383,17 +417,191 @@ pub fn admit(
     service: &str,
     unit: &str,
 ) -> Result<Admission> {
-    let currency = priced_currency(c, service, unit)?;
-    let balance = balance(c, tenant_id, &currency)?;
-    if balance + advance_headroom(c, tenant_id, &currency)? > 0 {
+    let (currency, _) = price_in_force(c, service, unit)?;
+    let available = available(c, tenant_id, &currency)?;
+    if available.1 > 0 {
         return Ok(Admission::Admitted);
     }
+    payment_required(c, origin, tenant_id, currency, available.0)
+}
+
+/// The balance, and the balance plus the advance headroom less the open reservations.
+fn available(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<(i64, i64)> {
+    let balance = balance(c, tenant_id, currency)?;
+    let open = reserved(c, tenant_id, currency)?;
+    Ok((
+        balance,
+        balance + advance_headroom(c, tenant_id, currency)? - open,
+    ))
+}
+
+fn payment_required(
+    c: &mut Connection,
+    origin: &str,
+    tenant_id: &str,
+    currency: String,
+    balance: i64,
+) -> Result<Admission> {
     let link = billing_link(c, tenant_id)?;
     Ok(Admission::PaymentRequired(PaymentRequired {
         owed_minor: balance.min(0).unsigned_abs(),
         currency,
         billing_url: format!("{origin}/billing/{link}"),
     }))
+}
+
+/// What holds an admission reservation open.
+#[derive(Debug, Clone, Copy)]
+pub enum Hold<'a> {
+    /// The service request with this ID, while it is queued, running, or being canceled.
+    Request(&'a str),
+    /// Work with no durable record, such as a Dave reply, until the lease ends.
+    Lease(Duration),
+}
+
+/// What [`reserve`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reserved {
+    /// Admitted. The reservation with this ID holds the estimated cost until it is settled or released.
+    Held(String),
+    PaymentRequired(PaymentRequired),
+}
+
+/// The SQL form of the service request states that still hold a reservation. The request quota counts the same.
+pub const ACTIVE_REQUEST_STATES: &str =
+    "('queued', 'running', 'cancel_pending', 'cleanup_pending')";
+
+/// Admit a billable request and reserve its estimated cost, one unit at the price in force, in the caller's
+/// transaction. A per-tenant lock serializes the check and the hold, so concurrent requests cannot together pass a
+/// balance that covers one: each admitted request lowers what the next one sees. A request is admitted while the
+/// balance plus the advance headroom, less every open reservation, is above zero. So the spend past that sum is
+/// less than one admitted request's estimated cost (`billing.md`, "Collecting the advance").
+///
+/// The caller must hold a transaction open, and commits the reservation with the record of the work it admits.
+pub fn reserve(
+    c: &mut Connection,
+    origin: &str,
+    tenant_id: &str,
+    service: &str,
+    unit: &str,
+    usage_identity: &str,
+    hold: Hold<'_>,
+) -> Result<Reserved> {
+    let skip = crate::defeat::on(crate::defeat::Hook::SkipAdmissionReservation);
+    if !skip {
+        c.query(
+            "select pg_advisory_xact_lock(hashtextextended('admission:' || $1, 0))::text",
+            &[Some(tenant_id)],
+        )?;
+    }
+    let (currency, unit_price) = price_in_force(c, service, unit)?;
+    // Reservations whose work ended are closed first, so a crash never leaves a hold the tenant pays for.
+    reconcile(c, Some(tenant_id))?;
+    let (balance, available) = available(c, tenant_id, &currency)?;
+    if available <= 0 {
+        return match payment_required(c, origin, tenant_id, currency, balance)? {
+            Admission::PaymentRequired(p) => Ok(Reserved::PaymentRequired(p)),
+            Admission::Admitted => unreachable!("payment_required answers 402"),
+        };
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    if skip {
+        return Ok(Reserved::Held(id));
+    }
+    let (request_id, lease) = match hold {
+        Hold::Request(r) => (Some(r.to_string()), None),
+        Hold::Lease(d) => (None, Some(d.as_secs().max(1).to_string())),
+    };
+    c.query(
+        "insert into admission_reservations (reservation_id, tenant_id, usage_identity, currency, amount_minor,
+            request_id, expires_at)
+         values ($1::uuid, $2, $3, $4, $5::bigint, $6::uuid, now() + ($7::bigint * interval '1 second'))",
+        &[
+            Some(&id),
+            Some(tenant_id),
+            Some(usage_identity),
+            Some(&currency),
+            Some(&unit_price.to_string()),
+            request_id.as_deref(),
+            lease.as_deref(),
+        ],
+    )?;
+    Ok(Reserved::Held(id))
+}
+
+/// What the tenant's open reservations hold, in minor units.
+fn reserved(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i64> {
+    let r = c.query(
+        "select coalesce(sum(amount_minor), 0)::text from admission_reservations
+         where tenant_id = $1 and currency = $2 and status = 'pending'",
+        &[Some(tenant_id), Some(currency)],
+    )?;
+    r.rows[0][0]
+        .as_deref()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| PaymentError::Invalid("the reservations do not fit".into()))
+}
+
+/// Settle a reservation: its usage is recorded. Answers whether this call ended it. A reservation that already
+/// ended stays as it is, so a reservation is settled or released once.
+pub fn settle(c: &mut Connection, reservation_id: &str) -> Result<bool> {
+    end(c, reservation_id, "settled")
+}
+
+/// Release a reservation: its work ended unbilled. Answers whether this call ended it.
+pub fn release(c: &mut Connection, reservation_id: &str) -> Result<bool> {
+    end(c, reservation_id, "released")
+}
+
+fn end(c: &mut Connection, reservation_id: &str, status: &str) -> Result<bool> {
+    if uuid::Uuid::parse_str(reservation_id).is_err() {
+        return Ok(false);
+    }
+    let r = c.query(
+        "update admission_reservations set status = $2, ended_at = now()
+         where reservation_id = $1::uuid and status = 'pending' returning 1",
+        &[Some(reservation_id), Some(status)],
+    )?;
+    Ok(!r.rows.is_empty())
+}
+
+/// End the open reservation of one service request, if the request no longer holds it: settled when its usage is
+/// in the ledger, released when it ended unbilled. Every path that ends a request calls this in its transaction.
+pub fn reconcile_request(c: &mut Connection, request_id: &str) -> Result<()> {
+    reconcile_where(c, "r.request_id = $1::uuid", &[Some(request_id)])
+}
+
+/// End every open reservation whose work is over: settled when the ledger holds its usage, released when its
+/// request left the active states or its lease ran out. It is the crash recovery: a reservation whose holder died
+/// ends here, once. `None` visits every tenant.
+pub fn reconcile(c: &mut Connection, tenant_id: Option<&str>) -> Result<()> {
+    match tenant_id {
+        Some(t) => reconcile_where(c, "r.tenant_id = $1", &[Some(t)]),
+        None => reconcile_where(c, "true", &[]),
+    }
+}
+
+fn reconcile_where(c: &mut Connection, scope: &str, params: &[Option<&str>]) -> Result<()> {
+    c.query(
+        &format!(
+            "update admission_reservations r set status = 'settled', ended_at = now()
+             where r.status = 'pending' and {scope}
+               and exists (select 1 from usage_ledger u where u.idempotency_key = r.usage_identity)"
+        ),
+        params,
+    )?;
+    c.query(
+        &format!(
+            "update admission_reservations r set status = 'released', ended_at = now()
+             where r.status = 'pending' and {scope}
+               and ((r.expires_at is not null and r.expires_at <= now())
+                 or (r.request_id is not null and not exists (
+                     select 1 from service_requests s
+                     where s.request_id = r.request_id and s.status in {ACTIVE_REQUEST_STATES})))"
+        ),
+        params,
+    )?;
+    Ok(())
 }
 
 // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `Billed` and `billable` below are `#[allow(dead_code)]` with
@@ -409,9 +617,9 @@ pub enum Billed<T> {
     PaymentRequired(PaymentRequired),
 }
 
-/// The gate every billable service puts around its work: admit before the work starts, then record the
-/// usage once the work completes. A request admitted before the balance crossed zero completes and is
-/// billed, even when that takes the balance below zero.
+/// The gate every billable service puts around its work: admit and reserve before the work starts, then record
+/// the usage and settle the reservation once the work completes. A request admitted before the balance crossed
+/// zero completes and is billed, even when that takes the balance below zero.
 #[allow(dead_code)]
 pub fn billable<T>(
     c: &mut Connection,
@@ -419,18 +627,47 @@ pub fn billable<T>(
     usage: &UsageEvent,
     work: impl FnOnce() -> T,
 ) -> Result<Billed<T>> {
-    // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: admit takes a reservation key (the usage identity)
-    // here; then `billing::record` must settle that reservation, not post beside it. Its test callers (credit.rs tests,
-    // and this file's billable tests) change with the new signature, unless the other feature deletes `billable`.
-    match admit(c, origin, &usage.tenant_id, &usage.service, &usage.unit)? {
-        Admission::PaymentRequired(p) => Ok(Billed::PaymentRequired(p)),
-        Admission::Admitted => {
-            let out = work();
-            let recorded = billing::record(c, usage)?;
-            Ok(Billed::Done(out, Box::new(recorded)))
+    c.batch_execute("begin")?;
+    let reserved = reserve(
+        c,
+        origin,
+        &usage.tenant_id,
+        &usage.service,
+        &usage.unit,
+        &usage.idempotency_key,
+        Hold::Lease(BILLABLE_LEASE),
+    )
+    .and_then(|r| Ok(c.batch_execute("commit").map(|_| r)?));
+    let reservation = match reserved {
+        Ok(Reserved::Held(id)) => id,
+        Ok(Reserved::PaymentRequired(p)) => return Ok(Billed::PaymentRequired(p)),
+        Err(e) => {
+            let _ = c.batch_execute("rollback");
+            return Err(e);
+        }
+    };
+    let out = work();
+    // The usage and the end of its reservation commit together.
+    c.batch_execute("begin")?;
+    let recorded = billing::record(c, usage)
+        .map_err(PaymentError::from)
+        .and_then(|r| settle(c, &reservation).map(|_| r));
+    match recorded {
+        Ok(r) => {
+            c.batch_execute("commit")?;
+            Ok(Billed::Done(out, Box::new(r)))
+        }
+        Err(e) => {
+            let _ = c.batch_execute("rollback");
+            let _ = release(c, &reservation);
+            Err(e)
         }
     }
 }
+
+/// How long [`billable`] holds its reservation if the process dies before the work ends.
+#[allow(dead_code)]
+const BILLABLE_LEASE: Duration = Duration::from_secs(900);
 
 // ---- Checkout and settlement ----
 
@@ -738,8 +975,6 @@ pub fn handle(
                 .and_then(|t| {
                     t.ok_or_else(|| PaymentError::Invalid("the agent has no tenant yet".into()))
                 })
-                // SCOUT(platform-billing-fails-closed-with-reserved-admission) EDIT: this call changes with the new admit signature (a
-                // reservation key), unless the `billing.admit` arm is deleted first.
                 .and_then(|tenant| admit(&mut c, &r.origin, &tenant, &r.service, &r.unit))
                 .map(|a| match a {
                     Admission::Admitted => (200, serde_json::json!({ "admitted": true }).to_string()),
@@ -883,6 +1118,135 @@ mod tests {
         }
     }
 
+    /// Reserve under a transaction, as a service does, and commit.
+    fn hold(c: &mut Connection, identity: &str, lease: Duration) -> Reserved {
+        c.batch_execute("begin").unwrap();
+        let r = reserve(
+            c,
+            ORIGIN,
+            "agent-a",
+            "dave",
+            "reply",
+            identity,
+            Hold::Lease(lease),
+        )
+        .unwrap();
+        c.batch_execute("commit").unwrap();
+        r
+    }
+
+    fn reservation_status(c: &mut Connection, id: &str) -> String {
+        c.query(
+            "select status from admission_reservations where reservation_id = $1::uuid",
+            &[Some(id)],
+        )
+        .unwrap()
+        .rows[0][0]
+            .clone()
+            .unwrap()
+    }
+
+    /// Criteria legacy-2 and legacy-3: a reservation lowers what the next admission sees, so a one-cent balance
+    /// admits one 15.01 reply, in sequence and in parallel. A reservation ends once, by settle, release, or the
+    /// crash sweep, and the database refuses to reopen one.
+    #[test]
+    fn a_reservation_admits_one_request_on_a_cent_and_ends_once() {
+        let pg = melt_runtime::testpg::start();
+        let mut c = seeded(&pg, "reserve");
+        let p = Payments::mock().unwrap();
+        pay(&mut c, &p, 1);
+        let lease = Duration::from_secs(600);
+
+        let Reserved::Held(first) = hold(&mut c, "dave:c:1", lease) else {
+            panic!("the first request is admitted on one cent")
+        };
+        assert!(matches!(
+            hold(&mut c, "dave:c:2", lease),
+            Reserved::PaymentRequired(_)
+        ));
+        assert!(matches!(
+            admit(&mut c, ORIGIN, "agent-a", "dave", "reply").unwrap(),
+            Admission::PaymentRequired(_)
+        ));
+
+        // Released once. A second end of either kind changes nothing, and the row cannot be reopened.
+        assert!(release(&mut c, &first).unwrap());
+        assert!(!release(&mut c, &first).unwrap());
+        assert!(!settle(&mut c, &first).unwrap());
+        assert_eq!(reservation_status(&mut c, &first), "released");
+        assert!(c
+            .batch_execute(&format!(
+                "update admission_reservations set status = 'pending', ended_at = null where reservation_id = '{first}'"
+            ))
+            .is_err());
+
+        // A holder that dies leaves its reservation open until the lease ends. The next admission ends it.
+        let Reserved::Held(crashed) = hold(&mut c, "dave:c:3", Duration::from_secs(1)) else {
+            panic!("admitted again once the first was released")
+        };
+        assert!(matches!(
+            hold(&mut c, "dave:c:4", lease),
+            Reserved::PaymentRequired(_)
+        ));
+        std::thread::sleep(Duration::from_millis(1500));
+        let Reserved::Held(settled) = hold(&mut c, "dave:c:5", lease) else {
+            panic!("the lease ended, so the crashed reservation no longer holds the cent")
+        };
+        assert_eq!(reservation_status(&mut c, &crashed), "released");
+
+        // Usage recorded under the identity settles it, through the sweep when no settle call came.
+        billing::record(&mut c, &reply("dave:c:5")).unwrap();
+        reconcile(&mut c, None).unwrap();
+        assert_eq!(reservation_status(&mut c, &settled), "settled");
+        assert!(!release(&mut c, &settled).unwrap());
+
+        // In parallel: a fresh tenant with one cent, eight admissions at once, one admitted.
+        let p2 = Payments::mock().unwrap();
+        let k = checkout(&mut c, p2.provider.as_ref(), "agent-b", 1).unwrap();
+        let notice = p2.mock.confirm(&k.session.session_id).unwrap();
+        apply_settlement(&mut c, p2.provider.as_ref(), &notice).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let (opts, barrier) = (
+                    ConnectOptions {
+                        host: pg.host.into(),
+                        port: pg.port,
+                        user: USER.into(),
+                        password: Redacted::new(pg.password.clone()),
+                        database: "reserve".into(),
+                        timeout: Some(Duration::from_secs(30)),
+                        statement_timeout: None,
+                    },
+                    barrier.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut c = Connection::connect(&opts).unwrap();
+                    barrier.wait();
+                    c.batch_execute("begin").unwrap();
+                    let r = reserve(
+                        &mut c,
+                        ORIGIN,
+                        "agent-b",
+                        "dave",
+                        "reply",
+                        &format!("dave:p:{i}"),
+                        Hold::Lease(Duration::from_secs(600)),
+                    )
+                    .unwrap();
+                    c.batch_execute("commit").unwrap();
+                    matches!(r, Reserved::Held(_))
+                })
+            })
+            .collect();
+        let admitted = threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|held| *held)
+            .count();
+        assert_eq!(admitted, 1);
+    }
+
     #[test]
     fn spend_past_the_balance_then_pay_what_is_owed_plus_a_new_balance() {
         let pg = melt_runtime::testpg::start();
@@ -1020,8 +1384,6 @@ mod tests {
         let notice = p.mock.confirm(&k.session.session_id).unwrap();
         apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
         assert_eq!(balance(&mut c, &t, "USD").unwrap(), 500);
-        // SCOUT(platform-billing-fails-closed-with-reserved-admission) TEST: pass a reservation key with the new admit signature,
-        // and release it so the test leaves no open reservation.
         assert_eq!(
             admit(&mut c, ORIGIN, &t, "dave", "reply").unwrap(),
             Admission::Admitted
