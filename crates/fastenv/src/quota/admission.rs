@@ -831,17 +831,28 @@ impl Ledger {
         self.commit(&mut g, next)
     }
 
-    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: if the type route is chosen, an
-    // incarnation's release takes the confirm proof, e.g. `release(&self, holder: &str, _: &CleanupProof)`.
-    // Replica releases in reservations.rs (no cgroup of their own) need a separate named entry point,
-    // e.g. `release_uncgrouped(&self, holder: &str)` (not `release_replica`, which already exists in reservations.rs).
-    // The other non-incarnation holders take that entry point too or are named exempt in the grep test:
-    // relay.rs (relay budget, 3 sites), wire_streams.rs Slot::drop, log_pipeline.rs (work and cleanup
-    // holders), quota/volume.rs (volume holders).
-    /// Release a holder's reservation. Returns false if there was none. If the release
-    /// cannot be made durable the reservation stays charged and this returns an error:
-    /// capacity is never freed on an outcome that is not stored.
-    pub fn release(&self, holder: &str) -> Result<bool, AdmissionError> {
+    /// Release an incarnation's reservation, once its cgroup cleanup is
+    /// confirmed: only [`crate::recovery::confirm_cleanup`] and
+    /// [`crate::recovery::confirm_members_gone`] build the proof. Returns false
+    /// if there was none. If the release cannot be made durable the reservation
+    /// stays charged and this returns an error: capacity is never freed on an
+    /// outcome that is not stored.
+    pub fn release(
+        &self,
+        holder: &str,
+        _cleaned: &crate::recovery::CleanupProof,
+    ) -> Result<bool, AdmissionError> {
+        self.release_holder(holder)
+    }
+
+    /// Release the reservation of a holder that owns no cgroup: a replica, a
+    /// relay budget, a stream slot, a log spool, a volume. An incarnation never
+    /// takes this path (`tests/release_confirms_cleanup.rs` names every caller).
+    pub fn release_uncgrouped(&self, holder: &str) -> Result<bool, AdmissionError> {
+        self.release_holder(holder)
+    }
+
+    fn release_holder(&self, holder: &str) -> Result<bool, AdmissionError> {
         let mut g = self.lock();
         if !g.reservations.contains_key(holder) {
             return Ok(false);

@@ -318,9 +318,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: stream slot holder, no cgroup to confirm;
-        // use the named non-incarnation entry point or list as exempt in the grep test.
-        let _ = self.streams.ledger.release(&self.holder);
+        let _ = self.streams.ledger.release_uncgrouped(&self.holder);
         self.streams
             .reg
             .lock()

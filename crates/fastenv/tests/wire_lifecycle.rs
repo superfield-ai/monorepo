@@ -443,10 +443,6 @@ fn wire_lifecycle_daemon_helper() {
     let uid = unsafe { libc::getuid() };
     assert_ne!(uid, 0, "the version 1 server never runs as host root");
 
-    // SCOUT(fastenv-every-release-confirms-cleanup) ADD: read a fault env var passed through the
-    // `extra` args of Fixture::daemon (e.g. FASTENV_WIRE_FAULT=fail-kill|keep-members) and call the new
-    // Host fault switch (the ADD marker in wire_server.rs) before host.probe(). Without it the probe
-    // tests further down cannot make a kill fail or members survive.
     let host = fixture::Host::new(&dir.join("host")).expect("the fixture host");
     let boot = host_boot_id().expect("boot id");
     let mut cfg = wire_server::Config::new(
@@ -1242,16 +1238,254 @@ fn a_caller_that_dies_before_its_reply_does_not_duplicate_the_launch() {
     assert_eq!(f.ran_lines("caller"), 0, "an unactivated job ran code");
 }
 
+// ---- a cleanup that is not confirmed keeps the charge -----------------------
+//
+// Feature `fastenv-every-release-confirms-cleanup`. The fixture host can make a cgroup kill fail,
+// or keep every placed PID listed as a member (`fixture::CleanupFault`). Under either fault, stop,
+// a job's own exit and remove each leave the incarnation's ledger charge in place and its state
+// unresolved. With the fault cleared, the same step completes and frees the charge.
+
+/// Whether the admission ledger, read from the file the daemon writes, still charges `inc`.
+fn charged(f: &Fixture, inc: &IncarnationId) -> bool {
+    let text =
+        std::fs::read_to_string(f.dir.join("state").join("admission").join("admission.json"))
+            .unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    v.get("reservations")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(inc.as_str()))
+}
+
+/// The one incarnation the ledger charges, when the client never learnt its ID.
+fn charged_incarnation(f: &Fixture) -> Option<IncarnationId> {
+    let text =
+        std::fs::read_to_string(f.dir.join("state").join("admission").join("admission.json"))
+            .unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    v.get("reservations")
+        .and_then(Value::as_object)?
+        .keys()
+        .find_map(|k| IncarnationId::parse(k).ok())
+}
+
+fn set_fault(f: &Fixture, fault: Option<fixture::CleanupFault>) {
+    fixture::set_cleanup_fault(&f.dir.join("host"), fault).expect("set the fixture fault");
+}
+
+fn lifecycle_of(d: &Daemon, inc: &IncarnationId) -> Option<Lifecycle> {
+    let snap = d.client().snapshot(&scope()).ok()?;
+    snap.services
+        .into_iter()
+        .find(|s| s.incarnation.as_ref() == Some(inc))
+        .map(|s| s.lifecycle)
+}
+
+fn wait_lifecycle(d: &Daemon, inc: &IncarnationId, want: Lifecycle, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if lifecycle_of(d, inc) == Some(want) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    lifecycle_of(d, inc) == Some(want)
+}
+
+fn did_not_succeed(r: &Result<Operation, BackendError>) -> bool {
+    !matches!(r, Ok(o) if o.is_succeeded())
+}
+
+fn stop_keeps_the_charge(tag: &str, fault: fixture::CleanupFault) {
+    let f = Fixture::new(tag);
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (session, inc, pid) = run_service(&d, &f, tag, 10);
+    assert!(charged(&f, &inc), "a running service is not charged");
+    let c = d.client();
+
+    set_fault(&f, Some(fault));
+    let stop = |n| {
+        c.submit(&envelope(
+            &session,
+            n,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 1 },
+        ))
+    };
+    let first = stop(20);
+    assert!(
+        did_not_succeed(&first),
+        "a stop with no confirmed cleanup succeeded: {first:?}"
+    );
+    assert!(
+        wait_gone(pid, Duration::from_secs(10)),
+        "the service process lives"
+    );
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Uncertain));
+    assert!(
+        charged(&f, &inc),
+        "the charge was given back with members unproven ({fault:?})"
+    );
+
+    // With the fault cleared a second stop confirms the cleanup and frees the charge.
+    set_fault(&f, None);
+    let second = stop(21).expect("the second stop");
+    assert!(second.is_succeeded(), "{second:?}");
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Exited));
+    assert!(!charged(&f, &inc), "a confirmed stop kept the charge");
+    d.kill();
+}
+
+#[test]
+fn a_stop_whose_kill_fails_keeps_the_charge_and_is_unresolved() {
+    stop_keeps_the_charge("cl-stop-kill", fixture::CleanupFault::FailKill);
+}
+
+#[test]
+fn a_stop_whose_members_survive_keeps_the_charge_and_is_unresolved() {
+    stop_keeps_the_charge("cl-stop-keep", fixture::CleanupFault::KeepMembers);
+}
+
+fn own_exit_keeps_the_charge(tag: &str, fault: fixture::CleanupFault) {
+    let f = Fixture::new(tag);
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (session, inc, pid) = run_service(&d, &f, tag, 10);
+    assert!(charged(&f, &inc), "a running service is not charged");
+
+    // The job ends on its own: nothing the daemon asked for.
+    set_fault(&f, Some(fault));
+    // SAFETY: the service process this test started through the daemon.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    assert!(
+        wait_gone(pid, Duration::from_secs(10)),
+        "the service process lives"
+    );
+    assert!(
+        wait_lifecycle(&d, &inc, Lifecycle::Uncertain, Duration::from_secs(15)),
+        "the own exit with members unproven is not unresolved: {:?}",
+        lifecycle_of(&d, &inc)
+    );
+    assert!(
+        charged(&f, &inc),
+        "the charge was given back with members unproven ({fault:?})"
+    );
+
+    // With the fault cleared a stop resolves it and frees the charge.
+    set_fault(&f, None);
+    let stopped = d
+        .client()
+        .submit(&envelope(
+            &session,
+            20,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 1 },
+        ))
+        .expect("the stop");
+    assert!(stopped.is_succeeded(), "{stopped:?}");
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Exited));
+    assert!(!charged(&f, &inc), "a confirmed stop kept the charge");
+    d.kill();
+}
+
+#[test]
+fn an_own_exit_whose_kill_fails_keeps_the_charge_and_is_unresolved() {
+    own_exit_keeps_the_charge("cl-exit-kill", fixture::CleanupFault::FailKill);
+}
+
+#[test]
+fn an_own_exit_whose_members_survive_keeps_the_charge_and_is_unresolved() {
+    own_exit_keeps_the_charge("cl-exit-keep", fixture::CleanupFault::KeepMembers);
+}
+
+/// A remove needs a finished incarnation that still holds a charge. A launch that fails while the
+/// kill fails is one: it is `failed`, and its charge stays because its cgroup was not proven empty.
+fn remove_keeps_the_charge(tag: &str, fault: fixture::CleanupFault) {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(tag);
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    std::fs::create_dir_all(f.job.join(tag)).unwrap();
+    let created = c
+        .submit(&envelope(
+            &session,
+            10,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(&f.job, tag, "none", "grant"),
+            },
+        ))
+        .expect("create");
+    assert!(created.is_succeeded(), "{created:?}");
+
+    // The run cgroup cannot be made, so the launch fails after admission charged it.
+    let root = f.dir.join("host").join("cgroup");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    set_fault(&f, Some(fixture::CleanupFault::FailKill));
+    let prepared = c.submit(&envelope(&session, 11, Some(1), None, Mutation::Prepare));
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        did_not_succeed(&prepared),
+        "the launch did not fail: {prepared:?}"
+    );
+    let inc = charged_incarnation(&f).expect("a failed launch with an unproven cleanup is charged");
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Failed));
+
+    // A member in the incarnation's cgroup, which the fault keeps listed.
+    set_fault(&f, Some(fault));
+    let mut member = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn a member");
+    let dir = root.join(format!("inc-{inc}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cgroup.procs"), format!("{}\n", member.id())).unwrap();
+
+    let remove = |n| {
+        c.submit(&envelope(
+            &session,
+            n,
+            Some(1),
+            Some(&inc),
+            Mutation::Remove,
+        ))
+    };
+    let first = remove(12);
+    assert!(
+        did_not_succeed(&first),
+        "a remove with no confirmed cleanup succeeded: {first:?}"
+    );
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Failed));
+    assert!(
+        charged(&f, &inc),
+        "remove gave the charge back with members unproven ({fault:?})"
+    );
+
+    // With the fault cleared the member is killed by cgroup, and remove completes.
+    set_fault(&f, None);
+    let second = remove(13).expect("the second remove");
+    assert!(second.is_succeeded(), "{second:?}");
+    assert_eq!(lifecycle_of(&d, &inc), Some(Lifecycle::Removed));
+    assert!(!charged(&f, &inc), "a confirmed remove kept the charge");
+    let _ = member.kill();
+    let _ = member.wait();
+    d.kill();
+}
+
+#[test]
+fn a_remove_whose_kill_fails_keeps_the_charge_and_is_unresolved() {
+    remove_keeps_the_charge("cl-rm-kill", fixture::CleanupFault::FailKill);
+}
+
+#[test]
+fn a_remove_whose_members_survive_keeps_the_charge_and_is_unresolved() {
+    remove_keeps_the_charge("cl-rm-keep", fixture::CleanupFault::KeepMembers);
+}
+
 // ---- stale requests and wrong PIDs ------------------------------------------
 
-// SCOUT(fastenv-every-release-confirms-cleanup) TEST: add
-// `stop_exit_and_remove_keep_the_charge_when_the_kill_fails` and
-// `stop_exit_and_remove_keep_the_charge_when_members_survive`: with the fixture probe set to fail
-// the kill, or to leave members, each of stop, natural exit and remove leaves the ledger charged,
-// the volumes attached and the incarnation unresolved. Defeat run: restore the dropped result at
-// one site and show its test fails.
-/// A stop that names an incarnation that has already exited is refused by name,
-/// and the replacement the service is now running is untouched.
 #[test]
 fn a_stale_stop_is_refused_and_the_replacement_keeps_running() {
     let f = Fixture::new("stale");

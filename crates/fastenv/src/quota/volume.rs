@@ -477,9 +477,7 @@ impl Volumes {
             let _ = fs::remove_dir(self.data_dir(&rec.id));
             // If the release cannot be stored either, the reservation stays charged,
             // which is the safe side; `reconcile` frees it.
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: volume holder, no cgroup to confirm;
-            // use the named non-incarnation entry point or list as exempt in the grep test.
-            let _ = ledger.release(&holder);
+            let _ = ledger.release_uncgrouped(&holder);
             return Err(e);
         }
         Ok(rec)
@@ -739,10 +737,8 @@ impl Volumes {
         // on disk but no volume names it, which is the safe side.
         self.commit(&mut g, next)?;
         let _ = fs::remove_dir_all(self.data_dir(id));
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: volume holder, no cgroup to confirm; use
-        // the named non-incarnation entry point or list as exempt in the grep test.
         ledger
-            .release(&Self::holder(id))
+            .release_uncgrouped(&Self::holder(id))
             .map_err(VolumeError::Admission)?;
         Ok(())
     }

@@ -137,6 +137,9 @@ pub struct State {
     /// Replies for `POST /v1/messages`, in order. When empty, `default_call` answers.
     pub calls: VecDeque<Reply>,
     pub default_call: Reply,
+    /// Replies for `POST /v1/messages/batches`, in order. A queued reply is served as it is and creates no batch.
+    /// When empty, the double creates the batch and answers 200.
+    pub batch_creates: VecDeque<Reply>,
     pub batches: BTreeMap<String, BatchState>,
     pub next_batch: u32,
     /// Polls that answer `in_progress` before a batch ends.
@@ -254,6 +257,9 @@ fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
             .pop_front()
             .unwrap_or_else(|| st.default_call.clone()),
         ("POST", ["v1", "messages", "batches"]) => {
+            if let Some(r) = st.batch_creates.pop_front() {
+                return r;
+            }
             let Ok(v) = serde_json::from_slice::<Value>(body) else {
                 return Reply::json(400, json!({"type": "error"}));
             };
@@ -365,6 +371,7 @@ impl ModelDouble {
             requests: Vec::new(),
             calls: VecDeque::new(),
             default_call: Reply::json(200, message("ok", 10, 5)),
+            batch_creates: VecDeque::new(),
             batches: BTreeMap::new(),
             next_batch: 0,
             polls_before_end: 0,
@@ -414,6 +421,12 @@ impl ModelDouble {
     /// Queue a reply for the next `POST /v1/messages`.
     pub fn push(&self, r: Reply) {
         self.state.lock().unwrap().calls.push_back(r);
+    }
+
+    /// Queue a reply for the next `POST /v1/messages/batches`, such as a 400 or a 529 that rejects the whole batch.
+    /// The queued reply is served as it is and creates no batch. Once the queue is empty, batch creates succeed again.
+    pub fn push_batch_create(&self, r: Reply) {
+        self.state.lock().unwrap().batch_creates.push_back(r);
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {

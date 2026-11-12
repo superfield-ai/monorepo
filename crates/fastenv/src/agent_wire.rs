@@ -219,11 +219,6 @@ pub fn inventory_of_dir(
     defeat: AgentDefeat,
 ) -> Result<Vec<u32>, String> {
     let recursive = defeat != AgentDefeat::LeafOnlyInventory;
-    // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: natural exit and stop will go through
-    // confirm_cleanup, which removes the cgroup dir (recovery.rs kill_and_remove -> remove_cgroup). An
-    // absent dir is an error here for any lifecycle but Removed, so agent_inventory on an Exited
-    // incarnation would fail. Either keep the dir for exited incarnations or let an absent dir read
-    // empty for a confirmed-clean Exited one.
     if !dir.exists() {
         if lifecycle == Lifecycle::Removed || defeat == AgentDefeat::AbsentIsEmpty {
             return Ok(vec![]);
@@ -469,9 +464,6 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    // SCOUT(fastenv-every-release-confirms-cleanup) TEST: change the Exited case in the
-    // `for lc in [Running, Exited, Uncertain]` loop if inventory_of_dir accepts an absent dir for a
-    // confirmed-clean Exited incarnation (the EDIT marker in inventory_of_dir above).
     #[test]
     fn an_absent_cgroup_is_empty_only_for_a_removed_incarnation() {
         let gone = std::env::temp_dir().join(format!("agent-wire-gone-{}", std::process::id()));

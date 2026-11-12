@@ -332,8 +332,6 @@ impl HoldLauncher for CapturingHold {
             status: status_r,
             wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
             output: Some(out_r),
-            // SCOUT(fastenv-every-release-confirms-cleanup) TEST: delete this initialiser if
-            // Held.relay_agent is removed.
             // This fixture installs no relay descriptor and starts no agent.
             relay_agent: None,
         })

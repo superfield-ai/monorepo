@@ -1487,9 +1487,7 @@ impl Pipeline {
             },
         });
         if let Err(e) = work {
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: cleanup holder, no cgroup to confirm;
-            // use the named non-incarnation entry point or list as exempt in the grep test.
-            let _ = self.ledger.release(&cleanup_holder(&id));
+            let _ = self.ledger.release_uncgrouped(&cleanup_holder(&id));
             return Err(PipelineError::Budget(e));
         }
         let now = self.clock.now_ms();
@@ -1546,10 +1544,8 @@ impl Pipeline {
         let mut next = g.clone();
         next.incarnations.insert(id.clone(), st);
         if let Err(e) = self.commit(&mut g, next) {
-            // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: work and cleanup holders, no cgroup to
-            // confirm; use the named non-incarnation entry point or list as exempt in the grep test.
-            let _ = self.ledger.release(&work_holder(&id));
-            let _ = self.ledger.release(&cleanup_holder(&id));
+            let _ = self.ledger.release_uncgrouped(&work_holder(&id));
+            let _ = self.ledger.release_uncgrouped(&cleanup_holder(&id));
             return Err(e);
         }
         Ok(())
@@ -1814,14 +1810,11 @@ impl Pipeline {
         self.commit(&mut g, next)?;
         let _ = fs::remove_dir_all(self.raw_dir(&id));
         let _ = fs::remove_dir_all(self.public_dir(&id));
-        // SCOUT(fastenv-every-release-confirms-cleanup) EDIT: work and cleanup holders (this and the
-        // release below), no cgroup to confirm; use the named non-incarnation entry point or list as
-        // exempt in the grep test.
         self.ledger
-            .release(&work_holder(&id))
+            .release_uncgrouped(&work_holder(&id))
             .map_err(PipelineError::Budget)?;
         self.ledger
-            .release(&cleanup_holder(&id))
+            .release_uncgrouped(&cleanup_holder(&id))
             .map_err(PipelineError::CleanupHeadroom)?;
         Ok(())
     }

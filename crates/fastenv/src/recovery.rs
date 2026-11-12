@@ -105,6 +105,17 @@ pub const CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// the grace and the directory was left: nothing is ever forced out from under
 /// a live process.
 pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool> {
+    if !kill_and_wait(probe, name)? {
+        return Ok(false);
+    }
+    probe.remove_cgroup(name)?;
+    Ok(true)
+}
+
+/// Kill every process in a daemon-owned cgroup and wait, bounded, until it
+/// holds no member. The directory stays. `false` means a member outlived the
+/// grace.
+fn kill_and_wait(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool> {
     probe.kill_cgroup(name)?;
     let until = std::time::Instant::now() + CLEANUP_GRACE;
     while !probe.cgroup_pids(name)?.is_empty() {
@@ -113,40 +124,64 @@ pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool>
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    probe.remove_cgroup(name)?;
     Ok(true)
 }
+
+/// The proof that a daemon-owned cgroup was killed and then read empty. Only
+/// [`confirm_cleanup`] and [`confirm_members_gone`] build one: its field is
+/// private to this module. [`crate::quota::Ledger::release`] and the daemon's
+/// volume detach take it, so capacity and attachments cannot be given back for
+/// an incarnation whose cleanup was not confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupProof(());
 
 /// Whether the members of a daemon-owned cgroup are provably gone. Capacity
 /// returns only on `Confirmed`. Everything else is `Pending`: the charge stays,
 /// the state stays unresolved, and a later sweep retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cleanup {
-    /// The kill succeeded, the cgroup was read empty, and the directory is gone.
-    Confirmed,
+    /// The kill succeeded and the cgroup was read empty. It carries the proof
+    /// a release requires.
+    Confirmed(CleanupProof),
     /// Cleanup is not proven. The reason says why.
     Pending(String),
 }
 
 impl Cleanup {
     pub fn is_confirmed(&self) -> bool {
-        matches!(self, Cleanup::Confirmed)
+        matches!(self, Cleanup::Confirmed(_))
+    }
+
+    /// The proof, only on `Confirmed`.
+    pub fn proof(&self) -> Option<&CleanupProof> {
+        match self {
+            Cleanup::Confirmed(p) => Some(p),
+            Cleanup::Pending(_) => None,
+        }
     }
 }
 
-// SCOUT(fastenv-every-release-confirms-cleanup) EDIT: the doc line below is false today (stop,
-// natural exit and remove in wire_server.rs bypass it). Make it true by type: `Cleanup::Confirmed`
-// carries a proof value (e.g. `pub struct CleanupProof(())`, built only here) that
-// `Ledger::release` and the volume detach require, or add a grep-style test that fails on any
-// `ledger.release(` / `detach_volumes(` not preceded by a confirm.
-/// The one cleanup every release goes through. `Confirmed` only when
-/// `kill_and_remove` returned `Ok(true)` and a fresh read finds the cgroup
+/// The one cleanup every incarnation release goes through. `Confirmed` only
+/// when `kill_and_remove` returned `Ok(true)` and a fresh read finds the cgroup
 /// empty. A kill error, an `Ok(false)` and a kill that left members all come
-/// back `Pending`, so no caller can drop the result and free capacity.
+/// back `Pending`, so no caller can drop the result and free capacity: the
+/// ledger release and the volume detach take the [`CleanupProof`] only
+/// `Confirmed` carries.
 pub fn confirm_cleanup(probe: &dyn ProcessProbe, name: &str) -> Cleanup {
-    match kill_and_remove(probe, name) {
+    confirm(probe, name, kill_and_remove(probe, name))
+}
+
+/// [`confirm_cleanup`] that keeps the empty cgroup directory, for a job that
+/// exited on its own: the directory is what `agent_inventory` reads until
+/// `remove`, which confirms again and removes it.
+pub fn confirm_members_gone(probe: &dyn ProcessProbe, name: &str) -> Cleanup {
+    confirm(probe, name, kill_and_wait(probe, name))
+}
+
+fn confirm(probe: &dyn ProcessProbe, name: &str, killed: io::Result<bool>) -> Cleanup {
+    match killed {
         Ok(true) => match probe.cgroup_pids(name) {
-            Ok(left) if left.is_empty() => Cleanup::Confirmed,
+            Ok(left) if left.is_empty() => Cleanup::Confirmed(CleanupProof(())),
             Ok(left) => Cleanup::Pending(format!(
                 "cleanup-pending: {} member(s) remain in {name} after the kill",
                 left.len()
@@ -680,9 +715,17 @@ impl ProcessProbe for LinuxProbe {
 
     fn kill_cgroup(&self, name: &str) -> io::Result<()> {
         use std::io::Write;
-        let mut f = File::options()
+        // A cgroup that does not exist holds no member, so there is nothing
+        // to kill: a second cleanup of a removed cgroup is confirmed, not
+        // pending forever.
+        let mut f = match File::options()
             .write(true)
-            .open(self.dir_of(name)?.join("cgroup.kill"))?;
+            .open(self.dir_of(name)?.join("cgroup.kill"))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
         f.write_all(b"1")
     }
 
