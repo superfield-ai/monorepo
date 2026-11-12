@@ -826,28 +826,44 @@ impl Registry {
         })
     }
 
-    // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: run `complete_enrollment` in `c.transaction` that
-    // locks the tenant (`select .. from tenants .. for update`) and rechecks that the approving owner key is still the
-    // active recovery key before the insert, as `complete_restore` does; take the owner key as a new parameter (caller:
-    // `claims.rs` agent_enrollment_submit).
     // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the enrollment audit row in this same transaction (take
     // the audit entry as a parameter, or stage it); the claims.rs enrollment caller drops its after-commit
     // `log.record_with_detail`.
-    /// Bind the address to a new agent in an existing tenant, in one statement: the address must still be live,
-    /// unclaimed, and unrevoked, and no agent may hold the key yet. The agent is a member with the member grants
-    /// recorded. It gets no recovery authority: that is the tenant's recovery key, which this never touches.
+    /// Bind the address to a new agent in an existing tenant, in one transaction. The tenant row is locked first,
+    /// as rotation locks it, so `owner_key` is checked against the recovery key that is active now: an approval by a
+    /// key rotated away since it was checked answers `None` and writes nothing. Then one statement binds the address:
+    /// it must still be live, unclaimed, and unrevoked, and no agent may hold the key yet. The agent is a member with
+    /// the member grants recorded. It gets no recovery authority: that is the tenant's recovery key, which this never
+    /// touches.
     pub fn complete_enrollment(
         &self,
         agent_id: &str,
         tenant_id: &str,
         address: &str,
         public_key: &str,
+        owner_key: &str,
         now: u64,
-    ) -> Result<ClaimOutcome, PgError> {
+    ) -> Result<Option<ClaimOutcome>, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(None);
+        }
         let n = now.to_string();
         let bound = self.with(|c| {
-            c.query(
-                "with p as (
+            c.transaction(|tx| {
+                let locked = tx.query(
+                    "select 1 from tenants where tenant_id = $1::uuid for update",
+                    &[Some(tenant_id)],
+                )?;
+                let owner = tx.query(
+                    "select 1 from tenant_recovery_keys
+                     where tenant_id = $1::uuid and status = 'active' and public_key = $2",
+                    &[Some(tenant_id), Some(owner_key)],
+                )?;
+                if locked.rows.is_empty() || owner.rows.is_empty() {
+                    return Ok(None);
+                }
+                tx.query(
+                    "with p as (
                     update pairings set claimed_by = $1::uuid, claimed_at = now()
                     where address = $2 and claimed_by is null and revoked_at is null
                     and expires_at > $4::bigint
@@ -863,19 +879,24 @@ impl Registry {
                     select a.agent_id, unnest(string_to_array($6, ',')) from a
                 )
                 select agent_id from a",
-                &[
-                    Some(agent_id),
-                    Some(address),
-                    Some(public_key),
-                    Some(&n),
-                    Some(tenant_id),
-                    Some(&MEMBER_GRANTS.join(",")),
-                    Some(MEMBER_ROLE),
-                ],
-            )
+                    &[
+                        Some(agent_id),
+                        Some(address),
+                        Some(public_key),
+                        Some(&n),
+                        Some(tenant_id),
+                        Some(&MEMBER_GRANTS.join(",")),
+                        Some(MEMBER_ROLE),
+                    ],
+                )
+                .map(Some)
+            })
         })?;
+        let Some(bound) = bound else {
+            return Ok(None);
+        };
         if !bound.rows.is_empty() {
-            return Ok(ClaimOutcome::Claimed(agent_id.to_string()));
+            return Ok(Some(ClaimOutcome::Claimed(agent_id.to_string())));
         }
         // Why not: the key is already an agent, another agent holds the address, or it expired.
         let holder = self.with(|c| {
@@ -886,18 +907,18 @@ impl Registry {
         })?;
         if let Some(row) = holder.rows.first() {
             let id = row[0].clone().unwrap_or_default();
-            return Ok(
+            return Ok(Some(
                 if row[1].as_deref() == Some(public_key) && row[2].as_deref() == Some(address) {
                     ClaimOutcome::AlreadyYours(id)
                 } else {
                     ClaimOutcome::Conflict
                 },
-            );
+            ));
         }
-        Ok(match self.claimable(address, now)? {
+        Ok(Some(match self.claimable(address, now)? {
             Claimable::Claimed => ClaimOutcome::Conflict,
             _ => ClaimOutcome::Expired,
-        })
+        }))
     }
 
     // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the restore audit row in this same transaction (take the
@@ -1017,40 +1038,49 @@ impl Registry {
     // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the rotation audit row in this same transaction (take the
     // audit entry as a parameter, or stage it); the claims.rs rotate caller drops its after-commit
     // `log.record_with_detail`.
-    /// Rotate recovery key authority. Old key becomes superseded; new key becomes active.
+    /// Rotate recovery key authority, in one transaction (`platform/docs/onboarding.md`, "Safe rotation"). The
+    /// tenant row is locked, `current_key` must be the active key, and `new_key` must be no agent's key, live or
+    /// retired: an agent holding the recovery key would hold ownership. Then the old key becomes superseded and the
+    /// new key active. A fault at any point rolls all of it back, so the tenant keeps exactly one active key.
     pub fn complete_recovery_key_rotate(
         &self,
         tenant_id: &str,
         current_key: &str,
         new_key: &str,
-    ) -> Result<bool, PgError> {
+    ) -> Result<RotateOutcome, PgError> {
         if uuid_shape(tenant_id).is_none() {
-            return Ok(false);
+            return Ok(RotateOutcome::KeySuperseded);
         }
-        // SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: these three statements autocommit one by one
-        // (the `for update` lock ends at once); wrap them in `c.transaction(|tx| ..)` as `complete_restore` does, so a
-        // fault after the supersede leaves the old key active. Also refuse a `new_key` that any agent holds.
         self.with(|c| {
-            let locked = c.query(
-                "select tenant_id from tenants where tenant_id = $1::uuid for update",
-                &[Some(tenant_id)],
-            )?;
-            if locked.rows.is_empty() {
-                return Ok(false);
-            }
-            let res = c.query(
-                "update tenant_recovery_keys set status = 'superseded', revoked_at = now()
-                 where tenant_id = $1::uuid and status = 'active' and public_key = $2",
-                &[Some(tenant_id), Some(current_key)],
-            )?;
-            if res.affected() != Some(1) {
-                return Ok(false);
-            }
-            c.query(
-                "insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at) values ($1::uuid, $2, 'active', now())",
-                &[Some(tenant_id), Some(new_key)],
-            )?;
-            Ok(true)
+            c.transaction(|tx| {
+                let locked = tx.query(
+                    "select tenant_id from tenants where tenant_id = $1::uuid for update",
+                    &[Some(tenant_id)],
+                )?;
+                if locked.rows.is_empty() {
+                    return Ok(RotateOutcome::KeySuperseded);
+                }
+                let agent = tx.query(
+                    "select 1 from agents where public_key = $1",
+                    &[Some(new_key)],
+                )?;
+                if !agent.rows.is_empty() {
+                    return Ok(RotateOutcome::TargetIsAgentKey);
+                }
+                let res = tx.query(
+                    "update tenant_recovery_keys set status = 'superseded', revoked_at = now()
+                     where tenant_id = $1::uuid and status = 'active' and public_key = $2",
+                    &[Some(tenant_id), Some(current_key)],
+                )?;
+                if res.affected() != Some(1) {
+                    return Ok(RotateOutcome::KeySuperseded);
+                }
+                tx.query(
+                    "insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at) values ($1::uuid, $2, 'active', now())",
+                    &[Some(tenant_id), Some(new_key)],
+                )?;
+                Ok(RotateOutcome::Rotated)
+            })
         })
     }
 
@@ -1095,9 +1125,6 @@ pub enum Claimable {
     Unknown,
 }
 
-// SCOUT(platform-recovery-key-rotation-one-transaction) EDIT: complete_enrollment must report that the owner key was no longer
-// active (a new variant here, or a dedicated return type like RestoreOutcome::OwnerKeyNotActive); both matches on
-// ClaimOutcome in claims.rs (the claim route and agent_enrollment_submit) then change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
     Claimed(String),
@@ -1143,6 +1170,16 @@ pub struct Restored {
     pub agent_id: String,
     pub retired_agents: Vec<String>,
     pub revoked_addresses: Vec<String>,
+}
+
+/// What a recovery-key rotation did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotateOutcome {
+    Rotated,
+    /// The current key is no longer the tenant's active recovery key, or the tenant is unknown. Nothing changed.
+    KeySuperseded,
+    /// The new key is, or was, an agent's key. Nothing changed.
+    TargetIsAgentKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
