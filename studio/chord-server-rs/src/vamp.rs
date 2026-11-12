@@ -43,6 +43,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::path_contain::contained_path;
 use crate::pin::verify_contract_pin;
 use crate::server::{route_text, AppState, BuildOpts, Joined};
+use crate::ticket::{mint_join_ticket, unix_now, JoinTicketKey};
 use crate::{capability_registry, component_registry, validate_spec, DiagnosticKind};
 
 /// Nav intents that are valid action references without a declared action
@@ -390,9 +391,12 @@ struct JourneyFailures {
 /// Drive the surface through a fresh session with three actors: the author,
 /// an observer, and an unprivileged actor.
 fn run_journeys(contract: &Contract, surface: &Surface) -> JourneyFailures {
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: pass a test join-ticket key in BuildOpts and have each journey
-    // actor join with a ticket minted for its role, since the server will no longer bind the role the join frame claims.
+    // A join binds only the role its ticket carries (frames.md §4.1.1). This
+    // state is never served on a socket, so a fixed in-process key mints the
+    // journey actors' tickets.
+    let key = JoinTicketKey::new(b"vamp-in-process-journey-ticket-key").expect("a 32-byte key");
     let state = Arc::new(AppState::new(BuildOpts {
+        join_ticket_key: Some(key.clone()),
         base_spec: surface.base_spec.clone(),
         doc_seed: surface.doc_seed.clone(),
         fixtures_dir: None,
@@ -412,9 +416,10 @@ fn run_journeys(contract: &Contract, surface: &Surface) -> JourneyFailures {
         (&mut intruder, UNPRIVILEGED_ROLE),
     ] {
         let name = actor.name;
+        let ticket = mint_join_ticket(&key, session, name, role, unix_now() + 300);
         actor.send(
             &state,
-            json!({ "t": "join", "session": session, "actor": name, "role": role }),
+            json!({ "t": "join", "session": session, "actor": name, "role": role, "ticket": ticket }),
         );
     }
     drain_all(&mut [&mut author, &mut observer, &mut intruder]);

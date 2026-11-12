@@ -6,6 +6,8 @@
 //!   page, and the spans stored in the anomaly store on real Postgres.
 //! - `defeat_runs_*`: an inline script added to the entry page is refused by the browser and fails the journey.
 //!   A script changed after the build fails its integrity hash, the app never starts, and the journey fails.
+//! - `a_viewer_claiming_editor_*`, `a_join_with_no_ticket_*`: the Chord server binds the role in the app's signed
+//!   join ticket, never the role the join frame names, and a join with no ticket binds nothing (SUITE-4).
 //! - `vamp_*`: Vamp's publication checks (schema, bindings, vocabulary, console, journeys) on the Chord
 //!   surface, and the vocabulary gate failing on a surface with an unknown component.
 //! - `bundle_*`, `cargo_tree_*`, `readme_*`: no test code in the artifact, no wham crate, the README names the app.
@@ -20,13 +22,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chord_server_rs::server::{serve as serve_chord, BuildOpts};
+use chord_server_rs::ticket::JoinTicketKey;
 use chord_server_rs::vamp::{read_json, run_checks, Contract, Surface};
+use futures_util::{SinkExt, StreamExt};
 use melt_auth::authenticator::{apply, RevocationStore};
 use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, Issuer, Verifier};
 use melt_core::{Config, Redacted};
 use melt_cred::kms::Kms;
 use melt_data::init::{default_roles, run, InitPlan};
+use melt_example_web_reference::chord_ticket::ChordTicketKey;
 use melt_example_web_reference::dist::Dist;
 use melt_example_web_reference::{App, AppConfig, OutsideService, User, SESSION_COOKIE};
 use melt_http::{full, header, Method, Router, Server, StatusCode};
@@ -146,15 +151,16 @@ async fn outside_service() -> (String, Arc<Mutex<Vec<String>>>, oneshot::Sender<
     (url, seen, stop)
 }
 
-/// A Chord server on the example's surface, as `chord-server` boots it.
+/// The key the test app signs Chord join tickets with and the test Chord server verifies them with.
+const CHORD_TICKET_SECRET: &[u8; 32] = b"web-reference-test-chord-ticket!";
+
+/// A Chord server on the example's surface, as `chord-server` boots it with `CHORD_JOIN_TICKET_KEY_FILE`.
 async fn chord_server() -> String {
     let chord_dir = studio_dir().join("chord");
     let contract = Contract::load(&chord_dir).unwrap();
     let surface = Path::new(env!("CARGO_MANIFEST_DIR")).join("surface");
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: set the Chord server's `join_ticket_key` here from one test
-    // key pair, and return its signing half too (proposed `async fn chord_server() -> (String, JoinTicketKey)`) so the
-    // test `AppConfig` signs tickets the Chord server accepts.
     let opts = BuildOpts {
+        join_ticket_key: Some(JoinTicketKey::new(CHORD_TICKET_SECRET).unwrap()),
         base_spec: read(&surface.join("baseline.json")),
         doc_seed: read(&surface.join("seed.json")),
         fixtures_dir: None,
@@ -269,8 +275,7 @@ async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
     let keys = vec![("k1".to_string(), issuer.verifying_key())];
     let cfg = AppConfig {
         dist: Dist::load(dist).unwrap(),
-        // SCOUT(web-reference-server-bound-chord-role) EDIT: set the new `chord_ticket_key` from the key
-        // `chord_server()` returns.
+        chord_ticket_key: ChordTicketKey::new(CHORD_TICKET_SECRET).unwrap(),
         chord_ws,
         chord_session: "web-reference".into(),
         users: users(),
@@ -942,6 +947,117 @@ async fn database() -> (Arc<TestPg>, Collector) {
     (pg, collector)
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// The Chord join binds the role the app signed (SUITE-4).
+
+type ChordSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn chord_connect(ws: &str) -> ChordSocket {
+    tokio_tungstenite::connect_async(ws).await.unwrap().0
+}
+
+async fn chord_send(ws: &mut ChordSocket, frame: Value) {
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        frame.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn chord_recv(ws: &mut ChordSocket) -> Value {
+    let next = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    match next {
+        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
+            serde_json::from_str(&t).unwrap()
+        }
+        other => panic!("expected a Chord frame, got {other:?}"),
+    }
+}
+
+/// `/api/chord` for a signed-in user.
+async fn chord_config(base: &str, user: &str, password: &str) -> Value {
+    let session = session_of(&login(base, user, password).await);
+    let reply = send(base, Method::GET, "/api/chord", Some(&session), None).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+/// A join for `cfg`'s session and actor, carrying its ticket and claiming `role`.
+fn join_frame(cfg: &Value, role: &str) -> Value {
+    json!({ "t": "join", "session": cfg["session"], "actor": cfg["actor"], "role": role, "ticket": cfg["ticket"] })
+}
+
+fn doc_edit(cfg: &Value, title: &str) -> Value {
+    json!({ "t": "doc-op", "session": cfg["session"], "docId": "d1", "patch": { "title": title } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_claiming_editor_in_the_join_frame_is_bound_as_viewer() {
+    let (pg, collector) = database().await;
+    let env = start_app(dist_dir(), Some((&pg, &collector.endpoint()))).await;
+
+    // grace holds `viewer`. She writes `editor` into the join frame beside her own ticket.
+    let grace = chord_config(&env.base, "grace", "battery%20staple").await;
+    let mut ws = chord_connect(grace["ws"].as_str().unwrap()).await;
+    chord_send(&mut ws, join_frame(&grace, "editor")).await;
+    let joined = chord_recv(&mut ws).await;
+    assert_eq!(joined["t"], "state", "{joined}");
+    chord_send(&mut ws, doc_edit(&grace, "edited by a viewer")).await;
+    let reply = chord_recv(&mut ws).await;
+    assert_eq!(
+        reply,
+        json!({ "t": "denied", "op": "doc-op", "reason": "role 'viewer' lacks capability 'entity.save'" }),
+        "a viewer's ticket must bind viewer, whatever the join frame claims"
+    );
+
+    // ada holds `editor`: the same edit through her own ticket is applied, so the denial above is the role.
+    let ada = chord_config(&env.base, "ada", "correct%20horse").await;
+    let mut ws = chord_connect(ada["ws"].as_str().unwrap()).await;
+    chord_send(&mut ws, join_frame(&ada, "viewer")).await;
+    assert_eq!(chord_recv(&mut ws).await["t"], "state");
+    chord_send(&mut ws, doc_edit(&ada, "edited by an editor")).await;
+    let applied = chord_recv(&mut ws).await;
+    assert_eq!(applied["t"], "state", "{applied}");
+    assert_eq!(applied["documents"][0]["title"], "edited by an editor");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_with_no_ticket_cannot_send_an_op() {
+    let chord_ws = chord_server().await;
+    // A ticket signed with a key the Chord server does not hold.
+    let forged = ChordTicketKey::new(&[1u8; 32]).unwrap().mint(
+        "web-reference",
+        "mallory",
+        "editor",
+        u64::MAX,
+    );
+    for ticket in [None, Some(forged)] {
+        let mut ws = chord_connect(&chord_ws).await;
+        let mut join = json!({ "t": "join", "session": "web-reference", "actor": "mallory", "role": "editor" });
+        if let Some(t) = &ticket {
+            join["ticket"] = json!(t);
+        }
+        chord_send(&mut ws, join).await;
+        assert_eq!(
+            chord_recv(&mut ws).await,
+            json!({ "t": "error", "reason": "bad-join" })
+        );
+        let cfg = json!({ "session": "web-reference" });
+        for op in [
+            doc_edit(&cfg, "hijacked"),
+            json!({ "t": "spec-op", "session": "web-reference", "spec": { "name": "hijacked" } }),
+            json!({ "t": "nav", "session": "web-reference", "docId": "d1", "headingId": "h1" }),
+        ] {
+            chord_send(&mut ws, op).await;
+            assert_eq!(
+                chord_recv(&mut ws).await,
+                json!({ "t": "error", "reason": "not-joined" })
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn browser_journey_signs_in_opens_every_screen_and_stores_the_spans() {
     let (pg, collector) = database().await;
@@ -971,15 +1087,12 @@ async fn browser_journey_signs_in_opens_every_screen_and_stores_the_spans() {
     );
     assert_eq!(entry.headers["cache-control"], "no-cache");
 
-    // SCOUT(web-reference-server-bound-chord-role) TEST: this asserts `/api/chord` returns the bare role; change it to
-    // the signed ticket. Add `a_viewer_claiming_editor_in_the_join_frame_is_bound_as_viewer` and
-    // `a_join_with_no_ticket_cannot_send_an_op` against `chord_server()`. Defeat run: bind the claimed role again and
-    // the first test edits the document.
-    // A viewer holds a session too, and the Chord screen is told that role.
+    // A viewer holds a session too. The Chord screen gets a signed ticket for that role, never a bare role.
     let grace = session_of(&login(&env.base, "grace", "battery%20staple").await);
     let chord = send(&env.base, Method::GET, "/api/chord", Some(&grace), None).await;
     let chord: Value = serde_json::from_str(&chord.body).unwrap();
-    assert_eq!(chord["role"], "viewer");
+    assert!(chord["ticket"].is_string(), "{chord}");
+    assert!(chord.get("role").is_none(), "{chord}");
 
     // Signing out revokes the session: the same token is refused afterwards.
     let out = send(&env.base, Method::POST, "/api/logout", Some(&grace), None).await;

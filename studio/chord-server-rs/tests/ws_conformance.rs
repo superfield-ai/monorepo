@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use chord_server_rs::server::{serve, BuildOpts};
+use chord_server_rs::ticket::{mint_join_ticket, unix_now, JoinTicketKey};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -72,12 +73,16 @@ fn doc_seed() -> Value {
 /// here). Returns the bound address; the server task runs for the life of
 /// the process (tests don't need graceful shutdown).
 async fn boot() -> SocketAddr {
+    boot_with(Some(ticket_key())).await
+}
+
+/// [`boot`] with the given join-ticket key, or none.
+async fn boot_with(join_ticket_key: Option<JoinTicketKey>) -> SocketAddr {
     let chord_dir = repo_root().join("chord");
     let schema_json = read_json(&chord_dir.join("schema.json"));
     let capabilities_json = read_json(&chord_dir.join("capabilities.json"));
-    // SCOUT(web-reference-server-bound-chord-role) TEST: set the new join-ticket key in BuildOpts and add a helper that
-    // mints a ticket per (session, actor, role); every `join` in this file then carries a ticket instead of a bare role.
     let opts = BuildOpts {
+        join_ticket_key,
         base_spec: base_spec(),
         doc_seed: doc_seed(),
         fixtures_dir: None,
@@ -90,6 +95,26 @@ async fn boot() -> SocketAddr {
         .unwrap_or_else(|err| panic!("failed to boot chord-server-rs: {err}"));
     tokio::spawn(fut);
     addr
+}
+
+/// The key the test server verifies join tickets with.
+fn ticket_key() -> JoinTicketKey {
+    JoinTicketKey::new(&[42u8; 32]).unwrap()
+}
+
+/// `join` with a ticket minted for the frame's own session, actor and role,
+/// as the app that holds the user's session would mint it.
+fn ticketed(mut join: Value) -> Value {
+    let field = |k: &str| join[k].as_str().unwrap_or("").to_string();
+    let ticket = mint_join_ticket(
+        &ticket_key(),
+        &field("session"),
+        &field("actor"),
+        &field("role"),
+        unix_now() + 300,
+    );
+    join["ticket"] = json!(ticket);
+    join
 }
 
 // SCOUT(studio-token-gate-origin-and-baseline) TEST: add `a_foreign_origin_upgrade_is_refused` with a connect variant
@@ -131,7 +156,7 @@ async fn join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates(
 
     send(
         &mut ws,
-        json!({ "t": "join", "session": "s1", "actor": "A", "role": "editor" }),
+        ticketed(json!({ "t": "join", "session": "s1", "actor": "A", "role": "editor" })),
     )
     .await;
     let state = recv(&mut ws).await;
@@ -175,18 +200,15 @@ async fn join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates(
     assert_eq!(after["spec"]["name"], "mutated-by-editor");
 }
 
-// SCOUT(web-reference-server-bound-chord-role) TEST: this test joins with no role and no ticket, then expects a
-// `state` reply and the denial `role '' lacks capability 'entity.save'`. Once an unticketed join is refused or bound
-// to another role, it fails. Rewrite it as the no-ticket case named at server.rs, or join with an empty-role ticket.
 #[tokio::test]
 async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_while_nav_still_succeeds() {
     let addr = boot().await;
     let mut ws = connect(addr).await;
 
-    // Join with no role -> bound role is "" (frames.md §4.1).
+    // A ticket for the empty role -> bound role is "" (frames.md §4.1.1).
     send(
         &mut ws,
-        json!({ "t": "join", "session": "s2", "actor": "B" }),
+        ticketed(json!({ "t": "join", "session": "s2", "actor": "B" })),
     )
     .await;
     let joined = recv(&mut ws).await;
@@ -234,7 +256,7 @@ async fn spec_op_never_widens_authority_c6() {
     let mut a = connect(addr).await;
     send(
         &mut a,
-        json!({ "t": "join", "session": "s3", "actor": "A", "role": "editor" }),
+        ticketed(json!({ "t": "join", "session": "s3", "actor": "A", "role": "editor" })),
     )
     .await;
     let _ = recv(&mut a).await;
@@ -258,7 +280,7 @@ async fn spec_op_never_widens_authority_c6() {
     let mut b = connect(addr).await;
     send(
         &mut b,
-        json!({ "t": "join", "session": "s3", "actor": "B", "role": "viewer" }),
+        ticketed(json!({ "t": "join", "session": "s3", "actor": "B", "role": "viewer" })),
     )
     .await;
     let _ = recv(&mut b).await; // join broadcast to B (and one to A, drained below)
@@ -294,7 +316,7 @@ async fn bad_json_does_not_close_the_connection_and_unknown_op_is_reported() {
     // The connection is still alive: a subsequent valid frame is processed.
     send(
         &mut ws,
-        json!({ "t": "join", "session": "s4", "actor": "C", "role": "editor" }),
+        ticketed(json!({ "t": "join", "session": "s4", "actor": "C", "role": "editor" })),
     )
     .await;
     let state = recv(&mut ws).await;
@@ -337,6 +359,92 @@ async fn not_joined_and_bad_join_are_reported_without_binding_identity() {
     assert_eq!(reply3, json!({ "t": "error", "reason": "not-joined" }));
 }
 
+/// SUITE-4: the role is the ticket's, never the frame's. A viewer's ticket
+/// with `role: "editor"` written into the join frame binds `viewer`, and the
+/// edit is denied.
+#[tokio::test]
+async fn a_join_claiming_editor_with_a_viewer_ticket_is_bound_as_viewer() {
+    let addr = boot().await;
+    let mut ws = connect(addr).await;
+
+    let mut join =
+        ticketed(json!({ "t": "join", "session": "s6", "actor": "V", "role": "viewer" }));
+    join["role"] = json!("editor");
+    send(&mut ws, join).await;
+    let joined = recv(&mut ws).await;
+    assert_eq!(joined["t"], "state", "{joined}");
+
+    send(
+        &mut ws,
+        json!({ "t": "doc-op", "session": "s6", "docId": "d1", "patch": { "title": "edited by a viewer" } }),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(
+        reply,
+        json!({ "t": "denied", "op": "doc-op", "reason": "role 'viewer' lacks capability 'entity.save'" })
+    );
+}
+
+/// SUITE-4: a join without a valid ticket binds nothing, so no op it sends
+/// is applied. Missing, foreign-key, expired, other-session and other-actor
+/// tickets are all refused with `bad-join`.
+#[tokio::test]
+async fn a_join_with_no_ticket_cannot_send_an_op() {
+    let addr = boot().await;
+    let foreign = JoinTicketKey::new(&[9u8; 32]).unwrap();
+    let far = unix_now() + 300;
+    let joins = [
+        json!({ "t": "join", "session": "s7", "actor": "X", "role": "editor" }),
+        json!({ "t": "join", "session": "s7", "actor": "X", "role": "editor",
+                "ticket": mint_join_ticket(&foreign, "s7", "X", "editor", far) }),
+        json!({ "t": "join", "session": "s7", "actor": "X", "role": "editor",
+                "ticket": mint_join_ticket(&ticket_key(), "s7", "X", "editor", unix_now() - 1) }),
+        json!({ "t": "join", "session": "s7", "actor": "X", "role": "editor",
+                "ticket": mint_join_ticket(&ticket_key(), "other", "X", "editor", far) }),
+        json!({ "t": "join", "session": "s7", "actor": "X", "role": "editor",
+                "ticket": mint_join_ticket(&ticket_key(), "s7", "Y", "editor", far) }),
+        json!({ "t": "join", "session": "s7", "actor": "X", "role": "editor", "ticket": "not-a-ticket" }),
+    ];
+    for join in joins {
+        let mut ws = connect(addr).await;
+        send(&mut ws, join.clone()).await;
+        let reply = recv(&mut ws).await;
+        assert_eq!(
+            reply,
+            json!({ "t": "error", "reason": "bad-join" }),
+            "{join}"
+        );
+        for op in [
+            json!({ "t": "doc-op", "session": "s7", "docId": "d1", "patch": { "title": "hijacked" } }),
+            json!({ "t": "spec-op", "session": "s7", "spec": { "name": "hijacked" } }),
+            json!({ "t": "nav", "session": "s7", "docId": "d1", "headingId": "h1" }),
+        ] {
+            send(&mut ws, op).await;
+            let reply = recv(&mut ws).await;
+            assert_eq!(
+                reply,
+                json!({ "t": "error", "reason": "not-joined" }),
+                "{join}"
+            );
+        }
+    }
+}
+
+/// A server with no join-ticket key refuses every join, ticket or not.
+#[tokio::test]
+async fn a_server_with_no_ticket_key_refuses_every_join() {
+    let addr = boot_with(None).await;
+    let mut ws = connect(addr).await;
+    send(
+        &mut ws,
+        ticketed(json!({ "t": "join", "session": "s8", "actor": "A", "role": "editor" })),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply, json!({ "t": "error", "reason": "bad-join" }));
+}
+
 /// Read the next text frame within `ms`, or `None` when the connection stays
 /// quiet (or closes) for that long.
 async fn recv_within(ws: &mut WsStream, ms: u64) -> Option<Value> {
@@ -373,10 +481,15 @@ async fn single_session_membership_vector_holds_one_membership_per_connection() 
             while recv_within(&mut ws, 200).await.is_some() {}
         } else {
             let ws = conns.get_mut(&name).expect("connection");
-            // SCOUT(web-reference-server-bound-chord-role) TEST: the pinned membership vector's join frames carry a bare
-            // role and the JSON cannot change. Before sending, add a ticket minted for each join's (session, actor,
-            // role) to this frame, or every join is refused or bound to the lowest role and the presence frames fail.
-            send(ws, step["send"].clone()).await;
+            // The pinned vector's join frames carry a bare role. A ticket for that
+            // (session, actor, role) is added here, as the app would mint it.
+            let frame = step["send"].clone();
+            let frame = if frame["t"] == "join" {
+                ticketed(frame)
+            } else {
+                frame
+            };
+            send(ws, frame).await;
         }
         for (who, frames) in step["expect"].as_object().expect("step.expect") {
             let ws = conns.get_mut(who).expect("expected connection is open");
@@ -407,15 +520,17 @@ async fn concurrent_final_leave_and_join_keeps_the_joiner_in_the_registered_sess
         let mut first = connect(addr).await;
         send(
             &mut first,
-            json!({ "t": "join", "session": session, "actor": "first", "role": "editor" }),
+            ticketed(
+                json!({ "t": "join", "session": session, "actor": "first", "role": "editor" }),
+            ),
         )
         .await;
         recv(&mut first).await;
 
         let mut joiner = connect(addr).await;
-        let join = serde_json::to_string(
-            &json!({ "t": "join", "session": session, "actor": "joiner", "role": "editor" }),
-        )
+        let join = serde_json::to_string(&ticketed(
+            json!({ "t": "join", "session": session, "actor": "joiner", "role": "editor" }),
+        ))
         .unwrap();
         let (_, _) = tokio::join!(first.close(None), send_raw(&mut joiner, &join));
         let own = recv(&mut joiner).await;
@@ -425,7 +540,7 @@ async fn concurrent_final_leave_and_join_keeps_the_joiner_in_the_registered_sess
         let mut late = connect(addr).await;
         send(
             &mut late,
-            json!({ "t": "join", "session": session, "actor": "late", "role": "editor" }),
+            ticketed(json!({ "t": "join", "session": session, "actor": "late", "role": "editor" })),
         )
         .await;
         let seen = recv(&mut late).await;

@@ -18,6 +18,9 @@
 //!      protocol (§1.1); this is a separate HTTP route, exactly like
 //!      `/healthz` and the static `/chord/*` artifacts already are.
 //!
+//! A `join` binds the role its app-signed `ticket` carries
+//! ([`crate::ticket`], frames.md §4.1.1), never the role the frame names.
+//!
 //! The `/ws` connection speaks ONLY the four normative inbound frames
 //! (`join`/`doc-op`/`spec-op`/`nav`) and the three normative outbound frames
 //! (`state`/`denied`/`error`) per chord/frames.md — no studio/tooling frame,
@@ -42,6 +45,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::path_contain::contained_path;
 use crate::session::{ClientHandle, Hub, OpResult, Session};
+use crate::ticket::{unix_now, verify_join_ticket, JoinTicketKey};
 use crate::{capability_registry, component_registry, validate_spec};
 
 /// Everything the axum app needs, shared across connections/requests.
@@ -51,17 +55,20 @@ pub struct AppState {
     pub known_components: BTreeSet<String>,
     // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: `pub schema_validator: jsonschema::Validator`
     // (or the chosen crate's type), compiled once in AppState::new and passed to validate_spec in validate_handler.
-    // SCOUT(web-reference-server-bound-chord-role) ADD: `pub join_ticket_key: Option<JoinTicketKey>`, copied from
-    // opts in AppState::new and read by handle_join.
     pub known_capabilities: BTreeSet<String>,
+    /// The key join tickets are verified with (frames.md §4.1.1). With none,
+    /// every join is refused.
+    pub join_ticket_key: Option<JoinTicketKey>,
 }
 
 /// Inputs to [`build_app`]. `schema_json`/`capabilities_json` are parsed
 /// once at boot so a missing/broken normative artifact fails loudly at
 /// startup rather than on the first request.
 pub struct BuildOpts {
-    // SCOUT(web-reference-server-bound-chord-role) ADD: `pub join_ticket_key: Option<JoinTicketKey>` (the
-    // verifying key for app-minted join tickets), copied into AppState and checked in handle_join.
+    /// The key app-minted join tickets are verified with. A join binds the
+    /// role its ticket carries. With `None` every join is refused, so the
+    /// server serves only `/healthz`, `/chord/*` and `/chord/validate`.
+    pub join_ticket_key: Option<JoinTicketKey>,
     pub base_spec: Value,
     pub doc_seed: Value,
     pub fixtures_dir: Option<PathBuf>,
@@ -70,10 +77,6 @@ pub struct BuildOpts {
     pub capabilities_json: Value,
 }
 
-// SCOUT(web-reference-server-bound-chord-role) EDIT: copy `opts.join_ticket_key` into AppState in AppState::new
-// (the field is marked in AppState above), and ADD the verifier
-// `pub fn verify_join_ticket(key: &JoinTicketKey, ticket: &str, now: u64) -> Option<(String, String, String)>`
-// returning (session, actor, role) for a valid, unexpired ticket; handle_join calls it.
 impl AppState {
     /// Build the shared state from the boot inputs. [`build_app`] serves it
     /// over `/ws`; [`crate::vamp`] drives the same state in process.
@@ -85,6 +88,7 @@ impl AppState {
             known_capabilities: capability_registry(&opts.capabilities_json),
             hub: Hub::new(opts.base_spec, opts.doc_seed, opts.fixtures_dir),
             chord_dir: opts.chord_dir,
+            join_ticket_key: opts.join_ticket_key,
         }
     }
 }
@@ -269,16 +273,19 @@ fn handle_join(
         send_frame(tx, json!({ "t": "error", "reason": "bad-join" }));
         return;
     };
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: stop binding the role the join frame claims. Verify an
-    // app-minted signed join ticket (`ticket` field carrying session, actor, role, expiry) with a key held in AppState,
-    // and take role and actor from it; a join with no valid ticket is refused (`bad-join`) or bound to `watch` (SUITE-4).
-    // SCOUT(web-reference-server-bound-chord-role) TEST: add `a_join_claiming_editor_with_a_viewer_ticket_is_bound_as_viewer`
-    // and `a_join_with_no_ticket_cannot_send_an_op` in tests/ws_conformance.rs.
-    let role = obj
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    // The role comes from the app-signed ticket, never from the frame's own
+    // `role` field (frames.md §4.1.1, SUITE-4). A join with no valid ticket
+    // for this session and actor is refused and binds nothing.
+    let ticket = obj.get("ticket").and_then(Value::as_str);
+    let verified = match (&state.join_ticket_key, ticket) {
+        (Some(key), Some(ticket)) => verify_join_ticket(key, ticket, unix_now()),
+        _ => None,
+    };
+    let Some(verified) = verified.filter(|t| t.session == session_id && t.actor == actor) else {
+        send_frame(tx, json!({ "t": "error", "reason": "bad-join" }));
+        return;
+    };
+    let role = verified.role;
     let seed_ref = obj.get("seed").and_then(Value::as_str);
 
     // One membership per connection (PROD-04): the hub detaches the

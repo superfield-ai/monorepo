@@ -95,12 +95,13 @@ Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first r
 
 ## Through studio
 
-<!-- SCOUT(web-reference-server-bound-chord-role) DOC: this paragraph and the `chord-server-rs` row below say web-reference links chord-server-rs through tests only and nothing in the app's normal dependencies reaches studio. If the app signs join tickets with a studio type or adds a signing crate, update both and record the owner decision in melt/docs/decisions.md. -->
-`examples/web-reference` is a workspace member. Its tests link studio's `chord-server-rs` as a dev-dependency. It is the Chord server the page connects to and the home of Vamp's publication checks, both Superfield libraries in this monorepo. Steps 3 and 7 place them there, and `scripts/product-deps.toml` allows the link. Nothing in the app's normal dependencies reaches studio. The example's web bundle uses one npm package, `@alpinejs/csp`, pinned in `examples/web-reference/web/bun.lock`. Alpine's standard build compiles directive expressions with `new Function`, which the Content-Security-Policy forbids. Its CSP build does not. The bundle check proves the artifact holds no test code.
+`examples/web-reference` is a workspace member. Its tests link studio's `chord-server-rs` as a dev-dependency. It is the Chord server the page connects to and the home of Vamp's publication checks, both Superfield libraries in this monorepo. Steps 3 and 7 place them there, and `scripts/product-deps.toml` allows the link. Nothing in the app's normal dependencies reaches studio. The app signs the Chord join ticket (`chord/frames.md` §4.1.1) with its own signer over `hmac` and `sha2`, not with a studio type, and its tests prove `chord-server-rs` accepts what it mints (`docs/decisions.md`, 2026-11-12). The example's web bundle uses one npm package, `@alpinejs/csp`, pinned in `examples/web-reference/web/bun.lock`. Alpine's standard build compiles directive expressions with `new Function`, which the Content-Security-Policy forbids. Its CSP build does not. The bundle check proves the artifact holds no test code.
 
 | Crate | Used by | Reason |
 |---|---|---|
 | `chord-server-rs` (studio) | `web-reference`, tests only | The Chord server (`/ws`) and Vamp's `run_checks`. Steps 3 and 7: a Superfield library, and the link is allowed in `scripts/product-deps.toml`. Its `axum` and `tokio-tungstenite` are studio's to justify, and they reach melt through tests only. |
+| `hmac`, `sha2` | `web-reference` | HMAC-SHA256 over the Chord join ticket, so the Chord server binds the role the app signed and never the role the browser names. Steps 4 and 5: named crypto exceptions above, at the versions melt already locks. |
+| `tokio-tungstenite`, `futures-util` | `web-reference`, tests only | A WebSocket client for the tests that join the Chord server with and without a ticket. Step 5: the versions `chord-server-rs`'s tests already lock. A dev-dependency that never ships. |
 | `cdp-runner` (wham) | `web-reference`, tests only | wham's Chromium driver, as for `melt-ui`. It drives any page by accessibility role and name. The app links no wham renderer. |
 
 ## Through wham

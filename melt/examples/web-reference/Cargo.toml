@@ -18,6 +18,10 @@ melt-http = { version = "0.1.0", path = "../../crates/melt-http" }
 melt-pg = { version = "0.1.0", path = "../../crates/melt-pg" }
 melt-telemetry = { version = "0.1.0", path = "../../crates/melt-telemetry" }
 http = "1"
+# HMAC-SHA256 signs the Chord join ticket (src/chord_ticket.rs). Cryptographic primitives are imported
+# (docs/engineering-strategy.md, "Buy versus build", step 4). Both are already in the lockfile through melt.
+hmac = "0.13"
+sha2 = "0.11"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "time"] }
 
@@ -30,9 +34,9 @@ melt-runtime = { version = "0.1.0", path = "../../crates/melt-runtime" }
 # test driver for any page. This app links no wham renderer.
 cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
 # The Chord server and Vamp's publication checks, in the studio product (allowed in scripts/product-deps.toml).
-# SCOUT(web-reference-server-bound-chord-role) EDIT: web-reference links chord-server-rs as a dev-dependency only, and its normal dependencies reach no
-# studio crate (melt/docs/deps.md, scripts/product-deps.toml), so src/lib.rs and src/main.rs cannot import a
-# `JoinTicketKey` from it. Decide where the signing code and key type live: a small signer in web-reference, a
-# shared crate, or this dependency moved out of dev-dependencies. Any signing crate it adds (such as hmac or sha2)
-# goes through Buy versus build.
+# It stays a dev-dependency: the app mints Chord join tickets with its own signer (src/chord_ticket.rs), and the
+# tests prove this server accepts them.
 chord-server-rs = { path = "../../../studio/chord-server-rs" }
+# A WebSocket client for the Chord join tests, as chord-server-rs's own tests use it.
+futures-util = "0.3.32"
+tokio-tungstenite = "0.29.0"

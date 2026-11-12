@@ -10,7 +10,9 @@
 //! - `GET /api/record` calls one outside service. The credential for that service is stored as a `melt-cred`
 //!   envelope. The server opens it for the call and sends the record's public fields only. No secret reaches
 //!   the browser.
-//! - `GET /api/chord` tells the Chord screen where its Chord server is and which role the session holds.
+//! - `GET /api/chord` tells the Chord screen where its Chord server is and gives it a join ticket signed with the
+//!   key the Chord server holds ([`chord_ticket`]). The ticket carries the session's role. The Chord server binds
+//!   that role, so the browser cannot choose its own.
 //! - Browser spans reach the anomaly store through `melt_telemetry::client`, and server spans through the
 //!   span observer the caller sets on the `melt_http::Server`.
 //!
@@ -18,12 +20,14 @@
 //! time, because `melt-auth` has no password store and this example does not wire passkeys. A restart ends
 //! every session when the signing key is generated at startup.
 
+pub mod chord_ticket;
 pub mod dist;
 mod form;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chord_ticket::{unix_now, ChordTicketKey};
 use dist::Dist;
 use melt_auth::authenticator::AuthError;
 use melt_auth::ratelimit::{BucketConfig, Decision, RateLimiter};
@@ -48,6 +52,8 @@ const MAX_FORM_BYTES: usize = 4 * 1024;
 const MAX_REPORT_BYTES: usize = 8 * 1024;
 const MAX_REPORTS: usize = 100;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
+/// How long a Chord join ticket is good for. The Chord screen joins once, right after it fetches the ticket.
+pub const CHORD_TICKET_TTL_SECS: u64 = 120;
 
 /// A person who may sign in.
 pub struct User {
@@ -72,11 +78,8 @@ pub struct AppConfig {
     pub dist: Dist,
     /// The Chord server's WebSocket address, such as `ws://127.0.0.1:7000/ws`.
     pub chord_ws: String,
-    // SCOUT(web-reference-server-bound-chord-role) ADD: `pub chord_ticket_key` (the signing half of the key the Chord
-    // server verifies joins with) and `pub chord_ticket_ttl_secs: u64`, read by a new
-    // `fn mint_join_ticket(&self, claims: &Claims, user: &User) -> String` that `chord` calls. The key type cannot
-    // come from chord-server-rs, which is a dev-dependency only: define it in a web-reference-local signer or a
-    // shared crate, per the decision marked in this crate's Cargo.toml.
+    /// The key Chord join tickets are signed with. The Chord server verifies them with the same key.
+    pub chord_ticket_key: ChordTicketKey,
     pub chord_session: String,
     pub users: Vec<User>,
     pub kms: Arc<Kms>,
@@ -379,10 +382,8 @@ impl App {
         )
     }
 
-    // SCOUT(web-reference-server-bound-chord-role) EDIT: this hands `role` to the browser, which puts it in the Chord join
-    // frame, and the Chord server binds whatever the join claims (SUITE-4). Answer a value this server signs or holds
-    // instead (proposed `"ticket"`: actor, role, session and expiry signed with a key the Chord server verifies), so
-    // the role never comes from the join frame alone.
+    /// `GET /api/chord`: where the Chord server is, and a join ticket for this session. The role is inside the
+    /// signed ticket, never a field the browser passes on by itself (SUITE-4).
     fn chord(&self, req: &Request) -> Response {
         let Some((claims, user)) = self.claims(req).and_then(|c| self.user(&c).map(|u| (c, u)))
         else {
@@ -394,7 +395,12 @@ impl App {
                 "ws": self.cfg.chord_ws,
                 "session": self.cfg.chord_session,
                 "actor": claims.sub,
-                "role": user.chord_role,
+                "ticket": self.cfg.chord_ticket_key.mint(
+                    &self.cfg.chord_session,
+                    &claims.sub,
+                    &user.chord_role,
+                    unix_now() + CHORD_TICKET_TTL_SECS,
+                ),
             }),
         )
     }
