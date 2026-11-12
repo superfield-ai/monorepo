@@ -836,6 +836,51 @@ impl Passwords {
         self.audited_admin_change("password.revoke_admin", admin, subject, out)
     }
 
+    /// The administrator's action: remove `subject`'s passkeys, the one named `credential_id`, or all of them when it
+    /// is `None`, so a person who lost a passkey device can enroll a new one. Returns the removed credential ids.
+    /// `admin` are the request's session claims: a full session of an administrator who has rotated, the rule
+    /// [`Passwords::create_user`] uses ([`Refusal::NotAdmin`]). `step_up` must be a [`Passwords::step_up`] of that
+    /// administrator session within the passkey step-up window, checked as [`Passkeys::remove`] checks one
+    /// (`StepUpRequired`, `StepUpStale`, `StepUpNotThisSession`, inside [`PasswordError::Passkey`]). A credential id
+    /// of another subject is refused (`CredentialOfAnotherUser`) and left in place. Every outcome is audited as
+    /// `passkey.admin_remove`, with the administrator as actor and `<subject>/<credential ids>` as resource (`*` on
+    /// a refusal that named none). The removal and its audit row commit together, so a removal that cannot be
+    /// audited is rolled back.
+    pub fn remove_passkeys_of(
+        &self,
+        passkeys: &Passkeys,
+        admin: &Claims,
+        subject: &str,
+        credential_id: Option<&str>,
+        step_up: Option<&StepUp>,
+    ) -> Result<Vec<String>, PasswordError> {
+        let out = self
+            .require_admin(admin)
+            .and_then(|()| {
+                passkeys
+                    .check_step_up(admin, step_up)
+                    .map_err(PasswordError::Passkey)
+            })
+            .and_then(|_| {
+                passkeys
+                    .remove_of_subject(admin, subject, credential_id)
+                    .map_err(PasswordError::Passkey)
+            });
+        match out {
+            // The audit row is what failed, so there is nothing more to write.
+            Err(PasswordError::Passkey(PasskeyError::AuditUnavailable(e))) => {
+                Err(PasswordError::Passkey(PasskeyError::AuditUnavailable(e)))
+            }
+            Err(e) => {
+                let resource =
+                    crate::passkey::admin_resource(subject, credential_id.unwrap_or("*"));
+                passkeys.deny_note("passkey.admin_remove", admin, &resource, describe(&e));
+                Err(e)
+            }
+            ok => ok,
+        }
+    }
+
     /// Refuse ([`Refusal::LastAdmin`]) when `subject` is the last administrator who has rotated. An app calls it
     /// before it disables an account in its own table, since the pre-issue hook, not melt-auth, holds that flag.
     /// A subject that is not an administrator, or has not rotated, passes.
