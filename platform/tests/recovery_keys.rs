@@ -1022,8 +1022,9 @@ fn a_fault_after_any_rotation_statement_leaves_one_active_key() {
     assert!(tenants_without_exactly_one_active_key(&mut conn).is_empty());
 }
 
-/// PLAT-N-9: a rotation target that is an agent's key is refused, at the challenge and again inside the rotation
-/// transaction for an agent enrolled after the challenge. The old key stays active.
+/// PLAT-N-9: a rotation target that is an agent's key is refused inside the rotation transaction, after the owner's
+/// proof, whether it was an agent's key at the challenge or became one after it. The open challenge route answers an
+/// agent's key as it answers any other (`platform-onboarding-rate-limit-and-purge`). The old key stays active.
 #[test]
 fn rotating_to_an_enrolled_agent_key_is_refused() {
     let pg = melt_runtime::testpg::start();
@@ -1036,9 +1037,11 @@ fn rotating_to_an_enrolled_agent_key_is_refused() {
     let tenant = tenant_of(&mut conn, &claimed.agent_id);
     let owner = claimed.recovery;
 
-    // The tenant's own agent key is refused as the target.
-    let (status, body) =
+    // The tenant's own agent key is refused as the target, at the submission.
+    let (status, doc) =
         rk_target_challenge(port, &tenant, "rotate", &owner, &claimed.agent.public());
+    assert_eq!(status, 201, "{doc}");
+    let (status, body) = rk_submit(port, &owner, &doc);
     assert_eq!(
         (status, body["error"].as_str()),
         (400, Some("invalid_target_public_key")),

@@ -86,6 +86,9 @@ fn platform(pg: &TestPg, db: &str, dir: &Path) -> Command {
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir.join("data"))
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        // Every agent, browser and owner in these journeys is one peer, 127.0.0.1, and a journey makes more open-route
+        // calls than one source's default budget. The limit itself is tested in `tests/claims.rs`.
+        .env("PLATFORM_OPEN_ROUTE_RATE", "100000")
         .env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", USER)
