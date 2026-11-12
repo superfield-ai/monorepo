@@ -1778,3 +1778,276 @@ fn list_shows_only_the_subjects_passkeys_and_remove_of_another_subjects_is_refus
     assert!(audit.contains(&format!("passkey.remove:{first}:denied")));
     assert!(audit.contains(&format!("passkey.remove:{second}:denied")));
 }
+
+// ---- an administrator removes a person's passkeys ----
+
+fn admin_passkey_refusal(r: Result<impl std::fmt::Debug, PasswordError>) -> passkey::Refusal {
+    match r {
+        Err(PasswordError::Passkey(PasskeyError::Refused(why))) => why,
+        other => panic!("expected a passkey refusal, got {other:?}"),
+    }
+}
+
+/// Every `passkey.admin_remove` audit row, as `actor:resource:result`.
+fn admin_removals(env: &Env) -> Vec<String> {
+    env.admin_conn("superfield_audit")
+        .query(
+            "select actor_id || ':' || resource_id || ':' || result from audit_log \
+             where action = 'passkey.admin_remove' order by id",
+            &[],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect()
+}
+
+/// Whether `subject` signs in with the passkey `a` holds.
+fn signs_in(pk: &Passkeys, subject: &str, a: &mut SoftAuthenticator) -> bool {
+    let options = pk.begin_assertion(subject, IP).unwrap();
+    pk.finish_assertion(subject, IP, a.assert(&options).as_bytes())
+        .is_ok()
+}
+
+/// An administrator with a fresh step-up removes one of bob's passkeys, then the rest. bob's removed passkeys no
+/// longer sign in, alice's stays, and each removal writes one audit row naming the administrator and bob.
+#[test]
+fn an_administrator_with_a_fresh_step_up_removes_a_persons_passkeys() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, admin_pw) = env.rotated_admin(&pw, &sessions);
+    let (alice, alice_pw) = full_user(&pw, &sessions, &admin, "alice");
+    let (bob, bob_pw) = full_user(&pw, &sessions, &admin, "bob");
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut b1 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut b2 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let alices = register_own(&pw, &pk, &alice, &alice_pw, &mut a);
+    let first = register_own(&pw, &pk, &bob, &bob_pw, &mut b1);
+    let second = register_own(&pw, &pk, &bob, &bob_pw, &mut b2);
+    assert!(signs_in(&pk, "bob", &mut b1));
+
+    let up = pw.step_up(&admin, &red(&admin_pw), IP).unwrap();
+    assert_eq!(
+        pw.remove_passkeys_of(&pk, &admin, "bob", Some(&first), Some(&up))
+            .unwrap(),
+        vec![first.clone()]
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+    assert!(!signs_in(&pk, "bob", &mut b1));
+    assert!(signs_in(&pk, "bob", &mut b2));
+
+    assert_eq!(
+        pw.remove_passkeys_of(&pk, &admin, "bob", None, Some(&up))
+            .unwrap(),
+        vec![second.clone()]
+    );
+    assert_eq!(credentials_of(&env, "bob"), 0);
+    assert!(!signs_in(&pk, "bob", &mut b2));
+    assert_eq!(credentials_of(&env, "alice"), 1);
+    assert!(signs_in(&pk, "alice", &mut a));
+    assert_eq!(
+        pk.list(&alice)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.credential_id)
+            .collect::<Vec<_>>(),
+        vec![alices]
+    );
+
+    assert_eq!(
+        admin_removals(&env),
+        vec![
+            format!("{ADMIN}:bob/{first}:allowed"),
+            format!("{ADMIN}:bob/{second}:allowed"),
+        ]
+    );
+}
+
+/// A non-administrator, a restricted administrator session, no step-up, a stale step-up, and a step-up of another
+/// session are each refused by name, audited, and remove nothing. The defeat runs for this test drop the
+/// administrator check, then the step-up check, from `Passwords::remove_passkeys_of` in a scratch change.
+#[test]
+fn defeat_run_an_administrator_removal_needs_a_rotated_admin_and_its_own_fresh_step_up() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, admin_pw) = env.rotated_admin(&pw, &sessions);
+    let admin_pw = red(&admin_pw);
+    let (alice, alice_pw) = full_user(&pw, &sessions, &admin, "alice");
+    let (bob, bob_pw) = full_user(&pw, &sessions, &admin, "bob");
+    let mut b = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let bobs = register_own(&pw, &pk, &bob, &bob_pw, &mut b);
+
+    // alice is no administrator, even with her own fresh step-up.
+    let alice_up = pw.step_up(&alice, &alice_pw, IP).unwrap();
+    assert_eq!(
+        refusal(pw.remove_passkeys_of(&pk, &alice, "bob", None, Some(&alice_up))),
+        Refusal::NotAdmin
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+
+    // dave is an administrator who has not rotated: his session is restricted.
+    let dave_first = password::generate_one_time().unwrap();
+    pw.create_user(&admin, "dave", &dave_first).unwrap();
+    pw.grant_admin(&admin, "dave").unwrap();
+    let signed = pw.sign_in(&sessions, "dave", &dave_first, IP, &[]).unwrap();
+    let dave = sessions
+        .authenticate_for(&signed.session.token, RestrictedAction::RegisterPasskey)
+        .unwrap();
+    let dave_up = pw.step_up(&dave, &dave_first, IP).unwrap();
+    assert_eq!(
+        refusal(pw.remove_passkeys_of(&pk, &dave, "bob", Some(&bobs), Some(&dave_up))),
+        Refusal::NotAdmin
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+
+    // The administrator with no step-up.
+    assert_eq!(
+        admin_passkey_refusal(pw.remove_passkeys_of(&pk, &admin, "bob", None, None)),
+        passkey::Refusal::StepUpRequired
+    );
+
+    // A step-up older than the window.
+    let up = pw.step_up(&admin, &admin_pw, IP).unwrap();
+    env.clock
+        .fetch_add(passkey::STEP_UP_WINDOW_SECS + 1, Ordering::SeqCst);
+    assert_eq!(
+        admin_passkey_refusal(pw.remove_passkeys_of(&pk, &admin, "bob", None, Some(&up))),
+        passkey::Refusal::StepUpStale
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+
+    // A step-up of another session of the same administrator.
+    let other = pw.sign_in(&sessions, ADMIN, &admin_pw, IP, &[]).unwrap();
+    let other = sessions.authenticate(&other.session.token).unwrap();
+    let other_up = pw.step_up(&other, &admin_pw, IP).unwrap();
+    assert_eq!(
+        admin_passkey_refusal(pw.remove_passkeys_of(
+            &pk,
+            &admin,
+            "bob",
+            Some(&bobs),
+            Some(&other_up)
+        )),
+        passkey::Refusal::StepUpNotThisSession
+    );
+    // bob's own step-up is not the administrator's either.
+    let bob_up = pw.step_up(&bob, &bob_pw, IP).unwrap();
+    assert_eq!(
+        admin_passkey_refusal(pw.remove_passkeys_of(
+            &pk,
+            &admin,
+            "bob",
+            Some(&bobs),
+            Some(&bob_up)
+        )),
+        passkey::Refusal::StepUpNotThisSession
+    );
+    assert_eq!(credentials_of(&env, "bob"), 1);
+    assert!(signs_in(&pk, "bob", &mut b));
+
+    assert_eq!(
+        admin_removals(&env),
+        vec![
+            "alice:bob/*:denied".to_string(),
+            format!("dave:bob/{bobs}:denied"),
+            format!("{ADMIN}:bob/*:denied"),
+            format!("{ADMIN}:bob/*:denied"),
+            format!("{ADMIN}:bob/{bobs}:denied"),
+            format!("{ADMIN}:bob/{bobs}:denied"),
+        ]
+    );
+}
+
+/// A credential id of carol named under bob is refused, audited, and carol's passkey stays and signs in.
+#[test]
+fn a_credential_of_another_subject_named_under_the_subject_is_refused_and_stays() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, admin_pw) = env.rotated_admin(&pw, &sessions);
+    let (bob, bob_pw) = full_user(&pw, &sessions, &admin, "bob");
+    let (carol, carol_pw) = full_user(&pw, &sessions, &admin, "carol");
+    let mut b = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut c = SoftAuthenticator::new(ORIGIN, RP_ID);
+    register_own(&pw, &pk, &bob, &bob_pw, &mut b);
+    let carols = register_own(&pw, &pk, &carol, &carol_pw, &mut c);
+
+    let up = pw.step_up(&admin, &red(&admin_pw), IP).unwrap();
+    assert_eq!(
+        admin_passkey_refusal(pw.remove_passkeys_of(&pk, &admin, "bob", Some(&carols), Some(&up))),
+        passkey::Refusal::CredentialOfAnotherUser
+    );
+    assert_eq!(
+        admin_passkey_refusal(pw.remove_passkeys_of(&pk, &admin, "bob", Some("nope"), Some(&up))),
+        passkey::Refusal::UnknownCredential
+    );
+    assert_eq!(credentials_of(&env, "carol"), 1);
+    assert_eq!(credentials_of(&env, "bob"), 1);
+    assert!(signs_in(&pk, "carol", &mut c));
+    assert_eq!(
+        admin_removals(&env),
+        vec![
+            format!("{ADMIN}:bob/{carols}:denied"),
+            format!("{ADMIN}:bob/nope:denied"),
+        ]
+    );
+}
+
+/// With the audit store down, an administrator's removal is refused and nothing is removed.
+#[test]
+fn if_the_audit_store_is_down_an_administrator_removes_no_passkey() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard.clone());
+    let sessions = env.sessions();
+    let (admin, admin_pw) = env.rotated_admin(&pw, &sessions);
+    let (bob, bob_pw) = full_user(&pw, &sessions, &admin, "bob");
+    let mut b = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let bobs = register_own(&pw, &pk, &bob, &bob_pw, &mut b);
+
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
+    dead.port = 1;
+    let clock = env.clock.clone();
+    let blind = Passkeys::new(
+        env.pool(),
+        Arc::new(AuditLog::new(
+            Pool::new(dead, 1),
+            Arc::new(Kms::new(vec![(1, [2u8; 32])]).unwrap()),
+        )),
+        guard,
+        &PasskeyConfig {
+            rp_id: RP_ID.into(),
+            origin: ORIGIN.into(),
+        },
+    )
+    .unwrap()
+    .with_clock(move || clock.load(Ordering::SeqCst));
+
+    let up = pw.step_up(&admin, &red(&admin_pw), IP).unwrap();
+    assert!(matches!(
+        pw.remove_passkeys_of(&blind, &admin, "bob", Some(&bobs), Some(&up)),
+        Err(PasswordError::Passkey(PasskeyError::AuditUnavailable(_)))
+    ));
+    assert!(matches!(
+        pw.remove_passkeys_of(&blind, &admin, "bob", None, Some(&up)),
+        Err(PasswordError::Passkey(PasskeyError::AuditUnavailable(_)))
+    ));
+    assert_eq!(credentials_of(&env, "bob"), 1);
+    assert!(signs_in(&pk, "bob", &mut b));
+    assert!(admin_removals(&env).is_empty());
+}
