@@ -787,7 +787,10 @@ library names the part of that contract it consumes as the `ContextStore` trait
 atomic expected-head, idempotent object commit. `NamespaceStore` implements it,
 and `freshness::pin`, `template::retain_pinned` and `template::load_pinned` take
 it, so a maintained projection can be pinned, retained and refreshed against any
-backend that passes `tests/store_port.rs`. Retrieval, compaction, continuation,
+backend that passes the contract. The contract is a library item,
+`store::contract::conformance`, compiled only under the `store-contract` cargo
+feature, so a product runs it against its own store from a test;
+`tests/store_port.rs` runs it against the file and in-memory stores. Retrieval, compaction, continuation,
 change feeds, channels and purge still take `NamespaceStore` until a product needs
 them ported. Adding the seam adopts no alternative authority. A relational
 or graph database can replace it only after passing the same contract; one namespace

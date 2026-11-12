@@ -129,12 +129,55 @@ impl IntentStore for MemoryIntents {
     }
 }
 
-/// The handle of a step that is waiting on a batch it could not yet tell apart: `{"looking_for": "<key>"}`. It is not
-/// a [`BatchRecord`].
+/// The handle a pending batch step leaves on the log (`StepPending`). A product reads a logged handle with
+/// [`PendingHandle::parse`] instead of matching its JSON shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingHandle {
+    /// The step began a submit whose batch the log never recorded, and a listed batch is still running, so the port
+    /// is still looking for it: `{"looking_for": "<attempt key>"}`. There is no batch to adopt yet.
+    Looking { attempt_key: String },
+    /// The step's batch, as `melt-inference` records it.
+    Batch(BatchRecord),
+}
+
+impl PendingHandle {
+    /// Read a logged handle. A JSON object with a `looking_for` key is a looking handle, and anything else must be a
+    /// [`BatchRecord`].
+    pub fn parse(handle: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(handle)
+            .map_err(|e| format!("the pending handle is not JSON: {e}"))?;
+        if let Some(key) = value.get("looking_for") {
+            return match key.as_str() {
+                Some(key) => Ok(PendingHandle::Looking {
+                    attempt_key: key.to_string(),
+                }),
+                None => Err("the looking handle's key is not a string".to_string()),
+            };
+        }
+        serde_json::from_value(value)
+            .map(PendingHandle::Batch)
+            .map_err(|e| format!("the pending handle is not a batch record: {e}"))
+    }
+
+    /// The handle's logged text: the inverse of [`PendingHandle::parse`].
+    pub fn to_handle(&self) -> String {
+        match self {
+            PendingHandle::Looking { attempt_key } => {
+                json!({ "looking_for": attempt_key }).to_string()
+            }
+            PendingHandle::Batch(record) => {
+                serde_json::to_string(record).expect("a record serializes")
+            }
+        }
+    }
+}
+
+/// Whether a logged handle is a looking handle and not a [`BatchRecord`].
 fn is_looking(handle: &str) -> bool {
-    serde_json::from_str::<Value>(handle)
-        .map(|v| v.get("looking_for").is_some())
-        .unwrap_or(false)
+    matches!(
+        PendingHandle::parse(handle),
+        Ok(PendingHandle::Looking { .. })
+    )
 }
 
 /// Seconds the lookup reaches back before the marker, for a provider clock ahead of the host's.
@@ -272,7 +315,7 @@ impl<'a> InferencePromptPort<'a> {
             Err(e) => return from_error(e),
         };
         if listed.iter().any(|b| !b.status.ended()) {
-            let handle = json!({ "looking_for": text }).to_string();
+            let handle = PendingHandle::Looking { attempt_key: text }.to_handle();
             return PortReply::Pending { handle };
         }
         let prefix = format!("{tag}_");
@@ -522,5 +565,58 @@ fn from_error(e: InferenceError) -> PortReply {
         | InferenceError::Rejected { .. }
         | InferenceError::MalformedResponse(_) => PortReply::Failed { reason },
         _ => PortReply::Aborted { reason },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> BatchRecord {
+        BatchRecord {
+            batch_id: "msgbatch_1".into(),
+            reserved_micros: BTreeMap::from([("a".to_string(), 7)]),
+            submitted_at: 1_700_000_000,
+            models: vec!["m".into()],
+        }
+    }
+
+    #[test]
+    fn the_parser_tells_a_looking_handle_from_a_batch_record() {
+        let looking = r#"{"looking_for":"exec/s1/1"}"#;
+        assert_eq!(
+            PendingHandle::parse(looking),
+            Ok(PendingHandle::Looking {
+                attempt_key: "exec/s1/1".into()
+            })
+        );
+        assert!(is_looking(looking));
+
+        let batch = serde_json::to_string(&record()).unwrap();
+        assert_eq!(
+            PendingHandle::parse(&batch),
+            Ok(PendingHandle::Batch(record()))
+        );
+        assert!(!is_looking(&batch));
+
+        assert!(PendingHandle::parse("not json").is_err());
+        assert!(PendingHandle::parse(r#"{"looking_for":3}"#).is_err());
+        assert!(PendingHandle::parse(r#"{"batch_id":"b"}"#).is_err());
+    }
+
+    /// Golden: the logged handle bytes. A handle already on a log must still parse after this type.
+    #[test]
+    fn the_handle_bytes_are_unchanged() {
+        let looking = PendingHandle::Looking {
+            attempt_key: "exec/s1/1".into(),
+        };
+        assert_eq!(looking.to_handle(), r#"{"looking_for":"exec/s1/1"}"#);
+        assert_eq!(
+            PendingHandle::Batch(record()).to_handle(),
+            r#"{"batch_id":"msgbatch_1","reserved_micros":{"a":7},"submitted_at":1700000000,"models":["m"]}"#
+        );
+        for handle in [looking, PendingHandle::Batch(record())] {
+            assert_eq!(PendingHandle::parse(&handle.to_handle()), Ok(handle));
+        }
     }
 }
