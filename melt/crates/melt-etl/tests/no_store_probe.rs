@@ -9,6 +9,7 @@
 //! changes, refresh it: copy the root `Cargo.lock` into the probe and run `cargo tree --offline` there once.
 //!
 //! Defeat run: import `melt_pg` from `src/http.rs` again and this test fails, because the probe no longer builds.
+//! Make async-imap a non-optional dependency of melt-etl again and `the_probe_tree_has_no_database_crate` fails.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +23,10 @@ const BANNED: &[&str] = &[
     "melt-queue",
     "melt-runtime",
 ];
+
+/// The IMAP client and the unmaintained crate it brings (RUSTSEC-2026-0441). The probe takes melt-etl with default
+/// features off, so the `imap` feature is off too, and neither may be in its tree.
+const NO_IMAP: &[&str] = &["async-imap", "pin-utils"];
 
 fn probe_manifest() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("no-store-probe/Cargo.toml")
@@ -67,6 +72,12 @@ fn the_probe_tree_has_no_database_crate() {
         assert!(
             !names.contains(banned),
             "{banned} is in the dependency tree of melt-etl with default features off:\n{tree}"
+        );
+    }
+    for banned in NO_IMAP {
+        assert!(
+            !names.contains(banned),
+            "{banned} is in the dependency tree of melt-etl with the imap feature off:\n{tree}"
         );
     }
 }
