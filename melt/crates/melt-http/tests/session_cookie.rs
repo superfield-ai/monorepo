@@ -369,7 +369,7 @@ async fn serve_with(
         let p = p.clone();
         async move {
             let user = query_value(&req, "user");
-            let ip = req.ctx.peer.map(|a| a.ip().to_string()).unwrap_or_default();
+            let ip = req.ctx.client.map(|a| a.to_string()).unwrap_or_default();
             let out = tokio::task::spawn_blocking(move || p.begin_assertion(&user, &ip))
                 .await
                 .unwrap();
@@ -384,7 +384,7 @@ async fn serve_with(
         let (p, s) = (p.clone(), s.clone());
         async move {
             let user = query_value(&req, "user");
-            let ip = req.ctx.peer.map(|a| a.ip().to_string()).unwrap_or_default();
+            let ip = req.ctx.client.map(|a| a.to_string()).unwrap_or_default();
             let body = req.read_body(16 * 1024).await.unwrap();
             let out = tokio::task::spawn_blocking(move || p.finish_assertion(&user, &ip, &body))
                 .await
