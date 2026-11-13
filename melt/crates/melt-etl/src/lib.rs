@@ -13,9 +13,13 @@
 //! A Melt app that lists items and then downloads each body calls `http::fetch_item` (or
 //! `HttpApiSource::fetch_item`). It carries the source's retry bound, backoff and `Retry-After` (ETL-P-004) and a
 //! byte cap whose excess is never read into memory (ETL-D-005), so no app writes its own attempt loop.
+//!
+//! A source whose cursor is an opaque provider token, such as a Microsoft Graph drive delta feed
+//! (`graph::GraphDeltaSource`), implements `TokenSource` and runs through `Runner::run_tokens`.
 
 pub mod config;
 pub mod csv;
+pub mod graph;
 pub mod http;
 pub mod imap;
 #[cfg(feature = "store")]
@@ -29,5 +33,8 @@ pub mod store;
 pub use config::{Budget, Config, PoisonPolicy};
 pub use http::{fetch_item, ItemBody, ItemFetcher};
 #[cfg(feature = "store")]
-pub use runner::{EtlError, Hooks, NoHooks, Report, Runner, Status};
-pub use source::{Cursor, Fetched, Item, Source, SourceError, VecSource};
+pub use runner::{EtlError, Hooks, NoHooks, Report, Runner, Status, TokenReport};
+pub use source::{
+    token_digest, Continuation, Cursor, Fetched, Item, Source, SourceError, TokenError, TokenPage,
+    TokenSource, VecSource,
+};

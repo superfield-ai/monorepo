@@ -6,7 +6,9 @@
 //!
 //! - The list endpoint answers `GET <list_url>?after=<position>&limit=<n>` (plus `after_tie=<tie>` when the API
 //!   orders ties by a numeric field) with a JSON array of elements in ascending order. The cursor is the element's
-//!   integer sort position, never a page number or an opaque page token (ETL-X-006).
+//!   integer sort position. ETL-X-006 refuses page numbers. A provider token is an item-level cursor ETL-X-006
+//!   allows, but it cannot be compared, so it must meet ETL-P-002 through the journal's own commit sequence: that is
+//!   `graph::GraphDeltaSource` and `Runner::run_tokens`, not this adapter (`docs/decisions.md`, 2026-11-13).
 //! - Identity is the collection's epoch as the API reports it: a response header, a field of an identity endpoint,
 //!   or a fixed label when the API has no reset notion. It is read at the start of a run and checked again on every
 //!   list response, the HTTP twin of the IMAP adapter's UIDVALIDITY check (ETL-P-004). A change mid-run is
@@ -485,6 +487,7 @@ pub struct ItemFetcher {
     max_attempts: u32,
     backoff_base: Duration,
     backoff_cap: Duration,
+    max_response_bytes: usize,
     /// How a wait between tries is spent. `std::thread::sleep` unless a test sets its own clock.
     sleep: Sleep,
 }
@@ -528,6 +531,7 @@ impl ItemFetcher {
             builder.build()
         };
         Ok(ItemFetcher {
+            max_response_bytes: cfg.max_response_bytes,
             client,
             rt,
             token,
@@ -617,6 +621,22 @@ impl ItemFetcher {
         self.with_retry(what, || {
             once(client, token, url, identity_header, max_bytes)
         })
+    }
+
+    /// One GET of an OData delta page with the retry bound and the 401 fresh-token retry, its body capped at
+    /// `max_response_bytes`. A 410 Gone, or a 4xx whose body names `resyncRequired`, is `Gone::Resync`: the token is
+    /// refused for good, so it is never retried. Only GET is ever sent, and no error carries the URL.
+    pub(crate) fn get_or_gone(&self, url: &str, what: &str) -> Result<Gone, SourceError> {
+        if let Err(e) = check_url(what, url, self.trusted) {
+            return Err(SourceError::Contract(e));
+        }
+        let (client, token, max) = (&self.client, self.token.as_deref(), self.max_response_bytes);
+        self.with_retry(what, || once_or_gone(client, token, url, max))
+    }
+
+    /// Whether this transport trusts `https`.
+    pub(crate) fn trusted(&self) -> bool {
+        self.trusted
     }
 
     /// Fetch one item's body by URL under the source's retry policy (ETL-P-004) and a byte cap (ETL-D-005).
@@ -884,6 +904,66 @@ async fn once(
         identity_header,
         body,
     })
+}
+
+/// What a delta GET returned: the page body, or the provider's refusal of the token.
+pub(crate) enum Gone {
+    Body(Bytes),
+    Resync(String),
+}
+
+/// Whether a refused response asks for a resync: OData `resyncRequired` (`resyncChangesApplyDifferences` and the
+/// other `resync...` codes Graph sends with a 410).
+fn names_resync(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("resync")
+}
+
+/// One try of a delta GET. 401, 429 and 5xx go to the attempt loop as for any GET. 410, and a 4xx naming a resync,
+/// end in `Gone::Resync`. Any other non-2xx is fatal.
+async fn once_or_gone(
+    client: &Client,
+    token: Option<&dyn TokenProvider>,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Gone, Try> {
+    let client = authed(client, token).await?;
+    let resp = client.get(url, None).await.map_err(send_error)?;
+    let status = resp.status().as_u16();
+    if status == 401 {
+        return Err(Try::Unauthorized);
+    }
+    if retried_status(status) {
+        return Err(Try::Again {
+            why: format!("HTTP {status}"),
+            retry_after: resp.header("retry-after").map(str::to_owned),
+        });
+    }
+    if (400..500).contains(&status) {
+        // Only a small error body is read, to look for a resync code.
+        let body = resp.bytes(64 * 1024).await.unwrap_or_default();
+        if status == 410 || names_resync(&body) {
+            return Ok(Gone::Resync(format!(
+                "HTTP {status}: the provider refused the token"
+            )));
+        }
+        return Err(Try::Fatal(SourceError::Unavailable(format!(
+            "HTTP {status}, which is not retried"
+        ))));
+    }
+    if !(200..300).contains(&status) {
+        return Err(Try::Fatal(SourceError::Unavailable(format!(
+            "HTTP {status}, which is not retried"
+        ))));
+    }
+    let body = resp.bytes(max_bytes).await.map_err(|e| match e {
+        ClientError::TooLarge => Try::Fatal(SourceError::Unavailable(format!(
+            "the response body is over max_response_bytes {max_bytes}"
+        ))),
+        other => send_error(other),
+    })?;
+    Ok(Gone::Body(body))
 }
 
 /// One try of an item fetch. A body over `cap` is a final `OverCap`, never retried.
