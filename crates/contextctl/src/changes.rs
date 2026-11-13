@@ -19,10 +19,15 @@
 //! carry opaque identities, not sequence numbers, and a batch states no counts
 //! beyond its own events. A notification says a head moved. It never says a
 //! consumer adopted the new revision; [`ChangeNotice::adopted`] is always false.
+//!
+//! The feed runs on any [`ContextStore`] (`contextctl-change-feed-on-store-port`):
+//! it reads positions, commit summaries and records through the port, and keys
+//! cursors with [`ContextStore::salted_ref`]. A cursor the file store issues
+//! is byte-identical to one it issued before the feed moved onto the port.
 
 use crate::channel::ChannelError;
 use crate::retrieval::{Caller, RevisionDoc};
-use crate::store::{NamespaceStore, ObjectPath};
+use crate::store::{ContextStore, ObjectPath};
 
 /// Which changes a consumer asked to hear about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +66,12 @@ pub struct Batch {
     pub next_cursor: String,
 }
 
-fn key_stream(store: &NamespaceStore, principal: &str, scope: &Scope) -> [u8; 8] {
-    let h = store.salted_ref("k", &format!("{principal}|{}", scope.label()));
+fn key_stream(
+    store: &dyn ContextStore,
+    principal: &str,
+    scope: &Scope,
+) -> Result<[u8; 8], ChannelError> {
+    let h = store.salted_ref("k", &format!("{principal}|{}", scope.label()))?;
     let bytes =
         crate::schema::Digest::new(h.trim_start_matches("k:")).map(|d| d.as_str().to_string());
     let hex = bytes.unwrap_or_default();
@@ -70,17 +79,35 @@ fn key_stream(store: &NamespaceStore, principal: &str, scope: &Scope) -> [u8; 8]
     for (i, o) in out.iter_mut().enumerate() {
         *o = u8::from_str_radix(hex.get(i * 2..i * 2 + 2).unwrap_or("00"), 16).unwrap_or(0);
     }
-    out
+    Ok(out)
 }
 
-fn encode(store: &NamespaceStore, principal: &str, scope: &Scope, position: u64) -> String {
-    let mask = u64::from_be_bytes(key_stream(store, principal, scope));
-    let mac = store.salted_ref("c", &format!("{principal}|{}|{position}", scope.label()));
-    format!("c1.{:016x}.{}", position ^ mask, &mac[2..18])
+/// The first 16 hex digits of the cursor MAC for `position`.
+fn cursor_mac(
+    store: &dyn ContextStore,
+    principal: &str,
+    scope: &Scope,
+    position: u64,
+) -> Result<String, ChannelError> {
+    let mac = store.salted_ref("c", &format!("{principal}|{}|{position}", scope.label()))?;
+    mac.get(2..18)
+        .map(str::to_string)
+        .ok_or_else(|| ChannelError::Store("the store's salted reference is too short".into()))
+}
+
+fn encode(
+    store: &dyn ContextStore,
+    principal: &str,
+    scope: &Scope,
+    position: u64,
+) -> Result<String, ChannelError> {
+    let mask = u64::from_be_bytes(key_stream(store, principal, scope)?);
+    let mac = cursor_mac(store, principal, scope, position)?;
+    Ok(format!("c1.{:016x}.{mac}", position ^ mask))
 }
 
 fn decode(
-    store: &NamespaceStore,
+    store: &dyn ContextStore,
     principal: &str,
     scope: &Scope,
     cursor: &str,
@@ -92,37 +119,50 @@ fn decode(
         return Err(ChannelError::CursorInvalid);
     };
     let masked = u64::from_str_radix(masked, 16).map_err(|_| ChannelError::CursorInvalid)?;
-    let position = masked ^ u64::from_be_bytes(key_stream(store, principal, scope));
-    let expected = store.salted_ref("c", &format!("{principal}|{}|{position}", scope.label()));
-    if expected[2..18] != *mac {
+    let position = masked ^ u64::from_be_bytes(key_stream(store, principal, scope)?);
+    if cursor_mac(store, principal, scope, position)? != mac {
         return Err(ChannelError::CursorInvalid);
     }
     Ok(position)
 }
 
 /// A cursor at the store's current position, for a consumer that has just read
-/// the state it will follow from. Returns the position it stands for.
-pub fn snapshot_cursor(store: &NamespaceStore, caller: &Caller, scope: &Scope) -> (u64, String) {
-    let position = store.head_commit_seq();
-    (position, encode(store, &caller.principal, scope, position))
+/// the state it will follow from. Returns the position it stands for. A store
+/// that cannot read its position or has no salt is an error.
+pub fn snapshot_cursor(
+    store: &dyn ContextStore,
+    caller: &Caller,
+    scope: &Scope,
+) -> Result<(u64, String), ChannelError> {
+    let position = store.head_commit_seq()?;
+    Ok((position, encode(store, &caller.principal, scope, position)?))
 }
 
+/// The record revision if `caller` may see it. A revision that is absent,
+/// withdrawn or not a record is `None`. A failed read is an error, never a
+/// silently skipped event.
 fn visible_doc(
-    store: &NamespaceStore,
+    store: &dyn ContextStore,
     record: &str,
     revision: &str,
     caller: &Caller,
-) -> Option<RevisionDoc> {
-    let path = ObjectPath::revision("records", record, revision).ok()?;
-    let bytes = store.read_object(&path).ok().flatten()?;
-    let doc: RevisionDoc = serde_json::from_slice(&bytes).ok()?;
-    caller.may_see(&doc.envelope.disclosure).then_some(doc)
+) -> Result<Option<RevisionDoc>, ChannelError> {
+    let Ok(path) = ObjectPath::revision("records", record, revision) else {
+        return Ok(None);
+    };
+    let Some(bytes) = store.read_object(&path)? else {
+        return Ok(None);
+    };
+    let Ok(doc) = serde_json::from_slice::<RevisionDoc>(&bytes) else {
+        return Ok(None);
+    };
+    Ok(caller.may_see(&doc.envelope.disclosure).then_some(doc))
 }
 
 /// What changed after `cursor` that `caller` may be told about, at most `limit`
 /// events (a commit's events are never split across batches).
 pub fn watch_changes(
-    store: &NamespaceStore,
+    store: &dyn ContextStore,
     caller: &Caller,
     scope: &Scope,
     cursor: &str,
@@ -138,7 +178,7 @@ pub fn watch_changes(
             let Some(record) = key.strip_prefix("records/") else {
                 continue;
             };
-            let Some(doc) = visible_doc(store, record, revision, caller) else {
+            let Some(doc) = visible_doc(store, record, revision, caller)? else {
                 continue;
             };
             if scope.kind.as_ref().is_some_and(|k| *k != doc.kind) {
@@ -158,7 +198,7 @@ pub fn watch_changes(
                         scope.label(),
                         commit.commit_seq
                     ),
-                ),
+                )?,
                 kind: if created {
                     ChangeKind::Created
                 } else {
@@ -177,6 +217,6 @@ pub fn watch_changes(
     }
     Ok(Batch {
         events,
-        next_cursor: encode(store, &caller.principal, scope, position),
+        next_cursor: encode(store, &caller.principal, scope, position)?,
     })
 }

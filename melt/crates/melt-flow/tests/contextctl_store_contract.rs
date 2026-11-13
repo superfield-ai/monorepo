@@ -6,7 +6,10 @@
 //! fails the same contract, so a pass here is a real check. The contract includes withdrawal
 //! (`contextctl-maintained-enable-on-store-port`): a purge committed through the store withdraws
 //! the source and every dependent projection before the next read, so a product whose store passes
-//! it can set `immediate_withdrawal` and obtain `maintained::Enabled` truthfully.
+//! it can set `immediate_withdrawal` and obtain `maintained::Enabled` truthfully. The contract
+//! includes the change feed (`contextctl-change-feed-on-store-port`): the store keeps one table
+//! of commit summaries and keys cursors with its purge salt, so a product follows its knowledge
+//! base from contextctl's own feed instead of a private watermark.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -14,8 +17,8 @@ use std::sync::Mutex;
 use contextctl::maintained::Prerequisites;
 use contextctl::store::contract::conformance;
 use contextctl::store::{
-    purge_marker, CommitAck, CommitRequest, ContextStore, IdempotencyKey, ObjectPath, StoreError,
-    StoreResult, StoreSnapshot,
+    purge_marker, CommitAck, CommitRequest, CommitSummary, ContextStore, IdempotencyKey,
+    ObjectPath, StoreError, StoreResult, StoreSnapshot,
 };
 
 #[derive(Default)]
@@ -28,6 +31,8 @@ struct Tables {
     results: BTreeMap<IdempotencyKey, (String, CommitAck)>,
     /// purge markers a withdrawal committed, salted with [`SALT`]
     markers: BTreeSet<String>,
+    /// one row per commit, oldest first: the change feed's history
+    history: Vec<CommitSummary>,
 }
 
 /// The product's secret purge-marker salt.
@@ -115,6 +120,14 @@ impl ContextStore for ProductStore {
         }
         t.seq += 1;
         t.markers.extend(request.purge_markers.iter().cloned());
+        let row = CommitSummary {
+            commit_seq: t.seq,
+            principal: request.principal.clone(),
+            objects: vec![],
+            heads: vec![],
+            purge_markers: request.purge_markers.len(),
+        };
+        t.history.push(row);
         let ack = CommitAck {
             commit_seq: t.seq,
             result: request.result.clone(),
@@ -153,6 +166,14 @@ impl ContextStore for ProductStore {
             }
         }
         t.seq += 1;
+        let row = CommitSummary {
+            commit_seq: t.seq,
+            principal: request.principal.clone(),
+            objects: vec![path.relative()],
+            heads: vec![(path.head_key(), path.revision_id().to_string())],
+            purge_markers: 0,
+        };
+        t.history.push(row);
         t.heads
             .insert(path.head_key(), path.revision_id().to_string());
         t.objects.insert(path.relative(), (digest, bytes.to_vec()));
@@ -163,6 +184,19 @@ impl ContextStore for ProductStore {
         };
         t.remember(self.remember, request, &ack);
         Ok(ack)
+    }
+
+    fn salted_ref(&self, domain: &str, value: &str) -> StoreResult<String> {
+        Ok(purge_marker(SALT, domain, value))
+    }
+
+    fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>> {
+        let t = self.tables.lock().unwrap();
+        Ok(t.history
+            .iter()
+            .filter(|c| c.commit_seq > after)
+            .cloned()
+            .collect())
     }
 }
 

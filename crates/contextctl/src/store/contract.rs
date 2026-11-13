@@ -12,10 +12,17 @@
 //! every projection that depends on it, directly or through another
 //! projection, before the next read returns them. A store that passes it can
 //! set `maintained::Prerequisites::immediate_withdrawal` truthfully.
+//!
+//! The contract includes the change feed (`contextctl-change-feed-on-store-port`):
+//! the store's salted references are keyed by its snapshot salt and never
+//! unsalted, its position is its snapshot's, and its history lists every
+//! commit in order with no gap, with the objects and heads each one moved. A
+//! store that passes it serves `changes::snapshot_cursor` and
+//! `changes::watch_changes`.
 
 use super::{
-    CommitAck, CommitRequest, ContextStore, IdempotencyKey, ObjectPath, StoreError, StoreResult,
-    StoreSnapshot,
+    purge_marker, CommitAck, CommitRequest, ContextStore, IdempotencyKey, ObjectPath, StoreError,
+    StoreResult, StoreSnapshot,
 };
 use crate::freshness::{DependencyCertificate, ExactRevision, HeadDependency};
 use crate::purge::{self, PurgeSubject};
@@ -73,7 +80,8 @@ fn revision(kind: &str, id: &str, rev: &str) -> Result<ObjectPath, String> {
 
 /// The contract every backend passes. Run it on an empty store: it writes
 /// `sources/a`, `sources/b` and `sources/c`, and the projections `direct`,
-/// `derived` and `unrelated`, then purges `sources/c`. `epoch` is an
+/// `derived` and `unrelated`, then purges `sources/c`, then writes `sources/d`
+/// to follow the change feed. `epoch` is an
 /// idempotency epoch the backend accepts. The first failed expectation is the
 /// error.
 pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
@@ -161,7 +169,80 @@ pub fn conformance(store: &dyn ContextStore, epoch: u64) -> Result<(), String> {
         put(store, "sources", "b", "r2", Some(Some("r1")), key()).is_err(),
         "a reused key with a different request is a conflict",
     )?;
-    withdrawal(store, epoch)
+    withdrawal(store, epoch)?;
+    change_feed(store)
+}
+
+/// The change feed's needs: a secret, stable salt, the position, and the
+/// ordered history after a position.
+fn change_feed(store: &dyn ContextStore) -> Result<(), String> {
+    let salted =
+        |domain: &str, value: &str| store.salted_ref(domain, value).map_err(|e| e.to_string());
+    let one = salted("c", "principal|scope|1")?;
+    check(
+        salted("c", "principal|scope|1")? == one,
+        "a salted reference is stable",
+    )?;
+    check(
+        one == snapshot(store)?.salted_ref("c", "principal|scope|1"),
+        "a salted reference uses the salt of the store's snapshots",
+    )?;
+    check(
+        one != purge_marker(&[], "c", "principal|scope|1"),
+        "a salted reference is salted, never a bare hash of its value",
+    )?;
+    check(
+        one.starts_with("c:") && one.len() >= 18,
+        "a salted reference is its domain and a digest",
+    )?;
+    check(
+        salted("c", "other|scope|1")? != one && salted("k", "principal|scope|1")? != one,
+        "a salted reference differs for another value or domain",
+    )?;
+
+    let position = store.head_commit_seq().map_err(|e| e.to_string())?;
+    check(
+        position == snapshot(store)?.current_at,
+        "the head position is the snapshot's position",
+    )?;
+    let history = store.changes_since(0).map_err(|e| e.to_string())?;
+    let seqs: Vec<u64> = history.iter().map(|c| c.commit_seq).collect();
+    check(
+        seqs == (1..=position).collect::<Vec<u64>>(),
+        "the history lists every commit after a position, in order, with no gap",
+    )?;
+    check(
+        history
+            .iter()
+            .any(|c| c.purge_markers > 0 && c.objects.is_empty()),
+        "the history names a purge barrier as a commit with markers and no object",
+    )?;
+
+    let ack = put(store, "sources", "d", "r1", Some(None), None).map_err(|e| e.to_string())?;
+    check(
+        store.head_commit_seq().map_err(|e| e.to_string())? == ack.commit_seq
+            && ack.commit_seq > position,
+        "a commit advances the head position to its own",
+    )?;
+    let after = store.changes_since(position).map_err(|e| e.to_string())?;
+    check(
+        after.len() == 1 && after[0].commit_seq == ack.commit_seq,
+        "the history after a position holds exactly the later commit",
+    )?;
+    check(
+        after[0].objects == ["sources/d/revisions/r1.jsonl"]
+            && after[0].heads == [("sources/d".to_string(), "r1".to_string())]
+            && after[0].principal == "conformance",
+        "a commit's summary names its principal, its object and the head it moved",
+    )?;
+    check(
+        store
+            .changes_since(ack.commit_seq)
+            .map_err(|e| e.to_string())?
+            .is_empty(),
+        "the history after the head is empty",
+    )?;
+    Ok(())
 }
 
 /// A pinned projection `id` whose certificate is `cert`.

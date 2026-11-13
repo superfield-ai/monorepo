@@ -4,18 +4,24 @@
 //! `NamespaceStore`. The exported conformance function
 //! (`contextctl::store::contract`, feature `store-contract`) runs against it and
 //! against the file store, and a broken store proves the function can fail.
+//! The change feed (`contextctl-change-feed-on-store-port`) runs over the
+//! in-memory store end to end, and refuses a cursor issued to another
+//! principal or scope.
 
-use contextctl::freshness::{pin, validate, Freshness, FreshnessError};
+use contextctl::changes::{snapshot_cursor, watch_changes, ChangeKind, Scope};
+use contextctl::channel::ChannelError;
+use contextctl::freshness::{historical_read, pin, validate, Freshness, FreshnessError};
 use contextctl::maintained::{
     load_maintained, refresh_at, retain_maintained, Delta, MaintainedState, Missing, Outcome,
     Prerequisites, Selector,
 };
 use contextctl::purge::{self, PurgeSubject};
+use contextctl::retrieval::{Caller, RevisionDoc};
 use contextctl::schema::{Identifier, NamespaceId, ProjectionLifecycle, SectionKind};
 use contextctl::store::contract::conformance;
 use contextctl::store::{
-    purge_marker, CommitAck, CommitRequest, ContextStore, IdempotencyKey, NamespaceStore,
-    ObjectPath, StoreError, StoreResult, StoreSnapshot,
+    purge_marker, CommitAck, CommitRequest, CommitSummary, ContextStore, IdempotencyKey,
+    NamespaceStore, ObjectPath, StoreError, StoreResult, StoreSnapshot,
 };
 use contextctl::template::*;
 use serde_json::json;
@@ -33,6 +39,8 @@ struct Inner {
     saved: BTreeMap<IdempotencyKey, (String, CommitAck)>,
     /// Purge markers a withdrawal committed, salted with [`SALT`].
     markers: BTreeSet<String>,
+    /// What each commit changed, oldest first: the change feed's history.
+    history: Vec<CommitSummary>,
 }
 
 /// The salt this store hashes purge markers with.
@@ -105,6 +113,14 @@ impl ContextStore for MemoryStore {
         }
         s.seq += 1;
         s.markers.extend(request.purge_markers.iter().cloned());
+        let summary = CommitSummary {
+            commit_seq: s.seq,
+            principal: request.principal.clone(),
+            objects: vec![],
+            heads: vec![],
+            purge_markers: request.purge_markers.len(),
+        };
+        s.history.push(summary);
         let ack = CommitAck {
             commit_seq: s.seq,
             result: request.result.clone(),
@@ -148,6 +164,14 @@ impl ContextStore for MemoryStore {
         }
         let _ = actual;
         s.seq += 1;
+        let summary = CommitSummary {
+            commit_seq: s.seq,
+            principal: request.principal.clone(),
+            objects: vec![path.relative()],
+            heads: vec![(key.clone(), path.revision_id().to_string())],
+            purge_markers: 0,
+        };
+        s.history.push(summary);
         s.heads.insert(key, path.revision_id().to_string());
         s.objects.insert(path.relative(), (digest, bytes.to_vec()));
         let ack = CommitAck {
@@ -159,6 +183,19 @@ impl ContextStore for MemoryStore {
             s.saved.insert(k, (request.request_digest, ack.clone()));
         }
         Ok(ack)
+    }
+
+    fn salted_ref(&self, domain: &str, value: &str) -> StoreResult<String> {
+        Ok(purge_marker(SALT, domain, value))
+    }
+
+    fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>> {
+        let s = self.inner.lock().unwrap();
+        Ok(s.history
+            .iter()
+            .filter(|c| c.commit_seq > after)
+            .cloned()
+            .collect())
     }
 }
 
@@ -187,6 +224,12 @@ impl ContextStore for IgnoresExpectedHeads {
     fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck> {
         self.0.commit_withdrawal(request)
     }
+    fn salted_ref(&self, domain: &str, value: &str) -> StoreResult<String> {
+        self.0.salted_ref(domain, value)
+    }
+    fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>> {
+        self.0.changes_since(after)
+    }
 }
 
 /// A store that acknowledges a withdrawal and advances its position but
@@ -214,6 +257,12 @@ impl ContextStore for IgnoresWithdrawal {
     fn commit_withdrawal(&self, mut request: CommitRequest) -> StoreResult<CommitAck> {
         request.purge_markers.clear();
         self.0.commit_withdrawal(request)
+    }
+    fn salted_ref(&self, domain: &str, value: &str) -> StoreResult<String> {
+        self.0.salted_ref(domain, value)
+    }
+    fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>> {
+        self.0.changes_since(after)
     }
 }
 
@@ -244,6 +293,12 @@ impl ContextStore for Unreadable {
         Err(backend_down())
     }
     fn commit_withdrawal(&self, _request: CommitRequest) -> StoreResult<CommitAck> {
+        Err(backend_down())
+    }
+    fn salted_ref(&self, _domain: &str, _value: &str) -> StoreResult<String> {
+        Err(backend_down())
+    }
+    fn changes_since(&self, _after: u64) -> StoreResult<Vec<CommitSummary>> {
         Err(backend_down())
     }
 }
@@ -677,4 +732,158 @@ fn a_store_that_passes_the_contract_obtains_enabled() {
         .unwrap_err(),
         vec![Missing::ImmediateWithdrawal]
     );
+}
+
+// --- the change feed over the port ---------------------------------------------
+
+/// A plain note record visible to everyone, as `records/<id>/revisions/<rev>`.
+fn note(id: &str, rev: &str, text: &str) -> RevisionDoc {
+    use contextctl::schema::*;
+    RevisionDoc {
+        envelope: RevisionEnvelope {
+            schema_version: SchemaVersion::default(),
+            record_id: RecordId::new(id).unwrap(),
+            revision_id: RevisionId::new(rev).unwrap(),
+            content_digest: Digest::of(text.as_bytes()),
+            payload: PayloadRef::Retained {
+                bytes: text.len() as u64,
+            },
+            authority_class: AuthorityClass {
+                class: "reference".into(),
+                permitted_operations: BTreeSet::new(),
+            },
+            policy_refs: vec![],
+            applicability: Applicability::default(),
+            disclosure: Disclosure::default(),
+            containment: Containment::default(),
+            derivation: Derivation::default(),
+            provenance: Provenance::default(),
+            commit_position: 0,
+        },
+        kind: "note".into(),
+        text: text.into(),
+        relationships: vec![],
+        metadata: BTreeMap::new(),
+    }
+}
+
+/// Commit `doc` through the port, as a product's own publish path would.
+fn publish_record(store: &dyn ContextStore, doc: &RevisionDoc) -> ObjectPath {
+    let path = ObjectPath::revision(
+        "records",
+        doc.envelope.record_id.as_str(),
+        doc.envelope.revision_id.as_str(),
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(doc).unwrap();
+    store
+        .commit_object(
+            path.clone(),
+            &bytes,
+            CommitRequest {
+                principal: "author".into(),
+                request_digest: contextctl::sha256_hex(&bytes),
+                ..CommitRequest::default()
+            },
+        )
+        .unwrap();
+    path
+}
+
+fn reader(principal: &str) -> Caller {
+    Caller {
+        principal: principal.into(),
+        audiences: BTreeSet::new(),
+    }
+}
+
+fn ops() -> Scope {
+    Scope {
+        name: "ops".into(),
+        kind: None,
+    }
+}
+
+#[test]
+fn the_change_feed_runs_end_to_end_over_the_in_memory_store() {
+    let store = MemoryStore::default();
+    let first = publish_record(&store, &note("first", "r1", "one"));
+    let alice = reader("alice");
+
+    // A snapshot cursor stands at the store's position, and nothing follows it yet.
+    let (position, cursor) = snapshot_cursor(&store, &alice, &ops()).unwrap();
+    assert_eq!(position, 1);
+    assert!(watch_changes(&store, &alice, &ops(), &cursor, 10)
+        .unwrap()
+        .events
+        .is_empty());
+
+    // A commit after the cursor appears in the next watch, once.
+    publish_record(&store, &note("second", "r1", "two"));
+    let batch = watch_changes(&store, &alice, &ops(), &cursor, 10).unwrap();
+    let seen: Vec<(&str, &str, ChangeKind, bool)> = batch
+        .events
+        .iter()
+        .map(|e| (e.record.as_str(), e.revision.as_str(), e.kind, e.adopted))
+        .collect();
+    assert_eq!(seen, [("second", "r1", ChangeKind::Created, false)]);
+    assert!(
+        watch_changes(&store, &alice, &ops(), &batch.next_cursor, 10)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    // Reconnecting with the old cursor sees the same event under the same identity.
+    let again = watch_changes(&store, &alice, &ops(), &cursor, 10).unwrap();
+    assert_eq!(again.events, batch.events);
+
+    // A cursor issued to alice is refused for another principal and another scope.
+    assert_eq!(
+        watch_changes(&store, &reader("mallory"), &ops(), &cursor, 10),
+        Err(ChannelError::CursorInvalid),
+        "another principal's cursor is forged for this one"
+    );
+    let other_scope = Scope {
+        name: "finance".into(),
+        kind: None,
+    };
+    assert_eq!(
+        watch_changes(&store, &alice, &other_scope, &cursor, 10),
+        Err(ChannelError::CursorInvalid),
+        "another scope's cursor is forged for this one"
+    );
+    // A tampered position is refused too.
+    let mut tampered = cursor.clone().into_bytes();
+    tampered[4] = if tampered[4] == b'0' { b'1' } else { b'0' };
+    assert_eq!(
+        watch_changes(
+            &store,
+            &alice,
+            &ops(),
+            &String::from_utf8(tampered).unwrap(),
+            10
+        ),
+        Err(ChannelError::CursorInvalid)
+    );
+
+    // A historical read runs on the port as well.
+    assert_eq!(
+        historical_read(&store, &first, &|_: &ObjectPath| true).unwrap(),
+        serde_json::to_vec(&note("first", "r1", "one")).unwrap()
+    );
+}
+
+#[test]
+fn a_store_that_cannot_read_fails_the_change_feed_instead_of_reporting_nothing() {
+    let caller = reader("alice");
+    assert!(matches!(
+        snapshot_cursor(&Unreadable, &caller, &ops()),
+        Err(ChannelError::Store(_))
+    ));
+    let store = MemoryStore::default();
+    let (_, cursor) = snapshot_cursor(&store, &caller, &ops()).unwrap();
+    assert!(matches!(
+        watch_changes(&Unreadable, &caller, &ops(), &cursor, 10),
+        Err(ChannelError::Store(_))
+    ));
 }

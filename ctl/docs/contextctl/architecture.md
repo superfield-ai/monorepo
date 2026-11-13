@@ -811,9 +811,24 @@ and a projection derived from it are gone at the next read while an unrelated
 one stays. Dependency checking already runs on the port (`freshness::pin` and
 `freshness::validate`). A store that passes the contract therefore sets
 `maintained::Prerequisites::dependency_checking` and `immediate_withdrawal`
-truthfully. The cleanup ledger, physical erasure, retrieval, compaction,
-continuation, change feeds and channels still take `NamespaceStore` until a
-product needs them ported. `purge::commit_barrier` is `purge::withdraw` with the
+truthfully. The change feed is part of the port too. `ContextStore::salted_ref`
+hashes a value with the store's secret salt, the salt of its snapshots.
+`ContextStore::head_commit_seq` is the position of the last commit; its default
+reads a snapshot. `ContextStore::changes_since` lists what each commit after a
+position changed, in order, with no gap, or `StoreError::HistoryExpired`.
+`changes::snapshot_cursor`, `changes::watch_changes` and
+`freshness::historical_read` take the port, so a product follows its knowledge
+base from contextctl's feed instead of a private watermark. A cursor stays keyed
+by `salted_ref`, so the salt must stay secret and stable, and a cursor the file
+store issued before the move still resumes. `salted_ref` and `changes_since`
+are required methods. Adding them broke every product store: a store that keeps
+no ordered history refuses them with an error, as a store that never purges
+refuses a withdrawal. `snapshot_cursor` now returns a `Result`, since reading
+the position can fail. The contract checks that the salt is the snapshots' salt
+and never empty, that the position is the snapshot's, and that the history lists
+every commit with the objects and heads it moved. The cleanup ledger, physical
+erasure, retrieval, compaction, continuation and channels still take
+`NamespaceStore` until a product needs them ported. `purge::commit_barrier` is `purge::withdraw` with the
 ledger around it. Adding the seam adopts no alternative authority. A relational
 or graph database can replace it only after passing the same contract; one namespace
 has one configured authority at a time. Migration stops source writes, drains or
