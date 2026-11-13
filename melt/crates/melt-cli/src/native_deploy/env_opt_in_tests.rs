@@ -50,17 +50,17 @@ use serde_json::json;
 use super::*;
 
 /// The check run before activation, given the workload and its prepared incarnation.
-type Check = Box<dyn Fn(&str, &IncarnationId) -> Result<(), String>>;
+pub(super) type Check = Box<dyn Fn(&str, &IncarnationId) -> Result<(), String>>;
 /// What each check found, by workload.
-type Checked = Vec<(String, Result<(), String>)>;
+pub(super) type Checked = Vec<(String, Result<(), String>)>;
 
 thread_local! {
     /// DEFEAT (test build only): the pair `map_as` puts in the spec's environment at create, before prepare.
     pub(super) static RELEASE_BEFORE_PREPARE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     /// The check `before_activate` runs between the bind and the activate, and what it found.
-    static CHECK: RefCell<Option<Check>> =
+    pub(super) static CHECK: RefCell<Option<Check>> =
         const { RefCell::new(None) };
-    static CHECKED: RefCell<Checked> = const { RefCell::new(Vec::new()) };
+    pub(super) static CHECKED: RefCell<Checked> = const { RefCell::new(Vec::new()) };
 }
 
 /// Called by `before_activate` once the bind was sent and before the activate.
@@ -71,38 +71,39 @@ pub(super) fn observe_before_activation(name: &str, inc: &IncarnationId) {
     }
 }
 
-const DIGEST: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+pub(super) const DIGEST: &str =
+    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const SECRET: &[u8] = b"SYNTHETIC-DB-PASSWORD-melt-env-opt-in-7c41-do-not-leak";
 const ROLE: &str = "app_rw";
 const ENV_PATH: &str = "/melt/db-env/app_rw";
-const DEPLOYMENT: &str = "dep";
+pub(super) const DEPLOYMENT: &str = "dep";
 const SERVICE: &str = "web";
 /// The one principal this process is enrolled as.
-const PRINCIPAL: &str = "melt-env-test";
+pub(super) const PRINCIPAL: &str = "melt-env-test";
 const AUDIENCE: &str = "fastenv-dom";
 const DOMAIN: &str = "dom";
 const ISSUER: [u8; 16] = [7; 16];
 const STORE: [u8; 16] = [0x5e; 16];
-const PORT: u16 = 8080;
+pub(super) const PORT: u16 = 8080;
 
-fn me() -> u32 {
+pub(super) fn me() -> u32 {
     // SAFETY: getuid cannot fail.
     unsafe { libc::getuid() }
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// A private 0700 directory under `~/tmp`, never `/tmp`, with a short name: the sockets inside fit in 107 bytes.
-struct Dir(PathBuf);
+pub(super) struct Dir(pub(super) PathBuf);
 
 impl Dir {
-    fn new(tag: &str) -> Dir {
+    pub(super) fn new(tag: &str) -> Dir {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         let mut rnd = [0u8; 4];
         getrandom::fill(&mut rnd).unwrap();
@@ -124,7 +125,7 @@ fn private_write(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -243,7 +244,7 @@ fn an_opt_in_the_native_provider_cannot_bind_is_refused_by_field() {
 // ---- fastenv, in process ---------------------------------------------------------------
 
 /// Whether the deploy tests run: `FASTENV_THROWAWAY_NS` names the launcher. Prints "not run" and why otherwise.
-fn grant_host(test: &str) -> bool {
+pub(super) fn grant_host(test: &str) -> bool {
     if std::env::var_os("FASTENV_THROWAWAY_NS").is_some() {
         return true;
     }
@@ -302,19 +303,24 @@ fn throwaway_ns(job: &Path, scratch: &Path) -> Result<fastenv::launcher::ns_hold
     Ok(ns)
 }
 
-struct Fastenv {
-    server: Arc<wire_server::Server>,
-    sock: PathBuf,
-    deploy_token: PathBuf,
-    enrollment: PathBuf,
+pub(super) struct Fastenv {
+    pub(super) server: Arc<wire_server::Server>,
+    pub(super) sock: PathBuf,
+    pub(super) deploy_token: PathBuf,
+    pub(super) enrollment: PathBuf,
     /// The host directory the job writes to, `/workspace` inside it.
-    job: PathBuf,
-    state: PathBuf,
+    pub(super) job: PathBuf,
+    pub(super) state: PathBuf,
     /// The deploy's `runtime.root`: its deployment record.
-    melt_root: PathBuf,
+    pub(super) melt_root: PathBuf,
 }
 
 fn fastenv(dir: &Path) -> Fastenv {
+    fastenv_for(dir, &[SERVICE])
+}
+
+/// A fastenv server whose deploy token may run each of `services` (jobs included) in [`DEPLOYMENT`].
+pub(super) fn fastenv_for(dir: &Path, services: &[&str]) -> Fastenv {
     let signer = ReceiptSigner::generate().unwrap();
     let key_file = dir.join("receipt.key");
     private_write(&key_file, &signer.to_key_text());
@@ -364,6 +370,19 @@ fn fastenv(dir: &Path) -> Fastenv {
         Err(why) => panic!("FASTENV_THROWAWAY_NS is set, yet the launcher cannot serve: {why}"),
     };
     let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap();
+    // The domain watchdog, which a job's deadline (`limits.wall_clock_secs`, every native job's `timeout_secs`) needs
+    // before fastenv admits it. It runs in this process on its own thread, as the one holder of the domain, and stops
+    // once the test's directory is gone.
+    let dog = fastenv::watchdog::Supervisor::open(
+        &state.join(fastenv::watchdog::DIR),
+        &boot,
+        Box::new(host.probe()),
+        Arc::new(fastenv::journal::SystemClock),
+        fastenv::watchdog::Settings::default(),
+    )
+    .expect("hold the domain watchdog");
+    let held = state.clone();
+    std::thread::spawn(move || dog.run_while(|| held.exists()));
     // `host` must outlive the server: its directory is the cgroup root.
     std::mem::forget(host);
 
@@ -414,7 +433,7 @@ fn fastenv(dir: &Path) -> Fastenv {
             "attest",
         ]),
         deployments: set(&[DEPLOYMENT]),
-        services: set(&[SERVICE]),
+        services: set(services),
         images: set(&[DIGEST]),
         endpoints: set(&["web-health"]),
         mounts: BTreeSet::new(),
@@ -483,7 +502,7 @@ impl Fastenv {
     }
 
     /// The held job's pid and its ancestors up to, not including, this process.
-    fn held_chain(&self, inc: &IncarnationId) -> Vec<u32> {
+    pub(super) fn held_chain(&self, inc: &IncarnationId) -> Vec<u32> {
         let mut pid = self
             .server
             .journal()

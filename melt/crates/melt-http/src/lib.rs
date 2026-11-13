@@ -12,6 +12,11 @@
 //! `session_logout`, the session cookie helpers, and `Ctx::claims`. melt-auth keeps its stores in Postgres, so
 //! with `default-features = false` the client, server, router, and request-id and span middleware build with no
 //! melt-pg in the tree. A database-free worker that only calls out takes it that way (melt/docs/design/http.md).
+//!
+//! An outbound caller gets its bearer token from a [`TokenProvider`]: [`StaticToken`] for one fixed token, or
+//! [`RefreshingToken`] for one that expires. The `oauth` feature, off by default, adds `oauth::ClientCredentials`, an
+//! OAuth 2.0 client-credentials grant whose secret or certificate key is read through a melt-lease scope at each
+//! fetch and wiped once the request is built (melt/docs/design/http.md, "Token providers").
 
 mod blocking;
 mod body;
@@ -22,6 +27,10 @@ mod multipart;
 mod router;
 mod server;
 mod tls;
+mod token;
+
+#[cfg(feature = "oauth")]
+pub mod oauth;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -34,7 +43,10 @@ pub use hyper::body::Incoming;
 
 pub use blocking::{Dispatch, DispatchError};
 pub use body::{read_limited, BodyLimitError};
-pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
+pub use client::{
+    backoff, check_url, is_loopback_host, parse_retry_after, request, retry_delay, Client,
+    ClientBuilder, ClientError, ClientResponse,
+};
 #[cfg(feature = "auth")]
 pub use cookie::{clear_session_cookie, set_session_cookie};
 pub use cookie::{parse_cookies, SetCookie};
@@ -53,6 +65,10 @@ pub use server::{
     DEFAULT_LINGER_BYTES, DEFAULT_LINGER_TIMEOUT, DEFAULT_MAX_PENDING_HANDSHAKES,
 };
 pub use tls::{TlsConfig, TlsError};
+pub use token::{
+    AccessToken, Fetch, FetchFuture, Fetched, RefreshingToken, StaticToken, TokenError,
+    TokenFuture, TokenProvider, DEFAULT_SKEW, MIN_SKEW,
+};
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};

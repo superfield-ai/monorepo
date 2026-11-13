@@ -8,9 +8,15 @@ repository.workspace = true
 
 # `auth` is the bearer, session, and rate-limit middleware, which need melt-auth and through it Postgres. A
 # database-free caller turns it off (`default-features = false`) and keeps the client (melt/docs/design/http.md).
+#
+# `oauth`, off by default, is the OAuth 2.0 client-credentials token provider (`melt_http::oauth`). It reads its client
+# secret or certificate key through a melt-lease scope, so it brings melt-lease (the lease client, never melt-cred),
+# and signs the RFC 7523 client assertion with ring's RSA under rustls, sha2 for the certificate thumbprint, and
+# base64url (melt/docs/decisions.md, 2026-11-13, the client-credentials token provider).
 [features]
 default = ["auth"]
 auth = ["dep:melt-auth"]
+oauth = ["dep:melt-lease", "dep:ring", "dep:sha2", "dep:base64", "dep:zeroize"]
 
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
@@ -21,7 +27,12 @@ hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 melt-auth = { version = "0.1.0", path = "../melt-auth", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+melt-lease = { version = "0.1.0", path = "../melt-lease", optional = true }
+ring = { version = "0.17", optional = true }
+sha2 = { version = "0.11.0", optional = true }
+base64 = { version = "0.23.1", optional = true }
+zeroize = { version = "1.9.0", optional = true }
+rustls ={ version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -63,3 +74,8 @@ required-features = ["auth"]
 [[test]]
 name = "origin_check"
 required-features = ["auth"]
+
+# The client-credentials provider against a local fake token endpoint and a real melt-cred lease socket.
+[[test]]
+name = "oauth"
+required-features = ["oauth"]

@@ -1702,12 +1702,6 @@ impl Spec {
                     ));
                 }
             }
-            if provider.is_some() && w.scram_verifier.is_some() {
-                return Err(format!(
-                    "{}: scram_verifier is not mapped on the native provider yet. It runs on the legacy launcher",
-                    w.name
-                ));
-            }
             // A scaled replica reaches data through the queue API and holds no database credential
             // (`docs/design/deploy.md`, "Worker scaling"), so a scaled service names no database entry.
             if provider.is_some() && w.native.scale.is_some() && !w.databases.is_empty() {
@@ -2779,7 +2773,9 @@ fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<JobOutcome, Stri
 /// A SCRAM-SHA-256 verifier of the CCSD entry `v.path`, from CCSD over its socket as this process's UID (ccsd ADR
 /// 0013, step 10, wire types 68 and 69). CCSD sends the verifier only, and only to the entry's owner under a policy
 /// that names the `scram-verifier` delivery mode. An error names the path, never a value.
-fn release_scram_verifier(v: &ScramVerifierSpec) -> Result<zeroize::Zeroizing<String>, String> {
+pub(crate) fn release_scram_verifier(
+    v: &ScramVerifierSpec,
+) -> Result<zeroize::Zeroizing<String>, String> {
     let mut client = melt_cred::ccsd::CcsdClient::connect(&v.ccsd_socket, Duration::from_secs(10))
         .map_err(|e| format!("cannot reach CCSD at {}: {e}", v.ccsd_socket.display()))?;
     client
@@ -2862,6 +2858,22 @@ pub(crate) fn refuse_bridge_off_root(spec: &Spec, tier: Tier) -> Result<(), Stri
     ))
 }
 
+/// The refusal of a `scram_verifier` job whose CCSD socket is not there, by name, before any change. Both providers
+/// ask CCSD for the verifier through that socket: the legacy launcher with `ScramVerifierRelease` when the job runs,
+/// the native provider with `WatcherSessionBindScramVerifier` at the job's activation. `what` names the job.
+pub(crate) fn scram_verifier_socket_refusal(what: &str, v: &ScramVerifierSpec) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let is_socket = fs::symlink_metadata(&v.ccsd_socket)
+        .map(|m| m.file_type().is_socket())
+        .unwrap_or(false);
+    (!is_socket).then(|| {
+        format!(
+            "{what}: scram_verifier: no CCSD socket at {}. CCSD holds the admin password, and initdb gets only its verifier from there",
+            v.ccsd_socket.display()
+        )
+    })
+}
+
 /// Every workload's `database` checked before any change ("Database passwords" in `docs/design/deploy.md`). The
 /// broker mode needs the CCSD Postgres broker to listen on the workload's endpoint already: melt deploy does not
 /// start one (ccsd ADR 0013, "Not implemented"). The lower-security opt-in is named and refused, because this
@@ -2878,16 +2890,12 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
         .chain(spec.services.iter().map(|w| (false, w)))
     {
         let what = format!("{} {}", if job { "job" } else { "service" }, w.name);
-        if let Some(v) = &w.scram_verifier {
-            let is_socket = fs::symlink_metadata(&v.ccsd_socket)
-                .map(|m| m.file_type().is_socket())
-                .unwrap_or(false);
-            if !is_socket {
-                out.push(format!(
-                    "{what}: scram_verifier: no CCSD socket at {}. CCSD holds the admin password, and initdb gets only its verifier from there",
-                    v.ccsd_socket.display()
-                ));
-            }
+        if let Some(r) = w
+            .scram_verifier
+            .as_ref()
+            .and_then(|v| scram_verifier_socket_refusal(&what, v))
+        {
+            out.push(r);
         }
         if let Some(Probe::PostgresBroker {
             endpoint,
@@ -4977,14 +4985,28 @@ mod tests {
         let e = one("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres}\n")
             .unwrap_err();
         assert!(e.contains("scram_verifier is for jobs"), "{e}");
-        let e = Spec::parse(&ok_native_text(&job(
+        // The native provider delivers it at activation (`native_deploy::bind_scram_verifier`). A native spec still
+        // cannot name the variable, and a native service still cannot name `scram_verifier`.
+        let native = Spec::parse(&ok_native_text(&job(
             "    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres}\n",
+        )))
+        .unwrap();
+        assert!(native.jobs[0].scram_verifier.is_some());
+        assert!(!native.jobs[0].env.contains_key(SCRAM_VERIFIER_ENV));
+        let e = Spec::parse(&ok_native_text(&job(
+            "    env: {MELT_PG_ADMIN_VERIFIER: x}\n",
         )))
         .unwrap_err();
         assert!(
-            e.contains("scram_verifier is not mapped on the native provider"),
+            e.contains("MELT_PG_ADMIN_VERIFIER is set by melt deploy from CCSD"),
             "{e}"
         );
+        let svc = ok_native_text(&job("")).replace(
+            "    health: {kind: http, port: 8080, path: /healthz}\n",
+            "    health: {kind: http, port: 8080, path: /healthz}\n    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres}\n",
+        );
+        let e = Spec::parse(&svc).unwrap_err();
+        assert!(e.contains("scram_verifier is for jobs"), "{e}");
     }
 
     /// Before any change, a deploy refuses a broker health check that nothing serves and a verifier job whose CCSD
