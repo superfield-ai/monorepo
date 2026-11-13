@@ -15,7 +15,8 @@ melt-etl has one feature, `store`, on by default.
 | Part | Modules | Needs `store` |
 | --- | --- | --- |
 | The source contract | `source`: `Source`, `Cursor`, `Fetched`, `Item`, `SourceError`, `VecSource` | no |
-| The adapters | `http` (`HttpApiSource`, `ItemFetcher`, `fetch_item`), `csv`, `imap` | no |
+| The token source contract | `source`: `TokenSource`, `TokenPage`, `Continuation`, `TokenError`, `token_digest` | no |
+| The adapters | `http` (`HttpApiSource`, `ItemFetcher`, `fetch_item`), `graph` (`GraphDeltaSource`), `csv`, `imap` | no |
 | The runner's settings | `config`: `Config`, `Budget`, `PoisonPolicy`, and `HttpApiSource::check_runner_config`, the overlap check | no |
 | The runner, the raw sink, and reconciliation | `runner`, `store`, `reconcile` | yes: melt-pg and melt-cred (the KMS) |
 
@@ -62,6 +63,40 @@ The HTTP source takes its bearer token from a `melt_http::TokenProvider` (`docs/
 - The runner commits nothing of a page that failed this way, so the cursor stays where it was.
 
 Proof: `tests/token_provider.rs` (no database) and the `token_` tests in `tests/http_api.rs` (Postgres). Defeat run, 13 November 2026: with the 401 retry removed, the stale-token tests in both files fail.
+
+## The Microsoft Graph delta source
+
+Status: built in feature `melt-etl-graph-delta-source` (`docs/decisions.md`, 2026-11-13). Blueprint rules ETL-X-006, ETL-P-002, ETL-P-004, ETL-P-006, ETL-D-005 and ETL-D-008.
+
+`melt_etl::graph::GraphDeltaSource` reads a drive's `/drives/{id}/root/delta` feed. It is a `TokenSource`, so `Runner::run_tokens` runs it, not `Runner::run`. A `GraphDeltaConfig` names the Graph base URL, the drive id, `trust_pem`, and a `melt_http::TokenProvider` such as `melt_http::oauth::ClientCredentials`.
+
+The token cursor:
+
+- ETL-X-006 refuses page numbers. A provider token names a point in the change stream, not a page, so it is an allowed item-level cursor.
+- A token cannot be compared, so the journal keeps its own commit sequence in `etl_journal.committed_pos`. The sealed token sits beside it in `etl_token_journal`. A commit is refused unless it names the committed sequence as its predecessor (ETL-P-002).
+- With no token, a run starts a full round. Each page's `@odata.nextLink` is committed with the page, so a budget can stop a long first sync and the next run resumes. The `@odata.deltaLink` that ends a round is committed, and the run ends. The next run asks for only what changed.
+- A page is the unit of commit. `Budget::max_items` may be passed by up to one page. Under `PoisonPolicy::Halt`, nothing of a page with a poison item is kept.
+
+The resync epoch:
+
+- The epoch is the drive id plus a resync generation in `etl_token_streams`, written `<drive id>:r<generation>`.
+- A 410 Gone, or an error naming `resyncRequired`, fails the run as `SourceError::Contract`. Nothing of that response is committed. The generation goes up by one.
+- The next run opens the new epoch with no token and does a full round. The old epoch's rows are kept.
+
+The overlap rule:
+
+- A token has no position to step back from. `GraphDeltaSource::check_runner_config` and `Runner::run_tokens` refuse `Config.overlap` above 0.
+- The delta feed returns every change since the token. A replayed token is absorbed by the item id, `<drive id>:<item id>:<cTag or eTag>`, so ETL-D-005's optional overlap window is not used.
+- Replaying a token returns the current state of each changed item, not every intermediate version. That is the consistency limit of a delta feed under ETL-P-006.
+
+Other rules:
+
+- A deleted item lands as an item. Its payload is the element with its `deleted` facet, and its version is `deleted` when Graph sends no tag.
+- Only `GET` is sent, through the one attempt loop, with the 401 fresh-token retry. A link must keep the base URL's scheme, host and port.
+- No error, report or ledger row carries a link, only a short digest.
+- Reconciliation level 3 is refused (`TokenSource::enumerate_round`). Levels 1 and 2 hold.
+
+Proof: `tests/graph_delta.rs` runs against a fake Graph drive on 127.0.0.1 and real Postgres. The defeat runs are in `docs/decisions.md`, 2026-11-13.
 
 ## A worker turns `store` off
 
