@@ -40,7 +40,9 @@ use sha2::{Digest, Sha256};
 
 use crate::deploy::plan::{refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
-use crate::deploy::{DbCredentials, Report, Spec, Step, Workload};
+use crate::deploy::{
+    DbCredentials, Report, ScramVerifierSpec, Spec, Step, Workload, SCRAM_VERIFIER_ENV,
+};
 use crate::scheduler_wiring::{ScaleDeps, WireConfig};
 use melt_cred::ccsd::{CcsdClient, CcsdError, SessionRequest};
 use std::collections::BTreeMap;
@@ -118,8 +120,12 @@ fn unhex<const N: usize>(rec: &serde_json::Value, key: &str) -> Result<[u8; N], 
     Ok(out)
 }
 
-/// The session request for the prepared record fastenv's `attest` returned.
-fn session_request(rec: &serde_json::Value, path: &str) -> Result<SessionRequest, String> {
+/// The session request for the prepared record fastenv's `attest` returned, on the entry `path` at `tier`.
+fn session_request(
+    rec: &serde_json::Value,
+    path: &str,
+    tier: u8,
+) -> Result<SessionRequest, String> {
     let text = |k: &str| {
         rec[k]
             .as_str()
@@ -137,7 +143,7 @@ fn session_request(rec: &serde_json::Value, path: &str) -> Result<SessionRequest
         digest: unhex(rec, "digest")?,
         nonce: unhex(rec, "nonce")?,
         path: path.to_owned(),
-        tier: ENV_SECRET_TIER,
+        tier,
         local_lifetime_secs: ENV_SESSION_SECS,
     })
 }
@@ -164,7 +170,7 @@ fn bind_env(
     let rec = backend.attest(inc).map_err(|e| {
         format!("database credentials {mode}: cannot read the prepared record of incarnation {inc} from fastenv; the deploy token's grant needs the op attest: {e}")
     })?;
-    let req = session_request(&rec, &opt.path)?;
+    let req = session_request(&rec, &opt.path, ENV_SECRET_TIER)?;
     let mut c = CcsdClient::connect(&opt.ccsd_socket, CCSD_CALL_TIMEOUT).map_err(|e| {
         format!(
             "database credentials {mode}: cannot reach the CCSD daemon at {}: {e}",
@@ -178,17 +184,96 @@ fn bind_env(
         .map_err(|e| env_refusal("watcher bind with environment", e))
 }
 
-/// The deploy's step between prepare and activate: bind every opted-in workload, and nothing else.
+/// Every native job that names `scram_verifier`, by name (feature `melt-deploy-native-provider-scram-verifier`,
+/// `docs/design/deploy.md`, "The one password file left"). A service cannot name it: the spec refuses it when it
+/// parses.
+pub fn scram_verifier_jobs(spec: &Spec) -> BTreeMap<String, ScramVerifierSpec> {
+    spec.jobs
+        .iter()
+        .filter_map(|w| w.scram_verifier.clone().map(|v| (w.name.clone(), v)))
+        .collect()
+}
+
+/// Every `scram_verifier` job whose CCSD socket is not there, by name, before any change. Reads only.
+pub(crate) fn scram_verifier_socket_refusals(spec: &Spec) -> Vec<String> {
+    spec.jobs
+        .iter()
+        .filter_map(|w| {
+            w.scram_verifier.as_ref().and_then(|v| {
+                crate::deploy::scram_verifier_socket_refusal(&format!("job {}", w.name), v)
+            })
+        })
+        .collect()
+}
+
+/// Bind the `scram_verifier` job's prepared incarnation `inc` through CCSD with a SCRAM-SHA-256 verifier of the
+/// admin entry `v.path` in [`SCRAM_VERIFIER_ENV`] (ccsd ADR 0013 step 10, "At activation"). `melt deploy` reads the
+/// prepared record with fastenv's `attest`, prepares a CCSD session for that exact incarnation as its own UID on the
+/// entry at the broker tier, and sends `WatcherSessionBindScramVerifier` (ccsd wire type 75). CCSD's watcher releases
+/// the verifier into that incarnation's barrier release (type 71), so the job sees it only after activation. CCSD
+/// answers `ControlOk` and never the verifier: it is in no wire spec, release record, file or report line here. It is
+/// asked for only when the job is prepared, so a job the deployment record shows ran (`run_once`) never reaches CCSD.
+fn bind_scram_verifier(
+    backend: &WireBackend<UnixTransport>,
+    job: &str,
+    v: &ScramVerifierSpec,
+    inc: &IncarnationId,
+) -> Result<(), String> {
+    let rec = backend.attest(inc).map_err(|e| {
+        format!("scram_verifier: cannot read the prepared record of incarnation {inc} from fastenv; the deploy token's grant needs the op attest: {e}")
+    })?;
+    let req = session_request(&rec, &v.path, crate::init_host::BROKER_TIER)?;
+    let mut c = CcsdClient::connect(&v.ccsd_socket, CCSD_CALL_TIMEOUT).map_err(|e| {
+        format!(
+            "scram_verifier: cannot reach the CCSD daemon at {}: {e}",
+            v.ccsd_socket.display()
+        )
+    })?;
+    let session = c.session_prepare(&req).map_err(|e| {
+        format!(
+            "scram_verifier: CCSD refused the session prepare on {} (its policy needs an Authorize rule with ccsd-proxy for this UID): {e}",
+            v.path
+        )
+    })?;
+    c.watcher_session_bind_scram_verifier(session, &req, SCRAM_VERIFIER_ENV, &v.path)
+        .map_err(|e| {
+            format!(
+                "scram_verifier: CCSD did not release the SCRAM verifier of {} to job {job} at its activation (its policy needs a Release rule naming scram-verifier for this UID): {e}",
+                v.path
+            )
+        })
+}
+
+/// What `melt deploy` binds through CCSD between a workload's prepare and its activate, by workload name.
+struct ActivationBinds {
+    env: BTreeMap<String, EnvOptIn>,
+    scram_verifier: BTreeMap<String, ScramVerifierSpec>,
+}
+
+impl ActivationBinds {
+    fn of(spec: &Spec) -> ActivationBinds {
+        ActivationBinds {
+            env: env_opt_ins(spec),
+            scram_verifier: scram_verifier_jobs(spec),
+        }
+    }
+}
+
+/// The deploy's step between prepare and activate: bind every opted-in workload and every `scram_verifier` job, and
+/// nothing else. `map_as` refuses a workload that names both, so one incarnation gets one bind.
 fn before_activate(
     backend: &WireBackend<UnixTransport>,
-    opts: &BTreeMap<String, EnvOptIn>,
+    binds: &ActivationBinds,
     name: &str,
     inc: &IncarnationId,
 ) -> Result<(), String> {
-    let Some(opt) = opts.get(name) else {
+    let bound = if let Some(opt) = binds.env.get(name) {
+        bind_env(backend, opt, inc)
+    } else if let Some(v) = binds.scram_verifier.get(name) {
+        bind_scram_verifier(backend, name, v, inc)
+    } else {
         return Ok(());
     };
-    let bound = bind_env(backend, opt, inc);
     // TEST HOOK (test build only): the check that nothing in the held job has the value yet, run at the one moment
     // between the bind and the activate.
     #[cfg(test)]
@@ -420,6 +505,28 @@ fn map_as(
             );
         }
     }
+    // A `scram_verifier` job (jobs only, checked when the spec parses): CCSD sets the verifier at activation through
+    // its watcher (`bind_scram_verifier`), so fastenv must hold the job at its barrier until CCSD's receipt, which only
+    // `ccsd-proxy` does.
+    let scram = w.scram_verifier.is_some();
+    if scram {
+        if env_opt_in {
+            refuse(
+                "scram_verifier",
+                "one session bind delivers one incarnation's variables, so a native job names scram_verifier or ccsd-env-lower-security, not both",
+            );
+        }
+        if w.native
+            .credentials
+            .as_deref()
+            .is_some_and(|m| m != MODE_CCSD_PROXY)
+        {
+            refuse(
+                "credentials.mode",
+                "scram_verifier needs ccsd-proxy, the mode whose job fastenv holds at its barrier until CCSD's receipt and verifier; drop credentials or name ccsd-proxy",
+            );
+        }
+    }
     let broker_mounts = broker_mounts(w, &mut refuse);
     // A fastenv server admits no workload without a disk and a cpu bound (`unbounded-limit` at prepare). Refuse
     // here, at plan time, by the spec field to set (`docs/design/deploy.md`, "Native resource bounds").
@@ -468,6 +575,17 @@ fn map_as(
             env.insert(k, v);
         }
     }
+    // DEFEAT HOOK (test build only): the verifier is asked for over CCSD's socket when the spec is mapped, as the
+    // legacy launcher does, and put in the wire spec. The no-copy scan must then find it in the release record.
+    #[cfg(test)]
+    if let (Some(v), true) = (
+        &w.scram_verifier,
+        scram_verifier_tests::VERIFIER_IN_SPEC.with(|d| d.get()),
+    ) {
+        if let Ok(verifier) = crate::deploy::release_scram_verifier(v) {
+            env.insert(SCRAM_VERIFIER_ENV.to_owned(), verifier.to_string());
+        }
+    }
     let repository = match (image.registry(), image.repository()) {
         // An imported layout is pulled from the node registry, under the image's own repository path.
         (_, Some(p)) if w.layout.is_some() => match node {
@@ -504,7 +622,7 @@ fn map_as(
         tier: tier.to_owned(),
         profile: w.native.profile.clone().unwrap_or_default(),
         credentials: Credentials {
-            mode: match (&w.native.credentials, env_opt_in) {
+            mode: match (&w.native.credentials, env_opt_in || scram) {
                 (Some(m), _) => m.clone(),
                 (None, true) => MODE_CCSD_PROXY.into(),
                 (None, false) => "none".into(),
@@ -1404,6 +1522,7 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     // taken or whose workload has no broker changes nothing.
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
+    brokers.extend(scram_verifier_socket_refusals(spec));
     if !brokers.is_empty() {
         return Ok(refused(brokers));
     }
@@ -1515,6 +1634,7 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     // The deploy refuses a snapshot or a workload whose brokers are not ready, so the plan does too.
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
+    brokers.extend(scram_verifier_socket_refusals(spec));
     if !brokers.is_empty() {
         return Ok(refused(brokers));
     }
@@ -1675,8 +1795,8 @@ fn reconcile(
     want: &Desired,
 ) -> Result<Report, String> {
     let path = State::path_for(&spec.root, &want.deployment);
-    let opts = env_opt_ins(spec);
-    let step = |name: &str, inc: &IncarnationId| before_activate(backend, &opts, name, inc);
+    let binds = ActivationBinds::of(spec);
+    let step = |name: &str, inc: &IncarnationId| before_activate(backend, &binds, name, inc);
     let d = Deployer::new(backend, path, options(spec)).with_before_activate(&step);
     report_of(d.reconcile(want))
 }
@@ -1695,8 +1815,8 @@ fn reconcile_guarded(
     };
     let tools = ProviderTools::new(spec)?;
     let path = State::path_for(&spec.root, &want.deployment);
-    let opts = env_opt_ins(spec);
-    let step = |name: &str, inc: &IncarnationId| before_activate(backend, &opts, name, inc);
+    let binds = ActivationBinds::of(spec);
+    let step = |name: &str, inc: &IncarnationId| before_activate(backend, &binds, name, inc);
     let d = Deployer::new(backend, path, options(spec)).with_before_activate(&step);
     let mut taken: Option<String> = None;
     let result = d.reconcile_with(want, &mut |job, lines| {
@@ -3529,3 +3649,6 @@ mod env_opt_in_tests;
 
 #[cfg(test)]
 mod broker_entry_tests;
+
+#[cfg(test)]
+mod scram_verifier_tests;
