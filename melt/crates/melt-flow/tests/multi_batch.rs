@@ -6,19 +6,24 @@
 //! deliberately broken port (`Broken`) must fail the matching check, which shows the check detects the defect (the
 //! defeat runs). The adopt defeat run uses `without_adopt_for_test()`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anomaly::conventions::Resource;
 use anomaly::model::SpanRow;
-use forge_flow::{PortCall, PortReply, PromptPort};
-use forge_flow_model::reduce::AttemptKey;
+use forge_flow::{
+    parse_flow_yaml, Driver, DriverError, Ended, LogStore, PortCall, PortReply, PromptPort,
+    SendingLog, Start,
+};
+use forge_flow_model::event_log::{decode_line, Entry, LogRecord};
+use forge_flow_model::reduce::{AttemptKey, Event};
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
 use melt_flow::prompt_port::{
-    attempt_tag, BuildError, HeldBatches, InferencePromptPort, IntentStore, MemoryIntents,
-    RequestBuilder, StepRequest,
+    attempt_tag, BuildError, HeldBatches, InferencePromptPort, PendingHandle, RequestBuilder,
+    StepRequest,
 };
 // SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: a melt-inference delete forces this test import, and the test, to change.
 use melt_inference::{
@@ -137,10 +142,39 @@ fn w(id: &str) -> String {
     format!("{}_{id}", attempt_tag(&key_of("i1")))
 }
 
-/// The text the port stores for the intent marker of a step, as the port builds it.
-const INTENT_I1: &str = "exec-1/i1/1";
+/// The attempt key text a looking handle of step `i1` carries, as the port builds it.
+const KEY_I1: &str = "exec-1/i1/1";
 
+/// Ask with no event log behind the call: the port cannot log a sending record.
 fn ask(port: &mut dyn PromptPort, step_id: &str, prompt: &str, handle: Option<&str>) -> PortReply {
+    ask_logged(port, step_id, prompt, handle, None)
+}
+
+/// The handles a port logged through the sending hook, in order: what the driver would append as `StepPending`.
+type Sent = RefCell<Vec<String>>;
+
+/// Ask with a sending hook that keeps every logged handle in `sent`.
+fn ask_sent(
+    port: &mut dyn PromptPort,
+    step_id: &str,
+    prompt: &str,
+    handle: Option<&str>,
+    sent: &Sent,
+) -> PortReply {
+    let hook = |h: &str| {
+        sent.borrow_mut().push(h.to_string());
+        Ok(())
+    };
+    ask_logged(port, step_id, prompt, handle, Some(&hook))
+}
+
+fn ask_logged(
+    port: &mut dyn PromptPort,
+    step_id: &str,
+    prompt: &str,
+    handle: Option<&str>,
+    sending: Option<&SendingLog<'_>>,
+) -> PortReply {
     let k = AttemptKey {
         exec_id: "exec-1".to_string(),
         step_id: step_id.to_string(),
@@ -155,6 +189,7 @@ fn ask(port: &mut dyn PromptPort, step_id: &str, prompt: &str, handle: Option<&s
         step: &s,
         handle,
         prompt,
+        sending,
     })
 }
 
@@ -609,26 +644,42 @@ fn one_item_batch_reply_unchanged() {
     rig.stop();
 }
 
-/// A crash between the submit and the `StepPending` append leaves a reissue with no handle. The port recorded an
-/// intent before it sent, lists the batches created since, finds the one whose custom ids carry the attempt tag, and
-/// adopts it without a second submit.
+/// A sending handle for step `i1`, as the port logs it, with the send time `since`.
+fn sending_i1(since: u64) -> String {
+    PendingHandle::Looking {
+        attempt_key: KEY_I1.to_string(),
+        since: Some(since),
+    }
+    .to_handle()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A crash between the submit and the `StepPending` append leaves the sending record as the step's handle. The
+/// reissue lists the batches created since its time, finds the one whose custom ids carry the attempt tag, and adopts
+/// it without a second submit.
 #[test]
-fn items_crash_before_pending_append_adopts_by_attempt_key() {
+fn items_crash_before_pending_append_adopts_by_the_sending_record() {
     let rig = Rig::new();
-    let intents = MemoryIntents::default();
+    let sent = Sent::default();
     let (client_a, _) = rig.client();
     let (build, held_a) = (builder(), HeldBatches::default());
-    let mut port_a =
-        InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a).with_intents(&intents);
-    let _lost = pending(ask(&mut port_a, "i1", "a,b,c", None)).unwrap();
-    assert!(intents.recorded(INTENT_I1).unwrap().is_some());
-    // The process dies before the handle is logged: the reissue carries no handle, on a fresh client and host.
+    let mut port_a = InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a);
+    let _lost = pending(ask_sent(&mut port_a, "i1", "a,b,c", None, &sent)).unwrap();
+    let logged = sent.borrow().clone();
+    assert_eq!(logged.len(), 1, "one sending record before the submit");
+    // The process dies before the batch handle is logged: the reissue carries the sending record, on a fresh client
+    // and host.
     let (client_b, spans_b) = rig.client();
     let held_b = HeldBatches::default();
-    let mut port_b =
-        InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b).with_intents(&intents);
+    let mut port_b = InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b);
     let (text, usd, _) =
-        finished(ask(&mut port_b, "i1", "a,b,c", None)).expect("adopted and ended");
+        finished(ask(&mut port_b, "i1", "a,b,c", Some(&logged[0]))).expect("adopted and ended");
     let v: Value = serde_json::from_str(&text).unwrap();
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["a", "b", "c"], "the host sees its own ids");
@@ -650,9 +701,8 @@ fn items_crash_before_pending_append_adopts_by_attempt_key() {
     let (client_c, _) = rig.client();
     let held_c = HeldBatches::default();
     let mut port_c = InferencePromptPort::new(&client_c, &*build, &rig.port_rt, &held_c)
-        .with_intents(&intents)
         .without_adopt_for_test();
-    let _ = pending(ask(&mut port_c, "i1", "a,b,c", None)).unwrap();
+    let _ = pending(ask(&mut port_c, "i1", "a,b,c", Some(&logged[0]))).unwrap();
     assert_eq!(
         rig.posts(),
         2,
@@ -661,24 +711,32 @@ fn items_crash_before_pending_append_adopts_by_attempt_key() {
     rig.stop();
 }
 
-/// A running candidate cannot be told apart, so the step waits. Once it ends the wake adopts it.
+/// A running candidate cannot be told apart, so the step waits on the same handle. Once it ends the wake adopts it.
 #[test]
 fn items_lookup_waits_for_a_running_candidate_then_adopts() {
     let rig = Rig::new();
     rig.double.with(|s| s.polls_before_end = 5);
-    let intents = MemoryIntents::default();
+    let sent = Sent::default();
     let (client_a, _) = rig.client();
     let (build, held_a) = (builder(), HeldBatches::default());
-    let mut port_a =
-        InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a).with_intents(&intents);
-    let _lost = pending(ask(&mut port_a, "i1", "a,b", None)).unwrap();
+    let mut port_a = InferencePromptPort::new(&client_a, &*build, &rig.port_rt, &held_a);
+    let _lost = pending(ask_sent(&mut port_a, "i1", "a,b", None, &sent)).unwrap();
+    let logged = sent.borrow()[0].clone();
 
     let (client_b, _) = rig.client();
     let held_b = HeldBatches::default();
-    let mut port_b =
-        InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b).with_intents(&intents);
-    let waiting = pending(ask(&mut port_b, "i1", "a,b", None)).expect("a running candidate waits");
-    assert!(waiting.contains("looking_for"), "{waiting}");
+    let mut port_b = InferencePromptPort::new(&client_b, &*build, &rig.port_rt, &held_b);
+    let waiting = pending(ask_sent(&mut port_b, "i1", "a,b", Some(&logged), &sent))
+        .expect("a running candidate waits");
+    assert_eq!(
+        waiting, logged,
+        "the wait keeps the sending record's handle"
+    );
+    assert_eq!(
+        sent.borrow().len(),
+        1,
+        "a lookup logs no new sending record"
+    );
     let again = pending(ask(&mut port_b, "i1", "a,b", Some(&waiting))).unwrap();
     assert_eq!(waiting, again);
     assert_eq!(rig.posts(), 1, "waiting submits nothing");
@@ -696,22 +754,16 @@ fn items_lookup_waits_for_a_running_candidate_then_adopts() {
 #[test]
 fn items_lookup_submits_when_no_candidate_carries_the_key() {
     let rig = Rig::new();
-    let intents = MemoryIntents::default();
     let (client, _) = rig.client();
     let (build, held) = (builder(), HeldBatches::default());
-    // A marker exists (a submit began), and the only batch since is another step's.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    intents.record(INTENT_I1, now).unwrap();
+    // A sending record exists (a submit began), and the only batch since is another step's.
+    let logged = sending_i1(now_secs());
     let foreign = format!("{}_a", attempt_tag(&key_of("other")));
     rig.port_rt
         .block_on(client.submit_batch(vec![(foreign, InferenceRequest::new("model-a", "a", 64))]))
         .unwrap();
-    let mut port =
-        InferencePromptPort::new(&client, &*build, &rig.port_rt, &held).with_intents(&intents);
-    pending(ask(&mut port, "i1", "a,b", None)).unwrap();
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    pending(ask(&mut port, "i1", "a,b", Some(&logged))).unwrap();
     assert_eq!(
         rig.posts(),
         2,
@@ -720,18 +772,29 @@ fn items_lookup_submits_when_no_candidate_carries_the_key() {
     rig.stop();
 }
 
-/// No marker means no submit ever began: the port submits and records the marker first.
+/// No handle means no sending record, so no submit ever began: the port logs the sending record first, then
+/// submits, and lists nothing.
 #[test]
-fn items_first_issue_records_an_intent_and_submits() {
+fn items_first_issue_logs_a_sending_record_and_submits() {
     let rig = Rig::new();
-    let intents = MemoryIntents::default();
+    let sent = Sent::default();
     let (client, _) = rig.client();
     let (build, held) = (builder(), HeldBatches::default());
-    let mut port =
-        InferencePromptPort::new(&client, &*build, &rig.port_rt, &held).with_intents(&intents);
-    assert!(intents.recorded(INTENT_I1).unwrap().is_none());
-    pending(ask(&mut port, "i1", "a,b", None)).unwrap();
-    assert!(intents.recorded(INTENT_I1).unwrap().is_some());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let before = now_secs();
+    pending(ask_sent(&mut port, "i1", "a,b", None, &sent)).unwrap();
+    let logged = sent.borrow().clone();
+    assert_eq!(logged.len(), 1);
+    match PendingHandle::parse(&logged[0]) {
+        Ok(PendingHandle::Looking {
+            attempt_key,
+            since: Some(since),
+        }) => {
+            assert_eq!(attempt_key, KEY_I1);
+            assert!(since >= before && since <= now_secs(), "{since}");
+        }
+        other => panic!("the sending record is a looking handle with a time, got {other:?}"),
+    }
     assert_eq!(rig.posts(), 1);
     assert!(
         rig.double
@@ -740,6 +803,169 @@ fn items_first_issue_records_an_intent_and_submits() {
             .all(|r| !(r.method == "GET" && r.path == BATCHES)),
         "a first issue lists nothing"
     );
+    rig.stop();
+}
+
+/// A sending record that cannot be made durable stops the step before anything is sent.
+#[test]
+fn a_sending_record_that_fails_to_log_sends_nothing() {
+    let rig = Rig::new();
+    let (client, _) = rig.client();
+    let (build, held) = (builder(), HeldBatches::default());
+    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
+    let refuse = |_: &str| Err("the log store is down".to_string());
+    match ask_logged(&mut port, "i1", "a,b", None, Some(&refuse)) {
+        PortReply::Aborted { reason } => {
+            assert!(reason.contains("the log store is down"), "{reason}")
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+    assert_eq!(rig.double.count(), 0, "no provider request");
+    rig.stop();
+}
+
+// ---- the driver over the real port: the crash between the sending record and StepPending ----------------------
+
+const ONE_STEP: &str = "name: one\nsteps:\n  - id: i1\n    prompt: a,b,c\n";
+
+/// An event log shared by every driver built over it, as the product's Postgres is. `crash_at_batch` refuses the
+/// append of a batch handle's `StepPending`, which is the host dying after the submit and before that append.
+/// `skip_sending` acknowledges a sending record and keeps nothing (the defeat run).
+#[derive(Default)]
+struct CrashLog {
+    records: Vec<LogRecord>,
+    crash_at_batch: bool,
+    skip_sending: bool,
+}
+
+fn pending_handle(record: &LogRecord) -> Option<&str> {
+    match &record.entry {
+        Entry::Event(Event::StepPending { handle, .. }) => Some(handle),
+        _ => None,
+    }
+}
+
+impl LogStore for CrashLog {
+    fn replay(&mut self) -> Result<Vec<LogRecord>, String> {
+        Ok(self.records.clone())
+    }
+    fn append(&mut self, records: &[LogRecord]) -> Result<(), String> {
+        for record in records {
+            if let Some(handle) = pending_handle(record) {
+                let looking = matches!(
+                    PendingHandle::parse(handle),
+                    Ok(PendingHandle::Looking { .. })
+                );
+                if looking && self.skip_sending {
+                    continue;
+                }
+                if !looking && self.crash_at_batch {
+                    return Err("the host died before the batch handle was logged".into());
+                }
+            }
+            let mut record = record.clone();
+            record.seq = self.records.len() as u64;
+            self.records.push(record);
+        }
+        Ok(())
+    }
+}
+
+fn start() -> Start {
+    Start {
+        exec_id: "exec-1".to_string(),
+        ..Start::default()
+    }
+}
+
+/// One claim: a new client, a new port and a new driver over `log`.
+fn claim(rig: &Rig, build: &RequestBuilder, log: &mut CrashLog) -> Result<Ended, DriverError> {
+    let flow = parse_flow_yaml(ONE_STEP).expect("the fixture parses");
+    let (client, _) = rig.client();
+    let held = HeldBatches::default();
+    let mut port = InferencePromptPort::new(&client, build, &rig.port_rt, &held);
+    Driver::new(&flow, &mut port, None, log)
+        .run(&start())
+        .map(|r| r.ended)
+}
+
+/// The host dies after the sending record and before the batch's `StepPending`. The next claim replays the log,
+/// adopts the batch, and the flow finishes. Returns the number of batch submits the model double saw.
+fn crash_then_claim(skip_sending: bool) -> usize {
+    let rig = Rig::new();
+    let build = builder();
+    let mut log = CrashLog {
+        crash_at_batch: true,
+        skip_sending,
+        ..CrashLog::default()
+    };
+    match claim(&rig, &build, &mut log) {
+        Err(DriverError::Log(why)) => assert!(why.contains("host died"), "{why}"),
+        other => panic!("the first claim dies at the append, got {other:?}"),
+    }
+    assert_eq!(rig.posts(), 1, "the first claim submitted once");
+    log.crash_at_batch = false;
+    let ended = claim(&rig, &build, &mut log).expect("the next claim runs");
+    if !skip_sending {
+        assert_eq!(
+            ended,
+            Ended::Done { outcome: None },
+            "the adopted batch ends the flow"
+        );
+    }
+    let posts = rig.posts();
+    rig.stop();
+    posts
+}
+
+#[test]
+fn a_crash_between_the_sending_record_and_step_pending_submits_once() {
+    assert_eq!(
+        crash_then_claim(false),
+        1,
+        "the next claim adopts the batch"
+    );
+}
+
+/// Defeat run: with the sending record skipped, the next claim has no handle and submits a second batch.
+#[test]
+fn defeat_run_without_the_sending_record_the_crash_submits_twice() {
+    assert_eq!(crash_then_claim(true), 2);
+}
+
+/// A log written before the sending record existed replays. Its looking handle has no time, so the port lists the
+/// provider's whole history once, finds the batch by its tag, and adopts it.
+#[test]
+fn a_log_from_before_the_sending_record_replays_and_adopts() {
+    let rig = Rig::new();
+    let build = builder();
+    let tag = attempt_tag(&key_of("i1"));
+    let (client, _) = rig.client();
+    let wire: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|id| {
+            (
+                format!("{tag}_{id}"),
+                InferenceRequest::new("model-a", *id, 64),
+            )
+        })
+        .collect();
+    rig.port_rt.block_on(client.submit_batch(wire)).unwrap();
+    let lines = [
+        r#"{"event":"started","exec_id":"exec-1","budget":null,"strategies":{},"now":1700000000,"seq":0}"#,
+        r#"{"command":"run_step","key":{"exec_id":"exec-1","step_id":"i1","attempt":1},"seq":1}"#,
+        r#"{"event":"step_pending","key":{"exec_id":"exec-1","step_id":"i1","attempt":1},"handle":"{\"looking_for\":\"exec-1/i1/1\"}","seq":2}"#,
+    ];
+    let mut log = CrashLog {
+        records: lines
+            .iter()
+            .map(|l| decode_line(l).expect("an old line decodes"))
+            .collect(),
+        ..CrashLog::default()
+    };
+    let ended = claim(&rig, &build, &mut log).expect("the old log replays");
+    assert_eq!(ended, Ended::Done { outcome: None });
+    assert_eq!(rig.posts(), 1, "the batch is adopted, not submitted again");
     rig.stop();
 }
 

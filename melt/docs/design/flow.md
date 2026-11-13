@@ -56,7 +56,7 @@ The product gives the handler a `RequestBuilder`. For each prompt step it return
 
 ## A batch the log never recorded
 
-The provider names a batch only in its reply, and a batch has no key. The port puts a tag of the attempt key in every item's custom id (`{tag}_{id}`, so a host id is at most 47 characters) and records an intent (the send time) in an `IntentStore` before it submits. A reissue with no handle and an intent lists the batches created since the intent, answers `Pending` while one is running, adopts the ended batch whose custom ids carry the tag, and submits only when none does. The host supplies a store that survives a crash. The wait and the choices are in `decisions.md` (2026-11-11, found by its attempt key). `tests/multi_batch.rs` covers it with its defeat run.
+The provider names a batch only in its reply, and a batch has no key. The port puts a tag of the attempt key in every item's custom id (`{tag}_{id}`, so a host id is at most 47 characters) and, before it submits, logs a sending record on the execution's own event log: a `StepPending` whose looking handle carries the send time (`PortCall::log_sending`, made durable by the driver before anything is sent). A reissue with that handle lists the batches created since the send time, answers `Pending` while one is running, adopts the ended batch whose custom ids carry the tag, and submits only when none does. A reissue with no handle submits, because no submit began. The product keeps no intent record of its own: the `IntentStore` port is removed (`decisions.md`, 2026-11-13, the host logs the send intent). `tests/multi_batch.rs` covers it with its defeat runs, including a driver crash between the sending record and the batch's `StepPending`.
 
 ## What the attempt key does not cover
 
