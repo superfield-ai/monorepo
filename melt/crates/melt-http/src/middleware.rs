@@ -348,14 +348,14 @@ fn cross_origin_write(head: &http::request::Parts, allowed: &str) -> bool {
     foreign_origin || foreign_fetch
 }
 
-/// Token-bucket rate limit keyed by the verified subject, or by the peer address before
+/// Token-bucket rate limit keyed by the verified subject, or by the client address ([`Ctx::client`]) before
 /// authentication. Place it after `bearer_auth` to limit per subject.
 #[cfg(feature = "auth")]
 pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
     Arc::new(move |req: Request, next: Next| -> BoxFuture<Response> {
-        let key = match (&req.ctx.claims, req.ctx.peer) {
+        let key = match (&req.ctx.claims, req.ctx.client) {
             (Some(c), _) => format!("sub:{}", c.sub),
-            (None, Some(p)) => format!("ip:{}", p.ip()),
+            (None, Some(ip)) => format!("ip:{ip}"),
             (None, None) => "anonymous".to_string(),
         };
         match limiter.check(&key, Instant::now()) {
@@ -367,15 +367,15 @@ pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
     })
 }
 
-/// Token-bucket rate limit on the exact paths `paths` only, keyed by the peer address. Every other path passes
+/// Token-bucket rate limit on the exact paths `paths` only, keyed by the client address ([`Ctx::client`]). Every other path passes
 /// untouched and costs no token. It is for open routes that take no credential, such as sign-up or pairing routes
 /// that write a row: the key is the source, never a claimed subject, so it can sit before any authentication layer.
 /// A request past the limit gets the same 429 with `Retry-After` as [`rate_limit`], and never reaches the handler.
 ///
 /// `paths` are matched exactly against `Request::path`, the canonical path the router matches, so another spelling
 /// of a limited route never reaches its handler unlimited (`docs/design/http.md`, "One path reading"). The limits
-/// are the product's: melt supplies the layer. Behind a proxy the peer is the proxy, so the limit is shared by every
-/// client behind it.
+/// are the product's: melt supplies the layer. Behind a proxy the client address is the peer unless the server names
+/// the proxy in [`crate::Server::trusted_proxies`]; until then every client behind it shares one limit.
 #[cfg(feature = "auth")]
 pub fn rate_limit_paths(limiter: Arc<RateLimiter>, paths: &[&str]) -> Middleware {
     let paths: Arc<Vec<String>> = Arc::new(paths.iter().map(|p| p.to_string()).collect());
@@ -383,8 +383,8 @@ pub fn rate_limit_paths(limiter: Arc<RateLimiter>, paths: &[&str]) -> Middleware
         if !paths.iter().any(|p| p == req.path()) {
             return next.run(req);
         }
-        let key = match req.ctx.peer {
-            Some(p) => format!("ip:{}", p.ip()),
+        let key = match req.ctx.client {
+            Some(ip) => format!("ip:{ip}"),
             None => "anonymous".to_string(),
         };
         match limiter.check(&key, Instant::now()) {

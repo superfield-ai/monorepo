@@ -267,6 +267,10 @@ impl FailureTracker {
 }
 
 /// The login guard: limits by client address and by account name, both for rate and for repeated failure.
+///
+/// The `ip` every caller passes is the client's address. Over melt-http that is `melt_http::Ctx::client`, never
+/// `Ctx::peer`: behind a reverse proxy the peer is the proxy, and one attacker in the failure delay would lock every
+/// client out. The server names its proxies with `Server::trusted_proxies` (melt/docs/design/http.md, "Client address").
 pub struct LoginGuard {
     by_ip: RateLimiter,
     by_account: RateLimiter,

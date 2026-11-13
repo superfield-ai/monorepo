@@ -36,6 +36,8 @@
 //! never written to an audit row, and never put in an error: every error's text is fixed or names a rule, a subject,
 //! or an address.
 //!
+//! Every call's `ip` is the client address, `melt_http::Ctx::client` over melt-http (see [`LoginGuard`]).
+//!
 //! Every sign-in path is rate limited by the [`LoginGuard`] (share one `Arc` with [`crate::passkey::Passkeys`]) and
 //! issues through [`Sessions`], so the app's pre-issue hook ([`Sessions::with_pre_issue`]) runs on all of them.
 //! Every outcome writes an audit row. A success that cannot be audited is refused.
