@@ -27,14 +27,14 @@ use melt_cred::ccsd::CcsdClient;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
-use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_pg::{ConnectOptions, Connection, Pool, Transaction};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
-use melt_test::password::{assert_absent, generate, scan};
+use melt_test::password::{assert_absent, generate, scan, store_rotated_admin};
 use melt_test::webauthn::SoftAuthenticator;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
@@ -1400,6 +1400,227 @@ fn defeat_run_demoting_the_last_admin_is_refused() {
         .audit_actions()
         .iter()
         .any(|a| a == "password.revoke_admin:bob:denied"));
+}
+
+// ---- the keyless last-administrator check (`password::refuse_if_last_admin_in`) ----
+
+/// The app's own account table, as an operator command that disables accounts keeps one, granted to the app role.
+fn app_accounts(env: &Env) {
+    let app_role = melt_pg::escape::quote_ident(&env.pg.name("app_rw")).unwrap();
+    env.admin_conn("superfield_app")
+        .batch_execute(&format!(
+            "create table app_accounts (subject text primary key, disabled boolean not null);
+             grant select, insert, update, delete on app_accounts to {app_role}"
+        ))
+        .unwrap();
+}
+
+/// The subjects the app holds disabled, read on the caller's transaction.
+fn disabled_in_app(tx: &mut Transaction<'_>) -> Result<Vec<String>, PasswordError> {
+    Ok(tx
+        .query("select subject from app_accounts where disabled", &[])?
+        .rows
+        .into_iter()
+        .filter_map(|row| row.into_iter().next().flatten())
+        .collect())
+}
+
+/// What an operator command does with only the app role's settings: check `subject` with the keyless check, then
+/// disable it in the app's table, on one transaction. `checked` runs between the check and the disable.
+fn keyless_disable(
+    pool: &Pool,
+    subject: &str,
+    checked: impl FnOnce(),
+) -> Result<(), PasswordError> {
+    let mut db = pool.get(Duration::from_secs(30))?;
+    db.transaction(|tx| {
+        password::refuse_if_last_admin_in(tx, subject, disabled_in_app)?;
+        checked();
+        tx.query(
+            "insert into app_accounts (subject, disabled) values ($1, true) \
+             on conflict (subject) do update set disabled = true",
+            &[Some(subject)],
+        )?;
+        Ok(())
+    })
+}
+
+fn disabled_subjects(env: &Env) -> Vec<String> {
+    env.admin_conn("superfield_app")
+        .query(
+            "select subject from app_accounts where disabled order by subject",
+            &[],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|row| row.into_iter().next().flatten())
+        .collect()
+}
+
+/// Wait until `n` sessions on the app database are waiting for a lock.
+fn wait_for_lock_waiters(env: &Env, n: i64) {
+    let db = env.pg.name("superfield_app");
+    let mut conn = env.admin_conn("superfield_app");
+    for _ in 0..1500 {
+        let r = conn
+            .query(
+                "select count(*)::text from pg_stat_activity where datname = $1 and wait_event_type = 'Lock'",
+                &[Some(&db)],
+            )
+            .unwrap();
+        let waiting: i64 = r.rows[0][0].as_deref().unwrap().parse().unwrap();
+        if waiting >= n {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{n} sessions never waited for the administrator rows");
+}
+
+#[test]
+fn the_keyless_check_needs_no_audit_log_and_refuses_only_the_last_rotated_admin() {
+    let env = Env::new();
+    let pool = env.pool();
+    // No AuditLog, no audit pool, no KMS: only the app role's pool.
+    store_rotated_admin(&pool, "alice").unwrap();
+    store_rotated_admin(&pool, "bob").unwrap();
+    store_rotated_admin(&pool, "carol").unwrap();
+    env.admin_conn("superfield_app")
+        .batch_execute(
+            "update password_credentials set must_rotate = true where subject = 'bob';
+             update password_credentials set admin = false where subject = 'carol'",
+        )
+        .unwrap();
+    let before = env.dump("superfield_app", "password_credentials");
+    let check = |subject: &str| -> Result<(), PasswordError> {
+        pool.get(Duration::from_secs(10))?
+            .transaction(|tx| password::refuse_if_last_admin_in(tx, subject, |_| Ok(Vec::new())))
+    };
+
+    // A non-administrator, an unknown subject, and an administrator who has not rotated pass.
+    check("carol").unwrap();
+    check("nobody").unwrap();
+    check("bob").unwrap();
+    // The lone rotated administrator is refused.
+    assert_eq!(refusal(check("alice")), Refusal::LastAdmin);
+    // Naming every administrator disabled leaves no able one, so alice is no longer the last able one.
+    pool.get(Duration::from_secs(10))
+        .unwrap()
+        .transaction(|tx| {
+            password::refuse_if_last_admin_in(tx, "alice", |_| Ok(vec!["alice".into()]))
+        })
+        .unwrap();
+
+    // It wrote nothing and audited nothing.
+    assert_eq!(env.dump("superfield_app", "password_credentials"), before);
+    assert!(env.audit_actions().is_empty());
+}
+
+#[test]
+fn two_concurrent_keyless_disables_of_the_only_two_rotated_admins_cannot_both_pass() {
+    let env = Env::new();
+    let pool = env.pool();
+    app_accounts(&env);
+    store_rotated_admin(&pool, "alice").unwrap();
+    store_rotated_admin(&pool, "bob").unwrap();
+
+    for round in 0..3 {
+        env.admin_conn("superfield_app")
+            .batch_execute("delete from app_accounts")
+            .unwrap();
+        // Both start together. A check that passes waits, up to two seconds, for the other check to pass too before
+        // it disables and commits. With the lock, the other check waits for this commit, so the wait runs out.
+        // Without it, both checks pass before either commits.
+        let start = Barrier::new(2);
+        let passed = (Mutex::new(0u32), Condvar::new());
+        let race = |subject: &'static str| {
+            start.wait();
+            keyless_disable(&pool, subject, || {
+                let (count, cv) = &passed;
+                let mut n = count.lock().unwrap();
+                *n += 1;
+                cv.notify_all();
+                let _ = cv
+                    .wait_timeout_while(n, Duration::from_secs(2), |n| *n < 2)
+                    .unwrap();
+            })
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| race("alice"));
+            let b = s.spawn(|| race("bob"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let outcomes = [a, b];
+        assert_eq!(
+            outcomes.iter().filter(|o| o.is_ok()).count(),
+            1,
+            "round {round}: exactly one disable commits: {outcomes:?}"
+        );
+        for o in outcomes {
+            if o.is_err() {
+                assert_eq!(refusal(o), Refusal::LastAdmin);
+            }
+        }
+        assert_eq!(disabled_subjects(&env).len(), 1, "round {round}");
+    }
+}
+
+#[test]
+fn a_revoke_admin_and_a_keyless_disable_at_once_cannot_both_pass() {
+    let env = Env::new();
+    let pool = env.pool();
+    app_accounts(&env);
+    let alice_pw = store_rotated_admin(&pool, "alice").unwrap();
+    store_rotated_admin(&pool, "bob").unwrap();
+    let pw = env.passwords();
+    let sessions = env.sessions();
+    let signed = pw
+        .sign_in(&sessions, "alice", &red(&alice_pw), IP, &[])
+        .unwrap();
+    assert!(!signed.restricted);
+    let alice = sessions.authenticate(&signed.session.token).unwrap();
+
+    // The administrator rows are held, so both calls queue on them: alice's demotion of herself first, then the
+    // operator command's disable of bob. Both are attempted before either commits.
+    let (revoked, disabled) = std::thread::scope(|s| {
+        let mut holder = env.admin_conn("superfield_app");
+        holder
+            .batch_execute("begin; select subject from password_credentials where admin for update")
+            .unwrap();
+        let revoke = s.spawn(|| pw.revoke_admin(&alice, "alice"));
+        wait_for_lock_waiters(&env, 1);
+        let disable = s.spawn(|| keyless_disable(&pool, "bob", || {}));
+        wait_for_lock_waiters(&env, 2);
+        holder.batch_execute("commit").unwrap();
+        (revoke.join().unwrap(), disable.join().unwrap())
+    });
+
+    // The demotion commits first, so bob is then the last able administrator, and his disable is refused.
+    revoked.unwrap();
+    assert_eq!(refusal(disabled), Refusal::LastAdmin);
+    assert!(disabled_subjects(&env).is_empty());
+}
+
+#[test]
+fn disabling_the_second_of_two_rotated_admins_one_at_a_time_is_refused() {
+    let env = Env::new();
+    let pool = env.pool();
+    app_accounts(&env);
+    store_rotated_admin(&pool, "alice").unwrap();
+    store_rotated_admin(&pool, "bob").unwrap();
+
+    keyless_disable(&pool, "alice", || {}).unwrap();
+    assert_eq!(disabled_subjects(&env), vec!["alice".to_string()]);
+    // Bob's check reads alice disabled after the lock, so bob is the last able administrator.
+    assert_eq!(
+        refusal(keyless_disable(&pool, "bob", || {})),
+        Refusal::LastAdmin
+    );
+    assert_eq!(disabled_subjects(&env), vec!["alice".to_string()]);
+
+    // Passwords::refuse_if_last_admin is unchanged: it reads no app table, so it still counts alice as able.
+    env.passwords().refuse_if_last_admin("bob").unwrap();
 }
 
 #[test]

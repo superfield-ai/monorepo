@@ -497,23 +497,48 @@ fn insert_credential(
     Ok(())
 }
 
-/// Refuse when `subject` is an administrator who has rotated and no other one is left. Every administrator row is
-/// locked until `tx` ends, so two demotions at once cannot both pass.
-fn last_admin_check(tx: &mut Transaction<'_>, subject: &str) -> Result<(), PasswordError> {
+/// The last-administrator check on the caller's own transaction `tx` on the app database, with no audit log, no audit
+/// pool, no KMS and no master key. It is for a caller that holds only the app role's settings, such as an operator
+/// command that disables an account in the app's own table and stages its audit entry with
+/// [`melt_data::audit::AuditStager`]. An app that holds a [`Passwords`] may call [`Passwords::refuse_if_last_admin`],
+/// which runs this same check with no disabled subjects on a transaction of its own.
+///
+/// It refuses ([`Refusal::LastAdmin`]) when `subject` is an administrator who has rotated and no other able one is
+/// left. A subject that is not an administrator, or has not rotated, passes. It writes nothing and audits nothing.
+///
+/// It first locks every administrator row (`for update`) until `tx` ends, the same lock [`Passwords::revoke_admin`]
+/// takes. Then it calls `disabled` on `tx`, and the caller returns the subjects it holds disabled in its own table.
+/// Those do not count as able, since melt-auth reads only `password_credentials` and the app holds the enabled flag.
+/// The caller must disable `subject` on the same `tx`, after this call and before it commits: the lock then makes a
+/// second disable wait for the first to commit, and its `disabled` read sees it. So of two rotated administrators, the
+/// second is refused, one at a time or at once. A caller with no disabled flag passes `|_| Ok(Vec::new())`.
+pub fn refuse_if_last_admin_in(
+    tx: &mut Transaction<'_>,
+    subject: &str,
+    disabled: impl FnOnce(&mut Transaction<'_>) -> Result<Vec<String>, PasswordError>,
+) -> Result<(), PasswordError> {
     let r = tx.query(
         "select subject, must_rotate::text from password_credentials where admin order by subject for update",
         &[],
     )?;
+    let disabled = disabled(tx)?;
     let able: Vec<&str> = r
         .rows
         .iter()
         .filter(|row| row.get(1).and_then(|v| v.as_deref()) == Some("false"))
         .filter_map(|row| row.first().and_then(|v| v.as_deref()))
+        .filter(|s| !disabled.iter().any(|d| d == s))
         .collect();
     if able.contains(&subject) && able.len() == 1 {
         return Err(refused(Refusal::LastAdmin));
     }
     Ok(())
+}
+
+/// [`refuse_if_last_admin_in`] with no disabled subjects: the check [`Passwords::refuse_if_last_admin`] and
+/// [`Passwords::revoke_admin`] run.
+fn last_admin_check(tx: &mut Transaction<'_>, subject: &str) -> Result<(), PasswordError> {
+    refuse_if_last_admin_in(tx, subject, |_| Ok(Vec::new()))
 }
 
 /// Password credentials against Postgres.
@@ -885,7 +910,9 @@ impl Passwords {
 
     /// Refuse ([`Refusal::LastAdmin`]) when `subject` is the last administrator who has rotated. An app calls it
     /// before it disables an account in its own table, since the pre-issue hook, not melt-auth, holds that flag.
-    /// A subject that is not an administrator, or has not rotated, passes.
+    /// A subject that is not an administrator, or has not rotated, passes. It counts no subject as disabled and runs
+    /// on its own transaction, so its locks end before the app's disable commits: a caller that disables accounts
+    /// uses [`refuse_if_last_admin_in`] on the disabling transaction instead.
     pub fn refuse_if_last_admin(&self, subject: &str) -> Result<(), PasswordError> {
         let mut db = self.pool.get(self.wait)?;
         db.transaction(|tx| last_admin_check(tx, subject))
