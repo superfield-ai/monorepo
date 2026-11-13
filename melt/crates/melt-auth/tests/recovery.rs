@@ -491,9 +491,14 @@ fn racing_recoveries_with_the_right_phrase_produce_exactly_one_grant() {
     // One "succeeded" entry for the one grant. The five that lost the race are recorded as failed.
     let audit = env.audit_actions();
     let count = |want: &str| audit.iter().filter(|a| a.as_str() == want).count();
+    assert_eq!(count("recovery.attempt:ada:allowed"), 6, "{audit:?}");
     assert_eq!(count("recovery.succeeded:ada:allowed"), 1, "{audit:?}");
-    assert_eq!(count("recovery.verified:ada:allowed"), 6, "{audit:?}");
     assert_eq!(count("recovery.failed:ada:denied"), 5, "{audit:?}");
+    // A racer that reads the shard before the winner spends it verifies, then loses at the delete. One that reads it
+    // after finds no shard and fails without verifying. Which one each racer is depends on how long the hash takes
+    // (an optimized argon2 in the dev profile, Cargo.toml), so only the bounds are fixed.
+    let verified = count("recovery.verified:ada:allowed");
+    assert!((1..=6).contains(&verified), "{audit:?}");
 }
 
 #[test]
