@@ -24,8 +24,12 @@
 //!    the connection's `BackendKeyData` under the workload that owns it, and
 //!    hands the workload the same process ID with a secret the broker mints,
 //! 6. sends the workload `AuthenticationOk` and relays bytes both ways,
-//!    reauthorizing with core every half [`STREAM_REAUTH_SECS`] and closing
-//!    both sides at the first refusal.
+//!    reauthorizing with core every half [`STREAM_REAUTH_SECS`]. Bytes keep
+//!    moving while a reauthorization is in flight. A call core did not
+//!    answer, or answered `StaleLiveness`, is tried again inside the current
+//!    authorization window. The broker closes both sides when the window
+//!    ends with no successful reauthorization, or at once on any other
+//!    refusal, and tells the workload why with a `FATAL` `ErrorResponse`.
 //!
 //! A `CancelRequest` arrives on a new workload connection with the minted
 //! key. The broker forwards it upstream, with the upstream's real key, only
@@ -118,8 +122,29 @@ pub const PASSTHROUGH_PARAMS: &[&str] = &[
 pub enum Declined {
     /// Core refused, with this refusal code ([`crate::runtime::Refusal::code`]).
     Refused(u16),
-    /// Core could not be reached, or its reply was not the expected one.
-    Unavailable,
+    /// Core could not be reached, or its reply was not the expected one. The
+    /// phase names the step of the call that failed, for the broker's log.
+    Unavailable(CallPhase),
+}
+
+/// The step of one call to core that failed, so a log line can say whether
+/// core was unreachable, slow to answer, or answered something unexpected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallPhase {
+    /// Connecting to core's socket, or setting its timeouts.
+    Connect,
+    /// Drawing the request ID or writing the request.
+    Send,
+    /// Reading the reply: core did not answer within the call timeout, or
+    /// closed the socket.
+    Reply,
+    /// The reply was not a frame, or answered another request.
+    Decode,
+    /// The reply was a frame, but not the grant or refusal this call expects.
+    Unexpected,
+    /// The blocking task that made the call was lost (a panic, or a runtime
+    /// shutting down).
+    Task,
 }
 
 impl Declined {
@@ -127,7 +152,21 @@ impl Declined {
     pub fn code(&self) -> u16 {
         match self {
             Declined::Refused(c) => *c,
-            Declined::Unavailable => 0,
+            Declined::Unavailable(_) => 0,
+        }
+    }
+}
+
+/// Maps any error of one call step to [`Declined::Unavailable`] at `phase`.
+fn failed<E>(phase: CallPhase) -> impl FnOnce(E) -> Declined {
+    move |_| Declined::Unavailable(phase)
+}
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Declined::Refused(c) => write!(f, "refused by core (refusal {c})"),
+            Declined::Unavailable(p) => write!(f, "core unavailable ({p:?})"),
         }
     }
 }
@@ -203,29 +242,29 @@ impl WireCore {
     fn call(&self, message: ccsd_protocol::Message) -> Result<ccsd_protocol::Message, Declined> {
         use std::io::{Read, Write};
         let mut s = std::os::unix::net::UnixStream::connect(&self.socket)
-            .map_err(|_| Declined::Unavailable)?;
+            .map_err(failed(CallPhase::Connect))?;
         s.set_read_timeout(Some(self.timeout))
             .and_then(|_| s.set_write_timeout(Some(self.timeout)))
-            .map_err(|_| Declined::Unavailable)?;
+            .map_err(failed(CallPhase::Connect))?;
         let mut request_id = [0u8; 16];
-        getrandom::fill(&mut request_id).map_err(|_| Declined::Unavailable)?;
+        getrandom::fill(&mut request_id).map_err(failed(CallPhase::Send))?;
         let frame = ccsd_protocol::Frame {
             request_id,
             message,
         };
         s.write_all(&frame.encode())
-            .map_err(|_| Declined::Unavailable)?;
+            .map_err(failed(CallPhase::Send))?;
         let mut prefix = [0u8; ccsd_protocol::LENGTH_PREFIX_LEN];
         s.read_exact(&mut prefix)
-            .map_err(|_| Declined::Unavailable)?;
-        let len = ccsd_protocol::check_length(prefix).map_err(|_| Declined::Unavailable)?;
+            .map_err(failed(CallPhase::Reply))?;
+        let len = ccsd_protocol::check_length(prefix).map_err(failed(CallPhase::Decode))?;
         let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
         s.read_exact(&mut payload)
-            .map_err(|_| Declined::Unavailable)?;
+            .map_err(failed(CallPhase::Reply))?;
         let reply =
-            ccsd_protocol::Frame::decode_payload(&payload).map_err(|_| Declined::Unavailable)?;
+            ccsd_protocol::Frame::decode_payload(&payload).map_err(failed(CallPhase::Decode))?;
         if reply.request_id != request_id {
-            return Err(Declined::Unavailable);
+            return Err(Declined::Unavailable(CallPhase::Decode));
         }
         Ok(reply.message)
     }
@@ -277,7 +316,7 @@ impl Authority for WireCore {
                 })
             }
             Message::RuntimeRefused { code, .. } => Err(Declined::Refused(code)),
-            _ => Err(Declined::Unavailable),
+            _ => Err(Declined::Unavailable(CallPhase::Unexpected)),
         }
     }
 
@@ -306,7 +345,7 @@ impl Authority for WireCore {
                 })
             }
             Message::RuntimeRefused { code, .. } => Err(Declined::Refused(code)),
-            _ => Err(Declined::Unavailable),
+            _ => Err(Declined::Unavailable(CallPhase::Unexpected)),
         }
     }
 
@@ -744,18 +783,47 @@ impl Drop for KeyGuard {
     }
 }
 
+/// Where a broker writes its log lines. The default is standard error, each
+/// line stamped with the wall-clock time in milliseconds. No line holds a
+/// password, a parameter value or a query.
+pub type BrokerLog = Arc<dyn Fn(std::fmt::Arguments<'_>) + Send + Sync>;
+
+fn log_to_stderr(message: std::fmt::Arguments<'_>) {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    eprintln!("ccsd-pg-broker: [{}.{:03}] {message}", ms / 1000, ms % 1000);
+}
+
 /// What every connection of one broker instance shares.
 struct Shared {
     cfg: PgBrokerConfig,
     authority: Arc<dyn Authority>,
     keys: Arc<CancelKeys>,
     instance: [u8; 16],
+    log: BrokerLog,
     /// Test-only defeat: forward a cancel for any live key, whoever asks.
     #[cfg(test)]
     defeat_cancel_owner: bool,
     /// Test-only defeat: make each connection's end call on the async worker.
     #[cfg(test)]
     defeat_end_off_worker: bool,
+    /// Test-only defeats of the relay's reauthorization.
+    #[cfg(test)]
+    relay_defeat: RelayDefeat,
+}
+
+/// Test-only defeats of the relay's reauthorization, each restoring the
+/// behavior before feature `ccsd-broker-held-connection-still-reset-under-host-load`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RelayDefeat {
+    /// Close on the first reauthorization that does not pass, transient or not.
+    close_on_first_miss: bool,
+    /// Await each reauthorization inside the relay loop, so no byte moves
+    /// while it is in flight.
+    reauthorize_inline: bool,
 }
 
 impl Shared {
@@ -808,10 +876,13 @@ impl PgBroker {
                 authority,
                 keys: CancelKeys::new(),
                 instance,
+                log: Arc::new(log_to_stderr),
                 #[cfg(test)]
                 defeat_cancel_owner: false,
                 #[cfg(test)]
                 defeat_end_off_worker: false,
+                #[cfg(test)]
+                relay_defeat: RelayDefeat::default(),
             },
         })
     }
@@ -821,6 +892,12 @@ impl PgBroker {
     /// and workload UID that opened its connection.
     pub fn with_cancel_keys(mut self, keys: Arc<CancelKeys>) -> PgBroker {
         self.shared.keys = keys;
+        self
+    }
+
+    /// Sends every log line to `sink` instead of standard error.
+    pub fn with_log_sink(mut self, sink: BrokerLog) -> PgBroker {
+        self.shared.log = sink;
         self
     }
 
@@ -836,6 +913,23 @@ impl PgBroker {
     #[cfg(test)]
     pub(crate) fn defeat_end_off_worker(mut self) -> PgBroker {
         self.shared.defeat_end_off_worker = true;
+        self
+    }
+
+    /// Test-only defeat: close a held connection on its first
+    /// reauthorization that does not pass, as before retries inside the
+    /// window.
+    #[cfg(test)]
+    pub(crate) fn defeat_close_on_first_miss(mut self) -> PgBroker {
+        self.shared.relay_defeat.close_on_first_miss = true;
+        self
+    }
+
+    /// Test-only defeat: await each reauthorization inside the relay loop,
+    /// so no byte moves while it is in flight.
+    #[cfg(test)]
+    pub(crate) fn defeat_reauthorize_inline(mut self) -> PgBroker {
+        self.shared.relay_defeat.reauthorize_inline = true;
         self
     }
 
@@ -1346,6 +1440,7 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
     }
     let s2 = Arc::clone(&shared);
     let uid = cred.uid();
+    let asked = Instant::now();
     let decided = tokio::task::spawn_blocking(move || {
         let c2 = &s2.cfg;
         let destination = c2.destination();
@@ -1396,6 +1491,7 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
                 return;
             }
         };
+    let window = Window::of(&grant.auth, asked);
     let rest = match authenticate(&mut up, cfg, &startup, grant, binding.as_ref(), deadline).await {
         Ok(rest) => rest,
         Err(r) => {
@@ -1435,35 +1531,330 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
     {
         return;
     }
-    relay(client, up, Arc::clone(authority), hash).await;
+    let mut framing = Framing::default();
+    framing.feed(&first);
+    relay(
+        client,
+        up,
+        Relay {
+            authority: Arc::clone(authority),
+            hash,
+            window,
+            framing,
+            log: Arc::clone(&shared.log),
+            #[cfg(test)]
+            defeat: shared.relay_defeat,
+        },
+    )
+    .await;
 }
 
-/// Copies both ways until either side closes or core refuses a
-/// reauthorization.
-async fn relay(
-    mut client: UnixStream,
-    mut up: Box<dyn UpStream>,
-    authority: Arc<dyn Authority>,
-    hash: [u8; 32],
-) {
-    let every = Duration::from_millis(STREAM_REAUTH_SECS * 1000 / 2);
-    let mut tick = tokio::time::interval_at(Instant::now() + every, every);
-    let copy = tokio::io::copy_bidirectional(&mut client, &mut up);
-    tokio::pin!(copy);
-    loop {
-        tokio::select! {
-            _ = &mut copy => return,
-            _ = tick.tick() => {
-                let a = Arc::clone(&authority);
-                let ok = tokio::task::spawn_blocking(move || a.reauthorize(hash).is_ok())
-                    .await
-                    .unwrap_or(false);
-                if !ok {
-                    return;
-                }
+/// How long after a transient miss the broker asks core again, while the
+/// current authorization window lasts.
+const REAUTH_RETRY: Duration = Duration::from_millis(250);
+/// How long a cut connection's workload bytes are still read and dropped
+/// after the broker's `ErrorResponse`, so a query the workload sent is never
+/// left unread when the socket closes. Closing with unread data is what the
+/// workload sees as a connection reset.
+const CUT_DRAIN: Duration = Duration::from_secs(2);
+
+/// The current authorization window of one relayed connection, on the
+/// broker's monotonic clock. Core's `expires_at - authorized_at` is the
+/// window's length, counted from when the broker asked, which is no later
+/// than when core decided, so the broker's window never ends after core's
+/// by more than core's whole-second rounding.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    ends: Instant,
+}
+
+impl Window {
+    fn of(auth: &ProxyAuthorization, asked: Instant) -> Window {
+        let secs = auth.expires_at.saturating_sub(auth.authorized_at);
+        Window {
+            ends: asked + Duration::from_secs(secs),
+        }
+    }
+}
+
+/// Whether a reauthorization that did not pass may be tried again inside the
+/// current window: core was unavailable (the call timed out, failed to
+/// connect, or its task was lost; or core's own journal was unavailable), or
+/// the liveness the broker observed reached core late. Every other refusal
+/// (`Denied`, `Expired`, `StaleEpoch`, `IncarnationMismatch`,
+/// `UnknownSession`, `Replay` and the rest) is definitive and closes the
+/// connection at once (ADR 0013, step 5).
+fn transient(d: Declined) -> bool {
+    use crate::runtime::Refusal;
+    match d {
+        Declined::Unavailable(_) => true,
+        Declined::Refused(c) => {
+            c == Refusal::StaleLiveness.code() || c == Refusal::Unavailable.code()
+        }
+    }
+}
+
+/// Where the upstream-to-workload byte stream is in Postgres's message
+/// framing (a type byte, a 4-byte length that counts itself, then the
+/// body), so a cut can add its `ErrorResponse` only between two messages.
+#[derive(Debug, Default)]
+struct Framing {
+    header: [u8; 5],
+    have: usize,
+    left: usize,
+}
+
+impl Framing {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.left > 0 {
+                let n = self.left.min(bytes.len());
+                self.left -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = (5 - self.have).min(bytes.len());
+            self.header[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+            self.have += n;
+            bytes = &bytes[n..];
+            if self.have == 5 {
+                let h = &self.header;
+                let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+                self.left = len.saturating_sub(4);
+                self.have = 0;
             }
         }
     }
+
+    fn between_messages(&self) -> bool {
+        self.have == 0 && self.left == 0
+    }
+}
+
+/// What a relayed connection needs besides its two sockets.
+struct Relay {
+    authority: Arc<dyn Authority>,
+    hash: [u8; 32],
+    window: Window,
+    framing: Framing,
+    log: BrokerLog,
+    #[cfg(test)]
+    defeat: RelayDefeat,
+}
+
+/// Why the broker cut a relayed connection.
+struct Cut {
+    sqlstate: &'static str,
+    message: String,
+}
+
+/// One reauthorization call to core, run on the blocking pool.
+type Call = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ProxyAuthorization, Declined>> + Send>,
+>;
+
+/// The answer of the reauthorization in flight, or never when none is.
+async fn answer(call: &mut Option<Call>) -> Result<ProxyAuthorization, Declined> {
+    match call {
+        Some(c) => c.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Copies both ways until either side closes, the authorization window ends
+/// without a successful reauthorization, or core refuses one for good.
+///
+/// Bytes keep moving both ways while a reauthorization is in flight: the
+/// call runs on the blocking pool, and its answer is one more event of the
+/// loop. A transient miss ([`transient`]) is tried again every
+/// [`REAUTH_RETRY`] until the window ends. No byte moves past the window's
+/// end (`expires_at`: the broker must not send). One call then decides: the
+/// one still in flight, or one asked at once when none is (this process was
+/// itself stalled past a tick). A grant resumes the relay with a new window,
+/// and anything else closes it. The wait is bounded by the authority's own
+/// call timeout. A cut sends the workload a
+/// `FATAL` `ErrorResponse` that names the reason when the upstream stream is
+/// between two messages, then reads and drops what the workload still sends
+/// for up to [`CUT_DRAIN`], so the workload never sees a bare reset.
+async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
+    let Relay {
+        authority,
+        hash,
+        mut window,
+        mut framing,
+        log,
+        #[cfg(test)]
+        defeat,
+    } = r;
+    #[cfg(test)]
+    let transient = |d| transient(d) && !defeat.close_on_first_miss;
+    let every = Duration::from_millis(STREAM_REAUTH_SECS * 1000 / 2);
+    let (mut client_read, mut client_write) = client.split();
+    let (mut up_read, mut up_write) = tokio::io::split(up);
+    // True while a chunk is being written to the workload, so a cut in the
+    // middle of a write knows the framing is unknown.
+    let mut writing = false;
+    let cut = {
+        let to_up = async {
+            let _ = tokio::io::copy(&mut client_read, &mut up_write).await;
+            let _ = up_write.shutdown().await;
+        };
+        let to_client = async {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = match up_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                writing = true;
+                if client_write.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                framing.feed(&buf[..n]);
+                writing = false;
+            }
+            let _ = client_write.shutdown().await;
+        };
+        let copy = async { tokio::join!(to_up, to_client) };
+        tokio::pin!(copy);
+        let ends = tokio::time::sleep_until(window.ends);
+        tokio::pin!(ends);
+        let mut next_at = Instant::now() + every;
+        let mut call: Option<Call> = None;
+        let mut asked = Instant::now();
+        let mut last_ok = Instant::now();
+        let mut misses = 0u32;
+        let mut last_miss: Option<Declined> = None;
+        // Set when the window ended with a call in flight: no byte moves
+        // until that call answers.
+        let mut paused = false;
+        let window_over = |why: String| {
+            Cut {
+            sqlstate: "08006",
+            message: format!(
+                "ccsd broker: access ended: no reauthorization within the authorization window ({why})"
+            ),
+        }
+        };
+        loop {
+            tokio::select! {
+                _ = &mut copy, if !paused => break None,
+                _ = &mut ends, if !paused => {
+                    // No byte moves past the window's end. One call decides:
+                    // the one in flight, or one asked now, as when this
+                    // process itself was stalled past a tick.
+                    paused = true;
+                    if call.is_none() {
+                        next_at = Instant::now();
+                    }
+                    log(format_args!(
+                        "held connection {}: the authorization window ended ({misses} misses, {} ms since the last successful one, a call {}); relaying nothing until core answers",
+                        short(&hash),
+                        last_ok.elapsed().as_millis(),
+                        if call.is_some() { "in flight" } else { "asked now" },
+                    ));
+                }
+                _ = tokio::time::sleep_until(next_at), if call.is_none() => {
+                    let a = Arc::clone(&authority);
+                    asked = Instant::now();
+                    let h = tokio::task::spawn_blocking(move || a.reauthorize(hash));
+                    let c: Call = Box::pin(async move {
+                        h.await.unwrap_or(Err(Declined::Unavailable(CallPhase::Task)))
+                    });
+                    call = Some(c);
+                    #[cfg(test)]
+                    if defeat.reauthorize_inline {
+                        let out = answer(&mut call).await;
+                        call = Some(Box::pin(std::future::ready(out)));
+                    }
+                }
+                out = answer(&mut call) => {
+                    call = None;
+                    let took = asked.elapsed();
+                    match out {
+                        Ok(auth) => {
+                            if paused {
+                                log(format_args!(
+                                    "held connection {}: reauthorized {} ms after the window ended; relaying again",
+                                    short(&hash),
+                                    window.ends.elapsed().as_millis(),
+                                ));
+                            }
+                            paused = false;
+                            window = Window::of(&auth, asked);
+                            ends.as_mut().reset(window.ends);
+                            last_ok = Instant::now();
+                            next_at = asked + every;
+                            misses = 0;
+                            last_miss = None;
+                        }
+                        Err(why) if paused && transient(why) => {
+                            let last = match last_miss {
+                                Some(d) => format!("{d}"),
+                                None => "none".to_string(),
+                            };
+                            log(format_args!(
+                                "held connection {} cut: the authorization window ended and the deciding reauthorization answered {why}, call took {} ms, {} ms since the last successful one ({misses} misses inside the window, last: {last})",
+                                short(&hash),
+                                took.as_millis(),
+                                last_ok.elapsed().as_millis(),
+                            ));
+                            break Some(window_over(format!("{why}")));
+                        }
+                        Err(why) if transient(why) => {
+                            misses += 1;
+                            last_miss = Some(why);
+                            next_at = Instant::now() + REAUTH_RETRY;
+                            log(format_args!(
+                                "held connection {}: reauthorization {why}, call took {} ms, {} ms since the last successful one; retrying inside the window",
+                                short(&hash),
+                                took.as_millis(),
+                                last_ok.elapsed().as_millis(),
+                            ));
+                        }
+                        Err(why) => {
+                            log(format_args!(
+                                "held connection {} cut: reauthorization {why}, call took {} ms, {} ms since the last successful one",
+                                short(&hash),
+                                took.as_millis(),
+                                last_ok.elapsed().as_millis(),
+                            ));
+                            break Some(Cut {
+                                sqlstate: "57P01",
+                                message: format!(
+                                    "ccsd broker: access ended: core refused the reauthorization (refusal {})",
+                                    why.code()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let Some(cut) = cut else {
+        return;
+    };
+    if !writing && framing.between_messages() {
+        let r = refused(cut.sqlstate, cut.message);
+        let _ = tokio::time::timeout(CUT_DRAIN, client_write.write_all(&error_response(&r))).await;
+    }
+    let _ = client_write.shutdown().await;
+    drop(up_read);
+    drop(up_write);
+    let drained = Instant::now() + CUT_DRAIN;
+    let mut sink = [0u8; 4096];
+    while let Ok(Ok(n)) = timeout_at(drained, client_read.read(&mut sink)).await {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// The first bytes of a connection hash, enough to tell connections apart in
+/// a log.
+fn short(hash: &[u8; 32]) -> String {
+    hash[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
