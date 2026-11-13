@@ -11,6 +11,9 @@ revision ci/advisory-db.rev pins. This script refuses, by name:
   - an ignore entry in ci/cargo-audit-ignore.toml with no reason, no crate, or no review date
   - an ignore entry past its review date, or with a review date more than MAX_REVIEW_DAYS away
   - an ignore entry that matches no finding, or names the wrong crate
+  - an ignore entry with `versions` when the advisory is found at a version the entry does not list,
+    or when a listed version has no finding (cargo audit ignores by id only, so an entry without
+    `versions` would also hide the advisory on every other version of the crate)
   - any advisory, or any unmaintained or unsound warning, that no entry ignores
 
 It reads only Cargo.lock and needs no compile. cargo audit runs with --no-fetch and --no-yanked:
@@ -41,6 +44,7 @@ IMAGE_DB = "/opt/rustsec-advisory-db"
 MAX_DB_AGE_DAYS = 30
 MAX_REVIEW_DAYS = 180
 FIELDS = ("id", "crate", "reason", "review_by")
+OPTIONAL_FIELDS = ("versions",)
 
 
 class GateError(Exception):
@@ -93,7 +97,7 @@ def check_database(db, want_rev, today):
 
 
 def load_ignores(text, today):
-    """Parse the ignore list. Return {id: crate}. Refuse an incomplete, expired, or far entry."""
+    """Parse the ignore list. Return {id: (crate, versions or None)}. Refuse an incomplete, expired, or far entry."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as err:
@@ -107,11 +111,17 @@ def load_ignores(text, today):
         for field in FIELDS:
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise GateError(f"{where} has no {field}")
-        extra = set(entry) - set(FIELDS)
+        extra = set(entry) - set(FIELDS) - set(OPTIONAL_FIELDS)
         if extra:
             raise GateError(f"{where} has unknown fields: {sorted(extra)}")
         ident = entry["id"]
         where = f"{IGNORE_FILE} entry {ident}"
+        versions = entry.get("versions")
+        if versions is not None:
+            if (not isinstance(versions, list) or not versions
+                    or not all(isinstance(v, str) and v.strip() for v in versions)):
+                raise GateError(f"{where} has versions that is not a non-empty list of version strings")
+            versions = frozenset(versions)
         if ident in entries:
             raise GateError(f"{where} appears twice")
         try:
@@ -125,31 +135,52 @@ def load_ignores(text, today):
             )
         if (review - today).days > MAX_REVIEW_DAYS:
             raise GateError(f"{where} has review date {review}, more than {MAX_REVIEW_DAYS} days away")
-        entries[ident] = entry["crate"]
+        entries[ident] = (entry["crate"], versions)
     return entries
 
 
 def findings(report):
-    """Return {advisory id: crate} for every vulnerability and warning in a cargo audit JSON report."""
+    """Return {advisory id: (crate, {versions})} for every vulnerability and warning in a cargo audit JSON report."""
     found = {}
+
+    def add(item):
+        crate, versions = found.get(item["advisory"]["id"], (item["package"]["name"], set()))
+        versions.add(item["package"].get("version", ""))
+        found[item["advisory"]["id"]] = (crate, versions)
+
     for item in report.get("vulnerabilities", {}).get("list", []):
-        found[item["advisory"]["id"]] = item["package"]["name"]
+        add(item)
     for items in report.get("warnings", {}).values():
         for item in items:
             if item.get("advisory"):
-                found[item["advisory"]["id"]] = item["package"]["name"]
+                add(item)
     return found
 
 
 def check_ignores_match(ignores, found):
-    for ident, crate in sorted(ignores.items()):
+    for ident, (crate, versions) in sorted(ignores.items()):
         if ident not in found:
             raise GateError(
                 f"{IGNORE_FILE} entry {ident} matches no finding in Cargo.lock. The advisory is fixed or "
                 f"withdrawn, so delete the entry."
             )
-        if found[ident] != crate:
-            raise GateError(f"{IGNORE_FILE} entry {ident} names crate {crate}, but the finding is in {found[ident]}")
+        have_crate, have_versions = found[ident]
+        if have_crate != crate:
+            raise GateError(f"{IGNORE_FILE} entry {ident} names crate {crate}, but the finding is in {have_crate}")
+        if versions is None:
+            continue
+        uncovered = sorted(have_versions - versions)
+        if uncovered:
+            raise GateError(
+                f"{ident} is found in {crate} {', '.join(uncovered)}, which {IGNORE_FILE} entry {ident} does "
+                f"not list (it covers {', '.join(sorted(versions))}). Upgrade {crate}, or review that version."
+            )
+        unused = sorted(versions - have_versions)
+        if unused:
+            raise GateError(
+                f"{IGNORE_FILE} entry {ident} lists {crate} {', '.join(unused)}, which Cargo.lock no longer "
+                f"holds with this finding. Delete the version from the entry."
+            )
 
 
 def check_cargo_audit(want):
@@ -204,9 +235,13 @@ def selftest():
         raise AssertionError(f"was not refused: wanted {needle!r}")
 
     good = '[[ignore]]\nid = "RUSTSEC-1"\ncrate = "zip"\nreason = "candle never calls extract"\nreview_by = "2026-11-18"\n'
-    assert load_ignores(good, today) == {"RUSTSEC-1": "zip"}
+    assert load_ignores(good, today) == {"RUSTSEC-1": ("zip", None)}
     assert load_ignores("", today) == {}
-    assert load_ignores(good.replace("2026-11-18", "2026-10-18"), today) == {"RUSTSEC-1": "zip"}, "due today still holds"
+    assert load_ignores(good.replace("2026-11-18", "2026-10-18"), today) == {"RUSTSEC-1": ("zip", None)}, "due today still holds"
+    pinned = good + 'versions = ["7.2.0"]\n'
+    assert load_ignores(pinned, today) == {"RUSTSEC-1": ("zip", frozenset({"7.2.0"}))}
+    refused(lambda: load_ignores(good + "versions = []\n", today), "not a non-empty list")
+    refused(lambda: load_ignores(good + 'versions = "7.2.0"\n', today), "not a non-empty list")
     refused(lambda: load_ignores(good.replace("2026-11-18", "2026-10-17"), today), "expired")
     refused(lambda: load_ignores(good.replace("2026-11-18", "2027-06-01"), today), "more than 180 days")
     refused(lambda: load_ignores(good.replace("2026-11-18", "soon"), today), "not a YYYY-MM-DD")
@@ -219,14 +254,25 @@ def selftest():
     refused(lambda: load_ignores("ignore = 1\n[x]\n", today), "unknown keys")
 
     report = {
-        "vulnerabilities": {"list": [{"advisory": {"id": "RUSTSEC-1"}, "package": {"name": "zip"}}]},
-        "warnings": {"unmaintained": [{"advisory": {"id": "RUSTSEC-2"}, "package": {"name": "paste"}}],
+        "vulnerabilities": {"list": [
+            {"advisory": {"id": "RUSTSEC-1"}, "package": {"name": "zip", "version": "7.2.0"}},
+            {"advisory": {"id": "RUSTSEC-3"}, "package": {"name": "crypto-bigint", "version": "0.5.5"}},
+            {"advisory": {"id": "RUSTSEC-3"}, "package": {"name": "crypto-bigint", "version": "0.7.5"}},
+        ]},
+        "warnings": {"unmaintained": [{"advisory": {"id": "RUSTSEC-2"}, "package": {"name": "paste", "version": "1.0.15"}}],
                      "yanked": [{"advisory": None, "package": {"name": "spin"}}]},
     }
-    assert findings(report) == {"RUSTSEC-1": "zip", "RUSTSEC-2": "paste"}
-    check_ignores_match({"RUSTSEC-1": "zip"}, findings(report))
-    refused(lambda: check_ignores_match({"RUSTSEC-9": "zip"}, findings(report)), "matches no finding")
-    refused(lambda: check_ignores_match({"RUSTSEC-1": "rsa"}, findings(report)), "names crate rsa")
+    assert findings(report) == {"RUSTSEC-1": ("zip", {"7.2.0"}), "RUSTSEC-2": ("paste", {"1.0.15"}),
+                                "RUSTSEC-3": ("crypto-bigint", {"0.5.5", "0.7.5"})}
+    check_ignores_match({"RUSTSEC-1": ("zip", None)}, findings(report))
+    check_ignores_match({"RUSTSEC-1": ("zip", frozenset({"7.2.0"}))}, findings(report))
+    check_ignores_match({"RUSTSEC-3": ("crypto-bigint", frozenset({"0.5.5", "0.7.5"}))}, findings(report))
+    refused(lambda: check_ignores_match({"RUSTSEC-9": ("zip", None)}, findings(report)), "matches no finding")
+    refused(lambda: check_ignores_match({"RUSTSEC-1": ("rsa", None)}, findings(report)), "names crate rsa")
+    refused(lambda: check_ignores_match({"RUSTSEC-3": ("crypto-bigint", frozenset({"0.5.5"}))}, findings(report)),
+            "found in crypto-bigint 0.7.5, which")
+    refused(lambda: check_ignores_match({"RUSTSEC-1": ("zip", frozenset({"7.2.0", "8.0.0"}))}, findings(report)),
+            "lists zip 8.0.0, which Cargo.lock no longer holds")
 
     with tempfile.TemporaryDirectory() as tmp:
         refused(lambda: check_database(os.path.join(tmp, "absent"), "0" * 40, today), "is missing")
@@ -247,8 +293,8 @@ def selftest():
 
     assert database_path({"CARGO_AUDIT_DB": "/x"}) == "/x"
     assert "--no-fetch" in audit_args("/x") and "warnings" in audit_args("/x")
-    print("SELFTEST PASS  the audit gate refuses an expired, incomplete, unused, or far ignore entry, "
-          "and a missing, unpinned, or stale advisory database.")
+    print("SELFTEST PASS  the audit gate refuses an expired, incomplete, unused, or far ignore entry, a finding "
+          "at a version its entry does not list, and a missing, unpinned, or stale advisory database.")
 
 
 if __name__ == "__main__":
