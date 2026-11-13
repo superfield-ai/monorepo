@@ -1,0 +1,29 @@
+{
+  "caller": "node/dashboard",
+  "order": "bump, then priority_rank ascending, then downstream_value descending, then id",
+  "queue": [
+    {
+      "id": "z-unblocker",
+      "status": "specced",
+      "bumped": false,
+      "priority_rank": 0,
+      "priority_weight": 1,
+      "risk": 2,
+      "downstream_value": 7,
+      "dependents_transitive_open": ["held"],
+      "claimed_by": null
+    },
+    {
+      "id": "a-leaf",
+      "status": "specced",
+      "bumped": false,
+      "priority_rank": 0,
+      "priority_weight": 1,
+      "risk": 3,
+      "downstream_value": 4,
+      "dependents_transitive_open": [],
+      "claimed_by": null
+    }
+  ],
+  "left_out": [{ "id": "theirs", "reason": "claimed by node/other" }]
+}

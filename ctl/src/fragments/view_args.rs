@@ -9,7 +9,8 @@
 #[derive(clap::Args, Debug, Clone)]
 pub struct ShowArgs {
     /// Only ready features: unblocked, barrier-complete, unclaimed by
-    /// anyone else, in pick order.
+    /// anyone else, in listing order (bump, then priority_rank, then id). A
+    /// listing, not a recommendation: the dev queue is `workctl queue`.
     #[arg(long)]
     pub ready: bool,
     /// With `--ready`: also list unblocked features another caller holds.

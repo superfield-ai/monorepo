@@ -7,6 +7,7 @@ forge_core::scratch_home_ctor!();
 // every reply in full.
 mod ci_digest;
 mod measures;
+mod queue;
 mod read_only_flow;
 mod reply_store;
 mod round_outcome;
@@ -129,6 +130,7 @@ mod tests {
     include!("tests/continuous.rs");
     include!("tests/continuous_breaker.rs");
     include!("tests/continuous_parallel.rs");
+    include!("tests/queue.rs");
     include!("tests/resumable_workers.rs");
     include!("tests/claim_execution_map.rs");
     include!("tests/status.rs");

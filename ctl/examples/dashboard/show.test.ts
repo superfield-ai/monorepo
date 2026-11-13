@@ -5,7 +5,9 @@
  *   bun test examples/dashboard
  */
 import { expect, test, describe } from "bun:test";
-import { parseShowJson, parseShowPlan } from "./show";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseShowJson, parseShowPlan, parseQueueJson, applyQueue, ORDER_QUEUE, ORDER_LISTING } from "./show";
 
 const row = (id: string, state: string, extra: Record<string, unknown> = {}) => ({
   id,
@@ -94,5 +96,50 @@ describe("parseShowPlan (a forgectl older than `show`)", () => {
     expect(plan.ready).toEqual([{ id: "a", risk: 2, bumped: false }]);
     expect(plan.claimedUnblocked).toEqual([]);
     expect(plan.trunkClean).toBe(true);
+  });
+});
+
+describe("the dev queue (`workctl queue --json`)", () => {
+  const queueJson = readFileSync(join(import.meta.dir, "fixtures", "workctl-queue.json"), "utf8");
+  // forgectl lists ready work by id at equal ranks; the queue puts the
+  // feature that unblocks more first.
+  const listed = parseShowJson(
+    JSON.stringify({
+      trunk: { name: "main", dirty_paths: [] },
+      next: { id: "a-leaf", risk: 3, position: "group g 'G' (#1/1), pos 1/2, deps_closed=true, blocked=[]" },
+      ready: ["a-leaf", "z-unblocker"],
+      features: [row("a-leaf", "ready", { risk: 3 }), row("z-unblocker", "ready", { risk: 2 }), row("held", "blocked")],
+    }),
+  );
+
+  test("reads the queue, its order note and what it left out", () => {
+    const q = parseQueueJson(queueJson);
+    expect(q.queue.map((e) => e.id)).toEqual(["z-unblocker", "a-leaf"]);
+    expect(q.queue[0].downstreamValue).toBe(7);
+    expect(q.leftOut).toEqual([{ id: "theirs", reason: "claimed by node/other" }]);
+    expect(q.order).toContain("downstream_value");
+  });
+
+  test("up next and the next pick follow the queue, not forgectl's listing", () => {
+    const plan = applyQueue(listed, parseQueueJson(queueJson));
+    expect(plan.orderSource).toBe(ORDER_QUEUE);
+    expect(plan.ready.map((r) => r.id)).toEqual(["z-unblocker", "a-leaf"]);
+    expect(plan.next.id).toBe("z-unblocker");
+  });
+
+  test("without the command, forgectl's order is labelled a listing", () => {
+    const plan = applyQueue(listed, null);
+    expect(plan.orderSource).toBe(ORDER_LISTING);
+    expect(ORDER_LISTING).toContain("not a recommendation");
+    expect(plan.ready.map((r) => r.id)).toEqual(["a-leaf", "z-unblocker"]);
+    expect(plan.next.id).toBe("a-leaf");
+  });
+
+  test("forgectl stays the authority on readiness", () => {
+    const onlyOne = parseShowJson(
+      JSON.stringify({ trunk: { name: "main", dirty_paths: [] }, next: null, ready: ["a-leaf"], features: [row("a-leaf", "ready")] }),
+    );
+    const plan = applyQueue(onlyOne, parseQueueJson(queueJson));
+    expect(plan.ready.map((r) => r.id)).toEqual(["a-leaf"]);
   });
 });

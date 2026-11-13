@@ -938,6 +938,12 @@ impl Database {
         )
     }
 
+    /// Every open feature's facts and scores, sorted by id. Plan data only;
+    /// see `dag::scores`.
+    pub fn scores(&self, now: u64) -> Vec<dag::FeatureScore> {
+        dag::scores(&self.features, &self.gated(), now)
+    }
+
     /// The ready set in pick order. See `dag::ready_ordered`.
     pub fn ready_ordered(&self, caller: Option<&str>, now: u64) -> Vec<String> {
         crate::dag::ready_ordered(

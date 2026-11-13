@@ -154,6 +154,7 @@ gate_family! {
         ShowFeature,
         Show,
         Next,
+        Scores,
         CompleteChecklistItem,
         ReopenChecklistItem,
         SetChecklistEvidence,
