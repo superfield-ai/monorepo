@@ -1266,3 +1266,32 @@ Choice: a scaled service may name `secrets`. Each stays a host file. The schedul
 Alternatives: one variable listing every scope (harder for a worker to read one secret by name); the secret name as the scope (a secret named `queue-worker` would shadow the credential); a file mount as for an unscaled service (deploy.md forbids a long-lived secret file in a replica).
 
 Limit: native replicas share the scheduler's uid, so the policy cannot tell replicas apart. The per-replica socket path is the boundary.
+
+## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported
+
+Status: engineering choice for feature `melt-etl-pin-utils-rustsec-2026-0441`, decided from canon with no owner question. Source: upstream findings from a Melt product, batches 6 and 7.
+
+Problem: RUSTSEC-2026-0441 (1 October 2026) marks pin-utils unmaintained. It is informational, not a vulnerability, and has no patched version. pin-utils 0.1.1 reaches the monorepo only through async-imap 0.11.3 under melt-etl. async-imap uses pin-utils' deprecated `unsafe_pinned!` macro for four pinned field projections (`src/client.rs:344` and `:1396`, `src/extensions/idle.rs:68` and `:109`). The use is sound: each projected field is Unpin, and no projected struct implements Drop or is `repr(packed)`. async-imap 0.12.0, the newest release in the index on 13 November 2026, still requires pin-utils.
+
+Choice: async-imap becomes an optional dependency of melt-etl behind a new `imap` feature, and the `imap` module compiles only with it. `tests/imap_fake.rs` requires `imap`, and `tests/imap_greenmail.rs` requires `store` and `imap`. `cargo tree -p melt-etl --no-default-features -i pin-utils` finds nothing. The no-store probe takes melt-etl with default features off, so its own `Cargo.lock` lost async-imap and pin-utils, and `tests/no_store_probe.rs` fails if either returns.
+
+`imap` is in `default`. Reason: every melt-etl API stays where it was for a consumer that uses default features, and the plain `cargo test -p melt-etl` the CI lane runs keeps building and running both IMAP test files, Greenmail included. A consumer that ingests no mail opts out with `default-features = false`. Turning the default off would hide the IMAP tests from CI unless the lane learned a new flag, and would break a mail-reading consumer with no gain to any in-tree caller (melt-etl's only dependent is its probe).
+
+Buy versus build (`docs/engineering-strategy.md` section 3): step 5, async-imap stays imported. It is the maintained Rust IMAP client, and the finding is about a helper crate it links, not about IMAP. Writing an IMAP client to drop a sound macro would trade an informational advisory for a protocol implementation Melt would own. No `[patch.crates-io]` fork of async-imap is added, because a workspace patch does not reach a consumer that pins melt-etl by git. The lasting fix is upstream: replace the four projections with pin-project-lite, or with safe `Pin::new(&mut self.get_mut().field)` since each field is Unpin, and drop the dependency.
+
+Where IMAP is built, `ci/cargo-audit-ignore.toml` keeps one RUSTSEC-2026-0441 entry for pin-utils 0.1.1 (`versions = ["0.1.1"]`), with review by 2027-02-15. It replaces the interim entry of `monorepo-advisory-db-pin-and-november-advisories`.
+
+Interim ignore a consumer may copy. cargo-deny (`deny.toml`):
+
+```toml
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.1 is unmaintained, not vulnerable. It comes only through async-imap 0.11.3 under melt-etl, which uses its deprecated unsafe_pinned! macro for four pinned field projections (client.rs:344 and :1396, extensions/idle.rs:68 and :109). Each projected field is Unpin and no projected struct implements Drop or is repr(packed), so the macro's safety conditions hold. No async-imap release drops it. Upstream fix: superfield monorepo plan feature melt-etl-pin-utils-rustsec-2026-0441. Review by 2027-02-15." },
+]
+```
+
+cargo-audit (`.cargo/audit.toml`): `[advisories] ignore = ["RUSTSEC-2026-0441"]`, with the same reason as a comment. A consumer that ingests no mail needs neither: it turns `imap` off.
+
+Alternatives: drop the IMAP source (refused: it is a built source with tests, and the advisory names no unsound code); vendor or patch async-imap (refused: a fork Melt would own, and a patch misses git consumers); `imap` off by default (refused above).
+
+Defeat runs, 13 November 2026: with the RUSTSEC-2026-0441 entry deleted, `python3 scripts/check-cargo-audit.py` fails naming pin-utils 0.1.1 (`1 denied warning found`). With async-imap non-optional again, `cargo tree -p melt-etl --no-default-features -i pin-utils` shows pin-utils through async-imap, and both `tests/no_store_probe.rs` tests fail. Evidence is advisory: a developer host.

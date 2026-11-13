@@ -115,9 +115,12 @@ versions = ["0.5.5"]
 [[ignore]]
 id = "RUSTSEC-2026-0441"
 crate = "pin-utils"
-reason = """Interim, owned by melt-etl-pin-utils-rustsec-2026-0441, which has not merged. \
-Unmaintained, not vulnerable: the repository was archived on 1 October 2026. pin-utils 0.1.1 \
-comes only from async-imap 0.11.3 under melt-etl. That feature removes it and deletes this \
-entry. Added 13 November 2026 by monorepo-advisory-db-pin-and-november-advisories, so the gate \
-passes on the new pin."""
-review_by = "2026-12-31"
+reason = """pin-utils 0.1.1 is unmaintained, not vulnerable. It comes only through async-imap 0.11.3 \
+under melt-etl, which uses its deprecated unsafe_pinned! macro for four pinned field projections \
+(client.rs:344 and :1396, extensions/idle.rs:68 and :109). Each projected field is Unpin and no \
+projected struct implements Drop or is repr(packed), so the macro's safety conditions hold. No \
+async-imap release drops it: 0.12.0, the newest in the index, still requires pin-utils, checked \
+13 November 2026. async-imap is behind melt-etl's imap feature, so a consumer that turns it off \
+has no pin-utils (melt-etl-pin-utils-rustsec-2026-0441, melt/docs/decisions.md)."""
+review_by = "2027-02-15"
+versions = ["0.1.1"]
