@@ -1205,6 +1205,108 @@ fn contract_violations_fail_the_run_and_commit_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// A token provider: a 401 to a stale token refreshes once (melt-http-client-credentials-token).
+
+/// A provider whose token changes on each `invalidate()`.
+#[derive(Default)]
+struct Rotating {
+    generation: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for Rotating {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rotating")
+    }
+}
+
+impl melt_http::TokenProvider for Rotating {
+    fn token(&self) -> melt_http::TokenFuture<'_> {
+        let g = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { Ok(melt_http::AccessToken::new(format!("{TOKEN}-{g}"))) })
+    }
+
+    fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn with_provider(d: &Double, name: &str, p: Arc<Rotating>) -> HttpApiSource {
+    HttpApiSource::new(HttpApiConfig {
+        bearer: None,
+        token_provider: Some(p),
+        ..conf(d, name)
+    })
+    .unwrap()
+}
+
+#[test]
+fn token_a_stale_token_refreshes_once_and_the_page_lands() {
+    let env = Env::new();
+    let k = key("tokstale");
+    let d = Double::new("g1", els(1, 10));
+    d.with(|s| s.script.push_back(Fail::Status(401, None)));
+    let p = Arc::new(Rotating::default());
+    let r = env.run(&mut with_provider(&d, "tokstale", p.clone()));
+    assert_eq!((r.status, r.persisted), (Status::Completed, 10));
+    assert_eq!(env.raw_count(&k), 10);
+    assert_eq!(env.cursor_of(&k), Some((10, 0)));
+    assert_eq!(p.generation.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let first_page: Vec<_> = d
+        .log()
+        .into_iter()
+        .filter(|r| r.after == Some(0))
+        .map(|r| r.auth)
+        .collect();
+    assert_eq!(
+        first_page,
+        [
+            Some(format!("Bearer {TOKEN}-0")),
+            Some(format!("Bearer {TOKEN}-1"))
+        ]
+    );
+}
+
+#[test]
+fn token_an_api_that_always_answers_401_fails_after_one_retry_and_commits_nothing() {
+    let env = Env::new();
+    let k = key("tok401");
+    let d = Double::new("g1", els(1, 10));
+    env.run(&mut source(&d, "tok401"));
+    d.with(|s| {
+        s.items.extend(els(11, 20));
+        s.always = Some(Fail::Status(401, None));
+    });
+    d.clear_log();
+    let p = Arc::new(Rotating::default());
+    let err = env
+        .run_with(
+            &mut with_provider(&d, "tok401", p.clone()),
+            batch(10),
+            &mut NoHooks,
+        )
+        .unwrap_err();
+    match &err {
+        EtlError::Source(SourceError::Unavailable(m)) => {
+            assert!(m.contains("401"), "{m}");
+            assert_clean(m);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        d.afters(),
+        vec![10, 10],
+        "the first try and exactly one retry"
+    );
+    assert_eq!(p.generation.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(env.cursor_of(&k), Some((10, 0)), "the cursor did not move");
+    assert_eq!(env.raw_count(&k), 10, "nothing of the failed page landed");
+    let last = env.runs(&k).pop().unwrap();
+    assert_eq!(last.status, "failed");
+    assert_clean(last.error.as_deref().unwrap());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Token redaction.
 
 #[test]

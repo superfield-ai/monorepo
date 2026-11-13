@@ -37,7 +37,7 @@ A Melt app often lists items through `HttpApiSource`, then downloads each item's
 
 Each returns an `ItemBody`: `Fetched(bytes)`, `OverCap(declared length)`, or `Failed(reason)`. The rules it carries come from the source's `HttpApiConfig`:
 
-- The URL follows the source's trust rule: `https` with `trust_pem`, or plain `http` to a loopback host. Any other URL is `Failed`, and no request is sent. The bearer token and the timeout are the source's.
+- The URL follows the source's trust rule: `https` with `trust_pem`, or plain `http` to a loopback host. Any other URL is `Failed`, and no request is sent. The token provider and the timeout are the source's.
 - A transport error, a timeout, HTTP 429 and any 5xx are retried. The wait doubles from `backoff_base` up to `backoff_cap`. A `Retry-After` in seconds replaces the backoff, capped by the same `backoff_cap`. After `max_attempts` tries the call is `Failed`.
 - Any other 4xx fails at once, with no retry.
 - A body over `cap` is `OverCap`. It is never read whole into memory. A declared `Content-Length` over the cap is refused before the body is read, and a body with no length stops being read once it passes the cap. It is not retried.
@@ -48,6 +48,20 @@ The list path and `fetch_item` run every request through one attempt loop, `Item
 Proof: `tests/fetch_item.rs` runs each rule against an in-process HTTP server on a test clock. It needs no database.
 
 Defeat run, 5 November 2026: making the loop retry a 404 (`retried_status` in `src/http.rs`) fails `a_404_fails_after_one_attempt_with_no_retry` and `the_source_and_the_one_off_call_share_the_same_policy`.
+
+## The bearer token
+
+Status: built in feature `melt-http-client-credentials-token` (`docs/decisions.md`, 2026-11-13).
+
+The HTTP source takes its bearer token from a `melt_http::TokenProvider` (`docs/design/http.md`, "Token providers"):
+
+- `HttpApiConfig::token_provider` names the provider, such as `melt_http::oauth::ClientCredentials` for a Microsoft Graph source. The app turns on melt-http's `oauth` feature itself. melt-etl uses only the trait, so its database-free build is unchanged.
+- `HttpApiConfig::bearer` still takes a fixed token, wrapped in `melt_http::StaticToken`. A config that sets both is refused.
+- Each try of the list path and `fetch_item` asks the provider for the token. A provider that cannot give one fails the call: the provider has its own retry bound.
+- On a 401 under a provider that refreshes, the adapter calls `invalidate()` and retries that request once, at once and outside `max_attempts`. A second 401 is `SourceError::Unavailable` on the list path and `ItemBody::Failed` from `fetch_item`, and is never retried again. A 401 under a fixed token is not retried, as before.
+- The runner commits nothing of a page that failed this way, so the cursor stays where it was.
+
+Proof: `tests/token_provider.rs` (no database) and the `token_` tests in `tests/http_api.rs` (Postgres). Defeat run, 13 November 2026: with the 401 retry removed, the stale-token tests in both files fail.
 
 ## A worker turns `store` off
 

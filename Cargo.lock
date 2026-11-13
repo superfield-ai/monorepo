@@ -4925,6 +4925,7 @@ name = "melt-http"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "base64 0.23.1",
  "bytes",
  "http",
  "http-body-util",
@@ -4935,15 +4936,19 @@ dependencies = [
  "melt-core",
  "melt-cred",
  "melt-data",
+ "melt-lease",
  "melt-pg",
  "melt-runtime",
  "melt-test",
  "p256 0.14.0",
+ "ring",
  "rustls",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
  "tokio-rustls",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

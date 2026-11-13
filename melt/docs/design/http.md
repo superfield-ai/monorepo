@@ -200,13 +200,41 @@ Not built: HTTP routes for the password path in melt-http, a `melt` command that
 
 ## Features
 
-melt-http has one feature, `auth`, on by default (`origin_check` builds without it). `auth` brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `rate_limit_paths`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+melt-http has two features. `oauth`, off by default, is the client-credentials token provider ("Token providers" below). `auth` is on by default (`origin_check` builds without it). `auth` brings melt-auth: `bearer_auth` (which takes an `Authenticator`, "Bearer tokens" above), `BearerRefusal`, `rate_limit`, `rate_limit_paths`, `session_auth`, `session_auth_with`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
 
 With `default-features = false`, the client, the server, the router, request ids, spans, the cookie helpers, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
+
+`melt_http::check_url` is the outbound trust rule for a URL that a token or credential goes to: `https` with the caller's PEM authority, or plain `http` to a loopback host only. `melt_http::retry_delay` is the one retry wait: a backoff doubling up to a cap, or the server's `Retry-After` in seconds, never above the same cap. melt-etl's HTTP source and the token provider below both use them.
+
+## Token providers
+
+Status: built in feature `melt-http-client-credentials-token` (`docs/decisions.md`, 2026-11-13).
+
+An outbound caller gets its bearer token from a `melt_http::TokenProvider`: `token()` gives the token to send now, and `invalidate()` drops it after a 401, so the next `token()` fetches a fresh one. `refreshes()` says whether that can help. A caller retries a 401 once only when it is true.
+
+| Provider | Use |
+| --- | --- |
+| `StaticToken` | One fixed token, as `ClientBuilder::bearer` sends. `invalidate()` does nothing, and `refreshes()` is false. |
+| `RefreshingToken` | A token that expires. It calls a fetch function, caches the token until `expires_in` minus the skew (5 minutes by default, never below 30 seconds), and runs at most one fetch at a time: a caller that arrives during a fetch waits and takes its token. |
+| `oauth::ClientCredentials` (feature `oauth`) | An OAuth 2.0 client-credentials grant over a `RefreshingToken`. |
+
+`AccessToken` has no `Display`, and its `Debug` shows only the length. `TokenError` carries no credential or token.
+
+### The client-credentials grant
+
+The `oauth` feature is off by default. It adds melt-lease (the lease client, never melt-cred), ring, sha2, base64 and zeroize.
+
+- **The request.** `ClientCredentials` posts `grant_type=client_credentials`, `client_id` and `scope`, form-encoded, to the token URL through `melt_http::Client`. `oauth::entra_token_url(tenant)` gives Entra ID's v2.0 endpoint, `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`. With `CredentialKind::Secret` it adds `client_secret`. With `CredentialKind::Certificate` it adds an RFC 7523 `client_assertion`: an RS256 JWT with `aud` the token URL, `iss` and `sub` the client id, a fresh `jti`, `nbf` and `iat` now, `exp` five minutes later, and an `x5t#S256` header, the base64url SHA-256 of the certificate. ring's `RsaKeyPair` signs it.
+- **Custody.** The lease scope holds the client secret, or one PEM bundle with the certificate and its RSA key (PKCS#8 or PKCS#1). Each fetch takes one lease, reads it once and revokes it, on a blocking thread, and nothing is written to disk. The provider takes no lease before the first `token()` call. The secret is held as `melt_lease::Secret` and dropped, zeroed, once the form body is built. The body sits in a zeroed buffer sized once, so it never reallocates. The config names only the lease socket and scope, the client id, the OAuth scope and the token URL.
+- **Trust and retries.** The token URL must pass `check_url` with the provider's own `trust_pem`. Transport errors, timeouts, 429 and 5xx are retried with `retry_delay`, up to `max_attempts` tries. One lease serves every try of one fetch. A 400 or 401 fails at once as `TokenError::Refused`, with the OAuth `error` code (only from the RFC 6749 set, else `other_error`) and the endpoint's correlation and trace ids (hex and dashes only). The endpoint's `error_description` is never kept, since an endpoint can echo the secret in it.
+- **Runtimes.** Each fetch builds its own `Client`. A provider shared by sources that each own a runtime then never reuses a pooled connection that belongs to another runtime.
+- **What it emits.** No tracing field and no telemetry attribute. Its errors are the only text it produces.
+
+Tests: unit tests in `src/token.rs` and `src/oauth.rs`, and `tests/oauth.rs` against a fake token endpoint on 127.0.0.1 and a real melt-cred lease socket. No Microsoft endpoint is ever called. The canary test runs every path with unique secret, key, assertion and token strings and checks that none shows in any `Debug`, error, or lease server log line.
 
 ## Bodies and multipart
 
