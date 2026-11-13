@@ -12,12 +12,17 @@ repository.workspace = true
 # `store` is the runner, the raw sink, and reconciliation: everything that needs Postgres and the KMS. A
 # database-free worker turns it off (`default-features = false`) and keeps the sources, the source contract, and
 # the runner `Config` (melt/docs/design/etl.md). The probe crate no-store-probe proves the split.
+#
+# `imap` is the IMAP source (`melt_etl::imap`) and its client, async-imap. It is on by default so a consumer that
+# ingests mail keeps it with no change. A consumer that ingests no mail turns it off and then has no async-imap and
+# no pin-utils in its tree (RUSTSEC-2026-0441; melt/docs/decisions.md, 13 November 2026).
 [features]
-default = ["store"]
+default = ["store", "imap"]
 store = ["dep:melt-pg", "dep:melt-cred"]
+imap = ["dep:async-imap"]
 
 [dependencies]
-async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
+async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"], optional = true }
 csv = "1.4"
 melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-cred = { version = "0.1.0", path = "../melt-cred", optional = true }
@@ -53,4 +58,9 @@ required-features = ["store"]
 
 [[test]]
 name = "imap_greenmail"
-required-features = ["store"]
+required-features = ["store", "imap"]
+
+# The IMAP adapter against a fake server needs only the IMAP source.
+[[test]]
+name = "imap_fake"
+required-features = ["imap"]
