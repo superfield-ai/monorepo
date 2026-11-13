@@ -19,7 +19,10 @@
 //! `ccsd` (feature `ccsd-broker`, tests only) puts a real CCSD Postgres broker in front of testpg: `BrokeredPg` returns
 //! the settings `melt-pg` reads in its default mode, and never the password (`docs/design/pg.md`, Testing through the
 //! broker). `AdminHashRelease` holds an app's first administrator password in a real CCSD and grants its Argon2id hash
-//! release, so a test drives `Passwords::bootstrap_admin` with no ccsd-core dependency (ccsd ADR 0012).
+//! release, so a test drives `Passwords::bootstrap_admin` with no ccsd-core dependency (ccsd ADR 0012). Its hash is
+//! Argon2id at 64 MiB and 3 passes, which an unoptimized debug build cannot derive inside a startup's 10 s read on a
+//! busy host: an app that uses it adds `[profile.dev.package.argon2]` and `[profile.dev.package.blake2]` with
+//! `opt-level = 3` to its workspace `Cargo.toml` (see `AdminHashRelease`).
 //!
 //! `live` is the live recording driver behind `melt fixtures record`: one named request to a real endpoint, with the
 //! credential read from a file the operator names, written through `record`. Only an operator runs it.

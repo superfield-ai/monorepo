@@ -4,9 +4,14 @@
 //!
 //! The defeat run grants the entry `socket-release` instead of `argon2id-hash`: CCSD refuses the hash release by name
 //! (`DeliveryMode`), and no administrator is stored.
+//!
+//! The startup-shaped test bounds the release an app's startup waits on: in a debug build, under host load, it answers
+//! well under the app's 10 s CCSD read only because the workspace builds `argon2` and `blake2` at `opt-level = 3`
+//! (Cargo.toml, `[profile.dev.package.argon2]`). Its defeat run removes those lines: the release then takes 20 s or
+//! more at load 35 to 67 on 16 cores, and the startup read ends in `WouldBlock`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use melt_auth::authenticator::{apply as apply_auth, RevocationStore};
 use melt_auth::password::{
@@ -30,6 +35,11 @@ use melt_test::ccsd::{
 use melt_test::password::{assert_absent, generate};
 
 const ADMIN: &str = "admin";
+/// The release a startup waits on stays under this, well inside the app's 10 s CCSD read.
+const RELEASE_BOUND: Duration = Duration::from_secs(3);
+/// CCSD core's release cost (`ccsd_core::password_hash`, `HASH_MEMORY_KIB`, `HASH_PASSES`, `HASH_LANES`), unchanged by
+/// the debug-build speed-up.
+const RELEASE_COST: &str = "$argon2id$v=19$m=65536,t=3,p=1$";
 const IP: &str = "198.51.100.11";
 
 fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
@@ -221,4 +231,46 @@ fn defeat_run_an_entry_granted_socket_release_instead_of_argon2id_hash_is_refuse
     );
     assert_absent("the refusal", &format!("{err} {err:?} {why}"), &first);
     assert!(env.credentials().is_empty(), "no administrator is stored");
+}
+
+#[test]
+fn startup_through_a_ten_second_client_gets_the_full_cost_release_well_inside_its_read() {
+    let env = Env::new();
+    let first = generate(24);
+    let ccsd = AdminHashRelease::start(&first);
+    // One connection with the read timeout an app's startup passes (AdminHashRelease's documented caller).
+    let mut startup = client(&ccsd);
+    let started = Instant::now();
+    let (released, _) = startup.password_hash_release(ccsd.path()).unwrap();
+    let took = started.elapsed();
+    eprintln!("hash release answered in {} ms", took.as_millis());
+    assert!(
+        took < RELEASE_BOUND,
+        "the hash release took {took:?}, the bound is {RELEASE_BOUND:?}: is Cargo.toml's \
+         [profile.dev.package.argon2] opt-level = 3 still there?"
+    );
+    assert!(
+        released.starts_with(RELEASE_COST),
+        "released at the production cost"
+    );
+    drop(released);
+    let started = Instant::now();
+    assert_eq!(
+        env.passwords()
+            .bootstrap_admin(ADMIN, &mut startup, ccsd.path())
+            .unwrap(),
+        Bootstrap::Created
+    );
+    eprintln!(
+        "bootstrap_admin answered in {} ms",
+        started.elapsed().as_millis()
+    );
+    let rows = env.credentials();
+    assert_eq!(rows.len(), 1, "one administrator");
+    let phc = rows[0][1].as_deref().unwrap();
+    assert!(
+        phc.starts_with(RELEASE_COST),
+        "stored at the production cost"
+    );
+    assert_absent("the stored hash", phc, &first);
 }
