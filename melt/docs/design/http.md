@@ -222,7 +222,7 @@ With `default-features = false`, the client, the server, the router, request ids
 
 ## Client
 
-`melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
+`melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no operating system roots. The one exception is opt-in: `ClientBuilder::trust_public_roots()` trusts the Mozilla root set compiled in from `webpki-roots` for a public endpoint, exclusive with caller PEM, and the `trust_public_roots` field of the oauth, HTTP API and Graph configs sets it. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client, and its 2026-11-13 amendment.
 
 `melt_http::check_url` is the outbound trust rule for a URL that a token or credential goes to: `https` with the caller's PEM authority, or plain `http` to a loopback host only. `melt_http::retry_delay` is the one retry wait: a backoff doubling up to a cap, or the server's `Retry-After` in seconds, never above the same cap. melt-etl's HTTP source and the token provider below both use them.
 

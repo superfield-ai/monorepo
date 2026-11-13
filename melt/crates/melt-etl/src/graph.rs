@@ -58,8 +58,13 @@ pub struct GraphDeltaConfig {
     pub drive_id: String,
     /// Where each request's bearer token comes from, such as `melt_http::oauth::ClientCredentials`.
     pub token_provider: Arc<dyn TokenProvider>,
-    /// The certificate authorities trusted for `https`, as PEM. There are no system roots.
+    /// The certificate authorities trusted for `https`, as PEM. There are no operating system roots; the one
+    /// exception is the opt-in `trust_public_roots`, which this excludes.
     pub trust_pem: Option<Vec<u8>>,
+    /// Trust the Mozilla root set compiled into melt-http for `https` to Microsoft Graph
+    /// (`melt_http::ClientBuilder::trust_public_roots`). Off by default. Exclusive with `trust_pem`: `check()` refuses
+    /// both, through `HttpApiConfig::check`.
+    pub trust_public_roots: bool,
     /// Sent as `$top` on the first request of a full round. `None` leaves the page size to Graph.
     pub page_size: Option<usize>,
     pub timeout: Duration,
@@ -83,6 +88,7 @@ impl GraphDeltaConfig {
             drive_id: drive_id.into(),
             token_provider,
             trust_pem: None,
+            trust_public_roots: false,
             page_size: None,
             timeout: Duration::from_secs(30),
             max_attempts: 5,
@@ -97,6 +103,7 @@ impl GraphDeltaConfig {
         HttpApiConfig {
             token_provider: Some(self.token_provider.clone()),
             trust_pem: self.trust_pem.clone(),
+            trust_public_roots: self.trust_public_roots,
             timeout: self.timeout,
             max_attempts: self.max_attempts,
             backoff_base: self.backoff_base,
@@ -143,6 +150,7 @@ impl fmt::Debug for GraphDeltaConfig {
             .field("drive_id", &self.drive_id)
             .field("token_provider", &self.token_provider)
             .field("trusted", &self.trust_pem.is_some())
+            .field("trust_public_roots", &self.trust_public_roots)
             .field("page_size", &self.page_size)
             .finish_non_exhaustive()
     }
@@ -450,6 +458,29 @@ mod tests {
                 ..cfg("http://127.0.0.1:9/v1.0")
             },
             "page_size",
+        );
+    }
+
+    #[test]
+    fn config_check_takes_public_roots_alone_and_refuses_both_trust_options() {
+        let public = GraphDeltaConfig {
+            trust_public_roots: true,
+            ..cfg("https://graph.microsoft.com/v1.0")
+        };
+        assert_eq!(public.check(), Ok(()));
+        let s = GraphDeltaSource::new(public).expect("a public-roots source builds");
+        assert!(s
+            .check_link("https://graph.microsoft.com/v1.0/drives/x/root/delta?token=a")
+            .is_ok());
+        let both = GraphDeltaConfig {
+            trust_pem: Some(b"pem".to_vec()),
+            trust_public_roots: true,
+            ..cfg("https://graph.microsoft.com/v1.0")
+        };
+        let e = both.check().unwrap_err();
+        assert!(
+            e.contains("trust_pem") && e.contains("trust_public_roots"),
+            "{e}"
         );
     }
 
