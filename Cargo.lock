@@ -4948,6 +4948,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "uuid",
+ "webpki-roots 1.0.10",
  "zeroize",
 ]
 

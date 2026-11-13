@@ -3,9 +3,12 @@
 //! trust from one explicit authority, W3C trace context and request id propagation, a bearer
 //! token, and a deadline for the whole call.
 //!
-//! Trust is the authorities the caller passes as PEM. There are no system roots and no switch
-//! that turns verification off. A client built without trust refuses `https` URLs before it
-//! connects, so a missing authority is a clear error, not a handshake failure.
+//! Trust is the authorities the caller passes as PEM, or, opted into with
+//! `ClientBuilder::trust_public_roots`, the Mozilla root set compiled in from the `webpki-roots`
+//! crate for a public endpoint (melt/docs/decisions.md, 2026-11-13, the amendment of 2026-10-09).
+//! A client trusts one or the other, never both. There are no operating system roots and no
+//! switch that turns verification off. A client built without trust refuses `https` URLs before
+//! it connects, so a missing authority is a clear error, not a handshake failure.
 
 use std::fmt;
 use std::sync::Arc;
@@ -53,17 +56,43 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+/// Where a client's `https` trust comes from: nothing, the caller's PEM, or the public roots.
+enum Trust {
+    None,
+    Pem(rustls::RootCertStore),
+    Public,
+}
+
+/// The error for a second trust source: a client trusts the caller's PEM or the public roots, never both.
+fn both_trust() -> ClientError {
+    ClientError::BadTrust(
+        "trust_pem and trust_public_roots are exclusive: a client trusts the caller's PEM or the public roots, never both"
+            .into(),
+    )
+}
+
+/// The Mozilla root set compiled in from `webpki-roots`, for a client built with `trust_public_roots`.
+fn public_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    }
+}
+
 /// Settings for a `Client`.
 pub struct ClientBuilder {
-    roots: Option<rustls::RootCertStore>,
+    trust: Trust,
     timeout: Duration,
     connect_timeout: Duration,
     bearer: Option<String>,
 }
 
 impl ClientBuilder {
-    /// Trust the certificate authorities in this PEM for `https`. Nothing else is trusted.
+    /// Trust the certificate authorities in this PEM for `https`. Nothing else is trusted. After
+    /// `trust_public_roots` it returns `ClientError::BadTrust`.
     pub fn trust_pem(mut self, ca_pem: &[u8]) -> Result<ClientBuilder, ClientError> {
+        if !matches!(self.trust, Trust::None) {
+            return Err(both_trust());
+        }
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(ca_pem) {
             let cert = cert.map_err(|e| ClientError::BadTrust(e.to_string()))?;
@@ -76,7 +105,19 @@ impl ClientBuilder {
                 "no certificate found in the PEM".into(),
             ));
         }
-        self.roots = Some(roots);
+        self.trust = Trust::Pem(roots);
+        Ok(self)
+    }
+
+    /// Trust the Mozilla root set compiled in from the `webpki-roots` crate for `https`, for a
+    /// public endpoint. Never an operating system store. Opt-in: a client without it or
+    /// `trust_pem` still refuses `https`. After `trust_pem` it returns `ClientError::BadTrust`,
+    /// so a link that trusts one private authority is never widened to the public set.
+    pub fn trust_public_roots(mut self) -> Result<ClientBuilder, ClientError> {
+        if !matches!(self.trust, Trust::None) {
+            return Err(both_trust());
+        }
+        self.trust = Trust::Public;
         Ok(self)
     }
 
@@ -100,8 +141,12 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Client {
-        let trusted = self.roots.is_some();
-        let roots = self.roots.unwrap_or_else(rustls::RootCertStore::empty);
+        let trusted = !matches!(self.trust, Trust::None);
+        let roots = match self.trust {
+            Trust::None => rustls::RootCertStore::empty(),
+            Trust::Pem(roots) => roots,
+            Trust::Public => public_roots(),
+        };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -182,7 +227,7 @@ impl ClientResponse {
 impl Client {
     pub fn builder() -> ClientBuilder {
         ClientBuilder {
-            roots: None,
+            trust: Trust::None,
             timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
             bearer: None,
@@ -296,8 +341,9 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// The outbound trust rule for a URL that a credential or a bearer token is sent to. Plain `http` goes only to a
-/// loopback host, so a credential never crosses a network in the clear. `https` needs the caller's PEM authority
-/// (`trusted`), since there are no system roots. `what` names the URL in the error.
+/// loopback host, so a credential never crosses a network in the clear. `https` needs trust (`trusted`): the caller's
+/// PEM authority or the opt-in public roots, since there are no operating system roots. `what` names the URL in the
+/// error.
 pub fn check_url(what: &str, url: &str, trusted: bool) -> Result<(), String> {
     if url.is_empty() {
         return Err(format!("{what} must not be empty"));
@@ -311,11 +357,11 @@ pub fn check_url(what: &str, url: &str, trusted: bool) -> Result<(), String> {
     match uri.scheme_str() {
         Some("https") if trusted => Ok(()),
         Some("https") => Err(format!(
-            "{what} is https, so the config needs trust_pem: there are no system roots"
+            "{what} is https, so the config needs trust_pem or trust_public_roots: nothing is trusted by default"
         )),
         Some("http") if is_loopback_host(host) => Ok(()),
         Some("http") => Err(format!(
-            "{what} is plain http to {host:?}, which is not loopback, so the bearer token would cross a network in the clear. Use https with trust_pem"
+            "{what} is plain http to {host:?}, which is not loopback, so the bearer token would cross a network in the clear. Use https with trust_pem or trust_public_roots"
         )),
         _ => Err(format!("{what} needs an http or https scheme")),
     }
@@ -358,4 +404,108 @@ fn chain(e: &dyn std::error::Error) -> String {
         cur = c.source();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subjects(store: &rustls::RootCertStore) -> Vec<Vec<u8>> {
+        store
+            .roots
+            .iter()
+            .map(|r| r.subject.as_ref().to_vec())
+            .collect()
+    }
+
+    /// The DER of an RDN sequence's CN value appears inside the subject, so a byte search finds the name.
+    fn holds(store: &rustls::RootCertStore, cn: &str) -> bool {
+        subjects(store)
+            .iter()
+            .any(|s| s.windows(cn.len()).any(|w| w == cn.as_bytes()))
+    }
+
+    #[test]
+    fn trust_public_roots_loads_the_bundled_mozilla_roots() {
+        let b = Client::builder()
+            .trust_public_roots()
+            .expect("public roots");
+        let store = match b.trust {
+            Trust::Public => public_roots(),
+            _ => panic!("trust_public_roots must select the public roots"),
+        };
+        assert_eq!(store.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+        assert!(store.len() > 100, "only {} anchors", store.len());
+        assert!(holds(&store, "ISRG Root X1"), "ISRG Root X1 missing");
+        assert!(holds(&store, "GTS Root R4"), "GTS Root R4 missing");
+    }
+
+    /// A self-signed authority from openssl, as the integration tests' make_certs does, so `trust_pem` accepts it.
+    fn test_ca() -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!("melt-http-unit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=melt-unit-ca",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign",
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("openssl runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pem = std::fs::read(dir.join("ca.pem")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        pem
+    }
+
+    fn is_both(r: Result<ClientBuilder, ClientError>) -> bool {
+        matches!(r, Err(ClientError::BadTrust(m)) if m.contains("trust_pem") && m.contains("trust_public_roots"))
+    }
+
+    #[test]
+    fn trust_pem_after_trust_public_roots_is_refused() {
+        let b = Client::builder()
+            .trust_public_roots()
+            .expect("public roots");
+        assert!(is_both(b.trust_pem(&test_ca())));
+    }
+
+    #[test]
+    fn trust_public_roots_after_trust_pem_is_refused() {
+        let b = Client::builder().trust_pem(&test_ca()).expect("test ca");
+        assert!(is_both(b.trust_public_roots()));
+    }
+
+    #[test]
+    fn check_url_names_both_trust_options_for_https() {
+        let e = check_url("the url", "https://api.example.com/v1", false).unwrap_err();
+        assert!(
+            e.contains("trust_pem") && e.contains("trust_public_roots"),
+            "{e}"
+        );
+        assert!(check_url("the url", "https://api.example.com/v1", true).is_ok());
+        assert!(check_url("the url", "http://api.example.com/v1", true).is_err());
+        assert!(check_url("the url", "http://127.0.0.1:8080/v1", false).is_ok());
+    }
 }
