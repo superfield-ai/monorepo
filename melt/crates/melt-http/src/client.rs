@@ -286,6 +286,68 @@ fn value(s: &str) -> Result<header::HeaderValue, ClientError> {
     header::HeaderValue::from_str(s).map_err(|e| ClientError::BadRequest(e.to_string()))
 }
 
+/// Whether `host` (as a URL gives it, IPv6 in brackets or not) is a loopback host.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The outbound trust rule for a URL that a credential or a bearer token is sent to. Plain `http` goes only to a
+/// loopback host, so a credential never crosses a network in the clear. `https` needs the caller's PEM authority
+/// (`trusted`), since there are no system roots. `what` names the URL in the error.
+pub fn check_url(what: &str, url: &str, trusted: bool) -> Result<(), String> {
+    if url.is_empty() {
+        return Err(format!("{what} must not be empty"));
+    }
+    let req =
+        request(Method::GET, url, empty()).map_err(|_| format!("{what} is not a usable URL"))?;
+    let uri = req.uri();
+    let Some(host) = uri.host().filter(|h| !h.is_empty()) else {
+        return Err(format!("{what} has no host"));
+    };
+    match uri.scheme_str() {
+        Some("https") if trusted => Ok(()),
+        Some("https") => Err(format!(
+            "{what} is https, so the config needs trust_pem: there are no system roots"
+        )),
+        Some("http") if is_loopback_host(host) => Ok(()),
+        Some("http") => Err(format!(
+            "{what} is plain http to {host:?}, which is not loopback, so the bearer token would cross a network in the clear. Use https with trust_pem"
+        )),
+        _ => Err(format!("{what} needs an http or https scheme")),
+    }
+}
+
+/// The wait before retry number `retry` (1 is the first retry): `base` doubled each time, never above `cap`.
+pub fn backoff(base: Duration, cap: Duration, retry: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(retry.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    base.saturating_mul(factor).min(cap)
+}
+
+/// `Retry-After` in delta seconds. An HTTP date, or anything else, is ignored and the backoff applies.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// The wait before retry number `retry`: the server's `Retry-After` when it gave one, else the backoff. Either way
+/// never more than `cap`, so a server cannot park the caller.
+pub fn retry_delay(
+    base: Duration,
+    cap: Duration,
+    retry: u32,
+    retry_after: Option<&str>,
+) -> Duration {
+    match retry_after.and_then(parse_retry_after) {
+        Some(d) => d.min(cap),
+        None => backoff(base, cap, retry),
+    }
+}
+
 /// hyper-util's error says only "client error (Connect)". The cause says why.
 fn chain(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
