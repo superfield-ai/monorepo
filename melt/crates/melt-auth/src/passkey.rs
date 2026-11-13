@@ -18,6 +18,14 @@
 //! - Assertions go through the existing [`LoginGuard`] and write an audit row for every success and failure.
 //!   A success that cannot be audited is refused.
 //!
+//! Public keys only on the old curve generation (RUSTSEC-2026-0387, `docs/decisions.md`, 2026-11-04, amended
+//! 13 November 2026). `webauthn_rp` 0.3.0 brings `p256` and `p384` 0.13 on `crypto-bigint` 0.5.5, which may branch
+//! on secret data and has no fixed release. This module hands that generation only the public keys stored in
+//! `passkey_credentials` and the signatures a client sends, to verify ES256 and ES384 assertions. It never creates,
+//! loads, or holds a private key, so no secret reaches the variable-time code. The only private keys in `melt-auth`
+//! are ES256 signing keys (`crate::token`, `crate::recovery_flow`) on `p256` 0.14, with `crypto-bigint` 0.7.6 or
+//! later.
+//!
 //! Counter policy: a stored counter above zero must be exceeded. A counter of zero reported again is
 //! accepted, because synced passkeys always send zero (`SignatureCounterEnforcement::Fail`).
 //!
