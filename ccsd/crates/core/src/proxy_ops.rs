@@ -90,6 +90,10 @@ pub(crate) struct ProxyUse {
     pub(super) path: String,
     /// Which broker kind opened it, so a reauthorization runs the same gate.
     pub(super) kind: GateKind,
+    /// The end of its last authorization window, the `expires_at` the broker
+    /// was given. A reauthorization refused as `StaleLiveness` before this
+    /// time keeps the record, so the broker may retry inside the window.
+    pub(super) window_end: u64,
 }
 
 /// Which static-key broker kind asks. An HTTP broker needs a valid adapter
@@ -241,6 +245,7 @@ impl Runtime {
                     broker_uid,
                     path: req.path.to_string(),
                     kind: GateKind::Http,
+                    window_end: out.expires_at,
                 },
             );
             Ok(out)
@@ -309,6 +314,16 @@ impl Inner {
         );
         let mut a = match r {
             Ok(a) => a,
+            // A late liveness observation is transient: the database broker's
+            // call waited in a queue on a loaded host. Inside the current
+            // window the record stays, so the broker's retry is decided on
+            // its own. Every other refusal, a stale one past the window, and
+            // any refusal of an HTTP stream end the request for good.
+            Err(Refusal::StaleLiveness)
+                if kind == GateKind::Postgres && g.inside_window(session_id, request_hash) =>
+            {
+                return Err(Refusal::StaleLiveness);
+            }
             Err(e) => {
                 g.proxy_uses.remove(&(session_id, request_hash));
                 return Err(e);
@@ -316,10 +331,25 @@ impl Inner {
         };
         a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
         let out = g.commit_proxy_intent(broker_uid, session_id, PROXY_REAUTH, request_hash, &a);
-        if out.is_err() {
-            g.proxy_uses.remove(&(session_id, request_hash));
+        match &out {
+            Ok(auth) => {
+                if let Some(u) = g.proxy_uses.get_mut(&(session_id, request_hash)) {
+                    u.window_end = auth.expires_at;
+                }
+            }
+            Err(_) => {
+                g.proxy_uses.remove(&(session_id, request_hash));
+            }
         }
         out
+    }
+
+    /// Whether the request's last authorization window has not ended yet.
+    fn inside_window(&self, session_id: [u8; 16], request_hash: [u8; 32]) -> bool {
+        let Some(u) = self.proxy_uses.get(&(session_id, request_hash)) else {
+            return false;
+        };
+        (self.cfg.clock)().max(self.high_water) < u.window_end
     }
 }
 
