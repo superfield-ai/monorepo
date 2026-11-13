@@ -7,6 +7,11 @@
 //! - `etl_manifest`: the item ids of every batch, for reconciliation.
 //! - `etl_raw`: the landing table. Append only, unique on `(source_key, epoch, item_id)`, payload encrypted.
 //! - `etl_quarantine`: items that could not be read, kept for an operator.
+//! - `etl_token_journal`: for a token source, every committed provider token beside its commit sequence, sealed by
+//!   the KMS, with a short digest. The sequence is `etl_journal.committed_pos`. Only the sequence is ever compared.
+//! - `etl_token_streams`: a token source's resync generation, part of its epoch (ETL-P-004).
+//!
+//! The token tables are new tables, so an existing `etl_journal` row needs no data move (database migration policy).
 
 use melt_pg::{Connection, PgError};
 
@@ -86,6 +91,23 @@ pub const ETL_DDL: &[&str] = &[
         at           TIMESTAMPTZ NOT NULL DEFAULT now(),
         reprocessed  BOOLEAN NOT NULL DEFAULT false,
         UNIQUE (source_key, epoch, item_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS etl_token_journal (
+        source_key  TEXT NOT NULL,
+        epoch       TEXT NOT NULL,
+        seq         BIGINT NOT NULL CHECK (seq > 0),
+        token       TEXT NOT NULL,
+        digest      TEXT NOT NULL,
+        round_end   BOOLEAN NOT NULL,
+        run_id      UUID,
+        at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (source_key, epoch, seq)
+    )",
+    "CREATE TABLE IF NOT EXISTS etl_token_streams (
+        source_key  TEXT PRIMARY KEY,
+        generation  BIGINT NOT NULL CHECK (generation >= 0),
+        reason      TEXT,
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
 ];
 

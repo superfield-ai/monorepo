@@ -44,6 +44,10 @@ name = "etl"
 required-features = ["store"]
 
 [[test]]
+name = "graph_delta"
+required-features = ["store"]
+
+[[test]]
 name = "http_api"
 required-features = ["store"]
 

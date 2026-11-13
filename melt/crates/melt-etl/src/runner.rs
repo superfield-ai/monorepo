@@ -10,9 +10,19 @@
 //! The sink and the journal share one Postgres, so "persist, then commit the cursor" is one transaction. A crash or
 //! a refused commit rolls both back: no loss, no duplicate, and the next run reads the same items again.
 //! The committed cursor only moves forward, and only to the last item actually persisted or quarantined.
+//!
+//! A token source (`TokenSource`, such as `graph::GraphDeltaSource`) goes through `Runner::run_tokens`: the same lock,
+//! epochs, sink, manifests and ledger, with a whole page as the batch. Its cursor is an opaque provider token, which
+//! cannot be compared, so the journal keeps its own commit sequence in `etl_journal.committed_pos` and the sealed token
+//! beside it in `etl_token_journal`. A commit names the sequence it read from and is refused unless that is still the
+//! committed one, so a token only ever replaces the token it was fetched from (ETL-P-002). The epoch is the source's
+//! identity plus a resync generation the journal records (ETL-P-004).
 
+use crate::config::escape_component;
 pub use crate::config::{Budget, Config, PoisonPolicy};
-use crate::source::{Cursor, Fetched, Item, Source, SourceError};
+use crate::source::{
+    token_digest, Continuation, Cursor, Fetched, Item, Source, SourceError, TokenError, TokenSource,
+};
 use melt_cred::kms::{Kms, KmsError};
 use melt_pg::{Connection, PgError};
 use sha2::{Digest, Sha256};
@@ -106,6 +116,61 @@ pub struct Report {
     pub halt_reason: Option<String>,
     /// True if this run found a new source identity and opened a new epoch.
     pub epoch_rolled_over: bool,
+}
+
+/// What `Runner::run_tokens` did. `run` is the ordinary report: its cursors carry the commit sequence as `position`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenReport {
+    pub run: Report,
+    /// The digest of the token committed last, never the token itself.
+    pub token_digest: Option<String>,
+    /// True when the run reached the end of a round and committed its delta token.
+    pub round_ended: bool,
+    /// Set when the provider refused the token: the run failed and recorded a resync.
+    pub resync: Option<String>,
+}
+
+/// The epoch of a token source: its identity plus the resync generation, so a resync is a new epoch (ETL-P-004).
+pub fn token_epoch(identity: &str, generation: i64) -> String {
+    format!("{}:r{generation}", escape_component(identity))
+}
+
+/// Commit a token in the caller's transaction: the commit sequence moves from `predecessor` to `predecessor + 1` and
+/// the sealed token is stored beside it. Refused unless `predecessor` is the committed sequence of `epoch`, so a token
+/// only replaces the one it was fetched from. Only the sequence is compared, never the token (ETL-P-002).
+#[allow(clippy::too_many_arguments)]
+pub fn advance_token(
+    conn: &mut Connection,
+    key: &str,
+    epoch: &str,
+    predecessor: i64,
+    sealed: &str,
+    digest: &str,
+    round_end: bool,
+    run_id: Option<&str>,
+) -> Result<i64, EtlError> {
+    let next = predecessor
+        .checked_add(1)
+        .ok_or_else(|| EtlError::Invariant("the commit sequence is exhausted".into()))?;
+    let (pred, nxt) = (predecessor.to_string(), next.to_string());
+    let r = conn.query(
+        "update etl_journal set committed_pos = $3::bigint, committed_tie = 0, updated_at = now() where source_key = $1 and epoch = $2 and committed_pos = $4::bigint",
+        &[Some(key), Some(epoch), Some(&nxt), Some(&pred)],
+    )?;
+    if r.affected() != Some(1) {
+        return Err(EtlError::Invariant(format!(
+            "the token commit names sequence {predecessor} as its predecessor, which is not the committed one, so someone else moved it"
+        )));
+    }
+    conn.query(
+        "insert into etl_journal_history (source_key, epoch, committed_pos, committed_tie, run_id) values ($1, $2, $3::bigint, 0, $4::uuid)",
+        &[Some(key), Some(epoch), Some(&nxt), run_id],
+    )?;
+    conn.query(
+        "insert into etl_token_journal (source_key, epoch, seq, token, digest, round_end, run_id) values ($1, $2, $3::bigint, $4, $5, $6::boolean, $7::uuid)",
+        &[Some(key), Some(epoch), Some(&nxt), Some(sealed), Some(digest), Some(if round_end { "true" } else { "false" }), run_id],
+    )?;
+    Ok(next)
 }
 
 /// Extension points around the commit. The default does nothing. A hook can refuse a commit, which rolls the
@@ -242,7 +307,16 @@ impl<'a> Runner<'a> {
             ));
         }
         let key = source.key();
-        let lock = lock_key(&key).to_string();
+        self.locked(&key, |r| r.run_locked(source, &key, hooks))
+    }
+
+    /// Hold the stream's advisory lock around `f` (ETL-D-009).
+    fn locked<T>(
+        &mut self,
+        key: &str,
+        f: impl FnOnce(&mut Self) -> Result<T, EtlError>,
+    ) -> Result<T, EtlError> {
+        let lock = lock_key(key).to_string();
         let got = self.conn.query(
             "select pg_try_advisory_lock($1::bigint)::text",
             &[Some(&lock)],
@@ -250,11 +324,291 @@ impl<'a> Runner<'a> {
         if got.rows[0][0].as_deref() != Some("true") {
             return Err(EtlError::Locked);
         }
-        let result = self.run_locked(source, &key, hooks);
+        let result = f(self);
         let _ = self
             .conn
             .query("select pg_advisory_unlock($1::bigint)", &[Some(&lock)]);
         result
+    }
+
+    /// Run one token source until its round ends, its budget is spent, or a poison item halts it. Each page is
+    /// persisted and its following token committed in one transaction. A run ends at the first round end, so a
+    /// delta feed is read once per run. `Config.overlap` must be 0: a token has no position to step back from, and a
+    /// replayed token is absorbed by the source's version-keyed item ids instead. `Config.batch` is not used: a page
+    /// is the batch, so `Budget::max_items` may be passed by up to one page.
+    ///
+    /// A provider that refuses the token (`TokenError::Resync`) ends the run as `SourceError::Contract`, with nothing
+    /// of that response committed. The run records a resync, so the next run opens a new epoch with no token and
+    /// starts a full round. The old epoch's rows are kept.
+    pub fn run_tokens(
+        &mut self,
+        source: &mut dyn TokenSource,
+        hooks: &mut dyn Hooks,
+    ) -> Result<TokenReport, EtlError> {
+        if self.cfg.overlap != 0 {
+            return Err(EtlError::Config(
+                "a token source has no position to step back from, so Config.overlap must be 0",
+            ));
+        }
+        let key = source.key();
+        self.locked(&key, |r| r.run_tokens_locked(source, &key, hooks))
+    }
+
+    fn generation(&mut self, key: &str) -> Result<i64, EtlError> {
+        let r = self.conn.query(
+            "select generation::text from etl_token_streams where source_key = $1",
+            &[Some(key)],
+        )?;
+        match r.rows.first() {
+            None => Ok(0),
+            Some(row) => row[0]
+                .as_deref()
+                .and_then(|g| g.parse().ok())
+                .ok_or_else(|| EtlError::Invariant("unreadable resync generation".into())),
+        }
+    }
+
+    fn record_resync(&mut self, key: &str, reason: &str) -> Result<(), EtlError> {
+        self.conn.query(
+            "insert into etl_token_streams (source_key, generation, reason) values ($1, 1, $2)
+             on conflict (source_key) do update set generation = etl_token_streams.generation + 1, reason = excluded.reason, updated_at = now()",
+            &[Some(key), Some(reason)],
+        )?;
+        Ok(())
+    }
+
+    fn token_context(key: &str, epoch: &str, seq: i64) -> String {
+        context(key, epoch, &format!("token:{seq}"))
+    }
+
+    /// The committed token of `epoch`, unsealed. Sequence 0 is the start of a full round, with no token.
+    fn load_token(&mut self, key: &str, epoch: &str, seq: i64) -> Result<Option<String>, EtlError> {
+        if seq == 0 {
+            return Ok(None);
+        }
+        let r = self.conn.query(
+            "select token from etl_token_journal where source_key = $1 and epoch = $2 and seq = $3::bigint",
+            &[Some(key), Some(epoch), Some(&seq.to_string())],
+        )?;
+        let Some(sealed) = r.rows.first().and_then(|row| row[0].clone()) else {
+            return Err(EtlError::Invariant(format!(
+                "the journal is at sequence {seq} but holds no token for it"
+            )));
+        };
+        let plain = self.kms.decrypt(
+            &self.cfg.kms_key_id,
+            &Self::token_context(key, epoch, seq),
+            &sealed,
+        )?;
+        String::from_utf8(plain.to_vec())
+            .map(Some)
+            .map_err(|_| EtlError::Invariant("the committed token is not UTF-8".into()))
+    }
+
+    fn run_tokens_locked(
+        &mut self,
+        source: &mut dyn TokenSource,
+        key: &str,
+        hooks: &mut dyn Hooks,
+    ) -> Result<TokenReport, EtlError> {
+        let started = Instant::now();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.conn.query(
+            "insert into etl_runs (run_id, source_key, epoch, start_pos, start_tie, status) values ($1::uuid, $2, '', 0, 0, 'running')",
+            &[Some(&run_id), Some(key)],
+        )?;
+        let setup = (|| -> Result<(Journal, bool, Option<String>), EtlError> {
+            let identity = source.identity()?;
+            let generation = self.generation(key)?;
+            let (journal, rolled) = self.settle_epoch(key, &token_epoch(&identity, generation))?;
+            let token = self.load_token(key, &journal.epoch, journal.cursor.position)?;
+            self.conn.query(
+                "update etl_runs set epoch = $2, start_pos = $3::bigint, start_tie = 0 where run_id = $1::uuid",
+                &[Some(&run_id), Some(&journal.epoch), Some(&journal.cursor.position.to_string())],
+            )?;
+            Ok((journal, rolled, token))
+        })();
+        let (journal, rolled, token) = match setup {
+            Ok(result) => result,
+            Err(e) => {
+                let _ = self.conn.batch_execute("rollback");
+                let _ = self.conn.query(
+                    "update etl_runs set status = 'failed', ended_at = now(), error = $2 where run_id = $1::uuid",
+                    &[Some(&run_id), Some(&e.to_string())],
+                );
+                return Err(e);
+            }
+        };
+        let start = Cursor::new(journal.cursor.position, 0);
+        let mut report = TokenReport {
+            run: Report {
+                run_id: run_id.clone(),
+                epoch: journal.epoch.clone(),
+                started_from: start,
+                ended_at: start,
+                fetched: 0,
+                persisted: 0,
+                duplicates: 0,
+                quarantined: 0,
+                batches: 0,
+                bytes: 0,
+                status: Status::Completed,
+                halt_reason: None,
+                epoch_rolled_over: rolled,
+            },
+            token_digest: token.as_deref().map(token_digest),
+            round_ended: false,
+            resync: None,
+        };
+        let outcome = self.loop_pages(source, key, &journal, token, &mut report, started, hooks);
+        match &outcome {
+            Ok(()) => self.finish_run(
+                &run_id,
+                &report.run,
+                report.run.status.as_str(),
+                report.run.halt_reason.as_deref(),
+            )?,
+            Err(e) => {
+                let _ = self.conn.batch_execute("rollback");
+                // The resync is recorded outside the page's transaction, which held nothing of the refused response.
+                // The run is marked failed either way, and a failed record is reported over the source error.
+                let recorded = match &report.resync {
+                    Some(reason) => self.record_resync(key, reason),
+                    None => Ok(()),
+                };
+                let _ = self.finish_run(&run_id, &report.run, "failed", Some(&e.to_string()));
+                recorded?;
+            }
+        }
+        outcome.map(|()| report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn loop_pages(
+        &mut self,
+        source: &mut dyn TokenSource,
+        key: &str,
+        journal: &Journal,
+        mut token: Option<String>,
+        report: &mut TokenReport,
+        started: Instant,
+        hooks: &mut dyn Hooks,
+    ) -> Result<(), EtlError> {
+        let mut seq = journal.cursor.position;
+        let mut fresh_items = 0u64;
+        let mut fresh_bytes = 0u64;
+        loop {
+            if self.cfg.budget.max_items.is_some_and(|m| fresh_items >= m)
+                || self.cfg.budget.max_bytes.is_some_and(|m| fresh_bytes >= m)
+                || self
+                    .cfg
+                    .budget
+                    .max_duration
+                    .is_some_and(|d| started.elapsed() >= d)
+            {
+                report.run.status = Status::Budget;
+                return Ok(());
+            }
+            let page = match source.fetch_page(token.as_deref()) {
+                Ok(page) => page,
+                Err(TokenError::Source(e)) => return Err(e.into()),
+                Err(TokenError::Resync(reason)) => {
+                    let msg = format!(
+                        "resync required: {reason}; nothing of that response is committed, and the next run opens a new epoch and starts a full round"
+                    );
+                    report.resync = Some(reason);
+                    return Err(SourceError::Contract(msg).into());
+                }
+            };
+            let next_seq = seq
+                .checked_add(1)
+                .ok_or_else(|| EtlError::Invariant("the commit sequence is exhausted".into()))?;
+            let mut items = page.items;
+            for (i, f) in items.iter_mut().enumerate() {
+                let c = Cursor::new(next_seq, i as i64 + 1);
+                match f {
+                    Fetched::Ok(item) => item.cursor = c,
+                    Fetched::Bad { cursor, .. } => *cursor = c,
+                }
+            }
+            if self.cfg.poison == PoisonPolicy::Halt {
+                if let Some(Fetched::Bad { id, reason, .. }) =
+                    items.iter().find(|f| matches!(f, Fetched::Bad { .. }))
+                {
+                    // A page is the unit of commit, so nothing of it is kept and the token stays where it was.
+                    report.run.halt_reason =
+                        Some(format!("item {id}: {reason}").chars().take(2000).collect());
+                    report.run.status = Status::Halted;
+                    return Ok(());
+                }
+            }
+            let round_end = matches!(page.next, Continuation::RoundEnd(_));
+            let next_token = page.next.token().to_string();
+            if items.is_empty() && token.as_deref() == Some(next_token.as_str()) {
+                // Nothing changed and the provider handed back the same token: nothing to commit.
+                report.round_ended = round_end;
+                report.run.status = Status::Completed;
+                return Ok(());
+            }
+            report.run.batches += 1;
+            let batch_no = report.run.batches;
+            let digest = token_digest(&next_token);
+            let sealed = self.kms.encrypt(
+                &self.cfg.kms_key_id,
+                &Self::token_context(key, &journal.epoch, next_seq),
+                next_token.as_bytes(),
+            )?;
+            self.conn.batch_execute("begin")?;
+            let body = (|| -> Result<Counts, EtlError> {
+                let counts =
+                    self.write_items(key, &journal.epoch, &report.run.run_id, &items, batch_no)?;
+                hooks.before_commit(batch_no).map_err(EtlError::Aborted)?;
+                advance_token(
+                    self.conn,
+                    key,
+                    &journal.epoch,
+                    seq,
+                    &sealed,
+                    &digest,
+                    round_end,
+                    Some(&report.run.run_id),
+                )?;
+                Ok(counts)
+            })();
+            let counts = match body {
+                Ok(counts) => {
+                    self.conn.batch_execute("commit")?;
+                    counts
+                }
+                Err(e) => {
+                    let _ = self.conn.batch_execute("rollback");
+                    return Err(e);
+                }
+            };
+            let bytes: u64 = items
+                .iter()
+                .map(|f| match f {
+                    Fetched::Ok(i) => i.payload.len() as u64,
+                    Fetched::Bad { .. } => 0,
+                })
+                .sum();
+            report.run.fetched += items.len() as u64;
+            report.run.persisted += counts.persisted;
+            report.run.duplicates += counts.duplicates;
+            report.run.quarantined += counts.quarantined;
+            report.run.bytes += bytes;
+            fresh_items += items.len() as u64;
+            fresh_bytes += bytes;
+            seq = next_seq;
+            report.run.ended_at = Cursor::new(seq, 0);
+            report.token_digest = Some(digest);
+            token = Some(next_token);
+            if round_end {
+                report.round_ended = true;
+                report.run.status = Status::Completed;
+                return Ok(());
+            }
+        }
     }
 
     fn run_locked(
@@ -480,6 +834,37 @@ impl<'a> Runner<'a> {
         last: Cursor,
         hooks: &mut dyn Hooks,
     ) -> Result<Counts, EtlError> {
+        let counts = self.write_items(key, &journal.epoch, run_id, items, batch_no)?;
+        hooks.before_commit(batch_no).map_err(EtlError::Aborted)?;
+        // The commit point moves forward, in the same transaction, and only forward (ETL-P-002).
+        if last > committed {
+            let r = self.conn.query(
+                "update etl_journal set committed_pos = $3::bigint, committed_tie = $4::bigint, updated_at = now() where source_key = $1 and epoch = $2 and (committed_pos, committed_tie) < ($3::bigint, $4::bigint)",
+                &[Some(key), Some(&journal.epoch), Some(&last.position.to_string()), Some(&last.tie.to_string())],
+            )?;
+            if r.affected() != Some(1) {
+                return Err(EtlError::Invariant(
+                    "the committed cursor would not move forward, so someone else moved it".into(),
+                ));
+            }
+            self.conn.query(
+                "insert into etl_journal_history (source_key, epoch, committed_pos, committed_tie, run_id) values ($1, $2, $3::bigint, $4::bigint, $5::uuid)",
+                &[Some(key), Some(&journal.epoch), Some(&last.position.to_string()), Some(&last.tie.to_string()), Some(run_id)],
+            )?;
+        }
+        Ok(counts)
+    }
+
+    /// Persist a batch into the sink or quarantine, and write its manifest. The caller holds the transaction and
+    /// commits the cursor after it.
+    fn write_items(
+        &mut self,
+        key: &str,
+        epoch: &str,
+        run_id: &str,
+        items: &[Fetched],
+        batch_no: u32,
+    ) -> Result<Counts, EtlError> {
         let mut counts = Counts::default();
         let mut ids = Vec::with_capacity(items.len());
         for f in items {
@@ -491,12 +876,12 @@ impl<'a> Runner<'a> {
                 }) => {
                     let sealed = self.kms.encrypt(
                         &self.cfg.kms_key_id,
-                        &context(key, &journal.epoch, id),
+                        &context(key, epoch, id),
                         payload,
                     )?;
                     let r = self.conn.query(
                         "insert into etl_raw (source_key, epoch, item_id, cursor_pos, cursor_tie, run_id, payload) values ($1, $2, $3, $4::bigint, $5::bigint, $6::uuid, $7) on conflict (source_key, epoch, item_id) do nothing",
-                        &[Some(key), Some(&journal.epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(&sealed)],
+                        &[Some(key), Some(epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(&sealed)],
                     )?;
                     match r.affected() {
                         Some(1) => counts.persisted += 1,
@@ -518,14 +903,14 @@ impl<'a> Runner<'a> {
                     let sealed = match raw {
                         Some(bytes) => Some(self.kms.encrypt(
                             &self.cfg.kms_key_id,
-                            &context(key, &journal.epoch, id),
+                            &context(key, epoch, id),
                             bytes,
                         )?),
                         None => None,
                     };
                     let r = self.conn.query(
                         "insert into etl_quarantine (source_key, epoch, item_id, cursor_pos, cursor_tie, run_id, reason, raw) values ($1, $2, $3, $4::bigint, $5::bigint, $6::uuid, $7, $8) on conflict (source_key, epoch, item_id) do nothing",
-                        &[Some(key), Some(&journal.epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(reason), sealed.as_deref()],
+                        &[Some(key), Some(epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(reason), sealed.as_deref()],
                     )?;
                     match r.affected() {
                         Some(1) => counts.quarantined += 1,
@@ -551,23 +936,6 @@ impl<'a> Runner<'a> {
             self.conn.query(
                 "insert into etl_manifest (run_id, batch_no, item_count, digest, item_ids) values ($1::uuid, $2::int, $3::int, $4, $5::text[])",
                 &[Some(run_id), Some(&batch_no.to_string()), Some(&ids.len().to_string()), Some(&digest_of(&ids)), Some(&text_array(&ids))],
-            )?;
-        }
-        hooks.before_commit(batch_no).map_err(EtlError::Aborted)?;
-        // The commit point moves forward, in the same transaction, and only forward (ETL-P-002).
-        if last > committed {
-            let r = self.conn.query(
-                "update etl_journal set committed_pos = $3::bigint, committed_tie = $4::bigint, updated_at = now() where source_key = $1 and epoch = $2 and (committed_pos, committed_tie) < ($3::bigint, $4::bigint)",
-                &[Some(key), Some(&journal.epoch), Some(&last.position.to_string()), Some(&last.tie.to_string())],
-            )?;
-            if r.affected() != Some(1) {
-                return Err(EtlError::Invariant(
-                    "the committed cursor would not move forward, so someone else moved it".into(),
-                ));
-            }
-            self.conn.query(
-                "insert into etl_journal_history (source_key, epoch, committed_pos, committed_tie, run_id) values ($1, $2, $3::bigint, $4::bigint, $5::uuid)",
-                &[Some(key), Some(&journal.epoch), Some(&last.position.to_string()), Some(&last.tie.to_string()), Some(run_id)],
             )?;
         }
         Ok(counts)
