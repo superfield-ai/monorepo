@@ -11,31 +11,42 @@
 id = "RUSTSEC-2026-0367"
 crate = "zip"
 reason = """zip 7.2.0 comes only from candle-core 0.10.2 (nexum's embedder), which requires zip ^7.2.0. \
-The fix is zip >= 9.0.0, and the newest candle-core, 0.11.0, still requires zip ^8.6.0, so no \
-compatible fixed version exists. The advisory is about ZipArchive::extract writing SUID/SGID bits. \
-candle-core only opens .npz and .pth archives with ZipArchive::new and by_name, and never calls \
-extract. The monorepo depends on zip through candle-core only. Re-checked 19 October 2026: \
-candle-core 0.11.0 still requires zip ^8.6.0, though zip 9.0.5 exists."""
+The fix is zip >= 9.0.0. candle-core 0.11.1 requires zip ^9.1.3 and would clear this entry with \
+0368, 0369 and 0429, but neither candle-core 0.11.x nor zip 9 is in the offline crate cache, and \
+the bump needs the network and a check of nexum's embeddings. The advisory is about \
+ZipArchive::extract writing SUID/SGID bits. candle-core only opens .npz and .pth archives with \
+ZipArchive::new and by_name, and never calls extract. The monorepo depends on zip through \
+candle-core only. Re-checked 13 November 2026 (monorepo-advisory-db-pin-and-november-advisories)."""
 review_by = "2027-04-16"
 
 [[ignore]]
 id = "RUSTSEC-2026-0368"
 crate = "zip"
 reason = """zip 7.2.0 comes only from candle-core 0.10.2, which requires zip ^7.2.0. The fix is \
-zip >= 9.0.0, and candle-core 0.11.0 still requires zip ^8.6.0. The advisory is about \
-ZipArchive::extract creating symbolic links outside the destination. candle-core never calls \
-extract. Re-checked 19 October 2026: candle-core 0.11.0 still requires zip ^8.6.0."""
+zip >= 9.0.0, which candle-core 0.11.1 (zip ^9.1.3) brings, but that bump needs the network. The \
+advisory is about ZipArchive::extract creating symbolic links outside the destination. \
+candle-core never calls extract. Re-checked 13 November 2026."""
 review_by = "2027-04-16"
 
 [[ignore]]
 id = "RUSTSEC-2026-0369"
 crate = "zip"
 reason = """zip 7.2.0 comes only from candle-core 0.10.2, which requires zip ^7.2.0. The fix is \
-zip >= 9.0.0, and candle-core 0.11.0 still requires zip ^8.6.0. The advisory is about \
-ZipArchive::extract and ZipStreamReader::extract applying permissions through symbolic links. \
-candle-core never calls either. Re-checked 19 October 2026: candle-core 0.11.0 still requires zip \
-^8.6.0."""
+zip >= 9.0.0, which candle-core 0.11.1 (zip ^9.1.3) brings, but that bump needs the network. The \
+advisory is about ZipArchive::extract and ZipStreamReader::extract applying permissions through \
+symbolic links. candle-core never calls either. Re-checked 13 November 2026."""
 review_by = "2027-04-16"
+
+[[ignore]]
+id = "RUSTSEC-2026-0429"
+crate = "zip"
+reason = """zip 7.2.0 comes only from candle-core 0.10.2, which requires zip ^7.2.0. The fix is \
+zip >= 9.0.0, which candle-core 0.11.1 (zip ^9.1.3) brings, but neither is in the offline crate \
+cache, so the bump needs the network and a check of nexum's embeddings. The advisory is \
+ZipArchive::extract aborting the process when a symlink entry declares a huge size. candle-core \
+only opens .npz and .pth archives with ZipArchive::new and by_name, and never calls extract. \
+Added 13 November 2026 (monorepo-advisory-db-pin-and-november-advisories)."""
+review_by = "2027-05-10"
 
 [[ignore]]
 id = "RUSTSEC-2024-0436"
@@ -75,6 +86,39 @@ reason = """rsa 0.9.10 comes only from webauthn_rp 0.3.0, the WebAuthn verifier 
 passkeys (melt/docs/decisions.md, 4 November 2026). No fixed rsa version exists. The advisory is \
 the Marvin timing side channel on RSA decryption and signing with a private key. webauthn_rp only \
 verifies RS256 signatures with a public key, and melt-auth holds no RSA private key, so the leak is \
-not reachable. webauthn_rp cannot compile RSA out. Checked 4 November 2026: RUSTSEC-2026-0387 \
-(crypto-bigint 0.5.5) is not in the pinned advisory database, so it needs no entry yet."""
+not reachable. webauthn_rp cannot compile RSA out. Re-checked 13 November 2026: the pinned database now \
+has RUSTSEC-2026-0387 (crypto-bigint), which has its own interim entry below."""
 review_by = "2027-05-03"
+
+# Interim entries. Each names the feature that owns the fix. That feature deletes or rewrites its
+# entry when it merges, because an entry that matches no finding fails the gate.
+
+[[ignore]]
+id = "RUSTSEC-2026-0387"
+crate = "crypto-bigint"
+reason = """Interim, owned by melt-auth-crypto-bigint-rustsec-2026-0387, which has not merged. \
+crypto-bigint 0.5.5 (elliptic-curve 0.13 under p256 and p384) and 0.7.5 (elliptic-curve 0.14 \
+under p256 0.14) have timing branches in operations meant to be constant time. The fix is \
+crypto-bigint >= 0.7.6. That feature moves the crates and deletes this entry. Added 13 November \
+2026 by monorepo-advisory-db-pin-and-november-advisories, so the gate passes on the new pin."""
+review_by = "2026-12-31"
+
+[[ignore]]
+id = "RUSTSEC-2026-0385"
+crate = "ctutils"
+reason = """Interim, owned by melt-auth-crypto-bigint-rustsec-2026-0387, which has not merged. \
+ctutils 0.4.2 (under aes-gcm 0.11 in melt-cred, and crypto-bigint 0.7) builds masks with a \
+branch on some targets. The fix is ctutils >= 0.4.4, which the crypto-bigint 0.7.6 bump brings. \
+That feature deletes this entry. Added 13 November 2026 by \
+monorepo-advisory-db-pin-and-november-advisories, so the gate passes on the new pin."""
+review_by = "2026-12-31"
+
+[[ignore]]
+id = "RUSTSEC-2026-0441"
+crate = "pin-utils"
+reason = """Interim, owned by melt-etl-pin-utils-rustsec-2026-0441, which has not merged. \
+Unmaintained, not vulnerable: the repository was archived on 1 October 2026. pin-utils 0.1.1 \
+comes only from async-imap 0.11.3 under melt-etl. That feature removes it and deletes this \
+entry. Added 13 November 2026 by monorepo-advisory-db-pin-and-november-advisories, so the gate \
+passes on the new pin."""
+review_by = "2026-12-31"
