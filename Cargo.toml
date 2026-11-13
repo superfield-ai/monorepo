@@ -134,3 +134,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# melt-test `AdminHashRelease` (feature melt-test-ccsd-admin-hash-release-fast-in-debug). CCSD core derives the
+# released administrator hash with Argon2id at 64 MiB, 3 passes (ccsd/crates/core/src/password_hash.rs). Unoptimized,
+# that took 1.8 s idle and 20 to 25 s at load 35 to 67 on 16 cores, past an app's 10 s CCSD read. Optimized, it takes
+# well under a second. The hash cost is unchanged. Cargo reads profiles only at a workspace root, so a consuming app
+# adds these lines to its own workspace Cargo.toml.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
