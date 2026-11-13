@@ -1432,7 +1432,7 @@ impl Authority for SlowEndCore {
     }
 
     fn reauthorize(&self, _: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
-        Err(Declined::Unavailable)
+        Err(Declined::Unavailable(CallPhase::Reply))
     }
 
     fn end(&self, connection_hash: [u8; 32]) {
@@ -2080,5 +2080,310 @@ fn a_failed_group_fsync_refuses_the_grant_and_stops_the_runtime() {
         rt.authorize_db_connection(BROKER, session, connect(2), live())
             .is_err(),
         "a grant after a failed fsync"
+    );
+}
+
+// ---- one transient reauthorization miss never cuts a valid connection -------
+
+/// What one scripted reauthorization does.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// Asks core.
+    Pass,
+    /// Answers this, without asking core.
+    Miss(Declined),
+    /// Waits this long, then asks core.
+    Slow(Duration),
+}
+
+/// Core in the same process, with its reauthorizations scripted: each call
+/// takes the next step, and every call past the script asks core.
+struct Scripted {
+    core: InProcessCore,
+    steps: std::sync::Mutex<std::collections::VecDeque<Step>>,
+    /// The first grant's window is stretched to this many seconds, so a slow
+    /// first reauthorization does not reach the window's end.
+    first_window_secs: Option<u64>,
+    reauths: AtomicU64,
+}
+
+impl Authority for Scripted {
+    fn connect(&self, c: DbConnect<'_>) -> Result<DbGrant, Declined> {
+        let mut g = self.core.connect(c)?;
+        if let Some(secs) = self.first_window_secs {
+            g.auth.expires_at = g.auth.authorized_at + secs;
+        }
+        Ok(g)
+    }
+
+    fn reauthorize(&self, connection_hash: [u8; 32]) -> Result<ProxyAuthorization, Declined> {
+        self.reauths.fetch_add(1, Ordering::SeqCst);
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or(Step::Pass);
+        match step {
+            Step::Pass => self.core.reauthorize(connection_hash),
+            Step::Miss(d) => Err(d),
+            Step::Slow(d) => {
+                std::thread::sleep(d);
+                self.core.reauthorize(connection_hash)
+            }
+        }
+    }
+
+    fn end(&self, connection_hash: [u8; 32]) {
+        self.core.end(connection_hash)
+    }
+}
+
+/// A broker in front of the shared Postgres whose reauthorizations follow
+/// `steps`, changed by `f` before it runs. Returns the broker and its
+/// authority, for the reauthorization count.
+fn scripted_broker(
+    e: &Env,
+    steps: &[Step],
+    first_window_secs: Option<u64>,
+    f: impl FnOnce(PgBroker) -> PgBroker,
+) -> (Running, Arc<Scripted>) {
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let time = Arc::clone(&e.time);
+    let authority = Arc::new(Scripted {
+        core: InProcessCore {
+            rt,
+            broker_uid: BROKER,
+            session_id: session,
+            live: Arc::new(move || Liveness {
+                incarnation_id: [101; 16],
+                observed_at: time.load(Ordering::SeqCst),
+            }),
+        },
+        steps: std::sync::Mutex::new(steps.iter().copied().collect()),
+        first_window_secs,
+        reauths: AtomicU64::new(0),
+    });
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let broker = {
+        let _g = tokio_rt.enter();
+        let a: Arc<dyn Authority> = authority.clone();
+        f(PgBroker::bind(e.broker_cfg(), a).unwrap())
+    };
+    let socket = broker.socket_path();
+    let keys = broker.cancel_keys();
+    tokio_rt.spawn(broker.run());
+    (
+        Running {
+            socket,
+            keys,
+            _rt: tokio_rt,
+        },
+        authority,
+    )
+}
+
+/// Holds one connection for `secs` seconds, asking once a second. Returns
+/// the first failure, with when it came.
+fn hold_for(c: &mut Client, secs: u64) -> Option<(Duration, String)> {
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(secs) {
+        std::thread::sleep(Duration::from_secs(1));
+        if let Err(err) = c.query("select current_user") {
+            return Some((begun.elapsed(), err));
+        }
+    }
+    None
+}
+
+/// A held connection whose first reauthorization misses with `miss` and
+/// whose later ones pass. With `defeat` the broker closes on the first miss,
+/// as before. Returns the held connection's first failure.
+fn one_miss(miss: Declined, defeat: bool) -> Option<(Duration, String)> {
+    let e = env();
+    let (b, authority) = scripted_broker(&e, &[Step::Miss(miss)], None, |b| {
+        if defeat {
+            b.defeat_close_on_first_miss()
+        } else {
+            b
+        }
+    });
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+    let failed = hold_for(&mut c, 9);
+    if failed.is_none() {
+        assert!(
+            authority.reauths.load(Ordering::SeqCst) >= 3,
+            "the connection was not reauthorized after the miss"
+        );
+    }
+    failed
+}
+
+#[test]
+fn a_held_connection_survives_one_unavailable_reauthorization() {
+    let failed = one_miss(Declined::Unavailable(CallPhase::Reply), false);
+    assert_eq!(failed, None, "one unanswered call cut a valid connection");
+}
+
+#[test]
+fn a_held_connection_survives_one_stale_liveness_reauthorization() {
+    let stale = crate::runtime::Refusal::StaleLiveness.code();
+    let failed = one_miss(Declined::Refused(stale), false);
+    assert_eq!(failed, None, "one late liveness cut a valid connection");
+}
+
+/// Defeat run: with the close on the first miss restored, the same single
+/// miss cuts the connection.
+#[test]
+fn defeat_run_closing_on_the_first_miss_cuts_the_held_connection() {
+    let failed = one_miss(Declined::Unavailable(CallPhase::Reply), true);
+    assert!(
+        failed.is_some(),
+        "the held connection survived the defeat run"
+    );
+}
+
+#[test]
+fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
+    let e = env();
+    let denied = crate::runtime::Refusal::Denied.code();
+    let (b, _) = scripted_broker(&e, &[Step::Miss(Declined::Refused(denied))], None, |b| b);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+    // Ask every 100 ms, so a query is in flight around the refusal.
+    let begun = Instant::now();
+    let err = loop {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Err(err) = c.query("select current_user") {
+            break err;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "the refused connection stayed open"
+        );
+    };
+    // The first reauthorization is due 2.5 s after the connection opened.
+    assert!(begun.elapsed() < Duration::from_secs(5), "closed late");
+    assert!(
+        err.contains("core refused the reauthorization")
+            && err.contains(&format!("refusal {denied}")),
+        "the workload got no reason, but {err:?}"
+    );
+}
+
+/// A held connection asks a query while a reauthorization is in flight for
+/// 3 s. Returns how long the query took.
+fn query_during_a_slow_reauthorization(defeat: bool) -> Result<Duration, String> {
+    let e = env();
+    let (b, authority) =
+        scripted_broker(&e, &[Step::Slow(Duration::from_secs(3))], Some(30), |b| {
+            if defeat {
+                b.defeat_reauthorize_inline()
+            } else {
+                b
+            }
+        });
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+    // The first reauthorization starts 2.5 s in and takes 3 s.
+    let begun = Instant::now();
+    while authority.reauths.load(Ordering::SeqCst) == 0 {
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "no reauthorization"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = Instant::now();
+    c.query("select current_user")?;
+    Ok(asked.elapsed())
+}
+
+#[test]
+fn a_query_is_answered_while_a_reauthorization_is_in_flight() {
+    let took = query_during_a_slow_reauthorization(false).expect("the query");
+    assert!(
+        took < Duration::from_secs(1),
+        "the query waited {took:?} for the reauthorization"
+    );
+}
+
+/// Defeat run: with the reauthorization awaited inside the relay, as before,
+/// the query sits unread until the call returns.
+#[test]
+fn defeat_run_a_reauthorization_awaited_in_the_relay_stalls_the_query() {
+    let took = query_during_a_slow_reauthorization(true).expect("the query");
+    assert!(
+        took >= Duration::from_secs(2),
+        "the query was answered in {took:?} during the defeat run"
+    );
+}
+
+/// Core keeps a database connection's record through a `StaleLiveness`
+/// refusal inside its window, so the broker's retry passes. A stale refusal
+/// past the window, and a definitive refusal, still end it.
+#[test]
+fn a_stale_reauthorization_inside_the_window_keeps_the_connection_for_a_retry() {
+    use crate::runtime::Refusal;
+    let e = env();
+    let (rt, session) = granting(&e, false);
+    let connect = |id: u8| DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [id; 16],
+    };
+    let live = |late: u64| Liveness {
+        incarnation_id: [101; 16],
+        observed_at: e.now() - late,
+    };
+    let unknown = Err(Refusal::Proxy(crate::runtime::ProxyFault::UnknownRequest));
+
+    // Stale inside the window: kept, and the retry passes.
+    let c = connect(1);
+    let hash = db_connect_hash(&c);
+    let grant = rt
+        .authorize_db_connection(BROKER, session, c, live(0))
+        .unwrap();
+    e.time.fetch_add(2, Ordering::SeqCst);
+    assert!(e.now() < grant.auth.expires_at);
+    assert_eq!(
+        rt.reauthorize_db_connection(BROKER, session, hash, live(6)),
+        Err(Refusal::StaleLiveness)
+    );
+    let again = rt
+        .reauthorize_db_connection(BROKER, session, hash, live(0))
+        .expect("the retry inside the window");
+    assert!(again.expires_at > grant.auth.expires_at);
+
+    // Stale past the window: removed.
+    e.time.store(again.expires_at, Ordering::SeqCst);
+    assert_eq!(
+        rt.reauthorize_db_connection(BROKER, session, hash, live(6)),
+        Err(Refusal::StaleLiveness)
+    );
+    assert_eq!(
+        rt.reauthorize_db_connection(BROKER, session, hash, live(0)),
+        unknown
+    );
+
+    // A definitive refusal inside the window: removed.
+    let c = connect(2);
+    let hash = db_connect_hash(&c);
+    rt.authorize_db_connection(BROKER, session, c, live(0))
+        .unwrap();
+    rt.deny(RESPONDER, Scope::Session(session)).unwrap();
+    assert_eq!(
+        rt.reauthorize_db_connection(BROKER, session, hash, live(0)),
+        Err(Refusal::Denied)
+    );
+    assert_eq!(
+        rt.reauthorize_db_connection(BROKER, session, hash, live(0)),
+        unknown
     );
 }

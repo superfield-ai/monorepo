@@ -16,7 +16,10 @@
 //! A connection held open keeps working for as long as the session is renewed: the broker has no per-connection
 //! lifetime. It reauthorizes each open connection every 2.5 seconds, and core decides those reauthorizations ahead of
 //! new connections, so other clients connecting on a slow disk no longer cut it (ccsd ADR 0013 step 5, feature
-//! `ccsd-broker-long-held-connection-drops`).
+//! `ccsd-broker-long-held-connection-drops`). A reauthorization core did not answer, or answered `StaleLiveness`, is
+//! tried again inside the current window, and bytes keep moving while one is in flight, so one slow call on a loaded
+//! host no longer cuts it either (feature `ccsd-broker-held-connection-still-reset-under-host-load`). The broker logs
+//! each miss and each cut to this process's standard error with the reason and a millisecond timestamp.
 //!
 //! [`TestCcsd`] is the lower level that `melt-cli`'s tests, `melt init-host`'s tests and Platform's deploy harness
 //! build on (`melt/crates/melt-cli/tests/support_ccsd` re-exports this module).

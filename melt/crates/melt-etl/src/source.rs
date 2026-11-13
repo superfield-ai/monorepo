@@ -9,7 +9,9 @@ use std::fmt;
 
 /// A position in a source's own order. Sources with one sequence use `tie = 0`. A timestamp with a
 /// tie-breaker uses the timestamp as `position` and the tie-breaker as `tie` (ETL-D-007). Never a page number
-/// (ETL-X-006). Ordered by position, then tie.
+/// (ETL-X-006 refuses page numbers). A provider-issued continuation or delta token is an item-level cursor ETL-X-006
+/// allows, but it cannot be compared, so it never goes in a `Cursor`: a [`TokenSource`] hands it to the runner, which
+/// meets ETL-P-002 with its own commit sequence (`docs/decisions.md`, 2026-11-13). Ordered by position, then tie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Cursor {
     pub position: i64,
@@ -133,6 +135,90 @@ pub trait Source {
         after: Cursor,
         limit: usize,
     ) -> Result<Vec<(String, Cursor)>, SourceError>;
+}
+
+/// Where a token source's next page comes from: more of the current round, or the end of the round.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Continuation {
+    /// The round goes on. The token (an OData `@odata.nextLink`) fetches the next page.
+    More(String),
+    /// The round is over. The token (an OData `@odata.deltaLink`) fetches every change made after this round.
+    RoundEnd(String),
+}
+
+impl Continuation {
+    pub fn token(&self) -> &str {
+        match self {
+            Continuation::More(t) | Continuation::RoundEnd(t) => t,
+        }
+    }
+}
+
+impl fmt::Debug for Continuation {
+    // A token is a capability to the provider's change stream, so only its digest is ever shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Continuation::More(t) => write!(f, "More({})", token_digest(t)),
+            Continuation::RoundEnd(t) => write!(f, "RoundEnd({})", token_digest(t)),
+        }
+    }
+}
+
+/// A short digest of a token: what logs, errors and the run ledger carry instead of the token itself.
+pub fn token_digest(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(token.as_bytes());
+    h.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+/// One page of a token source. The runner stamps each item's `cursor` with its own commit sequence and the item's
+/// place in the page, so whatever cursor the source sets is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenPage {
+    pub items: Vec<Fetched>,
+    pub next: Continuation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenError {
+    /// The source failed. Nothing advances.
+    Source(SourceError),
+    /// The provider refused the token for good (an OData 410 Gone or `resyncRequired`). The runner records a resync,
+    /// and the next run opens a new epoch with no token (ETL-P-004).
+    Resync(String),
+}
+
+impl From<SourceError> for TokenError {
+    fn from(e: SourceError) -> Self {
+        TokenError::Source(e)
+    }
+}
+
+/// A source whose only cursor is an opaque provider token, such as an OData delta feed (blueprint ETL-X-006,
+/// ETL-P-002, ETL-P-004). The runner drives it with `Runner::run_tokens`, through the same journal, sink, ledger
+/// and manifests as a [`Source`]. A page is the unit of commit: the runner persists the whole page and commits the
+/// token that follows it in one transaction, or neither.
+pub trait TokenSource {
+    /// A stable name for this stream. Part of every journal and lineage key.
+    fn key(&self) -> String;
+
+    /// Who the source is right now. The runner adds its own resync generation to make the epoch.
+    fn identity(&mut self) -> Result<String, SourceError>;
+
+    /// The page `token` names, or the first page of a full round when `token` is `None`. It must not advance the
+    /// provider: the same token asked again returns the same changes, or later state of the same items.
+    fn fetch_page(&mut self, token: Option<&str>) -> Result<TokenPage, TokenError>;
+
+    /// Reconciliation level 3 (ETL-D-008) lists what exists without content. A token feed cannot list what exists
+    /// after a point without replaying it, so the default refuses with a clear error. Levels 1 and 2 (the ledger and
+    /// the manifests) still hold for every token run.
+    fn enumerate_round(&mut self) -> Result<Vec<String>, SourceError> {
+        Err(SourceError::Contract(
+            "reconciliation level 3 (enumerate) is refused for a token source: a delta token cannot list what exists \
+             without replaying the feed; use the ledger and manifest checks (levels 1 and 2)"
+                .into(),
+        ))
+    }
 }
 
 /// A source held in memory. It is a reference adapter and the source used in tests: real ordering, real

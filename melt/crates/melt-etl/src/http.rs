@@ -6,7 +6,9 @@
 //!
 //! - The list endpoint answers `GET <list_url>?after=<position>&limit=<n>` (plus `after_tie=<tie>` when the API
 //!   orders ties by a numeric field) with a JSON array of elements in ascending order. The cursor is the element's
-//!   integer sort position, never a page number or an opaque page token (ETL-X-006).
+//!   integer sort position. ETL-X-006 refuses page numbers. A provider token is an item-level cursor ETL-X-006
+//!   allows, but it cannot be compared, so it must meet ETL-P-002 through the journal's own commit sequence: that is
+//!   `graph::GraphDeltaSource` and `Runner::run_tokens`, not this adapter (`docs/decisions.md`, 2026-11-13).
 //! - Identity is the collection's epoch as the API reports it: a response header, a field of an identity endpoint,
 //!   or a fixed label when the API has no reset notion. It is read at the start of a run and checked again on every
 //!   list response, the HTTP twin of the IMAP adapter's UIDVALIDITY check (ETL-P-004). A change mid-run is
@@ -19,9 +21,14 @@
 //!   `backoff_base` up to `backoff_cap`, honouring `Retry-After` capped by the same cap, at most `max_attempts`
 //!   tries. When the bound is spent the call is `SourceError::Unavailable`. Any other status, a body over
 //!   `max_response_bytes`, or a body that is not a JSON array fails at once, with no retry.
+//! - The bearer token comes from a `melt_http::TokenProvider` (`HttpApiConfig::token_provider`), such as
+//!   `melt_http::oauth::ClientCredentials`, which fetches and refreshes an OAuth 2.0 client-credentials token. A fixed
+//!   `HttpApiConfig::bearer` is wrapped in `melt_http::StaticToken`, so it keeps working as before. Each try asks the
+//!   provider for the token. On a 401 under a provider that refreshes, the adapter calls `invalidate()` and retries
+//!   that request once with a fresh token. A second 401, or a 401 under a fixed token, fails at once.
 //! - One item's body is fetched by URL with `fetch_item` (`ItemFetcher::fetch_item`, `HttpApiSource::fetch_item`, or
 //!   the one-off `fetch_item(cfg, url, cap)`). It runs through the same attempt loop as the list path, with the same
-//!   TLS trust, bearer, retry bound, backoff and `Retry-After` (ETL-P-004). Any 4xx but 429 is `ItemBody::Failed` at
+//!   TLS trust, token provider, 401 retry, retry bound, backoff and `Retry-After` (ETL-P-004). Any 4xx but 429 is `ItemBody::Failed` at
 //!   once. A body over the caller's cap is `ItemBody::OverCap` and is never read whole into memory (ETL-D-005).
 //! - An element that cannot be used (not an object, no usable id or position, over `max_item_bytes`) is
 //!   `Fetched::Bad`, so the runner's `Config.poison` decides whether to quarantine it or halt (ETL-D-006). A whole
@@ -43,11 +50,12 @@
 use crate::config::{escape_component, Config};
 use crate::source::{Cursor, Fetched, Item, Source, SourceError};
 use melt_core::Redacted;
-use melt_http::{Bytes, Client, ClientError, Method};
+pub use melt_http::{backoff, parse_retry_after, retry_delay};
+use melt_http::{check_url, Bytes, Client, ClientError, StaticToken, TokenProvider};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::fmt;
-use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The hard ceiling on `HttpApiConfig::max_overlap`, in positions.
@@ -72,7 +80,11 @@ pub struct HttpApiConfig {
     pub name: String,
     /// The list endpoint. `after`, `limit` and, with a tie field, `after_tie` are appended as query parameters.
     pub list_url: String,
+    /// A fixed bearer token, sent as a `melt_http::StaticToken`. Leave it `None` when `token_provider` is set.
     pub bearer: Option<Redacted<String>>,
+    /// Where each request's bearer token comes from, such as `melt_http::oauth::ClientCredentials`. On a 401 the
+    /// adapter calls `invalidate()` and retries that request once.
+    pub token_provider: Option<Arc<dyn TokenProvider>>,
     /// The certificate authorities trusted for `https`, as PEM. There are no system roots.
     pub trust_pem: Option<Vec<u8>>,
     pub identity: IdentitySource,
@@ -105,6 +117,7 @@ impl HttpApiConfig {
             name: name.into(),
             list_url: list_url.into(),
             bearer: None,
+            token_provider: None,
             trust_pem: None,
             identity,
             id_field: "id".into(),
@@ -125,6 +138,9 @@ impl HttpApiConfig {
     pub fn check(&self) -> Result<(), String> {
         if self.name.is_empty() {
             return Err("name must not be empty".into());
+        }
+        if self.bearer.is_some() && self.token_provider.is_some() {
+            return Err("set bearer or token_provider, not both".into());
         }
         let trusted = self.trust_pem.is_some();
         check_url("list_url", &self.list_url, trusted)?;
@@ -180,69 +196,13 @@ impl fmt::Debug for HttpApiConfig {
             .field("name", &self.name)
             .field("list_url", &self.list_url)
             .field("bearer", &self.bearer)
+            .field("token_provider", &self.token_provider)
             .field("trusted", &self.trust_pem.is_some())
             .field("identity", &self.identity)
             .field("page_size", &self.page_size)
             .field("max_attempts", &self.max_attempts)
             .field("max_overlap", &self.max_overlap)
             .finish_non_exhaustive()
-    }
-}
-
-fn is_loopback(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-/// Plain `http` goes only to a loopback host, so a bearer token never crosses a network in the clear. `https` needs
-/// the caller's PEM authority.
-fn check_url(what: &str, url: &str, trusted: bool) -> Result<(), String> {
-    if url.is_empty() {
-        return Err(format!("{what} must not be empty"));
-    }
-    let req = melt_http::request(Method::GET, url, melt_http::empty())
-        .map_err(|_| format!("{what} is not a usable URL"))?;
-    let uri = req.uri();
-    let Some(host) = uri.host().filter(|h| !h.is_empty()) else {
-        return Err(format!("{what} has no host"));
-    };
-    match uri.scheme_str() {
-        Some("https") if trusted => Ok(()),
-        Some("https") => Err(format!(
-            "{what} is https, so the config needs trust_pem: there are no system roots"
-        )),
-        Some("http") if is_loopback(host) => Ok(()),
-        Some("http") => Err(format!(
-            "{what} is plain http to {host:?}, which is not loopback, so the bearer token would cross a network in the clear. Use https with trust_pem"
-        )),
-        _ => Err(format!("{what} needs an http or https scheme")),
-    }
-}
-
-/// The wait before retry number `retry` (1 is the first retry): `base` doubled each time, never above `cap`.
-pub fn backoff(base: Duration, cap: Duration, retry: u32) -> Duration {
-    let factor = 1u32
-        .checked_shl(retry.saturating_sub(1))
-        .unwrap_or(u32::MAX);
-    base.saturating_mul(factor).min(cap)
-}
-
-/// `Retry-After` in delta seconds. An HTTP date, or anything else, is ignored and the backoff applies.
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
-}
-
-/// The wait before retry number `retry`: the server's `Retry-After` when it gave one, else the backoff. Either way
-/// never more than `cap`, so a server cannot park the run.
-pub fn retry_delay(
-    base: Duration,
-    cap: Duration,
-    retry: u32,
-    retry_after: Option<&str>,
-) -> Duration {
-    match retry_after.and_then(parse_retry_after) {
-        Some(d) => d.min(cap),
-        None => backoff(base, cap, retry),
     }
 }
 
@@ -491,6 +451,8 @@ enum Try {
         why: String,
         retry_after: Option<String>,
     },
+    /// HTTP 401. Retried once with a fresh token when the provider refreshes, else fatal.
+    Unauthorized,
     /// Never retried.
     Fatal(SourceError),
 }
@@ -510,7 +472,7 @@ pub enum ItemBody {
 
 type Sleep = std::sync::Arc<dyn Fn(Duration) + Send + Sync>;
 
-/// The HTTP transport of an [`HttpApiSource`]: its client (TLS trust, bearer, timeout), its runtime, and its one
+/// The HTTP transport of an [`HttpApiSource`]: its client (TLS trust, timeout), its token provider, its runtime, and its one
 /// attempt loop (ETL-P-004). The list path and [`ItemFetcher::fetch_item`] both run every GET through
 /// `with_retry`, so they share the retry bound, the doubling backoff, `Retry-After`, and the rule of what is retried.
 ///
@@ -519,10 +481,13 @@ pub struct ItemFetcher {
     // Declared before the runtime, so the pool is dropped while the runtime still exists.
     client: Client,
     rt: tokio::runtime::Runtime,
+    /// Where each try's bearer token comes from. `None` sends no `Authorization` header.
+    token: Option<Arc<dyn TokenProvider>>,
     trusted: bool,
     max_attempts: u32,
     backoff_base: Duration,
     backoff_cap: Duration,
+    max_response_bytes: usize,
     /// How a wait between tries is spent. `std::thread::sleep` unless a test sets its own clock.
     sleep: Sleep,
 }
@@ -531,6 +496,7 @@ impl fmt::Debug for ItemFetcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ItemFetcher")
             .field("client", &self.client)
+            .field("token", &self.token)
             .field("trusted", &self.trusted)
             .field("max_attempts", &self.max_attempts)
             .finish_non_exhaustive()
@@ -538,7 +504,7 @@ impl fmt::Debug for ItemFetcher {
 }
 
 impl ItemFetcher {
-    /// The transport an `HttpApiSource` with this config would use: the same TLS trust, bearer, timeout, retry
+    /// The transport an `HttpApiSource` with this config would use: the same TLS trust, token provider, timeout, retry
     /// bound and backoff. The config must pass `HttpApiConfig::check`.
     pub fn new(cfg: &HttpApiConfig) -> Result<ItemFetcher, String> {
         cfg.check()?;
@@ -555,16 +521,20 @@ impl ItemFetcher {
                 .trust_pem(pem)
                 .map_err(|e| format!("trust_pem: {e}"))?;
         }
-        if let Some(token) = &cfg.bearer {
-            builder = builder.bearer(token.expose().clone());
-        }
+        let token: Option<Arc<dyn TokenProvider>> = match (&cfg.token_provider, &cfg.bearer) {
+            (Some(p), _) => Some(p.clone()),
+            (None, Some(b)) => Some(Arc::new(StaticToken::new(b.expose().clone()))),
+            (None, None) => None,
+        };
         let client = {
             let _guard = rt.enter();
             builder.build()
         };
         Ok(ItemFetcher {
+            max_response_bytes: cfg.max_response_bytes,
             client,
             rt,
+            token,
             trusted: cfg.trust_pem.is_some(),
             max_attempts: cfg.max_attempts,
             backoff_base: cfg.backoff_base,
@@ -581,7 +551,9 @@ impl ItemFetcher {
 
     /// The one attempt loop (ETL-P-004). `attempt` is one try. A `Try::Again` is retried after
     /// `retry_delay` (the backoff, or the server's `Retry-After`, never above `backoff_cap`) until `max_attempts`
-    /// tries are spent, then the call is `SourceError::Unavailable`. A `Try::Fatal` ends it at once.
+    /// tries are spent, then the call is `SourceError::Unavailable`. A `Try::Fatal` ends it at once. A
+    /// `Try::Unauthorized` (HTTP 401) under a provider that refreshes calls `invalidate()` and tries once more with a
+    /// fresh token, at once and outside the retry bound. A second 401, or a 401 under a fixed token, ends it.
     fn with_retry<T, Fut>(
         &self,
         what: &str,
@@ -591,9 +563,29 @@ impl ItemFetcher {
         Fut: std::future::Future<Output = Result<T, Try>>,
     {
         let mut last = String::new();
-        for n in 1..=self.max_attempts {
+        let mut refreshed = false;
+        let mut n = 0;
+        while n < self.max_attempts {
+            n += 1;
             match self.rt.block_on(attempt()) {
                 Ok(v) => return Ok(v),
+                Err(Try::Unauthorized) => match &self.token {
+                    Some(p) if p.refreshes() && !refreshed => {
+                        p.invalidate();
+                        refreshed = true;
+                        n -= 1;
+                    }
+                    _ if refreshed => {
+                        return Err(SourceError::Unavailable(format!(
+                            "{what}: HTTP 401 again with a fresh token, which is not retried"
+                        )))
+                    }
+                    _ => {
+                        return Err(SourceError::Unavailable(format!(
+                            "{what}: HTTP 401, which is not retried"
+                        )))
+                    }
+                },
                 Err(Try::Fatal(SourceError::Unavailable(m))) => {
                     return Err(SourceError::Unavailable(format!("{what}: {m}")))
                 }
@@ -625,8 +617,26 @@ impl ItemFetcher {
         identity_header: Option<&str>,
         max_bytes: usize,
     ) -> Result<Got, SourceError> {
-        let client = &self.client;
-        self.with_retry(what, || once(client, url, identity_header, max_bytes))
+        let (client, token) = (&self.client, self.token.as_deref());
+        self.with_retry(what, || {
+            once(client, token, url, identity_header, max_bytes)
+        })
+    }
+
+    /// One GET of an OData delta page with the retry bound and the 401 fresh-token retry, its body capped at
+    /// `max_response_bytes`. A 410 Gone, or a 4xx whose body names `resyncRequired`, is `Gone::Resync`: the token is
+    /// refused for good, so it is never retried. Only GET is ever sent, and no error carries the URL.
+    pub(crate) fn get_or_gone(&self, url: &str, what: &str) -> Result<Gone, SourceError> {
+        if let Err(e) = check_url(what, url, self.trusted) {
+            return Err(SourceError::Contract(e));
+        }
+        let (client, token, max) = (&self.client, self.token.as_deref(), self.max_response_bytes);
+        self.with_retry(what, || once_or_gone(client, token, url, max))
+    }
+
+    /// Whether this transport trusts `https`.
+    pub(crate) fn trusted(&self) -> bool {
+        self.trusted
     }
 
     /// Fetch one item's body by URL under the source's retry policy (ETL-P-004) and a byte cap (ETL-D-005).
@@ -643,8 +653,8 @@ impl ItemFetcher {
         if let Err(e) = check_url("the item URL", url, self.trusted) {
             return ItemBody::Failed(e);
         }
-        let client = &self.client;
-        let got = self.with_retry("the item request", || once_item(client, url, cap));
+        let (client, token) = (&self.client, self.token.as_deref());
+        let got = self.with_retry("the item request", || once_item(client, token, url, cap));
         match got {
             Ok(body) => body,
             Err(e) => ItemBody::Failed(e.to_string()),
@@ -830,10 +840,32 @@ fn send_error(e: ClientError) -> Try {
     }
 }
 
-/// One GET's response head, sorted: a retried status, a fatal one, or a 2xx to read the body of.
-async fn head(client: &Client, url: &str) -> Result<melt_http::ClientResponse, Try> {
+/// The client for one try: the shared pool with the provider's current token, or no token at all. A provider that
+/// cannot give a token fails the call: it has its own retry bound.
+async fn authed(client: &Client, token: Option<&dyn TokenProvider>) -> Result<Client, Try> {
+    match token {
+        None => Ok(client.clone()),
+        Some(p) => {
+            let t = p.token().await.map_err(|e| {
+                Try::Fatal(SourceError::Unavailable(format!("no access token: {e}")))
+            })?;
+            Ok(client.with_bearer(t.expose()))
+        }
+    }
+}
+
+/// One GET's response head, sorted: a retried status, a 401, a fatal one, or a 2xx to read the body of.
+async fn head(
+    client: &Client,
+    token: Option<&dyn TokenProvider>,
+    url: &str,
+) -> Result<melt_http::ClientResponse, Try> {
+    let client = authed(client, token).await?;
     let resp = client.get(url, None).await.map_err(send_error)?;
     let status = resp.status().as_u16();
+    if status == 401 {
+        return Err(Try::Unauthorized);
+    }
     if retried_status(status) {
         return Err(Try::Again {
             why: format!("HTTP {status}"),
@@ -850,11 +882,12 @@ async fn head(client: &Client, url: &str) -> Result<melt_http::ClientResponse, T
 
 async fn once(
     client: &Client,
+    token: Option<&dyn TokenProvider>,
     url: &str,
     identity_header: Option<&str>,
     max_bytes: usize,
 ) -> Result<Got, Try> {
-    let resp = head(client, url).await?;
+    let resp = head(client, token, url).await?;
     let identity_header = identity_header.and_then(|h| {
         resp.response
             .headers()
@@ -873,9 +906,74 @@ async fn once(
     })
 }
 
+/// What a delta GET returned: the page body, or the provider's refusal of the token.
+pub(crate) enum Gone {
+    Body(Bytes),
+    Resync(String),
+}
+
+/// Whether a refused response asks for a resync: OData `resyncRequired` (`resyncChangesApplyDifferences` and the
+/// other `resync...` codes Graph sends with a 410).
+fn names_resync(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("resync")
+}
+
+/// One try of a delta GET. 401, 429 and 5xx go to the attempt loop as for any GET. 410, and a 4xx naming a resync,
+/// end in `Gone::Resync`. Any other non-2xx is fatal.
+async fn once_or_gone(
+    client: &Client,
+    token: Option<&dyn TokenProvider>,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Gone, Try> {
+    let client = authed(client, token).await?;
+    let resp = client.get(url, None).await.map_err(send_error)?;
+    let status = resp.status().as_u16();
+    if status == 401 {
+        return Err(Try::Unauthorized);
+    }
+    if retried_status(status) {
+        return Err(Try::Again {
+            why: format!("HTTP {status}"),
+            retry_after: resp.header("retry-after").map(str::to_owned),
+        });
+    }
+    if (400..500).contains(&status) {
+        // Only a small error body is read, to look for a resync code.
+        let body = resp.bytes(64 * 1024).await.unwrap_or_default();
+        if status == 410 || names_resync(&body) {
+            return Ok(Gone::Resync(format!(
+                "HTTP {status}: the provider refused the token"
+            )));
+        }
+        return Err(Try::Fatal(SourceError::Unavailable(format!(
+            "HTTP {status}, which is not retried"
+        ))));
+    }
+    if !(200..300).contains(&status) {
+        return Err(Try::Fatal(SourceError::Unavailable(format!(
+            "HTTP {status}, which is not retried"
+        ))));
+    }
+    let body = resp.bytes(max_bytes).await.map_err(|e| match e {
+        ClientError::TooLarge => Try::Fatal(SourceError::Unavailable(format!(
+            "the response body is over max_response_bytes {max_bytes}"
+        ))),
+        other => send_error(other),
+    })?;
+    Ok(Gone::Body(body))
+}
+
 /// One try of an item fetch. A body over `cap` is a final `OverCap`, never retried.
-async fn once_item(client: &Client, url: &str, cap: usize) -> Result<ItemBody, Try> {
-    let resp = head(client, url).await?;
+async fn once_item(
+    client: &Client,
+    token: Option<&dyn TokenProvider>,
+    url: &str,
+    cap: usize,
+) -> Result<ItemBody, Try> {
+    let resp = head(client, token, url).await?;
     let declared = resp
         .header("content-length")
         .and_then(|v| v.trim().parse::<u64>().ok());

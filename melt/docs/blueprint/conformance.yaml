@@ -423,7 +423,7 @@ rules:
 - {hash: 9b0c1d2e3f4a, id: ETL-X-003, kind: antipattern, status: framework, note: "the raw sink is unique on (source_key, epoch, item_id) with ON CONFLICT DO NOTHING; replays and overlap re-reads leave one copy"}
 - {hash: 0c1d2e3f4a5b, id: ETL-X-004, kind: antipattern, status: framework, note: "the runner compares the source identity with the journal epoch on every run and opens a new epoch, keeping old data; tested"}
 - {hash: 1d2e3f4a5b6c, id: ETL-X-005, kind: antipattern, status: pending, note: ""}
-- {hash: 2e3f4a5b6c7d, id: ETL-X-006, kind: antipattern, status: framework, note: "Source trait with identity, fetch_after, and enumerate_after; cursors are position and tie, never page numbers; the runner refuses a source that breaks ordering"}
+- {hash: 2e3f4a5b6c7d, id: ETL-X-006, kind: antipattern, status: framework, note: "page numbers are refused: Source cursors are position and tie, and the runner refuses a source that breaks ordering; a provider token (OData nextLink or deltaLink) is an allowed item-level cursor under ETL-P-002, held beside the journal's own commit sequence (graph::GraphDeltaSource, Runner::run_tokens; decisions.md 2026-11-13); tested"}
 - {hash: 3f4a5b6c7d8f, id: ETL-X-007, kind: antipattern, status: framework, note: "max_items, max_duration, and max_bytes budgets end a run cleanly after a commit; a 100 item source drains in about ten runs of ten; tested"}
 - {hash: bb33cc44dd55, id: IMAP-A-001, kind: architecture, status: pending, note: ""}
 - {hash: cc44dd55ee66, id: IMAP-C-001, kind: checklist, status: framework, note: "melt-etl::imap sends only UID SEARCH and UID FETCH (tested from both the client log and the server log); the cursor is a UID"}
