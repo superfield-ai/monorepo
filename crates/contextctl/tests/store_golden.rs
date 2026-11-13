@@ -194,3 +194,80 @@ fn the_file_store_writes_the_same_bytes_as_before_it_became_a_port() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(digest, GOLDEN, "the dump above is what changed");
 }
+
+// --- change-feed cursors (`contextctl-change-feed-on-store-port`) -------------
+
+/// A fixed salt, written as `purge.salt` before the store first opens, so the
+/// cursors below are reproducible.
+const CURSOR_SALT: [u8; 32] = [7; 32];
+
+/// What the file store issued for the scenario below on the parent commit,
+/// before the change feed moved onto the store port: the snapshot cursor, the
+/// cursor after the next batch, and the batch's one event identity.
+const GOLDEN_SNAPSHOT_CURSOR: &str = "c1.381fc8a2e8018d8c.73c6b28171f89a0f";
+const GOLDEN_NEXT_CURSOR: &str = "c1.381fc8a2e8018d8f.dfa392256a50d8f6";
+const GOLDEN_EVENT_ID: &str = "e:f2699d3e44b31469b014877ecc0ee58609b83cbbe6227d78335329a0108fd1e3";
+
+fn note(id: &str, rev: &str, text: &str) -> contextctl::retrieval::RevisionDoc {
+    use contextctl::schema::*;
+    contextctl::retrieval::RevisionDoc {
+        envelope: RevisionEnvelope {
+            schema_version: SchemaVersion::default(),
+            record_id: RecordId::new(id).unwrap(),
+            revision_id: RevisionId::new(rev).unwrap(),
+            content_digest: Digest::of(text.as_bytes()),
+            payload: PayloadRef::Retained {
+                bytes: text.len() as u64,
+            },
+            authority_class: AuthorityClass {
+                class: "reference".into(),
+                permitted_operations: BTreeSet::new(),
+            },
+            policy_refs: vec![],
+            applicability: Applicability::default(),
+            disclosure: Disclosure::default(),
+            containment: Containment::default(),
+            derivation: Derivation::default(),
+            provenance: Provenance::default(),
+            commit_position: 0,
+        },
+        kind: "note".into(),
+        text: text.into(),
+        relationships: vec![],
+        metadata: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn a_cursor_the_file_store_issued_before_the_port_still_resumes() {
+    use contextctl::changes::{snapshot_cursor, watch_changes, Scope};
+    use contextctl::retrieval::{publish_revision, Caller};
+    let dir = std::env::temp_dir().join(format!("contextctl-golden-cursor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("golden")).unwrap();
+    std::fs::write(dir.join("golden/purge.salt"), CURSOR_SALT).unwrap();
+    let store = NamespaceStore::open(&dir, &NamespaceId::new("golden").unwrap()).unwrap();
+    publish_revision(&store, &note("first", "r1", "one"), None, "alice").unwrap();
+    let caller = Caller {
+        principal: "alice".into(),
+        audiences: BTreeSet::new(),
+    };
+    let scope = Scope {
+        name: "ops".into(),
+        kind: None,
+    };
+    let (position, cursor) = snapshot_cursor(&store, &caller, &scope).unwrap();
+    assert_eq!(position, 1);
+    publish_revision(&store, &note("second", "r1", "two"), None, "alice").unwrap();
+    // The cursor recorded before the change resumes on the store after it.
+    let batch = watch_changes(&store, &caller, &scope, GOLDEN_SNAPSHOT_CURSOR, 10).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(cursor, GOLDEN_SNAPSHOT_CURSOR, "the snapshot cursor bytes");
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(batch.events[0].record, "second");
+    assert_eq!(batch.events[0].event_id, GOLDEN_EVENT_ID);
+    assert_eq!(
+        batch.next_cursor, GOLDEN_NEXT_CURSOR,
+        "the next cursor bytes"
+    );
+}

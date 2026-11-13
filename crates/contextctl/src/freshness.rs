@@ -35,7 +35,7 @@
 //! only after regeneration, and a running refresh never upgrades it.
 
 use crate::sha256_hex;
-use crate::store::{ContextStore, NamespaceStore, ObjectPath, StoreSnapshot};
+use crate::store::{ContextStore, ObjectPath, StoreSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -763,13 +763,16 @@ pub enum ReadError {
 
 /// A historical read: the content of a retained revision, with *current*
 /// access and retention applied. Having been readable before, or a delivery
-/// receipt, authorizes nothing.
+/// receipt, authorizes nothing. It runs on any [`ContextStore`]; a failed
+/// read is [`ReadError::Store`], never an absent or purged object.
 pub fn historical_read(
-    store: &NamespaceStore,
+    store: &dyn ContextStore,
     path: &ObjectPath,
     access: &dyn AccessCheck,
 ) -> Result<Vec<u8>, ReadError> {
-    let snapshot = store.snapshot();
+    let snapshot = store
+        .snapshot()
+        .map_err(|e| ReadError::Store(e.to_string()))?;
     if snapshot.is_purged(&path.relative()) {
         return Err(ReadError::Purged);
     }
