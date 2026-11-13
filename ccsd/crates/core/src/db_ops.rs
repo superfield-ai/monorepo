@@ -177,6 +177,7 @@ impl Runtime {
                             broker_uid,
                             path: c.path.to_string(),
                             kind: GateKind::Postgres,
+                            window_end: auth.expires_at,
                         },
                     );
                     Ok(DbGrant {
