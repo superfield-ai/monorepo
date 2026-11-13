@@ -126,7 +126,7 @@ fn router(passkeys: Arc<Passkeys>) -> Router {
         let p = p.clone();
         async move {
             let user = user_of(&req);
-            let ip = req.ctx.peer.map(|a| a.ip().to_string()).unwrap_or_default();
+            let ip = req.ctx.client.map(|a| a.to_string()).unwrap_or_default();
             match tokio::task::spawn_blocking(move || p.begin_assertion(&user, &ip))
                 .await
                 .unwrap()
@@ -141,7 +141,7 @@ fn router(passkeys: Arc<Passkeys>) -> Router {
         let p = p.clone();
         async move {
             let user = user_of(&req);
-            let ip = req.ctx.peer.map(|a| a.ip().to_string()).unwrap_or_default();
+            let ip = req.ctx.client.map(|a| a.to_string()).unwrap_or_default();
             let body = req.read_body(16 * 1024).await.unwrap();
             match tokio::task::spawn_blocking(move || p.finish_assertion(&user, &ip, &body))
                 .await

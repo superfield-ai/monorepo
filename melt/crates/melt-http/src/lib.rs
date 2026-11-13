@@ -24,6 +24,7 @@ mod client;
 mod cookie;
 mod middleware;
 mod multipart;
+mod proxy;
 mod router;
 mod server;
 mod tls;
@@ -33,7 +34,7 @@ mod token;
 pub mod oauth;
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -59,6 +60,7 @@ pub use middleware::{origin_check, InvalidOrigin, Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
 };
+pub use proxy::{ForwardHeader, InvalidProxy, TrustedProxies};
 pub use router::{RouteListing, Router};
 pub use server::{
     Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
@@ -107,7 +109,12 @@ impl TraceContext {
 pub struct Ctx {
     pub request_id: String,
     pub trace: TraceContext,
+    /// The TCP peer. Behind a reverse proxy this is the proxy.
     pub peer: Option<SocketAddr>,
+    /// The client's address: the peer, unless the peer is one of the server's [`TrustedProxies`], in which case the
+    /// right-most untrusted address in the forwarding header. Key per-client limits on this, such as melt-auth's
+    /// login guard `ip` argument (`docs/design/http.md`, "Client address").
+    pub client: Option<IpAddr>,
     /// Set by `bearer_auth` or `session_auth` after the token verifies. Present with the `auth` feature.
     #[cfg(feature = "auth")]
     pub claims: Option<melt_auth::token::Claims>,
@@ -115,13 +122,14 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// A context with no caller identity: no claims and no route parameters. Client callers that
+    /// A context with no caller identity: no claims and no route parameters. The client address is the peer's. Client callers that
     /// build a `Ctx` for an outgoing request use this, so they compile with the `auth` feature on or off.
     pub fn new(request_id: String, trace: TraceContext, peer: Option<SocketAddr>) -> Self {
         Ctx {
             request_id,
             trace,
             peer,
+            client: peer.map(|p| p.ip()),
             #[cfg(feature = "auth")]
             claims: None,
             params: Vec::new(),
