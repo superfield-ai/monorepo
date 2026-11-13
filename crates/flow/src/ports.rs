@@ -33,14 +33,31 @@
 //! After the append the reissue carries the key and the handle. In both cases
 //! the port starts no second piece of outside work and spends nothing a second
 //! time. A port that cannot look up work by key must not answer `Pending`.
+//!
+//! # Logging a send before it happens
+//!
+//! Some outside work gets its name only in the reply that starts it, so a crash
+//! between that reply and the `StepPending` append leaves nothing on the log to
+//! find it by. Such a port calls [`PortCall::log_sending`] with a handle of its
+//! own before it starts the work. The driver appends that handle as a
+//! `StepPending` event and returns only once it is durable. A reissue after a
+//! crash then carries that handle, and the port looks for the work it may have
+//! started. The record is an ordinary `StepPending`, so a log that holds one
+//! replays on every build that reads `StepPending`, and the reducer is
+//! unchanged.
 
 use forge_flow_model::event_log::LogRecord;
 use forge_flow_model::reduce::{AttemptKey, ExecState};
 use forge_flow_model::spend::Spend;
 use forge_flow_model::types::FlowStep;
 
+/// Makes a handle durable as the command's `StepPending` event. Returns only
+/// once the record is durable. See "Logging a send before it happens" in the
+/// module documentation.
+pub type SendingLog<'a> = dyn Fn(&str) -> Result<(), String> + 'a;
+
 /// What the driver asks a port to perform.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct PortCall<'a> {
     /// The idempotency key of this attempt. A reissue after a crash carries the
     /// key the first issue carried.
@@ -54,6 +71,34 @@ pub struct PortCall<'a> {
     /// The prompt with its variables and step outputs bound. Empty for a `run`
     /// or `wait` step.
     pub prompt: &'a str,
+    /// Where the port logs a handle before it starts outside work. The driver
+    /// always supplies it. `None` only from a caller that keeps no log, which
+    /// then cannot close the window between a send and its `StepPending`.
+    pub sending: Option<&'a SendingLog<'a>>,
+}
+
+impl PortCall<'_> {
+    /// Append `handle` as this command's `StepPending` event before the port
+    /// starts outside work, and wait until it is durable. `Ok(false)` when the
+    /// caller keeps no log, so nothing was recorded.
+    pub fn log_sending(&self, handle: &str) -> Result<bool, String> {
+        match self.sending {
+            Some(log) => log(handle).map(|()| true),
+            None => Ok(false),
+        }
+    }
+}
+
+impl std::fmt::Debug for PortCall<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortCall")
+            .field("key", self.key)
+            .field("step", self.step)
+            .field("handle", &self.handle)
+            .field("prompt", &self.prompt)
+            .field("sending", &self.sending.is_some())
+            .finish()
+    }
 }
 
 /// How a port answered a call.

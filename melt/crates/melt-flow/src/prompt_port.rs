@@ -37,18 +37,23 @@
 //! # Finding a batch the log never recorded
 //!
 //! The provider assigns the batch id in its reply, and a batch has no key of its own. A crash between the reply and
-//! the `StepPending` append therefore leaves a reissue with no handle. With an [`IntentStore`] the port closes that
-//! window. Before it submits it records the send time under the attempt key. A reissue with no handle and a marker
-//! lists the provider's batches created since the marker (less a clock skew margin) and:
+//! the `StepPending` append would leave a reissue with no handle. The port closes that window on the execution's own
+//! event log: before it submits, it logs a sending record ([`PortCall::log_sending`]), a looking handle that carries
+//! the send time, `{"looking_for": "<attempt key>", "since": <unix seconds>}`. The driver makes it durable as a
+//! `StepPending` event before the port sends anything. A reissue with a looking handle lists the provider's batches
+//! created since that time (less a clock skew margin) and:
 //!
-//! * answers `Pending` while any of them is still running, because a running batch's custom ids cannot be read, and
-//!   the next wake looks again;
+//! * answers `Pending` with the same handle while any of them is still running, because a running batch's custom ids
+//!   cannot be read, and the next wake looks again;
 //! * reads the results of each ended one and adopts the one whose custom ids carry the tag, submitting nothing;
-//! * submits (and records a new marker) only when every candidate ended and none carries the tag.
+//! * submits only when every candidate ended and none carries the tag. The logged time is older than that submit,
+//!   so a later lookup still covers it.
 //!
-//! A reissue with no marker means no submit ever began, so it submits. The wait also covers batches other work
-//! submitted in the same window. The host supplies the store: a store that is lost in a crash leaves the window open.
-//! Without a store the port submits as it did before.
+//! A reissue with no handle means no sending record was logged, so no submit began, and the port submits. The wait
+//! also covers batches other work submitted in the same window. The record is an ordinary `StepPending`, so the
+//! reducer is unchanged and every build that reads `StepPending` replays the log. A looking handle from before the
+//! sending record (no `since`) lists the provider's whole batch history once. A caller that keeps no log (the
+//! `sending` hook is `None`) cannot close the window, and the port submits as it did before.
 //!
 //! # What the attempt key does not cover
 //!
@@ -152,44 +157,18 @@ impl From<String> for BuildError {
 /// a batch that is still running does not take a new reservation on every look.
 pub type HeldBatches = Mutex<HashMap<String, BatchHandle>>;
 
-/// Where the port records, before it submits a batch, when it began to send it. The record must survive a crash of
-/// the host, as the event log does, or the window between a submit and its `StepPending` append stays open.
-pub trait IntentStore: Send + Sync {
-    /// Seconds since the Unix epoch recorded under `key`, if any.
-    fn recorded(&self, key: &str) -> Result<Option<u64>, String>;
-    /// Record `sent_at` under `key`, replacing an older time. Returns only once the record is durable.
-    fn record(&self, key: &str, sent_at: u64) -> Result<(), String>;
-}
-
-/// An in-memory [`IntentStore`]. It survives a new port and a new client in the same process, not a crash.
-#[derive(Default)]
-pub struct MemoryIntents(Mutex<HashMap<String, u64>>);
-
-impl IntentStore for MemoryIntents {
-    fn recorded(&self, key: &str) -> Result<Option<u64>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(key)
-            .copied())
-    }
-    fn record(&self, key: &str, sent_at: u64) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_string(), sent_at);
-        Ok(())
-    }
-}
-
 /// The handle a pending batch step leaves on the log (`StepPending`). A product reads a logged handle with
 /// [`PendingHandle::parse`] instead of matching its JSON shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingHandle {
-    /// The step began a submit whose batch the log never recorded, and a listed batch is still running, so the port
-    /// is still looking for it: `{"looking_for": "<attempt key>"}`. There is no batch to adopt yet.
-    Looking { attempt_key: String },
+    /// The step logged a sending record and its batch may have been submitted, so a reissue looks for it:
+    /// `{"looking_for": "<attempt key>", "since": <unix seconds>}`. The port logs it before every submit, and answers
+    /// it again while a listed batch is still running. There is no batch to adopt yet. `since` is when the send
+    /// began. It is `None` in a handle logged before the sending record existed.
+    Looking {
+        attempt_key: String,
+        since: Option<u64>,
+    },
     /// The step's batch, as `melt-inference` records it.
     Batch(BatchRecord),
 }
@@ -201,9 +180,17 @@ impl PendingHandle {
         let value: Value = serde_json::from_str(handle)
             .map_err(|e| format!("the pending handle is not JSON: {e}"))?;
         if let Some(key) = value.get("looking_for") {
+            let since = match value.get("since") {
+                None => None,
+                Some(t) => Some(
+                    t.as_u64()
+                        .ok_or("the looking handle's time is not a whole number of seconds")?,
+                ),
+            };
             return match key.as_str() {
                 Some(key) => Ok(PendingHandle::Looking {
                     attempt_key: key.to_string(),
+                    since,
                 }),
                 None => Err("the looking handle's key is not a string".to_string()),
             };
@@ -216,9 +203,14 @@ impl PendingHandle {
     /// The handle's logged text: the inverse of [`PendingHandle::parse`].
     pub fn to_handle(&self) -> String {
         match self {
-            PendingHandle::Looking { attempt_key } => {
-                json!({ "looking_for": attempt_key }).to_string()
-            }
+            PendingHandle::Looking {
+                attempt_key,
+                since: None,
+            } => json!({ "looking_for": attempt_key }).to_string(),
+            PendingHandle::Looking {
+                attempt_key,
+                since: Some(since),
+            } => json!({ "looking_for": attempt_key, "since": since }).to_string(),
             PendingHandle::Batch(record) => {
                 serde_json::to_string(record).expect("a record serializes")
             }
@@ -261,7 +253,6 @@ pub struct InferencePromptPort<'a> {
     build: &'a RequestBuilder,
     runtime: &'a Runtime,
     held: &'a HeldBatches,
-    intents: Option<&'a dyn IntentStore>,
     adopt: bool,
 }
 
@@ -277,15 +268,8 @@ impl<'a> InferencePromptPort<'a> {
             build,
             runtime,
             held,
-            intents: None,
             adopt: true,
         }
-    }
-
-    /// Record an intent before each submit, so a reissue with no handle finds the batch (module docs).
-    pub fn with_intents(mut self, intents: &'a dyn IntentStore) -> Self {
-        self.intents = Some(intents);
-        self
     }
 
     // SCOUT(melt-protocol-dead-surface-removal) EDIT: public defeat switch on a production type (MELT-N-9); gate it,
@@ -318,55 +302,57 @@ impl<'a> InferencePromptPort<'a> {
         // is gated behind the defeat feature; keep the adopting path as the only path in a release build.
         let handle = if self.adopt { call.handle } else { None };
         match handle {
-            None if self.adopt => self.first_or_lookup(call.key, &tag, wire, shape),
-            None => self.submit(call.key, wire),
-            Some(logged) if is_looking(logged) => self.lookup(call.key, &tag, wire, shape),
+            // defeat-anchor: sending-record
+            None if self.adopt => self.first_send(call, wire),
+            None => self.submit(wire),
+            Some(logged) if is_looking(logged) => self.lookup(logged, &tag, wire, shape),
             // `prompt` resumes a logged batch before it builds anything, so this arm is not reached from there.
             Some(logged) => self.resume(logged, &tag, Some(shape)),
         }
     }
 
-    /// No logged handle: submit when no submit ever began, otherwise look for the batch it began.
-    fn first_or_lookup(
-        &self,
-        key: &AttemptKey,
-        tag: &str,
-        wire: Vec<(String, InferenceRequest)>,
-        shape: Shape,
-    ) -> PortReply {
-        let marked = match self.intents.map(|i| i.recorded(&attempt_key_text(key))) {
-            None | Some(Ok(None)) => false,
-            Some(Ok(Some(_))) => true,
-            Some(Err(reason)) => return PortReply::Aborted { reason },
+    /// No logged handle, so no submit began: log the sending record, then submit.
+    fn first_send(&self, call: &PortCall<'_>, wire: Vec<(String, InferenceRequest)>) -> PortReply {
+        let sending = PendingHandle::Looking {
+            attempt_key: attempt_key_text(call.key),
+            since: Some(now_secs()),
         };
-        if marked {
-            self.lookup(key, tag, wire, shape)
-        } else {
-            self.submit(key, wire)
+        if let Err(why) = call.log_sending(&sending.to_handle()) {
+            return PortReply::Aborted {
+                reason: format!("the sending record was not logged, so nothing was sent: {why}"),
+            };
         }
+        self.submit(wire)
     }
 
-    /// A submit began under this key and no handle was logged: find the batch, wait for it, or submit.
+    /// A sending record is on the log: find the batch it may have begun, wait for it, or submit.
     fn lookup(
         &self,
-        key: &AttemptKey,
+        logged: &str,
         tag: &str,
         wire: Vec<(String, InferenceRequest)>,
         shape: Shape,
     ) -> PortReply {
-        let text = attempt_key_text(key);
-        let since = match self.intents.map(|i| i.recorded(&text)) {
-            Some(Ok(Some(t))) => t.saturating_sub(SKEW_SECS),
-            Some(Err(reason)) => return PortReply::Aborted { reason },
-            _ => return self.submit(key, wire),
+        let since = match PendingHandle::parse(logged) {
+            Ok(PendingHandle::Looking { since, .. }) => {
+                since.unwrap_or(0).saturating_sub(SKEW_SECS)
+            }
+            Ok(PendingHandle::Batch(_)) => {
+                return PortReply::Failed {
+                    reason: "a batch handle is resumed, not looked up".to_string(),
+                }
+            }
+            Err(reason) => return PortReply::Failed { reason },
         };
         let listed = match self.runtime.block_on(self.client.list_batches_since(since)) {
             Ok(l) => l,
             Err(e) => return from_error(e),
         };
         if listed.iter().any(|b| !b.status.ended()) {
-            let handle = PendingHandle::Looking { attempt_key: text }.to_handle();
-            return PortReply::Pending { handle };
+            // The same handle, so the driver logs nothing new.
+            return PortReply::Pending {
+                handle: logged.to_string(),
+            };
         }
         let prefix = format!("{tag}_");
         for candidate in listed {
@@ -388,15 +374,10 @@ impl<'a> InferencePromptPort<'a> {
                 Err(e) => from_error(e),
             };
         }
-        self.submit(key, wire)
+        self.submit(wire)
     }
 
-    fn submit(&self, key: &AttemptKey, items: Vec<(String, InferenceRequest)>) -> PortReply {
-        if let Some(intents) = self.intents {
-            if let Err(reason) = intents.record(&attempt_key_text(key), now_secs()) {
-                return PortReply::Aborted { reason };
-            }
-        }
+    fn submit(&self, items: Vec<(String, InferenceRequest)>) -> PortReply {
         match self.runtime.block_on(self.client.submit_batch(items)) {
             Ok(handle) => {
                 let logged = serde_json::to_string(&handle.record()).expect("a record serializes");
@@ -669,10 +650,21 @@ mod tests {
         assert_eq!(
             PendingHandle::parse(looking),
             Ok(PendingHandle::Looking {
-                attempt_key: "exec/s1/1".into()
+                attempt_key: "exec/s1/1".into(),
+                since: None,
             })
         );
         assert!(is_looking(looking));
+        let sending = r#"{"looking_for":"exec/s1/1","since":1700000000}"#;
+        assert_eq!(
+            PendingHandle::parse(sending),
+            Ok(PendingHandle::Looking {
+                attempt_key: "exec/s1/1".into(),
+                since: Some(1_700_000_000),
+            })
+        );
+        assert!(is_looking(sending));
+        assert!(PendingHandle::parse(r#"{"looking_for":"k","since":"soon"}"#).is_err());
 
         let batch = serde_json::to_string(&record()).unwrap();
         assert_eq!(
@@ -691,13 +683,22 @@ mod tests {
     fn the_handle_bytes_are_unchanged() {
         let looking = PendingHandle::Looking {
             attempt_key: "exec/s1/1".into(),
+            since: None,
         };
         assert_eq!(looking.to_handle(), r#"{"looking_for":"exec/s1/1"}"#);
+        let sending = PendingHandle::Looking {
+            attempt_key: "exec/s1/1".into(),
+            since: Some(1_700_000_000),
+        };
+        assert_eq!(
+            sending.to_handle(),
+            r#"{"looking_for":"exec/s1/1","since":1700000000}"#
+        );
         assert_eq!(
             PendingHandle::Batch(record()).to_handle(),
             r#"{"batch_id":"msgbatch_1","reserved_micros":{"a":7},"submitted_at":1700000000,"models":["m"]}"#
         );
-        for handle in [looking, PendingHandle::Batch(record())] {
+        for handle in [looking, sending, PendingHandle::Batch(record())] {
             assert_eq!(PendingHandle::parse(&handle.to_handle()), Ok(handle));
         }
     }

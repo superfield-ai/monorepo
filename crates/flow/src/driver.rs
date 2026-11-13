@@ -30,6 +30,7 @@ use forge_flow_model::reduce::{AttemptKey, Event, ExecState, Verdict};
 use forge_flow_model::spend::{check_budget, Budget, Spend};
 use forge_flow_model::strategy::Strategy;
 use forge_flow_model::types::{Flow, HaltReason, StepConclusion, StepKind};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// What a fresh execution starts with. Ignored when the log already holds a
@@ -257,7 +258,7 @@ impl<'a> Driver<'a> {
             }
             return Ok(Some(self.waiting_report()));
         };
-        let reply = self.perform(&key);
+        let reply = self.perform(&key)?;
         let (verdict, text, spend, node) = match reply {
             PortReply::Finished { reply, spend, node } => (Verdict::Finished, reply, spend, node),
             PortReply::Failed { reason } => (Verdict::Failed, reason, Spend::default(), None),
@@ -348,48 +349,111 @@ impl<'a> Driver<'a> {
             .map_err(DriverError::Log)
     }
 
-    fn perform(&mut self, key: &AttemptKey) -> PortReply {
-        let state = &self.state;
-        // defeat-anchor: reissue-handle
-        let handle = state.handle_of(key);
-        let Some(step) = self.flow.steps.iter().find(|s| s.id == key.step_id) else {
-            return PortReply::Refused {
+    /// Call the port for the command under `key`. The port may log a handle
+    /// before it starts outside work ([`PortCall::log_sending`]): that append
+    /// goes through the same store as every other event, and a failed append
+    /// ends the run as a log error whatever the port answered.
+    fn perform(&mut self, key: &AttemptKey) -> Result<PortReply, DriverError> {
+        let flow = self.flow;
+        let Some(step) = flow.steps.iter().find(|s| s.id == key.step_id) else {
+            return Ok(PortReply::Refused {
                 reason: format!("step {} is not in the flow", key.step_id),
-            };
+            });
         };
-        match step.kind() {
+        // defeat-anchor: reissue-handle
+        let handle = self.state.handle_of(key).map(str::to_string);
+        let prompt = match step.kind() {
             StepKind::Prompt => {
                 let late = self.prompt.binds_late();
-                let prompt = match render(&step.prompt, state, late) {
+                match render(&step.prompt, &self.state, late) {
                     Ok(prompt) => prompt,
                     Err(why) => {
-                        return PortReply::Refused {
+                        return Ok(PortReply::Refused {
                             reason: format!(
                                 "step {}: its prompt could not be built: {why}",
                                 step.id
                             ),
-                        }
+                        })
                     }
-                };
-                self.prompt.prompt(&PortCall {
-                    key,
-                    step,
-                    handle,
-                    prompt: &prompt,
-                })
+                }
             }
-            StepKind::Run | StepKind::Wait => match self.run.as_mut() {
-                Some(port) => port.run(&PortCall {
-                    key,
-                    step,
-                    handle,
-                    prompt: "",
-                }),
-                None => PortReply::Refused {
-                    reason: format!("step {} needs a run port, and this host has none", step.id),
+            StepKind::Run | StepKind::Wait => String::new(),
+        };
+        let sink = RefCell::new(Sending {
+            flow,
+            key,
+            state: &mut self.state,
+            records: &mut self.records,
+            log: &mut *self.log,
+            failed: None,
+        });
+        let reply = {
+            let sending = |handle: &str| sink.borrow_mut().append(handle);
+            let call = PortCall {
+                key,
+                step,
+                handle: handle.as_deref(),
+                prompt: &prompt,
+                sending: Some(&sending),
+            };
+            match step.kind() {
+                StepKind::Prompt => self.prompt.prompt(&call),
+                StepKind::Run | StepKind::Wait => match self.run.as_mut() {
+                    Some(port) => port.run(&call),
+                    None => PortReply::Refused {
+                        reason: format!(
+                            "step {} needs a run port, and this host has none",
+                            step.id
+                        ),
+                    },
                 },
-            },
+            }
+        };
+        match sink.into_inner().failed {
+            Some(why) => Err(DriverError::Log(why)),
+            None => Ok(reply),
         }
+    }
+}
+
+/// The driver's half of [`PortCall::log_sending`]: appends a handle as the
+/// command's `StepPending`, as [`Driver::step`] appends a pending answer.
+struct Sending<'d> {
+    flow: &'d Flow,
+    key: &'d AttemptKey,
+    state: &'d mut ExecState,
+    records: &'d mut Vec<LogRecord>,
+    log: &'d mut dyn LogStore,
+    failed: Option<String>,
+}
+
+impl Sending<'_> {
+    fn append(&mut self, handle: &str) -> Result<(), String> {
+        if let Some(why) = &self.failed {
+            return Err(why.clone());
+        }
+        if self.state.handle_of(self.key) == Some(handle) {
+            return Ok(());
+        }
+        let before = self.records.len();
+        let state = std::mem::replace(&mut *self.state, ExecState::new());
+        *self.state = record(
+            self.flow,
+            state,
+            self.records,
+            Event::StepPending {
+                key: self.key.clone(),
+                handle: handle.to_string(),
+            },
+        );
+        let durable = self
+            .log
+            .append(&self.records[before..])
+            .and_then(|()| self.log.observe(self.state));
+        if let Err(why) = &durable {
+            self.failed = Some(why.clone());
+        }
+        durable
     }
 }
 

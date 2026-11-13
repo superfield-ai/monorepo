@@ -35,7 +35,7 @@ pub use forge_flow_model::jobs::{
 };
 pub use jobs::{is_job_workflow, parse_job_workflow};
 pub use parse::{action_shim, parse_flow_yaml, parse_flow_yaml_named, SUPPORTED_FORMAT_VERSIONS};
-pub use ports::{LogStore, PortCall, PortReply, PromptPort, RunPort};
+pub use ports::{LogStore, PortCall, PortReply, PromptPort, RunPort, SendingLog};
 pub use scheduler::{labels_satisfied, unsatisfiable_steps};
 pub use types::{
     Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger, FlowVariable, RegisteredFlow,
