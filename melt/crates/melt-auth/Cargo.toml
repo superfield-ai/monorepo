@@ -34,6 +34,7 @@ ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
 ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
 libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
-# The software passkey authenticator tests/passkey.rs drives (`melt_test::webauthn`).
-melt-test = { version = "0.1.0", path = "../melt-test" }
+# The software passkey authenticator tests/passkey.rs drives (`melt_test::webauthn`), and the rotated administrator
+# tests/password.rs stores with no CCSD for the keyless last-administrator check (`password-admin`, tests only).
+melt-test = { version = "0.1.0", path = "../melt-test", features = ["password-admin"] }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
