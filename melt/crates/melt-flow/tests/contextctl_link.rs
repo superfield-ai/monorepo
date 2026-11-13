@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use contextctl::store::{
-    CommitAck, CommitRequest, ContextStore, ObjectPath, StoreError, StoreResult, StoreSnapshot,
+    CommitAck, CommitRequest, CommitSummary, ContextStore, ObjectPath, StoreError, StoreResult,
+    StoreSnapshot,
 };
 use contextctl::{
     assemble_from, sha256_hex, AssembleRequest, Assembled, Budget, ContentSource, InstructionRoot,
@@ -88,6 +89,20 @@ impl ContextStore for MemoryStore {
     fn commit_withdrawal(&self, _request: CommitRequest) -> StoreResult<CommitAck> {
         Err(StoreError::Io(std::io::Error::other(
             "this test store does not withdraw",
+        )))
+    }
+
+    /// This store keeps no change feed: it refuses rather than issue
+    /// unsalted cursors or an empty history.
+    fn salted_ref(&self, _domain: &str, _value: &str) -> StoreResult<String> {
+        Err(StoreError::Io(std::io::Error::other(
+            "this test store keeps no change feed",
+        )))
+    }
+
+    fn changes_since(&self, _after: u64) -> StoreResult<Vec<CommitSummary>> {
+        Err(StoreError::Io(std::io::Error::other(
+            "this test store keeps no change feed",
         )))
     }
 }

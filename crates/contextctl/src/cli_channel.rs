@@ -288,7 +288,7 @@ pub fn run(cmd: ChannelCommand) -> Result<(), String> {
             let scope = Scope { name: scope, kind };
             match cursor {
                 None => {
-                    let (_, c) = snapshot_cursor(&store, &caller, &scope);
+                    let (_, c) = snapshot_cursor(&store, &caller, &scope).map_err(fail)?;
                     println!("{}", json!({ "snapshot": true, "next_cursor": c }));
                 }
                 Some(c) => {

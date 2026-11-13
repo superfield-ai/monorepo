@@ -1361,7 +1361,7 @@ fn watch_changes_tells_a_consumer_only_what_it_may_see_with_stable_identities_an
     let (dir, store) = open("watch");
     corpus(&store);
     let staff = caller("alice", &["staff"]);
-    let (_, cursor) = snapshot_cursor(&store, &staff, &scope());
+    let (_, cursor) = snapshot_cursor(&store, &staff, &scope()).unwrap();
     // Nothing yet.
     let none = watch_changes(&store, &staff, &scope(), &cursor, 10).unwrap();
     assert!(none.events.is_empty());
@@ -1435,7 +1435,7 @@ fn watch_changes_tells_a_consumer_only_what_it_may_see_with_stable_identities_an
         name: "ops".into(),
         kind: Some("policy".into()),
     };
-    let (_, c) = snapshot_cursor(&store, &staff, &policies);
+    let (_, c) = snapshot_cursor(&store, &staff, &policies).unwrap();
     publish(
         &store,
         "another-policy",
@@ -1457,7 +1457,7 @@ fn watch_changes_tells_a_consumer_only_what_it_may_see_with_stable_identities_an
     );
     // Event identities differ between principals: one's cannot be matched to another's.
     let other = caller("carol", &["staff"]);
-    let (_, oc) = snapshot_cursor(&store, &other, &scope());
+    let (_, oc) = snapshot_cursor(&store, &other, &scope()).unwrap();
     let _ = oc;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1468,7 +1468,7 @@ fn cursors_are_opaque_bound_to_their_principal_and_scope_and_expired_history_req
     let (dir, store) = open("cursors");
     corpus(&store);
     let staff = caller("alice", &["staff"]);
-    let (position, cursor) = snapshot_cursor(&store, &staff, &scope());
+    let (position, cursor) = snapshot_cursor(&store, &staff, &scope()).unwrap();
     assert!(
         !cursor.contains(&format!("{position:016x}")),
         "the position is not readable from the cursor: {cursor}"
@@ -1530,7 +1530,7 @@ fn cursors_are_opaque_bound_to_their_principal_and_scope_and_expired_history_req
         Err(ChannelError::CursorExpired)
     );
     // A fresh snapshot cursor works again.
-    let (_, fresh) = snapshot_cursor(&store, &staff, &scope());
+    let (_, fresh) = snapshot_cursor(&store, &staff, &scope()).unwrap();
     publish(&store, "d", "r1", "d", Spec::default());
     let ok = watch_changes(&store, &staff, &scope(), &fresh, 10).unwrap();
     assert_eq!(ok.events.len(), 1);
