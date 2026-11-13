@@ -929,6 +929,10 @@ fn session_id(deployment: &str, service: &str) -> String {
     )
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The scheduler wiring of every scaled service of a native spec. Every refusal is returned at once.
 pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
     let selection = melt_runtime::native::select(spec.provider.as_deref(), spec.tier.as_deref())
@@ -951,40 +955,72 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
             refusals.push(format!("services.{}.scale: {e}", w.name));
             continue;
         }
-        // A scaled replica holds no long-lived secret file. Its queue API credential reaches it through its own
-        // melt-cred lease socket (`replica_credentials`), so a file secret and the certificate file variables
-        // of the file model are refused by name.
-        if !w.secrets.is_empty() {
-            refusals.push(format!(
-                "services.{}.secrets: a scaled replica holds no secret file; its queue API credential comes through its melt-cred lease socket ({})",
-                w.name,
-                crate::replica_credentials::ENV_CRED_SOCKET
-            ));
-            continue;
-        }
-        if let Some(k) = crate::replica_credentials::OWNED_ENV
-            .iter()
-            .find(|k| w.env.contains_key(**k))
-        {
+        // A scaled replica holds no long-lived secret file. Its queue API credential and each secret it names
+        // reach it through its own melt-cred lease socket (`replica_credentials`), so the certificate file
+        // variables of the file model, and the names the credential writes, are refused by name.
+        if let Some(k) = w.env.keys().find(|k| {
+            crate::replica_credentials::OWNED_ENV.contains(&k.as_str())
+                || k.starts_with(crate::replica_credentials::ENV_SECRET_SCOPE_PREFIX)
+        }) {
             refusals.push(format!(
                 "services.{}.env.{k}: the replica's credential owns it (a lease socket, never a secret file)",
                 w.name
             ));
             continue;
         }
-        match map_workload(w, tier, node_of(spec)) {
-            Ok(template) => out.push(WireConfig {
-                selection: selection.clone(),
-                scale,
-                deployment: deployment.clone(),
-                service: w.name.clone(),
-                principal: SCHEDULER_PRINCIPAL.into(),
-                session: session_id(&deployment, &w.name),
-                generation: 1,
-                template,
-                orphans: OrphanPolicy::Report,
-                state_dir: scheduler_dir(spec, &w.name),
-            }),
+        let named: Vec<String> = crate::replica_credentials::secret_name_refusals(w.secrets.keys())
+            .into_iter()
+            .map(|r| format!("services.{}.{r}", w.name))
+            .collect();
+        if !named.is_empty() {
+            refusals.extend(named);
+            continue;
+        }
+        // Each secret's contents count in the fingerprint, as for an unscaled service. The bytes are hashed here
+        // and dropped: the template carries no file of them, and the scheduler reads the host file again each
+        // time it serves a replica.
+        let mut secret_digests = Vec::new();
+        for (name, host) in &w.secrets {
+            match fs::read(host) {
+                Ok(bytes) => {
+                    let bytes = zeroize::Zeroizing::new(bytes);
+                    secret_digests.push((name.clone(), hex(&Sha256::digest(bytes.as_slice()))));
+                }
+                Err(e) => refusals.push(format!(
+                    "services.{}.secrets.{name}: cannot read {}: {e}",
+                    w.name,
+                    host.display()
+                )),
+            }
+        }
+        if secret_digests.len() != w.secrets.len() {
+            continue;
+        }
+        let mut leased = w.clone();
+        leased.secrets.clear();
+        match map_workload(&leased, tier, node_of(spec)) {
+            Ok(template) => {
+                let mut h = Sha256::new();
+                h.update(b"melt-scaled-service-fingerprint\n");
+                h.update(melt_runtime::native::spec_digest(&template).as_bytes());
+                for (name, d) in &secret_digests {
+                    h.update(format!("\nsecret {name} {d}").as_bytes());
+                }
+                out.push(WireConfig {
+                    selection: selection.clone(),
+                    scale,
+                    deployment: deployment.clone(),
+                    service: w.name.clone(),
+                    principal: SCHEDULER_PRINCIPAL.into(),
+                    session: session_id(&deployment, &w.name),
+                    generation: 1,
+                    template,
+                    orphans: OrphanPolicy::Report,
+                    state_dir: scheduler_dir(spec, &w.name),
+                    secrets: w.secrets.clone(),
+                    fingerprint: hex(&h.finalize()),
+                })
+            }
             Err(mut e) => refusals.append(&mut e),
         }
     }
@@ -1603,10 +1639,12 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
         report.lines.extend(r.lines);
         return Ok(report);
     }
-    for w in spec.services.iter().filter(|w| w.native.scale.is_some()) {
+    // The fingerprint covers the template and each secret's contents. The scheduler process reads the spec it
+    // was started with, so a changed fingerprint is the app's cue to restart it.
+    for c in &configs {
         report.lines.push(format!(
-            "{}: scaled, its replicas are kept by the scheduler process `melt deploy scheduler <spec.yaml>`",
-            w.name
+            "{}: scaled, its replicas are kept by the scheduler process `melt deploy scheduler <spec.yaml>` (fingerprint {})",
+            c.service, c.fingerprint
         ));
     }
     Ok(report)
@@ -1718,8 +1756,13 @@ pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Repo
     }
     for w in &spec.services {
         if let Some(s) = &w.native.scale {
+            let fp = configs
+                .iter()
+                .find(|c| c.service == w.name)
+                .map(|c| c.fingerprint.as_str())
+                .unwrap_or("-");
             lines.push(format!(
-                "{}: create (scaled: the melt deploy scheduler process runs its loop, min {}, max {})",
+                "{}: create (scaled: the melt deploy scheduler process runs its loop, min {}, max {}, fingerprint {fp})",
                 w.name, s.min, s.max
             ));
         }

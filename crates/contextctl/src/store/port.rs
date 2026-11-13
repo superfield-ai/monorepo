@@ -17,12 +17,23 @@
 //! backend that passes the contract, so a product on its own store can claim
 //! immediate withdrawal truthfully.
 //!
+//! The change feed is part of the port (`contextctl-change-feed-on-store-port`):
+//! [`ContextStore::salted_ref`], [`ContextStore::head_commit_seq`] and
+//! [`ContextStore::changes_since`] are what [`crate::changes::snapshot_cursor`],
+//! [`crate::changes::watch_changes`] and [`crate::freshness::historical_read`]
+//! need, so a product on its own store follows changes from contextctl's feed
+//! instead of a private watermark. `salted_ref` and `changes_since` are
+//! required: a store that keeps no ordered history or no secret salt refuses
+//! them with an error, as a store that never purges refuses a withdrawal.
+//!
 //! The rest of the store (rotation, retirement, quiescence, read pins, epochs,
 //! physical erasure and the cleanup ledger, retrieval, compaction,
-//! continuation, channels and change feeds) stays on [`NamespaceStore`] until
-//! a product needs it ported.
+//! continuation and channels) stays on [`NamespaceStore`] until a product
+//! needs it ported.
 
-use super::{CommitAck, CommitRequest, NamespaceStore, ObjectPath, StoreResult, StoreSnapshot};
+use super::{
+    CommitAck, CommitRequest, CommitSummary, NamespaceStore, ObjectPath, StoreResult, StoreSnapshot,
+};
 
 /// An authoritative backend for one namespace.
 pub trait ContextStore {
@@ -62,6 +73,30 @@ pub trait ContextStore {
     /// committed marker as absent, before any physical cleanup. Idempotency
     /// keys replay and conflict exactly as in [`ContextStore::commit_object`].
     fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck>;
+
+    /// `<domain>:<sha256(salt ++ value)>` with this store's secret salt: the
+    /// salt of its snapshots ([`StoreSnapshot::salted_ref`] answers the same).
+    /// The change feed keys and authenticates its cursors and event identities
+    /// with it, so the salt must stay secret, and stable for the store's
+    /// lifetime, or every cursor a client holds stops resuming. A store with
+    /// no salt answers an error, never an unsalted hash.
+    fn salted_ref(&self, domain: &str, value: &str) -> StoreResult<String>;
+
+    /// The position of the last commit: the `current_at` of a snapshot taken
+    /// now. The default takes a snapshot. A store that reads its position
+    /// more cheaply overrides it.
+    fn head_commit_seq(&self) -> StoreResult<u64> {
+        Ok(self.snapshot()?.current_at)
+    }
+
+    /// What each commit after position `after` changed, oldest first, up to
+    /// the head, one summary per commit with no gap: the objects it published,
+    /// the heads it moved and how many purge markers it carried. Empty when
+    /// `after` is at or past the head. `StoreError::HistoryExpired` when the
+    /// store no longer holds commit `after + 1`, so the caller takes a fresh
+    /// snapshot instead of silently skipping. A store that keeps no ordered
+    /// history answers an error.
+    fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>>;
 }
 
 /// The baseline: stage under the namespace directory, then commit through the
@@ -96,5 +131,17 @@ impl ContextStore for NamespaceStore {
     fn commit_withdrawal(&self, request: CommitRequest) -> StoreResult<CommitAck> {
         let tx = self.begin()?;
         self.commit(tx, request)
+    }
+
+    fn salted_ref(&self, domain: &str, value: &str) -> StoreResult<String> {
+        Ok(NamespaceStore::salted_ref(self, domain, value))
+    }
+
+    fn head_commit_seq(&self) -> StoreResult<u64> {
+        Ok(NamespaceStore::head_commit_seq(self))
+    }
+
+    fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>> {
+        NamespaceStore::changes_since(self, after)
     }
 }
