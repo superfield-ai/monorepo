@@ -4,6 +4,9 @@
 # On the day after `review_by` the gate fails until someone reviews the entry: fix the dependency
 # and delete the entry, or write a new reason and a new date. `review_by` may be at most 180 days
 # away. An entry that matches no finding fails the gate too, so a fixed advisory leaves this list.
+# cargo audit ignores by advisory id, so an entry also hides every other version of the crate. An
+# optional `versions` list closes that: the gate then fails on a finding at an unlisted version, and
+# on a listed version that no longer has the finding.
 #
 # Read against the advisory database revision in ci/advisory-db.rev.
 
@@ -75,6 +78,22 @@ reason = """rsa 0.9.10 comes only from webauthn_rp 0.3.0, the WebAuthn verifier 
 passkeys (melt/docs/decisions.md, 4 November 2026). No fixed rsa version exists. The advisory is \
 the Marvin timing side channel on RSA decryption and signing with a private key. webauthn_rp only \
 verifies RS256 signatures with a public key, and melt-auth holds no RSA private key, so the leak is \
-not reachable. webauthn_rp cannot compile RSA out. Checked 4 November 2026: RUSTSEC-2026-0387 \
-(crypto-bigint 0.5.5) is not in the pinned advisory database, so it needs no entry yet."""
+not reachable. webauthn_rp cannot compile RSA out. The same verify-only argument covers \
+RUSTSEC-2026-0387 for crypto-bigint 0.5.5, which has its own entry below."""
 review_by = "2027-05-03"
+
+[[ignore]]
+id = "RUSTSEC-2026-0387"
+crate = "crypto-bigint"
+reason = """crypto-bigint 0.5.5 only. It comes from webauthn_rp 0.3.0, melt-auth's passkey verifier \
+(melt/docs/decisions.md, 4 November 2026, amended 13 November 2026), through p256 and p384 0.13 and \
+elliptic-curve 0.13. No fixed 0.5.x release exists, and webauthn_rp 0.3.0 is its newest release \
+(checked 13 November 2026) and requires p256 ^0.13.2. The advisory is variable-time arithmetic on \
+secret data. webauthn_rp only verifies ES256 and ES384 signatures with stored public keys on that \
+generation, and melt-auth holds no private key on it (melt/crates/melt-auth/src/passkey.rs), so no \
+secret reaches the leak. The entry covers 0.5.5 only, and versions makes the gate fail on any \
+other version. The p256 0.14 generation signs with private keys, and Cargo.lock holds \
+crypto-bigint 0.7.10 there. If cargo audit ever reports a 0.7.x below 0.7.6, run cargo update -p \
+crypto-bigint for it, and never add it to versions."""
+review_by = "2027-05-12"
+versions = ["0.5.5"]
