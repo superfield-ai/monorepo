@@ -17,6 +17,12 @@
 //! - Once the incarnation is stopped: it revokes the fingerprint (`worker.revoke`), forgets the record, and
 //!   stops the socket. A revocation that fails keeps the record, and the launcher's next stop retries it.
 //!
+//! - Each secret the scaled service names (`secrets: {<name>: <host file>}`, feature
+//!   `melt-deploy-replica-leases-product-scopes`) is served on the same socket under its own scope,
+//!   `secret/<name>`, and the replica's environment names that scope in `MELT_SECRET_SCOPE_<NAME>`. The scheduler
+//!   reads the host file when it serves the replica. The bytes never become a file, an environment value or part
+//!   of the create.
+//!
 //! The socket serves one replica. Its file is mode 0600 and the lease policy admits only this process's uid, the
 //! uid a native replica runs as (the spec's `user` is not mapped on the native provider). Whether the socket
 //! reaches inside a real fastenv job is not observed: the provider does not mount job paths yet.
@@ -49,6 +55,55 @@ pub const OWNED_ENV: [&str; 6] = [
     "MELT_WORKER_KEY_PATH",
     "MELT_WORKER_CA_PATH",
 ];
+/// The prefix of the variable that names one secret's scope: `MELT_SECRET_SCOPE_<NAME>`, the name upper-cased with
+/// every byte other than a letter or a digit as `_`. A template may not set a name with this prefix.
+pub const ENV_SECRET_SCOPE_PREFIX: &str = "MELT_SECRET_SCOPE_";
+/// The prefix of a secret's scope on the replica's socket: `secret/<name>`. It never equals [`CRED_SCOPE`].
+pub const SECRET_SCOPE_PREFIX: &str = "secret/";
+/// The longest scope melt-lease accepts.
+const MAX_SCOPE_LEN: usize = 128;
+
+/// The scope a secret named `name` is served under.
+pub fn secret_scope(name: &str) -> String {
+    format!("{SECRET_SCOPE_PREFIX}{name}")
+}
+
+/// The variable that names the scope of the secret `name`.
+pub fn secret_scope_env(name: &str) -> String {
+    let tail: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                b.to_ascii_uppercase() as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{ENV_SECRET_SCOPE_PREFIX}{tail}")
+}
+
+/// Why the secret names of one scaled service cannot be served, if they cannot: a scope longer than melt-lease
+/// accepts, or two names whose variables are the same. Each refusal names the secret.
+pub fn secret_name_refusals<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut vars: BTreeMap<String, &str> = BTreeMap::new();
+    for n in names {
+        if secret_scope(n).len() > MAX_SCOPE_LEN {
+            out.push(format!(
+                "secrets.{n}: its scope {SECRET_SCOPE_PREFIX}{n} is longer than {MAX_SCOPE_LEN} bytes"
+            ));
+        }
+        let var = secret_scope_env(n);
+        if let Some(other) = vars.insert(var.clone(), n) {
+            out.push(format!(
+                "secrets.{n}: its scope variable {var} is also the variable of secret {other}; rename one"
+            ));
+        }
+    }
+    out
+}
+
 /// The longest lease a replica may take on its credential.
 pub const MAX_LEASE: Duration = Duration::from_secs(60);
 /// How long a replica certificate is valid. Enrollment is the control: it is revoked when the incarnation stops.
@@ -203,6 +258,8 @@ pub struct QueueReplicaCredentials {
     socket_dir: PathBuf,
     record: PathBuf,
     uid: u32,
+    /// The scaled service's secrets: name to host file. Read each time a replica is served.
+    secrets: BTreeMap<String, PathBuf>,
     /// Incarnation to enrollment, mirrored in `record`.
     enrolled: Mutex<BTreeMap<String, Enrolled>>,
     /// The socket each replica is served on, by replica ID, with the incarnation it serves.
@@ -256,11 +313,18 @@ impl QueueReplicaCredentials {
             socket_dir,
             record,
             uid: own_uid()?,
+            secrets: BTreeMap::new(),
             enrolled: Mutex::new(enrolled),
             served: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             skip_enrollment: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Serve each of `secrets` (name to host file) on every replica's socket under its own scope.
+    pub fn with_secrets(mut self, secrets: BTreeMap<String, PathBuf>) -> QueueReplicaCredentials {
+        self.secrets = secrets;
+        self
     }
 
     /// The defeat run: every later replica gets its certificate and its socket, and is never enrolled.
@@ -324,14 +388,25 @@ impl QueueReplicaCredentials {
         let mut master = Zeroizing::new([0u8; KEY_LEN]);
         getrandom::fill(master.as_mut()).map_err(|e| format!("no randomness: {e}"))?;
         let kms = Kms::new(vec![(1, *master)]).map_err(|e| format!("lease store: {e:?}"))?;
-        let store = LeaseStore::new(
-            kms,
-            LeasePolicy::new().allow(self.uid, CRED_SCOPE, MAX_LEASE),
-            Arc::new(SystemClock),
-        );
+        // The policy admits this uid on the credential's scope and on each named secret's scope, nothing else.
+        let mut policy = LeasePolicy::new().allow(self.uid, CRED_SCOPE, MAX_LEASE);
+        for name in self.secrets.keys() {
+            policy = policy.allow(self.uid, &secret_scope(name), MAX_LEASE);
+        }
+        let store = LeaseStore::new(kms, policy, Arc::new(SystemClock));
         store
             .put(CRED_SCOPE, bundle)
             .map_err(|e| format!("lease store: {e:?}"))?;
+        // Each secret is read from its host file now and sealed in the store. The bytes stay in this process.
+        for (name, host) in &self.secrets {
+            let bytes = Zeroizing::new(
+                std::fs::read(host)
+                    .map_err(|e| format!("secret {name}: cannot read {}: {e}", host.display()))?,
+            );
+            store
+                .put(&secret_scope(name), &bytes)
+                .map_err(|e| format!("secret {name}: lease store: {e:?}"))?;
+        }
         let handle = LeaseServer::bind(&path, Arc::new(store), ServerOptions::default())
             .map_err(|e| format!("cannot bind {}: {e}", path.display()))?
             .with_log(Arc::new(|_: &str| {}))
@@ -357,16 +432,25 @@ impl QueueReplicaCredentials {
 
 impl ReplicaCredentials for QueueReplicaCredentials {
     fn owned_env(&self) -> Vec<String> {
-        OWNED_ENV.iter().map(|s| s.to_string()).collect()
+        OWNED_ENV
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.secrets.keys().map(|n| secret_scope_env(n)))
+            .collect()
     }
 
     fn env(&self, replica: &Replica) -> Result<BTreeMap<String, String>, String> {
         let socket = self.socket_for(replica)?;
-        Ok(BTreeMap::from([
+        let mut env = BTreeMap::from([
             (ENV_CRED_SOCKET.to_owned(), socket.display().to_string()),
             (ENV_CRED_SCOPE.to_owned(), CRED_SCOPE.to_owned()),
             (ENV_TENANT.to_owned(), self.tenant.clone()),
-        ]))
+        ]);
+        // The scope of each secret, never its value.
+        for name in self.secrets.keys() {
+            env.insert(secret_scope_env(name), secret_scope(name));
+        }
+        Ok(env)
     }
 
     fn enroll(&self, replica: &Replica, incarnation: &IncarnationId) -> Result<(), String> {
@@ -426,7 +510,26 @@ impl ReplicaCredentials for QueueReplicaCredentials {
 
 #[cfg(test)]
 mod tests {
-    use super::civil;
+    use super::{civil, secret_name_refusals, secret_scope, secret_scope_env};
+
+    #[test]
+    fn a_secret_name_maps_to_its_scope_and_variable_and_clashes_are_refused() {
+        assert_eq!(secret_scope("model-key"), "secret/model-key");
+        assert_eq!(secret_scope_env("model-key"), "MELT_SECRET_SCOPE_MODEL_KEY");
+        assert_eq!(secret_scope_env("src.token"), "MELT_SECRET_SCOPE_SRC_TOKEN");
+        let ok = ["model-key".to_string(), "source_token".to_string()];
+        assert!(secret_name_refusals(&ok).is_empty());
+        let clash = ["a-b".to_string(), "a_b".to_string()];
+        let r = secret_name_refusals(&clash);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            r[0].starts_with("secrets.a_b: its scope variable MELT_SECRET_SCOPE_A_B"),
+            "{r:?}"
+        );
+        let long = ["k".repeat(122)];
+        assert!(secret_name_refusals(&long)[0].contains("longer than 128 bytes"));
+        assert!(secret_name_refusals(&["k".repeat(121)]).is_empty());
+    }
 
     #[test]
     fn civil_dates_match_known_days() {
