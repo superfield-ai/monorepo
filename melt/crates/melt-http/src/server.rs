@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 use crate::middleware::{new_ctx, observe};
 use crate::{
     empty, is_canonical_path, refusal, text, BoxFuture, Handler, Middleware, Next, Request,
-    Response, Router, SpanObserver, StatusCode, TlsConfig,
+    Response, Router, SpanObserver, StatusCode, TlsConfig, TrustedProxies,
 };
 
 #[derive(Debug)]
@@ -74,6 +74,7 @@ pub struct Server {
     drain: Duration,
     limits: Limits,
     max_pending: usize,
+    trusted: Arc<TrustedProxies>,
 }
 
 impl Server {
@@ -93,6 +94,7 @@ impl Server {
                 linger_timeout: DEFAULT_LINGER_TIMEOUT,
             },
             max_pending: DEFAULT_MAX_PENDING_HANDSHAKES,
+            trusted: Arc::new(TrustedProxies::none()),
         }
     }
 
@@ -167,6 +169,13 @@ impl Server {
         self
     }
 
+    /// The reverse proxies whose forwarding header sets [`crate::Ctx::client`]. None by default, so the client
+    /// address is the TCP peer and every forwarding header is ignored (`docs/design/http.md`, "Client address").
+    pub fn trusted_proxies(mut self, trusted: TrustedProxies) -> Server {
+        self.trusted = Arc::new(trusted);
+        self
+    }
+
     fn build(&self) -> Handler {
         let mut handler = self.router.clone_handler();
         for m in self.layers.iter().rev() {
@@ -190,6 +199,7 @@ impl Server {
             .as_ref()
             .map(|t| tokio_rustls::TlsAcceptor::from(t.config.clone()));
         let limits = self.limits;
+        let trusted = self.trusted.clone();
         let pending = Arc::new(Pending::new(self.max_pending));
         let mut conns = JoinSet::new();
         tokio::pin!(shutdown);
@@ -204,10 +214,10 @@ impl Server {
                     };
                     // Admit here, in accept order, so the oldest pending connection is evicted first.
                     let (slot, mut evicted) = pending.admit();
-                    let (handler, ready, deep, acceptor) =
-                        (handler.clone(), ready.clone(), deep.clone(), acceptor.clone());
+                    let (handler, ready, deep, acceptor, trusted) =
+                        (handler.clone(), ready.clone(), deep.clone(), acceptor.clone(), trusted.clone());
                     conns.spawn(async move {
-                        let conn = Conn { peer, handler, ready, deep, limits, slot };
+                        let conn = Conn { peer, handler, ready, deep, limits, slot, trusted };
                         match acceptor {
                             Some(a) => {
                                 // The slot is still held, so the receiver resolves only on eviction.
@@ -313,6 +323,7 @@ struct Conn {
     deep: Option<Deep>,
     limits: Limits,
     slot: Arc<Slot>,
+    trusted: Arc<TrustedProxies>,
 }
 
 async fn serve_conn<I>(io: I, conn: Conn, mut evicted: oneshot::Receiver<()>)
@@ -326,11 +337,17 @@ where
         deep,
         limits,
         slot,
+        trusted,
     } = conn;
     let started = Arc::new(AtomicBool::new(false));
     let first = started.clone();
     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-        let (handler, ready, deep) = (handler.clone(), ready.clone(), deep.clone());
+        let (handler, ready, deep, trusted) = (
+            handler.clone(),
+            ready.clone(),
+            deep.clone(),
+            trusted.clone(),
+        );
         // The first request head has arrived: the connection is no longer pending.
         if !first.swap(true, Ordering::SeqCst) {
             slot.release();
@@ -357,7 +374,8 @@ where
                     _ => {}
                 }
             }
-            let ctx = new_ctx(&head.headers, Some(peer));
+            let mut ctx = new_ctx(&head.headers, Some(peer));
+            ctx.client = Some(trusted.client_address(peer.ip(), &head.headers));
             let fut: BoxFuture<Response> = handler(Request { head, body, ctx });
             Ok(fut.await)
         }

@@ -75,6 +75,10 @@ required-features = ["auth"]
 name = "origin_check"
 required-features = ["auth"]
 
+[[test]]
+name = "trusted_proxy"
+required-features = ["auth"]
+
 # The client-credentials provider against a local fake token endpoint and a real melt-cred lease socket.
 [[test]]
 name = "oauth"

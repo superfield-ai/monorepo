@@ -97,7 +97,23 @@ A process with no database builds its Authenticator on `RevocationStore::without
 
 ## Rate limits
 
-`rate_limit` takes one token per request from a `melt_auth::ratelimit::RateLimiter`, keyed by the verified subject, or by the peer address before authentication. `rate_limit_paths(limiter, paths)` limits only the exact canonical paths it names, keyed by the peer address alone, and every other path passes and costs no token. It is for open routes that take no credential and write a row, such as pairing or sign-up: it can sit before any authentication layer, because it never trusts a claimed subject. Both answer a request past the limit 429 with `Retry-After` in whole seconds, and the handler never runs. The limits are the product's. The counters are in memory and per process, and behind a proxy the peer is the proxy. Test: `rate_limit_paths_limits_only_the_named_paths_per_peer` in `tests/http.rs`.
+`rate_limit` takes one token per request from a `melt_auth::ratelimit::RateLimiter`, keyed by the verified subject, or by the client address (`Ctx::client`, below) before authentication. `rate_limit_paths(limiter, paths)` limits only the exact canonical paths it names, keyed by the client address alone, and every other path passes and costs no token. It is for open routes that take no credential and write a row, such as pairing or sign-up: it can sit before any authentication layer, because it never trusts a claimed subject. Both answer a request past the limit 429 with `Retry-After` in whole seconds, and the handler never runs. The limits are the product's. The counters are in memory and per process. Tests: `rate_limit_paths_limits_only_the_named_paths_per_peer` in `tests/http.rs`, and `rate_limit_paths_counts_per_client_behind_a_trusted_proxy` in `tests/trusted_proxy.rs`.
+
+## Client address
+
+Behind a reverse proxy every request's TCP peer (`Ctx::peer`) is the proxy. A limit keyed on it is shared by every client: one attacker in the login guard's failure delay would lock everyone out. So `Ctx` also carries `client`, the address per-client limits key on.
+
+- `Server::trusted_proxies(TrustedProxies)` names the proxies whose forwarding header the server believes. `TrustedProxies::parse(&["10.0.0.7", "10.1.0.0/16"])` takes addresses and networks. A network of prefix 0 is refused: there is no "trust all". The default is none.
+- With none configured, `client` is the peer and every forwarding header is ignored. That is the behaviour from before trusted proxies existed.
+- A peer that is not trusted is the client, whatever `X-Forwarded-For` or `Forwarded` it sent.
+- From a trusted peer the header is read right to left. Each trusted hop is skipped, and the first untrusted address is the client. An address the client wrote further left is never reached. A hop that is not an address (`unknown`, an obfuscated name) stops the walk at the last trusted hop. When every hop is trusted, the left-most is the client.
+- The header is `X-Forwarded-For` unless the deployment names RFC 7239 `Forwarded` with `TrustedProxies::header(ForwardHeader::Forwarded)`. Only the named header is read, so a header the proxy passes through untouched cannot forge an address.
+
+A product passes `Ctx::client` as the `ip` argument of every melt-auth sign-in call that takes one: `Passwords::sign_in`, `passkey_sign_in`, `step_up`, and `rotate`, `Passkeys::begin_assertion` and `finish_assertion`, and the recovery flow's `recover`. These feed `LoginGuard::check` and `record_failure`. `rate_limit` and `rate_limit_paths` read it themselves. The span keeps `peer`.
+
+Which proxies to trust is deployment policy. List exactly the load balancer or edge addresses in front of the process, never a client network. A process clients reach directly lists none. Platform's edge is the first hop clients reach, so it lists none at that listener and sets `X-Forwarded-For` from the peer. Once `platform-edge-hygiene-and-dead-surface` strips client-sent forwarding headers at the edge, a melt product behind Platform lists the edge's address, or the network the edge reaches it from. If Platform itself runs behind a load balancer, its edge lists that balancer and forwards `Ctx::client`.
+
+Tests in `tests/trusted_proxy.rs`: behind a trusted proxy, an attacker in a failure delay does not delay another client; a direct client sending `X-Forwarded-For` is keyed on its peer, and a fresh forged address on each attempt does not escape the delay; with no trusted proxy the client is the peer; the right-most untrusted hop is the client. Parser tests are in `src/proxy.rs`. Defeat run, 13 November 2026: with `Ctx::client` left as the peer in a scratch change, the proxy lockout test failed with 429 for the victim, as did the right-most hop test and the per-client `rate_limit_paths` test.
 
 ## Refusal bodies
 
