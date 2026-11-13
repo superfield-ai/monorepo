@@ -247,6 +247,12 @@ pub struct WireConfig {
     pub template: ServiceSpec,
     pub orphans: OrphanPolicy,
     pub state_dir: std::path::PathBuf,
+    /// The service's secrets, name to host file. They are not in `template`: each replica leases them from its
+    /// own socket (`replica_credentials`, feature `melt-deploy-replica-leases-product-scopes`).
+    pub secrets: BTreeMap<String, std::path::PathBuf>,
+    /// A hash of the template and of each secret's contents, as an unscaled service's fingerprint covers its
+    /// configuration and its secrets. A changed secret file changes it.
+    pub fingerprint: String,
 }
 
 pub type NativeScheduler = Scheduler<FastenvController, QuicQueueApi, Arc<NativeLauncher>>;
@@ -843,7 +849,8 @@ impl ScaleDeps for ProductionDeps {
                 &self.queue_api.tenant,
                 &cfg.scale.agent_type,
                 &cfg.state_dir,
-            )?,
+            )?
+            .with_secrets(cfg.secrets.clone()),
         ))
     }
 }
@@ -1525,6 +1532,8 @@ pub(crate) mod tests {
             },
             orphans: OrphanPolicy::Report,
             state_dir: dir.join("state"),
+            secrets: BTreeMap::new(),
+            fingerprint: String::new(),
         }
     }
 
@@ -1895,7 +1904,8 @@ pub(crate) mod tests {
                 "tenant_a",
                 &cfg.scale.agent_type,
                 &cfg.state_dir,
-            )?;
+            )?
+            .with_secrets(cfg.secrets.clone());
             if self.skip_enrollment {
                 c.defeat_skip_enrollment();
             }
@@ -2178,6 +2188,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_scaled_service_with_a_secret_file_or_a_certificate_path_is_refused_by_name() {
+        // A secret is no longer refused: it is leased (feature melt-deploy-replica-leases-product-scopes). The
+        // certificate file variables of the file model, and the names the credential writes, stay refused.
         let dir = tmp("melt-cred-refuse");
         let secret = dir.0.join("tok");
         std::fs::write(&secret, "x").unwrap();
@@ -2188,27 +2200,265 @@ pub(crate) mod tests {
                 secret.display()
             ),
         );
-        let e = crate::native_deploy::wire_configs(&spec)
-            .err()
-            .expect("refused");
+        let cfgs = crate::native_deploy::wire_configs(&spec).expect("a secret is leased");
         assert!(
-            e.iter()
-                .any(|r| r
-                    .starts_with("services.render.secrets: a scaled replica holds no secret file")),
-            "{e:?}"
+            cfgs[0].template.files.is_empty(),
+            "the template holds no secret file"
         );
+        // A scope variable whose name ends like a secret (`..._TOKEN`) is already refused when the spec is parsed.
+        for k in [
+            "MELT_WORKER_KEY_PATH",
+            "MELT_WORKER_CERT_PATH",
+            "MELT_WORKER_CA_PATH",
+            "MELT_CRED_SOCKET",
+            "MELT_SECRET_SCOPE_MODEL",
+        ] {
+            let spec = scaled_spec(
+                &dir.0,
+                &format!("    scale: {{max: 1}}\n    env: {{{k}: /run/k.pem}}\n"),
+            );
+            let e = crate::native_deploy::wire_configs(&spec)
+                .err()
+                .expect("refused");
+            assert!(
+                e.iter().any(|r| r.starts_with(&format!(
+                    "services.render.env.{k}: the replica's credential owns it"
+                ))),
+                "{k}: {e:?}"
+            );
+        }
+        // A secret whose host file cannot be read is refused by name, before any replica is served.
         let spec = scaled_spec(
             &dir.0,
-            "    scale: {max: 1}\n    env: {MELT_WORKER_KEY_PATH: /run/k.pem}\n",
+            &format!(
+                "    scale: {{max: 1}}\n    secrets: {{gone: {}}}\n",
+                dir.0.join("missing").display()
+            ),
         );
         let e = crate::native_deploy::wire_configs(&spec)
             .err()
             .expect("refused");
         assert!(
             e.iter()
-                .any(|r| r.starts_with("services.render.env.MELT_WORKER_KEY_PATH")),
+                .any(|r| r.starts_with("services.render.secrets.gone: cannot read")),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn a_changed_secret_file_changes_the_scaled_services_fingerprint() {
+        let dir = tmp("melt-cred-fp");
+        let secret = dir.0.join("model-key");
+        std::fs::write(&secret, "sk-one").unwrap();
+        let spec = scaled_spec(
+            &dir.0,
+            &format!(
+                "    scale: {{max: 1}}\n    secrets: {{model-key: {}}}\n",
+                secret.display()
+            ),
+        );
+        let fp = || {
+            crate::native_deploy::wire_configs(&spec).unwrap()[0]
+                .fingerprint
+                .clone()
+        };
+        let first = fp();
+        assert_eq!(first.len(), 64);
+        assert_eq!(fp(), first, "the same secret keeps the fingerprint");
+        std::fs::write(&secret, "sk-two").unwrap();
+        let second = fp();
+        assert_ne!(second, first, "a rotated secret changes the fingerprint");
+        // The template is the same: only the secret's contents moved the fingerprint.
+        let t = &crate::native_deploy::wire_configs(&spec).unwrap()[0].template;
+        assert!(t.files.is_empty());
+        assert!(!format!("{t:?}").contains("sk-two"));
+        // A service without the secret has another fingerprint again.
+        let bare = scaled_spec(&dir.0, "    scale: {max: 1}\n");
+        assert_ne!(
+            crate::native_deploy::wire_configs(&bare).unwrap()[0].fingerprint,
+            second
+        );
+    }
+
+    /// Every file under `root` whose bytes contain `needle`.
+    fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(t) = e.file_type() else { continue };
+                if t.is_dir() {
+                    stack.push(p);
+                } else if t.is_file() {
+                    if let Ok(b) = std::fs::read(&p) {
+                        if b.windows(needle.len()).any(|w| w == needle) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Evidence class: ADVISORY. The provider double behind a recorder, the stub API server, the production
+    /// authority and the production `QueueReplicaCredentials` with real melt-cred lease sockets. The test acts as
+    /// each replica: it reads the scopes its environment names from its own socket.
+    #[test]
+    fn a_scaled_worker_leases_each_named_secret_from_its_own_socket_and_nothing_else() {
+        use melt_cred::socket::LeaseClient;
+        use melt_worker::replica_lease::{read_scope, ENV_CRED_SOCKET};
+        const MODEL_KEY: &str = "sk-model-7f3a9c2e51d04b8e";
+        const SOURCE_TOKEN: &str = "src-token-c81e0d4a9b7f2236";
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let watch = Arc::new(Watch {
+            inner: dbl.clone(),
+            stub: Some(Arc::clone(&stb.state)),
+            log: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
+        });
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        deps.watch = Some(Arc::clone(&watch));
+        // The secrets are host files outside the runtime root, as an operator keeps them.
+        let host = tmp("melt-cred-host");
+        std::fs::write(host.0.join("model-key"), MODEL_KEY).unwrap();
+        std::fs::write(host.0.join("source-token"), SOURCE_TOKEN).unwrap();
+        let dir = tmp("melt-cred-scopes");
+        let spec = scaled_spec(
+            &dir.0,
+            &format!(
+                "    scale: {{min: 2, max: 2}}\n    secrets: {{model-key: {}, source-token: {}}}\n",
+                host.0.join("model-key").display(),
+                host.0.join("source-token").display()
+            ),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&stop),
+        );
+        // What each replica read, as (replica id, incarnation, socket, model key, source token).
+        type Seen = (String, IncarnationId, String, Vec<u8>, Vec<u8>);
+        let seen: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+        let crashed: Mutex<Option<Seen>> = Mutex::new(None);
+        let refusals: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
+        let observe = |svc: &str, r: &TickReport, _: &[OrphanFinding]| {
+            events.lock().unwrap().extend(event_lines(svc, r));
+            for (id, inc) in dbl.running() {
+                if !r.ready.contains(&id) || seen.lock().unwrap().iter().any(|s| s.1 == inc) {
+                    continue;
+                }
+                // The replica: its environment names its socket and the scope of each secret, never a value.
+                let env = dbl.env_of(&inc);
+                let socket = env[ENV_CRED_SOCKET].clone();
+                let read = |var: &str| {
+                    read_scope(Path::new(&socket), &env[var])
+                        .map(|s| s.expose().to_vec())
+                        .unwrap_or_else(|e| panic!("{var}: {e}"))
+                };
+                let entry = (
+                    id,
+                    inc.clone(),
+                    socket.clone(),
+                    read("MELT_SECRET_SCOPE_MODEL_KEY"),
+                    read("MELT_SECRET_SCOPE_SOURCE_TOKEN"),
+                );
+                // A scope the service did not name is refused.
+                if let Err(e) = read_scope(Path::new(&socket), "secret/unnamed") {
+                    refusals.lock().unwrap().push(e);
+                }
+                seen.lock().unwrap().push(entry);
+            }
+            let n = seen.lock().unwrap().len();
+            if n == 2 && crashed.lock().unwrap().is_none() {
+                let g = seen.lock().unwrap();
+                let (a, b) = (&g[0], &g[1]);
+                // A lease taken on one replica's socket does not read on another's: each socket has its own store.
+                let mut ca = LeaseClient::connect(Path::new(&a.2)).unwrap();
+                let grant = ca
+                    .issue("secret/model-key", Duration::from_secs(5))
+                    .unwrap();
+                let mut cb = LeaseClient::connect(Path::new(&b.2)).unwrap();
+                assert!(
+                    cb.read(&grant.id).is_err(),
+                    "replica b read a lease taken on replica a's socket"
+                );
+                let _ = ca.revoke(&grant.id);
+                // The first replica's process dies, so the scheduler stops it and starts another.
+                dbl.crash(&a.1);
+                *crashed.lock().unwrap() = Some(a.clone());
+            } else if n == 3 {
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let events = events.into_inner().unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 3, "a replacement became ready: {events:?}");
+        for s in &seen {
+            assert_eq!(s.3, MODEL_KEY.as_bytes(), "{} read the model key", s.0);
+            assert_eq!(
+                s.4,
+                SOURCE_TOKEN.as_bytes(),
+                "{} read the source token",
+                s.0
+            );
+        }
+        let refusals = refusals.into_inner().unwrap();
+        assert_eq!(
+            refusals.len(),
+            3,
+            "a scope nobody named was leased: {refusals:?}"
+        );
+
+        // Once its incarnation stopped, the crashed replica's socket is gone and a lease on it fails.
+        let a = crashed.into_inner().unwrap().unwrap();
+        assert!(
+            !Path::new(&a.2).exists(),
+            "the stopped replica's socket still serves"
+        );
+        assert!(read_scope(Path::new(&a.2), "secret/model-key").is_err());
+        assert!(Path::new(&seen[2].2).exists());
+
+        // No create, no replica environment and no file under the runtime root holds a secret's bytes.
+        let created = watch.created.lock().unwrap().clone();
+        assert_eq!(created.len(), 3, "{events:?}");
+        for spec in &created {
+            assert!(
+                spec.files.is_empty(),
+                "a replica got files: {:?}",
+                spec.files
+            );
+            assert_eq!(spec.env["MELT_SECRET_SCOPE_MODEL_KEY"], "secret/model-key");
+            assert_eq!(
+                spec.env["MELT_SECRET_SCOPE_SOURCE_TOKEN"],
+                "secret/source-token"
+            );
+            let dump = format!("{spec:?}");
+            for v in [MODEL_KEY, SOURCE_TOKEN] {
+                assert!(!dump.contains(v), "a replica's create holds a secret");
+            }
+        }
+        for v in [MODEL_KEY, SOURCE_TOKEN] {
+            assert_eq!(files_holding(&dir.0, v.as_bytes()), Vec::<PathBuf>::new());
+            for line in &events {
+                assert!(!line.contains(v), "an event line holds a secret: {line}");
+            }
+        }
     }
 
     struct DrainRun {
