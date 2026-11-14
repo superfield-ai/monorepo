@@ -74,3 +74,20 @@ pub struct NextArgs {
     #[arg(long)]
     pub json: bool,
 }
+
+/// Arguments of `forgectl scores`.
+///
+/// Every open feature's dependency facts, claim, ranks and scores, sorted by
+/// id. forgectl reports, it does not rank: plan data only (no select history,
+/// no touchpoints, no caller), no filter and no sort beyond id.
+/// `downstream_value` is `w(t)` plus `w(d)` over every open transitive
+/// dependent through `depends_on` or a barrier naming it, each once, with
+/// `w = priority_weight + risk` and `priority_weight` the dense index of the
+/// feature's rank among the distinct open ranks (highest priority gets the
+/// most). Read-only: writes nothing.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ScoresArgs {
+    /// Print the scores as JSON.
+    #[arg(long)]
+    pub json: bool,
+}

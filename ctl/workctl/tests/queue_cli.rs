@@ -118,10 +118,10 @@ fn queue_json_agrees_with_forgectl_scores_on_one_plan_commit() {
         "echo one > tracked.txt && git add -A && git commit -qm init",
     );
     let store = root.join("work.plan");
-    let fctl = forgectl();
+    let forge = forgectl();
     for id in ["a-leaf", "z-unblocker", "held"] {
         run(
-            &fctl,
+            &forge,
             &repo,
             &store,
             &[
@@ -137,13 +137,13 @@ fn queue_json_agrees_with_forgectl_scores_on_one_plan_commit() {
         );
     }
     run(
-        &fctl,
+        &forge,
         &repo,
         &store,
         &["add-dependency", "held", "--depends-on", "z-unblocker"],
     );
 
-    let scores = json(&run(&fctl, &repo, &store, &["scores", "--json"]));
+    let scores = json(&run(&forge, &repo, &store, &["scores", "--json"]));
     let before = snapshot(&root);
     let queue = json(&run(
         Path::new(env!("CARGO_BIN_EXE_workctl")),
@@ -175,7 +175,7 @@ fn queue_json_agrees_with_forgectl_scores_on_one_plan_commit() {
     }
 
     // forgectl's own listing is id order on the same plan.
-    let next = json(&run(&fctl, &repo, &store, &["next", "-n", "2", "--json"]));
+    let next = json(&run(&forge, &repo, &store, &["next", "-n", "2", "--json"]));
     let listed: Vec<&str> = next["picks"]
         .as_array()
         .unwrap()

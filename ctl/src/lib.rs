@@ -617,30 +617,12 @@ pub enum Commands {
     /// The one read subcommand (owner decision, 31 October 2026). Filters
     /// compose by intersection. See [`ShowArgs`].
     Show(ShowArgs),
-    /// The next N eligible features in listing order (bump, then
-    /// priority_rank, then id), by the same selector `select-batch` uses.
-    ///
-    /// The order is a listing of plan data, not a recommendation: the dev
-    /// queue is `workctl queue`, built from `forgectl scores`. Each pick
-    /// reports its touchpoint overlaps and empty declaration (OVERLAP and
-    /// UNDECLARED); forgectl does not refuse on them. Read-only unless
-    /// `--claim`. See [`NextArgs`].
+    /// The next N eligible features by bump, rank, id: a listing, not a recommendation (the dev
+    /// queue is `workctl queue`). Each pick reports its touchpoint overlaps and empty declaration
+    /// (OVERLAP and UNDECLARED); forgectl does not refuse on them. Read-only unless `--claim`.
     Next(NextArgs),
-    /// Every open feature's dependency facts, claim, ranks and scores, sorted
-    /// by id: what `workctl queue` builds the dev queue from.
-    ///
-    /// forgectl reports, it does not rank. Plan data only (no select history,
-    /// no touchpoints, no caller), no filter and no sort beyond id.
-    /// `downstream_value` is `w(t)` plus `w(d)` over every open transitive
-    /// dependent through `depends_on` or a barrier naming it, each once, with
-    /// `w = priority_weight + risk` and `priority_weight` the dense index of
-    /// the feature's rank among the distinct open ranks (highest priority
-    /// gets the most). Read-only: writes nothing.
-    Scores {
-        /// Print the scores as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Every open feature's scores, sorted by id: what `workctl queue` orders by. See [`ScoresArgs`].
+    Scores(ScoresArgs),
     /// Deprecated alias of `show --ready`; prefer `show`.
     ShowReady,
     /// Deprecated alias of `show`; prefer `show`.
@@ -1040,10 +1022,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Deprecated: prefer `next`. The head of forgectl's listing order (bump,
-    /// then priority_rank, then id).
-    ///
-    /// A listing, not a recommendation: the dev queue is `workctl queue`.
+    /// Deprecated: prefer `next`. The head of the listing (bump, rank, id), not a recommendation.
     SelectNext {
         /// Hand out work even though trunk has uncommitted changes.
         #[arg(long)]
@@ -1056,10 +1035,7 @@ pub enum Commands {
         #[arg(long)]
         allow_stale_release: bool,
     },
-    /// Deprecated: prefer `next -n N`. Primary plus speculative features in
-    /// listing order (bump, then priority_rank, then id).
-    ///
-    /// A listing, not a recommendation: the dev queue is `workctl queue`.
+    /// Deprecated: prefer `next -n N`. A wave in listing order (bump, rank, id), not a recommendation.
     SelectBatch {
         #[arg(long, default_value = "2")]
         max_speculative: usize,
@@ -1091,9 +1067,8 @@ pub enum Commands {
     /// still owns, select a wave (the same computation `select-batch` uses),
     /// and claim every feature the wave returns as picked — primary and
     /// speculative alike, atomically, with nothing claimed unless the whole
-    /// wave is. The wave is in listing order (bump, then priority_rank, then
-    /// id): a listing, not a recommendation; the dev queue is `workctl queue`. Each assignment reports its touchpoint overlaps and empty
-    /// declaration; an integrator that holds one back releases its claim.
+    /// wave is (listing order, not a recommendation). Each assignment reports its touchpoint overlaps
+    /// and empty declaration; an integrator that holds one back releases its claim.
     ///
     /// A thin wrapper over `forge_core::Database::lease_batch`, kept for the
     /// plugin-loop-stopgap's wave dispatch: `select-batch --claim` claims

@@ -582,7 +582,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::ShowGroup { .. }
             | Commands::Show(_)
             | Commands::ShowReady
-            | Commands::Scores { .. }
+            | Commands::Scores(_)
             | Commands::ShowPlan { .. }
             | Commands::ShowWaterfall
             | Commands::CheckMergeReady { .. }
@@ -1276,7 +1276,7 @@ pub(super) fn execute(
             CommandOutcome::ok()
         }
 
-        Commands::Scores { json } => {
+        Commands::Scores(crate::ScoresArgs { json }) => {
             // Read-only: plan data in, numbers out. No select history, no
             // caller, nothing written (`workctl-dev-queue-from-forgectl-scores`).
             let scores = db.scores(now);
