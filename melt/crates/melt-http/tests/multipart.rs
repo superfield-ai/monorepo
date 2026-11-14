@@ -253,3 +253,78 @@ async fn a_delimiter_line_longer_than_the_boundary_is_refused_as_incomplete() {
         }
     }
 }
+
+/// One part whose header block is exactly `n` bytes (each header line counted with its CRLF).
+fn body_with_header_block(n: usize) -> Vec<u8> {
+    let base = b"Content-Disposition: form-data; name=\"a\"\r\n";
+    let pre = b"X-Pad: ";
+    let fill = n - base.len() - pre.len() - 2;
+    let mut b = b"--BOUND\r\n".to_vec();
+    b.extend_from_slice(base);
+    b.extend_from_slice(pre);
+    b.extend(std::iter::repeat_n(b'a', fill));
+    b.extend_from_slice(b"\r\n\r\nhello\r\n--BOUND--\r\n");
+    b
+}
+
+/// The header block cap is 8 KiB by default: 8 KiB is read, 9 KiB is a 413, at every chunk
+/// size. The hostile block is cut in the stream: the body here is far under `max_body`, and a
+/// block that never ends is refused too, so the cap is not the late check in `part_head`.
+#[tokio::test]
+async fn a_header_block_over_the_cap_is_refused_at_every_chunk_size() {
+    let lim = MultipartLimits::default();
+    for chunk in [1, 2, 3, 7, 64, 1000, 100_000] {
+        for (n, ok) in [(8 * 1024, true), (9 * 1024, false)] {
+            let body = body_with_header_block(n);
+            let mut mp = Multipart::new(chunked(&body, chunk), "BOUND", lim).unwrap();
+            let r = async {
+                while mp.next_part().await?.is_some() {
+                    mp.bytes().await?;
+                }
+                Ok::<(), MultipartError>(())
+            }
+            .await;
+            if ok {
+                assert!(r.is_ok(), "8 KiB block, chunk {chunk}: {r:?}");
+            } else {
+                assert!(
+                    matches!(r, Err(MultipartError::TooLarge)),
+                    "9 KiB block, chunk {chunk}: {r:?}"
+                );
+            }
+        }
+        // A block with no end: refused once it passes the cap, before the stream ends.
+        let mut never = b"--BOUND\r\nX-Pad: ".to_vec();
+        never.extend(std::iter::repeat_n(b'a', 64 * 1024));
+        let mut mp = Multipart::new(chunked(&never, chunk), "BOUND", lim).unwrap();
+        assert!(
+            matches!(mp.next_part().await, Err(MultipartError::TooLarge)),
+            "endless block, chunk {chunk}"
+        );
+        // A second part's block is capped the same way.
+        let mut two =
+            b"--BOUND\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n".to_vec();
+        two.extend_from_slice(&body_with_header_block(9 * 1024));
+        // A chunk can carry the second block with the first part's data, so the refusal may
+        // come before the first part is handed out.
+        assert!(
+            matches!(
+                drain_chunked(&two, chunk, lim).await,
+                Err(MultipartError::TooLarge)
+            ),
+            "second part, chunk {chunk}"
+        );
+    }
+}
+
+async fn drain_chunked(
+    body: &[u8],
+    chunk: usize,
+    lim: MultipartLimits,
+) -> Result<(), MultipartError> {
+    let mut mp = Multipart::new(chunked(body, chunk), "BOUND", lim)?;
+    while mp.next_part().await?.is_some() {
+        mp.bytes().await?;
+    }
+    Ok(())
+}
