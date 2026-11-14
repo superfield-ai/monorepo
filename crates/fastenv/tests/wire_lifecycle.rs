@@ -78,9 +78,7 @@ fn scope() -> Scope {
 
 /// The grant the operator issues to the one enrolled caller. Every operation,
 /// scope, image, tier, profile and per-request ceiling is named: a resource the
-/// grant has no ceiling for is refused. `pull` is in it on purpose, so a test
-/// can show that an operation the grant allows and the provider has not
-/// implemented is still refused by name, with the capability it lacks.
+/// grant has no ceiling for is refused. `pull` is not in it and is not in the gate's verb table.
 fn grant() -> Grant {
     let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
     Grant {
@@ -93,7 +91,6 @@ fn grant() -> Grant {
             "operation",
             "stop",
             "remove",
-            "pull",
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[SERVICE]),
@@ -113,8 +110,6 @@ fn grant() -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
-        delegate: false,
     }
 }
 
@@ -640,10 +635,7 @@ fn the_server_advertises_only_what_it_implements() {
 
     // An unadvertised operation, on the wire, is refused before any effect.
     let mut raw = d.raw();
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this asserts the server's "does not
-    // implement pull" refusal through the real gate. Once pull leaves the gate table the gate refuses
-    // it as operation-not-granted first, so change the expected reason or send a verb the gate admits
-    // and the server refuses.
+    // `pull` is not in the gate's verb table, so the gate refuses it by name before the server sees it.
     let reason = raw.refusal(json!({
         "protocol": 1,
         "session": uuid(1),
@@ -652,8 +644,8 @@ fn the_server_advertises_only_what_it_implements() {
         "body": {"op": "pull", "image": {"repository": "acme/render", "digest": digest()}},
     }));
     assert!(
-        reason.contains("does not implement pull"),
-        "an unimplemented operation must be refused by name: {reason}"
+        reason.contains("operation-not-granted"),
+        "an unserved verb must be refused by the gate: {reason}"
     );
     d.kill();
 }

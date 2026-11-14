@@ -29,7 +29,6 @@
 //! "Conformance suite, as implemented" in `crates/fastenv/docs/service-seam.md`.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -527,14 +526,11 @@ pub(super) fn authorization_principals(ctx: &Ctx) -> R {
     let id = ctx.identity()?;
     let t = short();
     let (own, other) = (format!("az-a-{t}"), format!("az-b-{t}"));
-    let mut grant = job_grant(ctx, &own, &job_digest(ctx));
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: this line goes when Grant.delegate is
-    // deleted (the delegate_token case further down needs it today).
-    grant.delegate = true;
+    let grant = job_grant(ctx, &own, &job_digest(ctx));
     let a = principal(id, &format!("az-a-{t}"), &grant)?;
     // The positive control: an enrolled caller succeeds within its scope.
     let job = run_job(ctx, &*a, &own, &job_digest(ctx))?;
-    let out = authorization_checks(ctx, id, &*a, &job, &other, &grant, &t);
+    let out = authorization_checks(ctx, id, &*a, &job, &other, &t);
     end_job(&*a, &job);
     out
 }
@@ -545,7 +541,6 @@ fn authorization_checks(
     a: &dyn PrincipalClient,
     job: &Job,
     other: &str,
-    grant: &Grant,
     t: &str,
 ) -> R {
     let own = &job.service;
@@ -619,44 +614,6 @@ fn authorization_checks(
         "an unenrolled principal",
     )?;
     drop(gone);
-
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this conformance case sends
-    // `delegate_token` lines; it goes or names `delegate_token`'s caller if the verb is deleted.
-    // A wider child grant is refused; a narrower one is issued (the control).
-    let delegate = |g: &Grant, ttl_ms: u64| json!({"op": "delegate_token", "principal": a.name(), "grant": g, "ttl_ms": ttl_ms});
-    let mut wider = grant.clone();
-    wider.services.insert(other.to_owned());
-    let r = send(a, &delegate(&wider, 60_000))?;
-    need_denied(
-        ctx,
-        &r,
-        "grant-wider-than-parent",
-        "a child grant wider than its parent",
-    )?;
-    let narrow = covering(&[snapshot_q(own)]);
-    let r = send(a, &delegate(&narrow, 60_000))?;
-    let child = r.pointer("/result/token").and_then(Value::as_str);
-    ctx.check(admitted(&r) && child.is_some(), || {
-        format!("the control: a narrower child grant was not issued: {r}")
-    })?;
-    let mut line = snapshot_q(own);
-    line["token"] = json!(child.unwrap());
-    let r = send(a, &line)?;
-    ctx.check(admitted(&r), || {
-        format!("the control: the narrower child token was not admitted: {r}")
-    })?;
-
-    // An expired grant.
-    let r = send(a, &delegate(&narrow, 1))?;
-    let short_lived = r.pointer("/result/token").and_then(Value::as_str);
-    ctx.check(admitted(&r) && short_lived.is_some(), || {
-        format!("a one-millisecond child grant was not issued: {r}")
-    })?;
-    std::thread::sleep(Duration::from_millis(50));
-    let mut line = snapshot_q(own);
-    line["token"] = json!(short_lived.unwrap());
-    let r = send(a, &line)?;
-    need_denied(ctx, &r, "grant-expired", "an expired grant")?;
 
     // A foreign incarnation: another principal whose grant names the same service still cannot
     // read or stop this principal's incarnation. The journal, not the line, says whose it is.

@@ -230,19 +230,8 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 
 fn grant() -> Grant {
     Grant {
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this fixture grant and the tests
-        // that send `register_mount`, `fork`, `diff`, `du`, `list`, `signal` or `gc` lines
-        // (host_hooks_host_paths_..., images_endpoints_mounts_..., forged_missing_and_malformed_...)
-        // must switch to served verbs for each name deleted from the gate table.
         ops: set(&[
-            "fork",
-            "exec",
-            "diff",
-            "du",
-            "status",
-            "list",
-            "stop",
-            "register_mount",
+            "fork", "exec", "diff", "du", "status", "remove", "stop", "replace",
         ]),
         deployments: set(&["shop"]),
         services: set(&["w1"]),
@@ -260,8 +249,6 @@ fn grant() -> Grant {
         .into_iter()
         .collect(),
         mutation_budget: Some(10),
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
-        delegate: false,
     }
 }
 
@@ -393,25 +380,135 @@ fn same_uid_workloads_with_different_grants_get_only_their_own() {
     assert_eq!(reason(c2.admit(&stop)), OPERATION_NOT_GRANTED);
 }
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: add
-// `every_served_verb_has_exactly_one_row_in_the_gate_table` here: every verb the version 1 server
-// dispatches (hello, the queries, controller and nesting ops, the Envelope mutations) appears in
-// the one verb table exactly once, and no row names a verb with no server.
+/// Every verb the version 1 server serves is in the one verb table exactly once, with the kind the
+/// server gives it, and no row repeats a name.
+#[test]
+fn every_served_verb_has_exactly_one_row_in_the_gate_table() {
+    use fastenv::{
+        agent_volume_wire, agent_wire, attest_wire, nest_wire, reservations, wire_server,
+    };
+    let rows = |name: &str| VERBS.iter().filter(|r| r.name == name).count();
+    let mut seen = BTreeSet::new();
+    for r in VERBS {
+        assert!(seen.insert(r.name), "{} has two rows", r.name);
+        // A mutation is charged and a read is not.
+        assert_eq!(
+            r.charge == Charge::MutationBudget,
+            r.kind == VerbKind::Mutation,
+            "{}",
+            r.name
+        );
+    }
+    let mutations: Vec<&str> = wire_server::SERVED_MUTATIONS
+        .iter()
+        .chain(reservations::SERVED_OPERATIONS.iter())
+        .chain(nest_wire::NEST_MUTATIONS.iter())
+        .chain(
+            [
+                "agent_volume_create",
+                "agent_volume_put",
+                "agent_volume_remove",
+            ]
+            .iter(),
+        )
+        .copied()
+        .collect();
+    for v in &mutations {
+        assert_eq!(rows(v), 1, "{v}");
+        assert_eq!(verb_row(v).unwrap().kind, VerbKind::Mutation, "{v}");
+    }
+    let reads: Vec<&str> = ["capabilities", "status", "events", "logs", "operation"]
+        .iter()
+        .chain(nest_wire::NEST_QUERIES.iter())
+        .chain(agent_wire::AGENT_QUERIES.iter())
+        .chain(attest_wire::ATTEST_QUERIES.iter())
+        .chain(["agent_volume_list", "agent_volume_read"].iter())
+        .copied()
+        .collect();
+    for v in &reads {
+        assert_eq!(rows(v), 1, "{v}");
+        assert_eq!(verb_row(v).unwrap().kind, VerbKind::Read, "{v}");
+    }
+    // Every agent volume query is covered by the two lists above.
+    for q in agent_volume_wire::AGENT_VOLUME_QUERIES {
+        assert!(mutations.contains(&q) || reads.contains(&q), "{q}");
+    }
+    // A verb nobody serves is not in the table. `fork`, `diff` and `du` are the version 0 seam's.
+    for gone in [
+        "pull",
+        "bind_resource",
+        "register_mount",
+        "signal",
+        "gc",
+        "list",
+        "adopt",
+        "delegate_token",
+        "revoke_token",
+    ] {
+        assert_eq!(rows(gone), 0, "{gone}");
+    }
+}
+
+/// One function names the verb of a line, and a line that names two is refused.
+#[test]
+fn verb_of_names_one_verb_and_refuses_a_line_that_names_two() {
+    let v = verb_of(&json!({"body": {"op": "stop"}})).unwrap();
+    assert_eq!((v.op(), v.query()), ("stop", None));
+    let v = verb_of(&json!({"query": "snapshot"})).unwrap();
+    assert_eq!((v.op(), v.query()), ("status", Some("snapshot")));
+    for both in [
+        json!({"body": {"op": "capabilities"}, "query": "attest"}),
+        json!({"body": {"op": "stop"}, "query": "events"}),
+        json!({"op": "stop", "query": "snapshot"}),
+        json!({"op": "stop", "body": {"op": "stop"}}),
+    ] {
+        let r = verb_of(&both).unwrap_err();
+        assert_eq!(
+            (r.field.as_str(), r.reason.as_str()),
+            ("request", TOKEN_INVALID),
+            "{both}"
+        );
+    }
+    assert_eq!(verb_of(&json!({"query": "nope"})).unwrap_err().field, "op");
+    assert_eq!(verb_of(&json!({"body": {}})).unwrap_err().field, "op");
+    assert_eq!(verb_of(&json!({})).unwrap_err().field, "op");
+}
+
+/// The gate refuses a line that names both a body op and a query, even for a token that holds both
+/// verbs.
+#[test]
+fn the_gate_refuses_a_line_with_both_a_query_and_a_body_op() {
+    let w = world();
+    let mut g = grant();
+    g.ops = set(&["status", "stop"]);
+    let t = w.a.issue_root("worker-1", "job-1", g, None, None).unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    let both = line(
+        json!({"body": {"op": "stop"}, "query": "snapshot", "scope": scope_of("w1")}),
+        &t.token,
+    );
+    assert_eq!(reason(c.admit(&both)), TOKEN_INVALID);
+}
+
+/// The agent volume writes are mutations: they spend the budget. Reads of the volume do not.
+#[test]
+fn agent_volume_writes_are_charged_and_reads_are_not() {
+    for w in [
+        "agent_volume_create",
+        "agent_volume_put",
+        "agent_volume_remove",
+    ] {
+        assert_eq!(verb_row(w).unwrap().charge, Charge::MutationBudget, "{w}");
+    }
+    for r in ["agent_volume_list", "agent_volume_read", "attest"] {
+        assert_eq!(verb_row(r).unwrap().charge, Charge::None, "{r}");
+    }
+}
+
 #[test]
 fn every_read_and_every_mutation_checks_scope() {
     let w = world();
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: `list`, `adopt` and
-    // `register_mount` leave the gate table; replace them with served scoped verbs such as
-    // `remove` and `replace`.
-    let ops = [
-        "status",
-        "list",
-        "adopt",
-        "events",
-        "logs",
-        "stop",
-        "register_mount",
-    ];
+    let ops = ["status", "remove", "replace", "events", "logs", "stop"];
     let mut g = grant();
     g.ops = set(&ops);
     let t = w.a.issue_root("worker-1", "job-1", g, None, None).unwrap();
@@ -448,11 +545,11 @@ fn host_hooks_host_paths_host_accounts_and_reserved_attributes_are_refused() {
             HOST_HOOK_REFUSED,
         ),
         (
-            json!({"op": "register_mount", "scope": scope, "mounts": [{"id": "vol-1", "host_path": "/srv/secret"}]}),
+            json!({"op": "replace", "scope": scope, "mounts": [{"id": "vol-1", "host_path": "/srv/secret"}]}),
             HOST_PATH_REFUSED,
         ),
         (
-            json!({"op": "register_mount", "scope": scope, "mounts": [{"source": "/srv/secret"}]}),
+            json!({"op": "replace", "scope": scope, "mounts": [{"source": "/srv/secret"}]}),
             HOST_PATH_REFUSED,
         ),
         (
@@ -504,13 +601,11 @@ fn images_endpoints_mounts_tiers_and_ceilings_must_be_granted() {
     );
     // Collector egress is never automatic: the grant must name it.
     assert_eq!(
-        try_req(
-            json!({"op": "register_mount", "scope": scope, "network": {"egress": ["collector"]}})
-        ),
+        try_req(json!({"op": "replace", "scope": scope, "network": {"egress": ["collector"]}})),
         NOT_GRANTED
     );
     assert_eq!(
-        try_req(json!({"op": "register_mount", "scope": scope, "mounts": ["vol-2"]})),
+        try_req(json!({"op": "replace", "scope": scope, "mounts": ["vol-2"]})),
         NOT_GRANTED
     );
     assert_eq!(
@@ -800,45 +895,26 @@ fn a_restart_refuses_every_token_until_recovery_completes_and_old_ones_after() {
 
 // ---- delegation ---------------------------------------------------------------
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: if `delegate_token` and `revoke_token`
-// are deleted, the delegation tests below (a_child_token_wider_than_its_parent_is_refused through
-// a_child_cannot_revoke_its_parent_or_an_unrelated_token) and the delegated holder in
-// expiry_and_descendant_revocation_hold_for_a_real_holder_on_the_sender_path go or are rewritten
-// to issue children through the library.
-
-fn delegating() -> Grant {
-    let mut g = grant();
-    g.delegate = true;
-    g
-}
-
-fn delegate_line(parent: &Token, to: &str, g: &Grant, ttl: Option<u64>) -> String {
-    line(
-        json!({"op": "delegate_token", "principal": to, "grant": g, "ttl_ms": ttl}),
-        parent,
-    )
-}
-
-fn token_of(a: Admit) -> (Token, String) {
-    match a {
-        Admit::Reply(v) => {
-            assert_eq!(v["ok"], json!(true), "{v}");
-            (
-                Token::from_wire(v["result"]["token"].as_str().unwrap()),
-                v["result"]["token_id"].as_str().unwrap().to_owned(),
-            )
-        }
-        _ => panic!("expected a reply"),
-    }
+/// A child token goes through the library (`Authority::issue_child`): the wire has no
+/// `delegate_token` or `revoke_token` verb.
+fn child_of(
+    w: &World,
+    parent: &Issued,
+    to: &str,
+    g: &Grant,
+    ttl: Option<u64>,
+) -> Result<(Token, String), String> {
+    w.a.issue_child(&parent.token_id, to, g.clone(), ttl)
+        .map(|i| (i.token, i.token_id))
+        .map_err(|r| r.reason)
 }
 
 #[test]
 fn a_child_token_wider_than_its_parent_is_refused() {
     let w = world();
-    let mut pg = delegating();
+    let mut pg = grant();
     pg.mutation_budget = Some(5);
     let t = w.a.issue_root("worker-1", "job-1", pg, None, None).unwrap();
-    let (mut c, _) = conn(&w, &w.w1.1);
     let base = || {
         let mut g = grant();
         g.mutation_budget = Some(5);
@@ -846,7 +922,7 @@ fn a_child_token_wider_than_its_parent_is_refused() {
     };
     let mut widened: Vec<Grant> = vec![];
     let mut g = base();
-    g.ops.insert("signal".into());
+    g.ops.insert("create".into());
     widened.push(g);
     let mut g = base();
     g.services.insert("w9".into());
@@ -878,12 +954,9 @@ fn a_child_token_wider_than_its_parent_is_refused() {
     let mut g = base();
     g.mutation_budget = None;
     widened.push(g);
-    let mut g = base();
-    g.delegate = true;
-    let _ = g; // the parent may delegate, so a child that may too is not wider
     for g in widened {
         assert_eq!(
-            reason(c.admit(&delegate_line(&t.token, "worker-2", &g, None))),
+            child_of(&w, &t, "worker-2", &g, None).unwrap_err(),
             GRANT_WIDER_THAN_PARENT,
             "{g:?}"
         );
@@ -891,51 +964,38 @@ fn a_child_token_wider_than_its_parent_is_refused() {
     // A subset is issued.
     let mut ok = base();
     ok.ops = set(&["status"]);
-    token_of(c.admit(&delegate_line(&t.token, "worker-2", &ok, None)));
+    child_of(&w, &t, "worker-2", &ok, None).unwrap();
 }
 
 #[test]
-fn a_worker_has_no_delegation_by_default_and_a_child_cannot_outlive_its_parent() {
+fn a_child_cannot_outlive_its_parent() {
     let w = world();
-    let plain =
-        w.a.issue_root("worker-1", "job-1", grant(), None, None)
-            .unwrap();
-    let (mut c, _) = conn(&w, &w.w1.1);
-    assert_eq!(
-        reason(c.admit(&delegate_line(&plain.token, "worker-2", &grant(), None))),
-        DELEGATION_NOT_GRANTED
-    );
     let t =
-        w.a.issue_root("worker-1", "job-2", delegating(), Some(10 * 60_000), None)
+        w.a.issue_root("worker-1", "job-2", grant(), Some(10 * 60_000), None)
             .unwrap();
     // Longer than the parent is refused.
     assert_eq!(
-        reason(c.admit(&delegate_line(
-            &t.token,
-            "worker-2",
-            &grant(),
-            Some(11 * 60_000)
-        ))),
+        child_of(&w, &t, "worker-2", &grant(), Some(11 * 60_000)).unwrap_err(),
         TTL_INVALID
     );
     // The default is the lesser of 15 minutes and the parent's remainder.
-    let (_, id) = token_of(c.admit(&delegate_line(&t.token, "worker-2", &grant(), None)));
+    let (_, id) = child_of(&w, &t, "worker-2", &grant(), None).unwrap();
     assert_eq!(w.j.delegation(&id).unwrap().3, t.expires_ms);
     w.clk.0.fetch_add(4 * 60_000, Ordering::SeqCst);
-    let (_, id) = token_of(c.admit(&delegate_line(&t.token, "worker-2", &grant(), None)));
+    let (_, id) = child_of(&w, &t, "worker-2", &grant(), None).unwrap();
     assert_eq!(w.j.delegation(&id).unwrap().3, t.expires_ms);
     // An expired parent issues nothing.
     w.clk.0.fetch_add(10 * 60_000, Ordering::SeqCst);
     assert_eq!(
-        reason(c.admit(&delegate_line(&t.token, "worker-2", &grant(), None))),
+        child_of(&w, &t, "worker-2", &grant(), None).unwrap_err(),
         GRANT_EXPIRED
     );
     // A child goes only to an enrolled principal.
     let t =
-        w.a.issue_root("worker-1", "job-3", delegating(), None, None)
+        w.a.issue_root("worker-1", "job-3", grant(), None, None)
             .unwrap();
     assert_eq!(
-        reason(c.admit(&delegate_line(&t.token, "nobody", &grant(), None))),
+        child_of(&w, &t, "nobody", &grant(), None).unwrap_err(),
         NOT_ENROLLED
     );
 }
@@ -943,13 +1003,13 @@ fn a_worker_has_no_delegation_by_default_and_a_child_cannot_outlive_its_parent()
 #[test]
 fn the_budget_is_shared_with_every_ancestor_and_revoking_a_parent_revokes_children() {
     let w = world();
-    let mut pg = delegating();
+    let mut pg = grant();
     pg.mutation_budget = Some(3);
     let t = w.a.issue_root("worker-1", "job-1", pg, None, None).unwrap();
     let (mut c1, _) = conn(&w, &w.w1.1);
     let mut cg = grant();
     cg.mutation_budget = Some(3);
-    let (child, child_id) = token_of(c1.admit(&delegate_line(&t.token, "worker-2", &cg, None)));
+    let (child, child_id) = child_of(&w, &t, "worker-2", &cg, None).unwrap();
     let (mut c2, _) = conn(&w, &w.w2.1);
     let stop = |t: &Token| line(json!({"op": "stop", "scope": scope_of("w1")}), t);
     // The child spends two and the parent one: the ancestry budget is 3.
@@ -959,41 +1019,12 @@ fn the_budget_is_shared_with_every_ancestor_and_revoking_a_parent_revokes_childr
     assert_eq!(reason(c2.admit(&stop(&child))), BUDGET_EXHAUSTED);
     assert_eq!(reason(c1.admit(&stop(&t.token))), BUDGET_EXHAUSTED);
     // The parent revokes itself: the child goes with it, on a fresh connection.
-    let rev = line(
-        json!({"op": "revoke_token", "token_id": t.token_id}),
-        &t.token,
-    );
-    assert!(matches!(c1.admit(&rev), Admit::Reply(v) if v["ok"] == json!(true)));
+    w.a.revoke(&t.token_id, "revoked on demand").unwrap();
     let (mut fresh, _) = conn(&w, &w.w2.1);
     assert_eq!(reason(fresh.admit(&stop(&child))), GRANT_REVOKED);
     assert!(
         !w.j.is_revoked(&child_id),
         "the child is revoked by ancestry"
-    );
-}
-
-#[test]
-fn a_child_cannot_revoke_its_parent_or_an_unrelated_token() {
-    let w = world();
-    let t =
-        w.a.issue_root("worker-1", "job-1", delegating(), None, None)
-            .unwrap();
-    let other =
-        w.a.issue_root("worker-2", "job-2", grant(), None, None)
-            .unwrap();
-    let (mut c1, _) = conn(&w, &w.w1.1);
-    let (child, child_id) =
-        token_of(c1.admit(&delegate_line(&t.token, "worker-2", &grant(), None)));
-    let (mut c2, _) = conn(&w, &w.w2.1);
-    let rev = |t: &Token, id: &str| line(json!({"op": "revoke_token", "token_id": id}), t);
-    assert_eq!(reason(c2.admit(&rev(&child, &t.token_id))), SCOPE_DENIED);
-    assert_eq!(
-        reason(c2.admit(&rev(&child, &other.token_id))),
-        SCOPE_DENIED
-    );
-    // The issuer can revoke its child.
-    assert!(
-        matches!(c1.admit(&rev(&t.token, &child_id)), Admit::Reply(v) if v["ok"] == json!(true))
     );
 }
 
@@ -1067,7 +1098,7 @@ fn forged_missing_and_malformed_tokens_are_refused() {
     );
     // Claims widened and the old signature kept.
     let mut claims: Value = serde_json::from_slice(&hex::decode(parts[2]).unwrap()).unwrap();
-    claims["grant"]["ops"] = json!(["exec", "fork", "gc", "signal"]);
+    claims["grant"]["ops"] = json!(["exec", "fork", "replace", "remove"]);
     let wide = format!(
         "{}.{}.{}.{}",
         parts[0],
@@ -1528,7 +1559,7 @@ mod gated_v0_connection {
 
         // Process A, the creator, is this test process. Process B is a forked
         // child. Both are enrolled, under different principals.
-        let (client_a, server_a) = UnixStream::pair().unwrap();
+        let (_client_a, server_a) = UnixStream::pair().unwrap();
         let me = StreamPeer::of(&server_a).unwrap().now().unwrap().unwrap();
         w.a.enroll(Enrollment::controller("creator-a", &me, BOOT))
             .unwrap();
@@ -1853,29 +1884,20 @@ mod gated_v0_connection {
     fn expiry_and_descendant_revocation_hold_for_a_real_holder_on_the_sender_path() {
         let w = world();
         let root = tmp();
-        // The creator process is a delegating controller.
-        let (client_a, server_a) = UnixStream::pair().unwrap();
+        // The creator process is a controller.
+        let (_client_a, server_a) = UnixStream::pair().unwrap();
         let me = StreamPeer::of(&server_a).unwrap().now().unwrap().unwrap();
         w.a.enroll(Enrollment::controller("ctl-del", &me, BOOT))
             .unwrap();
         let parent =
-            w.a.issue_root("ctl-del", "job-del", delegating(), None, None)
+            w.a.issue_root("ctl-del", "job-del", grant(), None, None)
                 .unwrap();
         let mut worker = RealWorker::spawn();
         enroll_worker(&w, "holder-b", worker.pid);
         let h_a = serve_in_thread(&w.a, root.path(), server_a);
 
-        // The creator delegates a child token to the real worker process.
-        let mut wr = client_a.try_clone().unwrap();
-        let mut rd = BufReader::new(client_a);
-        wr.write_all(delegate_line(&parent.token, "holder-b", &grant(), None).as_bytes())
-            .unwrap();
-        wr.write_all(b"\n").unwrap();
-        let mut s = String::new();
-        rd.read_line(&mut s).unwrap();
-        let v: Value = serde_json::from_str(&s).unwrap();
-        assert_eq!(v["ok"], json!(true), "{v}");
-        let child = Token::from_wire(v["result"]["token"].as_str().unwrap());
+        // The creator hands a child token to the real worker process.
+        let (child, _) = child_of(&w, &parent, "holder-b", &grant(), None).unwrap();
 
         // The legitimate holder reaches the scope check through its own connection.
         let open_conn = |worker: &mut RealWorker| {

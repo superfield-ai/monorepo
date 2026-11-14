@@ -110,14 +110,13 @@ enum Commands {
         #[arg(long = "bind")]
         binds: Vec<String>,
     },
-    /// Serve the version 1 lifecycle server on --wire-socket, and with the redesign-pending feature
-    /// the version 0 seam (fork, exec, diff, and du) on --socket.
+    /// Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the
+    /// version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given.
     ///
     /// The wire protocol is crates/fastenv/docs/service-seam.md.
     Serve {
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: the version 0 socket has no
-        // default; drop "(default: <root>/service/fastenv.sock)" and say it is opt-in and ungated.
-        /// Socket path (default: <root>/service/fastenv.sock). Mode 0600.
+        /// Opt in to the version 0 seam on this socket path (mode 0600). It has no default and is not
+        /// bound without this flag. It is ungated: no token, and no bound on a request line.
         #[cfg(feature = "redesign-pending")]
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -465,19 +464,30 @@ fn main() -> Result<()> {
                      socket (it needs the redesign-pending feature)"
                 );
             }
-            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: do not bind the ungated
-            // version 0 socket by default. Bind it only when `--socket` is given (no default path),
-            // or delete it; the main thread then blocks on the version 1 server.
             #[cfg(feature = "redesign-pending")]
-            let listener = {
-                let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
-                if let Some(dir) = socket.parent() {
-                    std::fs::create_dir_all(dir)
-                        .with_context(|| format!("cannot create {}", dir.display()))?;
+            if socket.is_none() && wire_socket.is_none() {
+                anyhow::bail!(
+                    "serve needs --wire-socket and --wire-config, or --socket for the ungated \
+                     version 0 seam: nothing is bound by default"
+                );
+            }
+            // The ungated version 0 socket is bound only when `--socket` names it. There is no
+            // default path.
+            #[cfg(feature = "redesign-pending")]
+            let v0_listener = match socket {
+                Some(socket) => {
+                    if let Some(dir) = socket.parent() {
+                        std::fs::create_dir_all(dir)
+                            .with_context(|| format!("cannot create {}", dir.display()))?;
+                    }
+                    let listener = fastenv::service::bind(&socket)?;
+                    eprintln!(
+                        "fastenv: serving version 0 (ungated) on {}",
+                        socket.display()
+                    );
+                    Some(listener)
                 }
-                let listener = fastenv::service::bind(&socket)?;
-                eprintln!("fastenv: serving on {}", socket.display());
-                listener
+                None => None,
             };
             let mut v1 = None;
             if let (Some(wire_socket), Some(wire_config)) = (wire_socket, wire_config) {
@@ -515,14 +525,13 @@ fn main() -> Result<()> {
                     }
                 }));
             }
-            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: serve version 0 here only when
-            // it was asked for; otherwise join the version 1 server thread instead of returning.
+            // Serve version 0 here only when it was asked for. Otherwise join the version 1 server.
             #[cfg(feature = "redesign-pending")]
-            {
+            if let Some(listener) = v0_listener {
                 let _ = &v1;
                 fastenv::service::serve(listener, cli.root.clone())?;
+                return Ok(());
             }
-            #[cfg(not(feature = "redesign-pending"))]
             if let Some(v1) = v1 {
                 v1.join()
                     .map_err(|_| anyhow::anyhow!("the version 1 server thread panicked"))?;

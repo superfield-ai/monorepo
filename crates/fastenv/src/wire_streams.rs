@@ -174,14 +174,13 @@ impl StreamOpen {
                 return Err(refuse(k, STREAM_FIELD_UNKNOWN));
             }
         }
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: take the stream kind from the shared verb
-        // (verb_of / admitted verb) instead of re-reading query here.
-        let query = top
-            .get("query")
-            .and_then(Value::as_str)
+        // The stream kind is the verb the gate's one reader names, not a second read of `query`.
+        let verb =
+            crate::socket_grant::verb_of(req).map_err(|_| refuse("query", STREAM_FIELD_UNKNOWN))?;
+        let kind = verb
+            .query()
+            .and_then(StreamKind::of_query)
             .ok_or_else(|| refuse("query", STREAM_FIELD_UNKNOWN))?;
-        let kind =
-            StreamKind::of_query(query).ok_or_else(|| refuse("query", STREAM_FIELD_UNKNOWN))?;
         let scope = match top.get("scope") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -1348,9 +1347,6 @@ mod tests {
     }
 
     fn admitted(principal: &str) -> AdmittedAuthority {
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: add the `verb` field here if
-        // AdmittedAuthority gains `pub verb: Verb` (the ADD marker in socket_grant.rs). The
-        // StreamOpen::parse tests below also change if parse takes the verb.
         AdmittedAuthority {
             token_id: "t1".into(),
             principal: principal.to_owned(),

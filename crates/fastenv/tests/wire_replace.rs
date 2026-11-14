@@ -90,8 +90,6 @@ fn grant() -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
-        delegate: false,
     }
 }
 

@@ -595,7 +595,7 @@ impl Gate {
         let mut images = set(digests);
         images.insert("claude".into());
         let grant = TokenGrant {
-            ops: set(&["pull", "prepare", "create", "activate", "status"]),
+            ops: set(&["prepare", "create", "activate", "status"]),
             deployments: set(&["shop"]),
             services: set(&["w1"]),
             images,
@@ -605,8 +605,6 @@ impl Gate {
             profiles: set(&["native-worker"]),
             ceilings: BTreeMap::new(),
             mutation_budget: Some(200),
-            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
-            delegate: false,
         };
         let issued = auth
             .issue_root(PRINCIPAL, "job-1", grant, None, None)
@@ -620,9 +618,7 @@ impl Gate {
         }
     }
 
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: this fixture admits a top-level
-    // `"op": "pull"` through the real gate; once `pull` leaves the gate table, admit a served verb
-    // (e.g. `prepare` with `body.spec.image`) or the callers below fail with operation-not-granted.
+    // The verb is a served one (`prepare`): `pull` is not in the gate's verb table.
     /// Admit one real request through the gate and return what it verified.
     fn authority(&self, op: &str, image: &ImageRef) -> AdmittedAuthority {
         let mut req = json!({
@@ -630,7 +626,7 @@ impl Gate {
             "scope": {"deployment_id": "shop", "service_id": "w1"},
             "token": self.token.expose(),
         });
-        if op == "pull" {
+        if op == "prepare" {
             req["image"] = json!({"repository": image.repository, "digest": image.digest});
         }
         let sender = Sender(self.peer.clone());
@@ -735,7 +731,7 @@ impl World {
             repository: REPO.into(),
             digest,
         };
-        let authority = gate.authority("pull", &image);
+        let authority = gate.authority("prepare", &image);
         registry
             .enroll(RegistryEnrollment::workload(&authority, &[REPO]).unwrap())
             .unwrap();
@@ -758,7 +754,7 @@ impl World {
     }
 
     fn pull_authority(&self) -> AdmittedAuthority {
-        self.gate.authority("pull", &self.image)
+        self.gate.authority("prepare", &self.image)
     }
 
     fn prepare_authority(&self) -> AdmittedAuthority {
@@ -1519,7 +1515,7 @@ fn a_layer_over_a_bound_is_refused_and_nothing_is_published() {
     // The token must grant the digest, so the refusal below is the bound and
     // not the grant.
     let gate = Gate::new(w.dir.path(), &[&digest]);
-    let authority = gate.authority("pull", &image);
+    let authority = gate.authority("prepare", &image);
     let registry = RegistryAuthority::new();
     registry
         .enroll(RegistryEnrollment::workload(&authority, &[REPO]).unwrap())
@@ -1711,7 +1707,7 @@ fn the_installed_registry_transport_serves_a_pull_and_a_launch_or_names_its_skip
         "FASTENV_REGISTRY_DIGEST must be sha256:<64 hex>, got {digest}"
     );
     let gate = Gate::new(dir.path(), &[&digest]);
-    let authority = gate.authority("pull", &image);
+    let authority = gate.authority("prepare", &image);
     let registry = RegistryAuthority::new();
     registry
         .enroll(RegistryEnrollment::workload(&authority, &[&repository]).unwrap())
