@@ -161,14 +161,10 @@ export function emptyObservation(): AbstractObservation {
 // authorises (server/session.ts OP_CAPABILITY). A headless consumer emits the
 // identical intents; the server is the sole authority (C6).
 //   entity.save    -> doc-op   (mutate a document field)
-//   view.navigate  -> nav      (move the shared cursor; not authority-gated)
-//   surface.promote-> spec-op  (operator-console promotion, best-effort)
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: drop the 'promote' entry (and the
-// `case 'promote'` branch in invoke) if surface.promote is deleted.
-const CAPABILITY_WIRE_OP: Record<string, 'doc-op' | 'nav' | 'promote'> = {
+//   view.navigate  -> nav      (move the shared cursor; needs view.navigate)
+const CAPABILITY_WIRE_OP: Record<string, 'doc-op' | 'nav'> = {
   'entity.save': 'doc-op',
   'view.navigate': 'nav',
-  'surface.promote': 'promote',
 };
 
 // The shared spec schema (chord-runtime-js/schema.json) the isomorphic validator
@@ -372,7 +368,6 @@ export class HeadlessConsumer {
    * `target` shape by capability:
    *   entity.save    -> { docId?, patch }   (docId defaults to the active document)
    *   view.navigate  -> { docId?, headingId? }
-   *   surface.promote-> { variantId }
    */
   async invoke(action: string, target?: unknown): Promise<CapabilityResult> {
     const store = this._requireStore('invoke');
@@ -416,13 +411,6 @@ export class HeadlessConsumer {
         const docId = t && typeof t.docId === 'string' ? t.docId : null;
         const headingId = t && typeof t.headingId === 'string' ? t.headingId : null;
         store.sendNav(docId, headingId);
-        break;
-      }
-      // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) REMOVE: decision pending: this branch dies with
-      // surface.promote unless the capability gains a wire operation.
-      case 'promote': {
-        const variantId = t && (t.variantId ?? t.id);
-        store.sendPromote(variantId);
         break;
       }
     }

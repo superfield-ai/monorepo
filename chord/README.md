@@ -20,7 +20,7 @@ machine-checkable. Implementation lives elsewhere (see below).
 | `conformance/vectors/verdict/` | The seven frozen verdict vectors: `accept`, `missing-version`, `wrong-version`, `unknown-component`, and the three schema-gate rejects `script-key`, `extra-property` and `bad-prop-type`. |
 | `runtime-v1.pin.json` | The pin for `runtimeVersion` 1. It names every normative file here with its SHA-256 digest. It also records `runtimeVersion` and `registryVersion`. |
 
-<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: capabilities.json (JSON, pinned) must drop `surface.promote` or gain a wire operation for it (SUITE-13); decision pending: if it is dropped, conformance/VECTOR-FORMAT.md (pinned, so no marker sits in it) must drop `surface.promote` from its capability token list in the `capabilityIntents` section, and both digests are re-pinned; keep one copy of schema.json and capabilities.json and make studio/chord-runtime-js/ and melt/crates/melt-ui/contract/ generated or linked from this directory. -->
+<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: still open: keep one copy of schema.json and capabilities.json and make studio/chord-runtime-js/ and melt/crates/melt-ui/contract/ generated or linked from this directory. `surface.promote` was deleted from all three copies on 14 November 2026 (owner decision). -->
 
 <!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: frames.md:69 (pinned) says `watch` is observe-only while §6.4 lets any joined actor send `nav`; reconcile the two sentences (the nav gate in chord-rs-schema-gate-frame-limits-and-one-contract settles it) and add the one-membership-per-connection rule pinned by vectors/membership to §4.1; re-pin its digest. -->
 

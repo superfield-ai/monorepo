@@ -232,7 +232,7 @@ Frozen element shape:
 
 - `token` is the raw dotted capability token from the referenced action's
   `capability` (§ `chord/capabilities.json`: `entity.save`, `view.navigate`,
-  `surface.promote`, `studio.steer`, `studio.publish`).
+  `studio.steer`, `studio.publish`).
 - `target` is the referenced action's `entity`, or `null` if the action
   declares none.
 - **CRITICAL — intent emission is NEVER the effect.** The vector asserts that

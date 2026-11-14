@@ -3,8 +3,8 @@
   "registryVersion": "1",
   "digest": "sha256",
   "artifacts": {
-    "capabilities.json": "50595ef178ddf258f553197e24341abf0c2be157ddb03511d449101a860cdc71",
-    "conformance/VECTOR-FORMAT.md": "b951918deaccb917c04817292844d168e3935c885c6082129f26705aaf5824a8",
+    "capabilities.json": "24d0334cf3be06b48741ddcccd3913b4626f2d31fd1039dac0aa1f626a46fe76",
+    "conformance/VECTOR-FORMAT.md": "4e02881319b3ce1fb0cbfa8a43195ca27185f1b97dd7b991b7d745af22d95315",
     "conformance/vectors/membership/single-session-membership.json": "e1c306a7545dc332e6d0c355ba86648557bb4e66df5162023fc24f4190270008",
     "conformance/vectors/verdict/accept.expected.json": "acf91deb3d72b64b333eebd9fc8a4703d4484246ebfe4d5b137ac13ccd0f56f1",
     "conformance/vectors/verdict/accept.json": "6bfc2bfa01e36c8a86563c492d91f5bf2f30ee1d9e256202161853ea29f8b2c6",
