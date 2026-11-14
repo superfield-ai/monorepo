@@ -1,17 +1,12 @@
-//! A streaming `multipart/form-data` parser (RFC 7578 over RFC 2046).
+//! A streaming `multipart/form-data` reader (RFC 7578 over RFC 2046).
 //!
-//! `Parser` is a push state machine over bytes with no I/O. `Multipart` drives it from a
-//! request body, so a part's data is handed out chunk by chunk and never buffered whole.
-//! The caller sets the limits that matter to its trust model: total body bytes, bytes per
-//! part, part count, and header block size. Over the body or part limit the error maps to
-//! 413. Every other fault maps to 400.
+//! The parser is `multer`, bought under step 5 of the buy-versus-build procedure
+//! (`docs/engineering-strategy.md`, section 3). This module is the thin layer above it
+//! (step 2): the `MultipartLimits` caps, the 413 and 400 mapping, the `Content-Type`
+//! boundary check, and the `PartHead` a handler reads. A part's data is handed out chunk by
+//! chunk and never buffered whole unless the handler asks.
 //!
-//! Buy versus build (`docs/engineering-strategy.md`, section 3): `multer` is the mature
-//! option. It pulls `futures-util`, `encoding_rs`, `spin` and its own stream model, and it
-//! leaves part and header limits to its own config surface. This parser is about 250 lines
-//! with no new dependency and it enforces the limits here, so it is built and tested here.
-
-use std::collections::VecDeque;
+//! Over the body or part limit the error maps to 413. Every other fault maps to 400.
 
 use http_body_util::BodyExt;
 use hyper::body::Body as HttpBody;
@@ -136,390 +131,92 @@ pub fn boundary_from_content_type(value: &str) -> Result<String, MultipartError>
     Err(MultipartError::BadBoundary("no boundary parameter"))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum State {
-    Preamble,
-    AfterDelim,
-    Headers,
-    Body,
-    BodyEnd,
-    Done,
+/// A multipart body read from an HTTP body, one part at a time.
+pub struct Multipart {
+    inner: multer::Multipart<'static>,
+    current: Option<multer::Field<'static>>,
+    limits: MultipartLimits,
+    parts: usize,
 }
 
-/// One step of parser output.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Event {
-    Part(PartHead),
-    Data(Bytes),
-    PartEnd,
-    End,
-}
-
-/// The push state machine. Feed bytes, then pull events until `None`.
-pub struct Parser {
-    delim: Vec<u8>,
-    buf: Vec<u8>,
-    state: State,
-    eof: bool,
-    max_header_block: usize,
-    queue: VecDeque<Event>,
-}
-
-impl Parser {
-    pub fn new(boundary: &str, max_header_block: usize) -> Result<Parser, MultipartError> {
+impl Multipart {
+    pub fn new<B>(body: B, boundary: &str, limits: MultipartLimits) -> Result<Self, MultipartError>
+    where
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<BoxError> + Send + 'static,
+    {
         // Validates the boundary the same way a Content-Type would.
         boundary_from_content_type(&format!("multipart/form-data; boundary=\"{boundary}\""))?;
-        let mut delim = b"\r\n--".to_vec();
-        delim.extend_from_slice(boundary.as_bytes());
-        // A virtual CRLF lets the first delimiter match like every later one.
-        Ok(Parser {
-            delim,
-            buf: b"\r\n".to_vec(),
-            state: State::Preamble,
-            eof: false,
-            max_header_block,
-            queue: VecDeque::new(),
-        })
-    }
-
-    pub fn feed(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-
-    /// Mark the end of input.
-    pub fn finish(&mut self) {
-        self.eof = true;
-    }
-
-    pub fn is_done(&self) -> bool {
-        self.state == State::Done && self.queue.is_empty()
-    }
-
-    fn find_delim(&self) -> Option<usize> {
-        let d = &self.delim;
-        if self.buf.len() < d.len() {
-            return None;
-        }
-        let last = self.buf.len() - d.len();
-        let mut i = 0;
-        while i <= last {
-            i += self.buf[i..=last].iter().position(|&b| b == b'\r')?;
-            if self.buf[i..i + d.len()] == d[..] {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// Pull the next event. `Ok(None)` means more input is needed.
-    pub fn next_event(&mut self) -> Result<Option<Event>, MultipartError> {
-        loop {
-            if let Some(e) = self.queue.pop_front() {
-                return Ok(Some(e));
-            }
-            match self.state {
-                State::Done => return Ok(None),
-                State::Preamble => match self.find_delim() {
-                    Some(i) => {
-                        self.buf.drain(..i + self.delim.len());
-                        self.state = State::AfterDelim;
-                    }
-                    None => {
-                        // Drop the preamble but keep a possible partial delimiter.
-                        let keep = self.delim.len() - 1;
-                        if self.buf.len() > keep {
-                            let cut = self.buf.len() - keep;
-                            self.buf.drain(..cut);
+        let stream = futures_util::stream::unfold(body, |mut body| async move {
+            loop {
+                match body.frame().await {
+                    None => return None,
+                    Some(Err(e)) => return Some((Err(e.into()), body)),
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Some((Ok::<Bytes, BoxError>(data), body));
                         }
-                        return self.need_more();
-                    }
-                },
-                State::AfterDelim => {
-                    if self.buf.len() < 2 {
-                        return self.need_more();
-                    }
-                    if self.buf.starts_with(b"--") {
-                        self.buf.clear();
-                        self.state = State::Done;
-                        return Ok(Some(Event::End));
-                    }
-                    // Optional transport padding (spaces, tabs) then CRLF.
-                    match self.buf.windows(2).position(|w| w == b"\r\n") {
-                        Some(i) if self.buf[..i].iter().all(|&b| b == b' ' || b == b'\t') => {
-                            self.buf.drain(..i + 2);
-                            self.state = State::Headers;
-                        }
-                        Some(_) => return Err(MultipartError::Malformed("bytes after boundary")),
-                        None if self.buf.len() > 64 => {
-                            return Err(MultipartError::Malformed("bytes after boundary"))
-                        }
-                        None => return self.need_more(),
                     }
                 }
-                State::Headers => {
-                    let end = if self.buf.starts_with(b"\r\n") {
-                        Some(0)
-                    } else {
-                        self.buf.windows(4).position(|w| w == b"\r\n\r\n")
-                    };
-                    match end {
-                        Some(i) => {
-                            if i > self.max_header_block {
-                                return Err(MultipartError::TooLarge);
-                            }
-                            let block: Vec<u8> = self.buf.drain(..i).collect();
-                            self.buf.drain(..if i == 0 { 2 } else { 4 });
-                            let head = parse_head(&block)?;
-                            self.state = State::Body;
-                            return Ok(Some(Event::Part(head)));
-                        }
-                        None if self.buf.len() > self.max_header_block => {
-                            return Err(MultipartError::TooLarge)
-                        }
-                        None => return self.need_more(),
-                    }
-                }
-                State::Body => match self.find_delim() {
-                    Some(i) => {
-                        if i > 0 {
-                            let data: Vec<u8> = self.buf.drain(..i).collect();
-                            self.queue.push_back(Event::Data(Bytes::from(data)));
-                        }
-                        self.state = State::BodyEnd;
-                    }
-                    None => {
-                        let keep = self.delim.len() - 1;
-                        if self.buf.len() > keep {
-                            let n = self.buf.len() - keep;
-                            let data: Vec<u8> = self.buf.drain(..n).collect();
-                            return Ok(Some(Event::Data(Bytes::from(data))));
-                        }
-                        return self.need_more();
-                    }
-                },
-                State::BodyEnd => {
-                    self.buf.drain(..self.delim.len());
-                    self.state = State::AfterDelim;
-                    return Ok(Some(Event::PartEnd));
-                }
             }
-        }
-    }
-
-    fn need_more(&self) -> Result<Option<Event>, MultipartError> {
-        if self.eof {
-            Err(MultipartError::Incomplete)
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-fn parse_head(block: &[u8]) -> Result<PartHead, MultipartError> {
-    let text = std::str::from_utf8(block)
-        .map_err(|_| MultipartError::Malformed("part headers are not UTF-8"))?;
-    let mut name = None;
-    let mut filename = None;
-    let mut content_type = None;
-    let mut saw_disposition = false;
-    for line in text.split("\r\n").filter(|l| !l.is_empty()) {
-        let (k, v) = line
-            .split_once(':')
-            .ok_or(MultipartError::Malformed("part header without a colon"))?;
-        let v = v.trim();
-        if k.eq_ignore_ascii_case("content-disposition") {
-            saw_disposition = true;
-            let mut segs = split_params(v).into_iter();
-            if !segs
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("form-data")
-            {
-                return Err(MultipartError::Malformed("part is not form-data"));
-            }
-            for seg in segs {
-                let Some((pk, pv)) = seg.split_once('=') else {
-                    continue;
-                };
-                let pv = unquote(pv.trim());
-                match pk.trim().to_ascii_lowercase().as_str() {
-                    "name" => name = Some(pv),
-                    "filename" => filename = Some(pv),
-                    _ => {}
-                }
-            }
-        } else if k.eq_ignore_ascii_case("content-type") {
-            content_type = Some(v.to_string());
-        }
-    }
-    if !saw_disposition {
-        return Err(MultipartError::Malformed("part has no content-disposition"));
-    }
-    Ok(PartHead {
-        name: name.ok_or(MultipartError::Malformed("part has no name"))?,
-        filename,
-        content_type,
-    })
-}
-
-/// Split on `;` outside double quotes.
-fn split_params(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quoted, mut esc) = (Vec::new(), String::new(), false, false);
-    for c in s.chars() {
-        match c {
-            _ if esc => {
-                esc = false;
-                cur.push(c);
-            }
-            '\\' if quoted => {
-                esc = true;
-                cur.push(c);
-            }
-            '"' => {
-                quoted = !quoted;
-                cur.push(c);
-            }
-            ';' if !quoted => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
-        }
-    }
-    out.push(cur);
-    out
-}
-
-fn unquote(v: &str) -> String {
-    match v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        Some(inner) => {
-            let (mut out, mut esc) = (String::new(), false);
-            for c in inner.chars() {
-                if esc || c != '\\' {
-                    out.push(c);
-                    esc = false;
-                } else {
-                    esc = true;
-                }
-            }
-            out
-        }
-        None => v.to_string(),
-    }
-}
-
-/// A multipart body read from an HTTP body, one part at a time.
-pub struct Multipart<B> {
-    body: B,
-    parser: Parser,
-    limits: MultipartLimits,
-    read: usize,
-    parts: usize,
-    part_bytes: usize,
-    in_part: bool,
-}
-
-impl<B> Multipart<B>
-where
-    B: HttpBody<Data = Bytes> + Unpin,
-    B::Error: Into<BoxError>,
-{
-    pub fn new(body: B, boundary: &str, limits: MultipartLimits) -> Result<Self, MultipartError> {
+        });
+        let size = multer::SizeLimit::new()
+            .whole_stream(limits.max_body as u64)
+            .per_field(limits.max_part as u64);
+        let inner = multer::Multipart::with_constraints(
+            stream,
+            boundary,
+            multer::Constraints::new().size_limit(size),
+        );
         Ok(Multipart {
-            body,
-            parser: Parser::new(boundary, limits.max_header_block)?,
+            inner,
+            current: None,
             limits,
-            read: 0,
             parts: 0,
-            part_bytes: 0,
-            in_part: false,
         })
     }
 
     /// Build from a `Content-Type` header value.
-    pub fn from_content_type(
+    pub fn from_content_type<B>(
         body: B,
         content_type: Option<&str>,
         limits: MultipartLimits,
-    ) -> Result<Self, MultipartError> {
+    ) -> Result<Self, MultipartError>
+    where
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<BoxError> + Send + 'static,
+    {
         let ct = content_type.ok_or(MultipartError::BadBoundary("no content type"))?;
         Self::new(body, &boundary_from_content_type(ct)?, limits)
-    }
-
-    async fn pull(&mut self) -> Result<(), MultipartError> {
-        loop {
-            match self.body.frame().await {
-                None => {
-                    self.parser.finish();
-                    return Ok(());
-                }
-                Some(Err(e)) => return Err(MultipartError::Read(e.into())),
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        if data.len() > self.limits.max_body - self.read {
-                            return Err(MultipartError::TooLarge);
-                        }
-                        self.read += data.len();
-                        self.parser.feed(&data);
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-
-    async fn event(&mut self) -> Result<Event, MultipartError> {
-        loop {
-            if let Some(e) = self.parser.next_event()? {
-                return Ok(e);
-            }
-            self.pull().await?;
-        }
     }
 
     /// Advance to the next part, skipping what is left of the current one.
     /// `Ok(None)` after the closing boundary.
     pub async fn next_part(&mut self) -> Result<Option<PartHead>, MultipartError> {
-        while self.in_part {
-            self.chunk().await?;
-        }
-        if self.parser.is_done() {
+        self.current = None;
+        let Some(field) = self.inner.next_field().await? else {
             return Ok(None);
+        };
+        self.parts += 1;
+        if self.parts > self.limits.max_parts {
+            return Err(MultipartError::TooManyParts);
         }
-        loop {
-            match self.event().await? {
-                Event::Part(head) => {
-                    self.parts += 1;
-                    if self.parts > self.limits.max_parts {
-                        return Err(MultipartError::TooManyParts);
-                    }
-                    self.part_bytes = 0;
-                    self.in_part = true;
-                    return Ok(Some(head));
-                }
-                Event::End => return Ok(None),
-                Event::Data(_) | Event::PartEnd => {}
-            }
-        }
+        let head = part_head(&field, self.limits.max_header_block)?;
+        self.current = Some(field);
+        Ok(Some(head))
     }
 
     /// The next slice of the current part's data. `Ok(None)` at the end of the part.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, MultipartError> {
-        if !self.in_part {
+        let Some(field) = self.current.as_mut() else {
             return Ok(None);
-        }
-        match self.event().await? {
-            Event::Data(d) => {
-                self.part_bytes += d.len();
-                if self.part_bytes > self.limits.max_part {
-                    return Err(MultipartError::TooLarge);
-                }
-                Ok(Some(d))
-            }
-            Event::PartEnd => {
-                self.in_part = false;
+        };
+        match field.chunk().await? {
+            Some(d) => Ok(Some(d)),
+            None => {
+                self.current = None;
                 Ok(None)
             }
-            _ => Err(MultipartError::Malformed("unexpected parser event")),
         }
     }
 
@@ -530,5 +227,60 @@ where
             out.extend_from_slice(&c);
         }
         Ok(Bytes::from(out))
+    }
+}
+
+/// The part's head. A part needs a `form-data` disposition and a name, as RFC 7578 says.
+fn part_head(
+    field: &multer::Field<'_>,
+    max_header_block: usize,
+) -> Result<PartHead, MultipartError> {
+    let headers = field.headers();
+    // multer caps the header count and the whole body, not one header block's bytes.
+    let block: usize = headers
+        .iter()
+        .map(|(k, v)| k.as_str().len() + v.len() + 4)
+        .sum();
+    if block > max_header_block {
+        return Err(MultipartError::TooLarge);
+    }
+    let disposition = headers
+        .get(http::header::CONTENT_DISPOSITION)
+        .ok_or(MultipartError::Malformed("part has no content-disposition"))?;
+    let is_form_data = disposition
+        .to_str()
+        .ok()
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("form-data"));
+    if !is_form_data {
+        return Err(MultipartError::Malformed("part is not form-data"));
+    }
+    Ok(PartHead {
+        name: field
+            .name()
+            .ok_or(MultipartError::Malformed("part has no name"))?
+            .to_string(),
+        filename: field.file_name().map(str::to_string),
+        content_type: headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string()),
+    })
+}
+
+impl From<multer::Error> for MultipartError {
+    fn from(e: multer::Error) -> Self {
+        use multer::Error as E;
+        match e {
+            E::StreamSizeExceeded { .. } | E::FieldSizeExceeded { .. } => MultipartError::TooLarge,
+            E::IncompleteStream | E::IncompleteFieldData { .. } | E::IncompleteHeaders => {
+                MultipartError::Incomplete
+            }
+            E::StreamReadFailed(e) => MultipartError::Read(e),
+            E::ReadHeaderFailed(_) | E::DecodeHeaderName { .. } | E::DecodeHeaderValue { .. } => {
+                MultipartError::Malformed("part headers are malformed")
+            }
+            _ => MultipartError::Malformed("the body breaks the multipart format"),
+        }
     }
 }

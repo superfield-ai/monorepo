@@ -58,7 +58,7 @@ pub use middleware::{
 };
 pub use middleware::{origin_check, InvalidOrigin, Span, SpanObserver};
 pub use multipart::{
-    boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
+    boundary_from_content_type, Multipart, MultipartError, MultipartLimits, PartHead,
 };
 pub use proxy::{ForwardHeader, InvalidProxy, TrustedProxies};
 pub use router::{RouteListing, Router};
@@ -175,7 +175,7 @@ impl Request {
     }
 
     /// Open the body as `multipart/form-data`, using the request's `Content-Type` boundary.
-    pub fn multipart(self, limits: MultipartLimits) -> Result<Multipart<Incoming>, MultipartError> {
+    pub fn multipart(self, limits: MultipartLimits) -> Result<Multipart, MultipartError> {
         let ct = self.header("content-type").map(str::to_owned);
         Multipart::from_content_type(self.body, ct.as_deref(), limits)
     }
