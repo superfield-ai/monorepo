@@ -693,6 +693,29 @@
     }
 
     #[test]
+    fn a_host_run_feature_is_not_dispatched_to_the_sandbox_and_the_queue_says_why() {
+        let (_store, db_path) = bootstrapped_store("host-run-not-dispatched");
+        let mut db = Database::load(&db_path).unwrap();
+        let mut host = ready_to_work_feature();
+        host.test_surfaces = vec!["ctl".to_string(), queue::HOST_RUN_SURFACE.to_string()];
+        db.add_feature(host);
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db = Database::load(&db_path).unwrap();
+        let now = now_secs();
+        let parking = ParkingStore::at(&db_path);
+
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, now, &HashMap::new(), &HashMap::new(), &ExecutionStore::at(&db_path), &parking),
+            Some("billing".to_string()),
+            "a host-run feature must not be dispatched to the sandboxed agent"
+        );
+        let q = queue::build(&db.features, &db.gated(), &db.select_history, Some(TEST_CALLER), now);
+        let left = q.left_out.iter().find(|l| l.id == "auth").expect("host-run feature is left out");
+        assert!(left.reason.contains("host-run"), "the queue says why: {}", left.reason);
+    }
+
+    #[test]
     fn a_parked_first_pick_is_still_probed_when_due_and_not_starved() {
         let (_store, db_path) = bootstrapped_store("parking-skip-probe-due");
         let mut db = Database::load(&db_path).unwrap();

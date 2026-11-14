@@ -17,6 +17,9 @@
 //!    then `downstream_value` descending (the work that unblocks the most
 //!    cumulative priority and risk), then id.
 //!
+//! A feature marked host-run (`HOST_RUN_SURFACE` in `test_surfaces`) is left
+//! out with that reason: the sandboxed agent cannot run its test plan.
+//!
 //! workctl then applies its own policy to the queue: `candidate_admitted`
 //! (holds, retries, parking), the merge-ready filter of the loop, and the
 //! file-overlap policy (`beside_running_refusal`). `workctl queue --json`
@@ -33,6 +36,16 @@ use serde::Serialize;
 /// The order note `workctl queue --json` prints, naming the comparator.
 pub const QUEUE_ORDER: &str =
     "bump, then priority_rank ascending, then downstream_value descending, then id";
+
+/// The `test_surfaces` value that marks a feature host-run: its test plan
+/// needs Docker, flowd or the network, so the sandboxed agent cannot verify
+/// it. Set it with `forgectl set-test-surfaces <id> host-run ...`.
+pub const HOST_RUN_SURFACE: &str = "host-run";
+
+/// Whether a feature is marked host-run.
+pub fn is_host_run(f: &Feature) -> bool {
+    f.test_surfaces.iter().any(|s| s == HOST_RUN_SURFACE)
+}
 
 /// One feature in the dev queue, with the numbers that put it there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,6 +122,16 @@ pub fn build(
     let mut left_out = Vec::new();
     for s in forge_core::scores(features, gates, now) {
         if !s.deps_closed {
+            continue;
+        }
+        if features.get(&s.id).is_some_and(is_host_run) {
+            left_out.push(LeftOut {
+                id: s.id,
+                reason: format!(
+                    "host-run: its test plan needs Docker, flowd or the network, which the \
+                     sandboxed agent lacks (`{HOST_RUN_SURFACE}` in test_surfaces); run it on the host"
+                ),
+            });
             continue;
         }
         let foreign = s.claim_active && s.claimed_by.as_deref() != caller;

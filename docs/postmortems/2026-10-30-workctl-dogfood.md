@@ -247,3 +247,15 @@ In CI: nothing
 ```
 
 The test is `status_lists_each_ci_run_in_flight_with_its_feature_and_age` in `ctl/workctl/src/tests/status.rs`. A live run shows with its feature, id and age, a dead run does not, and an unreadable plan prints "In CI: cannot say". Defeat run: with the `ci_run_active` filter forced to false the test failed ("left: 0, right: 1"), and it passed again after the revert (`workctl-resume-status-reports-ci-in-flight`).
+
+### Condition 5 recheck, 14 November 2026
+
+Condition 5 is met in the source, and not yet in the installed build (it needs the next ctl release). A feature is host-run when its `test_surfaces` holds `host-run` (`forgectl set-test-surfaces <id> host-run`). `queue::build` (`ctl/workctl/src/queue.rs`, `is_host_run`) leaves it out of the dev queue with a reason that names host-run, so `workctl run` never dispatches it to the sandboxed agent, and `workctl queue` prints "LEFT OUT <id>: host-run: ...". The test is `a_host_run_feature_is_not_dispatched_to_the_sandbox_and_the_queue_says_why` in `ctl/workctl/src/tests/continuous.rs`.
+
+```
+$ cd ctl && cargo test --offline -p workctl host_run
+test tests::a_host_run_feature_is_not_dispatched_to_the_sandbox_and_the_queue_says_why ... ok
+test result: ok. 1 passed; 0 failed
+```
+
+Defeat run: with the host-run check forced off (`if false && ...`) the test failed at `ctl/workctl/src/tests/continuous.rs:708` (the host-run feature was picked), and it passed again after the revert.
