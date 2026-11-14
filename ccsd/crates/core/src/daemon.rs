@@ -272,6 +272,48 @@ async fn off_worker<T: Send + 'static>(
         .unwrap_or(Err(Refusal::Unavailable))
 }
 
+/// A reauthorization that takes longer than this in core is logged with its
+/// phase times.
+pub(crate) const SLOW_REAUTH: Duration = Duration::from_secs(1);
+
+/// The log line for a slow `reauthorize_db_connection`, `None` when the call
+/// was quicker than [`SLOW_REAUTH`]. It carries the wall-clock time in
+/// milliseconds and the connection hash prefix the broker logs
+/// (`pg_broker::short`), so it joins to the broker's miss and cut lines by
+/// time and hash. `queue_ms` is the wait for a blocking-pool thread, `lock_ms`
+/// the wait for the state lock, `checks_ms` the work under it, `sync_ms` the
+/// group-commit fsync wait after it. It holds no secret.
+pub(crate) fn slow_reauth_line<T>(
+    hash: &[u8; 32],
+    total: Duration,
+    queue: Duration,
+    phases: &crate::runtime::ReauthPhases,
+    out: &Result<T, Refusal>,
+) -> Option<String> {
+    if total < SLOW_REAUTH {
+        return None;
+    }
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let outcome = match out {
+        Ok(_) => "authorized".to_string(),
+        Err(e) => format!("{e:?}"),
+    };
+    Some(format!(
+        "slow reauthorize_db_connection [{}.{:03}] hash={} total_ms={} queue_ms={} lock_ms={} checks_ms={} sync_ms={} outcome={outcome}",
+        at_ms / 1000,
+        at_ms % 1000,
+        crate::pg_broker::short(hash),
+        total.as_millis(),
+        queue.as_millis(),
+        phases.lock_wait.as_millis(),
+        phases.checks.as_millis(),
+        phases.sync.as_millis(),
+    ))
+}
+
 async fn serve_connection(
     mut stream: UnixStream,
     config: Arc<Config>,
@@ -1214,11 +1256,33 @@ async fn serve_connection(
                     observed_at,
                 };
                 let broker_uid = peer.uid;
-                off_worker(rt, move |rt| {
-                    rt.reauthorize_db_connection(broker_uid, session_id, connection_hash, live)
+                let submitted = std::time::Instant::now();
+                let (out, phases, queue) = off_worker(rt, move |rt| {
+                    let queue = submitted.elapsed();
+                    let (out, phases) = rt.reauthorize_db_connection_timed(
+                        broker_uid,
+                        session_id,
+                        connection_hash,
+                        live,
+                    );
+                    Ok((out, phases, queue))
                 })
                 .await
-                .map(|auth| Message::ProxyRequestAuthorized {
+                .unwrap_or((
+                    Err(Refusal::Unavailable),
+                    crate::runtime::ReauthPhases::default(),
+                    submitted.elapsed(),
+                ));
+                if let Some(line) = slow_reauth_line(
+                    &connection_hash,
+                    submitted.elapsed(),
+                    queue,
+                    &phases,
+                    &out,
+                ) {
+                    log(format_args!("{line}"));
+                }
+                out.map(|auth| Message::ProxyRequestAuthorized {
                     session_id: auth.session_id,
                     request_hash: auth.request_hash,
                     authorized_at: auth.authorized_at,

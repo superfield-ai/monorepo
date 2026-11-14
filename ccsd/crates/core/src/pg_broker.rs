@@ -1853,7 +1853,7 @@ async fn relay(mut client: UnixStream, up: Box<dyn UpStream>, r: Relay) {
 
 /// The first bytes of a connection hash, enough to tell connections apart in
 /// a log.
-fn short(hash: &[u8; 32]) -> String {
+pub(crate) fn short(hash: &[u8; 32]) -> String {
     hash[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 

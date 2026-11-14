@@ -89,7 +89,7 @@ pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
 };
-pub use db_ops::{db_connect_hash, DbConnect, DbGrant};
+pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
@@ -222,6 +222,9 @@ pub struct Config {
     /// Test-only: a broker call answers without waiting for its fsync.
     #[cfg(test)]
     pub(crate) defeat_durable_ack: bool,
+    /// Test-only: a reauthorization reports no phase times.
+    #[cfg(test)]
+    pub(crate) defeat_phase_stamps: bool,
     /// Test-only: let any peer act as the broker of a configured Postgres
     /// provider, so a non-broker UID gets a password. The defeat run of the
     /// broker process test (`tests/pg_broker_process.rs`) sets it. It exists
@@ -283,6 +286,8 @@ impl Config {
             defeat_group_commit: false,
             #[cfg(test)]
             defeat_durable_ack: false,
+            #[cfg(test)]
+            defeat_phase_stamps: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
             defeat_db_broker_uid: false,
             #[cfg(any(test, feature = "test-defeat-operator-admin"))]
@@ -1101,28 +1106,43 @@ impl Runtime {
         g: MutexGuard<'_, Inner>,
         f: impl FnOnce(&mut Inner) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        self.deferred_phased(g, f).0
+    }
+
+    /// [`Runtime::deferred`] with the time `f` took under the lock and the
+    /// time the fsync wait took after it.
+    fn deferred_phased<T>(
+        &self,
+        g: MutexGuard<'_, Inner>,
+        f: impl FnOnce(&mut Inner) -> Result<T, Refusal>,
+    ) -> (Result<T, Refusal>, std::time::Duration, std::time::Duration) {
+        use std::time::Instant;
         let mut g = g;
+        let checks_at = Instant::now();
         #[cfg(test)]
         if g.cfg.defeat_group_commit {
             g.settle();
-            return f(&mut g);
+            let out = f(&mut g);
+            return (out, checks_at.elapsed(), std::time::Duration::ZERO);
         }
         g.defer_sync = true;
         let out = f(&mut g);
         g.defer_sync = false;
+        let checks = checks_at.elapsed();
         let end = g.journal.written();
         #[cfg(test)]
         if g.cfg.defeat_durable_ack {
-            return out;
+            return (out, checks, std::time::Duration::ZERO);
         }
         drop(g);
+        let sync_at = Instant::now();
         if self.durable.wait(end).is_err() {
             if let Ok(mut g) = self.lock_state() {
                 g.settle();
             }
-            return Err(Refusal::Unavailable);
+            return (Err(Refusal::Unavailable), checks, sync_at.elapsed());
         }
-        out
+        (out, checks, sync_at.elapsed())
     }
 
     /// Marks a keep-alive call as waiting, until the turn drops. See

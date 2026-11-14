@@ -411,7 +411,15 @@ fn serve(rt: &Arc<Runtime>, socket: &Path) -> tokio::runtime::Runtime {
         })
         .unwrap()
         .with_runtime(Arc::clone(rt))
-        .with_log_sink(Arc::new(|_| {}));
+        // Core's phase times of a reauthorization slower than 1 s go to this process's standard error with a
+        // millisecond stamp and the connection hash prefix, to join to the broker's miss and cut lines (feature
+        // `ccsd-broker-reset-root-cause-core-timing`). Every other daemon line is dropped.
+        .with_log_sink(Arc::new(|line| {
+            let line = line.to_string();
+            if line.starts_with("slow reauthorize_db_connection") {
+                eprintln!("ccsd-core: {line}");
+            }
+        }));
         tokio.spawn(daemon.run());
     }
     tokio
