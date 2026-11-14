@@ -4,7 +4,22 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
-<!-- SCOUT(melt-protocol-dead-surface-removal) ADD: new entry (proposed "## 2026-11-xx: melt protocol dead surface"): one line per item deleted or kept (frame version byte, worker scope fields, StepRequest::Batch, melt-ui capability check, the second traceparent parser, defeat switches behind `defeat`), the manifest `version` field, and the multipart parser and `ureq` buy-versus-build result. -->
+## 2026-11-14: melt protocol dead surface
+
+Status: engineering choice inside the owner's review chapter 2 and 4 findings (MELT-N-9, MELT-N-10), for feature `melt-protocol-dead-surface-removal`. Each item is deleted, merged, or kept with the reason.
+
+Choice, one line per item:
+
+- Frame version byte (melt-quic): deleted. The ALPN `melt-quic/1` is the one version marker, so the request head is 57 bytes plus the operation and the response head is the two status bytes. A frame layout change takes a new ALPN.
+- Worker scope fields (`tenant`, `agent_type`, `worker_id`, `incarnation` in every worker body): kept. On a controller or enrollment op (`pending`, `workers`, `idle`, `enroll`, `revoke`, `drain`, `finish`) they are the target and not a copy of the caller. On a worker op they are checked against the certificate binding, and the four mismatch codes are pinned by tests in melt-queue and melt-worker. Deriving worker scope from the fingerprint changes the wire of `melt-worker`, `melt-flow`'s log store, the payload header and the payload read, and drops the spoof tests, so it needs its own feature with a coordinated worker and server change. The check is cheap and the certificate stays the authority either way.
+- `StepRequest::Batch`: deleted, with `Shape::One`, `one_item_reply`, `shape_of` and the reserved id `one`. A product that wants one item sends an `Items` step of one entry and reads that entry of the reply. A batch logged before this change under the id `one` replays as an `Items` reply.
+- `melt-ui` capability check: merged. The named-grant check decides alone. The capability check could not change the verdict, so it now only names the reason: a role holding no action with the capability still gets the normative `role '<role>' lacks capability '<cap>'`, and a role holding a sibling action gets `is not granted action`.
+- Traceparent parsers: merged to one, `anomaly::trace::TraceContext::parse`. `melt-http` and `melt-inference` call it. `melt-quic` calls it after its own checks of the frame's fixed 55 bytes and version 00, and `melt-queue` already delegates to `melt-quic`. `melt-http` now accepts a later `traceparent` version as the W3C spec asks, and `melt-inference` no longer trims or lowercases, because a task stores the canonical text.
+- Defeat switches on production types: compiled only under `cfg(test)` or the named `defeat` feature of `melt-queue` and `melt-flow`. The fields they flip, and the `authorize_*` bypass branches, are compiled out of a release build, which has no unauthenticated path. The crates' own tests and `melt-worker`'s tests turn the feature on as a dev-dependency. `tests/defeat_switches_gated.rs` in both crates fails when a switch loses its gate.
+- Deploy manifest `version`: added. Absent means 1, `1` parses, any other value is refused by name.
+- Multipart parser and `ureq`: recorded in `deps.md`. Step 5 says import `multer` for the parser, and the replacement is a separate feature. `tiny_http` and `ureq` under `anomaly` are settled by the strategy.
+
+Alternatives: keep the frame version byte as a second guard (it only repeats the ALPN, and a peer on another version cannot connect at all). Remove the scope fields in this feature (above).
 
 ## 2026-11-10: melt-flow becomes the product worker host, and the flowd carrier entry of 2026-10-30 is superseded
 

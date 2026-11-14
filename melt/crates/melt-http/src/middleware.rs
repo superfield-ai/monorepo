@@ -90,29 +90,8 @@ impl Span {
     }
 }
 
-fn hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 pub(crate) fn new_span_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
-}
-
-// SCOUT(melt-protocol-dead-surface-removal) EDIT: a second traceparent parser beside `melt_quic::TraceContext::parse`
-// (melt-queue's `valid_traceparent` already delegates to that one). They differ: this one accepts a fifth segment and
-// skips the length check. melt-inference's `parent_from_traceparent` (span.rs) is a third. Merge into one parser, or
-// record why it stays.
-fn parse_traceparent(v: &str) -> Option<(String, String, bool)> {
-    let mut it = v.split('-');
-    let (ver, trace, span, flags) = (it.next()?, it.next()?, it.next()?, it.next()?);
-    if ver != "00" || !hex(trace, 32) || !hex(span, 16) || !hex(flags, 2) {
-        return None;
-    }
-    if trace.bytes().all(|b| b == b'0') || span.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let sampled = u8::from_str_radix(flags, 16).ok()? & 1 == 1;
-    Some((trace.to_string(), span.to_string(), sampled))
 }
 
 fn valid_request_id(s: &str) -> bool {
@@ -132,13 +111,13 @@ pub(crate) fn new_ctx(headers: &http::HeaderMap, peer: Option<std::net::SocketAd
     let incoming = headers
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
-        .and_then(parse_traceparent);
+        .and_then(anomaly::trace::TraceContext::parse);
     let trace = match incoming {
-        Some((trace_id, parent, sampled)) => TraceContext {
-            trace_id,
+        Some(parent) => TraceContext {
+            trace_id: parent.trace_id,
             span_id: new_span_id(),
-            parent_span_id: Some(parent),
-            sampled,
+            parent_span_id: Some(parent.span_id),
+            sampled: parent.sampled,
         },
         None => TraceContext {
             trace_id: uuid::Uuid::new_v4().simple().to_string(),

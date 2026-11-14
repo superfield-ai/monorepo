@@ -105,8 +105,6 @@ describe("report shape", () => {
     expect(run.stdout).toContain("not evaluated: 3 rules");
   });
 
-  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: add `an empty snapshot fails as nothing
-  // evaluated` (a directory with no rules/ tree: evaluate() reports the failure and the CLI exits non-zero).
   test("the CLI exits zero on a clean snapshot and two on a missing one or bad arguments", () => {
     expect(runTool("evaluate_rules.ts", [snapshot("clean")]).status).toBe(0);
     const missing = runTool("evaluate_rules.ts", ["/nonexistent-snapshot"]);
@@ -116,6 +114,14 @@ describe("report shape", () => {
     expect(runTool("evaluate_rules.ts", [snapshot("clean"), "--bogus"]).status).toBe(2);
     expect(runTool("evaluate_rules.ts", [snapshot("clean"), "--terms"]).status).toBe(2);
   });
+
+  test("an empty snapshot fails as nothing evaluated", () =>
+    withTemp((dir) => {
+      const run = runTool("evaluate_rules.ts", [dir]);
+      expect(run.status).toBe(2);
+      expect(run.stderr).toContain("nothing was evaluated");
+      expect(runTool("evaluate_rules.ts", ["--json", dir]).status).toBe(2);
+    }));
 
   test("--runtime prints the bun and yaml versions and nothing else", () => {
     const run = runTool("evaluate_rules.ts", ["--runtime"]);

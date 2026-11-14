@@ -46,38 +46,19 @@ fn hex(bytes: usize) -> String {
     anomaly::trace::random_hex(bytes).unwrap_or_else(|| "1".repeat(bytes * 2))
 }
 
-fn lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-// SCOUT(melt-protocol-dead-surface-removal) EDIT: a third traceparent parser (trims, rejects a fifth segment). Have it
-// call `melt_quic::TraceContext::parse` (or one shared helper) and keep the conversion to the melt-inference
-// `TraceContext`, or record in the handoff why it stays.
-/// The parent a worker hands the client, from a W3C version 00 `traceparent` such as a queue task's. Anything else,
-/// including an all-zero trace or span id, is `None`, and the client then starts a new trace.
+/// The parent a worker hands the client, from a W3C version 00 `traceparent` such as a queue task's, read by the one
+/// parser (`anomaly::trace::TraceContext::parse`); a task stores version 00 only. Anything else, including an all-zero trace or span id, is `None`, and the
+/// client then starts a new trace.
 pub fn parent_from_traceparent(traceparent: &str) -> Option<TraceContext> {
-    let mut it = traceparent.trim().split('-');
-    let (ver, trace, span, flags) = (it.next()?, it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() || ver != "00" {
+    if !traceparent.starts_with("00-") {
         return None;
     }
-    let (trace, span, flags) = (
-        trace.to_ascii_lowercase(),
-        span.to_ascii_lowercase(),
-        flags.to_ascii_lowercase(),
-    );
-    if !lower_hex(&trace, 32) || !lower_hex(&span, 16) || !lower_hex(&flags, 2) {
-        return None;
-    }
-    if trace.bytes().all(|b| b == b'0') || span.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let sampled = u8::from_str_radix(&flags, 16).ok()? & 1 == 1;
+    let parent = anomaly::trace::TraceContext::parse(traceparent)?;
     Some(TraceContext {
-        trace_id: trace,
-        span_id: span,
+        trace_id: parent.trace_id,
+        span_id: parent.span_id,
         parent_span_id: None,
-        sampled,
+        sampled: parent.sampled,
     })
 }
 

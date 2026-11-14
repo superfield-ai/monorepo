@@ -41,12 +41,10 @@ A park does not use up the task's failure budget (`scheduler.md`, "Parked tasks"
 
 ## Model calls
 
-<!-- SCOUT(melt-protocol-dead-surface-removal) DOC: drop `StepRequest::Batch` from the next sentence and the "A `Batch` is a one-item batch" list item below if the variant is removed. -->
-
-The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call`, `StepRequest::Batch` or `StepRequest::Items` with the `InferenceRequest`. A flow file carries no model detail. The port calls the builder only when it may send a request. A wake that resumes a logged batch handle builds nothing. A builder that cannot build returns a `BuildError`: `SourceChanged` (the source the step reads changed identity) answers `Refused`, and `Other` answers `Failed` (`decisions.md`, 2026-11-12).
+The product gives the handler a `RequestBuilder`. For each prompt step it returns `StepRequest::Call` or `StepRequest::Items` with the `InferenceRequest`. A flow file carries no model detail. The port calls the builder only when it may send a request. A wake that resumes a logged batch handle builds nothing. A builder that cannot build returns a `BuildError`: `SourceChanged` (the source the step reads changed identity) answers `Refused`, and `Other` answers `Failed` (`decisions.md`, 2026-11-12).
 
 * A call answers `Finished`, `Refused`, or `Failed` in the task. A completion with `StopReason::Refused` is `Refused`: a conclusion, never retried. Spend is the usage tokens and the settled cost, and the driver's budget check reads it.
-* A `Batch` is a one-item batch. An `Items` step is a batch of many items keyed by custom id (see "Many items" below). The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
+* An `Items` step is a batch of many items keyed by custom id (see "Many items" below). The port submits it and answers `Pending` with the `BatchRecord` as JSON. The driver logs it as `StepPending`, and the handler parks the task.
 * On the wake the driver reissues the step under its original attempt key with the logged handle. The port adopts the batch (`adopt_batch`), polls it, and answers `Pending` again with the same handle if it has not ended. When it has ended the port fetches the results and answers `Finished`, `Refused`, or `Failed`. It never submits a second batch for a step whose handle is on the log. A process keeps the handle it already holds, so a wake in the same process takes no new reservation.
 * A request error that a retry cannot fix fails the step. A cap refusal, rate limit, 5xx, timeout, or transport failure aborts the step: nothing is recorded and the task retries.
 

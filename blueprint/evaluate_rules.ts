@@ -96,11 +96,6 @@ export function evaluate(snapshot: string, termsFile?: string | null): Result {
     checks.push({ id, status: "evaluated", findings: found.length });
   }
   const sorted = pySorted(findings, (f) => [f.file, f.line, f.rule_id, f.subject, f.evidence]);
-  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: when catalogRules(snapshot) is empty (no
-  // rules/ tree), report that nothing was evaluated as a failure (a finding or an error the CLI exits non-zero on),
-  // instead of an empty not_evaluated list that reads as complete (SUITE-8).
-  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: `an empty snapshot fails as nothing evaluated`
-  // in tests/evaluate_rules.test.ts.
   const notEvaluated = catalogRules(snapshot)
     .filter(([number]) => !covered.has(number))
     .map(([rule, file]) => ({ rule, file, status: "not evaluated", reason: NOT_EVALUATED_REASON }));
@@ -184,9 +179,12 @@ export function main(argv: string[]): number {
     }
   }
   process.stdout.write(out.join("\n") + "\n");
-  // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: exit non-zero when catalogRules(snapshot) is
-  // empty, so the CLI fails on a snapshot with nothing evaluated. Platform (platform/src/blueprint.rs, the
-  // `Some(0 | 1)` check) reads 1 as findings and anything else as evaluator_failed; pick 1 with a finding, or 2.
+  // A snapshot with no rules/ tree has nothing to evaluate. An empty `not evaluated` list would read as complete, so it
+  // fails with 2, which Platform reads as evaluator_failed (platform/src/blueprint.rs) and never as findings (SUITE-8).
+  if (catalogRules(snapshot).length === 0) {
+    console.error(`evaluate_rules: nothing was evaluated: ${snapshot} holds no rules (no rules/blueprints or rules/implementations records)`);
+    return 2;
+  }
   return result.findings.length ? 1 : 0;
 }
 

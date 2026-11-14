@@ -2,9 +2,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{Error, Result};
 
-// SCOUT(melt-protocol-dead-surface-removal) REMOVE: the frame version byte repeats the ALPN `melt-quic/1`; a peer
-// on another version cannot connect at all. Delete it from the four head functions below, or record why it stays.
-const VERSION: u8 = 1;
 const TRACEPARENT_LEN: usize = 55;
 pub const MAX_OP_LEN: usize = 256;
 
@@ -14,14 +11,6 @@ pub struct TraceContext {
     pub trace_id: String,
     pub span_id: String,
     pub sampled: bool,
-}
-
-fn is_hex(s: &str) -> bool {
-    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn all_zero(s: &str) -> bool {
-    s.bytes().all(|b| b == b'0')
 }
 
 impl TraceContext {
@@ -42,32 +31,17 @@ impl TraceContext {
         }
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) EDIT: melt-http's `parse_traceparent` (middleware.rs) is a second,
-    // looser parser, and melt-inference's `parent_from_traceparent` (span.rs) is a third; melt-queue's
-    // `valid_traceparent` already calls this one. Make this the one parser, or record why each copy stays.
+    /// The frame carries exactly a version 00 `traceparent` of 55 bytes. The parse itself is the one W3C parser,
+    /// `anomaly::trace::TraceContext::parse`; this adds the frame's fixed length and version.
     pub fn parse(s: &str) -> Option<TraceContext> {
-        if s.len() != TRACEPARENT_LEN {
+        if s.len() != TRACEPARENT_LEN || !s.starts_with("00-") {
             return None;
         }
-        let mut it = s.split('-');
-        let (ver, trace, span, flags) = (it.next()?, it.next()?, it.next()?, it.next()?);
-        if it.next().is_some()
-            || ver != "00"
-            || trace.len() != 32
-            || span.len() != 16
-            || flags.len() != 2
-            || !is_hex(trace)
-            || !is_hex(span)
-            || !is_hex(flags)
-            || all_zero(trace)
-            || all_zero(span)
-        {
-            return None;
-        }
+        let t = anomaly::trace::TraceContext::parse(s)?;
         Some(TraceContext {
-            trace_id: trace.to_string(),
-            span_id: span.to_string(),
-            sampled: u8::from_str_radix(flags, 16).ok()? & 1 == 1,
+            trace_id: t.trace_id,
+            span_id: t.span_id,
+            sampled: t.sampled,
         })
     }
 
@@ -104,10 +78,7 @@ pub(crate) async fn write_request_head<W: AsyncWrite + Unpin>(
     if !valid_op(&head.op) {
         return Err(Error::Protocol("invalid operation name"));
     }
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: the leading version byte (and the `1 +` in the capacity) if
-    // the frame version byte is deleted.
-    let mut buf = Vec::with_capacity(1 + TRACEPARENT_LEN + 2 + head.op.len());
-    buf.push(VERSION);
+    let mut buf = Vec::with_capacity(TRACEPARENT_LEN + 2 + head.op.len());
     buf.extend_from_slice(head.trace.traceparent().as_bytes());
     buf.extend_from_slice(&(head.op.len() as u16).to_be_bytes());
     buf.extend_from_slice(head.op.as_bytes());
@@ -117,20 +88,14 @@ pub(crate) async fn write_request_head<W: AsyncWrite + Unpin>(
 }
 
 pub(crate) async fn read_request_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<RequestHead> {
-    let mut fixed = [0u8; 1 + TRACEPARENT_LEN + 2];
+    let mut fixed = [0u8; TRACEPARENT_LEN + 2];
     r.read_exact(&mut fixed)
         .await
         .map_err(|_| Error::Protocol("short request header"))?;
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this version check (and the `1 +` offsets in `fixed`) if the
-    // frame version byte is deleted.
-    if fixed[0] != VERSION {
-        return Err(Error::Protocol("unknown frame version"));
-    }
-    let tp = std::str::from_utf8(&fixed[1..1 + TRACEPARENT_LEN])
+    let tp = std::str::from_utf8(&fixed[..TRACEPARENT_LEN])
         .map_err(|_| Error::Protocol("trace context is not text"))?;
     let trace = TraceContext::parse(tp).ok_or(Error::Protocol("invalid trace context"))?;
-    let op_len =
-        u16::from_be_bytes([fixed[1 + TRACEPARENT_LEN], fixed[2 + TRACEPARENT_LEN]]) as usize;
+    let op_len = u16::from_be_bytes([fixed[TRACEPARENT_LEN], fixed[TRACEPARENT_LEN + 1]]) as usize;
     if op_len == 0 || op_len > MAX_OP_LEN {
         return Err(Error::Protocol("invalid operation length"));
     }
@@ -149,27 +114,17 @@ pub(crate) async fn write_response_head<W: AsyncWrite + Unpin>(
     w: &mut W,
     status: u16,
 ) -> Result<()> {
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: the leading `VERSION` byte if the frame version byte is
-    // deleted; the response head is then the two status bytes.
-    let mut buf = [VERSION, 0, 0];
-    buf[1..].copy_from_slice(&status.to_be_bytes());
-    w.write_all(&buf)
+    w.write_all(&status.to_be_bytes())
         .await
         .map_err(|e| Error::Closed(e.to_string()))
 }
 
 pub(crate) async fn read_response_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<u16> {
-    // SCOUT(melt-protocol-dead-surface-removal) EDIT: if the frame version byte is deleted, this buffer is two bytes and the
-    // `u16::from_be_bytes([buf[1], buf[2]])` indexes below become `[buf[0], buf[1]]`.
-    let mut buf = [0u8; 3];
+    let mut buf = [0u8; 2];
     r.read_exact(&mut buf)
         .await
         .map_err(|e| Error::Closed(e.to_string()))?;
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this version check if the frame version byte is deleted.
-    if buf[0] != VERSION {
-        return Err(Error::Protocol("unknown frame version"));
-    }
-    Ok(u16::from_be_bytes([buf[1], buf[2]]))
+    Ok(u16::from_be_bytes(buf))
 }
 
 /// Read to the end of the stream, refusing more than `max` bytes.
@@ -223,35 +178,28 @@ mod tests {
         read_request_head(&mut cursor).await
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: drop the `version` argument and the leading `vec![version]`
-    // byte from this helper if the frame version byte is deleted, and update every `head(1, ..)` call.
-    fn head(version: u8, tp: &str, op: &[u8]) -> Vec<u8> {
-        let mut v = vec![version];
+    fn head(tp: &str, op: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
         v.extend_from_slice(tp.as_bytes());
         v.extend_from_slice(&(op.len() as u16).to_be_bytes());
         v.extend_from_slice(op);
         v
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: the `head(2, ..)` "unknown version" assertion below goes with
-    // the frame version byte; drop it if the byte is deleted.
     #[tokio::test]
     async fn request_head_parses_and_rejects_malformed_input() {
-        let ok = read(head(1, TP, b"git.upload-pack")).await.unwrap();
+        let ok = read(head(TP, b"git.upload-pack")).await.unwrap();
         assert_eq!(ok.op, "git.upload-pack");
         assert_eq!(ok.trace.traceparent(), TP);
-        assert!(read(head(2, TP, b"x")).await.is_err(), "unknown version");
-        assert!(read(head(1, "00-short", b"x")).await.is_err());
-        let no_trace = head(1, &"0".repeat(55), b"x");
+        assert!(read(head("00-short", b"x")).await.is_err());
+        let no_trace = head(&"0".repeat(55), b"x");
         assert!(read(no_trace).await.is_err(), "no trace context");
-        assert!(read(head(1, TP, b"")).await.is_err(), "empty op");
+        assert!(read(head(TP, b"")).await.is_err(), "empty op");
         assert!(
-            read(head(1, TP, b"has space")).await.is_err(),
+            read(head(TP, b"has space")).await.is_err(),
             "op with a space"
         );
-        assert!(read(head(1, TP, &vec![b'a'; MAX_OP_LEN + 1]))
-            .await
-            .is_err());
+        assert!(read(head(TP, &vec![b'a'; MAX_OP_LEN + 1])).await.is_err());
         assert!(read(vec![1, 2, 3]).await.is_err(), "short header");
     }
 
