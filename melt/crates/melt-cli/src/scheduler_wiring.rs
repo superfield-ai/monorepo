@@ -602,6 +602,27 @@ impl SeenIncarnations {
     }
 }
 
+/// The process binding the provider supplies: the root pid its snapshot reports for the incarnation (fastenv
+/// capability `incarnation-root-pid`). The scope comes from what the provider reported before. The pid is read on
+/// every call, never kept, and only a view that names this exact incarnation counts. A provider that reports no
+/// pid (it is not running, or the observation no longer matches) gives `None`, so the peer is refused.
+pub struct ProviderProcessBinding {
+    pub backend: Arc<dyn Backend>,
+    pub seen: Arc<SeenIncarnations>,
+}
+
+impl crate::replica_credentials::ReplicaProcessBinding for ProviderProcessBinding {
+    fn root_pid(&self, incarnation: &str) -> Option<u32> {
+        let scope = self.seen.scope_of(incarnation)?;
+        let snap = self.backend.snapshot(&scope).ok()?;
+        snap.services
+            .iter()
+            .filter(|v| v.scope == scope)
+            .find(|v| v.incarnation.as_ref().map(|i| i.as_str()) == Some(incarnation))
+            .and_then(|v| v.root_pid)
+    }
+}
+
 /// A provider wrapper that records every incarnation the provider names, with its scope.
 pub struct RecordingBackend {
     pub inner: Arc<dyn Backend>,
@@ -842,16 +863,27 @@ impl ScaleDeps for ProductionDeps {
     ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String> {
         let ca = crate::replica_credentials::WorkerCa::from_files(&self.queue_api)?;
         let enroller = Arc::new(self.queue()?);
-        Ok(Arc::new(
-            crate::replica_credentials::QueueReplicaCredentials::new(
-                ca,
-                enroller,
-                &self.queue_api.tenant,
-                &cfg.scale.agent_type,
-                &cfg.state_dir,
-            )?
-            .with_secrets(cfg.secrets.clone())?,
-        ))
+        let mut c = crate::replica_credentials::QueueReplicaCredentials::new(
+            ca,
+            enroller,
+            &self.queue_api.tenant,
+            &cfg.scale.agent_type,
+            &cfg.state_dir,
+        )?;
+        // Only a provider that declares the capability can bind a socket to a replica's process. One that does not
+        // gets no binding, and `with_secrets` refuses its secrets by name.
+        if self
+            .backend
+            .capabilities()
+            .map_err(|e| e.to_string())?
+            .incarnation_root_pid
+        {
+            c = c.with_process_binding(Arc::new(ProviderProcessBinding {
+                backend: Arc::clone(&self.backend.inner),
+                seen: Arc::clone(&self.backend.seen),
+            }));
+        }
+        Ok(Arc::new(c.with_secrets(cfg.secrets.clone())?))
     }
 }
 
@@ -1289,6 +1321,8 @@ pub(crate) mod tests {
         id: Option<IncarnationId>,
         lifecycle: Option<Lifecycle>,
         env: BTreeMap<String, String>,
+        /// The pid the double reports as the incarnation's root, once a test names one.
+        root_pid: Option<u32>,
     }
     pub(super) type Services = BTreeMap<String, (bool, Vec<Inc>)>;
     #[derive(Clone, Default)]
@@ -1303,6 +1337,17 @@ pub(crate) mod tests {
                 .find(|i| i.id.as_ref() == Some(inc))
                 .map(|i| i.env.clone())
                 .unwrap_or_default()
+        }
+        /// The double reports this pid as the root of the incarnation's process tree while it runs.
+        pub(super) fn set_root_pid(&self, inc: &IncarnationId, pid: u32) {
+            let mut g = self.0.lock().unwrap();
+            for i in g
+                .values_mut()
+                .flat_map(|(_, incs)| incs.iter_mut())
+                .filter(|i| i.id.as_ref() == Some(inc))
+            {
+                i.root_pid = Some(pid);
+            }
         }
         /// The process of this incarnation dies.
         pub(super) fn crash(&self, inc: &IncarnationId) {
@@ -1372,7 +1417,7 @@ pub(crate) mod tests {
                 logs: false,
                 bounds: Bounds::default(),
                 incarnation_env: true,
-                incarnation_root_pid: false,
+                incarnation_root_pid: true,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -1453,7 +1498,10 @@ pub(crate) mod tests {
             let services = g.get(scope.service_id.as_str()).map(|(_, incs)| {
                 let i = incs.last().unwrap();
                 ServiceView {
-                    root_pid: None,
+                    // As the real server: the pid only while the incarnation runs.
+                    root_pid: i
+                        .root_pid
+                        .filter(|_| i.lifecycle == Some(Lifecycle::Running)),
                     scope: scope.clone(),
                     generation: Generation::new(1),
                     incarnation: i.id.clone(),
@@ -1797,6 +1845,10 @@ pub(crate) mod tests {
         pub(super) skip_process_gate: bool,
         /// The provider double's answer to "which process is this incarnation": see [`TestBinding`].
         pub(super) binding: Arc<TestBinding>,
+        /// When set, the credentials are bound the production way: through [`ProviderProcessBinding`] over the
+        /// double's snapshot, which reports the root pid a test names with `Dbl::set_root_pid`. The `binding`
+        /// above is then unused.
+        pub(super) provider_seen: Option<Arc<SeenIncarnations>>,
         /// The credentials the last loop was wired with, for the assertions.
         pub(super) creds: Mutex<Option<Arc<crate::replica_credentials::QueueReplicaCredentials>>>,
     }
@@ -1851,6 +1903,7 @@ pub(crate) mod tests {
             skip_enrollment: false,
             skip_process_gate: false,
             binding: Arc::new(TestBinding::all_in(std::process::id())),
+            provider_seen: None,
             creds: Mutex::new(None),
         }
     }
@@ -1910,9 +1963,13 @@ pub(crate) mod tests {
             open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
         }
         fn backend(&self) -> Arc<dyn Backend> {
-            match &self.watch {
-                Some(w) => Arc::clone(w) as Arc<dyn Backend>,
-                None => Arc::new(self.dbl.clone()),
+            match (&self.watch, &self.provider_seen) {
+                (Some(w), _) => Arc::clone(w) as Arc<dyn Backend>,
+                (None, Some(seen)) => Arc::new(RecordingBackend {
+                    inner: Arc::new(self.dbl.clone()),
+                    seen: Arc::clone(seen),
+                }),
+                (None, None) => Arc::new(self.dbl.clone()),
             }
         }
         fn queue(&self) -> Result<QuicControllerClient, String> {
@@ -1946,8 +2003,15 @@ pub(crate) mod tests {
                 &cfg.scale.agent_type,
                 &cfg.state_dir,
             )?
-            .with_process_binding(Arc::clone(&self.binding)
-                as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>)
+            .with_process_binding(match &self.provider_seen {
+                Some(seen) => Arc::new(ProviderProcessBinding {
+                    backend: Arc::new(self.dbl.clone()),
+                    seen: Arc::clone(seen),
+                })
+                    as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
+                None => Arc::clone(&self.binding)
+                    as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
+            })
             .with_secrets(cfg.secrets.clone())?;
             if self.skip_enrollment {
                 c.defeat_skip_enrollment();
@@ -2537,6 +2601,15 @@ pub(crate) mod tests {
     /// A's socket and then its own. Returns one `XH <whose socket> <scope> ok <bytes> | refused <why>` line per try,
     /// and the secret's bytes.
     fn two_replicas_cross_read(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
+        cross_read(defeat_no_gate, false)
+    }
+
+    /// The same run with the sockets bound through the provider's reported root pid, as production wires them.
+    fn two_replicas_cross_read_via_provider(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
+        cross_read(defeat_no_gate, true)
+    }
+
+    fn cross_read(defeat_no_gate: bool, via_provider: bool) -> (Vec<String>, &'static str) {
         const MODEL_KEY: &str = "sk-model-5b19e0c47a2d83f6";
         let pki = Pki::new();
         let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
@@ -2545,6 +2618,12 @@ pub(crate) mod tests {
         let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
         deps.skip_process_gate = defeat_no_gate;
         deps.binding.none_until_set();
+        let seen_dir = tmp("melt-xrep-seen");
+        if via_provider {
+            deps.provider_seen = Some(Arc::new(
+                SeenIncarnations::open(&seen_dir.0.join("seen.json")).unwrap(),
+            ));
+        }
         let host = tmp("melt-xrep-host");
         std::fs::write(host.0.join("model-key"), MODEL_KEY).unwrap();
         let dir = tmp("melt-xrep");
@@ -2578,7 +2657,11 @@ pub(crate) mod tests {
                     .arg("60")
                     .spawn()
                     .unwrap();
-                deps.binding.set(a, a_proc.id());
+                if via_provider {
+                    dbl.set_root_pid(a, a_proc.id());
+                } else {
+                    deps.binding.set(a, a_proc.id());
+                }
                 let sockets = format!(
                     "A@{}={};B@{}={}",
                     env_a[melt_worker::replica_lease::ENV_CRED_SOCKET],
@@ -2598,7 +2681,11 @@ pub(crate) mod tests {
                     .stdout(std::process::Stdio::piped())
                     .spawn()
                     .unwrap();
-                deps.binding.set(b, child.id());
+                if via_provider {
+                    dbl.set_root_pid(b, child.id());
+                } else {
+                    deps.binding.set(b, child.id());
+                }
                 {
                     use std::io::Write;
                     writeln!(child.stdin.take().unwrap(), "go").unwrap();
@@ -2653,6 +2740,52 @@ pub(crate) mod tests {
                 .any(|l| l.starts_with("XH A secret/model-key ok ") && l.ends_with(key)),
             "{lines:?}"
         );
+    }
+
+    /// Evidence class: ADVISORY. As above, but each socket is bound through `ProviderProcessBinding` over the
+    /// provider's snapshot, which reports a root pid for a real child process (the double stands in for the
+    /// fastenv server). The native test that the server's pid is the job's root needs the host grant and is in
+    /// `crates/fastenv/tests/native_root_pid.rs`.
+    #[test]
+    fn a_replica_cannot_lease_from_another_replicas_socket_when_bound_by_the_providers_root_pid() {
+        let (lines, key) = two_replicas_cross_read_via_provider(false);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let cross: Vec<_> = lines.iter().filter(|l| l.starts_with("XH A ")).collect();
+        assert_eq!(cross.len(), 2, "{lines:?}");
+        for l in &cross {
+            assert!(l.contains(" refused "), "{lines:?}");
+            assert!(!l.contains(key), "{lines:?}");
+        }
+        let own: Vec<_> = lines.iter().filter(|l| l.starts_with("XH B ")).collect();
+        assert_eq!(own.len(), 2, "{lines:?}");
+        assert!(own.iter().all(|l| l.contains(" ok ")), "{lines:?}");
+        assert!(own.iter().any(|l| l.ends_with(key)), "{lines:?}");
+    }
+
+    /// Defeat run: drop the binding (no process gate) and replica B reads replica A's secret.
+    #[test]
+    fn defeat_run_provider_bound_without_the_gate_replica_b_reads_replica_as_secret() {
+        let (lines, key) = two_replicas_cross_read_via_provider(true);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("XH A secret/model-key ok ") && l.ends_with(key)),
+            "{lines:?}"
+        );
+    }
+
+    /// The binding reads the pid from the provider each time and names only the exact incarnation: an unknown
+    /// incarnation, or one the provider reports no pid for, has no root.
+    #[test]
+    fn the_provider_binding_gives_no_root_for_an_unknown_or_unreported_incarnation() {
+        use crate::replica_credentials::ReplicaProcessBinding;
+        let dir = tmp("melt-xrep-binding");
+        let seen = Arc::new(SeenIncarnations::open(&dir.0.join("seen.json")).unwrap());
+        let b = ProviderProcessBinding {
+            backend: Arc::new(Dbl::default()),
+            seen,
+        };
+        assert_eq!(b.root_pid("inc-unknown"), None);
     }
 
     /// A provider that cannot name an incarnation's process serves no secret scope to a scaled service, by name.
