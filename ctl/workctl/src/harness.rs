@@ -838,6 +838,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 park_probe: DEFAULT_PARK_PROBE,
                 workers: workers as usize,
                 stack_depth: stack_depth as usize,
+                login_env: forge_agent::credentials::process_env,
             };
             if let Some(refusal) = workers_refusal(cfg.workers, cfg.worktree, std::env::var_os("CARGO_TARGET_DIR").as_deref()) {
                 eprintln!("Error: {}", refusal);

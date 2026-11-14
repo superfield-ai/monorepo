@@ -47,6 +47,7 @@
             park_probe: Duration::from_secs(3_600),
             workers: 1,
             stack_depth: 0,
+            login_env: forge_agent::credentials::process_env,
         }
     }
 
@@ -1028,6 +1029,7 @@
             verbose: false,
             stall_timeout_secs: 300,
             stack_depth: 0,
+            login_env: forge_agent::credentials::process_env,
         };
         // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
@@ -1064,6 +1066,7 @@
             verbose: false,
             stall_timeout_secs: 300,
             stack_depth: 0,
+            login_env: forge_agent::credentials::process_env,
         };
         // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
@@ -1254,6 +1257,7 @@ steps:
             verbose: false,
             stall_timeout_secs: 300,
             stack_depth: 0,
+            login_env: forge_agent::credentials::process_env,
         }
     }
 
@@ -1779,4 +1783,76 @@ steps:
         });
 
         assert_eq!(recorded.into_inner().unwrap(), Some(running_build()));
+    }
+
+    // --- `workctl-resume-login-failure-halts-loop`: postmortem resume condition 3 ---
+
+    /// The HOME the login tests below look for logins under. One per test
+    /// binary: `login_env` is a plain fn, so it cannot capture a path.
+    static LOGIN_TEST_HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    fn login_test_env(name: &str) -> Option<String> {
+        match name {
+            "HOME" => LOGIN_TEST_HOME.get().map(|p| p.display().to_string()),
+            // No credential config and no config dir: the default `~/.claude` file is the login.
+            _ => None,
+        }
+    }
+
+    /// An expired login stops the run, names the login and the fix, and
+    /// leaves every feature unclaimed and unparked. Before this, the round
+    /// failed inside the sandbox preparation, counted as no progress, and the
+    /// feature parked as a spin.
+    #[test]
+    fn an_expired_login_stops_the_run_and_parks_no_feature() {
+        let (store, db_path) = bootstrapped_store("continuous-expired-login");
+        // The vendor id is its own harness, so `claude` brings the claude login profile.
+        let mut db = Database::load(&db_path).unwrap();
+        echo_vendor(&mut db, "claude", r#"{"novel": true}"#);
+        db.add_feature(ready_to_work_feature());
+        db.save(&db_path).unwrap();
+        let home = store.dir().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        // Expired in 2001, in milliseconds.
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth": {"accessToken": "x", "expiresAt": 1000000000000}}"#,
+        )
+        .unwrap();
+        LOGIN_TEST_HOME.set(home).unwrap();
+
+        let shutdown = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let cfg = ContinuousConfig {
+            login_env: login_test_env,
+            max_idle: Some(3),
+            ..base_continuous_config("claude")
+        };
+        let outcome = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| {
+            events.push(e.clone())
+        });
+
+        let reason = events
+            .iter()
+            .find_map(|e| match e {
+                ContinuousEvent::LoginStop { reason } => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the run must stop on the login: {events:?}"));
+        assert!(reason.contains("claude login has expired"), "names the login: {reason}");
+        assert!(reason.contains("/login"), "names the fix: {reason}");
+        assert_eq!(outcome.exit_code(), forge_core::exit::EXIT_REFUSED);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ContinuousEvent::Parked { .. }
+                    | ContinuousEvent::NeedsOperator { .. }
+                    | ContinuousEvent::Progressed { .. }
+                    | ContinuousEvent::NoProgress { .. }
+            )),
+            "nothing is parked, counted or run for a login: {events:?}"
+        );
+        assert!(ParkingStore::at(&db_path).all().unwrap().is_empty(), "no parked record is written");
+        let db = Database::load(&db_path).unwrap();
+        assert_eq!(db.features["auth"].claimed_by, None, "no feature is claimed");
     }

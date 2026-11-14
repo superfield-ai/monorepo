@@ -196,6 +196,7 @@
                 verbose: false,
                 stall_timeout_secs: 300,
                 stack_depth: 0,
+                login_env: forge_agent::credentials::process_env,
             },
             TEST_CALLER.to_string(),
         );
