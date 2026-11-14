@@ -671,10 +671,7 @@ pub async fn download_artifact(api: Arc<Api>, req: Request) -> Response {
     call_download_worker(&api, "request.artifact_download", &payload, &trace).await
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: served under two alias routes that both answer 403 in every
-// shipped build; keep one route (or gate both behind the `defeat-hooks` cargo feature, which the runtime hook
-// `Hook::AuthorizeByDigest` already needs) and update this doc line.
-/// `GET /v1/artifacts/:digest` or `GET /v1/artifacts/by-digest/:digest`
+/// `GET /v1/artifacts/by-digest/:digest`
 pub async fn download_by_digest(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,

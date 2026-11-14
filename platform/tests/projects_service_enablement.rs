@@ -256,14 +256,162 @@ fn run_moves(pg: &TestPg, db: &str) {
     );
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this test uses the `/v1/projects/:id/enable` and `/disable`
-// aliases (also used in `service_requests.rs`, `eula_training_provenance.rs`, `reviewed_audit_dataset.rs`,
-// `agent_enrollment.rs`); move them to the surviving spelling. Add `an_audit_write_failure_refuses_the_service_change`:
-// with the audit store unavailable, enabling a service is refused and leaves no change.
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the test plan is one test per fix, so also add (a) audit-failure
-// refusal tests for `project.create` and `project.attach_repo` (with the audit store unavailable, each is refused and
-// leaves no row), and (b) a test that each deleted alias answers 404: `POST /v1/projects/:id/attach`, `/enable`,
-// `/disable`, `GET /v1/eula/status`, and whichever `/v1/artifacts` digest spelling is deleted.
+fn post(api: &Api, token: &str, path: &str, body: &Value) -> Reply {
+    call(
+        &format!("{}{path}", api.origin),
+        "POST",
+        Some(token),
+        None,
+        &[],
+        Some(body),
+    )
+}
+
+fn count(api: &mut Api, sql: &str) -> i64 {
+    api.db.query(sql, &[]).unwrap().rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// A project change and its audit row are one transaction. With the audit store down, creating a project, attaching
+/// a repository and enabling a service are each refused and leave no change. With it back, each lands and writes its
+/// row. Defeat run: writing the audit after the commit with its error discarded (the old `let _ = log.record...`)
+/// answers success and leaves the change, so this test failed on the first refused call.
+#[test]
+fn an_audit_write_failure_refuses_the_project_change() {
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "proj_audit_down");
+    let a = claim(&api.origin);
+    let made = post(&api, &a.token, "/v1/projects", &json!({ "name": "p" }));
+    assert_eq!(made.status, 201, "{}", made.body);
+    let pid = made.json()["project_id"].as_str().unwrap().to_string();
+    let repo = post(&api, &a.token, "/v1/repos", &json!({ "name": "r" }));
+    assert_eq!(repo.status, 201, "{}", repo.body);
+    let audited = |api: &mut Api, action: &str| {
+        count(
+            api,
+            &format!("select count(*)::text from audit_log where action = '{action}'"),
+        )
+    };
+
+    api.db
+        .batch_execute(
+            "create function refuse_audit() returns trigger language plpgsql as $$
+             begin raise exception 'audit store down'; end $$;
+             create trigger refuse_audit before insert on audit_log
+             for each row execute function refuse_audit()",
+        )
+        .unwrap();
+    let r = post(&api, &a.token, "/v1/projects", &json!({ "name": "q" }));
+    assert!(r.status >= 500, "{}: {}", r.status, r.body);
+    assert_eq!(
+        count(
+            &mut api,
+            "select count(*)::text from projects where name = 'q'"
+        ),
+        0
+    );
+    let r = post(
+        &api,
+        &a.token,
+        &format!("/v1/projects/{pid}/repos"),
+        &json!({ "repository": "r" }),
+    );
+    assert!(r.status >= 500, "{}: {}", r.status, r.body);
+    assert_eq!(
+        count(
+            &mut api,
+            "select count(*)::text from repos where name = 'r' and project_id is not null"
+        ),
+        0
+    );
+    let r = post(
+        &api,
+        &a.token,
+        &format!("/v1/projects/{pid}/services/audit/enable"),
+        &json!({}),
+    );
+    assert!(r.status >= 500, "{}: {}", r.status, r.body);
+    assert_eq!(
+        count(&mut api, "select count(*)::text from project_services"),
+        0
+    );
+
+    api.db
+        .batch_execute("drop trigger refuse_audit on audit_log")
+        .unwrap();
+    let before = audited(&mut api, "project.create");
+    let r = post(&api, &a.token, "/v1/projects", &json!({ "name": "q" }));
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(audited(&mut api, "project.create"), before + 1);
+    let r = post(
+        &api,
+        &a.token,
+        &format!("/v1/projects/{pid}/repos"),
+        &json!({ "repository": "r" }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(audited(&mut api, "project.attach_repo"), 1);
+    let r = post(
+        &api,
+        &a.token,
+        &format!("/v1/projects/{pid}/services/audit/enable"),
+        &json!({}),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(audited(&mut api, "project.enable_service"), 1);
+}
+
+/// The deleted aliases answer 404. The surviving spellings are `/v1/projects/:id/repos`,
+/// `/v1/projects/:id/services/:service/enable` and `/disable`, `/v1/eula/rights` and
+/// `/v1/artifacts/by-digest/:digest`.
+#[test]
+fn the_deleted_route_aliases_answer_404() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "proj_no_aliases");
+    let a = claim(&api.origin);
+    let made = post(&api, &a.token, "/v1/projects", &json!({ "name": "p" }));
+    let pid = made.json()["project_id"].as_str().unwrap().to_string();
+    for path in [
+        format!("/v1/projects/{pid}/attach"),
+        format!("/v1/projects/{pid}/enable"),
+        format!("/v1/projects/{pid}/disable"),
+    ] {
+        let r = post(
+            &api,
+            &a.token,
+            &path,
+            &json!({ "repository": "r", "service": "audit" }),
+        );
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+    }
+    for path in [
+        "/v1/eula/status".to_string(),
+        format!("/v1/artifacts/{}", "a".repeat(64)),
+    ] {
+        let r = call(
+            &format!("{}{path}", api.origin),
+            "GET",
+            Some(&a.token),
+            None,
+            &[],
+            None,
+        );
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+    }
+    let r = call(
+        &format!("{}/v1/eula/rights", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        &[],
+        None,
+    );
+    assert_ne!(r.status, 404, "{}", r.body);
+}
+
 #[test]
 fn two_tenants_project_lifecycle_repository_association_and_service_enablement() {
     let pg = melt_runtime::testpg::start();
@@ -501,9 +649,7 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
 
     // 7. Explicit service enablement
     let en_audit = call(
-        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the `:id/enable` alias is deleted; use
-        // `/v1/projects/{p1_id}/services/{s}/enable`.
-        &format!("{}/v1/projects/{p1_id}/enable", api.origin),
+        &format!("{}/v1/projects/{p1_id}/services/audit/enable", api.origin),
         "POST",
         Some(&t1.token),
         None,
@@ -575,9 +721,7 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
 
     // 8. Disable service
     let dis_ci = call(
-        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the `:id/disable` alias is deleted; use
-        // `/v1/projects/{p1_id}/services/{s}/disable`.
-        &format!("{}/v1/projects/{p1_id}/disable", api.origin),
+        &format!("{}/v1/projects/{p1_id}/services/ci/disable", api.origin),
         "POST",
         Some(&t1.token),
         None,

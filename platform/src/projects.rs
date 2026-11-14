@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use melt_core::{ActorKind, AuditEntry, AuditResult};
+use melt_core::ActorKind;
 use melt_http::{Request, Response, StatusCode};
-use melt_pg::Connection;
+use melt_pg::{Connection, PgError};
 use melt_quic::Call;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
 use crate::edge::Api;
-use crate::registry::uuid_shape;
+use crate::registry::{uuid_shape, AuditRow};
 use crate::wire::valid_component;
 use crate::worker::Config;
 
@@ -143,8 +143,7 @@ pub async fn list(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "project.list", &payload, &trace).await
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the `/attach` alias spelling from this doc line.
-/// `POST /v1/projects/:id/repos` or `POST /v1/projects/:id/attach`: Attach a repository to project.
+/// `POST /v1/projects/:id/repos`: Attach a repository to project.
 pub async fn attach(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -168,7 +167,7 @@ pub async fn attach(api: Arc<Api>, req: Request) -> Response {
     let Some(repo) = parsed.repository.or(parsed.name) else {
         return refuse(StatusCode::BAD_REQUEST, "repository_required");
     };
-    if !valid_component(&repo) {
+    if !crate::wire::valid_repo_name(&repo) {
         return refuse(StatusCode::BAD_REQUEST, "invalid_repository");
     }
     let body_tenant = parsed.tenant.or(parsed.tenant_id).or(parsed.owner);
@@ -183,8 +182,7 @@ pub async fn attach(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "project.attach", &payload, &trace).await
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the `:id/enable` alias spelling from this doc line.
-/// `POST /v1/projects/:id/enable` or `POST /v1/projects/:id/services/:service/enable`: Enable a service.
+/// `POST /v1/projects/:id/services/:service/enable`: Enable a service.
 pub async fn enable(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -224,8 +222,7 @@ pub async fn enable(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "project.enable", &payload, &trace).await
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the `:id/disable` alias spelling from this doc line.
-/// `POST /v1/projects/:id/disable` or `POST /v1/projects/:id/services/:service/disable`: Disable a service.
+/// `POST /v1/projects/:id/services/:service/disable`: Disable a service.
 pub async fn disable(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -318,6 +315,25 @@ fn resolve_tenant(
     Ok(actual_tenant)
 }
 
+/// The audit row of a project change, written in the transaction that makes the change. `audit` is `None` when
+/// the Platform runs without an audit log.
+fn audit_row(
+    audit: &Option<Arc<melt_data::audit::AuditLog>>,
+    action: &str,
+    agent: &str,
+    project_id: &str,
+    detail: Value,
+) -> Option<AuditRow> {
+    audit.as_ref().map(|_| AuditRow {
+        action: action.to_string(),
+        actor_id: format!("agent:{agent}"),
+        actor_kind: ActorKind::Agent,
+        resource_type: "project".to_string(),
+        resource_id: project_id.to_string(),
+        detail: Some(detail),
+    })
+}
+
 async fn create_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Result<Answer, Answer> {
     let pool = pool.clone();
     let audit = config.audit.clone();
@@ -330,14 +346,27 @@ async fn create_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
         let tenant = resolve_tenant(&mut c, agent, tenant_over)?;
 
         let project_id = uuid::Uuid::new_v4().to_string();
+        let detail = json!({
+            "tenant_id": tenant,
+            "project_id": project_id,
+            "name": name,
+        });
+        let row = audit_row(&audit, "project.create", agent, &project_id, detail);
+        // The project and its audit row commit together. An audit that cannot be written refuses the create.
         let inserted = c
-            .query(
-                "insert into projects (project_id, tenant_id, name)
-                 values ($1::uuid, $2::uuid, $3)
-                 on conflict (tenant_id, name) do nothing
-                 returning project_id::text, created_at::text",
-                &[Some(&project_id), Some(&tenant), Some(name)],
-            )
+            .transaction::<_, PgError>(|tx| {
+                let inserted = tx.query(
+                    "insert into projects (project_id, tenant_id, name)
+                     values ($1::uuid, $2::uuid, $3)
+                     on conflict (tenant_id, name) do nothing
+                     returning project_id::text, created_at::text",
+                    &[Some(&project_id), Some(&tenant), Some(name)],
+                )?;
+                if let (false, Some(row)) = (inserted.rows.is_empty(), &row) {
+                    row.write(tx)?;
+                }
+                Ok(inserted)
+            })
             .map_err(dave::pg)?;
 
         if inserted.rows.is_empty() {
@@ -345,54 +374,24 @@ async fn create_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
         }
 
         let created_at = inserted.rows[0][1].clone().unwrap_or_default();
-        let detail = json!({
-            "tenant_id": tenant,
-            "project_id": project_id,
-            "name": name,
-        });
 
         Ok((
-            (
-                201,
-                json!({
-                    "project_id": project_id,
-                    "tenant_id": tenant,
-                    "name": name,
-                    "services": {
-                        "audit": false,
-                        "ci": false,
-                        "task": false,
-                        "app": false,
-                    },
-                    "created_at": created_at,
-                }),
-            ),
-            audit,
-            "project.create",
-            agent.to_string(),
-            project_id,
-            detail,
+            201,
+            json!({
+                "project_id": project_id,
+                "tenant_id": tenant,
+                "name": name,
+                "services": {
+                    "audit": false,
+                    "ci": false,
+                    "task": false,
+                    "app": false,
+                },
+                "created_at": created_at,
+            }),
         ))
     })
     .await
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: `project.create` commits above, then this audit is written
-    // with its error discarded; write it in the create transaction, or refuse when it cannot be written.
-    .map(|(res, audit, action, agent, project_id, detail)| {
-        if let Some(log) = audit {
-            let entry = AuditEntry {
-                action: action.to_string(),
-                actor_id: format!("agent:{agent}"),
-                actor_kind: ActorKind::Agent,
-                resource_type: "project".to_string(),
-                resource_id: project_id,
-                result: AuditResult::Allowed,
-                justification: None,
-                on_behalf_of: None,
-            };
-            let _ = log.record_with_detail(&entry, Some(&detail));
-        }
-        res
-    })
 }
 
 async fn get_op(pool: &melt_pg::Pool, input: Value) -> Result<Answer, Answer> {
@@ -553,53 +552,35 @@ async fn attach_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
             return Err(dave::not_found());
         }
 
-        c.query(
-            "update repos set project_id = $1::uuid where tenant_id = $2::uuid and name = $3",
-            &[Some(project_id), Some(&tenant), Some(repository)],
-        )
-        .map_err(dave::pg)?;
-
         let detail = json!({
             "tenant_id": tenant,
             "project_id": project_id,
             "repository": repository,
         });
+        let row = audit_row(&audit, "project.attach_repo", agent, project_id, detail);
+        // The attach and its audit row commit together. An audit that cannot be written refuses the attach.
+        c.transaction::<_, PgError>(|tx| {
+            tx.query(
+                "update repos set project_id = $1::uuid where tenant_id = $2::uuid and name = $3",
+                &[Some(project_id), Some(&tenant), Some(repository)],
+            )?;
+            if let Some(row) = &row {
+                row.write(tx)?;
+            }
+            Ok(())
+        })
+        .map_err(dave::pg)?;
 
         Ok((
-            (
-                200,
-                json!({
-                    "project_id": project_id,
-                    "repository": repository,
-                    "attached": true,
-                }),
-            ),
-            audit,
-            "project.attach_repo",
-            agent.to_string(),
-            project_id.to_string(),
-            detail,
+            200,
+            json!({
+                "project_id": project_id,
+                "repository": repository,
+                "attached": true,
+            }),
         ))
     })
     .await
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: `project.attach_repo` audit is best effort; write it in the
-    // attach transaction, or refuse.
-    .map(|(res, audit, action, agent, project_id, detail)| {
-        if let Some(log) = audit {
-            let entry = AuditEntry {
-                action: action.to_string(),
-                actor_id: format!("agent:{agent}"),
-                actor_kind: ActorKind::Agent,
-                resource_type: "project".to_string(),
-                resource_id: project_id,
-                result: AuditResult::Allowed,
-                justification: None,
-                on_behalf_of: None,
-            };
-            let _ = log.record_with_detail(&entry, Some(&detail));
-        }
-        res
-    })
 }
 
 async fn enable_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Result<Answer, Answer> {
@@ -645,44 +626,33 @@ async fn set_service_op(
 
         let norm = normalize_service(service).unwrap_or(service);
         let enabled_str = if enabled { "true" } else { "false" };
-        c.query(
-            "insert into project_services (project_id, service, enabled, updated_at)
-             values ($1::uuid, $2, $3::boolean, now())
-             on conflict (project_id, service) do update set enabled = $3::boolean, updated_at = now()",
-            &[Some(project_id), Some(norm), Some(enabled_str)],
-        )
-        .map_err(dave::pg)?;
-
         let detail = json!({
             "tenant_id": tenant,
             "project_id": project_id,
             "service": norm,
             "enabled": enabled,
         });
+        let row = audit_row(&audit, action_name, agent, project_id, detail);
+        // The service change and its audit row commit together. An audit that cannot be written refuses the change.
+        c.transaction::<_, PgError>(|tx| {
+            tx.query(
+                "insert into project_services (project_id, service, enabled, updated_at)
+                 values ($1::uuid, $2, $3::boolean, now())
+                 on conflict (project_id, service) do update set enabled = $3::boolean, updated_at = now()",
+                &[Some(project_id), Some(norm), Some(enabled_str)],
+            )?;
+            if let Some(row) = &row {
+                row.write(tx)?;
+            }
+            Ok(())
+        })
+        .map_err(dave::pg)?;
 
-        Ok(((200, json!({
+        Ok((200, json!({
             "project_id": project_id,
             "service": norm,
             "enabled": enabled,
-        })), audit, action_name, agent.to_string(), project_id.to_string(), detail))
+        })))
     })
     .await
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: service enable/disable audit is best effort; write it in the
-    // same transaction as the service change, or refuse.
-    .map(|(res, audit, action, agent, project_id, detail)| {
-        if let Some(log) = audit {
-            let entry = AuditEntry {
-                action: action.to_string(),
-                actor_id: format!("agent:{agent}"),
-                actor_kind: ActorKind::Agent,
-                resource_type: "project".to_string(),
-                resource_id: project_id,
-                result: AuditResult::Allowed,
-                justification: None,
-                on_behalf_of: None,
-            };
-            let _ = log.record_with_detail(&entry, Some(&detail));
-        }
-        res
-    })
 }

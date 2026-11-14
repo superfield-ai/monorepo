@@ -437,9 +437,7 @@ fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir, readme: &str) -> (PathBu
     );
     assert_eq!(attach.status, 200, "{}", attach.body);
     let en = call(
-        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-        // `/v1/projects/{pid}/services/ci/enable`.
-        &format!("{}/v1/projects/{pid}/enable", api.origin),
+        &format!("{}/v1/projects/{pid}/services/ci/enable", api.origin),
         "POST",
         &a.token,
         None,

@@ -415,12 +415,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let (b1, b2) = (l.clone(), l.clone());
     let (q1, q2) = (l.clone(), l.clone());
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the alias clones (s13 or s14, pr4 or pr5, pr6/pr7 or
-    // pr8/pr9, eu5) with the aliases they serve.
     let s10 = l.clone();
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop s13 or s14, whichever `/v1/artifacts` digest-download
-    // spelling is deleted as an alias.
-    let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (s11, s12, s13, s15) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (s16, s18, s19) = (l.clone(), l.clone(), l.clone());
     let (s21, s22) = (l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
@@ -428,11 +424,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let (en1, en2) = (l.clone(), l.clone());
     let (or1, or2) = (l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop pr5, pr6 and pr7; only the deleted project aliases
-    // (`/attach`, `/enable`, `/disable`) use them.
-    let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop eu5; only the deleted `GET /v1/eula/status` alias uses it.
-    let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (pr8, pr9) = (l.clone(), l.clone());
+    let (eu1, eu2, eu3, eu4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (ct1, ct2, ct3) = (l.clone(), l.clone(), l.clone());
     let lt = l.clone();
     let (sf1, sf2, sf3, sf4) = (l.clone(), l.clone(), l.clone(), l.clone());
@@ -534,13 +527,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/v1/requests/:id/logs", move |req| {
             crate::requests::get_logs(s12.clone(), req)
         })
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `artifacts/by-digest/:digest` and `artifacts/:digest`
-        // are aliases that both answer 403 in every shipped build (`requests::download_by_digest`); keep at most one.
         .get("/v1/artifacts/by-digest/:digest", move |req| {
             crate::requests::download_by_digest(s13.clone(), req)
-        })
-        .get("/v1/artifacts/:digest", move |req| {
-            crate::requests::download_by_digest(s14.clone(), req)
         })
         .post("/v1/requests/retention/cleanup", move |req| {
             crate::requests::cleanup_retention(s15.clone(), req)
@@ -570,20 +558,6 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/projects/:id/repos", move |req| {
             crate::projects::attach(pr4.clone(), req)
         })
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `projects/:id/repos` and `projects/:id/attach` are
-        // aliases of one handler; keep `/repos`, which `api_catalog.rs` publishes, and delete `/attach` (and `pr5`).
-        .post("/v1/projects/:id/attach", move |req| {
-            crate::projects::attach(pr5.clone(), req)
-        })
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: two spellings each of service enable and disable
-        // (`:id/enable` vs `:id/services/:service/enable`, same for disable); keep the `services/:service` spellings
-        // that `api_catalog.rs` publishes and delete `:id/enable` and `:id/disable`.
-        .post("/v1/projects/:id/enable", move |req| {
-            crate::projects::enable(pr6.clone(), req)
-        })
-        .post("/v1/projects/:id/disable", move |req| {
-            crate::projects::disable(pr7.clone(), req)
-        })
         .post("/v1/projects/:id/services/:service/enable", move |req| {
             crate::projects::enable(pr8.clone(), req)
         })
@@ -601,11 +575,6 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/eula/rights", move |req| {
             crate::eula::edge_get_rights(eu4.clone(), req)
-        })
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `eula/status` is an alias of `eula/rights` (same
-        // handler `edge_get_rights`); keep one.
-        .get("/v1/eula/status", move |req| {
-            crate::eula::edge_get_rights(eu5.clone(), req)
         })
         .post("/v1/datasets/admit", move |req| {
             crate::eula::edge_admit_dataset(eu6.clone(), req)
@@ -1316,9 +1285,6 @@ async fn recovery_key_challenge(api: Arc<Api>, req: Request) -> Response {
     };
     match worker_call(&api, "recovery_key.challenge", &ask, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: dead once the claims.rs `provision` branches are
-        // deleted; nothing else refuses `403 recovery_key_bound_at_claim`.
-        Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
         // An unknown tenant, and a key that is not the tenant's active recovery key, get this one refusal.
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "key_mismatch"),
         Some((400, reply)) => {
@@ -1366,9 +1332,6 @@ async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
         Some((409, reply)) if refusal(&reply).reason == "replay" => {
             error(StatusCode::CONFLICT, "challenge_already_used")
         }
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: dead once the claims.rs `provision` branches are
-        // deleted; nothing else refuses `403 recovery_key_bound_at_claim`.
-        Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
         Some((401, reply)) if refusal(&reply).reason == "key_superseded" => {
             error(StatusCode::UNAUTHORIZED, "recovery_key_superseded")
         }

@@ -31,9 +31,7 @@ The design starts from code that runs, not from a blank page. This baseline was 
 
 ## CCSD
 
-<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: add `KeyDelete` and the per-UID quota to the list below; state whether keys survive a daemon restart sealed at rest, or that they live in memory only. -->
-
-- Implemented protocol and core operations include `Ping`, `KeyCreate`, `KeyInspect`, and `KeySign` (`ccsd/crates/protocol`, `ccsd/crates/core/src/keys.rs`), with local peer identity. Workload leases, execution proxies, activation binding, provider adapters and container-log monitoring are not established by those key operations.
+- Implemented protocol and core operations include `Ping`, `KeyCreate`, `KeyInspect`, `KeySign`, and `KeyDelete` (`ccsd/crates/protocol`, `ccsd/crates/core/src/keys.rs`), with local peer identity. Each UID may hold 64 keys. Keys live in memory only, so a restart destroys them and identity is not CCSD-backed across a restart. Workload leases, execution proxies, activation binding, provider adapters and container-log monitoring are not established by those key operations.
 - P10 rules that an agent sandbox gets only opaque session handles, and that no real key enters agent-visible files or process inputs.
 - The PRD excludes container logs from leak monitoring until a source adapter exists.
 

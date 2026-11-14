@@ -14,8 +14,6 @@
 //! lengths, non-minimal encodings, floats, tags, nesting deeper than
 //! [`MAX_DEPTH`], and strings longer than [`MAX_STRING_LEN`].
 //!
-// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: add a registry row below for the new `KeyDelete`
-// (client → daemon, body `key_id`, 16 bytes; type 21 or the next free number) and its reply.
 //! # Message registry
 //!
 //! | Type | Name    | Direction        | Body                                   |
@@ -27,6 +25,7 @@
 //! | 18   | `KeyInspect`| client → daemon | `key_id`, 16 bytes                 |
 //! | 19   | `KeySign`   | client → daemon | array `[key_id, message]`          |
 //! | 20   | `Signature` | daemon → client | 64-byte ECDSA P-256 `r || s`, low S |
+//! | 21   | `KeyDelete` | client → daemon | `key_id`, 16 bytes; answered by `ControlOk` |
 //! | 127  | `Error` | daemon → client  | unsigned integer [`ErrorCode`]         |
 //!
 //! Control messages, added 27 October 2026 as a prototype wire for the runtime
@@ -203,14 +202,14 @@
 //! nothing is presented. It is a separate type from 72, so the
 //! development-only environment opt-in and the verifier never share a rule.
 //!
-// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: extend this paragraph: `KeyDelete` removes a key its
-// owner UID holds, and `KeyCreate` is refused once the peer's UID holds its per-UID quota of keys.
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
 //! answers `KeyInfo` for a key the peer owns. `KeySign` signs
 //! [`SIGN_DOMAIN`] followed by `message` and answers `Signature`. The
 //! private key never leaves the daemon. A key is usable only by its owner:
-//! any other peer gets [`ErrorCode::Unauthorized`].
+//! any other peer gets [`ErrorCode::Unauthorized`]. `KeyDelete` removes a key
+//! its owner UID holds and answers `ControlOk`. `KeyCreate` is refused with
+//! [`ErrorCode::Unavailable`] once the peer's UID holds its per-UID quota of keys.
 //!
 //! Version 1 first shipped Ed25519 keys. It was amended to ECDSA P-256 on
 //! 8 October 2026, before any client existed, to match the signing profile in
@@ -286,7 +285,7 @@ pub mod message_type {
     pub const KEY_INSPECT: u64 = 18;
     pub const KEY_SIGN: u64 = 19;
     pub const SIGNATURE: u64 = 20;
-    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `pub const KEY_DELETE: u64 = 21;` (next free key type).
+    pub const KEY_DELETE: u64 = 21;
     pub const POLICY_APPLY: u64 = 32;
     pub const POLICY_APPLIED: u64 = 33;
     pub const VAULT_INIT: u64 = 34;
@@ -433,8 +432,8 @@ pub enum Message {
     KeyInspect(KeyId),
     /// Asks the daemon to sign `SIGN_DOMAIN || message` with the named key; answered by `Signature`.
     KeySign { key_id: KeyId, message: Vec<u8> },
-    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `/// Deletes a key the sending peer owns.` `KeyDelete(KeyId),`
-    // answered by an empty success reply (ControlOk) or a new `KeyDeleted(KeyId)`.
+    /// Deletes a key the sending peer owns; answered by `ControlOk`.
+    KeyDelete(KeyId),
     /// A 64-byte ECDSA P-256 `r || s` signature, low S.
     Signature([u8; SIGNATURE_LEN]),
     /// Apply a canonical policy. The daemon authorizes the caller by peer UID, so the wire carries no signature.
@@ -751,7 +750,7 @@ impl Message {
             Self::KeyInfo { .. } => message_type::KEY_INFO,
             Self::KeyInspect(_) => message_type::KEY_INSPECT,
             Self::KeySign { .. } => message_type::KEY_SIGN,
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Self::KeyDelete(_) => message_type::KEY_DELETE,`
+            Self::KeyDelete(_) => message_type::KEY_DELETE,
             Self::Signature(_) => message_type::SIGNATURE,
             Self::PolicyApply { .. } => message_type::POLICY_APPLY,
             Self::PolicyApplied { .. } => message_type::POLICY_APPLIED,
@@ -993,7 +992,7 @@ impl Frame {
                 Value::Bytes(key_id.to_vec()),
                 Value::Bytes(message.clone()),
             ]),
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Message::KeyDelete(key_id) => Value::Bytes(key_id.to_vec()),`
+            Message::KeyDelete(key_id) => Value::Bytes(key_id.to_vec()),
             Message::Signature(sig) => Value::Bytes(sig.to_vec()),
             Message::PolicyApply { policy } => Value::Bytes(policy.clone()),
             Message::PolicyApplied { policy_epoch } => Value::Integer((*policy_epoch).into()),
@@ -1526,7 +1525,7 @@ impl Frame {
                 }
             }
             message_type::KEY_INSPECT => Message::KeyInspect(fixed(body)?),
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `message_type::KEY_DELETE => Message::KeyDelete(fixed(body)?),`
+            message_type::KEY_DELETE => Message::KeyDelete(fixed(body)?),
             message_type::KEY_SIGN => {
                 let [key_id, message] = pair(body)?;
                 let Value::Bytes(message) = message else {
@@ -2262,7 +2261,7 @@ mod tests {
                 message: b"challenge".to_vec(),
             },
             Message::Signature([5; SIGNATURE_LEN]),
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `Message::KeyDelete([6; KEY_ID_LEN]),` to this round trip.
+            Message::KeyDelete([6; KEY_ID_LEN]),
             Message::Error(ErrorCode::UnknownKey),
         ];
         for message in messages {

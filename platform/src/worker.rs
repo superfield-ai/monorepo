@@ -24,8 +24,9 @@ use crate::git_audit::Audit;
 use crate::pairing::{self, State};
 use crate::registry::{uuid_shape, Protect, Registry};
 use crate::wire::{
-    self, clean_line, read_head, valid_component, GitHeaders, GitRequest, PairingAddress,
-    PairingKey, PairingState, RefsAnswer, RefsRequest, RepoCreate, RepoCreated, MAX_HEAD,
+    self, clean_line, read_head, valid_component, valid_repo_name, GitHeaders, GitRequest,
+    PairingAddress, PairingKey, PairingState, RefsAnswer, RefsRequest, RepoCreate, RepoCreated,
+    MAX_HEAD,
 };
 
 pub struct Config {
@@ -102,13 +103,8 @@ async fn handle(config: Arc<Config>, call: Call) {
         "refs.list" | "refs.protect" => refs_op(&config, call).await,
         "pairing.register" => pairing_op(&config, call, true).await,
         "pairing.lookup" => pairing_op(&config, call, false).await,
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `usage.enqueue` and `ledger.totals` (this arm and
-        // `billing_op`) have no edge caller; delete them. `billing.admit` is handled in the marker on the next arm.
-        "usage.enqueue" | "ledger.totals" => billing_op(&config, call).await,
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: drop only the `"billing.admit"` name from this arm; it has
-        // no edge caller. The other names are live operations and stay.
-        "billing.admit" | "billing.page" | "billing.checkout" | "payments.settle"
-        | "mockpay.show" | "mockpay.confirm" => payments_op(&config, call).await,
+        "billing.page" | "billing.checkout" | "payments.settle" | "mockpay.show"
+        | "mockpay.confirm" => payments_op(&config, call).await,
         "credit.device_challenge" | "credit.decide" | "credit.accept" | "credit.ledger" => {
             credit_op(&config, call).await
         }
@@ -248,21 +244,6 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
     let _ = call
         .respond(status, wire::to_body(&answer).as_bytes())
         .await;
-}
-
-// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: serves only the dead `usage.enqueue` and `ledger.totals`.
-async fn billing_op(config: &Config, mut call: Call) {
-    let Ok(body) = call.read_body(4096).await else {
-        return;
-    };
-    let op = call.head.op.clone();
-    let body = String::from_utf8_lossy(&body).into_owned();
-    let ledger = config.billing.clone();
-    let (status, reply) =
-        tokio::task::spawn_blocking(move || crate::billing::handle(&op, &body, ledger.as_deref()))
-            .await
-            .unwrap_or((500, String::new()));
-    let _ = call.respond(status, reply.as_bytes()).await;
 }
 
 async fn payments_op(config: &Config, mut call: Call) {
@@ -499,9 +480,8 @@ pub(crate) async fn create_as(
     owner: &str,
     name: &str,
 ) -> (u16, String) {
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: refuse a repository name ending in ".git" at creation
-    // (PLAT-N-8: `x.git` is checked as `x` by the path check and the Git handler).
-    if !valid_component(name) || !(owner.is_empty() || valid_component(owner)) {
+    // A name ending in ".git" is refused: it would be read as the repository without the suffix.
+    if !valid_repo_name(name) || !(owner.is_empty() || valid_component(owner)) {
         return (400, String::new());
     }
     let space = match space_of(config, principal).await {
@@ -636,12 +616,11 @@ async fn git_backend(config: &Config, call: Call) {
     }
     let mut parts = path.trim_start_matches('/').splitn(3, '/');
     let owner = parts.next().unwrap_or("").to_string();
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: `trim_end_matches` strips every ".git"; use
-    // `strip_suffix(".git")` (one suffix), matching `valid_repo_path`, so `x.git.git` is never checked as `x`.
     let repo = parts
         .next()
         .unwrap_or("")
-        .trim_end_matches(".git")
+        .strip_suffix(".git")
+        .unwrap_or("")
         .to_string();
     // The tenant comes from the principal, never from the path. A repository outside the principal's space
     // answers exactly as one that does not exist.
@@ -1036,12 +1015,11 @@ async fn size_gate(
     }
     let mut parts = path.trim_start_matches('/').splitn(3, '/');
     let owner = parts.next().unwrap_or("").to_string();
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: same here: `strip_suffix(".git")`, so the size lock and the
-    // per-repository size room are taken for the repository Git actually serves.
     let name = parts
         .next()
         .unwrap_or("")
-        .trim_end_matches(".git")
+        .strip_suffix(".git")
+        .unwrap_or("")
         .to_string();
     let guard = if push {
         Some(config.sizes.lock(&owner).await)

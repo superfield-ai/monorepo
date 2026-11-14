@@ -10,11 +10,10 @@
 //! to the UID of the peer that created it, and only that UID may use it. The
 //! private key stays inside this module: no method returns it, and it is
 //! zeroized when dropped. Keys live in memory only. The sealed store does not
-//! exist yet, so a restart loses every key.
+//! exist yet, so a restart loses every key, and identity is not CCSD-backed
+//! across a restart. Each UID may hold [`MAX_KEYS_PER_UID`] keys, so one UID
+//! cannot exhaust the store. The owner may delete a key.
 
-// SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: rewrite the module doc above once keys are sealed at rest
-// (they survive a restart) or, if the store stays in memory, keep the sentence and mirror it in ccsd/docs/plan.md.
-// Also document the per-UID quota and owner-only delete.
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -23,10 +22,12 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use zeroize::Zeroizing;
 
-// SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `pub const MAX_KEYS_PER_UID: usize = <n>;` (n well below
-// MAX_KEYS / expected UIDs), so one UID filling its quota leaves room for every other UID.
 /// Most keys one daemon holds. Creation fails beyond it.
 pub const MAX_KEYS: usize = 4096;
+
+/// Most keys one UID holds. It is far below [`MAX_KEYS`], so one UID that
+/// fills its quota leaves room for every other UID.
+pub const MAX_KEYS_PER_UID: usize = 64;
 
 /// Why a key operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +38,8 @@ pub enum KeyError {
     NotOwner,
     /// The system could not supply randomness, or the store is full.
     Unavailable,
-    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `QuotaExceeded` variant (this UID holds MAX_KEYS_PER_UID
-    // keys), mapped to an ErrorCode in daemon.rs's DaemonOutcomeError::Key match; or reuse Unavailable and say so here.
+    /// This UID already holds [`MAX_KEYS_PER_UID`] keys. Delete one first.
+    QuotaExceeded,
 }
 
 struct Entry {
@@ -46,9 +47,6 @@ struct Entry {
     key: SigningKey,
 }
 
-// SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: either add a sealed backing file (e.g. `path: Option<PathBuf>`
-// plus a seal key from crate::seal, written on create/delete, loaded by `KeyStore::open(dir) -> Result<Self, KeyError>`)
-// so keys survive a restart, or keep it in memory and state in ccsd/docs/plan.md that identity is not CCSD-backed across a restart.
 /// In-memory key store.
 #[derive(Default)]
 pub struct KeyStore {
@@ -63,9 +61,9 @@ impl KeyStore {
         getrandom::fill(&mut id).map_err(|_| KeyError::Unavailable)?;
         let public = public_key(&key);
         let mut keys = self.keys.lock().unwrap();
-        // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: also refuse when
-        // `keys.values().filter(|e| e.owner_uid == owner_uid).count() >= MAX_KEYS_PER_UID` (or a per-UID count map),
-        // and persist the new entry to the sealed store before returning Ok if keys become durable.
+        if keys.values().filter(|e| e.owner_uid == owner_uid).count() >= MAX_KEYS_PER_UID {
+            return Err(KeyError::QuotaExceeded);
+        }
         if keys.len() >= MAX_KEYS || keys.contains_key(&id) {
             return Err(KeyError::Unavailable);
         }
@@ -98,8 +96,13 @@ impl KeyStore {
         Ok(out)
     }
 
-    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `pub fn delete(&self, uid: u32, id: &KeyId) -> Result<(), KeyError>`:
-    // check ownership with `owned`, remove the entry (SigningKey zeroizes on drop), and remove it from the sealed store if any.
+    /// Deletes a key owned by `uid`. The private key is zeroized on drop.
+    pub fn delete(&self, uid: u32, id: &KeyId) -> Result<(), KeyError> {
+        let mut keys = self.keys.lock().unwrap();
+        owned(&keys, uid, id)?;
+        keys.remove(id);
+        Ok(())
+    }
 }
 
 /// A random private key from the OS. A random 32-byte string is a valid P-256

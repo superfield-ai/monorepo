@@ -704,9 +704,6 @@ fn refusal(step: &str, r: &Reply) -> Fail {
         (403, "agent_has_no_tenant") => "this agent has no tenant, and Platform never makes a tenant without a recovery key. Do a fresh first claim: ask the person for a new pairing URL and run sf pair <pairing-url> --recovery-key <PATH> with a new --state file (agent_has_no_tenant).".into(),
         (401, "key_mismatch") => "the recovery key is not the active recovery key of this tenant, or no such tenant exists. Check --tenant and the key path (key_mismatch).".into(),
         (401, "key_superseded") => "this recovery key has been superseded by a newer key (key_superseded).".into(),
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: Platform no longer sends this code once the claims.rs
-        // `provision` branches are deleted.
-        (403, "recovery_key_bound_at_claim") => "a recovery key is bound only at the first claim, never later; use rotate to replace an active one (recovery_key_bound_at_claim).".into(),
         // From the claim challenge (the agent key itself) or, after both proofs, the claim (another agent's key).
         (400, "invalid_recovery_public_key") => "the recovery key is refused: it must be its own P-256 key, never an agent key. Pass another --recovery-key path (invalid_recovery_public_key).".into(),
         (401, "recovery_proof_mismatch") => "Platform refused the recovery key's proof for this claim. Run sf pair again for a fresh challenge (recovery_proof_mismatch).".into(),

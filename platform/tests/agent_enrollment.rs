@@ -749,10 +749,9 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
             "public_key": public_of(&x),
         })),
     );
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the dead `provision` branch is deleted; update this
-    // `403 recovery_key_bound_at_claim` expectation to the generic unknown-action refusal.
-    assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(r.error(), "recovery_key_bound_at_claim");
+    // `provision` is no action: it is an unknown action like any other.
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.error(), "unknown_action");
     let b_own = home.0.join("b-own.key");
     generate_recovery_key(&b_own, &ccsd_b.socket, &state_b);
     let err = sf_err(
@@ -1039,9 +1038,7 @@ fn enrolled_agents_share_one_tenant_bill_and_quotas() {
         let r = call(
             &api,
             "POST",
-            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-            // `/v1/projects/{pid}/services/{s}/enable`.
-            &format!("/v1/projects/{pid}/enable"),
+            &format!("/v1/projects/{pid}/services/{s}/enable"),
             Some(&first),
             Some(&json!({ "service": s })),
         );
