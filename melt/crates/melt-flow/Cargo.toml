@@ -13,8 +13,8 @@ repository.workspace = true
 # crates. tests/boundary.rs holds that line. The API-server half (`log_ops`) is behind `api-server`.
 [dependencies]
 # The shared flow engine (owner decision 1 of ctl/docs/technical/control-flow-design.md, melt/docs/decisions.md).
-forge-flow = { version = "0.20.0", path = "../../../crates/flow" }
-forge-flow-model = { version = "0.20.0", path = "../../../crates/flow-model" }
+forge-flow = { version = "0.21.0", path = "../../../crates/flow" }
+forge-flow-model = { version = "0.21.0", path = "../../../crates/flow-model" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker or melt-inference delete forces
 # these two dependency lines to change (melt-flow is melt-inference's only dependent).
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
@@ -41,7 +41,7 @@ api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred"]
 # melt/docs/decisions.md; feature contextctl-library-for-products).
 # `store-contract`: `tests/contextctl_store_contract.rs` runs contextctl's exported `ContextStore` contract against
 # a product-side store (feature contextctl-store-contract-export). It adds no dependency.
-contextctl = { version = "0.20.0", path = "../../../crates/contextctl", default-features = false, features = ["store-contract"] }
+contextctl = { version = "0.21.0", path = "../../../crates/contextctl", default-features = false, features = ["store-contract"] }
 melt-core = { version = "0.1.0", path = "../melt-core" }
 # `tests/reply_protection.rs` seals replies with the real key service in the plain build CI runs.
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
