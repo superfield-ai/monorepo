@@ -628,9 +628,6 @@ fn tenants_without_exactly_one_active_key(conn: &mut Connection) -> Vec<Vec<Opti
     .rows
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this test asserts `403 recovery_key_bound_at_claim` for
-// `action=provision`; once the dead `provision` branch is deleted the answer is the generic unknown-action refusal,
-// so update the expected code (the "nothing is provisioned" row checks stay).
 #[test]
 fn an_outsider_never_provisions_a_recovery_key_for_any_tenant() {
     let pg = melt_runtime::testpg::start();
@@ -666,10 +663,9 @@ fn an_outsider_never_provisions_a_recovery_key_for_any_tenant() {
         for bearer in [None, Some(token_of(&state))] {
             let (status, body) =
                 rk_challenge(port, bearer.as_deref(), t, "provision", &outsider.public());
-            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: update this `403 recovery_key_bound_at_claim`
-            // expectation to the generic unknown-action refusal once the dead `provision` branch is deleted.
-            assert_eq!(status, 403, "{t}: {body}");
-            assert_eq!(body["error"], "recovery_key_bound_at_claim");
+            // `provision` is no action: it is an unknown action like any other.
+            assert_eq!(status, 400, "{t}: {body}");
+            assert_eq!(body["error"], "unknown_action");
         }
     }
     // Nothing changed: no tenant, key, or agent, and every key keeps its status.
@@ -1022,6 +1018,51 @@ fn a_fault_after_any_rotation_statement_leaves_one_active_key() {
     assert!(tenants_without_exactly_one_active_key(&mut conn).is_empty());
 }
 
+/// A rotation's audit row is written in the rotation transaction. With the audit store down the rotation is
+/// refused and the old key stays the only active key. Defeat run: writing the audit after the commit (the old
+/// `let _ = log.record_with_detail`) answers 200 and leaves the new key active, so this test failed.
+#[test]
+fn an_audit_write_failure_refuses_the_rotation() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_rotation_audit_down";
+    let api = start_api(&pg, db_name);
+    let port = api.port;
+    let mut conn = db(&pg, db_name);
+    let (address, _) = browser_pairing(port);
+    let claimed = common::recovery::claim(&format!("http://127.0.0.1:{port}"), &address);
+    let tenant = tenant_of(&mut conn, &claimed.agent_id);
+    let owner = claimed.recovery;
+    let next = RecoveryKey::new();
+    let (status, doc) = rk_target_challenge(port, &tenant, "rotate", &owner, &next.public());
+    assert_eq!(status, 201, "{doc}");
+    conn.batch_execute(
+        "create function refuse_audit() returns trigger language plpgsql as $$
+         begin raise exception 'audit store down'; end $$;
+         create trigger refuse_audit before insert on audit_log
+         for each row execute function refuse_audit()",
+    )
+    .unwrap();
+    let (status, body) = rk_submit(port, &owner, &doc);
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(active_keys(&mut conn, &tenant), vec![owner.public()]);
+    assert!(tenants_without_exactly_one_active_key(&mut conn).is_empty());
+    // With the audit store back, the same rotation lands and its row is there.
+    conn.batch_execute("drop trigger refuse_audit on audit_log")
+        .unwrap();
+    let (status, doc) = rk_target_challenge(port, &tenant, "rotate", &owner, &next.public());
+    assert_eq!(status, 201, "{doc}");
+    let (status, body) = rk_submit(port, &owner, &doc);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(active_keys(&mut conn, &tenant), vec![next.public()]);
+    assert_eq!(
+        count(
+            &mut conn,
+            "select count(*)::text from audit_log where action = 'recovery_key.rotate' and result = 'allowed'"
+        ),
+        1
+    );
+}
+
 /// PLAT-N-9: a rotation target that is an agent's key is refused inside the rotation transaction, after the owner's
 /// proof, whether it was an agent's key at the challenge or became one after it. The open challenge route answers an
 /// agent's key as it answers any other (`platform-onboarding-rate-limit-and-purge`). The old key stays active.
@@ -1306,9 +1347,7 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
     );
     let (status, doc) = rk_challenge(api.port, None, &tenant_id, "prove", &owner2.public());
     assert_eq!(status, 201, "{doc}");
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this hand-written 'revoke' row and the stale-challenge
-    // `assert_eq!(status, 400, ..)` below go with the deleted claims.rs `revoke` branch. If the seed.rs action check
-    // is narrowed, this update fails the check constraint. Keep this test's "exactly one active key" check.
+    // A challenge row left with an action the code no longer knows is never honoured.
     let mut conn = db(&pg, db_name);
     conn.batch_execute(&format!(
         "update recovery_key_challenges set action = 'revoke' where challenge_id = '{}'",
@@ -1336,9 +1375,7 @@ fn owner_recovery_key_rotation_refused_revocation_and_records() {
         "provision",
         &RecoveryKey::new().public(),
     );
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: update this 403 to the generic unknown-action refusal once
-    // the dead `provision` branch is deleted.
-    assert_eq!(status, 403);
+    assert_eq!(status, 400);
 
     // The emitted records hold no plaintext secret.
     let audit_rows = conn
@@ -1444,8 +1481,6 @@ fn wrong_tenant_and_replayed_recovery_challenges() {
     // is made by rewriting a fresh challenge's recorded action, as an old deployment would have left it.
     let (status, doc) = rk_challenge(api.port, None, &tenant2, "prove", &owner2.public());
     assert_eq!(status, 201, "{doc}");
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: this hand-written 'provision' row goes with the deleted
-    // claims.rs `provision` branch. If the seed.rs action check is narrowed, this update fails the check constraint.
     let mut conn = db(&pg, db_name);
     conn.batch_execute(&format!(
         "update recovery_key_challenges set action = 'provision' where challenge_id = '{}'",
@@ -1460,9 +1495,7 @@ fn wrong_tenant_and_replayed_recovery_challenges() {
     })
     .to_string();
     let (status, body) = http(api.port, "POST", "/v1/recovery-keys", None, &stale);
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the submission-side `provision` branch is deleted; update
-    // this stale-challenge expectation to the code's real refusal (identity rows still unchanged).
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(json_of(&body)["error"], "recovery_key_bound_at_claim");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_of(&body)["error"], "invalid_proof");
     assert_eq!(identity_rows(&mut conn), before);
 }

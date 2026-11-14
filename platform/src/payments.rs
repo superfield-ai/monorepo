@@ -41,7 +41,7 @@ use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde_json::Value;
 
 use crate::billing::{self, BillingError, Recorded, UsageEvent};
-use crate::wire::{self, Admit, BillingPage, MockSession, Settle};
+use crate::wire::{self, BillingPage, MockSession, Settle};
 
 /// Payments, credits, and the billing page links, part of Platform's master seed (`seed.rs`).
 pub const PAYMENTS_DDL: &[&str] = &[
@@ -367,6 +367,7 @@ impl PaymentRequired {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
+    #[cfg_attr(not(test), allow(dead_code))]
     Admitted,
     PaymentRequired(PaymentRequired),
 }
@@ -410,6 +411,8 @@ pub fn billing_link(c: &mut Connection, tenant_id: &str) -> Result<String> {
 
 /// Decide whether a billable request may run, without holding anything: the balance plus the advance headroom,
 /// less what admitted work still holds, must be above zero. Work that will run calls [`reserve`] instead.
+// No edge caller is left: only the tests call this.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn admit(
     c: &mut Connection,
     origin: &str,
@@ -935,8 +938,6 @@ fn applied_body(a: &Applied, notice: Option<&str>) -> Value {
 }
 
 /// The worker's payment operations, for the API to call. Each body is a JSON record from `wire.rs`:
-/// - `billing.admit`: [`Admit`] -> 200 `{"admitted": true}`, or 402 with the JSON body. The agent's tenant
-///   is looked up; an agent with no tenant yet is refused with 400.
 /// - `billing.page`: [`BillingPage`] -> 200 JSON `{owed_minor, balance_minor, currency}`; 403 when the
 ///   browser at `address` holds no billing role for the page's principal; 404.
 /// - `billing.checkout`: [`wire::Checkout`], whose `request` is `{"prepaid_minor": n}` -> 201 JSON checkout; 403;
@@ -967,20 +968,6 @@ pub fn handle(
     };
     let provider = payments.provider.as_ref();
     let result: Result<(u16, String)> = match op {
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `billing.admit` has no edge caller; delete this arm,
-        // its doc bullet above, `wire::Admit`, and its name in `worker.rs` handle.
-        "billing.admit" => request::<Admit>(body).and_then(|r| {
-            billing::tenant_of_agent(&mut c, &r.agent)
-                .map_err(PaymentError::from)
-                .and_then(|t| {
-                    t.ok_or_else(|| PaymentError::Invalid("the agent has no tenant yet".into()))
-                })
-                .and_then(|tenant| admit(&mut c, &r.origin, &tenant, &r.service, &r.unit))
-                .map(|a| match a {
-                    Admission::Admitted => (200, serde_json::json!({ "admitted": true }).to_string()),
-                    Admission::PaymentRequired(p) => (402, p.body().to_string()),
-                })
-        }),
         "billing.page" => request::<BillingPage>(body).and_then(|r| {
             let list: Vec<&str> = r.scopes.iter().map(String::as_str).collect();
             authorize(&mut c, &r.billing_id, &r.address, &list)

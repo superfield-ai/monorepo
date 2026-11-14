@@ -77,8 +77,8 @@ use serde::Serialize;
 
 use crate::pairing;
 use crate::registry::{
-    uuid_shape, ClaimOutcome, ClaimTarget, Claimable, RecoveryOutcome, Registry, RestoreOutcome,
-    RotateOutcome,
+    uuid_shape, AuditRow, ClaimOutcome, ClaimTarget, Claimable, RecoveryOutcome, Registry,
+    RestoreOutcome, RotateOutcome,
 };
 use crate::wire::{
     self, AddressChallenge, Agent, AgentRef, BrowserRole, Challenge, KeyChallenge, Proof,
@@ -236,10 +236,13 @@ pub fn claim_recovery_context(
     )
 }
 
+/// The start of every session challenge's context. `session.submit` accepts no other challenge.
+const SESSION_CONTEXT_PREFIX: &str = "superfield-session\norigin=";
+
 /// The context a session challenge binds: the origin and the protocol. It names no agent, so a challenge for an
 /// enrolled key and one for an unknown key look alike. The challenge store binds the key itself.
 pub fn session_context(origin: &str) -> String {
-    format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}")
+    format!("{SESSION_CONTEXT_PREFIX}{origin}\nprotocol={PROTOCOL_VERSION}")
 }
 
 /// The context a browser-recovery challenge binds: the origin, the protocol, and the new pairing address. It names
@@ -387,6 +390,21 @@ fn claim_submit(
     }
     let agent_id = uuid::Uuid::new_v4().to_string();
     let tenant_id = uuid::Uuid::new_v4().to_string();
+    // The claim's audit row is written in the claim's own transaction: no row without the claim, no claim without it.
+    let claimed = AuditRow {
+        action: "recovery_key.claim".into(),
+        actor_id: fingerprint.clone(),
+        actor_kind: ActorKind::User,
+        resource_type: "tenant".into(),
+        resource_id: tenant_id.clone(),
+        detail: Some(serde_json::json!({
+            "action": "claim",
+            "tenant_id": tenant_id,
+            "agent_id": agent_id,
+            "agent_fingerprint": pairing::address_of(&raw),
+            "key_fingerprint": fingerprint,
+        })),
+    };
     Ok(
         match reg.complete_claim(
             &agent_id,
@@ -395,24 +413,9 @@ fn claim_submit(
             key,
             recovery_key,
             pairing::now(),
+            audit.map(|_| &claimed),
         )? {
-            ClaimOutcome::Claimed(agent_id) => {
-                let detail = serde_json::json!({
-                    "action": "claim",
-                    "tenant_id": tenant_id,
-                    "agent_id": agent_id,
-                    "agent_fingerprint": pairing::address_of(&raw),
-                    "key_fingerprint": fingerprint,
-                });
-                claim_audit(
-                    audit,
-                    &fingerprint,
-                    ("tenant", &tenant_id),
-                    AuditResult::Allowed,
-                    Some(&detail),
-                );
-                answer(201, &AgentRef { agent_id })
-            }
+            ClaimOutcome::Claimed(agent_id) => answer(201, &AgentRef { agent_id }),
             ClaimOutcome::AlreadyYours(id) => replay(Some(id), None),
             ClaimOutcome::Conflict => refuse(409, "conflict"),
             ClaimOutcome::Expired => refuse(410, "expired"),
@@ -420,9 +423,8 @@ fn claim_submit(
     )
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the claim audit is written after the claim commits with its error
-// discarded (`let _ = log.record_with_detail` below); write it in the claim's transaction or refuse the change.
-/// The audit record of a recovery key bound at a first claim: `recovery_key.claim`, with the key's fingerprint.
+/// The audit record of a refused first claim: `recovery_key.claim`, denied, with the key's fingerprint. An allowed
+/// claim writes its row in the claim's own transaction (`Registry::complete_claim`).
 fn claim_audit(
     audit: Option<&AuditLog>,
     fingerprint: &str,
@@ -552,12 +554,12 @@ fn session_submit(
     let Some((raw, signature)) = decode_parts(key, sig) else {
         return Ok(refuse(400, ""));
     };
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: this refuses only a claim challenge, so any other challenge
-    // issued to the key (e.g. a recovery challenge) yields a session; accept only `superfield-session` challenges, by a
-    // session-challenge record table or a context-prefix check, as the other sinks do.
-    // A claim challenge is not a session challenge, even for the same key.
-    if reg.claim_target(id)?.is_some() {
-        return Ok(refuse(401, ""));
+    // Only a session challenge yields a session. A claim, a recovery or any other challenge issued to the same key
+    // is refused, whatever it was issued for. An unknown challenge falls through to the proof, which refuses it.
+    if let Some(context) = reg.challenge_context(id)? {
+        if !context.starts_with(SESSION_CONTEXT_PREFIX.as_bytes()) {
+            return Ok(refuse(401, ""));
+        }
     }
     if let Err(e) = challenges.verify(id, &raw, SIGN_DOMAIN, &signature) {
         return Ok(match e {
@@ -694,13 +696,8 @@ fn recovery_key_challenge(
     let Some(raw) = pairing::parse_public_key(&req.public_key) else {
         return Ok(refuse(400, "invalid_public_key"));
     };
-    // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: the dead `provision` branch (and its parse); an unknown
-    // action already falls to the `_` refusal. Update onboarding.md section 2 item 3 to match.
     // The recovery key is bound at the first claim, in the statement that creates the tenant. No route provisions
-    // one afterwards, for any caller and any tenant: this is refused before the tenant is even looked up.
-    if req.action == "provision" {
-        return Ok(refuse(403, "recovery_key_bound_at_claim"));
-    }
+    // one afterwards: any action but `prove`, `rotate`, `enroll` and `restore` is an unknown action.
     // An unknown tenant and a key that is not the tenant's active recovery key get the one refusal, `401
     // key_mismatch`, so this open route tells nobody whether a tenant exists or which key is active.
     let active = reg.active_recovery_key(&req.tenant_id)?;
@@ -793,16 +790,6 @@ fn recovery_key_submit(
     if target.action == "enroll" || target.action == "restore" {
         return Ok(refuse(400, &format!("{}_needs_agent_proof", target.action)));
     }
-    // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: the `provision` and `revoke` branches below; a challenge
-    // lives 120 seconds and the owner said there is no legacy, so no such challenge can exist (also `seed.rs` action check).
-    // A provision or revoke challenge issued before those actions were removed is never honoured. A tenant always
-    // has exactly one active recovery key: it is bound at the claim and replaced only by rotation.
-    if target.action == "provision" {
-        return Ok(refuse(403, "recovery_key_bound_at_claim"));
-    }
-    if target.action == "revoke" {
-        return Ok(refuse(400, "unknown_action"));
-    }
     let fingerprint = pairing::address_of(&raw);
 
     if let Err(e) = challenges.verify(&req.challenge_id, &raw, SIGN_DOMAIN, &signature) {
@@ -868,37 +855,31 @@ fn recovery_key_submit(
                 return Ok(refuse(400, ""));
             };
             let new_fingerprint = pairing::address_of(&new_raw);
-            // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the rotation audit below is written after the commit with
-            // its error discarded; write it inside the rotation transaction or refuse the rotation.
+            // The rotation's audit row is written in the rotation transaction.
+            let rotated = AuditRow {
+                action: "recovery_key.rotate".into(),
+                actor_id: fingerprint.clone(),
+                actor_kind: ActorKind::User,
+                resource_type: "tenant".into(),
+                resource_id: target.tenant_id.clone(),
+                detail: Some(serde_json::json!({
+                    "action": "rotate",
+                    "tenant_id": target.tenant_id,
+                    "previous_fingerprint": fingerprint,
+                    "new_fingerprint": new_fingerprint,
+                })),
+            };
             match reg.complete_recovery_key_rotate(
                 &target.tenant_id,
                 &target.public_key,
                 new_key,
+                audit.map(|_| &rotated),
             )? {
                 RotateOutcome::Rotated => {}
                 RotateOutcome::KeySuperseded => return Ok(refuse(401, "key_superseded")),
                 RotateOutcome::TargetIsAgentKey => {
                     return Ok(refuse(400, "invalid_target_public_key"))
                 }
-            }
-            if let Some(log) = audit {
-                let entry = AuditEntry {
-                    action: "recovery_key.rotate".into(),
-                    actor_id: fingerprint.clone(),
-                    actor_kind: ActorKind::User,
-                    resource_type: "tenant".into(),
-                    resource_id: target.tenant_id.clone(),
-                    result: AuditResult::Allowed,
-                    justification: None,
-                    on_behalf_of: None,
-                };
-                let detail = serde_json::json!({
-                    "action": "rotate",
-                    "tenant_id": target.tenant_id,
-                    "previous_fingerprint": fingerprint,
-                    "new_fingerprint": new_fingerprint,
-                });
-                let _ = log.record_with_detail(&entry, Some(&detail));
             }
             Ok(answer(
                 200,
@@ -991,8 +972,8 @@ fn agent_enrollment_challenge(
     Ok(challenge(&issued))
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the enrollment and restore audit is written after the change
-// with its error discarded (`let _ = log.record_with_detail` below); write it in the same transaction or refuse.
+/// The audit record of a refused enrollment or restoration. An allowed one writes its row in the change's own
+/// transaction (`Registry::complete_enrollment`, `Registry::complete_restore`).
 fn enrollment_audit(
     audit: Option<&AuditLog>,
     purpose: Purpose,
@@ -1130,6 +1111,22 @@ fn agent_enrollment_submit(
     }
     // The active-owner-key check above runs before both signature checks. `complete_enrollment` checks it again under
     // the tenant lock, in the transaction that inserts the agent, so a rotation in between wins.
+    let enrolled = AuditRow {
+        action: "agent.enroll".into(),
+        actor_id: owner_fingerprint.clone(),
+        actor_kind: ActorKind::User,
+        resource_type: "tenant".into(),
+        resource_id: req.tenant_id.clone(),
+        detail: Some(serde_json::json!({
+            "action": "enroll",
+            "tenant_id": req.tenant_id,
+            "agent_id": agent_id,
+            "agent_fingerprint": pairing::address_of(&agent_raw),
+            "owner_fingerprint": owner_fingerprint,
+            "role": wire::MEMBER_ROLE,
+            "grants": wire::MEMBER_GRANTS,
+        })),
+    };
     let Some(outcome) = reg.complete_enrollment(
         &agent_id,
         &req.tenant_id,
@@ -1137,31 +1134,13 @@ fn agent_enrollment_submit(
         &agent.public_key,
         &owner.public_key,
         pairing::now(),
+        audit.map(|_| &enrolled),
     )?
     else {
         return Ok(refuse(401, "key_superseded"));
     };
     match outcome {
-        ClaimOutcome::Claimed(agent_id) => {
-            let detail = serde_json::json!({
-                "action": "enroll",
-                "tenant_id": req.tenant_id,
-                "agent_id": agent_id,
-                "agent_fingerprint": pairing::address_of(&agent_raw),
-                "owner_fingerprint": owner_fingerprint,
-                "role": wire::MEMBER_ROLE,
-                "grants": wire::MEMBER_GRANTS,
-            });
-            enrollment_audit(
-                audit,
-                purpose,
-                &owner_fingerprint,
-                &req.tenant_id,
-                AuditResult::Allowed,
-                Some(&detail),
-            );
-            Ok(answer(201, &AgentRef { agent_id }))
-        }
+        ClaimOutcome::Claimed(agent_id) => Ok(answer(201, &AgentRef { agent_id })),
         ClaimOutcome::AlreadyYours(_) => Ok(refuse(409, "already_enrolled")),
         ClaimOutcome::Conflict => Ok(refuse(409, "conflict")),
         ClaimOutcome::Expired => Ok(refuse(410, "expired")),
@@ -1180,6 +1159,25 @@ fn restore(
     owner_fingerprint: &str,
     agent_fingerprint: &str,
 ) -> Result<Answer> {
+    // The restoration's audit row is written in the restoration transaction, once it knows what it retired.
+    let restored = |done: &crate::registry::Restored| AuditRow {
+        action: "organization.restore".into(),
+        actor_id: owner_fingerprint.into(),
+        actor_kind: ActorKind::User,
+        resource_type: "tenant".into(),
+        resource_id: req.tenant_id.clone(),
+        detail: Some(serde_json::json!({
+            "action": "restore",
+            "tenant_id": req.tenant_id,
+            "agent_id": done.agent_id,
+            "agent_fingerprint": agent_fingerprint,
+            "owner_fingerprint": owner_fingerprint,
+            "role": wire::MEMBER_ROLE,
+            "grants": wire::MEMBER_GRANTS,
+            "retired_agents": done.retired_agents,
+            "revoked_addresses": done.revoked_addresses,
+        })),
+    };
     Ok(
         match reg.complete_restore(
             &req.owner_proof.challenge_id,
@@ -1190,37 +1188,17 @@ fn restore(
             &req.owner_proof.public_key,
             owner_fingerprint,
             pairing::now(),
+            audit.map(|_| &restored as &dyn Fn(&crate::registry::Restored) -> AuditRow),
         )? {
-            RestoreOutcome::Restored(done) => {
-                let detail = serde_json::json!({
-                    "action": "restore",
-                    "tenant_id": req.tenant_id,
-                    "agent_id": done.agent_id,
-                    "agent_fingerprint": agent_fingerprint,
-                    "owner_fingerprint": owner_fingerprint,
-                    "role": wire::MEMBER_ROLE,
-                    "grants": wire::MEMBER_GRANTS,
-                    "retired_agents": done.retired_agents,
-                    "revoked_addresses": done.revoked_addresses,
-                });
-                enrollment_audit(
-                    audit,
-                    Purpose::Restore,
-                    owner_fingerprint,
-                    &req.tenant_id,
-                    AuditResult::Allowed,
-                    Some(&detail),
-                );
-                answer(
-                    201,
-                    &wire::Restored {
-                        agent_id: done.agent_id,
-                        tenant_id: req.tenant_id.clone(),
-                        retired_agents: done.retired_agents,
-                        revoked_addresses: done.revoked_addresses,
-                    },
-                )
-            }
+            RestoreOutcome::Restored(done) => answer(
+                201,
+                &wire::Restored {
+                    agent_id: done.agent_id,
+                    tenant_id: req.tenant_id.clone(),
+                    retired_agents: done.retired_agents,
+                    revoked_addresses: done.revoked_addresses,
+                },
+            ),
             RestoreOutcome::OwnerKeyNotActive => refuse(401, "key_superseded"),
             RestoreOutcome::KeyKnown => refuse(409, "already_enrolled"),
             RestoreOutcome::Conflict => refuse(409, "conflict"),

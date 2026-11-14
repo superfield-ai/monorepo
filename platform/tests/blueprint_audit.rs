@@ -400,9 +400,7 @@ fn tenant_with_rules(api: &Api, a: &Agent, scratch: &Dir) -> PathBuf {
     assert_eq!(attach.status, 200, "{}", attach.text());
     let en = a.post(
         api,
-        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-        // `/v1/projects/{pid}/services/audit/enable`.
-        &format!("/v1/projects/{pid}/enable"),
+        &format!("/v1/projects/{pid}/services/audit/enable"),
         &json!({ "service": "audit" }),
     );
     assert_eq!(en.status, 200, "{}", en.text());

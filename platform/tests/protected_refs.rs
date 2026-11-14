@@ -408,8 +408,24 @@ fn enroll(api: &Api, ccsd: &Ccsd, home: &Dir, tag: &str) -> (String, String) {
     )
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add `a_repository_name_ending_in_dot_git_is_refused`: `POST
-// /v1/repos` with name `x.git` answers 400, so protected refs and size caps can never be read for `x` instead.
+/// The Git handler and the path checks read `x.git` as `x`, so a repository named `x.git` is refused at creation:
+/// protected refs and size caps can never be read for `x` instead.
+#[test]
+fn a_repository_name_ending_in_dot_git_is_refused() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_with_database(&pg, "dot_git_name");
+    let ccsd = Ccsd::start();
+    let home = Dir::new("home");
+    let (token, _) = enroll(&api, &ccsd, &home, "a");
+    for name in ["x.git", "x.git.git"] {
+        let doc = serde_json::json!({ "name": name }).to_string();
+        let (status, reply) = http(api.port, "POST", "/v1/repos", Some(&token), &doc);
+        assert_eq!(status, 400, "{name}: {reply}");
+    }
+    // A name that merely contains the suffix is an ordinary repository.
+    create(api.port, &token, None, "x.github");
+}
+
 #[test]
 fn a_tenant_names_more_protected_refs_through_the_api() {
     let pg = melt_runtime::testpg::start();
