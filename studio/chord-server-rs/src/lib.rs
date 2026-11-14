@@ -30,6 +30,7 @@
 
 use std::collections::BTreeSet;
 
+use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -125,13 +126,6 @@ pub fn capability_registry(capabilities_json: &Value) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: validate `spec` against the full chord/schema.json
-// with a real JSON Schema validator (compiled once, passed in beside the registries) so additionalProperties, the banned
-// control-flow keys such as `script`, and prop value types fail as `schema`; keep the version-skew and unknown-component
-// or unknown-capability kinds on top (SUITE-5). Every caller (server.rs validate_handler, vamp.rs run_checks) changes with it.
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: new signature
-// `pub fn validate_spec(spec: &Value, schema: &Validator, known_components: &BTreeSet<String>, known_capabilities: &BTreeSet<String>) -> Observation`;
-// the server.rs caller, the vamp.rs caller and the tests in this module change with it.
 /// Validate a parsed domain spec against the frozen `chord/` contract and
 /// return the [`Observation`] a conformant implementation must produce.
 ///
@@ -152,49 +146,28 @@ pub fn capability_registry(capabilities_json: &Value) -> BTreeSet<String> {
 /// The verdict is `accept` iff the resulting diagnostic-kind set is empty.
 pub fn validate_spec(
     spec: &Value,
+    schema: &Validator,
     known_components: &BTreeSet<String>,
     known_capabilities: &BTreeSet<String>,
 ) -> Observation {
     let mut kinds: BTreeSet<DiagnosticKind> = BTreeSet::new();
-    let mut schema_ok = true;
+    // The whole of chord/schema.json: required keys, additionalProperties,
+    // the banned control-flow keys (`script`, `if`, ...), prop value types,
+    // patterns and enums. Nothing here re-derives a fact the schema holds.
+    let mut schema_ok = schema.is_valid(spec);
 
-    // chord/schema.json top-level `required`: ["name", "runtimeVersion", "entities", "surfaces"]
-    for field in ["name", "runtimeVersion", "entities", "surfaces"] {
-        if spec.get(field).is_none() {
+    // runtimeVersion: the version-skew carve-out (§5.1.1). An absent, null
+    // or empty runtimeVersion is a `schema` failure only; any other
+    // non-"1" string also emits `version-skew`.
+    if let Some(Value::String(s)) = spec.get("runtimeVersion") {
+        if !s.is_empty() && s != "1" {
             schema_ok = false;
+            kinds.insert(DiagnosticKind::VersionSkew);
         }
     }
 
-    // runtimeVersion: enum ["1"], with the version-skew carve-out (§5.1.1).
-    match spec.get("runtimeVersion") {
-        None => {}              // already recorded as a `required` failure above
-        Some(Value::Null) => {} // carve-out: null never emits version-skew
-        Some(Value::String(s)) if s.is_empty() => {} // carve-out: empty string
-        Some(Value::String(s)) => {
-            if s != "1" {
-                schema_ok = false;
-                kinds.insert(DiagnosticKind::VersionSkew);
-            }
-        }
-        Some(_) => {
-            // Non-string runtimeVersion violates the schema's `type: "string"`.
-            schema_ok = false;
-        }
-    }
-
-    // entities: minItems 1
-    match spec.get("entities") {
-        Some(Value::Array(entities)) if entities.is_empty() => schema_ok = false,
-        Some(Value::Array(_)) => {}
-        Some(_) => schema_ok = false,
-        None => {}
-    }
-
-    // surfaces.desktop required + recursive componentName check.
+    // Every surface component must be a known one (`unknown-component`).
     if let Some(surfaces) = spec.get("surfaces") {
-        if surfaces.get("desktop").is_none() {
-            schema_ok = false;
-        }
         for surface_key in ["desktop", "mobile"] {
             if let Some(node) = surfaces.get(surface_key) {
                 if !all_components_known(node, known_components) {
@@ -224,6 +197,13 @@ pub fn validate_spec(
     Observation::from_kinds(kinds)
 }
 
+/// Compile `chord/schema.json` once. A schema that does not compile is an
+/// error at boot, never a silent accept.
+pub fn compile_schema(schema_json: &Value) -> Result<Validator, String> {
+    jsonschema::validator_for(schema_json)
+        .map_err(|err| format!("chord/schema.json does not compile: {err}"))
+}
+
 /// Recursively check that every `component` on a surface node (and its
 /// `children`) is present in `known_components`.
 fn all_components_known(node: &Value, known_components: &BTreeSet<String>) -> bool {
@@ -247,23 +227,33 @@ fn all_components_known(node: &Value, known_components: &BTreeSet<String>) -> bo
 mod tests {
     use super::*;
 
+    fn chord_json(name: &str) -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("under studio/")
+            .join("chord")
+            .join(name);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        serde_json::from_str(&raw).expect("chord json parses")
+    }
+
     fn schema_json() -> Value {
-        serde_json::json!({
-            "$defs": {
-                "componentName": {
-                    "enum": ["container", "text", "form", "field"]
-                }
-            }
-        })
+        chord_json("schema.json")
     }
 
     fn capabilities_json() -> Value {
-        serde_json::json!({
-            "capabilities": [
-                { "token": "entity.save" },
-                { "token": "view.navigate" }
-            ]
-        })
+        chord_json("capabilities.json")
+    }
+
+    fn observe(spec: &Value) -> Observation {
+        let schema = compile_schema(&schema_json()).expect("schema compiles");
+        validate_spec(
+            spec,
+            &schema,
+            &component_registry(&schema_json()),
+            &capability_registry(&capabilities_json()),
+        )
     }
 
     fn valid_spec() -> Value {
@@ -277,25 +267,18 @@ mod tests {
         })
     }
 
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: every validate_spec call in this module passes the
-    // compiled schema once the signature changes; add `reject_on_script_key`, `reject_on_extra_property` and
-    // `reject_on_bad_prop_type` beside these.
     #[test]
     fn accept_on_valid_spec() {
-        let components = component_registry(&schema_json());
-        let capabilities = capability_registry(&capabilities_json());
-        let observed = validate_spec(&valid_spec(), &components, &capabilities);
+        let observed = observe(&valid_spec());
         assert_eq!(observed, Observation::accept());
     }
 
     #[test]
     fn missing_runtime_version_emits_schema_only_carve_out() {
-        let components = component_registry(&schema_json());
-        let capabilities = capability_registry(&capabilities_json());
         let mut spec = valid_spec();
         spec.as_object_mut().unwrap().remove("runtimeVersion");
 
-        let observed = validate_spec(&spec, &components, &capabilities);
+        let observed = observe(&spec);
         assert_eq!(observed.verdict, Verdict::Reject);
         let expected: BTreeSet<DiagnosticKind> = [DiagnosticKind::Schema].into_iter().collect();
         assert_eq!(observed.diagnostic_kinds, expected);
@@ -303,12 +286,10 @@ mod tests {
 
     #[test]
     fn wrong_runtime_version_emits_schema_and_version_skew() {
-        let components = component_registry(&schema_json());
-        let capabilities = capability_registry(&capabilities_json());
         let mut spec = valid_spec();
         spec["runtimeVersion"] = serde_json::json!("2");
 
-        let observed = validate_spec(&spec, &components, &capabilities);
+        let observed = observe(&spec);
         assert_eq!(observed.verdict, Verdict::Reject);
         let expected: BTreeSet<DiagnosticKind> =
             [DiagnosticKind::Schema, DiagnosticKind::VersionSkew]
@@ -319,12 +300,10 @@ mod tests {
 
     #[test]
     fn unknown_component_emits_schema_and_unknown_component() {
-        let components = component_registry(&schema_json());
-        let capabilities = capability_registry(&capabilities_json());
         let mut spec = valid_spec();
         spec["surfaces"]["desktop"]["component"] = serde_json::json!("spaceship");
 
-        let observed = validate_spec(&spec, &components, &capabilities);
+        let observed = observe(&spec);
         assert_eq!(observed.verdict, Verdict::Reject);
         let expected: BTreeSet<DiagnosticKind> =
             [DiagnosticKind::Schema, DiagnosticKind::UnknownComponent]
@@ -335,19 +314,49 @@ mod tests {
 
     #[test]
     fn unknown_capability_emits_schema_and_unknown_capability() {
-        let components = component_registry(&schema_json());
-        let capabilities = capability_registry(&capabilities_json());
         let mut spec = valid_spec();
         spec["actions"] = serde_json::json!([
             { "name": "doSomething", "capability": "not.a.real.token" }
         ]);
 
-        let observed = validate_spec(&spec, &components, &capabilities);
+        let observed = observe(&spec);
         assert_eq!(observed.verdict, Verdict::Reject);
         let expected: BTreeSet<DiagnosticKind> =
             [DiagnosticKind::Schema, DiagnosticKind::UnknownCapability]
                 .into_iter()
                 .collect();
         assert_eq!(observed.diagnostic_kinds, expected);
+    }
+
+    fn expect_schema_reject(spec: &Value) {
+        let observed = observe(spec);
+        let expected: BTreeSet<DiagnosticKind> = [DiagnosticKind::Schema].into_iter().collect();
+        assert_eq!(observed.verdict, Verdict::Reject, "{spec}");
+        assert_eq!(observed.diagnostic_kinds, expected, "{spec}");
+    }
+
+    #[test]
+    fn reject_on_script_key() {
+        let mut spec = valid_spec();
+        spec["surfaces"]["desktop"]["script"] = serde_json::json!("alert(1)");
+        expect_schema_reject(&spec);
+        let mut spec = valid_spec();
+        spec["surfaces"]["desktop"]["props"] = serde_json::json!({ "script": "x" });
+        expect_schema_reject(&spec);
+    }
+
+    #[test]
+    fn reject_on_extra_property() {
+        let mut spec = valid_spec();
+        spec["surprise"] = serde_json::json!(true);
+        expect_schema_reject(&spec);
+    }
+
+    #[test]
+    fn reject_on_bad_prop_type() {
+        let mut spec = valid_spec();
+        spec["surfaces"]["desktop"]["props"] =
+            serde_json::json!({ "text": { "nested": "object" } });
+        expect_schema_reject(&spec);
     }
 }

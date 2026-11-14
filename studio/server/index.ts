@@ -322,9 +322,8 @@ export function start({
   });
 
   // Share the HTTP port with WS; only accept upgrades on /ws (protocol §8).
-  // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: if the TypeScript server is kept, set `maxPayload`
-  // (the same inbound frame cap as chord-server-rs) on this WebSocketServer (SUITE-6).
-  const wss = new WebSocketServer({ noServer: true });
+  // Inbound frames are capped at 256 KiB (chord/frames.md §1.7), the same as chord-server-rs.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
   server.on('upgrade', (req, socket, head) => {
     let pathname;
     try {

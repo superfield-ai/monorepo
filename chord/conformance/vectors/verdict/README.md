@@ -19,9 +19,7 @@ This is a **separate** directory from the flagship fixtures under
 for a verdict-only engine (§5.2). Only the runner, the `ConformanceClient` port,
 and `gradeObservation` are shared across the two paths; the vector set differs.
 
-## The four vectors
-
-<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: three reject vectors here, `script-key` (a surface node with a banned `script` key), `extra-property` (an undeclared property) and `bad-prop-type` (a nested object in `props`), each expecting `reject` with `["schema"]`; add their rows to the table below, their digests to runtime-v1.pin.json, and rename the heading. -->
+## The seven vectors
 
 | Vector | Spec defect | Expected `verdict` | Expected `diagnosticKinds` |
 |--------|-------------|--------------------|----------------------------|
@@ -29,6 +27,9 @@ and `gradeObservation` are shared across the two paths; the vector set differs.
 | `missing-version` | `runtimeVersion` omitted | `reject` | `["schema"]` |
 | `wrong-version` | `runtimeVersion` set to `"2"` | `reject` | `["schema", "version-skew"]` |
 | `unknown-component` | `surfaces.desktop` node `component: "spaceship"` | `reject` | `["schema", "unknown-component"]` |
+| `script-key` | `surfaces.desktop` node carries a banned `script` key | `reject` | `["schema"]` |
+| `extra-property` | an undeclared top-level property | `reject` | `["schema"]` |
+| `bad-prop-type` | a nested object as a `props` value | `reject` | `["schema"]` |
 
 `missing-version` is the **empty/missing-`runtimeVersion` carve-out** (§5.1(1)):
 a missing version is the schema's `required` concern, so `version-skew` is **NOT**
@@ -48,5 +49,5 @@ bun vamp/conformance-runner.ts \
 verdict-only `ConformanceClient`: it runs the reference validator
 (`chord-runtime-js/validator.js`) on each spec and emits only `{ verdict, diagnosticKinds }`.
 A conformant Rust engine substitutes its own `--client` module reproducing these
-four observations. Exit `0` iff all four grade; a missing/empty directory or any
+seven observations. Exit `0` iff all seven grade; a missing/empty directory or any
 class failure exits `1` (loud-fail, never a silent green).

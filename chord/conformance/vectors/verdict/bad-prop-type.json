@@ -1,0 +1,10 @@
+{
+  "name": "verdict-bad-prop-type",
+  "runtimeVersion": "1",
+  "entities": [
+    { "name": "Doc", "fields": [{ "name": "id", "type": "id" }] }
+  ],
+  "surfaces": {
+    "desktop": { "component": "text", "props": { "text": { "nested": "object" } } }
+  }
+}

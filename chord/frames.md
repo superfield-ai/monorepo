@@ -1,22 +1,26 @@
 # Chord Wire-Frame Contract (NORMATIVE, PINNED)
 
 This document is the **single normative source of truth** for the Chord protocol's
-on-the-wire behavior. It exists so that an independent **TypeScript** server and an
-independent **Rust** server can each implement Chord and be **byte-compatible**: a
-client cannot tell which language served it, and either server can replace the other
-mid-session without a client observing a difference.
+on-the-wire behavior.
 
-Every rule below is derived strictly from the reference framework core
-(`server/session.ts`, `server/hub.ts`, `server/index.ts`, `server/path-contain.ts`).
-Nothing here is invented. Where the reference and the prose disagree, **the reference
-behavior wins and is transcribed here verbatim** — this file, not any narrative doc, is
-the contract.
+**The reference server is `chord-server-rs`** (`studio/chord-server-rs`). It is the one
+server CI builds and runs: its tests (`cargo test -p chord-server-rs`) grade every rule
+below. Where this file and the reference server disagree, that is a defect to fix in one
+of them. This file, not any narrative doc, is the contract.
+
+The TypeScript server under `studio/server` is kept but is **not** the reference, is
+**not** run by CI (Studio's TypeScript is excluded from the gates, owner decision of 14
+November 2026), and carries **no byte-compatibility claim**. It is known to differ from
+the reference, for example it accepts an array `patch`, renders an object `docId` in
+`unknown-doc:<id>` differently, resolves a seed name such as `a/../../b` to `b` where the reference gives
+`a/b`, and has its own outbound queue handling. A client MUST NOT
+assume the two are interchangeable mid-session.
 
 > **Conformance keywords.** MUST / MUST NOT / SHALL / SHALL NOT are absolute
-> requirements. An implementation that violates any MUST is non-conformant. "Byte-
-> compatible" means: given identical ordered input frames on a connection, both servers
-> emit the identical set of output frames with identical JSON key/value content (see
-> §11 on serialization) to the identical set of connections.
+> requirements. An implementation that violates any MUST is non-conformant. Given
+> identical ordered input frames on a connection, a conformant server emits the identical
+> set of output frames with identical JSON key/value content (see §11 on serialization)
+> to the identical set of connections.
 
 ---
 
@@ -56,6 +60,13 @@ read from any later frame.
 `t` naming the frame type. A message that is not an object, or whose `t` is not a
 string, is rejected with `bad-message` (§5.1).
 
+1.7. **Size limits.** An inbound WebSocket message larger than **262144 bytes (256 KiB)**
+MUST close the connection, and MUST NOT be parsed or applied, so no member's state
+changes. Each connection MUST hold a **bounded** outbound queue (256 frames in the
+reference). A member whose queue is full is a slow consumer: the server MUST close its
+connection and remove it from its session, and MUST NOT queue for it without limit. The
+other members are unaffected.
+
 ---
 
 ## 2. Roles in scope for this contract
@@ -68,8 +79,8 @@ concepts:
 - A **role** — an opaque string bound by the server at join. It comes from the
   app-signed join ticket (§4.1.1), never from the join frame alone. The core assigns
   no meaning to specific role strings except:
-  - `"watch"` is **observe-only**: excluded from presence (§9) and, like any
-    unprivileged role, denied every authority-gated op (§6).
+  - `"watch"` is **observe-only**: excluded from presence (§9) and denied **every** op
+    (§6.3), `nav` included, even when a baseline grants its role an action.
 - **Capabilities** — see the `OP_CAPABILITY` map (§6.1).
 - The **authority policy** — a frozen `{ roles, actions }` structure pinned at session
   creation (§10). It is the sole authorization boundary.
@@ -101,7 +112,7 @@ authority policy via the `isAllowed` algorithm (§6.2), never by the role string
 **Studio frames — OUT OF THE NORMATIVE CORE.** All studio/tooling frames (telemetry,
 pre-join read queries, token-gated intents, etc.) are **additive tooling** and are NOT
 part of this contract. See §12. A conformant Chord server MUST implement the framework
-frames above and MUST NOT require any studio frame for byte-compatibility.
+frames above and MUST NOT require any studio frame.
 
 ---
 
@@ -230,9 +241,9 @@ On success, broadcast a fresh `state` (§7).
 ```
 
 - Requires a prior `join` (else `not-joined`).
-- **NOT authority-gated** (§6.4). Any joined actor — including one whose role holds no
-  mutating capability — MAY move the shared cursor. `nav` changes what is *shown*, never
-  what is *permitted*.
+- **Authority-gated** (§6.4). It needs `view.navigate`, granted to the connection-bound
+  role. A `watch` client or a role without that capability is denied and the cursor does
+  not move.
 
 **Apply semantics:**
 - `docId`: if a string, use it; **otherwise default to the current `nav.docId`** (the
@@ -240,7 +251,7 @@ On success, broadcast a fresh `state` (§7).
 - `headingId`: if a string, use it; **otherwise `null`**.
 - Sets `nav = { docId, headingId }`.
 
-`nav` always succeeds (given a prior join) and broadcasts a fresh `state` (§7).
+A permitted `nav` always succeeds (given a prior join) and broadcasts a fresh `state` (§7).
 
 ---
 
@@ -361,8 +372,8 @@ core is ALWAYS the session's **frozen authority** (§10), never the mutable acti
 For an inbound op:
 1. Look up `cap = OP_CAPABILITY[op]`. If none, emit `unknown-op:<op>`, deny (return
    false, no broadcast).
-2. **If `op !== "nav"`** and `isAllowed(authority, client.role, cap)` is false → emit
-   `denied` with the exact reason string (§5.3), return false, **no broadcast**.
+2. If the bound role is `watch`, or `isAllowed(authority, client.role, cap)` is false →
+   emit `denied` with the exact reason string (§5.3), return false, **no broadcast**.
 3. Otherwise dispatch to the per-op apply routine (§4.2–§4.4). If the apply routine
    returns false (e.g. `unknown-doc`, `bad-patch`, `bad-spec`), short-circuit: **no
    broadcast**.
@@ -371,11 +382,20 @@ For an inbound op:
 The role checked is **`client.role`** — the connection-bound role from join — never a
 role field on the op frame (C5).
 
-### 6.4. `nav` is explicitly NOT authority-gated
+### 6.4. `nav` is gated by `view.navigate` (who may move which cursor)
 
-`nav` bypasses step 2 above. Any joined actor (including `watch`, including empty-role)
-MAY move the shared cursor. This is a deliberate exception: navigation changes what is
-*shown*, not what is *permitted*. Implementations MUST NOT gate `nav`.
+This is the one rule for the shared cursor. The cursor is session state that every
+member sees. An op that moves it needs the capability `view.navigate` (§6.1) under the
+frozen authority (§6.2), like every other op. So:
+
+- A role the baseline grants an action carrying `view.navigate` (an editor) MAY move the
+  cursor, and so changes the view every member sees, including members who only have
+  read access.
+- A role the baseline does not grant it MUST NOT, and the empty role MUST NOT.
+- A `watch` client is read-only and MUST NOT, whatever the baseline grants its role.
+
+A denied `nav` emits `denied` (§5.3), does not move the cursor, and does not broadcast.
+Owner decision, 14 November 2026. Implementations MUST gate `nav`.
 
 ### 6.5. Watch-downgrade-never-reject (studio seam boundary)
 
@@ -553,12 +573,12 @@ bookkeeping, NOT part of any wire frame — they MUST NOT appear on the wire in 
 framework frames. (They exist for a studio registry, which is out of core, §12.)
 
 11.5. **Interpolation of missing values in reason strings.** Reason strings interpolate
-raw values (§5.3). The reference implementation interpolates the raw value directly into a
-JavaScript template literal (`unknown-doc:${msg && msg.docId}`, server/session.ts), so an
-absent/undefined field renders as the literal string `undefined`, not as an empty tail:
-a missing `docId` yields `unknown-doc:undefined`. To stay byte-compatible with the
-reference, a conformant reimplementation MUST reproduce this exact rendering (the literal
-token `undefined`) rather than substituting an empty string or its own language's token.
+raw values (§5.3). An absent field renders as the literal string `undefined`, not as an
+empty tail: a missing `docId` yields `unknown-doc:undefined`, and a JSON `null` renders
+`null`. An object or array value renders as its JSON text. A conformant server MUST
+reproduce this exact rendering rather than substituting an empty string or its own
+language's token. (The TypeScript server renders an object as `[object Object]`. That is
+one of its known differences, see the top of this file.)
 
 11.6. **The `denied` reason echoes the bound role literally.** The `<role>` in the
 `denied` reason is the exact bound role string, including the empty string (`role ''
@@ -583,8 +603,8 @@ seam (which, if absent, yields `unknown-op:<t>`):
   the core.
 
 These frames are additive tooling composed onto the hub via a single extension seam. They
-never mutate or broadcast the authoritative `state`. A byte-compatible pair of core Chord
-servers is defined **without** any of them. An implementation MAY offer them, but they are
+never mutate or broadcast the authoritative `state`. A conformant core Chord server is
+defined **without** any of them. An implementation MAY offer them, but they are
 outside this normative contract and outside the byte-compatibility guarantee.
 
 ---
@@ -604,8 +624,8 @@ An implementation is a conformant Chord core server iff all hold:
    keys/values (§4.2).
 5. `spec-op` replaces the active spec unvalidated and never touches authority (§4.3,
    §10.2).
-6. `nav` is NOT authority-gated; defaults `docId` to current, `headingId` to null
-   (§4.4, §6.4).
+6. `nav` needs `view.navigate` and is denied to `watch` (§4.4, §6.4); a permitted `nav`
+   defaults `docId` to current, `headingId` to null.
 7. Authority is `isAllowed(frozen-baseline-authority, bound-role, cap)` with the exact
    deny-by-default algorithm; gated ops that fail emit the exact `denied` string (§6,
    §5.3).
@@ -621,9 +641,37 @@ An implementation is a conformant Chord core server iff all hold:
 13. Both containment escapes (logical traversal + symlink) are refused (§10.5).
 14. Emits every reason string in §5.3 byte-for-byte, reproducing the reference's raw
     interpolation of missing values — including the literal `undefined` token in
-    `unknown-doc:undefined` (§5.3, §11.5).
+    `unknown-doc:undefined` (§5.3, §11.5). An object or array value renders as its JSON
+    text.
 15. Requires no studio frame; routes unknown frames to the extension seam, else
     `unknown-op:<t>` (§12, §5.4).
+
+### 13.1 Pinned vector for each MUST item
+
+Each item has a named test in `studio/chord-server-rs`. `cargo test -p chord-server-rs`
+runs them all in CI. A test named `must_NN_...` is the vector for item NN.
+
+| # | Pinned vector (test) |
+|---|----------------------|
+| 1 | `ws_conformance::must_01_an_upgrade_at_any_other_path_is_refused`, `must_01_a_non_object_message_and_a_non_string_t_are_bad_message`, `bad_json_does_not_close_the_connection_and_unknown_op_is_reported` |
+| 2 | `ws_conformance::not_joined_and_bad_join_are_reported_without_binding_identity`, `a_join_claiming_editor_with_a_viewer_ticket_is_bound_as_viewer`, `a_join_with_no_ticket_cannot_send_an_op` |
+| 3 | `ws_conformance::join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates`, `single_session_membership_vector_holds_one_membership_per_connection` |
+| 4 | `ws_conformance::must_04_doc_op_writes_only_title_and_body_as_string_or_null` |
+| 5 | `ws_conformance::spec_op_never_widens_authority_c6`, `session::tests::spec_op_never_widens_authority` |
+| 6 | `ws_conformance::a_watch_role_nav_does_not_move_the_editor_cursor`, `empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_and_so_is_its_nav`, `must_06_nav_defaults_doc_id_to_current_and_heading_id_to_null`, `session::tests::watch_is_denied_every_op_even_when_a_baseline_grants_it_an_action` |
+| 7 | `ws_conformance::empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_and_so_is_its_nav`, `session::tests::is_allowed_grants_only_the_declared_capability_action_pair` |
+| 8 | `session::tests::must_08_op_capability_is_the_frozen_map` |
+| 9 | `ws_conformance::must_09_and_14_error_reasons_are_byte_exact_and_never_broadcast` |
+| 10 | `ws_conformance::join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates` |
+| 11 | `session::tests::presence_excludes_watch_and_dedupes_first_seen_order` |
+| 12 | `session::tests::must_12_a_hostile_seed_never_widens_the_frozen_authority`, `ws_conformance::spec_op_never_widens_authority_c6` |
+| 13 | `path_contain::tests::dotdot_traversal_is_refused`, `absolute_path_traversal_is_refused`, `symlink_escape_is_refused` |
+| 14 | `ws_conformance::must_09_and_14_error_reasons_are_byte_exact_and_never_broadcast`, `empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_and_so_is_its_nav` |
+| 15 | `ws_conformance::bad_json_does_not_close_the_connection_and_unknown_op_is_reported` |
+
+The size limits of §1.7 are pinned by `ws_conformance::an_oversize_frame_is_refused` and
+`session::tests::a_member_whose_outbound_queue_is_full_is_dropped_not_queued_without_limit`.
+The seven verdict vectors under `conformance/vectors/verdict/` pin the schema gate.
 
 ---
 
@@ -633,8 +681,8 @@ An implementation is a conformant Chord core server iff all hold:
   server-side only at `join` and never re-read from later ops. The role comes from an
   app-signed join ticket, never from the join frame alone.
 - Four inbound framework frames: `join`, `doc-op` (LWW title/body, string-or-null),
-  `spec-op` (unvalidated replace, never touches authority), `nav` (NOT authority-gated,
-  defaults docId to current / headingId to null).
+  `spec-op` (unvalidated replace, never touches authority), `nav` (needs
+  `view.navigate`, denied to `watch`; defaults docId to current / headingId to null).
 - Three outbound framework frames: `state` (nine mandatory keys, full-snapshot
   rebroadcast to all on every mutation/membership change), `denied`, `error`.
 - Authority is `isAllowed(frozen-baseline-policy, bound-role, capability)`, deny-by-
