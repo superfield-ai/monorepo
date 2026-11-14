@@ -161,6 +161,17 @@ something has drifted.
   pass the attempt. The step takes the lost-step path and the attempt cannot pass.
   A stop that comes from authority alone (a deadline, a lease, a cancel between
   steps) is in the record and the audit log, not in the step log.
+- **Cancellation never waits on workspace teardown inside the control RPC.**
+  A cancel of a running step records the request and answers `STOPPING` at
+  once. A cancel of a prepared attempt (begun, no step running) persists
+  `Stopping(Cancelled)` and answers `STOPPING` too. A background thread then
+  takes the attempt lock, terminates the runtime, removes the workspace and
+  settles `Cancelled`. The slot is freed and `Cancelled` is reported only
+  after removal is confirmed. A failed removal leaves the attempt
+  `Reconciling` for the reaper. `STOPPING` is a success result, not an error:
+  the client returns it as a `CancelResult` and a caller polls the attempt for
+  `Cancelled`. This keeps a cancel inside the 5 s `control_rpc_deadline_secs`
+  on a loaded host (`forge-flowd-execution-probe-cancel-tests-fail`).
 - **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
   and `replan` remain local — they are the agent's legitimate work, and
   since 4 November 2026 forgectl gates none of them and reshaping a plan an agent can already

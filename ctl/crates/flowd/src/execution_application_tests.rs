@@ -85,6 +85,8 @@ async fn app_harness(name: &str) -> AppHarness {
         .with_docker_probe(Arc::new(|| true))
         .with_receipt_key(Arc::new(key)),
     );
+    // A cancel hands workspace teardown to a background thread, as flowd does.
+    engine.arm_background_cancel();
     store.set_request_policy(application_request_policy(
         &projects_for_policy,
         store.request_policy(),
@@ -175,13 +177,27 @@ async fn learn_pin(h: &mut AppHarness) -> String {
         .await
         .expect("probe begin")
         .into_inner();
-    let id = resp.execution_id.unwrap();
+    let id = resp.execution_id.clone().unwrap();
     h.client
         .cancel_execution(authed(pb::CancelExecutionRequest {
             execution_id: Some(id),
         }))
         .await
         .expect("probe cancel");
+    // The cancel answers STOPPING: the workspace is removed in the
+    // background and the slot frees once the attempt settles `Cancelled`.
+    let execution_id: OperationId = resp.execution_id.clone().unwrap().into();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while h.engine.get_attempt(execution_id).unwrap().status != AttemptStatus::Cancelled {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out after 120s waiting for the probe attempt to settle Cancelled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // `stop` frees the slot while it holds the attempt lock, after it
+    // settles: taking the lock waits for that.
+    drop(h.engine.attempt_lock(execution_id).lock().unwrap());
     resp.resolved_manifest_digest
 }
 

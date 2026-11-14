@@ -908,6 +908,7 @@ impl AttemptEngine {
     /// Spawn the background reaper thread ([`AttemptEngine::reap_once`]
     /// every `reaper_interval`).
     pub fn start_reaper(self: &Arc<Self>) {
+        self.arm_background_cancel();
         let engine = Arc::clone(self);
         let interval = self.reaper_interval;
         std::thread::spawn(move || loop {
