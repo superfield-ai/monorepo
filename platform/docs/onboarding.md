@@ -205,11 +205,10 @@ Dave recommends; the agent decides. Selecting any choice is a request, not a gra
 
 ### Artifact publication, retrieval, and retention
 
-<!-- SCOUT(platform-remove-caller-as-executor-routes) DOC: the "Artifact publication" bullet below says executors publish through `PUT`/`POST /v1/requests/<id>/artifacts` and `POST .../publish` (or `/results`), routes any member session can call; state that only the dispatcher publishes a request's result and artifacts, and drop the caller routes. -->
-
-- **Artifact publication.** Executors publish durable artifacts and run outputs scoped to `tenant/project/request/incarnation`.
-  - An artifact's content is uploaded via `PUT /v1/requests/<id>/artifacts/<name>` (or `POST /v1/requests/<id>/artifacts`), verified against size quotas and optional content digest headers.
-  - Results and output manifests are finalized via `POST /v1/requests/<id>/publish` (or `/results`). All declared artifact bytes must be uploaded and verified before publication metadata is accepted. Replaying an identical result is idempotent (`200 OK`, `replayed: true`), while attempting to attach a conflicting run output is refused (`409 result_already_published`).
+- **Artifact publication.** Only the dispatcher publishes a request's result, its artifacts, and its usage. It does so from the executor's terminal report, scoped to `tenant/project/request/incarnation`, with the incarnation set to the request's `operation_id` ([Service request dispatch](architecture.md#service-request-dispatch), rule 4).
+  - No customer route uploads an artifact, publishes a result, or posts usage. A member session cannot finish its own request (review finding PLAT-N-1, decided by the `platform-remove-caller-as-executor-routes` feature). `PUT` and `POST /v1/requests/<id>/artifacts`, `POST /v1/requests/<id>/publish`, `POST /v1/requests/<id>/results`, `POST /v1/requests/<id>/usage`, and `POST /v1/requests/<id>/execute` do not exist.
+  - Each artifact is checked against its SHA-256 and the size quotas before the result commits. A report that fails a check fails the request, and nothing the executor sent is published. A retried report for the same result changes nothing (`result_already_published`).
+  - `POST /v1/requests/<id>/dispatch` takes one dispatcher step now. Only the operator calls it: a token with the `dispatch:operate` scope, which only the bootstrap token mints. A member session answers `403`. `GET /v1/requests/<id>/dispatch` shows the record to its own tenant.
 - **Retrieval and verification.**
   - `GET /v1/requests/<id>/artifacts/<name>` serves the raw artifact bytes with `Content-Type` and `X-Artifact-Sha256` headers. The object's SHA-256 digest is verified on retrieval; corrupted files refuse download (`500 artifact_corrupted`).
   - Access is strictly authorized by tenant, project, and request identity. Accessing artifacts by digest possession alone is refused (`403 digest_authorization_forbidden`).

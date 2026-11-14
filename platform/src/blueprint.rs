@@ -28,12 +28,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use melt_pg::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::dave::{self, Answer};
+use crate::dave::Answer;
 use crate::executor::{Artifact, Configured, Executor, Lookup, Operation, Report, Submit};
 use crate::registry::uuid_shape;
 use crate::requests::{Kind, SnapshotFile, SnapshotManifest};
@@ -408,27 +407,6 @@ pub fn pins(
         return Err((503, json!({ "error": "blueprint_release_unavailable" })));
     };
     Ok(Some((r.tool_version(), p.version.to_string())))
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: only the deleted caller publish/upload ops call this; delete it with them.
-/// Refuse a caller's own result or artifact for a Blueprint audit. Its result comes only from the pinned release,
-/// through the dispatcher. Other requests are untouched.
-pub fn refuse_caller_result(c: &mut Connection, request_id: &str) -> Result<(), Answer> {
-    let r = c
-        .query(
-            "select policy_version from service_requests where request_id = $1::uuid",
-            &[Some(request_id)],
-        )
-        .map_err(dave::pg)?;
-    let policy = r
-        .rows
-        .first()
-        .and_then(|row| row[0].clone())
-        .unwrap_or_default();
-    if is_blueprint_policy(&policy) {
-        return Err((403, json!({ "error": "result_owned_by_executor" })));
-    }
-    Ok(())
 }
 
 // ---- The executor ----

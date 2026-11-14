@@ -417,9 +417,21 @@ struct Audited {
     report_sha256: String,
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
-// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
-/// File a Blueprint audit of `commit` and step its dispatch through the public API until it succeeds.
+/// The operator's token for dispatcher steps, minted by the bootstrap token. No customer session holds
+/// `dispatch:operate`.
+fn operator_token(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        Some(TOKEN),
+        &[],
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(r.status, 201, "{}", r.text());
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// File a Blueprint audit of `commit` and step its dispatch as the operator until it succeeds.
 fn audit(api: &Api, a: &Agent, key: &str, commit: &str) -> Audited {
     let filed = call(
         &format!("{}/v1/audits", api.origin),
@@ -430,8 +442,15 @@ fn audit(api: &Api, a: &Agent, key: &str, commit: &str) -> Audited {
     );
     assert_eq!(filed.status, 201, "{}", filed.text());
     let id = filed.json()["request_id"].as_str().unwrap().to_string();
+    let operator = operator_token(api);
     for _ in 0..20 {
-        let step = a.post(api, &format!("/v1/requests/{id}/dispatch"), &json!({}));
+        let step = call(
+            &format!("{}/v1/requests/{id}/dispatch", api.origin),
+            "POST",
+            Some(&operator),
+            &[],
+            Some(&json!({})),
+        );
         assert_eq!(step.status, 200, "{}", step.text());
         let doc = a.get(api, &format!("/v1/requests/{id}")).json();
         if doc["status"] == "succeeded" {
@@ -868,8 +887,6 @@ fn a_reviewed_pilot_dataset_is_rebuilt_without_a_withdrawn_tenant_and_reproduces
     );
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: the "source that is not a Blueprint audit" case publishes a
-// generic result through the caller `/publish` route; produce it through the dispatcher instead.
 /// Criterion 1, refusals. Template variants split across train and held-out, a renamed family over the same source
 /// tree, a held-out scenario its labeler reviewed, an unreviewed scenario, a class its label contradicts, a rule the
 /// source's release does not name, and a source that is not a Blueprint audit are each refused by name, and nothing
@@ -939,7 +956,8 @@ fn leaky_unreviewed_or_unresolvable_reviewed_sets_are_refused() {
         assert_eq!(r.json()["error"], *error, "{}", r.text());
     }
 
-    // A generic audit with a caller-published result is not Blueprint audit material.
+    // A generic audit is not Blueprint audit material, whatever result it has: the policy is checked first. (No
+    // customer route can give it a result: only the dispatcher records one.)
     let commit = push_scenario(&api, &a, "clean");
     let generic = call(
         &format!("{}/v1/audits", api.origin),
@@ -955,7 +973,7 @@ fn leaky_unreviewed_or_unresolvable_reviewed_sets_are_refused() {
         &format!("/v1/requests/{generic_id}/publish"),
         &json!({ "status": "succeeded", "incarnation": "1", "summary": "s", "logs": "l", "artifacts": [] }),
     );
-    assert_eq!(published.status, 201, "{}", published.text());
+    assert_eq!(published.status, 404, "{}", published.text());
     let r = a.post(
         &api,
         "/v1/datasets/admit",

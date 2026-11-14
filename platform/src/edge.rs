@@ -72,11 +72,15 @@ pub const SCOPE_GIT_WRITE: &str = "git:write";
 /// The operator's deployment calls: submit build provenance statements and production approvals. Only the
 /// bootstrap token mints it, and a claimed agent's session never carries it (`deploy_operator.rs`).
 pub const SCOPE_DEPLOY_OPERATE: &str = "deploy:operate";
-const ALLOWED_SCOPES: [&str; 4] = [
+/// The operator's dispatcher step, `POST /v1/requests/<id>/dispatch`. Only the bootstrap token mints it, and a
+/// claimed agent's session never carries it (`requests::dispatch`).
+pub const SCOPE_DISPATCH_OPERATE: &str = "dispatch:operate";
+const ALLOWED_SCOPES: [&str; 5] = [
     SCOPE_REPO_CREATE,
     SCOPE_GIT_READ,
     SCOPE_GIT_WRITE,
     SCOPE_DEPLOY_OPERATE,
+    SCOPE_DISPATCH_OPERATE,
 ];
 const DEFAULT_TOKEN_SECS: u64 = 3600;
 
@@ -371,14 +375,13 @@ pub fn router(api: Arc<Api>) -> Router {
     let (b1, b2) = (l.clone(), l.clone());
     let (q1, q2) = (l.clone(), l.clone());
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    // SCOUT(platform-remove-caller-as-executor-routes) EDIT: drop the clones only the deleted routes use (s6, s7,
-    // s8, s9, s17, s20, s21); likewise the alias clones (s13 or s14, pr4 or pr5, pr6/pr7 or pr8/pr9, eu5) for
-    // platform-edge-hygiene-and-dead-surface.
-    let (s6, s7, s8, s9, s10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop the alias clones (s13 or s14, pr4 or pr5, pr6/pr7 or
+    // pr8/pr9, eu5) with the aliases they serve.
+    let s10 = l.clone();
     // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: drop s13 or s14, whichever `/v1/artifacts` digest-download
     // spelling is deleted as an alias.
     let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (s16, s18, s19) = (l.clone(), l.clone(), l.clone());
     let (s21, s22) = (l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (rk1, rk2) = (l.clone(), l.clone());
@@ -480,32 +483,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/requests/:id/cancel", move |req| {
             crate::requests::cancel(s16.clone(), req)
         })
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor route; usage is recorded only
-        // by the dispatcher (`dispatch.rs` finish_once -> `requests::record_completion_usage`).
-        .post("/v1/requests/:id/usage", move |req| {
-            crate::requests::usage(s17.clone(), req)
-        })
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor artifact upload (PUT); only the
-        // dispatcher stores artifacts (`requests::store_artifact` from `dispatch.rs`).
-        .route(
-            Method::PUT,
-            "/v1/requests/:id/artifacts/:name",
-            move |req| crate::requests::upload_artifact(s6.clone(), req),
-        )
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor artifact upload (POST JSON).
-        .post("/v1/requests/:id/artifacts", move |req| {
-            crate::requests::upload_artifact_json(s7.clone(), req)
-        })
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller publishes its own result (PLAT-N-1, P1).
-        // SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `publish` and `results` are aliases; drop whichever
-        // survives the caller-route removal (this feature depends on it).
-        .post("/v1/requests/:id/publish", move |req| {
-            crate::requests::publish(s8.clone(), req)
-        })
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: alias of `/publish`, same caller-result path.
-        .post("/v1/requests/:id/results", move |req| {
-            crate::requests::publish(s9.clone(), req)
-        })
+        // A request's result, artifacts, and usage come only from the dispatcher (`dispatch.rs`). No customer route
+        // uploads an artifact, publishes a result, or posts usage (PLAT-N-1).
         .get("/v1/requests/:id/artifacts/:name", move |req| {
             crate::requests::download_artifact(s10.clone(), req)
         })
@@ -532,12 +511,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/v1/requests/:id/snapshot/files/*path", move |req| {
             crate::requests::get_snapshot_file(s19.clone(), req)
         })
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor `execute` route.
-        .post("/v1/requests/:id/execute", move |req| {
-            crate::requests::execute(s20.clone(), req)
-        })
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller steps the dispatcher; delete it, or require
-        // an executor/operator principal no customer session holds. `GET .../dispatch` below stays.
+        // The operator's step; a customer session is refused (`requests::dispatch`).
         .post("/v1/requests/:id/dispatch", move |req| {
             crate::requests::dispatch(s21.clone(), req)
         })
@@ -1651,7 +1625,7 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
     else {
         return text(
             StatusCode::BAD_REQUEST,
-            "scopes must be a list of repo:create, git:read, git:write, deploy:operate",
+            "scopes must be a list of repo:create, git:read, git:write, deploy:operate, dispatch:operate",
         );
     };
     if scopes.is_empty() {

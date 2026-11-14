@@ -103,6 +103,91 @@ fn platform(pg: &TestPg, db: &str, dir: &Path, extra: &[(&str, &str)]) -> Comman
     cmd
 }
 
+/// A fake executor: it holds every operation submitted to it and reports each one `succeeded` at once, echoing the
+/// pinned versions, so a dispatcher step completes the request and the dispatcher records its usage.
+struct FakeExecutor {
+    url: String,
+}
+
+impl FakeExecutor {
+    fn start() -> FakeExecutor {
+        use std::collections::HashMap;
+        use std::io::{BufRead, Read, Write};
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let held: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                    let (status, reply) = match (method.as_str(), segments.as_slice()) {
+                        ("POST", ["operations"]) => {
+                            let op: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            let id = op["operation_id"].as_str().unwrap_or("").to_string();
+                            held.lock().unwrap().entry(id.clone()).or_insert(op);
+                            (202, json!({ "operation_id": id }))
+                        }
+                        ("GET", ["operations", id]) => match held.lock().unwrap().get(*id) {
+                            Some(op) => (
+                                200,
+                                json!({
+                                    "operation_id": id,
+                                    "status": "succeeded",
+                                    "tool_version": op["tool_version"],
+                                    "policy_version": op["policy_version"],
+                                    "commit_sha": op["commit_sha"],
+                                    "manifest_digest": op["manifest_digest"],
+                                    "summary": "finished",
+                                    "logs": "ok\n",
+                                    "artifacts": [],
+                                    "inventory": { "children": [], "credential_grants": [] },
+                                }),
+                            ),
+                            None => (404, json!({ "error": "not_found" })),
+                        },
+                        ("POST", ["operations", _, "cancel"]) => (200, json!({ "canceled": true })),
+                        _ => (404, json!({ "error": "not_found" })),
+                    };
+                    let text = reply.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        FakeExecutor { url }
+    }
+}
+
 fn start_api(pg: &TestPg, db: &str, extra: &[(&str, &str)]) -> Api {
     let dir = Dir::new("api");
     Connection::connect(&opts(pg, DATABASE))
@@ -852,16 +937,19 @@ fn push(api: &Api, token: &str, tenant: &str, dir: &Path, repo: &str) -> Output 
     )
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test posts `/v1/requests/:id/usage` as the member;
-// with that route deleted, bill the shared tenant through a dispatcher-completed request instead.
+/// Usage comes only from the dispatcher's completion (review finding PLAT-N-1): a fake executor finishes each run,
+/// the operator steps the dispatcher, and the run's one usage event lands under the agent that filed it.
 #[test]
 fn enrolled_agents_share_one_tenant_bill_and_quotas() {
     let pg = melt_runtime::testpg::start();
     let db = "agent_enrollment_billing";
+    let executor = FakeExecutor::start();
     let mut api = start_api(
         &pg,
         db,
         &[
+            ("PLATFORM_EXECUTOR_URL", &executor.url),
+            ("PLATFORM_DISPATCH_INTERVAL_SECS", "3600"),
             ("PLATFORM_GIT_TENANT_MAX_BYTES", "200000"),
             ("PLATFORM_GIT_REPO_MAX_BYTES", "150000"),
             ("PLATFORM_TENANT_MAX_CONCURRENT_REQUESTS", "2"),
@@ -971,7 +1059,17 @@ fn enrolled_agents_share_one_tenant_bill_and_quotas() {
         Some(&json!({ "repository": "repo-a", "commit_sha": sha, "profile": "default" })),
     );
     assert_eq!(audit.status, 201, "{}", audit.body);
-    let ci = call_keyed(
+    let task = call_keyed(
+        &api,
+        "POST",
+        "/v1/tasks",
+        Some(&second),
+        Some("second-task"),
+        Some(&json!({ "repository": "repo-a", "commit_sha": sha, "operation": "build" })),
+    );
+    assert_eq!(task.status, 201, "{}", task.body);
+    // One concurrency quota: two active requests, one from each agent, fill the tenant's limit of two.
+    let third = call_keyed(
         &api,
         "POST",
         "/v1/ci/runs",
@@ -981,36 +1079,44 @@ fn enrolled_agents_share_one_tenant_bill_and_quotas() {
             &json!({ "repository": "repo-a", "commit_sha": sha, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
         ),
     );
-    assert_eq!(ci.status, 201, "{}", ci.body);
-    // One concurrency quota: two active requests, one from each agent, fill the tenant's limit of two.
-    let third = call_keyed(
-        &api,
-        "POST",
-        "/v1/tasks",
-        Some(&second),
-        Some("second-task"),
-        Some(&json!({ "repository": "repo-a", "commit_sha": sha, "operation": "build" })),
-    );
     assert_eq!(third.status, 429, "{}", third.body);
     assert_eq!(third.json()["limit"], "concurrent_requests");
 
-    for (token, reply, amount) in [(&first, &audit, 5), (&second, &ci, 10)] {
+    // The operator steps the dispatcher; each finished run records its usage once.
+    let operator = call(
+        &api,
+        "POST",
+        "/v1/tokens",
+        Some(TOKEN),
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(operator.status, 201, "{}", operator.body);
+    let operator = operator.json()["token"].as_str().unwrap().to_string();
+    for reply in [&audit, &task] {
         let id = reply.json()["request_id"].as_str().unwrap().to_string();
-        let u = call(
-            &api,
-            "POST",
-            &format!("/v1/requests/{id}/usage"),
-            Some(token),
-            Some(&json!({ "quantity": 1 })),
-        );
-        assert_eq!(u.status, 200, "{}", u.body);
-        assert_eq!(u.json()["amount_minor"], amount);
+        let mut status = Value::Null;
+        for _ in 0..20 {
+            let r = call(
+                &api,
+                "POST",
+                &format!("/v1/requests/{id}/dispatch"),
+                Some(&operator),
+                None,
+            );
+            assert_eq!(r.status, 200, "{}", r.body);
+            status = r.json()["status"].clone();
+            if status == "succeeded" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert_eq!(status, "succeeded");
     }
-    // Both agents read the same ledger: 100 - 5 - 10.
+    // Both agents read the same ledger: 100 - 5 - 15.
     for token in [&first, &second] {
         let l = call(&api, "GET", "/v1/billing/ledger", Some(token), None);
         assert_eq!(l.status, 200, "{}", l.body);
-        assert_eq!(l.json()["prepaid_balance_minor"], 85, "{}", l.body);
+        assert_eq!(l.json()["prepaid_balance_minor"], 80, "{}", l.body);
     }
     // Usage keeps the agent that caused it, under the one tenant.
     let rows = api
