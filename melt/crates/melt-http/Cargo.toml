@@ -37,6 +37,9 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "1.26.1", features = ["v4"] }
+# The Mozilla root set for the opt-in `ClientBuilder::trust_public_roots` (melt/docs/decisions.md, 2026-11-13, the
+# amendment of 2026-10-09). Taken directly, not through hyper-rustls's `webpki-roots` feature, which stays off.
+webpki-roots = "1"
 
 [dev-dependencies]
 # Session and passkey tests (tests/session_cookie.rs): a Postgres revocation store, the audit log, and the

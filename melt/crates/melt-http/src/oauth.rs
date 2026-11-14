@@ -14,8 +14,8 @@
 //! token. A refusal carries the OAuth `error` code from the RFC 6749 set and the endpoint's correlation and trace ids,
 //! never its `error_description`.
 //!
-//! Trust. The token URL obeys [`crate::check_url`]: `https` with the caller's `trust_pem`, or plain `http` to a
-//! loopback host. Transport errors, timeouts, 429 and 5xx are retried with [`crate::retry_delay`] (the doubling
+//! Trust. The token URL obeys [`crate::check_url`]: `https` with the caller's `trust_pem` or the opt-in
+//! `trust_public_roots` (never both), or plain `http` to a loopback host. Transport errors, timeouts, 429 and 5xx are retried with [`crate::retry_delay`] (the doubling
 //! backoff and a capped `Retry-After`) up to `max_attempts` tries. A 400 or 401 fails at once with its OAuth code.
 //!
 //! The access token is cached by [`crate::RefreshingToken`]: until `expires_in` minus the skew, one fetch at a time.
@@ -109,8 +109,12 @@ pub struct ClientCredentialsConfig {
     pub scope: String,
     pub credential: CredentialKind,
     pub lease: LeaseScope,
-    /// The certificate authorities trusted for an `https` token URL, as PEM. There are no system roots.
+    /// The certificate authorities trusted for an `https` token URL, as PEM. There are no operating system roots;
+    /// the one exception is the opt-in `trust_public_roots`, which this excludes.
     pub trust_pem: Option<Vec<u8>>,
+    /// Trust the Mozilla root set compiled into melt-http for an `https` token URL on a public endpoint such as
+    /// Entra ID ([`crate::ClientBuilder::trust_public_roots`]). Off by default. Exclusive with `trust_pem`.
+    pub trust_public_roots: bool,
     /// The deadline for one token request, body included.
     pub timeout: Duration,
     /// Tries per fetch, the first included.
@@ -139,6 +143,7 @@ impl ClientCredentialsConfig {
             credential,
             lease,
             trust_pem: None,
+            trust_public_roots: false,
             timeout: Duration::from_secs(30),
             max_attempts: 5,
             backoff_base: Duration::from_millis(200),
@@ -150,7 +155,14 @@ impl ClientCredentialsConfig {
 
     /// Refuses a config the provider cannot run safely. No request is sent and no lease is taken.
     pub fn check(&self) -> Result<(), String> {
-        check_url("the token URL", &self.token_url, self.trust_pem.is_some())?;
+        if self.trust_pem.is_some() && self.trust_public_roots {
+            return Err(
+                "trust_pem and trust_public_roots are exclusive: trust the caller's PEM or the public roots, never both"
+                    .into(),
+            );
+        }
+        let trusted = self.trust_pem.is_some() || self.trust_public_roots;
+        check_url("the token URL", &self.token_url, trusted)?;
         if self.token_url.contains('#') {
             return Err("the token URL must not have a fragment".into());
         }
@@ -221,6 +233,11 @@ impl ClientCredentials {
                 .trust_pem(pem)
                 .map_err(|e| TokenError::Config(format!("trust_pem: {e}")))?;
         }
+        if cfg.trust_public_roots {
+            Client::builder()
+                .trust_public_roots()
+                .map_err(|e| TokenError::Config(format!("trust_public_roots: {e}")))?;
+        }
         let cfg = Arc::new(cfg);
         let shared = cfg.clone();
         let fetch: Fetch = Arc::new(move || {
@@ -275,6 +292,11 @@ async fn fetch_token(cfg: &ClientCredentialsConfig) -> Result<Fetched, TokenErro
         builder = builder
             .trust_pem(pem)
             .map_err(|e| TokenError::Config(format!("trust_pem: {e}")))?;
+    }
+    if cfg.trust_public_roots {
+        builder = builder
+            .trust_public_roots()
+            .map_err(|e| TokenError::Config(format!("trust_public_roots: {e}")))?;
     }
     let client = builder.build();
     let mut last = String::new();
@@ -567,6 +589,39 @@ fn safe_id(v: Option<&serde_json::Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_takes_public_roots_alone_and_refuses_both_trust_options() {
+        let cfg = || {
+            ClientCredentialsConfig::new(
+                &entra_token_url("contoso.onmicrosoft.com").unwrap(),
+                "11111111-2222-3333-4444-555555555555",
+                GRAPH_SCOPE,
+                CredentialKind::Secret,
+                LeaseScope {
+                    socket: PathBuf::from("/nonexistent/lease.sock"),
+                    scope: "graph-secret".into(),
+                },
+            )
+        };
+        let untrusted = cfg().check().unwrap_err();
+        assert!(untrusted.contains("trust_public_roots"), "{untrusted}");
+        let public = ClientCredentialsConfig {
+            trust_public_roots: true,
+            ..cfg()
+        };
+        assert_eq!(public.check(), Ok(()));
+        let both = ClientCredentialsConfig {
+            trust_pem: Some(b"pem".to_vec()),
+            trust_public_roots: true,
+            ..cfg()
+        };
+        let e = both.check().unwrap_err();
+        assert!(
+            e.contains("trust_pem") && e.contains("trust_public_roots"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn the_entra_url_takes_a_tenant_and_refuses_anything_else() {

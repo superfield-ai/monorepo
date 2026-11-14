@@ -85,8 +85,12 @@ pub struct HttpApiConfig {
     /// Where each request's bearer token comes from, such as `melt_http::oauth::ClientCredentials`. On a 401 the
     /// adapter calls `invalidate()` and retries that request once.
     pub token_provider: Option<Arc<dyn TokenProvider>>,
-    /// The certificate authorities trusted for `https`, as PEM. There are no system roots.
+    /// The certificate authorities trusted for `https`, as PEM. There are no operating system roots; the one
+    /// exception is the opt-in `trust_public_roots`, which this excludes.
     pub trust_pem: Option<Vec<u8>>,
+    /// Trust the Mozilla root set compiled into melt-http for `https` to a public API
+    /// (`melt_http::ClientBuilder::trust_public_roots`). Off by default. Exclusive with `trust_pem`.
+    pub trust_public_roots: bool,
     pub identity: IdentitySource,
     /// The element field that holds the API's stable id (a string or an integer).
     pub id_field: String,
@@ -119,6 +123,7 @@ impl HttpApiConfig {
             bearer: None,
             token_provider: None,
             trust_pem: None,
+            trust_public_roots: false,
             identity,
             id_field: "id".into(),
             position_field: "position".into(),
@@ -142,7 +147,13 @@ impl HttpApiConfig {
         if self.bearer.is_some() && self.token_provider.is_some() {
             return Err("set bearer or token_provider, not both".into());
         }
-        let trusted = self.trust_pem.is_some();
+        if self.trust_pem.is_some() && self.trust_public_roots {
+            return Err(
+                "trust_pem and trust_public_roots are exclusive: trust the caller's PEM or the public roots, never both"
+                    .into(),
+            );
+        }
+        let trusted = self.trust_pem.is_some() || self.trust_public_roots;
         check_url("list_url", &self.list_url, trusted)?;
         if self.list_url.contains('#') {
             return Err("list_url must not have a fragment".into());
@@ -198,6 +209,7 @@ impl fmt::Debug for HttpApiConfig {
             .field("bearer", &self.bearer)
             .field("token_provider", &self.token_provider)
             .field("trusted", &self.trust_pem.is_some())
+            .field("trust_public_roots", &self.trust_public_roots)
             .field("identity", &self.identity)
             .field("page_size", &self.page_size)
             .field("max_attempts", &self.max_attempts)
@@ -521,6 +533,11 @@ impl ItemFetcher {
                 .trust_pem(pem)
                 .map_err(|e| format!("trust_pem: {e}"))?;
         }
+        if cfg.trust_public_roots {
+            builder = builder
+                .trust_public_roots()
+                .map_err(|e| format!("trust_public_roots: {e}"))?;
+        }
         let token: Option<Arc<dyn TokenProvider>> = match (&cfg.token_provider, &cfg.bearer) {
             (Some(p), _) => Some(p.clone()),
             (None, Some(b)) => Some(Arc::new(StaticToken::new(b.expose().clone()))),
@@ -535,7 +552,7 @@ impl ItemFetcher {
             client,
             rt,
             token,
-            trusted: cfg.trust_pem.is_some(),
+            trusted: cfg.trust_pem.is_some() || cfg.trust_public_roots,
             max_attempts: cfg.max_attempts,
             backoff_base: cfg.backoff_base,
             backoff_cap: cfg.backoff_cap,
@@ -641,7 +658,7 @@ impl ItemFetcher {
 
     /// Fetch one item's body by URL under the source's retry policy (ETL-P-004) and a byte cap (ETL-D-005).
     ///
-    /// - The URL follows the source's own rule: `https` with the config's `trust_pem`, or plain `http` to a
+    /// - The URL follows the source's own rule: `https` with the config's `trust_pem` or `trust_public_roots`, or plain `http` to a
     ///   loopback host only. Any other URL is `Failed` with no request sent.
     /// - A transport error, a timeout, HTTP 429 and 5xx are retried with the doubling backoff, honouring
     ///   `Retry-After` (capped by `backoff_cap`), at most `max_attempts` tries. The bound spent is `Failed`.
@@ -1111,6 +1128,35 @@ mod tests {
             plain_with_pem.check().is_err(),
             "a PEM authority does not make plain http safe"
         );
+    }
+
+    #[test]
+    fn config_check_takes_public_roots_alone_and_refuses_both_trust_options() {
+        let public = HttpApiConfig {
+            trust_public_roots: true,
+            ..cfg("https://api.example.com/items")
+        };
+        assert_eq!(public.check(), Ok(()));
+        let both = HttpApiConfig {
+            trust_pem: Some(b"pem".to_vec()),
+            trust_public_roots: true,
+            ..cfg("https://api.example.com/items")
+        };
+        let e = both.check().unwrap_err();
+        assert!(
+            e.contains("trust_pem") && e.contains("trust_public_roots"),
+            "{e}"
+        );
+        let plain = HttpApiConfig {
+            trust_public_roots: true,
+            ..cfg("http://api.example.com/items")
+        };
+        assert!(
+            plain.check().is_err(),
+            "public roots do not make plain http safe"
+        );
+        let fetcher = ItemFetcher::new(&public).expect("a public-roots fetcher builds");
+        assert!(fetcher.trusted());
     }
 
     #[test]

@@ -69,6 +69,9 @@ DATABASE = {"melt-auth", "melt-data", "melt-pg", "postgres-protocol"}
 ALLOWED = {
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
     "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "Zlib", "CC0-1.0", "0BSD",
+    # webpki-roots, the Mozilla root bundle melt-http links for `trust_public_roots`: a permissive data licence
+    # accepted for the root bundle (melt/docs/decisions.md, 2026-11-13, the amendment of 2026-10-09).
+    "CDLA-Permissive-2.0",
 }
 problems = []
 

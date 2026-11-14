@@ -270,6 +270,35 @@ async fn tls_trusts_only_the_given_authority_and_negotiates_h2() {
     srv.stop().await;
 }
 
+/// Public roots are opt-in and do not trust a private authority: against a server whose leaf a test authority
+/// signed, no trust is refused before connecting, the caller's PEM is accepted, and the public roots fail the
+/// handshake with a certificate error, so verification stays on. No call leaves 127.0.0.1.
+#[tokio::test]
+async fn public_roots_are_opt_in_and_refuse_a_private_authority() {
+    let (_dir, leaf, key, ca) = make_certs();
+    let srv = start(server(app()).tls(TlsConfig::from_pem(&leaf, &key).unwrap())).await;
+    let url = format!("https://127.0.0.1:{}/hello", srv.addr.port());
+
+    let untrusted = Client::builder().build();
+    assert!(matches!(
+        untrusted.get(&url, None).await,
+        Err(ClientError::NoTrust)
+    ));
+
+    let pem = Client::builder().trust_pem(&ca).unwrap().build();
+    assert_eq!(pem.get(&url, None).await.unwrap().status(), StatusCode::OK);
+
+    let public = Client::builder().trust_public_roots().unwrap().build();
+    match public.get(&url, None).await {
+        Err(ClientError::Transport(m)) => assert!(m.contains("certificate"), "{m}"),
+        other => panic!(
+            "the public roots must not trust the test authority: {:?}",
+            other.map(|r| r.status())
+        ),
+    }
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn the_deadline_bounds_the_head_and_the_body() {
     let srv = start(server(app())).await;
