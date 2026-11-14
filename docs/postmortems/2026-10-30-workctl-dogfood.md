@@ -218,4 +218,17 @@ Dependency on `forgectl-gate-authority-not-caller-chosen`: it merged as `7bb7e89
 
 The six features above are specced, in `consumer-findings`, each with a defeat run. Each rechecks its own condition when it merges.
 
+### Condition 7 recheck, 14 November 2026
+
+Condition 7 is met. `scripts/check-forgectl-config-known.sh` runs the forgectl on `PATH` against a scratch copy of the committed `.forgectl.yaml`, and `scripts/ci-gates.sh fast` runs it with its self-test (`forgectl-resume-no-config-key-before-installed-build`). On a host with no forgectl it prints "not run" and passes, so the CI image does not enforce it. Evidence, with `forgectl 0.21.0 (bff23ee2)` on `PATH`:
+
+```
+$ bash scripts/check-forgectl-config-known.sh --selftest
+forgectl config keys selftest: ok
+$ bash scripts/check-forgectl-config-known.sh
+forgectl config keys: ok (.../.forgectl.yaml)
+```
+
+The self-test adds `ci.bogus_key_zzz` to a copy and requires a failure that names `ci.bogus_key_zzz`. Defeat run: with the `rc` test replaced by `false`, the self-test printed "selftest: an unknown ci key passed" and exited 1.
+
 Condition 3 rechecked by `workctl-resume-login-failure-halts-loop` (merged 14 November 2026). `run_continuous` now asks `vendor_login_refusal` (`ctl/workctl/src/continuous.rs`) at the top of every cycle and again before each claim. A missing or expired login stops the run with `=== stopped: vendor login ===`, the login's own message (`claude login has expired. Run `claude` on the host, sign in with /login, then retry.`) and the fix, exit `EXIT_REFUSED`, and parks and claims nothing. Command: `cargo test --offline -p workctl an_expired_login_stops_the_run_and_parks_no_feature`. Output: `test tests::an_expired_login_stops_the_run_and_parks_no_feature ... ok`, `1 passed; 0 failed`. Defeat run: with the check made to return no refusal, the same test fails and shows the old behaviour, `NoProgress` twice, then `NeedsOperator` and `Parked { reason: Spin }`. Quota is unchanged: it still pauses dispatch with `VendorExhausted` and parks nothing. A login held by a credential manager is not checked up front, because it is fetched into a confined run, and keeps its old refusal. The installed build (`workctl 0.21.0 (bff23ee2)`) does not have this until the owner cuts a ctl release, so the condition is met in source and not yet in the build on `PATH`.

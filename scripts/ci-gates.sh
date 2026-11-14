@@ -356,6 +356,9 @@ step "CI configuration"
 # script and ci/select-packages.sh still answer for them.
 check python3 scripts/check-ci-config.py --selftest
 check python3 scripts/check-ci-config.py
+# The forgectl build on PATH reads the committed .forgectl.yaml (resume condition 7); it prints "not run" where none is installed.
+check bash scripts/check-forgectl-config-known.sh --selftest
+check bash scripts/check-forgectl-config-known.sh
 # The lane's TMPDIR stays inside the checkout: git stops at it and cargo does not count it as a member.
 check bash ci/tmpdir-discovery-selftest.sh
 
