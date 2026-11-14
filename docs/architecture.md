@@ -32,7 +32,7 @@ Each node in the graph carries:
 
 ## Nexum — Company Knowledge Graph
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: no crate depends on Nexum (4,895 lines); this section stays with a named consumer and milestone, or goes with the crate. If Nexum is kept, a feature adds `workspace_id` to `EdgeSemanticOptions` (`crates/nexum/src/query.rs`, issue 893). -->
+> Nexum is excluded from default builds and tests by the owner decision of 14 November 2026. It stays a workspace member and its code stays. No gate mode builds, lints or tests it. Ask for it by name: `cargo test -p nexum` and `cargo clippy -p nexum --all-targets -- -D warnings`. An open feature adds `workspace_id` to `EdgeSemanticOptions` (`crates/nexum/src/query.rs`, `nexum-edge-semantic-search-workspace-filter`).
 
 [`crates/nexum`](../crates/nexum) is the unified operational store for all company knowledge: product vision, requirements, source code, issues, behavioral traces, errors, and the causal links among them — under one schema and one clock. Agents are first-class writers: they record observations, candidate corrections, and outcomes directly into the graph. It is not a log or a warehouse — it is the shared ground truth that every agent, human, and service reasons against without crossing a system boundary.
 
@@ -40,14 +40,14 @@ Nexum is distinct from the Blueprint: where the Blueprint defines the rules agen
 
 ### How a test gets a database
 
-nexum's tests run under plain `cargo test -p nexum`, offline, as an unprivileged user, in the docker CI lane and on a developer host alike (`nexum-architecture-and-test-harness`). They split by need:
+nexum's tests run under plain `cargo test -p nexum`, offline, as an unprivileged user, on a developer host (`nexum-architecture-and-test-harness`). No CI gate runs them. They split by need:
 
 - **Unit tests** need no database and no weights.
-- **Database tests** get Postgres from melt testpg, through `nexum::testdb` (`crates/nexum/src/testdb.rs`, owned by nexum), and nowhere else. The cluster runs `PGVECTOR_IMAGE` (`melt/crates/melt-runtime/src/testpg.rs`): Postgres 16 with pgvector, pinned by digest, because the seed creates the `vector` extension. It runs as a plain process of the test's user, or as a container under root. In the CI lane the image comes from the node registry, which serves it by digest as `pgvector/pgvector:pg16` (`.forgectl.yaml`, `ci.oci_registry`). A pull by tag is refused there, and testpg refuses a reference without a digest anywhere.
+- **Database tests** get Postgres from melt testpg, through `nexum::testdb` (`crates/nexum/src/testdb.rs`, owned by nexum), and nowhere else. The cluster runs `PGVECTOR_IMAGE` (`melt/crates/melt-runtime/src/testpg.rs`): Postgres 16 with pgvector, pinned by digest, because the seed creates the `vector` extension. It runs as a plain process of the test's user, or as a container under root. Where a lane has no egress, the image comes from the node registry, which serves it by digest as `pgvector/pgvector:pg16` (`.forgectl.yaml`, `ci.oci_registry`). A pull by tag is refused there, and testpg refuses a reference without a digest anywhere.
   - `testdb::seeded()` hands each test its own database. The harness applies nexum's own test schema (`crates/nexum/seed/schema.sql`: `public.workspaces`, `forge.runtime_signals`, and the `nexum` schema) once per test binary into a template, and every database is a copy, so no test replays the seed or sees another's rows. The appliance master seed stays the production schema. The test seed has no row level security, because the tests connect as the cluster superuser. The test `seed_has_the_nexum_tables` fails when a table nexum uses is missing from it.
-- **Embedding tests** read the governed weights from `NEXUM_MODEL_DIR` (see "Model weights" below). The CI image carries them. A missing file or a wrong digest fails the test by name.
+- **Embedding tests** read the governed weights from `NEXUM_MODEL_DIR` (see "Model weights" below). The CI image does not carry them: a hand run installs them with `scripts/fetch-embed-weights.sh`. A missing file or a wrong digest fails the test by name.
 
-No test reads `DATABASE_URL`, no test is `#[ignore]`d, and no test starts a container with the Docker CLI or publishes a host port. A cluster that cannot start, a seed that fails, or missing weights fail the test, never skip it. `scripts/check-db-test-harness.py` enforces this in every gate mode. This replaces `ci/nexum-db-tests.sh`, which started a trust-auth superuser Postgres on a published host port from a floating tag.
+No test reads `DATABASE_URL`, no test is `#[ignore]`d, and no test starts a container with the Docker CLI or publishes a host port. A cluster that cannot start, a seed that fails, or missing weights fail the test, never skip it. `python3 scripts/check-db-test-harness.py` enforces this. No gate mode runs it, so run it by hand when nexum's tests change. This replaces `ci/nexum-db-tests.sh`, which started a trust-auth superuser Postgres on a published host port from a floating tag.
 
 ## AGE graph extension
 
@@ -113,7 +113,7 @@ Rejected alternatives:
 
 Nexum makes no network call to embed. It does not download weights at runtime. `hf-hub` is not a dependency.
 
-**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators and developers run it once per host. The CI job has no egress, so `ci/Dockerfile` runs the script at image build time into `/opt/embed-weights` and sets `NEXUM_MODEL_DIR` to it. The download happens at install or image build time, never at runtime and never in a test.
+**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators and developers run it once per host. The CI image no longer fetches the weights and sets no `NEXUM_MODEL_DIR` (14 November 2026). The download happens at install time, never at runtime and never in a test.
 
 **How nexum finds them.** The `NEXUM_MODEL_DIR` environment variable names the directory. `Embedder::new()` reads the three files from it. An unset variable is an error. A missing file is an error. There is no fallback to the network.
 
@@ -121,7 +121,6 @@ Nexum makes no network call to embed. It does not download weights at runtime. `
 
 - Nexum compiles the manifest into the binary. It reads each file into memory. It hashes those bytes with the `sha2` crate. It refuses a file whose digest differs. It then builds the model from the same bytes it hashed. A file cannot change between the check and the load.
 - The install script checks the same manifest with `sha256sum --strict -c`. It fails if any file still differs after the fetch.
-- The CI image copies the manifest and the lockfile before it runs the script, so a digest or revision change rebuilds that layer.
 
 **Changing the weights.** A new revision needs a superseding decision, as the standard above says. Update the revision in `models/embedding.lock`. Replace the digests in `models/embedding.sha256`. Re-embed every corpus.
 

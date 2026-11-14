@@ -82,18 +82,15 @@ awk '
 ' "$MANIFEST" > "$T1"
 reject_case "removed-row" "$T1"
 
-# SCOUT(orphan-code-keep-or-delete-decisions) TEST: decision pending: retarget this tamper to another crate's
-# coverage-truth.toml entry if Nexum is deleted.
-# ── Tamper 2: under-claim nexum tests_executed_in_ci (>0 -> 0) ────────────────
-T2="$TMPDIR/falsified-nexum.toml"
-# `ci` runs nexum's tests on melt testpg (nexum-architecture-and-test-harness).
-# Recording 0 while a gate runs them is an under-claim, and the check must reject it.
+# ── Tamper 2: under-claim sharp tests_executed_in_ci (>0 -> 0) ────────────────
+T2="$TMPDIR/falsified-sharp.toml"
+# `ci` runs sharp's tests. Recording 0 while a gate runs them is an under-claim, and the check must reject it.
 awk '
-  /^path = "crates\/nexum"/ { innexum=1 }
-  innexum && /^tests_executed_in_ci = / { sub(/= [0-9]+/, "= 0"); innexum=0 }
+  /^path = "crates\/sharp"/ { insharp=1 }
+  insharp && /^tests_executed_in_ci = / { sub(/= [0-9]+/, "= 0"); insharp=0 }
   { print }
 ' "$MANIFEST" > "$T2"
-reject_case "falsified-nexum-count" "$T2"
+reject_case "falsified-sharp-count" "$T2"
 
 # ── Tamper 3: over-claim migrated_in_ci on a crate with no seeded harness (fastenv false->true) ──
 T3="$TMPDIR/overclaim-crate.toml"
@@ -104,14 +101,14 @@ awk '
 ' "$MANIFEST" > "$T3"
 reject_case "overclaim-crate-migrated" "$T3"
 
-# ── Tamper 4: lie about migrated_in_ci (deny nexum's seed, which its harness applies) ──
-T4="$TMPDIR/falsified-migrated.toml"
+# ── Tamper 4: lie about compiled_in_ci (deny sharp's compile, which the gates' clippy does) ──
+T4="$TMPDIR/falsified-compiled.toml"
 awk '
-  /^path = "crates\/nexum"/ { innex=1 }
-  innex && /^migrated_in_ci = true/ { sub(/= true/, "= false"); innex=0 }
+  /^path = "crates\/sharp"/ { insharp=1 }
+  insharp && /^compiled_in_ci = true/ { sub(/= true/, "= false"); insharp=0 }
   { print }
 ' "$MANIFEST" > "$T4"
-reject_case "falsified-migrated" "$T4"
+reject_case "falsified-compiled" "$T4"
 
 # ── Sanity: confirm each tamper file actually differs from the original ───────
 for f in "$T1" "$T2" "$T3" "$T4"; do
@@ -124,21 +121,20 @@ done
 # ── A dropped test step must be caught ───────────────────────────────────────
 # check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
 # cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
-# manifest is untouched). The control keeps the sharp, nexum, fastenv, flow, and contextctl selectors and must pass. It
+# manifest is untouched). The control keeps the sharp, fastenv, flow, and contextctl selectors and must pass. It
 # names clippy, not cargo check, because clippy --all-targets is what compiles every crate in the
 # real gates. The guard drops sharp's, so the crates/sharp row over-claims and must be rejected.
 SYNTH_KEEP="$TMPDIR/gates-keep.sh"
 {
-  echo 'cargo clippy --workspace --all-targets -- -D warnings'
+  echo 'cargo clippy --workspace --all-targets --exclude nexum -- -D warnings'
   echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
-  echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
   echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
   echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
   echo 'if p["name"] == "contextctl" and os.path.dirname(rel) == os.path.join("crates", "contextctl"):'
 } > "$SYNTH_KEEP"
 if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "ok    [dropped-step:control] synthetic gates with the sharp, nexum, fastenv, flow, and contextctl selectors pass"
+  echo "ok    [dropped-step:control] synthetic gates with the sharp, fastenv, flow, and contextctl selectors pass"
 else
   echo "FAIL  [dropped-step:control] synthetic gates with every selector should pass but FAILED" >&2
   fail=1
@@ -146,9 +142,8 @@ fi
 
 SYNTH_DROP="$TMPDIR/gates-drop.sh"
 {
-  echo 'cargo clippy --workspace --all-targets -- -D warnings'
+  echo 'cargo clippy --workspace --all-targets --exclude nexum -- -D warnings'
   echo '# os.path.join("crates", "sharp") in a comment does not count'
-  echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
   echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
   echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
@@ -161,22 +156,27 @@ else
   echo "ok    [dropped-step] the crates/sharp row is rejected once the gates stop running it"
 fi
 
-# Gates that stop running nexum's tests, with the manifest still saying they run, are
-# an over-claim, and nexum's seed is no longer applied by any harness CI runs. Both must be rejected.
-SYNTH_NEXUM="$TMPDIR/gates-nexum-dropped.sh"
+# nexum is outside every gate (owner decision, 14 November 2026). Gates that select nexum's tests while the manifest
+# says 0, or that clippy it while the manifest says it is not compiled, make the manifest a lie and must be rejected.
+SYNTH_NEXUM_SEL="$TMPDIR/gates-nexum-selected.sh"
 {
-  echo 'cargo clippy --workspace --all-targets -- -D warnings'
-  echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
-  echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
-  echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
-  echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
-  echo 'if p["name"] == "contextctl" and os.path.dirname(rel) == os.path.join("crates", "contextctl"):'
-} > "$SYNTH_NEXUM"
-if CI_GATES_OVERRIDE="$SYNTH_NEXUM" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "FAIL  [nexum-dropped] the gates no longer run nexum's tests but the check PASSED" >&2
+  cat "$SYNTH_KEEP"
+  echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
+} > "$SYNTH_NEXUM_SEL"
+if CI_GATES_OVERRIDE="$SYNTH_NEXUM_SEL" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
+  echo "FAIL  [nexum-selected] the gates run nexum's tests but the check PASSED" >&2
   fail=1
 else
-  echo "ok    [nexum-dropped] the nexum row is rejected once the gates stop running them"
+  echo "ok    [nexum-selected] the nexum row is rejected once a gate selects its tests"
+fi
+
+SYNTH_NEXUM_CLIPPY="$TMPDIR/gates-nexum-clippy.sh"
+sed 's/ --exclude nexum//' "$SYNTH_KEEP" > "$SYNTH_NEXUM_CLIPPY"
+if CI_GATES_OVERRIDE="$SYNTH_NEXUM_CLIPPY" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
+  echo "FAIL  [nexum-compiled] the gates compile nexum but the check PASSED" >&2
+  fail=1
+else
+  echo "ok    [nexum-compiled] the nexum row is rejected once a gate compiles it"
 fi
 
 if [ "$fail" -ne 0 ]; then

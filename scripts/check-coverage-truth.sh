@@ -178,7 +178,10 @@ if "ci/select-packages.sh" in gates_text:
 ci_text = "\n".join(ci_texts)
 
 # clippy --all-targets type-checks every target cargo check would, so either compiles every crate.
-crates_compiled = bool(re.search(r"cargo (check|clippy) --workspace --all-targets", gates_text))
+_cm = re.search(r"cargo (?:check|clippy) --workspace --all-targets([^\n]*)", gates_text)
+crates_compiled = bool(_cm)
+# A crate the gate command names in `--exclude` is not compiled by it.
+compile_excluded = set(re.findall(r"--exclude\s+([A-Za-z0-9_-]+)", _cm.group(1))) if _cm else set()
 
 # migrated_in_ci reality: a gate script applies the unit's seed or migrations.
 migrated_paths = set()
@@ -295,7 +298,7 @@ for idx, row in enumerate(units):
 
     # compiled_in_ci reality: the gates' `cargo check --workspace` or `cargo clippy --workspace
     # --all-targets` compiles every crate. Nothing typechecks a package.
-    real_compiled = crates_compiled if top == "crates" else False
+    real_compiled = (crates_compiled and os.path.basename(path) not in compile_excluded) if top == "crates" else False
     if row["compiled_in_ci"] != real_compiled:
         err(
             f"{tag}: compiled_in_ci={row['compiled_in_ci']} but reality is "
