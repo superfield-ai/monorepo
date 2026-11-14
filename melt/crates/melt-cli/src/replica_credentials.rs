@@ -24,8 +24,13 @@
 //!   of the create.
 //!
 //! The socket serves one replica. Its file is mode 0600 and the lease policy admits only this process's uid, the
-//! uid a native replica runs as (the spec's `user` is not mapped on the native provider). Whether the socket
-//! reaches inside a real fastenv job is not observed: the provider does not mount job paths yet.
+//! uid a native replica runs as (the spec's `user` is not mapped on the native provider), so the uid cannot tell
+//! two replicas apart. The boundary is the peer's process (feature
+//! `melt-deploy-replica-lease-sockets-not-cross-readable`): a [`ReplicaProcessBinding`] names the root process of
+//! each incarnation, and the lease server admits a connection only when the kernel's `SO_PEERCRED` pid is that
+//! process or one of its descendants. A provider that cannot name an incarnation's process gets no secret scope
+//! served to a scaled service. Whether the socket reaches inside a real fastenv job is not observed: the provider
+//! does not mount job paths yet.
 
 use fastenv::backend::IncarnationId;
 use fastenv::reservations::Replica;
@@ -242,6 +247,45 @@ fn own_uid() -> Result<u32, String> {
         .map_err(|e| format!("cannot read this process's uid: {e}"))
 }
 
+/// What a provider tells the scheduler about the processes of one incarnation: the root of its process tree.
+/// The lease socket of an incarnation admits a peer only when that peer's pid is this root or descends from it.
+pub trait ReplicaProcessBinding: Send + Sync {
+    /// The pid of the incarnation's root process, or `None` when it is not running or not known (the peer is then
+    /// refused).
+    fn root_pid(&self, incarnation: &str) -> Option<u32>;
+}
+
+/// True when `pid` is `root` or has `root` among its ancestors, read from `/proc/<pid>/stat` (the kernel's parent
+/// chain, not anything the process says). A pid that cannot be read is not a descendant.
+pub fn pid_descends_from(pid: u32, root: u32) -> bool {
+    let mut cur = pid;
+    // A chain longer than this is a loop or not a process tree of ours.
+    for _ in 0..4096 {
+        if cur == root {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            return false;
+        };
+        // `pid (comm) state ppid ...`: comm may hold spaces and parentheses, so cut after the last `)`.
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+            return false;
+        };
+        match rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|p| p.parse::<u32>().ok())
+        {
+            Some(ppid) => cur = ppid,
+            None => return false,
+        }
+    }
+    false
+}
+
 /// One incarnation's enrollment, as kept on disk. It holds no key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enrolled {
@@ -258,6 +302,8 @@ pub struct QueueReplicaCredentials {
     socket_dir: PathBuf,
     record: PathBuf,
     uid: u32,
+    /// Names the process each incarnation's socket admits. `None` on a provider that cannot, which refuses secrets.
+    binding: Option<Arc<dyn ReplicaProcessBinding>>,
     /// The scaled service's secrets: name to host file. Read each time a replica is served.
     secrets: BTreeMap<String, PathBuf>,
     /// Incarnation to enrollment, mirrored in `record`.
@@ -267,6 +313,9 @@ pub struct QueueReplicaCredentials {
     /// A defeat run's switch: issue and serve, but never enroll. Tests only.
     #[cfg(test)]
     skip_enrollment: std::sync::atomic::AtomicBool,
+    /// A defeat run's switch: serve without the process gate, as the scheduler uid alone. Tests only.
+    #[cfg(test)]
+    skip_process_gate: std::sync::atomic::AtomicBool,
 }
 
 impl QueueReplicaCredentials {
@@ -313,18 +362,53 @@ impl QueueReplicaCredentials {
             socket_dir,
             record,
             uid: own_uid()?,
+            binding: None,
             secrets: BTreeMap::new(),
             enrolled: Mutex::new(enrolled),
             served: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             skip_enrollment: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            skip_process_gate: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    /// Serve each of `secrets` (name to host file) on every replica's socket under its own scope.
-    pub fn with_secrets(mut self, secrets: BTreeMap<String, PathBuf>) -> QueueReplicaCredentials {
-        self.secrets = secrets;
+    /// Bind each replica's socket to its incarnation's process through `binding`. Call before `with_secrets`.
+    /// No production provider supplies one yet (the fastenv capability `incarnation-root-pid`), so only tests call it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_process_binding(
+        mut self,
+        binding: Arc<dyn ReplicaProcessBinding>,
+    ) -> QueueReplicaCredentials {
+        self.binding = Some(binding);
         self
+    }
+
+    /// Serve each of `secrets` (name to host file) on every replica's socket under its own scope. Refused by name
+    /// when there are secrets and the provider gives no process binding: every native replica runs as the
+    /// scheduler's uid, so without the binding a replica could lease another's secrets from its socket.
+    pub fn with_secrets(
+        mut self,
+        secrets: BTreeMap<String, PathBuf>,
+    ) -> Result<QueueReplicaCredentials, String> {
+        if !secrets.is_empty() && self.binding.is_none() {
+            return Err(format!(
+                "secrets {:?}: the fastenv provider cannot name the process of an incarnation \
+                 (capability `incarnation-root-pid`, fastenv feature `fastenv-incarnation-root-pid`), so the \
+                 scheduler cannot keep one replica off another's lease socket and serves no secret scope to a \
+                 scaled service",
+                secrets.keys().collect::<Vec<_>>()
+            ));
+        }
+        self.secrets = secrets;
+        Ok(self)
+    }
+
+    /// The defeat run: serve every later replica's socket without the process gate.
+    #[cfg(test)]
+    pub fn defeat_skip_process_gate(&self) {
+        self.skip_process_gate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The defeat run: every later replica gets its certificate and its socket, and is never enrolled.
@@ -407,9 +491,25 @@ impl QueueReplicaCredentials {
                 .put(&secret_scope(name), &bytes)
                 .map_err(|e| format!("secret {name}: lease store: {e:?}"))?;
         }
-        let handle = LeaseServer::bind(&path, Arc::new(store), ServerOptions::default())
+        let mut server = LeaseServer::bind(&path, Arc::new(store), ServerOptions::default())
             .map_err(|e| format!("cannot bind {}: {e}", path.display()))?
-            .with_log(Arc::new(|_: &str| {}))
+            .with_log(Arc::new(|_: &str| {}));
+        #[cfg(test)]
+        let gated = !self
+            .skip_process_gate
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let gated = true;
+        if let (true, Some(binding)) = (gated, self.binding.clone()) {
+            let (inc, uid) = (inc.to_owned(), self.uid);
+            server = server.with_peer_gate(Arc::new(move |pid, peer_uid| {
+                peer_uid == uid
+                    && binding
+                        .root_pid(&inc)
+                        .is_some_and(|root| pid_descends_from(pid, root))
+            }));
+        }
+        let handle = server
             .spawn()
             .map_err(|e| format!("cannot serve {}: {e}", path.display()))?;
         // Replacing an earlier handle of this replica drops it, which stops that socket first.
@@ -510,7 +610,26 @@ impl ReplicaCredentials for QueueReplicaCredentials {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil, secret_name_refusals, secret_scope, secret_scope_env};
+    use super::{civil, pid_descends_from, secret_name_refusals, secret_scope, secret_scope_env};
+
+    #[test]
+    fn a_pid_descends_from_itself_and_its_parent_and_not_from_a_sibling() {
+        let me = std::process::id();
+        assert!(pid_descends_from(me, me));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut sibling = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(pid_descends_from(child.id(), me));
+        assert!(!pid_descends_from(child.id(), sibling.id()));
+        assert!(!pid_descends_from(me, child.id()));
+        let _ = (child.kill(), sibling.kill(), child.wait(), sibling.wait());
+        assert!(!pid_descends_from(u32::MAX - 1, me));
+    }
 
     #[test]
     fn a_secret_name_maps_to_its_scope_and_variable_and_clashes_are_refused() {

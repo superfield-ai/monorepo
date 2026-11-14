@@ -1288,7 +1288,21 @@ Choice: a scaled service may name `secrets`. Each stays a host file. The schedul
 
 Alternatives: one variable listing every scope (harder for a worker to read one secret by name); the secret name as the scope (a secret named `queue-worker` would shadow the credential); a file mount as for an unscaled service (deploy.md forbids a long-lived secret file in a replica).
 
-Limit: native replicas share the scheduler's uid, so the policy cannot tell replicas apart. The per-replica socket path is the boundary.
+Limit: native replicas share the scheduler's uid, so the policy cannot tell replicas apart. The per-replica socket path is the boundary. Amended 2026-11-14 below: the socket is also bound to the replica's process, and a provider that cannot name it gets no secret scope.
+
+## 2026-11-14: a replica's lease socket admits only that replica's process tree
+
+Status: engineering choice for feature `melt-deploy-replica-lease-sockets-not-cross-readable`, decided from canon with no owner question. It amends the 2026-11-13 entry above, whose Limit left the socket path as the only boundary between replicas.
+
+Choice: option (c). Each replica's lease server takes a peer gate, and the scheduler installs one built from the provider's `ReplicaProcessBinding`: the root pid of the replica's incarnation. A connection is served only when the uid is the scheduler's and the kernel's `SO_PEERCRED` pid is that root or descends from it, read from the kernel's parent chain in `/proc`. Any other peer has its connection closed before it sends a byte the server reads, so the lease policy never runs for it. The check is made when the peer connects, so it needs no pid at `enroll` time. The path in `MELT_CRED_SOCKET` is no longer a boundary: a replica that names another's path is refused.
+
+Where the provider cannot name an incarnation's process, which is the fastenv provider today, the scheduler refuses by name to serve a secret scope to a scaled service (`with_secrets` fails naming the capability `incarnation-root-pid`) instead of serving it with the shared-uid limit. The queue-worker certificate is still served on that provider on the uid check alone, and the same capability closes it. The capability is filed as the fastenv feature `fastenv-incarnation-root-pid`.
+
+Alternatives: (a) a uid per replica needs fastenv to map one, and the native provider does not. (b) A job that mounts only its own socket needs the provider to mount job paths, which it does not yet, and until then it rests on a replica not naming another's host path, which is refused as a mechanism. Pid binding needs nothing from the provider but the root pid.
+
+Limit: the pid chain is the kernel's, but a replica that reparents a process into another replica's tree is out of reach of this check. A pid is reused only after the process exits, and the socket stops once its incarnation stops.
+
+Consequence: built and tested over the double and the stub in `crates/melt-cli/src/scheduler_wiring.rs` and `crates/melt-cred/src/socket.rs`. Canonical: `docs/design/deploy.md`, "Replica credentials".
 
 ## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported
 

@@ -850,7 +850,7 @@ impl ScaleDeps for ProductionDeps {
                 &cfg.scale.agent_type,
                 &cfg.state_dir,
             )?
-            .with_secrets(cfg.secrets.clone()),
+            .with_secrets(cfg.secrets.clone())?,
         ))
     }
 }
@@ -1791,8 +1791,45 @@ pub(crate) mod tests {
         pub(super) watch: Option<Arc<Watch>>,
         /// The defeat run: replicas get a certificate and a socket and are never enrolled.
         pub(super) skip_enrollment: bool,
+        /// The defeat run: sockets are served without the process gate (the scheduler uid alone).
+        pub(super) skip_process_gate: bool,
+        /// The provider double's answer to "which process is this incarnation": see [`TestBinding`].
+        pub(super) binding: Arc<TestBinding>,
         /// The credentials the last loop was wired with, for the assertions.
         pub(super) creds: Mutex<Option<Arc<crate::replica_credentials::QueueReplicaCredentials>>>,
+    }
+
+    /// The provider's process binding for the double, whose replicas have no process of their own. By default every
+    /// incarnation is this test process. A test that runs a replica as a child process names its pid instead.
+    pub(super) struct TestBinding {
+        fallback: Mutex<Option<u32>>,
+        roots: Mutex<std::collections::BTreeMap<String, u32>>,
+    }
+
+    impl TestBinding {
+        pub(super) fn all_in(pid: u32) -> TestBinding {
+            TestBinding {
+                fallback: Mutex::new(Some(pid)),
+                roots: Mutex::new(Default::default()),
+            }
+        }
+        /// No incarnation has a process until `set` names one.
+        pub(super) fn none_until_set(&self) {
+            *self.fallback.lock().unwrap() = None;
+        }
+        pub(super) fn set(&self, incarnation: &IncarnationId, pid: u32) {
+            self.roots
+                .lock()
+                .unwrap()
+                .insert(incarnation.to_string(), pid);
+        }
+    }
+
+    impl crate::replica_credentials::ReplicaProcessBinding for TestBinding {
+        fn root_pid(&self, incarnation: &str) -> Option<u32> {
+            let named = self.roots.lock().unwrap().get(incarnation).copied();
+            named.or(*self.fallback.lock().unwrap())
+        }
     }
 
     pub(super) fn test_deps(
@@ -1810,6 +1847,8 @@ pub(crate) mod tests {
             pki_dir: pki.dir.0.clone(),
             watch: None,
             skip_enrollment: false,
+            skip_process_gate: false,
+            binding: Arc::new(TestBinding::all_in(std::process::id())),
             creds: Mutex::new(None),
         }
     }
@@ -1905,9 +1944,14 @@ pub(crate) mod tests {
                 &cfg.scale.agent_type,
                 &cfg.state_dir,
             )?
-            .with_secrets(cfg.secrets.clone());
+            .with_process_binding(Arc::clone(&self.binding)
+                as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>)
+            .with_secrets(cfg.secrets.clone())?;
             if self.skip_enrollment {
                 c.defeat_skip_enrollment();
+            }
+            if self.skip_process_gate {
+                c.defeat_skip_process_gate();
             }
             let c = Arc::new(c);
             *self.creds.lock().unwrap() = Some(Arc::clone(&c));
@@ -2459,6 +2503,186 @@ pub(crate) mod tests {
                 assert!(!line.contains(v), "an event line holds a secret: {line}");
             }
         }
+    }
+
+    /// The replica process of the cross-replica tests. Run by the test below as a child of the test binary, so the
+    /// kernel reports a pid of its own. Without `XH_SOCKETS` it does nothing, as in a normal test run.
+    #[test]
+    fn cross_replica_helper_process() {
+        use melt_worker::replica_lease::read_scope;
+        let Ok(spec) = std::env::var("XH_SOCKETS") else {
+            return;
+        };
+        // `<who>@<socket>=<secret scope>` entries, tried in order.
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        for part in spec.split(';') {
+            let (who, rest) = part.split_once('@').unwrap();
+            let (socket, secret_scope) = rest.split_once('=').unwrap();
+            for scope in ["queue-worker", secret_scope] {
+                match read_scope(Path::new(socket), scope) {
+                    Ok(b) => println!(
+                        "XH {who} {scope} ok {}",
+                        String::from_utf8_lossy(b.expose())
+                    ),
+                    Err(e) => println!("XH {who} {scope} refused {e}"),
+                }
+            }
+        }
+    }
+
+    /// Two replicas of one scaled service, each with a root process of its own. Replica B's process tries replica
+    /// A's socket and then its own. Returns one `XH <whose socket> <scope> ok <bytes> | refused <why>` line per try,
+    /// and the secret's bytes.
+    fn two_replicas_cross_read(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
+        const MODEL_KEY: &str = "sk-model-5b19e0c47a2d83f6";
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        deps.skip_process_gate = defeat_no_gate;
+        deps.binding.none_until_set();
+        let host = tmp("melt-xrep-host");
+        std::fs::write(host.0.join("model-key"), MODEL_KEY).unwrap();
+        let dir = tmp("melt-xrep");
+        let spec = scaled_spec(
+            &dir.0,
+            &format!(
+                "    scale: {{min: 2, max: 2}}\n    secrets: {{model-key: {}}}\n",
+                host.0.join("model-key").display()
+            ),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&stop),
+        );
+        let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let ran = AtomicBool::new(false);
+        let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
+            let ready: Vec<(String, IncarnationId)> = dbl
+                .running()
+                .into_iter()
+                .filter(|(id, _)| r.ready.contains(id))
+                .collect();
+            if ready.len() == 2 && !ran.swap(true, Ordering::SeqCst) {
+                let ((_, a), (_, b)) = (&ready[0], &ready[1]);
+                let (env_a, env_b) = (dbl.env_of(a), dbl.env_of(b));
+                // Replica A's process: any process that is not B's. Replica B's process: the helper.
+                let mut a_proc = std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap();
+                deps.binding.set(a, a_proc.id());
+                let sockets = format!(
+                    "A@{}={};B@{}={}",
+                    env_a[melt_worker::replica_lease::ENV_CRED_SOCKET],
+                    env_a["MELT_SECRET_SCOPE_MODEL_KEY"],
+                    env_b[melt_worker::replica_lease::ENV_CRED_SOCKET],
+                    env_b["MELT_SECRET_SCOPE_MODEL_KEY"],
+                );
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "scheduler_wiring::tests::cross_replica_helper_process",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("XH_SOCKETS", sockets)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                deps.binding.set(b, child.id());
+                {
+                    use std::io::Write;
+                    writeln!(child.stdin.take().unwrap(), "go").unwrap();
+                }
+                let o = child.wait_with_output().unwrap();
+                assert!(o.status.success(), "the helper process failed");
+                let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                out.lock().unwrap().extend(
+                    // The first line follows the harness's `test <name> ...` prefix, so cut at the marker.
+                    text.lines()
+                        .filter_map(|l| l.find("XH ").map(|i| l[i..].to_owned())),
+                );
+                let _ = a_proc.kill();
+                let _ = a_proc.wait();
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        (out.into_inner().unwrap(), MODEL_KEY)
+    }
+
+    /// Evidence class: ADVISORY. The double provider, the stub API server, the production authority and the
+    /// production `QueueReplicaCredentials` with real lease sockets. Replica B is a real child process.
+    #[test]
+    fn a_replica_cannot_lease_any_scope_from_another_replicas_socket() {
+        let (lines, key) = two_replicas_cross_read(false);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let cross: Vec<_> = lines.iter().filter(|l| l.starts_with("XH A ")).collect();
+        assert_eq!(cross.len(), 2, "{lines:?}");
+        for l in &cross {
+            assert!(l.contains(" refused "), "{lines:?}");
+            assert!(!l.contains(key), "{lines:?}");
+        }
+        // Replica B still leases its own scopes.
+        let own: Vec<_> = lines.iter().filter(|l| l.starts_with("XH B ")).collect();
+        assert_eq!(own.len(), 2, "{lines:?}");
+        assert!(own.iter().all(|l| l.contains(" ok ")), "{lines:?}");
+        assert!(own.iter().any(|l| l.ends_with(key)), "{lines:?}");
+    }
+
+    /// Defeat run: with the process gate off (the scheduler uid alone, one directory), replica B reads replica A's
+    /// secret from A's socket, which is the finding this feature closes.
+    #[test]
+    fn defeat_run_without_the_process_gate_replica_b_reads_replica_as_secret() {
+        let (lines, key) = two_replicas_cross_read(true);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("XH A secret/model-key ok ") && l.ends_with(key)),
+            "{lines:?}"
+        );
+    }
+
+    /// A provider that cannot name an incarnation's process serves no secret scope to a scaled service, by name.
+    #[test]
+    fn a_provider_without_a_process_binding_refuses_secrets_by_name() {
+        let pki = Pki::new();
+        let dir = tmp("melt-xrep-refuse");
+        let pem = |n: &str| std::fs::read_to_string(pki.dir.0.join(n)).unwrap();
+        let ca = crate::replica_credentials::WorkerCa::from_pem(
+            &pem("ca.pem"),
+            &pem("ca.key"),
+            &pem("ca.pem"),
+        )
+        .unwrap();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let deps = test_deps(&Dbl::default(), stb.server.local_addr(), ctrl, &pki);
+        let c = crate::replica_credentials::QueueReplicaCredentials::new(
+            ca,
+            Arc::new(deps.queue().unwrap()),
+            "tenant_a",
+            "render",
+            &dir.0,
+        )
+        .unwrap();
+        let secrets =
+            std::collections::BTreeMap::from([("model-key".to_owned(), PathBuf::from("/x"))]);
+        let e = c.with_secrets(secrets).err().expect("refused");
+        assert!(
+            e.contains("incarnation-root-pid") && e.contains("model-key"),
+            "{e}"
+        );
     }
 
     struct DrainRun {
