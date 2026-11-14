@@ -1856,3 +1856,109 @@ steps:
         let db = Database::load(&db_path).unwrap();
         assert_eq!(db.features["auth"].claimed_by, None, "no feature is claimed");
     }
+
+    /// A repo on branch `feature/auth` with one commit, so the branch head
+    /// can be observed, and a forge that finds it as `auth`'s worktree and
+    /// logs every `sync-all`.
+    fn coded_repo_forge(store: &TempStore) -> (String, std::path::PathBuf) {
+        let repo = store.dir().join("auth-worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "feature/auth"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "coded"]);
+        let syncs = store.dir().join("coded-sync-calls.log");
+        let body = format!(
+            "case \"$1\" in\n  find-worktree) echo \"$2: {}\" ;;\n  sync-all) echo sync >> '{}' ;;\n  *) exit 0 ;;\nesac",
+            repo.display(),
+            syncs.display()
+        );
+        (fake_forge(store, "forge", &body).display().to_string(), syncs)
+    }
+
+    /// A coded feature: commits on its branch, CI never run on its head.
+    fn coded_feature_without_ci() -> Feature {
+        Feature {
+            dependencies: Vec::new(),
+            draft: false,
+            mergeable: true,
+            branch_sha: Some("a".repeat(40)),
+            ci_checks_green: false,
+            ci_head_sha: None,
+            ..work_feature()
+        }
+    }
+
+    /// `workctl-resume-coded-feature-without-green-ci-runs-ci`: an agent that
+    /// would reply DONE with no commit, on a head with no green CI, still gets
+    /// the head synced for CI. No agent round runs for it.
+    #[test]
+    fn an_agent_replying_done_with_no_commit_on_a_head_without_green_ci_still_gets_ci() {
+        let store = TempStore::new("coded-no-ci");
+        let (forge, syncs) = coded_repo_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", "DONE a");
+        db.add_feature(coded_feature_without_ci());
+        db.save(&db_path).unwrap();
+
+        let mut cfg = merge_dispatch(forge, Vec::new());
+        cfg.flow = "test-flow".to_string();
+        cfg.merge = false;
+        cfg.worktree = true;
+        let outcome = dispatch_one_unit(db_path.clone(), "auth".to_string(), cfg, TEST_CALLER.to_string());
+
+        let sync_calls = std::fs::read_to_string(&syncs).unwrap_or_default();
+        assert!(sync_calls.contains("sync"), "sync-all must run for CI: {outcome:?}");
+        if let DispatchOutcome::NoProgress(why) = &outcome {
+            assert!(!why.contains("sync and CI skipped"), "CI must not be skipped: {why}");
+        }
+        let db = Database::load(&db_path).unwrap();
+        assert!(db.flow_executions.is_empty(), "no agent round may run for a head owed CI");
+    }
+
+    fn coded(head: &str) -> Feature {
+        Feature {
+            branch_sha: Some(head.to_string()),
+            ..coded_feature_without_ci()
+        }
+    }
+
+    #[test]
+    fn a_coded_head_with_no_ci_on_it_is_owed_ci() {
+        assert!(crate::round_outcome::ci_owed(&coded("h1")));
+        let mut stale = coded("h2");
+        stale.ci_head_sha = Some("h1".to_string());
+        assert!(crate::round_outcome::ci_owed(&stale), "CI ran on an older head");
+        let mut lost = coded("h1");
+        lost.ci_head_sha = Some("h1".to_string());
+        lost.ci_interrupted = true;
+        assert!(crate::round_outcome::ci_owed(&lost), "a lost run is not a verdict");
+    }
+
+    #[test]
+    fn a_green_failed_draft_or_uncoded_head_is_not_owed_ci() {
+        let mut green = coded("h1");
+        green.ci_head_sha = Some("h1".to_string());
+        green.ci_checks_green = true;
+        assert!(!crate::round_outcome::ci_owed(&green));
+        let mut red = coded("h1");
+        red.ci_head_sha = Some("h1".to_string());
+        assert!(!crate::round_outcome::ci_owed(&red), "a failed head goes to the agent, not back to CI");
+        let mut draft = coded("h1");
+        draft.draft = true;
+        assert!(!crate::round_outcome::ci_owed(&draft));
+        let mut uncoded = coded("h1");
+        uncoded.branch_sha = None;
+        assert!(!crate::round_outcome::ci_owed(&uncoded));
+    }
