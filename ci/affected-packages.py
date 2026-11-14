@@ -36,7 +36,17 @@ relative to the workspace root (`ci-selector-includes-working-tree-and-runtime-r
   reads = ["ctl/scripts/install-flowd.sh"]
 
 A path is a file or a directory, and a directory covers everything under it. A changed path under one selects the
-declaring package, beside whatever else the change selects. `--check-builds` fails when a declared path does not exist,
+declaring package, beside whatever else the change selects, and everything that depends on it.
+
+A test that only walks files as data, such as a source scan for a banned call, declares them under `scans` instead:
+
+  [package.metadata.ci]
+  scans = ["ctl/crates", "ctl/src"]
+
+A changed path under a `scans` path selects the declaring package alone. Its dependents compile and run the package's
+code, never the files its test walks, so a scanned file cannot change their result. Use `reads` when shipped code, not
+just a test, consumes the file at run time. A package that depends on the changed package, or owns the file, is still
+selected through that edge. `--check-builds` fails when a declared path does not exist,
 so a typo cannot hide a reader.
 
 Blueprint is a lane: its Python and
@@ -165,11 +175,11 @@ def load_nodes(root, package_json_paths):
 
 def package_graph(meta, nodes=None):
     """The package graph the selector walks: ({name: dir}, {name: set of names that depend on it},
-    {declared run-time read path: set of names that read it}).
+    {declared run-time read path: set of names that read it}, {declared scan path: set of names that scan it}).
 
     Cargo edges come from the manifests (normal, dev and build), the `builds` list and the `bun` list are declared
     next to the code, and a bun package depends on the package.json packages it names. `nodes` are the bun packages,
-    keyed `bun:<name>`. The read paths are the `reads` lists, declared next to the code.
+    keyed `bun:<name>`. The read paths are the `reads` lists and the scan paths the `scans` lists, declared next to the code.
     """
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
@@ -184,11 +194,14 @@ def package_graph(meta, nodes=None):
 
     rdeps = {name: set() for name in dirs}
     reads = {}
+    scans = {}
     by_node_name = {n["name"]: nid for nid, n in nodes.items()}
     for p in pkgs.values():
         ci = (p.get("metadata") or {}).get("ci", {})
         for path in ci.get("reads", []):
             reads.setdefault(path.rstrip("/"), set()).add(p["name"])
+        for path in ci.get("scans", []):
+            scans.setdefault(path.rstrip("/"), set()).add(p["name"])
         edges = [d["name"] for d in p["dependencies"]] + list(ci.get("builds", []))
         for dep in edges:
             if dep in rdeps and dep != p["name"]:
@@ -201,7 +214,7 @@ def package_graph(meta, nodes=None):
             if dep in by_node_name and by_node_name[dep] != nid:
                 rdeps[by_node_name[dep]].add(nid)
 
-    return dirs, rdeps, reads
+    return dirs, rdeps, reads, scans
 
 
 def run_readers(reads, path):
@@ -225,7 +238,7 @@ def closures(meta, nodes=None):
     Returns {"packages": {name: {"dir": dir, "closure": [names, sorted]}}, "lanes": [...]}.
     """
     # The `reads` paths are not packages, so the closure (a list of package names) cannot name them.
-    dirs, rdeps, _ = package_graph(meta, nodes)
+    dirs, rdeps, _, _ = package_graph(meta, nodes)
     deps = {name: set() for name in dirs}
     for dep, users in rdeps.items():
         for user in users:
@@ -247,7 +260,7 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
 
     Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
     """
-    dirs, rdeps, reads = package_graph(meta, nodes)
+    dirs, rdeps, reads, scans = package_graph(meta, nodes)
 
     reader_pkgs = {}
     for path in readers:
@@ -264,7 +277,12 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
         }
 
     seeds, lanes = {}, []
+    scan_only = {}  # name -> the changed files only its own tests scan: the package, and none of its dependents
     for path in changed:
+        # A test that walks this file as data (`scans`) is re-run, and nothing downstream of its package is: the file
+        # is the test's input, not code a dependent compiles or runs (`workctl-resume-ci-gate-under-ten-minutes`).
+        for r in sorted(run_readers(scans, path)):
+            scan_only.setdefault(r, []).append(f"{path} (a file {r} scans in its own tests)")
         # A test that reads this file at run time is reached by it, wherever the file itself is placed (CTL-N-4).
         for r in sorted(run_readers(reads, path)):
             seeds.setdefault(r, []).append(f"{path} (a file {r} reads at run time)")
@@ -283,6 +301,7 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
         return everything(f"{path} sits in no package, lane or document the graph can place, so it can affect any test")
 
     why = {}  # name -> (parent or None, the changed seed that reached it)
+    scanned = {n: f for n, f in scan_only.items() if n not in seeds}
     stack = []
     for s in sorted(seeds):
         why[s] = (None, s)
@@ -306,6 +325,9 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
     for n in sorted(scope):
         if n in why:
             packages[n] = {"selected": True, "reason": reason(n)}
+        elif n in scanned:
+            more = f" and {len(scanned[n]) - 1} more" if len(scanned[n]) > 1 else ""
+            packages[n] = {"selected": True, "reason": f"changed: {scanned[n][0]}{more}"}
         else:
             packages[n] = {
                 "selected": False,
@@ -344,9 +366,10 @@ def check_builds(meta, nodes=None):
         for b in ci.get("bun", []):
             if nodes is not None and b not in node_names:
                 bad.append(f"{p['name']} declares bun = [{b!r}], which is no package.json package in this repository")
-        for r in ci.get("reads", []):
-            if not os.path.exists(os.path.join(root, r)):
-                bad.append(f"{p['name']} declares reads = [{r!r}], which is no file or directory in this workspace")
+        for key in ("reads", "scans"):
+            for r in ci.get(key, []):
+                if not os.path.exists(os.path.join(root, r)):
+                    bad.append(f"{p['name']} declares {key} = [{r!r}], which is no file or directory in this workspace")
         pdir = os.path.dirname(p["manifest_path"])
         known = {d["name"] for d in p["dependencies"]} | set(ci.get("builds", []))
         known.add(p["name"])
@@ -598,6 +621,21 @@ def selftest():
     sel4 = selection(meta4, ["crates/leaf/scripts/x.sh"], scope, readers, nodes=nodes)
     assert sel4["packages"]["other"]["reason"] == (
         "changed: crates/leaf/scripts/x.sh (a file other reads at run time)"), sel4["packages"]["other"]
+    # A scan: `leaf` has a test that walks `other`'s sources as data, and `mid` and `top` depend on leaf. A change there
+    # selects leaf and other alone. The same path declared as `reads` also selects leaf's dependents, so the
+    # narrowing is the `scans` key and nothing else. Leaf's own source still reaches its dependents.
+    meta5 = json.loads(json.dumps(meta))
+    meta5["packages"][0]["metadata"] = {"ci": {"scans": ["melt/crates/other/src"]}}
+    got, _ = affected(meta5, ["melt/crates/other/src/a.rs"], scope, readers, nodes=nodes)
+    assert got == ["other"], got
+    scope5 = scope + ["leaf"]
+    got, _ = affected(meta5, ["melt/crates/other/src/a.rs"], scope5, readers, nodes=nodes)
+    assert got == ["leaf", "other"], got
+    got, _ = affected(meta5, ["crates/leaf/src/lib.rs"], scope5, readers, nodes=nodes)
+    assert got == ["leaf", "mid", "top"], got
+    meta5["packages"][0]["metadata"] = {"ci": {"reads": ["melt/crates/other/src"]}}
+    got, _ = affected(meta5, ["melt/crates/other/src/a.rs"], scope5, readers, nodes=nodes)
+    assert got == ["leaf", "mid", "other", "top"], got
     # A declared read of a lane file selects the reader too, and the lane still runs.
     meta4["packages"][3]["metadata"] = {"ci": {"reads": ["blueprint/engine"]}}
     assert run(["blueprint/engine/serve.ts"]) == []

@@ -4,9 +4,9 @@ version = "0.21.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
-# Run-time reads (ci/affected-packages.py): native_wire_tests.rs (ctl_manifests) reads every ctl crate's Cargo.toml.
+# Scans (ci/affected-packages.py): native_wire_tests.rs (ctl_manifests) walks every ctl crate's Cargo.toml as data.
 [package.metadata.ci]
-reads = ["ctl/Cargo.toml", "ctl/crates"]
+scans = ["ctl/Cargo.toml", "ctl/crates"]
 
 [dependencies]
 # For `SandboxConfig`: the one persisted knob-set this crate turns into a
