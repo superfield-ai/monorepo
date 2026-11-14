@@ -155,6 +155,7 @@ fn caps() -> Capabilities {
         logs: false,
         bounds: Bounds::default(),
         incarnation_env: true,
+        incarnation_root_pid: false,
     }
 }
 
@@ -298,6 +299,7 @@ impl Backend for Dbl {
         if let (true, Some(s)) = (g.multi_view, g.svcs.get(scope.service_id.as_str())) {
             for i in &s.incs {
                 services.push(ServiceView {
+                    root_pid: None,
                     scope: scope.clone(),
                     generation: Generation::new(1),
                     incarnation: Some(i.id.clone()),
@@ -316,6 +318,7 @@ impl Backend for Dbl {
                 .find(|i| i.lifecycle == Lifecycle::Running)
                 .or_else(|| s.incs.last());
             services.push(ServiceView {
+                root_pid: None,
                 scope: scope.clone(),
                 generation: Generation::new(1),
                 incarnation: pick.map(|i| i.id.clone()),

@@ -1372,6 +1372,7 @@ pub(crate) mod tests {
                 logs: false,
                 bounds: Bounds::default(),
                 incarnation_env: true,
+                incarnation_root_pid: false,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -1452,6 +1453,7 @@ pub(crate) mod tests {
             let services = g.get(scope.service_id.as_str()).map(|(_, incs)| {
                 let i = incs.last().unwrap();
                 ServiceView {
+                    root_pid: None,
                     scope: scope.clone(),
                     generation: Generation::new(1),
                     incarnation: i.id.clone(),

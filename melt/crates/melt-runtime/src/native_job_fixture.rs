@@ -306,6 +306,7 @@ fn caps_of(g: &Inner) -> Capabilities {
         logs: true,
         bounds: Bounds::default(),
         incarnation_env: false,
+        incarnation_root_pid: false,
     }
 }
 
@@ -598,6 +599,7 @@ impl Backend for FixtureProvider {
             .and_then(|s| s.incs.last().map(|i| (s, i)))
         {
             services.push(ServiceView {
+                root_pid: None,
                 scope: scope.clone(),
                 generation: Generation::new(svc.generation),
                 incarnation: Some(i.id.clone()),

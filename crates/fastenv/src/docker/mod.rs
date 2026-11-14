@@ -1359,6 +1359,7 @@ impl DockerBackend {
             logs: true,
             bounds: Bounds::default(),
             incarnation_env: false,
+            incarnation_root_pid: false,
         }
     }
 
