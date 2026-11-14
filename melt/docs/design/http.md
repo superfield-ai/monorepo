@@ -259,8 +259,7 @@ Bodies stream by default. A handler that must hold one in memory names a cap.
 - `Request::read_body(cap)` (or `read_limited(body, cap)`) refuses a declared length over the cap before it reads a byte. It also counts bytes as they arrive, so a chunked body cannot pass. The error's `into_response()` is `413` over the cap and `400` if the connection fails.
 - `Request::multipart(MultipartLimits)` opens `multipart/form-data` using the request's boundary. `Multipart::next_part` gives each part's `name`, `filename`, and `content_type`. `chunk` streams that part's data, and `bytes` collects it. A part is never buffered whole unless the handler asks.
 - `MultipartLimits` has four caps with defaults: total body, bytes per part, part count, and header block size. A body or part over its cap is `MultipartError::TooLarge` (413). Every other fault is 400: bad boundary, malformed part, truncated body.
-- `Parser` is the push state machine under `Multipart`. It does no I/O, and it gives the same output at any chunk size.
-- Built, not bought: `multer` would add `futures-util`, `encoding_rs`, and `spin`. The parser is small, and the limits above are the trust boundary, so they live here (`docs/engineering-strategy.md`, "Buy versus build").
+- The parser is `multer`, bought under step 5 of "Buy versus build" (`docs/decisions.md`, 2026-11-14). `Multipart` is the thin layer above it: the four caps, the 413 and 400 mapping, the boundary check, and the part-head rules (a `form-data` disposition and a name). `multer` gives the same output at any chunk size. It does not cap a header block in bytes, so `max_header_block` is checked once the head has arrived, and a hostile block is bounded by `max_body`.
 
 ## Tests
 
@@ -271,7 +270,7 @@ The tests live in `crates/melt-http/tests`. They run on real loopback sockets wi
 - `refusal_bodies.rs`: each refusal above answers `application/json` with the parsed `error` field: the router 404 and 403, and the bearer 401 and 403. The session 401 needs a revocation store, so `session_cookie.rs` checks its content type and body, with no cookie and with forged cookies, against the testpg Postgres. Defeat run, 4 November 2026: with `text()` on both 403 paths, `the_router_403_is_json` and `the_bearer_401_and_the_middleware_403_are_json` fail on content type (`text/plain; charset=utf-8`, not `application/json`).
 - `origin_check.rs`: the origin check in front of a session, "Origin check" above.
 - `client.rs`: the client against melt-http's own server.
-- `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, and the body, part, and count limits. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
+- `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, a delimiter line longer than the boundary, and the body, part, header block, and count limits. Defeat run, 14 November 2026: with the hand-written parser restored, `a_delimiter_line_longer_than_the_boundary_is_refused_as_incomplete` fails. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.
 
 Defeat runs, 10 October 2026:

@@ -23,6 +23,10 @@ anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
+# The multipart parser, bought under step 5 (melt/docs/deps.md). futures-util is the stream adapter over the body; both
+# already sit in the tree through other crates.
+multer = { version = "3.1", default-features = false }
+futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
