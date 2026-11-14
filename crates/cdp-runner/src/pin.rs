@@ -1,6 +1,6 @@
 //! The pinned browser. Chrome for Testing publishes no checksum, so the
 //! sha256 below is the one this repository recorded from its first verified
-//! download (20 October 2026). `wham/scripts/install-chrome.sh` downloads the
+//! download (20 October 2026). `crates/cdp-runner/scripts/install-chrome.sh` downloads the
 //! archive, refuses any other digest, and unpacks it under [`cache_dir`].
 //! `find_chrome_bin` uses that install before any other browser.
 
@@ -53,10 +53,9 @@ mod tests {
     #[test]
     fn the_install_script_carries_the_same_pin() {
         let script = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../scripts/install-chrome.sh"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-chrome.sh"),
         )
-        .expect("wham/scripts/install-chrome.sh");
+        .expect("crates/cdp-runner/scripts/install-chrome.sh");
         assert!(
             script.contains(CHROME_VERSION),
             "script pins another version"

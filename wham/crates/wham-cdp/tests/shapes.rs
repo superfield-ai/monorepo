@@ -198,12 +198,12 @@ fn render(batch: &Batch, w: usize, h: usize, frag: &str) -> Result<Image, String
 static CHROME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Launch Chromium, retrying a slow start. A missing binary still fails.
-fn launch_with_retry() -> cdp_runner::BrowserSession {
+fn launch_with_retry() -> wham_cdp::DemoSession {
     let mut last = String::new();
     for _ in 0..3 {
-        match cdp_runner::BrowserSession::launch(&cdp_runner::Config {
+        match wham_cdp::DemoSession::launch(&wham_cdp::Config {
             start_server: false,
-            ..cdp_runner::Config::default()
+            ..wham_cdp::Config::default()
         }) {
             Ok(s) => return s,
             Err(e) if e == "chrome binary not found" => {

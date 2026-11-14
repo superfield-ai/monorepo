@@ -28,10 +28,8 @@ serde_json = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: if Wham is deleted, this cdp-runner
-# dev-dependency must move with cdp-runner or its browser tests lose their driver.
-# wham's Chromium driver, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml).
-cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
+# The Chromium driver at crates/cdp-runner, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml).
+cdp-runner = { version = "0.1.0", path = "../../../crates/cdp-runner" }
 # The image builder shared with the melt-runtime tests (tests/runtime_spans.rs) writes OCI layers.
 flate2 = "1"
 tar = "0.4"

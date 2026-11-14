@@ -79,6 +79,15 @@ executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-package
 note = "fastenv-ci-regression-coverage: runnable unit and contract/integration tests run under `cargo test -p fastenv` in CI. Tests needing an unshared namespace or grant-host launcher are declared by name in ci/not-run-in-ci.tsv and ci/skips.tsv, and an empty test report is refused."
 
 [[unit]]
+path = "crates/cdp-runner"
+kind = "crate"
+compiled_in_ci = true
+migrated_in_ci = false
+tests_executed_in_ci = 1
+executed_by = "scripts/ci-gates.sh ci (the cdp-runner steps, and melt-telemetry, melt-ui and web-reference through the package selector)"
+note = "wham-out-of-default-gates-cdp-runner-moves-out: the Chromium driver moved here from wham/. `cargo test -p cdp-runner --lib` runs its unit tests and `--test browser` runs its two browser tests on the CI image's Chromium. It links no Wham crate (ci/check-wham-excluded.sh). The count is a FLOOR (>0); the CI report holds the live count."
+
+[[unit]]
 path = "crates/flow"
 kind = "crate"
 compiled_in_ci = true

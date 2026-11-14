@@ -1,7 +1,7 @@
 /// Helper: launch a browser session from `Config::default()` and return it.
 /// If Chrome is not installed the test is skipped (returns `None`).
-fn launch_or_skip() -> Option<cdp_runner::BrowserSession> {
-    match cdp_runner::BrowserSession::launch(&cdp_runner::Config::default()) {
+fn launch_or_skip() -> Option<wham_cdp::DemoSession> {
+    match wham_cdp::DemoSession::launch(&wham_cdp::Config::default()) {
         Ok(session) => Some(session),
         Err(ref e) if e == "chrome binary not found" => {
             eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP integration test");
@@ -19,7 +19,7 @@ fn launch_or_skip() -> Option<cdp_runner::BrowserSession> {
 
 #[test]
 fn cdp_flow() {
-    let result = cdp_runner::run(cdp_runner::Config::default());
+    let result = wham_cdp::run(wham_cdp::Config::default());
     if let Err(ref e) = result {
         if e == "chrome binary not found" {
             eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP integration test");
@@ -182,7 +182,7 @@ use std::time::Duration;
 
 const TASKS: &str = "Task list";
 
-fn open_workspace() -> Option<cdp_runner::BrowserSession> {
+fn open_workspace() -> Option<wham_cdp::DemoSession> {
     let mut session = launch_or_skip()?;
     session.navigate_to_scenario("workspace");
     session
@@ -377,43 +377,6 @@ fn layout_regions_expose_landmarks_and_the_collapsible_toggles() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Transport test — a real Chromium, with no app page needed.
-// ---------------------------------------------------------------------------
-
-/// Launch Chromium and capture a screenshot of its blank page. This runs the
-/// bought transport end to end: `ureq` reads /json/list, `tungstenite` opens the
-/// CDP socket, and `base64` decodes the PNG that Chromium sends.
-#[test]
-fn chromium_session_captures_a_blank_page() {
-    let dir = std::env::temp_dir().join(format!("cdp-transport-{}", std::process::id()));
-    // about:blank, not the default URL: that points at 127.0.0.1:8000, and a screenshot of Chromium's
-    // connection-refused page never returns where nothing listens (the CI lane), while a host that has
-    // some other server there passes by accident.
-    let config = cdp_runner::Config {
-        url: "about:blank".to_string(),
-        start_server: false,
-        screenshot_dir: Some(dir.clone()),
-        ..cdp_runner::Config::default()
-    };
-    let mut session = match cdp_runner::BrowserSession::launch(&config) {
-        Ok(session) => session,
-        Err(ref e) if e == "chrome binary not found" => {
-            eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP transport test");
-            return;
-        }
-        Err(e) => panic!("browser session launch failed: {}", e),
-    };
-    let mut errs = Vec::new();
-    session
-        .take_screenshot("cdp_transport_blank_page", &mut errs)
-        .expect("screenshot failed");
-    let png = std::fs::read(dir.join("cdp_transport_blank_page.png")).expect("no screenshot file");
-    let _ = std::fs::remove_dir_all(&dir);
-    let image = image::load_from_memory(&png).expect("the screenshot is not a PNG");
-    assert!(image.width() > 0 && image.height() > 0, "empty screenshot");
-}
-
 // File input — a file chosen in the hidden DOM input reaches the app.
 // ---------------------------------------------------------------------------
 
@@ -463,10 +426,10 @@ fn file_input_delivers_selected_file_to_app() {
 
 /// A node that Chromium exposes (not ignored) with this role and name.
 fn find_ax<'a>(
-    nodes: &'a [cdp_runner::AxNode],
+    nodes: &'a [wham_cdp::AxNode],
     role: &str,
     name: &str,
-) -> Option<&'a cdp_runner::AxNode> {
+) -> Option<&'a wham_cdp::AxNode> {
     nodes
         .iter()
         .find(|n| !n.ignored && n.role == role && n.name == name)
@@ -528,7 +491,7 @@ fn chromium_ax_tree_exposes_each_view_role() {
     );
 
     // Nesting: cell in row in table, columnheader in the header row.
-    let parent = |n: &cdp_runner::AxNode| -> Option<&cdp_runner::AxNode> {
+    let parent = |n: &wham_cdp::AxNode| -> Option<&wham_cdp::AxNode> {
         let mut id = n.parent_id.as_deref();
         while let Some(pid) = id {
             let p = nodes.iter().find(|x| x.node_id == pid)?;
@@ -571,7 +534,7 @@ fn chromium_ax_tree_exposes_each_view_role() {
     assert_ne!(tab.property("selected"), Some("true"));
 
     // Attributes Chromium's tree has no property for are read from the mirror.
-    let attr = |session: &mut cdp_runner::BrowserSession, sel: &str, name: &str| {
+    let attr = |session: &mut wham_cdp::DemoSession, sel: &str, name: &str| {
         session
             .eval(&format!(
                 "(function(){{const e=document.querySelector('{sel}'); return e ? (e.getAttribute('{name}')||'') : 'no element';}})()"
@@ -631,7 +594,7 @@ fn chromium_ax_tree_exposes_each_view_role() {
 // ---------------------------------------------------------------------------
 
 /// Hand the app the bundled test font, which the example page does not load itself.
-fn load_test_font(session: &mut cdp_runner::BrowserSession) {
+fn load_test_font(session: &mut wham_cdp::DemoSession) {
     let font = std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wham-test/assets/Fallback.ttf"),
     )
@@ -664,7 +627,7 @@ fn load_test_font(session: &mut cdp_runner::BrowserSession) {
 }
 
 /// Render a frame and count the dark canvas pixels: text glyphs, the caret.
-fn dark_pixels(session: &mut cdp_runner::BrowserSession) -> usize {
+fn dark_pixels(session: &mut wham_cdp::DemoSession) -> usize {
     let js = "(function(){window.__app.frame(performance.now());\
         const c=document.getElementById('app');\
         const t=document.createElement('canvas');t.width=c.width;t.height=c.height;\
@@ -810,42 +773,4 @@ fn role_and_name_steps_read_the_canvas_app_through_its_mirror() {
         err.contains("name \"Nowhere\"") && err.contains("textbox \"Username\""),
         "{err}"
     );
-}
-
-/// Eight sessions launched at the same moment each reach their own page.
-#[test]
-fn eight_parallel_launches_reach_their_own_pages() {
-    if cdp_runner::find_chrome_bin().is_none() {
-        eprintln!("SKIP: no Chrome/Chromium binary found, skipping parallel launch test");
-        return;
-    }
-    let handles: Vec<_> = (0..8)
-        .map(|i| {
-            std::thread::spawn(move || {
-                let url = format!("data:text/html,<title>page-{}</title>", i);
-                let options = cdp_runner::LaunchOptions {
-                    port: 0,
-                    ..cdp_runner::LaunchOptions::default()
-                };
-                let mut session =
-                    cdp_runner::BrowserSession::open(&url, &options).expect("session opens");
-                // `open` returns once the target exists. Under load the page has not committed its
-                // title yet, so read it until it is there.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                loop {
-                    let title = session.eval("document.title").expect("title");
-                    if !title.is_empty() || std::time::Instant::now() > deadline {
-                        break title;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            })
-        })
-        .collect();
-    let mut titles: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    titles.sort();
-    let want: Vec<String> = (0..8).map(|i| format!("page-{}", i)).collect();
-    let mut want_sorted = want;
-    want_sorted.sort();
-    assert_eq!(titles, want_sorted);
 }

@@ -135,7 +135,7 @@ The schema drives:
 cargo test -p ui-core
 
 # Browser integration tests (requires Chromium in PATH)
-cargo test -p cdp-runner
+cargo test -p wham-cdp
 ```
 
 Tests live alongside the code they test in `#[cfg(test)] mod tests` blocks.

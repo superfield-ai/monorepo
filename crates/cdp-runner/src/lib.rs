@@ -10,10 +10,9 @@
 //! The protocol plumbing is bought, never hand-written. `tungstenite` speaks
 //! WebSocket, `ureq` speaks HTTP to Chromium's /json endpoints, `tiny_http`
 //! serves a test's static files, and `base64` decodes screenshots. This crate
-//! only writes CDP JSON messages. The browser is pinned in [`pin`].
+//! only writes CDP JSON messages. The browser is pinned in [`pin`]. Nothing here knows an app: the Wham
+//! demo flows live in `wham/crates/wham-cdp`, built on [`BrowserSession::cdp`].
 
-mod bundle;
-mod demo;
 mod launch;
 pub mod pin;
 pub mod pixel_diff;
@@ -25,10 +24,8 @@ mod transport;
 #[cfg(test)]
 mod transport_tests;
 
-pub use bundle::ensure_wasm_bundle;
-pub use demo::{examples_web_dir, run, AxNode, Config};
 pub use launch::{find_chrome_bin, LaunchOptions, NO_BROWSER};
 pub use session::BrowserSession;
 pub use static_server::StaticServer;
 pub use steps::{Element, StepError, DEFAULT_WAIT};
-pub use transport::DEFAULT_CALL_TIMEOUT;
+pub use transport::{CdpClient, DEFAULT_CALL_TIMEOUT};

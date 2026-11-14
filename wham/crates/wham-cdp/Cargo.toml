@@ -1,0 +1,28 @@
+[package]
+name = "wham-cdp"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+edition = "2021"
+description = "Browser test flows for the Wham demo, on the generic cdp-runner Chromium driver"
+publish = false
+
+# The browser tests build ui-wasm for the demo page (src/bundle.rs), so a change to ui-wasm selects these tests (ci/affected-packages.py).
+[package.metadata.ci]
+builds = ["ui-wasm"]
+
+[dependencies]
+cdp-runner = { version = "0.1.0", path = "../../../crates/cdp-runner" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.23.1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+wham-core = { version = "0.1.0", path = "../wham-core" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "wham-cdp"
+path = "src/main.rs"

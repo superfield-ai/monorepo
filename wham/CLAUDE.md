@@ -14,7 +14,7 @@ cd crates/ui-wasm && wasm-pack build --target web --out-dir ../../examples/web/p
 
 # Run tests
 cargo test -p ui-core
-cargo test -p cdp-runner  # browser tests (needs Chromium)
+cargo test -p wham-cdp    # browser tests (needs Chromium)
 
 # Benchmarks
 cargo bench -p ui-core

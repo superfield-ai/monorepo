@@ -1,6 +1,6 @@
 # wham
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Wham (about 38,800 lines under wham/crates, wontfix research) is linked only by melt/examples/wham-demo; the owner records keep (consumer and milestone), flag, or delete in docs/engineering-strategy.md, and a delete is filed as its own feature that also removes the demo. -->
+**Research, kept outside the default gates (owner decision, 14 November 2026).** No default gate mode (`fast`, `ci`, `ctl`, `platform`, `blueprint`) builds or tests Wham. The opt-in mode is `bash scripts/ci-gates.sh wham` (`docs/engineering-strategy.md`, "What CI evidence covers"). The Chromium driver `cdp-runner` is not Wham's: it lives at `crates/cdp-runner` in the monorepo root.
 
 GPU-rendered forms library. Rust + WebAssembly. All UI renders on a `<canvas>` via WebGL2. Zero DOM form elements.
 
@@ -77,8 +77,8 @@ cd crates/ui-wasm && wasm-pack build --target web --out-dir ../../examples/web/p
 # Run tests
 cargo test -p ui-core
 
-# Browser tests (needs Chromium)
-cargo test -p cdp-runner
+# Browser tests of the demo (needs Chromium, the wasm32 target and wasm-bindgen)
+cargo test -p wham-cdp
 
 # Benchmarks
 cargo bench -p ui-core
@@ -91,7 +91,7 @@ cd examples/web && python3 -m http.server 8080
 
 **Wontfix under further notice.** Owner decision, 25 October 2026: every unfinished Wham feature is set to wontfix, and the `wham` group sits at rank 1000000 in the monorepo's forgectl plan. Wham lives at `wham/` in the Superfield monorepo. Its work is a feature in that plan, not a GitHub issue. The roadmap and the open defects are in [`ENGINEERING.md`](ENGINEERING.md). Melt renders its UI messages through Wham in `melt/examples/wham-demo` (`melt-wham-demo-adapter`).
 
-What CI proves today: `cargo test` for the host-side crates `ui-core`, `wham-core`, `wham-elements`, `wham-font`, and `wham-ui`, `cargo test -p cdp-runner --lib`, and the cdp-runner browser tests on the CI image's Chromium. `ui-wasm` is not a CI test target. `docs/engineering-strategy.md` records three atlas unit tests that failed natively; on 28 October 2026 `cargo test -p ui-wasm` passed all 35 of its unit tests on the host, so that record is stale and the crate can be brought into CI with a feature. `wham-test`, the wasm32 size check, and the benchmarks do not run in CI.
+What CI proves today: nothing about Wham. Wham is outside every default gate mode (owner decision, 14 November 2026). `bash scripts/ci-gates.sh wham` runs clippy and `cargo test` for its packages and `melt/examples/wham-demo`, then the demo's browser tests (`wham-cdp`). `ui-wasm` has three atlas unit tests that failed natively; on 28 October 2026 `cargo test -p ui-wasm` passed all 35 natively.
 
 ### What works today
 
