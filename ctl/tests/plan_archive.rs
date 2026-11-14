@@ -19,12 +19,21 @@ use std::process::{Command, Output};
 
 use crate::support;
 
+/// Makes every scratch directory private to one call in one process, so two
+/// test processes at once (parallel workers on one host) never share a store.
+static SCRATCH_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn scratch(name: &str) -> PathBuf {
     let root = {
         sweep_dead_scratch_dirs_d0634c44();
         std::env::temp_dir()
     }
-    .join(format!("forgectl-plan-archive-{}", name));
+    .join(format!(
+        "forgectl-plan-archive-{}-{}-{}",
+        name,
+        std::process::id(),
+        SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
