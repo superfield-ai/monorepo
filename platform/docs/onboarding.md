@@ -170,7 +170,7 @@ Version 1, decided 11 October 2026 from PRD P18 and the retention shape of [the 
 - **Deletion is an audited background job.** The job runs on a schedule and deletes messages older than the tenant's window. Each run writes an audit entry with the tenant, the policy version, and the count removed.
 - **Usage events stay.** The billing ledger is immutable ([billing](billing.md)). Deleting a conversation never deletes its usage event.
 
-**Unbuilt policy.** Nothing in `platform/src` sets a per-tenant window or runs the deletion job, and no plan feature builds them yet. Treat the numbers above as a proposal until one does.
+**Unbuilt policy.** Nothing in `platform/src` sets a per-tenant window or runs the deletion job, and the plan feature `platform-conversation-retention-built` builds them. Treat the numbers above as a proposal until it lands.
 
 ## 4. First service choices
 
