@@ -40,7 +40,7 @@ api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred"]
 defeat = []
 
 [dev-dependencies]
-melt-flow = { path = ".", features = ["defeat"] }
+melt-flow = { version = "0.1.0", path = ".", features = ["defeat"] }
 # `tests/contextctl_link.rs`: a Melt crate links contextctl's library without the `harness` feature (no clap, no
 # libc, no ctl crate, no process) and assembles a bundle from an app-supplied store (owner decision, 10 November 2026,
 # melt/docs/decisions.md; feature contextctl-library-for-products).
