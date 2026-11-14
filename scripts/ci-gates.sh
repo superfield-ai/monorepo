@@ -39,8 +39,11 @@
 # cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
 # need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
 # wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the TypeScript Studio runs in no gate (studio apart
-# from chord-server-rs, below); if kept, a gate step runs its tests (studio-token-gate-origin-and-baseline needs that).
+# The TypeScript Studio (studio/server, studio/studio, studio/agent, studio/vamp) is in no gate mode: the owner
+# excluded it from default builds and tests on 14 November 2026, and its code stays. That list is `excluded` in
+# ci/check-studio-ts-excluded.sh, which `fast` runs: it fails a gate script that starts running their bun or vitest
+# suites. ci/select-packages.sh selects no Cargo package for a change under them. A hand run asks by name:
+# `cd studio && bun run test`.
 # The older Forge crates (crates/* apart from sharp and fastenv, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -239,6 +242,8 @@ step "bun lockfile version"
 # This reads the files only and fails here first, in every mode.
 check bash ci/check-bun-lockfile-version.sh --selftest
 check bash ci/check-bun-lockfile-version.sh
+check bash ci/check-studio-ts-excluded.sh --selftest
+check bash ci/check-studio-ts-excluded.sh
 
 step "dependency audit"
 # cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile

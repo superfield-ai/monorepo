@@ -1,6 +1,11 @@
 # Superfield
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the TypeScript Studio (studio/server, studio/studio, studio/agent, studio/vamp; about 9,300 source lines) is in no gate and no Platform code imports it; the owner records keep (and put it in a gate), flag, or delete in docs/engineering-strategy.md. chord-server-rs, chord-client-js and chord-runtime-js have consumers and are out of scope. -->
+> **The TypeScript Studio is kept and excluded from default builds and tests** (owner decision, 14 November 2026: "I
+> wouldn't remove any of these. I would just exclude them from tests and builds"). `studio/server`, `studio/studio`,
+> `studio/agent` and `studio/vamp` stay in the tree. No gate mode runs their bun or vitest suites
+> (`ci/check-studio-ts-excluded.sh` fails one that does), and a change only under them selects no Cargo package.
+> `chord-server-rs`, `chord-client-js` and `chord-runtime-js` keep their consumers. Run the suites by name:
+> `cd studio && bun run test`.
 
 <!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: decision pending: the vouch, baseline, Origin and URL-token fixes apply only if the keep decision above keeps the TypeScript Studio; if it is deleted, this feature shrinks to the Origin check in chord-server-rs. -->
 
