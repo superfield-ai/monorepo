@@ -190,11 +190,9 @@ The confounding-merge corpus (§13) exposed eight points a builder must not gues
 
 The gate is the one place a tree touches disk. `sharp land`, never the agent, extracts the projection tree into a scratch directory through the library's checkout, runs the gate command there, and deletes the directory whether the gate passes or fails. Nothing is left behind. This retires the finding that refused merges stayed in the caller's workspace.
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, say here that `.sharp/policy.toml` and the pre-merge hooks are read from the target tip, never from the candidate projection tree (SUITE-9). -->
+The gate command is detected from the tree: `Cargo.toml` gives `cargo check`, `tsconfig.json` gives `tsc --noEmit`, `go.mod` gives `go vet`. `.sharp/policy.toml` overrides it. The policy file and the pre-merge hooks are read from the target tip, never from the candidate projection tree (SUITE-9), so the branch being landed cannot change its own gate. A tree with no detected gate lands on the merge result alone and says so in the landing record.
 
-The gate command is detected from the tree: `Cargo.toml` gives `cargo check`, `tsconfig.json` gives `tsc --noEmit`, `go.mod` gives `go vet`. `.sharp/policy.toml` overrides it. A tree with no detected gate lands on the merge result alone and says so in the landing record.
-
-Pre-merge hooks run in the same directory with the JSON contract of `hooks.rs`. A non-zero exit or a timeout vetoes.
+Pre-merge hooks come from the target tip and run in the candidate directory with the JSON contract of `hooks.rs`. A non-zero exit or a timeout vetoes.
 
 **Incremental re-gate.** The projection note records the trunk commit the gate last ran against. On a landing retry, if trunk moved, Sharp diffs the old and new trunk trees and intersects the changed paths with the changeset's footprint. An empty intersection lands without re-running the gate. This is what keeps landing throughput above one per gate-time.
 

@@ -14,9 +14,7 @@ Sharp keeps its runtime state under `<git-dir>/sharp/`: the open-task file and i
 
 ## 2. Policy files under `.sharp/` (built)
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, state that .sharp/policy.toml and .sharp/hooks/pre-merge are read from the target (trunk) tip, never from the candidate; update this section and the gate order in 2.1. -->
-
-All optional. They live in the repository tree, so they are versioned and reviewed like code. A missing file means the defaults.
+All optional. They live in the repository tree, so they are versioned and reviewed like code. A missing file means the defaults. `land` reads `.sharp/policy.toml` and `.sharp/hooks/pre-merge` from the target (trunk) tip, never from the candidate being landed (SUITE-9).
 
 | File                       | Keys                                                                     | Read by                                                      |
 | -------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------ |
@@ -31,13 +29,13 @@ All optional. They live in the repository tree, so they are versioned and review
 
 `land` runs a gate in a scratch directory before it moves the trunk (design §7). The command is chosen in this order:
 
-1. `[gate] command` in `.sharp/policy.toml`, when set.
+1. `[gate] command` in the target tip's `.sharp/policy.toml`, when set.
 2. `cargo check` when the tree holds `Cargo.toml`.
 3. `tsc --noEmit` when the tree holds `tsconfig.json`.
 4. `go vet ./...` when the tree holds `go.mod`.
 5. No gate otherwise. The landing report says `"gate": {"status": "none"}`.
 
-`[gate] timeout_seconds` bounds the gate. The default is 600 seconds (`land::DEFAULT_GATE_TIMEOUT_SECS`). A gate that times out has its whole process group killed. Pre-merge hooks share that timeout through `HookExecOptions::timeout_ms`. There is no separate hook-timeout variable.
+`[gate] timeout_seconds` (also from the target tip) bounds the gate. The default is 600 seconds (`land::DEFAULT_GATE_TIMEOUT_SECS`). A gate that times out has its whole process group killed. Pre-merge hooks share that timeout through `HookExecOptions::timeout_ms`. There is no separate hook-timeout variable.
 
 ### 2.2 The push remote
 

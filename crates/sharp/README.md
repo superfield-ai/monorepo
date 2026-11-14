@@ -39,9 +39,7 @@ cargo build -p sharp --bin sharp            # target/debug/sharp
 cargo install --path crates/sharp           # ~/.cargo/bin/sharp
 ```
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, the next paragraph must say the gate command and pre-merge hooks come from the target (trunk) tip's `.sharp/policy.toml` and `.sharp/hooks`, never from the candidate, and that semantic merge starts rust-analyzer with build scripts and proc macros off. -->
-
-Sharp has no runtime dependency. The gate (§7) runs whatever the tree asks for: `cargo check` when the tree holds `Cargo.toml`, `tsc --noEmit` for `tsconfig.json`, `go vet` for `go.mod`, or the command in `.sharp/policy.toml`. Language servers (`rust-analyzer`, the tsserver bridge) are optional and found at run time.
+Sharp has no runtime dependency. The gate (§7) runs whatever the tree asks for: `cargo check` when the tree holds `Cargo.toml`, `tsc --noEmit` for `tsconfig.json`, `go vet` for `go.mod`, or the command in `.sharp/policy.toml`. The gate command, its timeout, the push remote and the pre-merge hooks come from the target (trunk) tip's `.sharp/policy.toml` and `.sharp/hooks`, never from the candidate being landed. Semantic merge starts `rust-analyzer` with build scripts and proc macros off. Language servers (`rust-analyzer`, the tsserver bridge) are optional and found at run time.
 
 Every verb runs inside the repository found from `--repo <path>` or the current directory.
 
