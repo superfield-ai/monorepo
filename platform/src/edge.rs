@@ -364,6 +364,46 @@ fn trace_of(req: &Request) -> TraceContext {
     TraceContext::parse(&req.ctx.trace.traceparent()).unwrap_or_else(TraceContext::new_root)
 }
 
+/// Refuse at start a `PLATFORM_PUBLIC_ORIGIN` that `origin_check` would refuse, with a message that names the
+/// variable.
+pub fn check_public_origin(origin: &str) -> Result<(), String> {
+    melt_http::origin_check(origin)
+        .map(|_| ())
+        .map_err(|e| format!("PLATFORM_PUBLIC_ORIGIN is not one web origin ({e})"))
+}
+
+/// The whole HTTP stack the edge runs: the router behind its layers. `main` serves exactly this, and the tests
+/// that drive the binary reach it through `main`.
+///
+/// The first layer is the outermost, so the order is the policy:
+///
+/// 1. `melt_http::origin_check(PLATFORM_PUBLIC_ORIGIN)`. Platform sets `sf_browser` with `SameSite=Strict`, which a
+///    sibling subdomain still satisfies, and three writes accept that cookie as the caller (`POST
+///    /billing/:id/checkout`, `POST /v1/catalog`, `POST /v1/catalog/check`). A cross-origin write is refused 403
+///    before it costs a rate-limit slot, a revocation lookup, or a handler. A caller that sends neither `Origin` nor
+///    `Sec-Fetch-Site` (the CLI, agents) passes and still has to authenticate.
+/// 2. `rate_limit_paths`: an open route that writes a row is rate limited per source before anything else runs.
+/// 3. `auth_layer`.
+///
+/// An `origin` that `origin_check` refuses is an error for the caller to report, so the edge does not start
+/// (`check_public_origin` says so early, naming the variable).
+pub fn server(
+    api: Arc<Api>,
+    bootstrap: &str,
+    authenticator: Arc<Authenticator>,
+    audit: Option<Arc<AuditLog>>,
+    open_limiter: melt_auth::ratelimit::RateLimiter,
+) -> Result<melt_http::Server, melt_http::InvalidOrigin> {
+    let origin = melt_http::origin_check(&api.origin)?;
+    Ok(melt_http::Server::new(router(api))
+        .layer(origin)
+        .layer(melt_http::rate_limit_paths(
+            Arc::new(open_limiter),
+            RATE_LIMITED_OPEN_ROUTES,
+        ))
+        .layer(auth_layer(bootstrap, authenticator, audit)))
+}
+
 pub fn router(api: Arc<Api>) -> Router {
     let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api.clone());
     let (e, f, g, h) = (api.clone(), api.clone(), api.clone(), api.clone());
@@ -2379,5 +2419,26 @@ mod tests {
     #[test]
     fn recorded_member_grants_are_the_session_scopes() {
         assert_eq!(wire::MEMBER_GRANTS, SESSION_SCOPES);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::check_public_origin;
+
+    #[test]
+    fn a_public_origin_that_origin_check_refuses_is_refused_at_start_naming_the_variable() {
+        for bad in [
+            "http://host/path",
+            "https://user@host",
+            "https://",
+            "http://a b",
+        ] {
+            let err = check_public_origin(bad).unwrap_err();
+            assert!(err.contains("PLATFORM_PUBLIC_ORIGIN"), "{bad}: {err}");
+        }
+        for good in ["http://127.0.0.1:8080", "https://app.example.test"] {
+            assert!(check_public_origin(good).is_ok(), "{good}");
+        }
     }
 }

@@ -203,6 +203,12 @@ pub struct AttemptEngine {
     pub(crate) reaper_interval: std::time::Duration,
     /// Attempts whose running step was asked to stop (`execution_cancel.rs`).
     cancel_requested: Mutex<HashSet<OperationId>>,
+    /// Set by `start_reaper` or `arm_background_cancel`: lets a cancel hand
+    /// workspace teardown to a background thread (`execution_cancel.rs`).
+    self_ref: std::sync::OnceLock<Weak<AttemptEngine>>,
+    /// Runs at the start of `remove_workspace` (tests slow removal down).
+    #[cfg(test)]
+    workspace_removal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
@@ -255,6 +261,9 @@ impl AttemptEngine {
             attempt_locks: Mutex::new(HashMap::new()),
             step_runner: Arc::new(ConfinedStepRunner),
             cancel_requested: Mutex::new(HashSet::new()),
+            self_ref: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            workspace_removal_hook: Mutex::new(None),
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
             watchdog_manager,
@@ -692,6 +701,13 @@ impl AttemptEngine {
         project_id: &str,
         execution_id: OperationId,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let hook = self.workspace_removal_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let workspace = self
             .run_root
             .join("attempts")
@@ -1594,6 +1610,9 @@ impl ExecutionBackend for AttemptEngine {
     /// A cancel of a step that is running right now answers `RunningStep`
     /// (stopping) without waiting for the step's teardown.
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
+        if self.cancel_already_stopping(execution_id) {
+            return Ok(AttemptStatus::RunningStep);
+        }
         let requested = self.request_cancel_of_running(execution_id);
         let attempt_lock = self.attempt_lock(execution_id);
         let _attempt_guard = match attempt_lock.try_lock() {
@@ -1611,6 +1630,9 @@ impl ExecutionBackend for AttemptEngine {
         let mut record = self.load(execution_id)?;
         if record.state().is_terminal() {
             return Ok(record.status);
+        }
+        if self.defer_cancel_teardown(&mut record, now)? {
+            return Ok(AttemptStatus::RunningStep);
         }
         let settled = self.stop(
             &mut record,

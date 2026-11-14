@@ -30,6 +30,17 @@ impl Reply {
 
 /// One HTTP call with an optional cookie. Redirects are not followed.
 pub fn call(url: &str, method: &str, cookie: Option<&str>, body: Option<&Value>) -> Reply {
+    call_with(url, method, cookie, &[], body)
+}
+
+/// `call` with more request headers, such as the `Origin` and `Sec-Fetch-Site` a page on another origin sends.
+pub fn call_with(
+    url: &str,
+    method: &str,
+    cookie: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Reply {
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
         .redirects(0)
@@ -37,6 +48,9 @@ pub fn call(url: &str, method: &str, cookie: Option<&str>, body: Option<&Value>)
     let mut req = agent.request(method, url).set("Accept", "application/json");
     if let Some(c) = cookie {
         req = req.set("Cookie", c);
+    }
+    for (name, value) in headers {
+        req = req.set(name, value);
     }
     let res = match body {
         Some(b) => req
