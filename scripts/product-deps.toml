@@ -30,7 +30,6 @@ contextctl = "contextctl"
 # 10 November 2026; feature flow-crates-move-to-shared-crates). The product links no other product's crate.
 flow = "flow"
 flow-model = "flow"
-# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: this product mapping goes if Nexum is deleted.
 nexum = "nexum"
 sharp = "sharp"
 
@@ -76,11 +75,9 @@ fastenv = ["anomaly", "ccsd"]
 platform = ["melt", "wham", "studio", "ccsd"]
 # core is the workspace root and any older Forge crate. The sf-* appliance crates were removed on 2 November 2026,
 # so no crate under crates/ maps to core now. The row stays for the root manifest.
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: drop "nexum" from this row if Nexum is deleted.
 core = ["fastenv", "nexum", "sharp", "melt"]
 # nexum links melt for tests only: its `testpg` feature (src/testdb.rs) gets every database test its
 # Postgres from melt-runtime's testpg. It links no core crate.
-# SCOUT(orphan-code-keep-or-delete-decisions) REMOVE: decision pending: this row and its comment go if Nexum is deleted.
 nexum = ["melt"]
 # ccsd links melt for tests only: the Postgres static-key broker's tests (ccsd/crates/core/src/pg_broker_tests.rs) get
 # their Postgres from melt-runtime's testpg. No ccsd library or binary links melt.

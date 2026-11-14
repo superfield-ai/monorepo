@@ -53,22 +53,6 @@ assert_absent() {
 
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: item 13 below asserts Nexum's CI wiring; remove
-# it (its assert_absent and assert_match lines) if Nexum is deleted.
-# 13. The nexum embedder must NOT be verified by a manual local command. The
-#     forgectl CI gate (`scripts/ci-gates.sh ci`) runs `cargo test -p nexum`,
-#     and no nexum test is #[ignore]d (nexum-architecture-and-test-harness);
-#     agent-ensure-feature.md must point at that gate, not instruct a hand-run
-#     `cargo test -p nexum … --ignored`. This closes the gap (#763) that let
-#     the embedder merge unexecuted.
-# The manual form is `cargo test … -p nexum … -- --ignored` (a bare `--ignored`).
-assert_absent "agent-ensure-feature.md has no manual nexum embedder verify" \
-  "cargo test .*-p nexum.* -- +--ignored" "$AGENT_ENSURE"
-assert_match "agent-ensure-feature.md points at the CI-backed embedder job" \
-  "nexum embedder coverage" "$AGENT_ENSURE"
-assert_match "agent-ensure-feature.md names the gate that runs nexum's tests" \
-  "scripts/ci-gates.sh ci. runs .cargo test -p nexum." "$AGENT_ENSURE"
-
 # SCOUT(docs-reconcile-canonical-documents-with-code) TEST: defeat check: keep every AGENT_WARN assert_match (INV1 to
 # INV4 and the curated-filterset and check-coverage-truth block) passing after retiring the entries; proposed name
 # `agent_warnings_entries_retired_keep_asserted_strings`.

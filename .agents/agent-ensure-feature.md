@@ -163,14 +163,9 @@ DATABASE_URL=postgres://… cargo test -p sharp -- --ignored --test-threads=1 \
   runtime_error_is_recorded_as_episode_signal_linked_to_deployment
 ```
 
-The nexum embedder is **not** verified by hand. Its database and embedding
-tests run in forgectl CI: `scripts/ci-gates.sh ci` runs `cargo test -p nexum`
-with no ignored test. Each database test gets a seeded pgvector database from
-melt testpg (`sf_db::testdb`), and the embedding tests read the governed
-weights the CI image carries. That covers what the retired GitHub Actions job
-(nexum embedder coverage) ran with its integration suite and the `embed.rs`
-governed-dimension tests. Trust that gate. Do not re-introduce a manual local
-embedder verify (a bare `--ignored` nexum run).
+No gate runs nexum (owner decision, 14 November 2026). Ask for it by name:
+`cargo test -p nexum`. Its database tests get a seeded pgvector database from melt testpg, and its
+embedding tests need the weights from `scripts/fetch-embed-weights.sh` in `NEXUM_MODEL_DIR`.
 
 ---
 

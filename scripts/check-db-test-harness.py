@@ -21,8 +21,8 @@ import re
 import sys
 import tempfile
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this script serves only Nexum; it is deleted with
-# Nexum, with its step in scripts/ci-gates.sh.
+# No gate mode runs this script (owner decision, 14 November 2026: nexum is outside every gate). Run it by hand with
+# `python3 scripts/check-db-test-harness.py` and `--selftest` when nexum's tests change.
 CRATES = ("crates/nexum",)
 
 RULES = [

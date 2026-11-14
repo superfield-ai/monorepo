@@ -43,15 +43,14 @@
 #   note                 : string  — free-text rationale (e.g. why a count is 0).
 #
 # ── How the values are derived (and re-verified by the check) ─────────────────
-# compiled_in_ci — every crate: the fast gate runs `cargo check --workspace
-#   --all-targets`, and every other mode but docs runs fast first.
-# migrated_in_ci — true for crates/nexum. `ci` runs its tests.
-#   nexum's harness (crates/nexum/src/testdb.rs) applies its own test schema,
-#   crates/nexum/seed/schema.sql, to every database a test gets from melt testpg.
-#   Every other unit is false.
+# compiled_in_ci — every crate except one the gate command names in `--exclude`
+#   (nexum): the fast gate runs `cargo clippy --workspace --all-targets --exclude nexum`,
+#   and every other mode but docs runs fast first.
+# migrated_in_ci — a crate whose tests `ci` runs, with a harness that applies its own seed
+#   (src/testdb.rs and seed/). No crate is, since nexum left the gates. Every unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp, crates/nexum, crates/fastenv, crates/flow, crates/flow-model, and crates/contextctl through
-#   the `ci` package selector. Every other crate is 0. The older Forge crates
+#   tests: crates/sharp, crates/fastenv, crates/flow, crates/flow-model, and crates/contextctl through
+#   the `ci` package selector. Every other crate is 0, nexum included. The older Forge crates
 #   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does
 #   not cover").
 
@@ -100,11 +99,11 @@ note = "flow-crates-move-to-shared-crates: forge-flow-model (the pure reduce, ev
 [[unit]]
 path = "crates/nexum"
 kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = true
-tests_executed_in_ci = 79
-executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
-note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p nexum`, none ignored. Database tests get a seeded pgvector database from melt testpg through nexum's own testdb, and embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR, ci/Dockerfile). 79 = 65 unit, 11 integration, 3 weights probe."
+compiled_in_ci = false
+migrated_in_ci = false
+tests_executed_in_ci = 0
+executed_by = "none: no gate mode builds, lints or tests nexum"
+note = "Owner decision 14 November 2026: nexum stays a workspace member and no default gate builds or tests it. The gates pass `--exclude nexum`, and ci/select-packages.sh never selects it. `cargo test -p nexum` and `cargo clippy -p nexum --all-targets -- -D warnings` run it by name."
 
 [[unit]]
 path = "crates/sharp"

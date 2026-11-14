@@ -2,8 +2,7 @@
 resolver = "2"
 members = [
     "crates/sharp",
-    # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Nexum has no dependent crate; a delete
-    # decision removes this member and `nexum` under [workspace.dependencies].
+    # nexum stays a member, and every gate passes `--exclude nexum` (owner decision, 14 November 2026).
     "crates/nexum",
     "crates/fastenv",
     "crates/flow",
@@ -77,7 +76,6 @@ repository = "https://github.com/superfield-ai/monorepo"
 [workspace.dependencies]
 # component crates
 sharp = { path = "crates/sharp" }
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed if Nexum is deleted.
 nexum = { path = "crates/nexum" }
 fastenv = { path = "crates/fastenv" }
 
