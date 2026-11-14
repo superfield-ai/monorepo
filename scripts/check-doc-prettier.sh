@@ -18,6 +18,10 @@
 #     - crates/**/docs/**/*.md     (per-crate doc sets, including Sharp and fastenv)
 #     - crates/**/README.md        (crate READMEs)
 #
+# IGNORED FILES
+#   Gitignored files are never checked. Prettier reads .gitignore and
+#   .prettierignore by default, and this script passes no --ignore-path.
+#
 # CI_WIRING
 #   scripts/ci-gates.sh runs it in every mode, including the docs profile that
 #   forgectl runs on a markdown-only branch.

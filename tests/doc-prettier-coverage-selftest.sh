@@ -83,6 +83,7 @@ set +e
 coverage_out=$(python3 - "${CHECKED_GLOBS[@]}" <<'PY'
 import fnmatch
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -133,10 +134,25 @@ def is_ignored(path_str: str) -> bool:
             return True
     return False
 
+# List Markdown from git, never the filesystem: tracked files plus untracked
+# files that are not ignored. Git's ignore rules decide what is skipped, so
+# gitignored files (for example .agents/cache/) are never reported.
+inside = subprocess.run(
+    ["git", "rev-parse", "--is-inside-work-tree"],
+    capture_output=True, text=True,
+)
+if inside.returncode != 0 or inside.stdout.strip() != "true":
+    sys.stderr.write("FAIL  not inside a git work tree: the coverage guard lists Markdown with git ls-files and cannot run\n")
+    sys.exit(1)
+listing = subprocess.run(
+    ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.md"],
+    capture_output=True, check=True,
+)
+md_files = sorted({f.decode() for f in listing.stdout.split(b"\0") if f})
+
 uncovered = []
-for p in sorted(Path(".").rglob("*.md")):
-    sp = str(p)
-    if any(part in sp for part in ["node_modules", ".git", "target", "dist"]):
+for sp in md_files:
+    if not Path(sp).exists():
         continue
     if is_covered(sp):
         continue
