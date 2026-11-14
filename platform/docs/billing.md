@@ -30,9 +30,7 @@ Browser attributes such as user agent and screen size are not sufficient proof. 
 
 **Abuse controls.**
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "is refused credit" below holds only for an honest client and contradicts the open weaknesses this page lists; correct it, or name platform-anti-sybil-signals-scout as the change that settles it. -->
-
-- **One tenant per signal.** A signal that verifies is bound to the first tenant that presents it. The same signal from another tenant scores `reused` and no point. So a second identity from the same device or the same harness installation is refused credit. A signal that did not verify binds nothing.
+- **One tenant per signal.** A signal that verifies is bound to the first tenant that presents it. The same signal from another tenant scores `reused` and no point. So a second identity that replays the same device or harness value is refused credit. A client that makes a fresh value for every identity is not stopped ("Forgery cost and the owner decision" below). A signal that did not verify binds nothing.
 - **One advance per tenant, ever.** A tenant that has taken its advance gets no new decision.
 - **Explicit acceptance.** The offer carries the amount, the currency, and the repayment terms (`advance-terms-v1`). The agent shows them to its person. Acceptance must send `"accept": true` and name the terms version in force. It may take any amount from 0.01 to 10.00 USD.
 - **Only the latest decision counts.** Acceptance names the tenant's latest decision. That decision must pass, carry the version in force, and be less than one day old.
@@ -98,9 +96,7 @@ Until the amount owed is paid, every billable service keeps answering `402`. Not
 
 The payment method is whatever the billing page's payment provider accepts. Choosing that provider is a separate decision. It is open plan feature `platform-real-payment-provider`, which waits on the owner's choice (refiled 11 November 2026).
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "The real provider is still to be chosen" below is stale against the plan (platform-payment-provider-decision is wontfix, no customer can pay); state the provider outcome the plan records. -->
-
-**Owner decision, 9 October 2026: mock the payment provider.** Checkout runs against a mock payment provider behind a provider interface. The real provider is still to be chosen. The mock is the only implementation, and nothing outside it names a vendor. The mock is local and deterministic and uses no network. It opens a payment session for an amount and settles it when its confirmation step says so. It then delivers a signed settlement notice that Platform verifies, so a forged or tampered notice is refused. Each notice carries an idempotency key, so a replay is applied once.
+**Owner decision, 9 October 2026: mock the payment provider.** Checkout runs against a mock payment provider behind a provider interface. The real provider is not chosen: `platform-payment-provider-decision` is wontfix, no customer can pay, and `platform-real-payment-provider` waits on the owner. The mock is the only implementation, and nothing outside it names a vendor. The mock is local and deterministic and uses no network. It opens a payment session for an amount and settles it when its confirmation step says so. It then delivers a signed settlement notice that Platform verifies, so a forged or tampered notice is refused. Each notice carries an idempotency key, so a replay is applied once.
 
 **What exists now, 9 October 2026.** `src/payments.rs` builds pay as you go on the usage ledger.
 

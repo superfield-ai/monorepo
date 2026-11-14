@@ -205,8 +205,6 @@ Canonical meanings for terms this document and its companions use. Where another
 - **The loop** — the single core loop: intent → change → validation → review → deploy → signal. "Gardening loop" and "loop engine" name its implementation, not a different loop.
 - **fastenv** — Superfield's purpose-built execution environment; the target execution unit for all Superfield workloads (§9).
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the Blueprint entry below cites "the shipped loader's fail-open fallback" in `architecture.md`; that loader was removed with the appliance. Drop the citation, or point at the Blueprint engine's empty-rule-set handling (blueprint-engine-fails-closed-and-bounds-rule-disclosure). -->
-
-- **Blueprint** — the versioned rule set held in the brain; a binding input to the validation gate, fail-closed as target state (§9; the shipped loader's fail-open fallback is a documented defect — see `architecture.md`).
+- **Blueprint** — the versioned rule set held in the brain; a binding input to the validation gate, fail-closed as target state (§9; the loader with the fail-open fallback was removed with the appliance crates on 2 November 2026, see `architecture.md`).
 - **Certified policy template** — a vendor-certified policy the Owner selects and tunes; the only way policy enters the system.
 - **Partner (MSP/VAR)** — a managed-service provider or value-added reseller operating appliances on customers' behalf; the primary sales and operations channel.

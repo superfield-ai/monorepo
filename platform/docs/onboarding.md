@@ -14,9 +14,7 @@ and one short prompt with a copy button. The prompt names the pairing URL and te
 
 The HTML embeds an `application/json` discovery document and advertises the same versioned document through a `Link` header and `GET /.well-known/superfield-agent.json`. The document contains the pairing URL, supported protocol version, installation instructions for a signed CLI release, release verification metadata, and the next safe API operations. It contains **no private key or long-lived bearer token**. A CLI or agent can fetch JSON by content negotiation without parsing the visible HTML.
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the next paragraph points at `contracts/agent-discovery.example.json`, whose URLs it calls not live; keep the example only if its URLs are corrected to the live routes, or remove the pointer. -->
-
-The served origin-level document is [`contracts/agent-discovery.v1.json`](../contracts/agent-discovery.v1.json). Its paths are relative to the serving origin, and `claim.available` says whether the claim routes are live. An illustrative per-pairing payload is in [`contracts/agent-discovery.example.json`](../contracts/agent-discovery.example.json). Its URLs define the proposed API shape; they are not live endpoints yet. The document served for a real pairing address substitutes the actual fingerprint and expiry.
+The served origin-level document is [`contracts/agent-discovery.v1.json`](../contracts/agent-discovery.v1.json). Its paths are relative to the serving origin, and `claim.available` says whether the claim routes are live. An illustrative per-pairing payload is in [`contracts/agent-discovery.example.json`](../contracts/agent-discovery.example.json). Its claim, release, principal and catalog paths match live routes (`platform/src/release.rs:39`, `platform/src/discovery.rs:50-51`, `platform/src/api_catalog.rs:203`). Its `app.superfield.co` host is not deployed yet, and its `documentation_url` is not a live route. The document served for a real pairing address substitutes the actual fingerprint and expiry.
 
 The fingerprint is a high-entropy **pairing address**, not authorization after enrollment. Its stability is scoped to one browser installation. It may be shared intentionally with the local agent, so logs and analytics must treat it as sensitive pairing metadata. An unclaimed address expires; a claim consumes its one-time invitation. A recovery flow binds a new browser installation to an existing organization using its enrolled CCSD identity. The [recovery policy](#recovery-policy) in section 2 defines it. After a recovery the old address answers `410 pairing_address_revoked`, and the old browser key can never register again.
 
@@ -125,8 +123,6 @@ A browser that wants a company surface proves possession of its own installation
 5. The billing page and its checkout need that cookie with the billing role for the tenant the page belongs to. A request with only the link, or from another tenant's browser, is refused and shows no amount.
 6. Every write a browser cookie reaches (`POST /billing/:id/checkout`, `POST /v1/catalog`, and `POST /v1/catalog/check`) passes `melt_http::origin_check` first, built from `PLATFORM_PUBLIC_ORIGIN`, the one allowed origin. SameSite=Strict treats a sibling subdomain as the same site, so a page on `evil.<host>` could otherwise post with the cookie. A write whose `Origin` is another origin, or whose `Sec-Fetch-Site` is `same-site` or `cross-site`, answers `403 {"error":"forbidden"}` and reaches no worker. GET and HEAD, and a caller that sends neither header (the CLI and agents with a bearer token), are unaffected. An unusable `PLATFORM_PUBLIC_ORIGIN` stops the edge at start.
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below requires rate limits on the pairing URL, and none exists outside Git push; the code is the thing changed, by platform-onboarding-rate-limit-and-purge, so name that feature here until it lands. -->
-
 Possession of the pairing URL enables a first-claim race until the invitation expires. The URL therefore needs unpredictable key-derived entropy, short expiry, one-time consumption, rate limits, and a visible claim/recovery record. Every open route that writes a row is rate limited per source, and the rows such routes leave are purged once they expire ([Open-route rate limit](architecture.md#open-route-rate-limit)). A predictable hash of browser attributes would not meet this protocol. Claim authorization never depends on an agent merely asserting a role or sending a chosen URL string.
 
 ## 3. Dave
@@ -166,8 +162,6 @@ The integration test is `tests/dave.rs`. It runs a fake OpenAI-compatible provid
 
 ### Conversation retention
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: conversation retention below is specified to the day while the window and the deletion job are unbuilt; mark it as unbuilt policy and name the feature that builds it, or cut it to what runs. -->
-
 Version 1, decided 11 October 2026 from PRD P18 and the retention shape of [the loop collector](../../docs/loop-collector.md#retention). The owner may change every number.
 
 - **Retention is required.** Platform refuses to start Dave without a window. No deployment keeps conversations forever.
@@ -176,7 +170,7 @@ Version 1, decided 11 October 2026 from PRD P18 and the retention shape of [the 
 - **Deletion is an audited background job.** The job runs on a schedule and deletes messages older than the tenant's window. Each run writes an audit entry with the tenant, the policy version, and the count removed.
 - **Usage events stay.** The billing ledger is immutable ([billing](billing.md)). Deleting a conversation never deletes its usage event.
 
-The code for the window and the job is separate work.
+**Unbuilt policy.** Nothing in `platform/src` sets a per-tenant window or runs the deletion job, and no plan feature builds them yet. Treat the numbers above as a proposal until one does.
 
 ## 4. First service choices
 

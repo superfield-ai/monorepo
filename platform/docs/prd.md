@@ -65,8 +65,6 @@ A customer may use any one-off service without Melt. A Melt application on manag
 
 ## Requirements
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: P15 in the table below says a browser receives its "organization-assigned audience role"; the code has one role, `billing`, given by the pairing the agent holds (onboarding.md "Browser roles"); reconcile P15 with that. -->
-
 | ID | Requirement and acceptance evidence |
 |---|---|
 | P1 | Authenticated user can create a repo, push and fetch over a documented Git remote. Unauthorized users cannot read or mutate it. Path and protocol inputs cannot escape the assigned repository. |
@@ -83,7 +81,7 @@ A customer may use any one-off service without Melt. A Melt application on manag
 | P12 | CLI artifacts are signed and versioned. Claim requires proof of possession of a CCSD-held key and a fresh, single-use server challenge bound to the intended route and public key. |
 | P13 | Discovery is machine-readable without exposing a credential. The agent can determine supported flows, CLI release verification, protocol version, and next API calls from the page or linked document. |
 | P14 | Company UI is a versioned Chord spec bound to authorized Platform data and actions. The browser cannot grant itself capabilities. Vamp executed checks gate publication; accessibility and responsive behavior are included. |
-| P15 | After claim, a browser proves possession of its installation key and receives only its organization-assigned audience role. The route hash alone reveals no private company data or action capability. |
+| P15 | After claim, a browser proves possession of its installation key and receives only the role its pairing grants. Today that is one role, `billing`, given to the browser whose key registered the pairing address an agent holds (`platform/docs/onboarding.md`, "Browser roles"). The route hash alone reveals no private company data or action capability. |
 | P16 | Every billable service uses a metered pay-as-you-go price and an idempotent usage ledger. No subscription or recurring plan charge exists. |
 | P17 | The optional deferred-use advance of up to $10 requires passing a versioned anti-Sybil threshold over browser, development-device, and agent-harness signals, explicit acceptance of later payment, and a visible balance and amount owed. Customers below the threshold always pay as they go. |
 | P18 | Dave is reachable only by a claimed agent. Each conversation is tenant-scoped, metered on the usage ledger from the first reply, and retained under a documented policy. Dave's model prompts carry no repository content and no secret. Dave acts only through the public API under the customer's own grants. The model provider is replaceable by configuration. |

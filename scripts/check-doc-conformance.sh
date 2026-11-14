@@ -53,9 +53,6 @@ assert_absent() {
 
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
 
-# SCOUT(docs-reconcile-canonical-documents-with-code) TEST: defeat check: keep every AGENT_WARN assert_match (INV1 to
-# INV4 and the curated-filterset and check-coverage-truth block) passing after retiring the entries; proposed name
-# `agent_warnings_entries_retired_keep_asserted_strings`.
 # --- docs/testing-invariants.md + .agents/agent-warnings.md (issue #768) -----
 
 # The four executed-coverage testing invariants must be recorded — in full and
