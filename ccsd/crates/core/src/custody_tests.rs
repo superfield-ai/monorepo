@@ -1154,3 +1154,18 @@ fn defeat_run_wrapped_keys_of_an_old_incarnation_do_not_open_in_the_new_one() {
     assert_eq!(fake.incarnation, 2);
     assert!(v.splice_wrapped_keys_into(&fake, &seal).is_err());
 }
+
+#[test]
+fn a_failed_vault_install_after_the_journal_commit_keeps_the_kek() {
+    let e = env();
+    let rt = Runtime::bootstrap(e.cfg()).unwrap();
+    rt.apply_policy(ADMIN, &std_policy(1).encode()).unwrap();
+    // A non-empty directory where the vault file belongs makes the rename fail
+    // after the journal committed.
+    let blocker = e.path(VAULT_FILE);
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+    assert_eq!(rt.init_vault(ADMIN), Err(Refusal::Unavailable));
+    // The journal names this KEK: it must survive for the roll-forward.
+    assert!(SoftwareSeal::exists(&e.cfg().kek_dir));
+}

@@ -473,10 +473,38 @@ fn the_batch_carries_the_declared_overlap_across_a_chunk_boundary() {
     assert!(at < b.from);
 }
 
-// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: add `a_secret_in_the_last_overlap_of_a_full_batch_is_found`:
-// write more than 1 MiB of log with SECRET placed across the last 4 KiB (OVERLAP_BYTES) of the first full window, poll
-// twice through Monitor::poll, and assert an attributable incident is stored. Defeat run: restore
-// `want = max_bytes.min(MAX_BATCH_BYTES)` in log_source.rs read_batch and show the test misses the secret.
+#[test]
+fn a_secret_in_the_last_overlap_of_a_full_batch_is_found() {
+    let e = env();
+    let s = e.spool("raw");
+    let line = "2026-11-14 info: request served ok\n".to_string();
+    // The secret sits inside the last OVERLAP_BYTES of the second full window.
+    let lead = (2 << 20) - 200;
+    let mut text = line.repeat(lead / line.len());
+    text.push_str(&format!("key={SECRET} done\n"));
+    text.push_str(&line.repeat(200));
+    s.write(&text);
+    let mut src = source(&e, &s);
+    src.open(None).unwrap();
+    let d = detector();
+    let mut found = 0;
+    for _ in 0..8 {
+        let b = src.read_batch(1 << 20).unwrap();
+        assert!(
+            b.bytes.len() <= ccsd_scanner::MAX_BATCH_BYTES,
+            "a batch never exceeds what the scanner reads"
+        );
+        let scan = d.scan(&b.bytes);
+        assert!(scan.incomplete.is_empty(), "{:?}", scan.incomplete);
+        found += scan.attributable().count();
+        src.ack(&receipt_for(&b, true)).unwrap();
+        if b.end_of_stream {
+            break;
+        }
+    }
+    assert!(found >= 1, "the secret in the unscanned tail was lost");
+}
+
 // ---- the durable order ------------------------------------------------------
 
 fn incident(at_offset: u64, lease: Option<[u8; 16]>) -> Incident {

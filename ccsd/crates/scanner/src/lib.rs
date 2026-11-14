@@ -442,9 +442,7 @@ impl Detector {
             out.incomplete
                 .push(Incomplete::SecretOutOfBounds(e.clone()));
         }
-        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: this cut drops the tail of a monitor batch that is
-        // overlap + a full 1 MiB range; either the source reads less (log_source.rs read_batch) or the caller scans the rest
-        // in a second call. Keep the BatchTruncated report either way.
+        // A source keeps overlap plus range within this cut (log_source.rs read_batch); the report stays for any other caller.
         let input = if input.len() > MAX_BATCH_BYTES {
             out.incomplete.push(Incomplete::BatchTruncated {
                 scanned: MAX_BATCH_BYTES as u64,
@@ -463,10 +461,7 @@ impl Detector {
         if let Some(split) = View::despaced(input) {
             self.scan_view(&split, &oversize_records, &mut budget, &mut out);
         }
-        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) ADD: a whole-record JSON-unescape view, e.g.
-        // `if let Some(json) = View::json_unescaped(input) { self.scan_view(&json, ..) }`, so an escaped secret that contains
-        // a space or quote (a PEM key logged as a JSON string) keeps its attribution; or record this as a known scanner
-        // limit in the crate doc above and in ADR 0006, and bump DETECTOR_VERSION if detection changes.
+        // Known limit: a JSON-escaped secret that contains a space or quote is not attributed (ADR 0006).
         if budget.capped {
             out.incomplete.push(Incomplete::ExpansionCapped);
         }

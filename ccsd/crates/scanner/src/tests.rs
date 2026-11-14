@@ -173,9 +173,25 @@ fn a_json_escaped_secret_is_found() {
     assert_eq!(f.encoding, Encoding::JsonEscape);
 }
 
-// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: add `a_json_escaped_secret_with_a_space_keeps_its_attribution`:
-// register a secret containing a space and a quote, log it as a JSON string value, and assert one attributable finding
-// with Encoding::JsonEscape (or, if recorded as a known limit, a test that pins the documented miss).
+/// Known limit, recorded in ADR 0006: a candidate run stops at a space or a
+/// quote, so a registered secret that contains one and is logged as a JSON
+/// string is not attributed. This pins the documented miss.
+#[test]
+fn a_json_escaped_secret_with_a_space_is_a_known_unattributed_limit() {
+    let spaced = "pa ss\"word-7f3a9c21d4e6b8a05c1f2e3d4b5a6978";
+    let mut fp = Fingerprints::new(KEY);
+    let mut secret = spaced.as_bytes().to_vec();
+    fp.register(LEASE, &mut secret).unwrap();
+    let d = Detector::new(fp);
+    let escaped = spaced.replace('"', "\\\"");
+    let line = format!("{{\"token\":\"{escaped}\"}}\n");
+    assert!(line.contains("pa ss\\\"word"));
+    assert_eq!(d.scan(line.as_bytes()).attributable().count(), 0);
+    // The same secret logged raw is still found.
+    let raw = format!("token={spaced} done\n");
+    assert_eq!(d.scan(raw.as_bytes()).attributable().count(), 1);
+}
+
 #[test]
 fn a_secret_cut_by_a_newline_is_found_as_a_split() {
     let (d, _) = detector();

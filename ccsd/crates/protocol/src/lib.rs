@@ -437,13 +437,8 @@ pub enum Message {
     // answered by an empty success reply (ControlOk) or a new `KeyDeleted(KeyId)`.
     /// A 64-byte ECDSA P-256 `r || s` signature, low S.
     Signature([u8; SIGNATURE_LEN]),
-    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: the daemon discards this `signature` field. Either keep it
-    // and have the daemon verify it (Policy::verify_signature), or remove the field from the wire (variant, encode, decode, tests).
-    /// Apply a canonical policy, optionally carrying an Ed25519 signature over `POLICY_SIGN_DOMAIN || policy`.
-    PolicyApply {
-        policy: Vec<u8>,
-        signature: Option<[u8; SIGNATURE_LEN]>,
-    },
+    /// Apply a canonical policy. The daemon authorizes the caller by peer UID, so the wire carries no signature.
+    PolicyApply { policy: Vec<u8> },
     /// Confirms a `PolicyApply` and names the new policy epoch.
     PolicyApplied { policy_epoch: u64 },
     /// Creates the software-sealed development vault; answered by `ControlOk`.
@@ -1000,15 +995,7 @@ impl Frame {
             ]),
             // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Message::KeyDelete(key_id) => Value::Bytes(key_id.to_vec()),`
             Message::Signature(sig) => Value::Bytes(sig.to_vec()),
-            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: drop the signature option from the body if the
-            // field is removed from the wire (body becomes `Value::Bytes(policy)` or a one-item array).
-            Message::PolicyApply { policy, signature } => Value::Array(vec![
-                Value::Bytes(policy.clone()),
-                match signature {
-                    Some(sig) => Value::Array(vec![Value::Bytes(sig.to_vec())]),
-                    None => Value::Array(vec![]),
-                },
-            ]),
+            Message::PolicyApply { policy } => Value::Bytes(policy.clone()),
             Message::PolicyApplied { policy_epoch } => Value::Integer((*policy_epoch).into()),
             Message::VaultInit
             | Message::ControlOk
@@ -1490,9 +1477,8 @@ impl Frame {
         // ciborium always emits definite lengths and minimal heads, so any
         // difference between the input and its re-encoding is a
         // non-deterministic encoding.
-        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: this re-encoding is a full copy of the payload, secrets
-        // included, dropped unwiped. Hold it in `zeroize::Zeroizing::new(encode_value(&value))` before comparing.
-        if encode_value(&value) != payload {
+        let reencoded = zeroize::Zeroizing::new(encode_value(&value));
+        if reencoded.as_slice() != payload {
             return Err(DecodeError::NonCanonical);
         }
         Self::from_value(value)
@@ -1552,22 +1538,11 @@ impl Frame {
                 }
             }
             message_type::SIGNATURE => Message::Signature(fixed(body)?),
-            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: if the signature field leaves the wire, decode only
-            // the policy bytes here and refuse a body that still carries a signature option.
             message_type::POLICY_APPLY => {
-                let [policy_val, sig_val] = pair(body)?;
-                let Value::Bytes(policy) = policy_val else {
+                let Value::Bytes(policy) = body else {
                     return Err(DecodeError::Shape("policy is not a byte string"));
                 };
-                let Value::Array(sig_arr) = sig_val else {
-                    return Err(DecodeError::Shape("signature option is not an array"));
-                };
-                let signature = match sig_arr.as_slice() {
-                    [] => None,
-                    [s] => Some(fixed(s.clone())?),
-                    _ => return Err(DecodeError::Shape("signature option has >1 item")),
-                };
-                Message::PolicyApply { policy, signature }
+                Message::PolicyApply { policy }
             }
             message_type::POLICY_APPLIED => {
                 let policy_epoch =
@@ -2231,9 +2206,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame, ReadError> {
     let mut prefix = [0u8; LENGTH_PREFIX_LEN];
     reader.read_exact(&mut prefix).map_err(ReadError::Io)?;
     let len = check_length(prefix).map_err(ReadError::Decode)?;
-    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: hold in zeroize::Zeroizing::new(vec![0u8; len]) like
-    // daemon.rs read_frame, so a SecretReleased or other secret-bearing reply payload is wiped after decode.
-    let mut payload = vec![0u8; len];
+    let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut payload).map_err(ReadError::Io)?;
     Frame::decode_payload(&payload).map_err(ReadError::Decode)
 }
@@ -2241,6 +2214,22 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame, ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_apply_body_that_still_carries_a_signature_option_is_refused() {
+        let body = Value::Array(vec![Value::Bytes(vec![1, 2, 3]), Value::Array(vec![])]);
+        let value = Value::Array(vec![
+            Value::Integer(VERSION.into()),
+            Value::Integer(message_type::POLICY_APPLY.into()),
+            Value::Bytes(rid().to_vec()),
+            body,
+        ]);
+        let payload = encode_value(&value);
+        assert!(matches!(
+            Frame::decode_payload(&payload),
+            Err(DecodeError::Shape(_))
+        ));
+    }
 
     fn rid() -> RequestId {
         std::array::from_fn(|i| i as u8)
@@ -2506,15 +2495,8 @@ mod tests {
         assert!(vreq.verify_against_spec(&spec).is_ok());
 
         let messages = [
-            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: if the signature field is removed, collapse these two
-            // PolicyApply cases to one without `signature`, and assert the old two-item body decodes as DecodeError::Shape.
             Message::PolicyApply {
                 policy: vec![1, 2, 3],
-                signature: Some([9u8; SIGNATURE_LEN]),
-            },
-            Message::PolicyApply {
-                policy: vec![4, 5],
-                signature: None,
             },
             Message::PolicyApplied { policy_epoch: 7 },
             Message::VaultInit,
