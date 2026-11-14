@@ -1,11 +1,3 @@
-// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) REMOVE: decision pending: this adapter (254 lines) is
-// kept only if blueprint/docs/decisions.md names a consumer for it; otherwise delete this file, the /v1/messages route
-// and import in serve.ts, and its tests.
-// The Anthropic Messages adapter (`POST /v1/messages`, also with `?beta=true`), for Claude Code through
-// `ANTHROPIC_BASE_URL` (docs/client-compatibility.md). It parses top-level `system`, content blocks, tools, and
-// `tool_choice` into the core's request, and serializes the answer as Messages JSON or the ordered typed SSE events
-// (`message_start`, content block events, `message_delta`, `message_stop`). A field or beta the engine cannot
-// honour is refused with an Anthropic error body, never dropped.
 import { type Block, EngineError, type EngineAnswer, type EngineRequest, type ErrorKind, newId, STATUS, type ToolChoice, type Turn } from "./core.ts";
 
 export const ANTHROPIC_VERSION = "2023-06-01";

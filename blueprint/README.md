@@ -9,7 +9,6 @@ The existing rule catalog is source content for two related tracks:
 
 The YAML rules are the current source of truth. They are not yet a finished training dataset, and Blueprint does not yet contain a trained model.
 
-<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) DOC: decision pending: drop "and Claude Code through an Anthropic Messages adapter" if decisions.md names no consumer for anthropic.ts. -->
 The planned runtime will serve OpenCode through an OpenAI-compatible Chat Completions adapter and Claude Code through an Anthropic Messages adapter. Both feed one versioned agent core. The [client compatibility contract](docs/client-compatibility.md) records the required endpoints and the tests still needed before either client is supported.
 
 Blueprint lives at `blueprint/` in the Superfield monorepo. Its work is in the monorepo's forgectl plan, in the `blueprint` group. Agents start at [AGENTS.md](AGENTS.md). Blueprint is proprietary. Its rule text, rules, examples, and data structures are training data for Superfield's fine-tuned model. They are never disclosed, published, or released. See [LICENSE](LICENSE).
