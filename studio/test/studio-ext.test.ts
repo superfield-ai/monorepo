@@ -453,17 +453,73 @@ describe('Phase 2 authentication boundary (token-gated privileged join)', () => 
     ed.ws.close();
   });
 
-  // SCOUT(studio-token-gate-origin-and-baseline) TEST: rewrite to join with the minted vouch secret, and add beside it
-  // `a tokenless client that joins with the agent actor name is bound to watch` (the SUITE-1 bypass).
-  it('lets a server-vouched actor (the studio agent) spec-op WITHOUT a token', async () => {
+  it('a tokenless client that joins with the agent actor name is bound to watch (SUITE-1)', async () => {
+    const session = 'auth-vouched-name';
+    studio.registerToken(session, TOKEN);
+    studio.vouchConnection(session); // the agent's secret exists; the attacker knows only the NAME
+
+    // The name is public: it is broadcast in presence and in the pre-join session-list.
+    const agent = await open();
+    agent.send({ t: 'join', session, actor: 'STUDIO-AGENT', role: 'watch' });
+    await waitFrame(agent, (f) => f.t === 'state');
+
+    const atk = await open();
+    atk.send({ t: 'join', session, actor: 'STUDIO-AGENT', role: 'editor' });
+    await waitFrame(atk, (f) => f.t === 'state');
+    atk.frames.length = 0;
+    atk.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'name-only-hijack') });
+    const denied = await waitFrame(atk, (f) => f.t === 'denied');
+    expect(denied.op).toBe('spec-op');
+    agent.ws.close();
+    atk.ws.close();
+  });
+
+  it('a vouch secret is single use and a wrong secret is bound to watch (SUITE-1)', async () => {
+    const session = 'auth-vouch-once';
+    studio.registerToken(session, TOKEN);
+    const secret = studio.vouchConnection(session);
+
+    const wrong = await open();
+    wrong.send({ t: 'join', session, actor: 'X', role: 'editor', vouch: 'f'.repeat(secret.length) });
+    await waitFrame(wrong, (f) => f.t === 'state');
+    wrong.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'wrong-vouch') });
+    expect((await waitFrame(wrong, (f) => f.t === 'denied')).op).toBe('spec-op');
+    expect(studio.hasVouch(session, secret)).toBe(true); // a wrong attempt spends nothing
+
+    const first = await open();
+    first.send({ t: 'join', session, actor: 'A1', role: 'editor', vouch: secret });
+    await waitFrame(first, (f) => f.t === 'state');
+    expect(studio.hasVouch(session, secret)).toBe(false); // spent by the first join
+
+    const replay = await open();
+    replay.send({ t: 'join', session, actor: 'A2', role: 'editor', vouch: secret });
+    await waitFrame(replay, (f) => f.t === 'state');
+    replay.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'replayed-vouch') });
+    expect((await waitFrame(replay, (f) => f.t === 'denied')).op).toBe('spec-op');
+    for (const c of [wrong, first, replay]) c.ws.close();
+  });
+
+  it('a secret vouched on one session does not authenticate another (SUITE-1)', async () => {
+    studio.registerToken('auth-vouch-a', TOKEN);
+    studio.registerToken('auth-vouch-b', TOKEN);
+    const secret = studio.vouchConnection('auth-vouch-a');
+    const c = await open();
+    c.send({ t: 'join', session: 'auth-vouch-b', actor: 'X', role: 'editor', vouch: secret });
+    await waitFrame(c, (f) => f.t === 'state');
+    c.send({ t: 'spec-op', session: 'auth-vouch-b', spec: distinctSpec(navSurface, 'cross-session') });
+    expect((await waitFrame(c, (f) => f.t === 'denied')).op).toBe('spec-op');
+    c.ws.close();
+  });
+
+  it('lets the studio agent, joining with its one-time vouch secret, spec-op WITHOUT a token', async () => {
     const session = 'auth-vouched';
     studio.registerToken(session, TOKEN);
-    // The studio vouches its OWN agent actor server-side (it cannot carry a token
-    // through the frozen browser runtime) — so this actor is privileged token-free.
-    studio.vouchActor(session, 'STUDIO-AGENT');
+    // The studio mints a secret for its OWN agent connection (it cannot carry the token
+    // through the frozen browser runtime) — so this connection is privileged token-free.
+    const secret = studio.vouchConnection(session);
 
     const ag = await open();
-    ag.send({ t: 'join', session, actor: 'STUDIO-AGENT', role: 'editor' });
+    ag.send({ t: 'join', session, actor: 'STUDIO-AGENT', role: 'editor', vouch: secret });
     const st = await waitFrame(ag, (f) => f.t === 'state');
     expect(st.presence).toContain('STUDIO-AGENT');
 
@@ -1060,12 +1116,13 @@ describe('runtime session-fork seam (forkSession — resolves #6)', () => {
     expect(typeof r.token).toBe('string');
     expect(r.token.length).toBeGreaterThan(0);
     expect(r.agentActor).toBe('FORK-AGENT');
+    expect(typeof r.vouch).toBe('string'); // the one-time secret the fork's agent joins with
     expect(r.attachLoop).toBe(true); // editable fork attaches a loop by default
 
     // The new session is registered + gated + vouched.
     expect(studio.hasToken(r.sessionId)).toBe(true);
-    // SCOUT(studio-token-gate-origin-and-baseline) TEST: assert the fork returns a vouch secret instead of a vouched name.
-    expect(studio.isVouched(r.sessionId, 'FORK-AGENT')).toBe(true);
+    expect(studio.hasVouch(r.sessionId, r.vouch!)).toBe(true);
+    expect(studio.hasVouch(r.sessionId, 'FORK-AGENT')).toBe(false); // the name is not a credential
     const row = studio.listSessions().find((s) => s.id === r.sessionId);
     expect(row).toBeTruthy();
     expect(row!.seed).toBe('nav-surface');
@@ -1210,8 +1267,9 @@ describe('#6 wired /ws fork request path (new editable session from a checkpoint
     // the fork gets its OWN minted+vouched agent actor (privileged token-free) for its loop.
     expect(typeof got[0].agentActor).toBe('string');
     expect(got[0].agentActor.length).toBeGreaterThan(0);
-    // SCOUT(studio-token-gate-origin-and-baseline) TEST: assert on the fork's vouch secret, not isVouched by actor name.
-    expect(studio.isVouched(forked.session, got[0].agentActor)).toBe(true);
+    expect(studio.hasVouch(forked.session, got[0].vouch)).toBe(true);
+    // The secret reaches studio/bin in-process ONLY: never in the operator's `session-forked` reply.
+    expect(JSON.stringify(forked)).not.toContain(got[0].vouch);
 
     unsub();
     op.ws.close();
@@ -1338,9 +1396,6 @@ describe('single-sourced session credential minting (issue #64)', () => {
     expect(binSrc).not.toMatch(/randomBytes\(24\)/);
     expect(binSrc).not.toMatch(/agent-\$\{randomBytes/);
     // In server-ext, the ONLY token/actor mint format lives inside mintSessionCredentials.
-    // SCOUT(studio-token-gate-origin-and-baseline) TEST: vouchConnection mints a per-connection secret in server-ext.ts;
-    // either route it through mintSessionCredentials (add `vouch` to its result and the TOKEN_RE tests above) or relax
-    // this randomBytes(24) count of 1.
     expect((extSrc.match(/randomBytes\(24\)/g) || [])).toHaveLength(1);
     expect((extSrc.match(/agent-\$\{randomBytes/g) || [])).toHaveLength(1);
   });

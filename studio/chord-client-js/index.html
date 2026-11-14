@@ -41,8 +41,7 @@
     <!-- The runtime compiles the active surface into this host. Marked x-ignore so
          Alpine leaves the dynamically-mounted surface alone (the primitives manage
          their own reactive updates via the runtime's refreshBindings). The
-         ?session/?actor/?role/?seed/?token query params are read by runtime.js. -->
-    <!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the comment above becomes false; the token and the vouch secret move to the URL fragment, so say so there. -->
+         ?session/?actor/?role/?seed query params and the #token/#vouch URL fragment are read by runtime.js. -->
     <main id="app" role="main" aria-label="Application surface" x-ignore></main>
 
     <!-- ==================================================================

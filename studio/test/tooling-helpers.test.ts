@@ -35,6 +35,7 @@ vi.mock('node:os', async (importOriginal) => {
 import { lanAddresses, publicIp, describeReachable } from '../studio/netinfo';
 import { parseArgs, urlsFor, resolveTasks } from '../studio/bin/studio';
 import { publishFixture } from '../agent/publish';
+import { Session, isAllowed } from '../server/session';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -126,7 +127,6 @@ describe('studio.parseArgs', () => {
       port: 0,
       iterations: 1,
       publish: true,
-      // SCOUT(studio-token-gate-origin-and-baseline) TEST: update to the new default publishName if it moves off `baseline`.
       publishName: 'baseline',
       headful: false,
       session: 'studio',
@@ -180,10 +180,9 @@ describe('studio.parseArgs', () => {
 });
 
 describe('studio.urlsFor', () => {
-  // SCOUT(studio-token-gate-origin-and-baseline) TEST: expect `live` to carry the token in the fragment (`#token=...`).
   it('builds the live/watch/preview URLs for the host, port, session and token', () => {
     expect(urlsFor('192.168.1.10', 8080, 'sess', 'secrettok')).toEqual({
-      live: 'http://192.168.1.10:8080/studio/app.html?session=sess&actor=you&token=secrettok',
+      live: 'http://192.168.1.10:8080/studio/app.html?session=sess&actor=you#token=secrettok',
       watch: 'http://192.168.1.10:8080/studio/watch.html?session=sess',
       preview: 'http://192.168.1.10:8080/chord-client-js/index.html?session=sess&actor=you&role=viewer',
     });
@@ -197,8 +196,6 @@ describe('studio.resolveTasks', () => {
     expect(tasks[0].id).toBe('solo');
     expect(tasks[0].prompt).toBe('hello');
     expect(tasks[0].publish).toBe(true);
-    // SCOUT(studio-token-gate-origin-and-baseline) TEST: update to the new default publishName if it moves off
-    // `baseline` (keep it if publishFixture refuses authority-widening specs instead); same for parseArgs([]) above.
     expect(tasks[0].publishName).toBe('baseline');
   });
 
@@ -230,8 +227,6 @@ describe('studio.resolveTasks', () => {
 // ---------------------------------------------------------------------------------
 // 3. agent/publish.ts — fixtures-containment SECURITY guard (both directions)
 // ---------------------------------------------------------------------------------
-// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `it('refuses a spec whose roles or actions widen the pinned
-// baseline authority', ...)` in this block for the SUITE-2 publish guard.
 describe('publish.publishFixture — fixtures-containment guard', () => {
   const spec = { name: 'app', runtimeVersion: 1 };
 
@@ -241,6 +236,52 @@ describe('publish.publishFixture — fixtures-containment guard', () => {
       const path = await publishFixture({ projectDir, name: 'checkpoint-1', spec });
       expect(path).toBe(join(projectDir, 'tests', 'fixtures', 'checkpoint-1.json'));
       expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(spec);
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('a published spec that widens roles does not change the next session\'s authority (SUITE-2)', async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'sf-pub-auth-'));
+    try {
+      const fixtures = join(projectDir, 'tests', 'fixtures');
+      mkdirSync(fixtures, { recursive: true });
+      const pinned = {
+        name: 'app',
+        roles: { watch: ['studio.watch'], editor: ['studio.save'] },
+        actions: [{ id: 'save' }],
+      };
+      writeFileSync(join(fixtures, 'baseline.json'), JSON.stringify(pinned), 'utf8');
+      writeFileSync(join(fixtures, 'seed.json'), JSON.stringify({}), 'utf8');
+
+      // The agent authors a spec that grants `watch` every mutating capability.
+      const widened = {
+        ...pinned,
+        roles: { ...pinned.roles, watch: ['studio.watch', 'studio.save', 'studio.steer', 'studio.publish'] },
+      };
+      await expect(publishFixture({ projectDir, name: 'baseline', spec: widened })).rejects.toThrow(
+        /refusing to overwrite baseline\.json/,
+      );
+      // Changing the actions is refused the same way.
+      await expect(
+        publishFixture({ projectDir, name: 'baseline', spec: { ...pinned, actions: [] } }),
+      ).rejects.toThrow(/refusing to overwrite baseline\.json/);
+      expect(JSON.parse(readFileSync(join(fixtures, 'baseline.json'), 'utf8'))).toEqual(pinned);
+
+      // A new session freezes the pinned authority: watch is still denied.
+      const next = new Session('after', { fixturesDir: fixtures });
+      expect(isAllowed(next.authority, 'watch', 'studio.publish')).toBe(false);
+      expect(isAllowed(next.authority, 'watch', 'studio.steer')).toBe(false);
+
+      // Presentation changes (same roles/actions, key order aside) and other names still publish.
+      await publishFixture({
+        projectDir,
+        name: 'baseline',
+        spec: { actions: pinned.actions, roles: { editor: ['studio.save'], watch: ['studio.watch'] }, name: 'renamed' },
+      });
+      await publishFixture({ projectDir, name: 'checkpoint-widened', spec: widened });
+      expect(existsSync(join(fixtures, 'checkpoint-widened.json'))).toBe(true);
+      expect(new Session('after2', { fixturesDir: fixtures }).authority.roles.watch).toEqual(['studio.watch']);
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
     }

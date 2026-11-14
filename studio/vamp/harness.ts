@@ -365,6 +365,7 @@ export class Harness {
     role,
     seed,
     token,
+    vouch,
     viewport,
     serviceWorkers,
   }: {
@@ -372,9 +373,9 @@ export class Harness {
     actor: string;
     role: string;
     seed?: string;
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: add `vouch?: string;` to this argument type (and `vouch` to the
-    // destructured names above) so studio.ts can open the agent actor with its minted vouch secret.
     token?: string;
+    // The one-time vouch secret (studio agent). Carried in the URL fragment, never the query.
+    vouch?: string;
   } & ActorOptionSlots): Promise<Actor> {
     if (!session || !actor || !role) {
       throw new Error('[harness] openActor requires { session, actor, role }');
@@ -409,10 +410,12 @@ export class Harness {
     // the default actor URL is unchanged; the runtime reads them and the store forwards
     // them on the join frame.
     if (seed) params.set('seed', seed);
-    // SCOUT(studio-token-gate-origin-and-baseline) ADD: accept `vouch?: string` and carry it to the join frame without
-    // placing it in the URL query (SUITE-1/SUITE-15); likewise move `token` out of the query into the fragment.
-    if (token) params.set('token', token);
-    const url = `${this.baseUrl}${this.clientPath}?${params.toString()}`;
+    // `token` / `vouch` are secrets: they ride the URL FRAGMENT (never sent to the server, never in a query).
+    const secrets = new URLSearchParams();
+    if (token) secrets.set('token', token);
+    if (vouch) secrets.set('vouch', vouch);
+    const fragment = secrets.toString();
+    const url = `${this.baseUrl}${this.clientPath}?${params.toString()}${fragment ? `#${fragment}` : ''}`;
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.timeout });
 
@@ -434,7 +437,8 @@ export class Harness {
       )
       .catch(() => {});
 
-    const descriptor: ActorDescriptor = { session, actor, role, url };
+    // The descriptor never carries the fragment secrets.
+    const descriptor: ActorDescriptor = { session, actor, role, url: url.split('#')[0] };
     const a = new Actor({
       context,
       page,

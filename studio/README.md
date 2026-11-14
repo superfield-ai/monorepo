@@ -7,8 +7,6 @@
 > `chord-server-rs`, `chord-client-js` and `chord-runtime-js` keep their consumers. Run the suites by name:
 > `cd studio && bun run test`.
 
-<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: decision pending: the vouch, baseline, Origin and URL-token fixes apply only if the keep decision above keeps the TypeScript Studio; if it is deleted, this feature shrinks to the Origin check in chord-server-rs. -->
-
 Agent A is told "add a document navigation interface." It emits a spec change —
 data, not code — and the navigation surface appears live for Agent B, who
 operates it end to end. The eval then proves both happened with executed

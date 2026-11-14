@@ -196,9 +196,9 @@ export class Session {
   constructor(id: string, opts: SessionOpts = {}) {
     this.id = id;
     const fixturesDir = opts.fixturesDir;
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: authority below is frozen from this on-disk baseline.json, which
-    // agent/publish.ts can overwrite (SUITE-2); load `roles`/`actions` from a pinned source publish never writes (or
-    // verify them against a pin) and keep only the active spec seeded from baseline.json.
+    // Authority below is frozen from this on-disk baseline.json. agent/publish.ts is the only
+    // writer and REFUSES any write to baseline.json that changes its `roles` or `actions`
+    // (SUITE-2), so a published spec can never change the authority a new session freezes.
     const baseSpec: Spec =
       opts.baseSpec || loadJSON(fixturesDir!, 'baseline.json');
     const seed: Spec = opts.seed || loadJSON(fixturesDir!, 'seed.json');

@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Superfield Studio — App</title>
 
-    <!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the header comment below says the token rides as '?token'; update it to the URL fragment '#token=' (SUITE-15). -->
     <!--
       ISOMORPHIC APP WRAPPER (protocol §13, arch Decision 17, PRD §41). STUDIO TOOLING,
       not the reference client: this shell wraps the REAL framework app (embedded from
@@ -18,7 +17,7 @@
 
       Operator controls (steer / commit) are SIDE-CHANNEL intents (§5/§10): they carry no
       authority (C6) and are token-gated. This wrapper opens ONE control socket joined to
-      the LIVE session as `operator`, presenting the per-session token (?token); a
+      the LIVE session as `operator`, presenting the per-session token (#token, the URL fragment); a
       tokenless load is downgraded to `watch` by the server, so the shell still VIEWS live
       + checkpoints read-only but steer/commit are denied. The token stays in THIS page —
       it is never propagated into the embedded (viewer, read-only) app iframe.
@@ -200,9 +199,10 @@
       const actor = params.get('actor') || 'you';
       // The per-session token gates the privileged operator role (§10). Present only in
       // this parent page; never handed to the embedded viewer app.
-      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: read the token from location.hash once, then clear it with
-      // history.replaceState, so it never sits in the query string (SUITE-15).
-      const token = params.get('token') || '';
+      // It rides the URL FRAGMENT (#token=...), read once and cleared with history.replaceState,
+      // so it never sits in a query string, a server log or a proxy log (SUITE-15).
+      const token = new URLSearchParams((location.hash || '').replace(/^#/, '')).get('token') || '';
+      if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 
       document.getElementById('sessionLabel').textContent = 'session: ' + session;
       document.getElementById('watchLink').href =
@@ -413,10 +413,9 @@
           const p = new URLSearchParams();
           p.set('session', msg.session);
           p.set('actor', actor);
-          // SCOUT(studio-token-gate-origin-and-baseline) EDIT: put the forked session's token in the fragment, not the query.
-          p.set('token', msg.token);
+
           logLine('ok', 'new editable session ready: ' + msg.session + ' (seed ' + (msg.seed || 'baseline') + ') — opening…');
-          location.href = '/studio/app.html?' + p.toString();
+          location.href = '/studio/app.html?' + p.toString() + '#token=' + encodeURIComponent(msg.token);
         },
         // '<feature frame>': (msg) => { ... }  // <- new DISJOINT branch goes here
       };
