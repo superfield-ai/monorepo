@@ -21,6 +21,12 @@ use std::path::PathBuf;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+/// The uid of this process: the uid a root session is created for.
+fn process_uid() -> u32 {
+    // SAFETY: getuid takes no arguments and cannot fail.
+    unsafe { libc::getuid() }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -109,10 +115,9 @@ impl DurableStore {
             revoked: false,
         };
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: set the new uid field from the bootstrapping operator's uid
-        // (getuid of the bootstrapping process, so bootstrap_operator gains no parameter).
         let session = StoredSession {
             session_id: operator_session_id.to_string(),
+            uid: process_uid(),
             parent_session_id: None,
             depth: 0,
             actions,
@@ -177,13 +182,25 @@ impl DurableStore {
         found
     }
 
-    /// Register a simple session (for testing).
+    /// Register a simple session (for testing) for the process's own uid.
     pub fn register_simple_session(
         &self,
         token: &str,
         session_id: &str,
         actions: Vec<String>,
         exp: u64,
+    ) -> Result<(), DurableError> {
+        self.register_simple_session_with_uid(token, session_id, actions, exp, process_uid())
+    }
+
+    /// Register a simple session (for testing) that policy matches as `uid`.
+    pub fn register_simple_session_with_uid(
+        &self,
+        token: &str,
+        session_id: &str,
+        actions: Vec<String>,
+        exp: u64,
+        uid: u32,
     ) -> Result<(), DurableError> {
         let now = now_secs();
 
@@ -199,10 +216,9 @@ impl DurableStore {
             revoked: false,
         };
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: set the new uid field; register_simple_session needs a uid source
-        // (a sibling register_simple_session_with_uid, this one defaulting to the process uid; see flowd-proto-grpc session.rs).
         let session = StoredSession {
             session_id: session_id.to_string(),
+            uid,
             parent_session_id: None,
             depth: 0,
             actions: actions.into_iter().collect(),
@@ -424,10 +440,9 @@ impl DurableStore {
             )));
         }
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the binding is checked only when the
-        // request names a project. This function serves the v1 session-routed socket gate (flowd/src/server.rs:570,
-        // which passes None) and context_service, not v2 PerformGate (that path is durable.rs admit_locked). Refuse a
-        // project-bound session with project_id None for "gate.perform", or have the v1 gate name its project.
+        // The binding is checked when the caller names a project. The v1
+        // session-routed socket gate (flowd/src/server.rs) passes none, and
+        // matches policy on the request's own project; it is not the v2 gate.
         if let Some(bound_proj) = &session.project_id {
             if let Some(req_proj) = project_id {
                 if bound_proj != req_proj {
@@ -439,9 +454,9 @@ impl DurableStore {
             }
         }
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: set the new AuthorizedContext uid from the stored session's uid.
         Ok(AuthorizedContext {
             session_id: session.session_id.clone(),
+            uid: session.uid,
             parent_session_id: session.parent_session_id.clone(),
             depth: session.depth,
             actions: session.actions.clone(),
@@ -513,9 +528,9 @@ impl DurableStore {
             revoked: false,
         };
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: set the new uid field from the enrolling caller's uid.
         let session = StoredSession {
             session_id: requested_session_id.to_string(),
+            uid: admin_session.uid,
             parent_session_id: Some(admin_session.session_id.clone()),
             depth: 1,
             actions: actions.into_iter().collect(),
@@ -702,9 +717,9 @@ impl DurableStore {
             revoked: false,
         };
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: set the new uid field; a child session inherits its parent's uid.
         let child_session = StoredSession {
             session_id: child_session_id.clone(),
+            uid: parent_session.uid,
             parent_session_id: Some(parent_session.session_id.clone()),
             depth: child_depth,
             actions: child_actions.clone(),

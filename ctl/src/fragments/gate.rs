@@ -365,7 +365,6 @@ pub fn send_gate_v2(
             }
         };
 
-        let session_id = "default-session";
         let canonical_args = forge_flowd_protocol::jcs::canonicalize(&args)
             .unwrap_or_else(|_| serde_json::to_string(&args).unwrap_or_default());
         let idempotency_key = format!(
@@ -374,7 +373,7 @@ pub fn send_gate_v2(
         );
 
         let val = client
-            .perform_gate_with_recovery(session_id, action, idempotency_key)
+            .perform_gate_with_recovery(action, idempotency_key)
             .await
             .map_err(GateFailure::from_client_error)?;
 

@@ -187,6 +187,25 @@ fn registered_project(project_id: &str, repository: &str) -> RegisteredProject {
     }
 }
 
+/// Every `SetCi` feature id the gate backend ran, in order. A replayed gate
+/// request must not add a second entry.
+static GATE_RUNS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct DummyGate;
+
+impl forge_flowd_protocol::GateBackend for DummyGate {
+    fn perform_gate(
+        &self,
+        _session: &forge_flowd_protocol::GateSession,
+        action: &forge_flowd_protocol::GateAction,
+    ) -> Result<serde_json::Value, forge_flowd_protocol::ProtocolError> {
+        if let forge_flowd_protocol::GateAction::SetCi { feature_id, .. } = action {
+            GATE_RUNS.lock().unwrap().push(feature_id.clone());
+        }
+        Ok(serde_json::json!({}))
+    }
+}
+
 async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
     let root = scratch_root(name);
     let (repo, oid) = init_repo(&root);
@@ -217,17 +236,6 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
     let key = std::fs::read_to_string(fixtures_dir().join("server.key")).expect("read key");
     let identity = Identity::from_pem(cert, key);
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: DummyGate takes the new session argument
-    // and counts its calls, so the replay test below can assert the gate ran once.
-    struct DummyGate;
-    impl forge_flowd_protocol::GateBackend for DummyGate {
-        fn perform_gate(
-            &self,
-            _action: &forge_flowd_protocol::GateAction,
-        ) -> Result<serde_json::Value, forge_flowd_protocol::ProtocolError> {
-            Ok(serde_json::json!({}))
-        }
-    }
     let svc = FlowdService::new_with_session_store("test-inst", session_store.clone())
         .with_execution_backend(engine)
         .with_gate_backend(std::sync::Arc::new(DummyGate));
@@ -275,7 +283,7 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
 }
 
 #[tokio::test]
-async fn test_all_12_bounded_methods_on_v2_flowd_client() {
+async fn test_every_implemented_flowd_method_on_the_v2_client() {
     let (harness, oid, _repo) = start_harness("bounded-methods").await;
     let client = &harness.client;
 
@@ -284,19 +292,11 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     assert_eq!(server_info.installation, "test-inst");
     assert_eq!(server_info.protocol_version, 2);
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: steps 2, 7, 8, 10 and 11 of this test only
-    // assert "unsupported" for the deleted RPCs; remove them and rename the test for the methods that remain.
-    // 2. PreviewRun
     let spec = ExecutionSpec {
         project_id: "test-proj".to_string(),
         source_oid: oid.clone(),
         ..ExecutionSpec::default()
     };
-    let err = client
-        .preview_run(spec.clone())
-        .await
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
 
     // 3. BeginExecution
     let begin_key = "idemp-key-begin-1".to_string();
@@ -341,21 +341,7 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
         .expect("PerformGate");
     assert!(gate_res.is_object());
 
-    // 7. GetOperation
-    let err = client
-        .get_operation(exec_id)
-        .await
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
-
-    // 8. LookupRequest
-    let err = client
-        .lookup_request(String::new(), begin_key)
-        .await
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
-
-    // 9. WatchOperation (implemented by `control-plane-budgets`: the stream
+    // 6b. WatchOperation (implemented by `control-plane-budgets`: the stream
     //    opens under `control_plane.max_watchers_per_session`).
     client
         .watch_operation(exec_id, 0)
@@ -363,21 +349,7 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
         .map(|_| ())
         .expect("watch opens for the admitting session");
 
-    // 10. RenewExecutionLease / RenewOperationLease
-    let err = client
-        .renew_execution_lease(exec_id)
-        .await
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
-
-    // 11. CancelOperation
-    let err = client
-        .cancel_operation(exec_id)
-        .await
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
-
-    // 12. CancelExecution
+    // 7. CancelExecution
     let cancel_exec_res = client
         .cancel_execution(exec_id)
         .await
@@ -433,11 +405,10 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
         .expect("submit_step");
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: replace with
-// `fn a_replayed_gate_request_returns_the_first_result_and_runs_the_gate_once()`: the same idempotency key twice
-// returns the first output and DummyGate's call count is 1 (today the handler ignores `recovered` and runs it twice).
+/// A replayed gate request (the same idempotency key, as a client retry after
+/// a timeout sends it) returns the first output and runs the gate once.
 #[tokio::test]
-async fn test_timeout_recovery_uses_lookup_request_with_same_key() {
+async fn a_replayed_gate_request_returns_the_first_result_and_runs_the_gate_once() {
     let (harness, _oid, _repo) = start_harness("recovery").await;
     let client = &harness.client;
 
@@ -447,19 +418,25 @@ async fn test_timeout_recovery_uses_lookup_request_with_same_key() {
     };
     let key = "recovery-idemp-key-1".to_string();
 
-    // Call with recovery
     let res = client
-        .perform_gate_with_recovery("session-1", gate_action.clone(), key.clone())
+        .perform_gate_with_recovery(gate_action.clone(), key.clone())
         .await
         .expect("perform_gate_with_recovery");
     assert!(res.is_object());
 
-    // Call again with same key: should recover existing record
     let res2 = client
-        .perform_gate_with_recovery("session-1", gate_action, key)
+        .perform_gate_with_recovery(gate_action, key)
         .await
         .expect("perform_gate_with_recovery duplicate");
-    assert!(res2.is_object());
+    assert_eq!(res2, res, "the replay returns the first result");
+
+    let runs = GATE_RUNS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| *f == "feat-recovery")
+        .count();
+    assert_eq!(runs, 1, "the gate ran once for two requests with one key");
 }
 
 /// Defeat run for [`BEHAVIOUR_DEADLINE`]: the deadline is still enforced. A

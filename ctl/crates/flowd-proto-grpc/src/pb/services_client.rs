@@ -254,29 +254,6 @@ pub mod flowd_client {
                 .insert(GrpcMethod::new("flowd.v2.Flowd", "GetServerInfo"));
             self.inner.unary(req, path, codec).await
         }
-        pub async fn preview_run(
-            &mut self,
-            request: impl tonic::IntoRequest<super::PreviewRunRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::PreviewRunResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/flowd.v2.Flowd/PreviewRun",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("flowd.v2.Flowd", "PreviewRun"));
-            self.inner.unary(req, path, codec).await
-        }
         pub async fn begin_execution(
             &mut self,
             request: impl tonic::IntoRequest<super::BeginExecutionRequest>,
@@ -370,54 +347,6 @@ pub mod flowd_client {
                 .insert(GrpcMethod::new("flowd.v2.Flowd", "PerformGate"));
             self.inner.unary(req, path, codec).await
         }
-        pub async fn get_operation(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetOperationRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetOperationResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/flowd.v2.Flowd/GetOperation",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("flowd.v2.Flowd", "GetOperation"));
-            self.inner.unary(req, path, codec).await
-        }
-        pub async fn lookup_request(
-            &mut self,
-            request: impl tonic::IntoRequest<super::LookupRequestRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::LookupRequestResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/flowd.v2.Flowd/LookupRequest",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("flowd.v2.Flowd", "LookupRequest"));
-            self.inner.unary(req, path, codec).await
-        }
         pub async fn watch_operation(
             &mut self,
             request: impl tonic::IntoRequest<super::WatchOperationRequest>,
@@ -442,30 +371,6 @@ pub mod flowd_client {
                 .insert(GrpcMethod::new("flowd.v2.Flowd", "WatchOperation"));
             self.inner.server_streaming(req, path, codec).await
         }
-        pub async fn cancel_operation(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CancelOperationRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CancelOperationResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/flowd.v2.Flowd/CancelOperation",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("flowd.v2.Flowd", "CancelOperation"));
-            self.inner.unary(req, path, codec).await
-        }
         pub async fn cancel_execution(
             &mut self,
             request: impl tonic::IntoRequest<super::CancelExecutionRequest>,
@@ -488,30 +393,6 @@ pub mod flowd_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("flowd.v2.Flowd", "CancelExecution"));
-            self.inner.unary(req, path, codec).await
-        }
-        pub async fn renew_operation_lease(
-            &mut self,
-            request: impl tonic::IntoRequest<super::RenewOperationLeaseRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RenewOperationLeaseResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/flowd.v2.Flowd/RenewOperationLease",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("flowd.v2.Flowd", "RenewOperationLease"));
             self.inner.unary(req, path, codec).await
         }
         pub async fn create_child_session(

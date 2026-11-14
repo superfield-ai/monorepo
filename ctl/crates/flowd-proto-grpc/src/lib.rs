@@ -31,16 +31,11 @@ pub use forge_flowd_protocol::{
 };
 use pb::flowd_admin_server::{FlowdAdmin, FlowdAdminServer};
 use pb::flowd_server::{Flowd, FlowdServer};
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: drop the Request/Response types of the five
-// deleted RPCs (CancelOperation, GetOperation, LookupRequest, PreviewRun, RenewOperationLease) from this import list.
 use pb::{
     BeginExecutionRequest, BeginExecutionResponse, CancelExecutionRequest, CancelExecutionResponse,
-    CancelOperationRequest, CancelOperationResponse, CreateChildSessionRequest,
-    CreateChildSessionResponse, EnrollControllerRequest, EnrollControllerResponse,
-    GetExecutionRequest, GetExecutionResponse, GetOperationRequest, GetOperationResponse,
-    GetServerInfoRequest, GetServerInfoResponse, LookupRequestRequest, LookupRequestResponse,
-    PerformGateRequest, PerformGateResponse, PreviewRunRequest, PreviewRunResponse,
-    RenewOperationLeaseRequest, RenewOperationLeaseResponse, RevokeSessionRequest,
+    CreateChildSessionRequest, CreateChildSessionResponse, EnrollControllerRequest,
+    EnrollControllerResponse, GetExecutionRequest, GetExecutionResponse, GetServerInfoRequest,
+    GetServerInfoResponse, PerformGateRequest, PerformGateResponse, RevokeSessionRequest,
     RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse, SubmitRunRequest,
     SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
@@ -340,6 +335,71 @@ impl Drop for WatcherGuard {
             }
         }
     }
+}
+
+/// The `OperationResult` a finished gate call is recorded as, and the terminal
+/// status it moves the operation to. A success keeps its output JSON in
+/// `stdout`. A refusal or failure keeps `{"error_kind", "message"}` there, so a
+/// replay answers with the same status the first call did.
+fn encode_gate_result(
+    outcome: &Result<serde_json::Value, ProtocolError>,
+    duration_ms: u64,
+) -> (OperationResult, OperationStatus) {
+    match outcome {
+        Ok(output) => (
+            OperationResult {
+                exit_code: Some(0),
+                stdout: serde_json::to_string(output).unwrap_or_default(),
+                stderr: String::new(),
+                duration_ms,
+            },
+            OperationStatus::Succeeded,
+        ),
+        Err(err) => {
+            let (kind, message, status) = match err {
+                ProtocolError::PolicyDenied(m) => {
+                    ("policy_denied", m.clone(), OperationStatus::Failed)
+                }
+                ProtocolError::ExecutionFailed(m) => {
+                    ("execution_failed", m.clone(), OperationStatus::Failed)
+                }
+                other => ("other", other.to_string(), OperationStatus::Failed),
+            };
+            (
+                OperationResult {
+                    exit_code: Some(1),
+                    stdout: serde_json::json!({ "error_kind": kind, "message": message })
+                        .to_string(),
+                    stderr: message,
+                    duration_ms,
+                },
+                status,
+            )
+        }
+    }
+}
+
+/// The reply a recorded gate result stands for: the inverse of
+/// [`encode_gate_result`].
+fn gate_response_from_result(
+    result: &OperationResult,
+) -> Result<TonicResponse<PerformGateResponse>, Status> {
+    if result.exit_code == Some(0) {
+        return Ok(TonicResponse::new(PerformGateResponse {
+            output_json: result.stdout.clone(),
+            error: None,
+        }));
+    }
+    let recorded: serde_json::Value = serde_json::from_str(&result.stdout).unwrap_or_default();
+    let message = recorded
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&result.stderr)
+        .to_string();
+    Err(match recorded.get("error_kind").and_then(|v| v.as_str()) {
+        Some("policy_denied") => Status::permission_denied(message),
+        _ => Status::internal(message),
+    })
 }
 
 /// gRPC service implementation.
@@ -926,15 +986,6 @@ impl Flowd for FlowdService {
         .await
     }
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: PreviewRun answers only `unimplemented`;
-    // delete this handler with its rpc and messages in proto/flowd.proto.
-    async fn preview_run(
-        &self,
-        _request: TonicRequest<PreviewRunRequest>,
-    ) -> Result<TonicResponse<PreviewRunResponse>, Status> {
-        Err(Status::unimplemented("unsupported"))
-    }
-
     async fn submit_run(
         &self,
         request: TonicRequest<SubmitRunRequest>,
@@ -948,14 +999,12 @@ impl Flowd for FlowdService {
         // step. It carries no spec of its own (`ctl/docs/flowd-transports.md`
         // 7.1.1): the attempt's resolved manifest is the only scope. A spec
         // that is present is still validated as before.
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the spec-carrying path with no
-        // execution_id only reaches the `unimplemented` return at the end of this function; require execution_id up
-        // front and delete that path and the trailing Err.
-        let spec: ExecutionSpec = match (inner.spec, inner.execution_id.is_some()) {
-            (Some(spec), _) => spec.into(),
-            (None, true) => ExecutionSpec::default(),
-            (None, false) => return Err(Status::invalid_argument("missing execution spec")),
-        };
+        let execution_id_pb = inner.execution_id.ok_or_else(|| {
+            Status::invalid_argument(
+                "submit_run requires an execution_id: use begin_execution first",
+            )
+        })?;
+        let spec: ExecutionSpec = inner.spec.map(Into::into).unwrap_or_default();
         let idempotency_key = inner.idempotency_key;
 
         let canonical_digest = {
@@ -963,74 +1012,67 @@ impl Flowd for FlowdService {
             session::hex_encode(&session::sha256_digest(json.as_bytes()))
         };
 
-        if let Some(execution_id_pb) = inner.execution_id {
-            let execution_id: OperationId = execution_id_pb.into();
-            let step_id = inner.step_id;
-            let backend = self.execution_backend_required()?.clone();
+        let execution_id: OperationId = execution_id_pb.into();
+        let step_id = inner.step_id;
+        let backend = self.execution_backend_required()?.clone();
 
-            // The domain validates the decoded step request and admits it
-            // under one lock; the adapter only relays the outcome.
-            let (_validated, op_id, recovered, session_id) = self.session_store.admit_run_request(
-                &token,
-                "run.submit",
-                &format!("{}:step:{}", idempotency_key, step_id),
-                &canonical_digest,
-                RunRequest {
-                    spec,
-                    step_id: Some(step_id.clone()),
-                    ..RunRequest::default()
-                },
-                false,
-            )?;
-            if recovered {
-                let backend_clone = backend.clone();
-                let record =
-                    tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
-                        .await
-                        .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-                        .map_err(Self::status_from_protocol_error)?;
-
-                let step = record.steps.into_iter().find(|s| s.step_id == step_id);
-                let exit_code = step.and_then(|s| s.exit_code).unwrap_or(-1);
-
-                return Ok(TonicResponse::new(SubmitRunResponse {
-                    operation_id: Some(op_id.into()),
-                    error: None,
-                    step_exit_code: exit_code,
-                    attempt_terminal: record.status.is_terminal(),
-                    attempt_status: record.status.as_str().to_string(),
-                    remaining_step_ids: record.manifest.required_step_ids,
-                }));
-            }
-            let intent = forge_flowd_protocol::SubmitStepIntent {
-                execution_id,
-                step_id,
-                session_id,
-                now: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                operation_id: Some(op_id),
-            };
+        // The domain validates the decoded step request and admits it
+        // under one lock; the adapter only relays the outcome.
+        let (_validated, op_id, recovered, session_id) = self.session_store.admit_run_request(
+            &token,
+            "run.submit",
+            &format!("{}:step:{}", idempotency_key, step_id),
+            &canonical_digest,
+            RunRequest {
+                spec,
+                step_id: Some(step_id.clone()),
+                ..RunRequest::default()
+            },
+            false,
+        )?;
+        if recovered {
             let backend_clone = backend.clone();
-            let outcome = tokio::task::spawn_blocking(move || backend_clone.submit_step(&intent))
-                .await
-                .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-                .map_err(Self::status_from_protocol_error)?;
+            let record =
+                tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
+                    .await
+                    .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                    .map_err(Self::status_from_protocol_error)?;
+
+            let step = record.steps.into_iter().find(|s| s.step_id == step_id);
+            let exit_code = step.and_then(|s| s.exit_code).unwrap_or(-1);
+
             return Ok(TonicResponse::new(SubmitRunResponse {
                 operation_id: Some(op_id.into()),
                 error: None,
-                step_exit_code: outcome.exit_code.unwrap_or(-1),
-                attempt_terminal: outcome.attempt_status.is_terminal(),
-                attempt_status: outcome.attempt_status.as_str().to_string(),
-                remaining_step_ids: outcome.remaining_step_ids,
+                step_exit_code: exit_code,
+                attempt_terminal: record.status.is_terminal(),
+                attempt_status: record.status.as_str().to_string(),
+                remaining_step_ids: record.manifest.required_step_ids,
             }));
         }
-
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: dead SubmitRun branch (see above).
-        Err(Status::unimplemented(
-            "submit_run without execution_id is no longer supported in v2",
-        ))
+        let intent = forge_flowd_protocol::SubmitStepIntent {
+            execution_id,
+            step_id,
+            session_id,
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            operation_id: Some(op_id),
+        };
+        let backend_clone = backend.clone();
+        let outcome = tokio::task::spawn_blocking(move || backend_clone.submit_step(&intent))
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+            .map_err(Self::status_from_protocol_error)?;
+        Ok(TonicResponse::new(SubmitRunResponse {
+            operation_id: Some(op_id.into()),
+            error: None,
+            step_exit_code: outcome.exit_code.unwrap_or(-1),
+            attempt_terminal: outcome.attempt_status.is_terminal(),
+            attempt_status: outcome.attempt_status.as_str().to_string(),
+            remaining_step_ids: outcome.remaining_step_ids,
+        }))
     }
 
     async fn perform_gate(
@@ -1060,56 +1102,71 @@ impl Flowd for FlowdService {
             session::hex_encode(&session::sha256_digest(json.as_bytes()))
         };
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: pass the action's project instead of None
-        // so the session's project binding is checked; when `recovered` is true return the recorded gate output and run
-        // nothing (CTL-N-8, as submit_run does above); hand the session id, uid and project to backend.perform_gate.
-        let (_op_id, _recovered, _session_id) = self.session_store.admit_operation(
-            &token,
-            "gate.perform",
-            None,
-            &idempotency_key,
-            &canonical_digest,
-            false,
-        )?;
-
         let backend = self
             .gate_backend
             .as_ref()
             .ok_or_else(|| Status::unimplemented("gate backend not configured on this flowd"))?;
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: after backend.perform_gate succeeds,
-        // persist output_json with the durable store's set_operation_result(op_id, OperationResult { .. }) and move the
-        // operation to completed (transition_operation_status); on `recovered`, read it back (get_operation, which stays
-        // a store method though its RPC is deleted) to build PerformGateResponse without calling the backend.
-        let output = tokio::task::spawn_blocking({
+        // The action's own project, when it names one, is checked against the
+        // session's binding by the authority, so a session bound to project A
+        // is refused for project B here and the refusal is audited by the
+        // authority. An action that names none runs as the session's project.
+        let admitted = self.session_store.admit_gate_operation(
+            &token,
+            action.named_project(),
+            &idempotency_key,
+            &canonical_digest,
+        )?;
+        let op_id = admitted.operation_id;
+        let durable = self.session_store.durable_arc();
+
+        // A replay (same session, same key, same action) returns the first
+        // recorded result and runs nothing.
+        if admitted.recovered {
+            let state = durable
+                .get_operation(&op_id)
+                .map_err(grpc_status_from_durable)?
+                .ok_or_else(|| Status::not_found(format!("operation '{op_id}' not found")))?;
+            return match state.result {
+                Some(result) => gate_response_from_result(&result),
+                None => Err(Status::aborted(
+                    "this gate request was admitted earlier and has no recorded result yet \
+                     (still running, or interrupted): it is not run again, use a new idempotency key to retry",
+                )),
+            };
+        }
+
+        let gate_session = forge_flowd_protocol::GateSession {
+            session_id: admitted.session_id,
+            uid: admitted.uid,
+            project: admitted.project_id,
+        };
+        let _ = durable.transition_operation_status(&op_id, OperationStatus::Running);
+        let started = std::time::Instant::now();
+        let outcome = tokio::task::spawn_blocking({
             let action = action.clone();
             let backend = backend.clone();
-            move || backend.perform_gate(&action)
+            move || backend.perform_gate(&gate_session, &action)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
-        .map_err(Self::status_from_protocol_error)?;
+        .map_err(|e| Status::internal(e.to_string()))?;
 
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (result, terminal) = encode_gate_result(&outcome, duration_ms);
+        // The gate has already run. A failure to record it must not hide the
+        // outcome from the caller, so it is logged and the outcome returned.
+        if let Err(e) = durable.set_operation_result(&op_id, result) {
+            eprintln!("flowd: could not record gate result for operation {op_id}: {e}");
+        }
+        if let Err(e) = durable.transition_operation_status(&op_id, terminal) {
+            eprintln!("flowd: could not complete gate operation {op_id}: {e}");
+        }
+
+        let output = outcome.map_err(Self::status_from_protocol_error)?;
         Ok(TonicResponse::new(PerformGateResponse {
             output_json: serde_json::to_string(&output).unwrap_or_default(),
             error: None,
         }))
-    }
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: GetOperation and LookupRequest below answer
-    // only `unimplemented`; delete both handlers with their rpcs and messages.
-    async fn get_operation(
-        &self,
-        _request: TonicRequest<GetOperationRequest>,
-    ) -> Result<TonicResponse<GetOperationResponse>, Status> {
-        Err(Status::unimplemented("unsupported"))
-    }
-
-    async fn lookup_request(
-        &self,
-        _request: TonicRequest<LookupRequestRequest>,
-    ) -> Result<TonicResponse<LookupRequestResponse>, Status> {
-        Err(Status::unimplemented("unsupported"))
     }
 
     type WatchOperationStream = ReceiverStream<Result<WatchOperationResponse, Status>>;
@@ -1239,22 +1296,6 @@ impl Flowd for FlowdService {
             Ok(TonicResponse::new(ReceiverStream::new(rx)))
         })
         .await
-    }
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: CancelOperation and RenewOperationLease
-    // below answer only `unimplemented`; delete both handlers with their rpcs and messages.
-    async fn cancel_operation(
-        &self,
-        _request: TonicRequest<CancelOperationRequest>,
-    ) -> Result<TonicResponse<CancelOperationResponse>, Status> {
-        Err(Status::unimplemented("unsupported"))
-    }
-
-    async fn renew_operation_lease(
-        &self,
-        _request: TonicRequest<RenewOperationLeaseRequest>,
-    ) -> Result<TonicResponse<RenewOperationLeaseResponse>, Status> {
-        Err(Status::unimplemented("unsupported"))
     }
 
     async fn begin_execution(

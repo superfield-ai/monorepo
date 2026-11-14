@@ -12,8 +12,7 @@ forge_core::scratch_home_ctor!();
 pub use forge_flowd_proto_grpc::ControlPlaneBudgets;
 use forge_flowd_protocol::{
     AttemptStatus, BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction,
-    LeaseRenewal, OperationId, OperationState, ProtocolError, Request, Response, ServerInfo,
-    SessionConstraints, SessionInfo,
+    OperationId, ProtocolError, Request, Response, ServerInfo, SessionConstraints, SessionInfo,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::future::Future;
@@ -51,41 +50,12 @@ pub trait FlowdClient: Send + Sync {
     /// Get server information (protocol version, build, installation, profiles).
     async fn get_server_info(&self) -> Result<ServerInfo, ClientError>;
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the server answers PreviewRun with
-    // `unimplemented`; delete this trait method and GrpcFlowdClient's impl.
-    /// Preview a run without starting it (validates spec, resolves grants).
-    async fn preview_run(
-        &self,
-        spec: ExecutionSpec,
-    ) -> Result<(OperationId, Vec<String>), ClientError>;
-
     /// Submit a run for execution.
     async fn submit_run(
         &self,
         spec: ExecutionSpec,
         idempotency_key: String,
     ) -> Result<OperationId, ClientError>;
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: this recovery calls LookupRequest, which
-    // the server answers with `unimplemented`; delete it with lookup_request (no caller outside tests).
-    /// Submit a run for execution with automatic LookupRequest recovery on timeout.
-    async fn submit_run_with_recovery(
-        &self,
-        session_id: &str,
-        spec: ExecutionSpec,
-        idempotency_key: String,
-    ) -> Result<OperationId, ClientError> {
-        match self.submit_run(spec, idempotency_key.clone()).await {
-            Ok(op_id) => Ok(op_id),
-            Err(ClientError::Timeout) => {
-                let state = self
-                    .lookup_request(session_id.to_string(), idempotency_key)
-                    .await?;
-                Ok(state.operation_id)
-            }
-            Err(e) => Err(e),
-        }
-    }
 
     /// Begin an execution attempt: admit preparation, reserve slot, return
     /// execution and preparation IDs.
@@ -123,36 +93,23 @@ pub trait FlowdClient: Send + Sync {
         idempotency_key: String,
     ) -> Result<serde_json::Value, ClientError>;
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: the timeout branch calls LookupRequest,
-    // which is being deleted; recover by retrying perform_gate with the same idempotency key, which the server now
-    // answers with the recorded result (CTL-N-8). Caller: ctl/src/fragments/gate.rs send_gate_v2.
-    /// Perform a gate action with automatic LookupRequest recovery on timeout.
+    /// Perform a gate action, and on a timeout retry once with the same
+    /// idempotency key. The server runs a key once: the retry gets the first
+    /// attempt's recorded result, or `aborted` while that attempt is still in
+    /// flight, and never runs the gate again.
     async fn perform_gate_with_recovery(
         &self,
-        session_id: &str,
         action: GateAction,
         idempotency_key: String,
     ) -> Result<serde_json::Value, ClientError> {
-        match self.perform_gate(action, idempotency_key.clone()).await {
-            Ok(val) => Ok(val),
-            Err(ClientError::Timeout) => {
-                let state = self
-                    .lookup_request(session_id.to_string(), idempotency_key)
-                    .await?;
-                Ok(serde_json::json!({
-                    "status": "recovered",
-                    "operation_id": state.operation_id.to_string(),
-                }))
-            }
-            Err(e) => Err(e),
+        match self
+            .perform_gate(action.clone(), idempotency_key.clone())
+            .await
+        {
+            Err(ClientError::Timeout) => self.perform_gate(action, idempotency_key).await,
+            other => other,
         }
     }
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: GetOperation is unimplemented on the
-    // server; delete this trait method and its impl.
-    /// Get operation state.
-    async fn get_operation(&self, operation_id: OperationId)
-        -> Result<OperationState, ClientError>;
 
     /// Watch operation events (long-running stream).
     async fn watch_operation(
@@ -169,31 +126,6 @@ pub trait FlowdClient: Send + Sync {
         >,
         ClientError,
     >;
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: CancelOperation is unimplemented on the
-    // server; delete this trait method and its impl.
-    /// Cancel an operation.
-    async fn cancel_operation(
-        &self,
-        operation_id: OperationId,
-    ) -> Result<CancelResult, ClientError>;
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: RenewOperationLease is unimplemented on
-    // the server; delete this method and its impl. renew_execution_lease below delegates to it and goes with it, or
-    // gets a real RPC (decide in the handoff).
-    /// Renew an operation lease.
-    async fn renew_operation_lease(
-        &self,
-        operation_id: OperationId,
-    ) -> Result<LeaseRenewal, ClientError>;
-
-    /// Renew an execution lease within its admitted absolute deadline.
-    async fn renew_execution_lease(
-        &self,
-        execution_id: OperationId,
-    ) -> Result<LeaseRenewal, ClientError> {
-        self.renew_operation_lease(execution_id).await
-    }
 
     /// Delegate a bounded child session.
     async fn create_child_session(
@@ -218,15 +150,6 @@ pub trait FlowdClient: Send + Sync {
         session_id: String,
         emergency: bool,
     ) -> Result<(String, u64, u32), ClientError>;
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: LookupRequest is unimplemented on the
-    // server; delete this trait method and its impl.
-    /// Lookup an admitted request by idempotency key (and optional session ID).
-    async fn lookup_request(
-        &self,
-        session_id: String,
-        idempotency_key: String,
-    ) -> Result<OperationState, ClientError>;
 
     /// Close the client and release resources.
     async fn close(&self) -> Result<(), ClientError>;
@@ -711,25 +634,6 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(info)
     }
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted PreviewRun RPC.
-    async fn preview_run(
-        &self,
-        spec: ExecutionSpec,
-    ) -> Result<(OperationId, Vec<String>), ClientError> {
-        let req = forge_flowd_proto_grpc::pb::PreviewRunRequest {
-            spec: Some(spec.into()),
-        };
-        let resp = self.inner.clone().preview_run(req).await?;
-        let inner = resp.into_inner();
-        if let Some(err) = inner.error {
-            return Err(ClientError::Protocol(err.into()));
-        }
-        let op_id = inner
-            .operation_id
-            .ok_or_else(|| ClientError::InvalidResponse("missing operation id".to_string()))?;
-        Ok((op_id.into(), inner.warnings))
-    }
-
     async fn submit_run(
         &self,
         spec: ExecutionSpec,
@@ -804,46 +708,6 @@ impl FlowdClient for GrpcFlowdClient {
         Ok(val)
     }
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted GetOperation RPC.
-    async fn get_operation(
-        &self,
-        operation_id: OperationId,
-    ) -> Result<OperationState, ClientError> {
-        let req = forge_flowd_proto_grpc::pb::GetOperationRequest {
-            operation_id: Some(operation_id.into()),
-        };
-        let resp = self.inner.clone().get_operation(req).await?;
-        let inner = resp.into_inner();
-        if let Some(err) = inner.error {
-            return Err(ClientError::Protocol(err.into()));
-        }
-        let state = inner
-            .state
-            .ok_or_else(|| ClientError::InvalidResponse("missing state".to_string()))?;
-        Ok(state.into())
-    }
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted LookupRequest RPC.
-    async fn lookup_request(
-        &self,
-        session_id: String,
-        idempotency_key: String,
-    ) -> Result<OperationState, ClientError> {
-        let req = forge_flowd_proto_grpc::pb::LookupRequestRequest {
-            session_id,
-            idempotency_key,
-        };
-        let resp = self.inner.clone().lookup_request(req).await?;
-        let inner = resp.into_inner();
-        if let Some(err) = inner.error {
-            return Err(ClientError::Protocol(err.into()));
-        }
-        let state = inner
-            .state
-            .ok_or_else(|| ClientError::InvalidResponse("missing state".to_string()))?;
-        Ok(state.into())
-    }
-
     async fn watch_operation(
         &self,
         operation_id: OperationId,
@@ -894,44 +758,6 @@ impl FlowdClient for GrpcFlowdClient {
         };
 
         Ok(Box::pin(s))
-    }
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted CancelOperation RPC.
-    async fn cancel_operation(
-        &self,
-        operation_id: OperationId,
-    ) -> Result<CancelResult, ClientError> {
-        let req = forge_flowd_proto_grpc::pb::CancelOperationRequest {
-            operation_id: Some(operation_id.into()),
-        };
-        let resp = self.inner.clone().cancel_operation(req).await?;
-        let inner = resp.into_inner();
-        if let Some(err) = inner.error {
-            return Err(ClientError::Protocol(err.into()));
-        }
-        let result = inner
-            .result
-            .ok_or_else(|| ClientError::InvalidResponse("missing cancel result".to_string()))?;
-        Ok(result.into())
-    }
-
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: impl of the deleted RenewOperationLease RPC.
-    async fn renew_operation_lease(
-        &self,
-        operation_id: OperationId,
-    ) -> Result<LeaseRenewal, ClientError> {
-        let req = forge_flowd_proto_grpc::pb::RenewOperationLeaseRequest {
-            operation_id: Some(operation_id.into()),
-        };
-        let resp = self.inner.clone().renew_operation_lease(req).await?;
-        let inner = resp.into_inner();
-        if let Some(err) = inner.error {
-            return Err(ClientError::Protocol(err.into()));
-        }
-        let renewal = inner
-            .renewal
-            .ok_or_else(|| ClientError::InvalidResponse("missing renewal".to_string()))?;
-        Ok(renewal.into())
     }
 
     async fn begin_execution(

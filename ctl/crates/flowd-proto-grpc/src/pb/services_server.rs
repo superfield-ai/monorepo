@@ -250,13 +250,6 @@ pub mod flowd_server {
             tonic::Response<super::GetServerInfoResponse>,
             tonic::Status,
         >;
-        async fn preview_run(
-            &self,
-            request: tonic::Request<super::PreviewRunRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::PreviewRunResponse>,
-            tonic::Status,
-        >;
         async fn begin_execution(
             &self,
             request: tonic::Request<super::BeginExecutionRequest>,
@@ -285,20 +278,6 @@ pub mod flowd_server {
             tonic::Response<super::PerformGateResponse>,
             tonic::Status,
         >;
-        async fn get_operation(
-            &self,
-            request: tonic::Request<super::GetOperationRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetOperationResponse>,
-            tonic::Status,
-        >;
-        async fn lookup_request(
-            &self,
-            request: tonic::Request<super::LookupRequestRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::LookupRequestResponse>,
-            tonic::Status,
-        >;
         /// Server streaming response type for the WatchOperation method.
         type WatchOperationStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<super::WatchOperationResponse, tonic::Status>,
@@ -312,25 +291,11 @@ pub mod flowd_server {
             tonic::Response<Self::WatchOperationStream>,
             tonic::Status,
         >;
-        async fn cancel_operation(
-            &self,
-            request: tonic::Request<super::CancelOperationRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CancelOperationResponse>,
-            tonic::Status,
-        >;
         async fn cancel_execution(
             &self,
             request: tonic::Request<super::CancelExecutionRequest>,
         ) -> std::result::Result<
             tonic::Response<super::CancelExecutionResponse>,
-            tonic::Status,
-        >;
-        async fn renew_operation_lease(
-            &self,
-            request: tonic::Request<super::RenewOperationLeaseRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RenewOperationLeaseResponse>,
             tonic::Status,
         >;
         async fn create_child_session(
@@ -461,49 +426,6 @@ pub mod flowd_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetServerInfoSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/flowd.v2.Flowd/PreviewRun" => {
-                    #[allow(non_camel_case_types)]
-                    struct PreviewRunSvc<T: Flowd>(pub Arc<T>);
-                    impl<T: Flowd> tonic::server::UnaryService<super::PreviewRunRequest>
-                    for PreviewRunSvc<T> {
-                        type Response = super::PreviewRunResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::PreviewRunRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Flowd>::preview_run(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = PreviewRunSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -695,96 +617,6 @@ pub mod flowd_server {
                     };
                     Box::pin(fut)
                 }
-                "/flowd.v2.Flowd/GetOperation" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetOperationSvc<T: Flowd>(pub Arc<T>);
-                    impl<
-                        T: Flowd,
-                    > tonic::server::UnaryService<super::GetOperationRequest>
-                    for GetOperationSvc<T> {
-                        type Response = super::GetOperationResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetOperationRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Flowd>::get_operation(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetOperationSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/flowd.v2.Flowd/LookupRequest" => {
-                    #[allow(non_camel_case_types)]
-                    struct LookupRequestSvc<T: Flowd>(pub Arc<T>);
-                    impl<
-                        T: Flowd,
-                    > tonic::server::UnaryService<super::LookupRequestRequest>
-                    for LookupRequestSvc<T> {
-                        type Response = super::LookupRequestResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::LookupRequestRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Flowd>::lookup_request(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = LookupRequestSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
                 "/flowd.v2.Flowd/WatchOperation" => {
                     #[allow(non_camel_case_types)]
                     struct WatchOperationSvc<T: Flowd>(pub Arc<T>);
@@ -831,51 +663,6 @@ pub mod flowd_server {
                     };
                     Box::pin(fut)
                 }
-                "/flowd.v2.Flowd/CancelOperation" => {
-                    #[allow(non_camel_case_types)]
-                    struct CancelOperationSvc<T: Flowd>(pub Arc<T>);
-                    impl<
-                        T: Flowd,
-                    > tonic::server::UnaryService<super::CancelOperationRequest>
-                    for CancelOperationSvc<T> {
-                        type Response = super::CancelOperationResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::CancelOperationRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Flowd>::cancel_operation(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = CancelOperationSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
                 "/flowd.v2.Flowd/CancelExecution" => {
                     #[allow(non_camel_case_types)]
                     struct CancelExecutionSvc<T: Flowd>(pub Arc<T>);
@@ -906,51 +693,6 @@ pub mod flowd_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = CancelExecutionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/flowd.v2.Flowd/RenewOperationLease" => {
-                    #[allow(non_camel_case_types)]
-                    struct RenewOperationLeaseSvc<T: Flowd>(pub Arc<T>);
-                    impl<
-                        T: Flowd,
-                    > tonic::server::UnaryService<super::RenewOperationLeaseRequest>
-                    for RenewOperationLeaseSvc<T> {
-                        type Response = super::RenewOperationLeaseResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::RenewOperationLeaseRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Flowd>::renew_operation_lease(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = RenewOperationLeaseSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

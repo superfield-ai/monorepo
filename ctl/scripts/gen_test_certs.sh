@@ -50,9 +50,5 @@ openssl x509 -req -in "$CERT_DIR/client.csr" -CA "$CERT_DIR/ca.crt" -CAkey "$CER
 # Create client.pem for reqwest (cert + key)
 cat "$CERT_DIR/client.crt" "$CERT_DIR/client.key" > "$CERT_DIR/client.pem"
 
-# SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: this copy targets the deleted flowd-proto-http crate.
-# Copy to HTTP proto crate
-cp -r "$CERT_DIR" ../flowd-proto-http/
-
 echo "Certificates generated in $CERT_DIR"
 ls -la "$CERT_DIR"

@@ -305,6 +305,7 @@ mod tests {
             repo: "/home/u/repo".to_string(),
             args: serde_json::json!({}),
             session_token: None,
+            admitted_session_id: None,
         };
         let reason = release_evidence_check(&request, &ctx, "abc123", 0).unwrap_err();
         assert!(reason.contains(&loaded.display().to_string()), "{reason}");

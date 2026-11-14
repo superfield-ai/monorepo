@@ -484,9 +484,6 @@ impl DurableStore {
     // Transactional Operation Admission & Idempotency
     // =========================================================================
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: return the session's uid and project_id
-    // (from admit_locked below) with the session id, so SessionStore::admit_operation (flowd-proto-grpc session.rs)
-    // hands PerformGate what was admitted.
     /// Durably admit an operation with capacity reservation, idempotency check,
     /// and one-action binding consumption.
     #[allow(clippy::too_many_arguments)]
@@ -501,6 +498,37 @@ impl DurableStore {
         spec_json: &str,
         is_run: bool,
     ) -> Result<(OperationId, bool, String), Status> {
+        let admitted = self.admit_operation_as_session(
+            token,
+            required_action,
+            project_id,
+            idempotency_key,
+            canonical_request_digest,
+            method,
+            spec_json,
+            is_run,
+        )?;
+        Ok((
+            admitted.operation_id,
+            admitted.recovered,
+            admitted.session_id,
+        ))
+    }
+
+    /// [`Self::admit_operation`], also returning the admitted session's uid
+    /// and project binding (the v2 gate's policy and audit identity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_operation_as_session(
+        &self,
+        token: &str,
+        required_action: &str,
+        project_id: Option<&str>,
+        idempotency_key: &str,
+        canonical_request_digest: &str,
+        method: &str,
+        spec_json: &str,
+        is_run: bool,
+    ) -> Result<AdmittedOperation, Status> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -592,7 +620,7 @@ impl DurableStore {
         };
         let spec_json = serde_json::to_string(validated.spec()).unwrap_or_default();
         let project_id = validated.spec().project_id.clone();
-        let (op_id, recovered, session_id) = self.admit_locked(
+        let admitted = self.admit_locked(
             &mut inner,
             now,
             token,
@@ -604,7 +632,12 @@ impl DurableStore {
             &spec_json,
             is_run,
         )?;
-        Ok((validated, op_id, recovered, session_id))
+        Ok((
+            validated,
+            admitted.operation_id,
+            admitted.recovered,
+            admitted.session_id,
+        ))
     }
 
     /// Only the session that began an attempt may read or cancel it.
@@ -616,9 +649,6 @@ impl DurableStore {
         validate::check_attempt_owner(session_id, record_session_id)
     }
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: return the session's uid and project_id
-    // with the session id, not only (OperationId, bool, String); admit_operation above and admit_run_request (which
-    // destructures this tuple into its own 4-tuple) pass them on.
     #[allow(clippy::too_many_arguments)]
     fn admit_locked(
         &self,
@@ -632,7 +662,7 @@ impl DurableStore {
         method: &str,
         spec_json: &str,
         is_run: bool,
-    ) -> Result<(OperationId, bool, String), Status> {
+    ) -> Result<AdmittedOperation, Status> {
         // 0. An ambiguous earlier commit refuses every admission, including
         //    idempotent retries, until the store is reopened and reconciled.
         recovery::check_locked(inner).map_err(Status::from)?;
@@ -646,6 +676,8 @@ impl DurableStore {
         let checked_generation = inner.policy_generation;
 
         let session_id = session.session_id.clone();
+        let session_uid = session.uid;
+        let session_project = session.project_id.clone();
         let parent_session_id = session.parent_session_id.clone();
 
         // 1. Check idempotency association BEFORE re-evaluating preconditions or consuming one-action
@@ -660,7 +692,13 @@ impl DurableStore {
                         ));
                     }
                     // Return existing operation without re-executing or consuming quota
-                    return Ok((record.operation_id, true, session_id));
+                    return Ok(AdmittedOperation {
+                        operation_id: record.operation_id,
+                        recovered: true,
+                        session_id,
+                        uid: session_uid,
+                        project_id: session_project,
+                    });
                 } else {
                     // Conflicting request digest with same key
                     return Err(Status::already_exists(
@@ -678,9 +716,10 @@ impl DurableStore {
             )));
         }
 
-        // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: this is the binding check the v2
-        // PerformGate path reaches (admit_operation -> admit_locked), and it is skipped when project_id is None. Refuse a
-        // project-bound session when the request names no project, or have PerformGate always name its project.
+        // A project-bound session is refused a request that names another
+        // project. A request that names none is not refused here: the v2
+        // gate then takes the session's own project (`AdmittedOperation`),
+        // so it can never act on a project the session is not bound to.
         if let Some(bound_proj) = &session.project_id {
             if let Some(req_proj) = project_id {
                 if bound_proj != req_proj {
@@ -899,7 +938,13 @@ impl DurableStore {
             );
         }
 
-        Ok((op_id, false, session_id))
+        Ok(AdmittedOperation {
+            operation_id: op_id,
+            recovered: false,
+            session_id,
+            uid: session_uid,
+            project_id: session_project,
+        })
     }
 
     // =========================================================================

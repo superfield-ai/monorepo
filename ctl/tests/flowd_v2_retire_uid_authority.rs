@@ -289,6 +289,7 @@ fn test_legacy_listener_modes() {
             repo: temp_dir.display().to_string(),
             args: serde_json::Value::Null,
             session_token: None,
+            admitted_session_id: None,
         };
         let bytes = serde_json::to_vec(&req).unwrap();
         wire::write_frame(&mut stream, &bytes).expect("write frame");
@@ -322,6 +323,7 @@ fn test_legacy_listener_modes() {
             repo: temp_dir.display().to_string(),
             args: serde_json::Value::Null,
             session_token: Some(valid_token.to_string()),
+            admitted_session_id: None,
         };
         let bytes = serde_json::to_vec(&req).unwrap();
         wire::write_frame(&mut stream, &bytes).expect("write frame");

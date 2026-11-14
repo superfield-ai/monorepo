@@ -26,6 +26,8 @@ tracing = "0.1"
 ring = "0.17"
 subtle = "2.6"
 tempfile = "3"
+# The root session records the bootstrapping process's uid (`getuid`).
+libc = "0.2"
 
 [dev-dependencies]
 # `workctl-flowd-tests-never-touch-real-home`: the scratch-HOME test constructor.

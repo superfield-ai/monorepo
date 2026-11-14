@@ -8,7 +8,7 @@ forge_core::scratch_home_ctor!();
 
 use forge_flowd_proto_grpc::pb;
 use forge_flowd_proto_grpc::{FlowdService, SessionStore, UnknownGateAction};
-use forge_flowd_protocol::{GateAction, GateBackend, ProtocolError};
+use forge_flowd_protocol::{GateAction, GateBackend, GateSession, ProtocolError};
 use pb::flowd_server::Flowd;
 use std::sync::{Arc, Mutex};
 
@@ -39,17 +39,16 @@ fn an_unknown_action_value_is_refused_not_mapped_to_import() {
 struct Recorder(Mutex<Vec<GateAction>>);
 
 impl GateBackend for Recorder {
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this double takes the new session argument.
-    fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError> {
+    fn perform_gate(
+        &self,
+        _session: &GateSession,
+        action: &GateAction,
+    ) -> Result<serde_json::Value, ProtocolError> {
         self.0.lock().unwrap().push(action.clone());
         Ok(serde_json::json!({"output": "recorded"}))
     }
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: add
-// `async fn a_replayed_gate_request_returns_the_first_result_and_runs_nothing()`: call svc.perform_gate twice
-// with a known action and the same idempotency_key, using a counting GateBackend double like Recorder above.
-// Assert the backend ran once and the second PerformGateResponse equals the first.
 #[tokio::test]
 async fn the_service_refuses_an_unknown_action_before_the_gate_backend() {
     let sessions = SessionStore::new("ua");

@@ -178,6 +178,7 @@ fn send_gate(socket_path: &Path, command: &str, feature_id: &str) -> wire::GateR
         repo: std::env::temp_dir().display().to_string(),
         args: serde_json::json!({}),
         session_token: None,
+        admitted_session_id: None,
     };
     let payload = serde_json::to_vec(&request).unwrap();
     wire::write_frame(&mut stream, &payload).unwrap();
