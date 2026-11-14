@@ -43,7 +43,11 @@ const MAX_BODY: usize = 4 * 1024;
 /// The deployment's window, from [`WINDOW_ENV`]. Unset means [`DEFAULT_DAYS`], so a window always exists. A value
 /// that is not a whole number of days from 1 to 90 is an error, so the server refuses to start.
 pub fn window_from_env() -> Result<i64, String> {
-    match std::env::var(WINDOW_ENV).ok().filter(|v| !v.is_empty()) {
+    parse_window(std::env::var(WINDOW_ENV).ok().as_deref())
+}
+
+fn parse_window(value: Option<&str>) -> Result<i64, String> {
+    match value.filter(|v| !v.is_empty()) {
         None => Ok(DEFAULT_DAYS),
         Some(v) => v
             .parse::<i64>()
@@ -377,9 +381,7 @@ mod tests {
 
     #[test]
     fn the_window_is_bounded_and_defaults_to_thirty_days() {
-        // One test owns the variable, so parallel tests cannot race it.
-        std::env::remove_var(WINDOW_ENV);
-        assert_eq!(window_from_env(), Ok(30));
+        assert_eq!(parse_window(None), Ok(30));
         for (v, ok) in [
             ("1", true),
             ("90", true),
@@ -388,9 +390,7 @@ mod tests {
             ("-3", false),
             ("x", false),
         ] {
-            std::env::set_var(WINDOW_ENV, v);
-            assert_eq!(window_from_env().is_ok(), ok, "{v}");
+            assert_eq!(parse_window(Some(v)).is_ok(), ok, "{v}");
         }
-        std::env::remove_var(WINDOW_ENV);
     }
 }
