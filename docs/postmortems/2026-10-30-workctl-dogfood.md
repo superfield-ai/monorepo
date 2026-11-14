@@ -217,3 +217,16 @@ Checked by `loop-resume-conditions-checked` against the ctl build on `PATH`: `wo
 Dependency on `forgectl-gate-authority-not-caller-chosen`: it merged as `7bb7e896` on 14 November 2026. It makes the plan-only commands (`set-ci`, `adopt-merged`, `set-default-branch`, `import`) leave the flowd gate, so `adopt-merged` no longer starts flowd. It is not in the installed forgectl (0.21.0, `forgectl --version`) until the owner cuts a ctl 0.22.0 release, so every finding above was made against the build without it. It does not change conditions 1 to 5 as worded. Condition 6 recheck: the status command still reports flowd as not queried, so the merge does not close it, and a planner-only `adopt-merged` stops starting flowd only after the release. Condition 7 recheck: the merge does not add a guard against a config key the installed build rejects, so it stays not met. Both rechecks stand as not met at `7bb7e896`.
 
 The six features above are specced, in `consumer-findings`, each with a defeat run. Each rechecks its own condition when it merges.
+
+### Condition 7 recheck, 14 November 2026
+
+Condition 7 is met. `scripts/check-forgectl-config-known.sh` runs the forgectl on `PATH` against a scratch copy of the committed `.forgectl.yaml`, and `scripts/ci-gates.sh fast` runs it with its self-test (`forgectl-resume-no-config-key-before-installed-build`). On a host with no forgectl it prints "not run" and passes, so the CI image does not enforce it. Evidence, with `forgectl 0.21.0 (bff23ee2)` on `PATH`:
+
+```
+$ bash scripts/check-forgectl-config-known.sh --selftest
+forgectl config keys selftest: ok
+$ bash scripts/check-forgectl-config-known.sh
+forgectl config keys: ok (.../.forgectl.yaml)
+```
+
+The self-test adds `ci.bogus_key_zzz` to a copy and requires a failure that names `ci.bogus_key_zzz`. Defeat run: with the `rc` test replaced by `false`, the self-test printed "selftest: an unknown ci key passed" and exited 1.
