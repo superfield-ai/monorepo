@@ -10,8 +10,8 @@
 // resolved and CONTAINED to that project's fixtures dir, so a crafted `name` can never
 // escape the project and clobber framework files.
 
-import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
 
 // The one path-containment guard shared with the server routes and the seed loader
 // (server/path-contain.ts). agent/ is tooling and may depend on the framework core
@@ -23,6 +23,19 @@ import { containedPath } from '../server/path-contain';
 
 // The domain spec is untrusted dynamic JSON — typed loosely (protocol §3).
 type Spec = Record<string, any>;
+
+// Key-order-independent JSON, so two equal authority blocks compare equal.
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'null';
+}
 
 /**
  * Write `spec` to <projectDir>/tests/fixtures/<name|'baseline'>.json, pretty-printed
@@ -54,10 +67,30 @@ export async function publishFixture(opts: {
     );
   }
 
-  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: this checks only the path; refuse (throw) when the spec's `roles`
-  // or `actions` differ from the pinned baseline's, or when the target is the file new sessions freeze authority from (SUITE-2).
-  // SCOUT(studio-token-gate-origin-and-baseline) TEST: `a published spec that widens roles does not change the next
-  // session's authority` (publish a spec granting `watch` save/steer/publish, open a new session, watch is still denied).
+  // Every new session freezes its authority (`roles`, `actions`) from baseline.json (C6). A
+  // publish must never change it: refuse to overwrite baseline.json with a spec whose roles or
+  // actions differ from the file already there (SUITE-2). Other names are checkpoints and
+  // carry no authority.
+  if (basename(target) === 'baseline.json') {
+    let pinned: Spec | null = null;
+    try {
+      pinned = JSON.parse(await readFile(target, 'utf8'));
+    } catch {
+      pinned = null; // no readable baseline yet: bootstrapping one is not a change
+    }
+    if (pinned) {
+      const same =
+        canonical(pinned.roles ?? {}) === canonical(opts.spec?.roles ?? {}) &&
+        canonical(pinned.actions ?? []) === canonical(opts.spec?.actions ?? []);
+      if (!same) {
+        throw new Error(
+          `[agent/publish] refusing to overwrite baseline.json: the spec's roles/actions differ ` +
+            `from the pinned baseline, and new sessions freeze their authority from it. ` +
+            `Publish under another name.`,
+        );
+      }
+    }
+  }
   await mkdir(fixturesDir, { recursive: true });
   await writeFile(target, JSON.stringify(opts.spec, null, 2) + '\n', 'utf8');
   return target;

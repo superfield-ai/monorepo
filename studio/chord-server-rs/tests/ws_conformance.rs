@@ -117,8 +117,6 @@ fn ticketed(mut join: Value) -> Value {
     join
 }
 
-// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `a_foreign_origin_upgrade_is_refused` with a connect variant
-// that sets a foreign Origin header and expects a 403 handshake failure; the existing no-Origin connect() tests stay valid.
 async fn connect(addr: SocketAddr) -> WsStream {
     let url = format!("ws://{addr}/ws");
     let (stream, _) = tokio_tungstenite::connect_async(url)
@@ -550,4 +548,44 @@ async fn concurrent_final_leave_and_join_keeps_the_joiner_in_the_registered_sess
             "round {round}: the joiner was stranded outside the registered session: {seen}"
         );
     }
+}
+
+/// Try the upgrade with an `Origin` header set. Returns the HTTP status the handshake failed with, or `None` when it
+/// succeeded.
+async fn upgrade_with_origin(addr: SocketAddr, origin: &str) -> Option<u16> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Ok(_) => None,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Some(resp.status().as_u16()),
+        Err(other) => panic!("unexpected handshake error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_origin_upgrade_is_refused() {
+    let addr = boot().await;
+    assert_eq!(
+        upgrade_with_origin(addr, "http://evil.example").await,
+        Some(403)
+    );
+    assert_eq!(upgrade_with_origin(addr, "not a url").await, Some(403));
+    // The same host on another port is another origin.
+    assert_eq!(
+        upgrade_with_origin(
+            addr,
+            &format!("http://127.0.0.1:{}", addr.port().wrapping_add(1))
+        )
+        .await,
+        Some(403)
+    );
+    // The server's own origin and a client that sends no Origin both still join.
+    assert_eq!(
+        upgrade_with_origin(addr, &format!("http://{addr}")).await,
+        None
+    );
+    let _ = connect(addr).await;
 }

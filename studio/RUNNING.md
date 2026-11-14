@@ -89,9 +89,7 @@ prints a **per-session token** plus three URLs. Pass **`--public`** to bind **`0
 instead and additionally print the reachable **public IP** (best-effort; LAN addresses as
 fallback) for watching/previewing from the host's network:
 
-<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the live URL below changes: the token moves from the query into the URL fragment (`#token=…`) and is not printed in the query (SUITE-15). -->
-
-- **live** — `…/studio/app.html?session=studio&actor=you&token=…`: the **isomorphic app
+- **live** — `…/studio/app.html?session=studio&actor=you#token=…`: the **isomorphic app
   wrapper**. It embeds the running framework app, lets you toggle between the **live**
   session and any saved **checkpoint** (a fresh session seeded from that version of record,
   one session model — §5), and carries the operator **steer** + **commit** controls. Any
@@ -102,13 +100,18 @@ fallback) for watching/previewing from the host's network:
   read-only view of the live session (the wrapper's checkpoint picker covers saved
   versions of record).
 
-<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: the agent now authenticates with a one-time vouch secret held by the server, not by its actor name; rewrite "auto-authenticated (server-vouched)" below, and say the token rides in the URL fragment. -->
+The token rides the URL **fragment** (`#token=…`), which the browser never sends to a server
+or a proxy log. The wrapper reads it once and clears it from the address bar. Only the live
+URL carries it (the studio no longer prints it separately).
 
-The printed **token** gates the privileged (write/steer/publish) roles: on a tokened
+The **token** gates the privileged (write/steer/publish) roles: on a tokened
 session an unauthenticated privileged role claim is **downgraded to `watch`**, so the
 wrapper's operator controls (steer/commit) work only when the live URL carries the token.
-The studio's own agent is **auto-authenticated** (server-vouched), so it always drives with
-full authority.
+The studio's own agent authenticates with a **one-time vouch secret** the server minted for its
+connection (a hash is kept server-side, it is compared in constant time and works once). Its
+actor name is only a label: it is shown in presence and in the session list, so a client that
+joins under that name without the secret is downgraded to `watch`. Both WebSocket servers also
+refuse an upgrade whose `Origin` is not their own host.
 
 The agent generates a domain spec from the prompt (keyless local CLI), validates and
 repairs it, and injects it through the harness so every open tab re-renders. On the
@@ -118,9 +121,10 @@ never writes fixtures, C15). Preview a published version from the wrapper's chec
 picker (a fresh seeded session); earlier versions come from `git checkout`. The server
 stays up after the run so you can keep watching/previewing/steering until you stop it (Ctrl-C).
 
-<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: rewrite this warning, and its git checkout hint, to match the SUITE-2 fix: either the default publish name moves off baseline or publish refuses a spec whose roles/actions differ from the pinned baseline. -->
 > ⚠️ **Publishing overwrites `baseline.json` by default** (`--publish-name baseline`), which
-> is the project's *starting* app that `npm test` and `bun run demo` depend on. For
+> is the project's *starting* app that `npm test` and `bun run demo` depend on. Publishing
+> **refuses** a spec whose `roles` or `actions` differ from the existing `baseline.json`, since
+> every new session freezes its authority from that file; publish under another name instead. For
 > throwaway experiments use **`bun run demo`** (which sets `--no-publish`) or pass
 > `--publish-name <name>`. If a run clobbered the baseline, restore it with
 > `git checkout -- examples/markdown-editor/tests/fixtures/baseline.json` (the flagship

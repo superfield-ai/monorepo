@@ -378,6 +378,8 @@ from the seeding baseline (C6).
 // client -> server
 { "t": "join",    "session": "s1", "actor": "A", "role": "editor",
                   "seed": "baseline", "token": "<per-session token>" }
+{ "t": "join",    "session": "s1", "actor": "agent-1", "role": "editor",
+                  "vouch": "<one-time vouch secret>" }   // the studio's own agent (§8.3)
 { "t": "join",    "session": "s1", "actor": "watch-1", "role": "watch" }
 { "t": "doc-op",  "session": "s1", "docId": "d1", "patch": { "body": "..." } }
 { "t": "spec-op", "session": "s1", "spec": { /* full spec */ } }
@@ -464,13 +466,16 @@ Normative properties of the studio frames:
 
 ### 8.3 Token gating and privilege downgrade
 
-<!-- SCOUT(studio-token-gate-origin-and-baseline) DOC: rewrite the "server-side vouch of a random actor nonce" sentence below to a one-time per-connection vouch secret carried on the join frame (add `vouch` to the join frame in 8.1), say the token is not in the URL query, and add that both WebSocket servers refuse a cross-origin upgrade. -->
-
 The server mints a **per-session token** that gates the privileged (editor /
 operator) role. An unauthenticated privileged claim on a tokened session is
 **downgraded to `watch`** at join, never rejected — observers still observe (C14).
-A privileged agent authenticates by a server-side vouch of a random actor nonce so
-the token need not ride in the agent's argv. The WS role gate is a network-exposure
+A privileged agent authenticates with a one-time **vouch secret** the server mints per
+connection (`vouch` on the join frame): the server keeps only its hash, compares in constant
+time, and spends it on first use, so the token need not ride in the agent's argv. An actor
+name is never a credential, because it is broadcast in `presence` and in the pre-join
+`session-list`. The token is not carried in a URL query: browser clients read it from the URL
+fragment (`#token=`). Both WebSocket servers refuse an upgrade whose `Origin` header is
+present and is not their own host (HTTP 403); a client that sends no `Origin` is let through. The WS role gate is a network-exposure
 control, **not** the trust boundary for hostile input; that boundary is the agent
 subprocess (§8.4).
 
