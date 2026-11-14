@@ -54,6 +54,7 @@ fn base_request(command: &str) -> GateRequest {
         feature_id: "f1".to_string(),
         repo: "/tmp/repo".to_string(),
         args: serde_json::json!({}),
+        admitted_session_id: None,
         session_token: None,
     }
 }
@@ -916,13 +917,134 @@ fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
     std::fs::remove_dir_all(&caller_repo).ok();
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: add
-// `fn a_v2_gate_from_a_session_bound_to_project_a_is_refused_for_project_b()`: GateEngine::perform_gate with a
-// session bound to project A and a MergeFeature/AdoptMerged action whose args name project B is refused, and the
-// gate-audit.jsonl line names the session's uid and session id (not uid 0). The test below must pass a session too,
-// and its policy `entry(0, ..)` must become the session's uid.
-// Defeat run: rebuild the v1 request without the session (fixed project "ctl", uid 0) and show this test
-// lets project B through, so this test fails; record that failure in the handoff.
+fn v2_session(uid: u32, project: Option<&str>) -> forge_flowd_protocol::GateSession {
+    forge_flowd_protocol::GateSession {
+        session_id: format!("sess-{uid}"),
+        uid,
+        project: project.map(String::from),
+    }
+}
+
+fn v2_engine(log_root: &Path, policy: Vec<PolicyEntry>) -> GateEngine {
+    GateEngine::new(
+        {
+            let log_root = log_root.to_path_buf();
+            move || GateContext {
+                policy: policy.clone(),
+                repos_root: log_root.join("repos"),
+                ..GateContext::default()
+            }
+        },
+        log_root.to_path_buf(),
+    )
+}
+
+fn release_tag_for(project: &str) -> GateAction {
+    GateAction::ReleaseTag {
+        feature_id: "web".to_string(),
+        args: serde_json::json!({
+            "project": project, "group": "web", "version": "1.0.0",
+            "head_sha": "a".repeat(40), "workflow_hash": "h", "trunk": "main",
+        }),
+    }
+}
+
+fn last_audit_line(log_root: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(log_root.join("gate-audit.jsonl")).unwrap();
+    serde_json::from_str(text.lines().last().expect("an audit line")).unwrap()
+}
+
+/// `flowd-v2-gate-carries-session-and-drops-dead-transports`: a session bound
+/// to project A is refused a gate for project B, even though policy would
+/// allow its uid on every project, and the audit line names the session's
+/// uid and id, never uid 0.
+#[test]
+fn a_v2_gate_from_a_session_bound_to_project_a_is_refused_for_project_b() {
+    use forge_flowd_protocol::GateBackend;
+    let log_root = scratch_dir("v2-cross-project");
+    let engine = v2_engine(&log_root, vec![entry(4242, &["release-tag"])]);
+    let err = engine
+        .perform_gate(
+            &v2_session(4242, Some("proj-a")),
+            &release_tag_for("proj-b"),
+        )
+        .unwrap_err();
+    match err {
+        ProtocolError::PolicyDenied(reason) => {
+            assert!(reason.contains("bound to project 'proj-a'"), "{reason}");
+            assert!(reason.contains("proj-b"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let line = last_audit_line(&log_root);
+    assert_eq!(line["uid"], 4242, "{line}");
+    assert_eq!(line["session_id"], "sess-4242", "{line}");
+    assert_eq!(line["outcome"], "refused", "{line}");
+    assert_eq!(line["project"], "proj-b", "{line}");
+    std::fs::remove_dir_all(&log_root).ok();
+}
+
+/// Policy is matched with the session's uid, not uid 0. An entry for uid 0
+/// does not admit a session of uid 4242, and an entry for 4242 does.
+#[test]
+fn a_v2_gate_matches_policy_with_the_sessions_uid() {
+    use forge_flowd_protocol::GateBackend;
+    let log_root = scratch_dir("v2-session-uid");
+    let session = v2_session(4242, None);
+
+    let root_only = v2_engine(&log_root, vec![entry(0, &["release-tag"])]);
+    let err = root_only
+        .perform_gate(&session, &release_tag_for("ctl"))
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ProtocolError::PolicyDenied(r) if r.contains("allows uid 4242")
+        ),
+        "{err:?}"
+    );
+    let line = last_audit_line(&log_root);
+    assert_eq!(line["uid"], 4242, "{line}");
+    assert_eq!(line["session_id"], "sess-4242", "{line}");
+    assert_eq!(line["outcome"], "refused", "{line}");
+    assert!(line.get("policy_entry").is_none(), "{line}");
+
+    let own_uid = v2_engine(&log_root, vec![entry(4242, &["release-tag"])]);
+    let err = own_uid
+        .perform_gate(&session, &release_tag_for("ctl"))
+        .unwrap_err();
+    match err {
+        ProtocolError::PolicyDenied(reason) => {
+            assert!(reason.contains("passing run of group web"), "{reason}")
+        }
+        other => panic!("expected the group-gate refusal, got {other:?}"),
+    }
+    assert_eq!(last_audit_line(&log_root)["policy_entry"], 0);
+    std::fs::remove_dir_all(&log_root).ok();
+}
+
+/// An action that names no project runs as the session's own project, not a
+/// fixed `ctl`.
+#[test]
+fn a_v2_gate_without_a_named_project_runs_as_the_sessions_project() {
+    use forge_flowd_protocol::GateBackend;
+    let log_root = scratch_dir("v2-session-project");
+    let engine = v2_engine(&log_root, vec![]);
+    let err = engine
+        .perform_gate(
+            &v2_session(4242, Some("proj-a")),
+            &GateAction::SetDefaultBranch {
+                branch: "main".to_string(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ProtocolError::PolicyDenied(_)), "{err:?}");
+    let line = last_audit_line(&log_root);
+    assert_eq!(line["project"], "proj-a", "{line}");
+    assert_eq!(line["uid"], 4242, "{line}");
+    std::fs::remove_dir_all(&log_root).ok();
+}
+
 /// `product-release-tags-sender`: the v2 `GateAction::ReleaseTag` becomes
 /// the `release-tag` `GateRequest`. Proven by what flowd then says: the
 /// policy matches on the command, and the refusal names the group's gate.
@@ -930,25 +1052,18 @@ fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
 fn a_release_tag_action_maps_to_the_release_tag_gate_request() {
     use forge_flowd_protocol::GateBackend;
     let log_root = scratch_dir("v2-release-tag");
-    let engine = GateEngine::new(
-        {
-            let log_root = log_root.clone();
-            move || GateContext {
-                policy: vec![entry(0, &["release-tag"])],
-                repos_root: log_root.join("repos"),
-                ..GateContext::default()
-            }
-        },
-        log_root.clone(),
-    );
+    let engine = v2_engine(&log_root, vec![entry(1234, &["release-tag"])]);
     let err = engine
-        .perform_gate(&GateAction::ReleaseTag {
-            feature_id: "web".to_string(),
-            args: serde_json::json!({
-                "project": "ctl", "group": "web", "version": "1.0.0",
-                "head_sha": "a".repeat(40), "workflow_hash": "h", "trunk": "main",
-            }),
-        })
+        .perform_gate(
+            &v2_session(1234, None),
+            &GateAction::ReleaseTag {
+                feature_id: "web".to_string(),
+                args: serde_json::json!({
+                    "project": "ctl", "group": "web", "version": "1.0.0",
+                    "head_sha": "a".repeat(40), "workflow_hash": "h", "trunk": "main",
+                }),
+            },
+        )
         .unwrap_err();
     match err {
         ProtocolError::PolicyDenied(reason) => {

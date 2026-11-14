@@ -401,7 +401,7 @@ pub struct ServerInfo {
     pub build_commit: String,
 }
 
-/// Operation state returned by GetOperation/WatchOperation.
+/// Operation state of one admitted operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OperationState {
     pub operation_id: OperationId,
@@ -1416,15 +1416,27 @@ pub enum ProtocolError {
     Cancelling(String),
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) EDIT: add the admitted session to the call, e.g.
-// `pub struct GateSession { pub session_id: String, pub uid: u32, pub project: Option<String> }` and
-// `fn perform_gate(&self, session: &GateSession, action: &GateAction)`; every impl and test double changes with it.
-pub trait GateBackend: Send + Sync {
-    fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError>;
+/// The admitted session a gate action runs for. Built by the v2 handler from
+/// what the authority admitted, never from the request: policy is matched and
+/// audited with `uid` and `project`, and the audit line names `session_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateSession {
+    pub session_id: String,
+    /// The session's uid as the authority stored it, not the daemon's.
+    pub uid: u32,
+    /// The project the session is bound to. `None` for an unbound session
+    /// (such as the root operator), which names its project in the action.
+    pub project: Option<String>,
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the PreviewRun, GetOperation, LookupRequest,
-// CancelOperation and RenewOperationLease variants below; their only user is flowd-proto-http, which is deleted.
+pub trait GateBackend: Send + Sync {
+    fn perform_gate(
+        &self,
+        session: &GateSession,
+        action: &GateAction,
+    ) -> Result<serde_json::Value, ProtocolError>;
+}
+
 /// Request/Response envelopes for the minimal RPC surface.
 ///
 /// Per docs/flowd-transports.md §8.1: "Define typed run and gate requests,
@@ -1432,9 +1444,6 @@ pub trait GateBackend: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     GetServerInfo,
-    PreviewRun {
-        spec: ExecutionSpec,
-    },
     SubmitRun {
         spec: ExecutionSpec,
         idempotency_key: String,
@@ -1443,22 +1452,9 @@ pub enum Request {
         action: GateAction,
         idempotency_key: String,
     },
-    GetOperation {
-        operation_id: OperationId,
-    },
-    LookupRequest {
-        session_id: String,
-        idempotency_key: String,
-    },
     WatchOperation {
         operation_id: OperationId,
         from_sequence: u64,
-    },
-    CancelOperation {
-        operation_id: OperationId,
-    },
-    RenewOperationLease {
-        operation_id: OperationId,
     },
     EnrollController(EnrollControllerRequest),
     CreateChildSession(CreateChildSessionRequest),
@@ -1498,34 +1494,40 @@ pub enum GateAction {
     },
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) REMOVE: the PreviewRun, GetOperation, LookupRequest,
-// CancelOperation and RenewOperationLease variants below, with the Request ones above.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     ServerInfo(ServerInfo),
-    PreviewRun {
-        operation_id: OperationId,
-        warnings: Vec<String>,
-    },
     SubmitRun {
         operation_id: OperationId,
     },
     PerformGate {
         output: serde_json::Value,
     },
-    GetOperation(OperationState),
-    LookupRequest(OperationState),
     WatchOperation {
         events: Vec<OperationEvent>,
         more: bool,
     },
-    CancelOperation(CancelResult),
-    RenewOperationLease(LeaseRenewal),
     EnrollController(EnrollControllerResponse),
     CreateChildSession(CreateChildSessionResponse),
     RotateCredential(RotateCredentialResponse),
     RevokeSession(RevokeSessionResponse),
     Error(ProtocolError),
+}
+
+impl GateAction {
+    /// The project the caller's own arguments name, if the action carries
+    /// one (`args.project`). The v2 gate checks it against the session's
+    /// project binding and never uses it in place of that binding.
+    pub fn named_project(&self) -> Option<&str> {
+        match self {
+            GateAction::MergeFeature { args, .. }
+            | GateAction::ReleaseTag { args, .. }
+            | GateAction::AdoptMerged { args, .. } => args.get("project").and_then(|v| v.as_str()),
+            GateAction::SetCi { .. }
+            | GateAction::SetDefaultBranch { .. }
+            | GateAction::Import { .. } => None,
+        }
+    }
 }
 
 /// The stderr line prefix flowd adds to a run it stopped on purpose

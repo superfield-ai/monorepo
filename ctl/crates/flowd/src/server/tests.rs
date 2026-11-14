@@ -1672,6 +1672,7 @@ fn a_slow_run_does_not_block_a_second_request() {
         repo: "/tmp".to_string(),
         args: serde_json::json!({}),
         session_token: None,
+        admitted_session_id: None,
     };
     let payload = serde_json::to_vec(&gate_request).unwrap();
     wire::write_frame(&mut b, &payload).unwrap();

@@ -120,11 +120,6 @@ message CancelResult {
   CancellationResult result = 2;
 }
 
-message LeaseRenewal {
-  OperationId operation_id = 1;
-  uint64 new_expiry = 2;
-}
-
 enum ProtocolErrorCode {
   PROTOCOL_ERROR_UNSPECIFIED = 0;
   UNAUTHENTICATED = 1;
@@ -154,16 +149,6 @@ message GetServerInfoRequest {}
 message GetServerInfoResponse {
   ServerInfo info = 1;
   ProtocolError error = 2;
-}
-
-message PreviewRunRequest {
-  ExecutionSpec spec = 1;
-}
-
-message PreviewRunResponse {
-  OperationId operation_id = 1;
-  repeated string warnings = 2;
-  ProtocolError error = 3;
 }
 
 message SubmitRunRequest {
@@ -291,25 +276,6 @@ message PerformGateResponse {
   ProtocolError error = 2;
 }
 
-message GetOperationRequest {
-  OperationId operation_id = 1;
-}
-
-message GetOperationResponse {
-  OperationState state = 1;
-  ProtocolError error = 2;
-}
-
-message LookupRequestRequest {
-  string session_id = 1;
-  string idempotency_key = 2;
-}
-
-message LookupRequestResponse {
-  OperationState state = 1;
-  ProtocolError error = 2;
-}
-
 message WatchOperationRequest {
   OperationId operation_id = 1;
   uint64 from_sequence = 2;
@@ -319,24 +285,6 @@ message WatchOperationResponse {
   repeated OperationEvent events = 1;
   bool more = 2;
   ProtocolError error = 3;
-}
-
-message CancelOperationRequest {
-  OperationId operation_id = 1;
-}
-
-message CancelOperationResponse {
-  CancelResult result = 1;
-  ProtocolError error = 2;
-}
-
-message RenewOperationLeaseRequest {
-  OperationId operation_id = 1;
-}
-
-message RenewOperationLeaseResponse {
-  LeaseRenewal renewal = 1;
-  ProtocolError error = 2;
 }
 
 message SessionConstraints {
@@ -431,17 +379,12 @@ service FlowdAdmin {
 
 service Flowd {
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
-  rpc PreviewRun(PreviewRunRequest) returns (PreviewRunResponse);
   rpc BeginExecution(BeginExecutionRequest) returns (BeginExecutionResponse);
   rpc SubmitRun(SubmitRunRequest) returns (SubmitRunResponse);
   rpc GetExecution(GetExecutionRequest) returns (GetExecutionResponse);
   rpc PerformGate(PerformGateRequest) returns (PerformGateResponse);
-  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
-  rpc LookupRequest(LookupRequestRequest) returns (LookupRequestResponse);
   rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
-  rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
   rpc CancelExecution(CancelExecutionRequest) returns (CancelExecutionResponse);
-  rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);
   rpc CreateChildSession(CreateChildSessionRequest) returns (CreateChildSessionResponse);
   rpc RotateCredential(RotateCredentialRequest) returns (RotateCredentialResponse);
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);

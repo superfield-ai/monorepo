@@ -6,7 +6,7 @@ use forge_flowd_protocol::AttemptRecord;
 use forge_flowd_protocol::AttemptStepStatus;
 use forge_flowd_protocol::{
     CacheMount, CancelResult, CancellationResult, ExecutionSpec, ExecutionState, GateAction,
-    LeaseRenewal, OneActionBinding, OperationEvent, OperationId, OperationResult, OperationState,
+    OneActionBinding, OperationEvent, OperationId, OperationResult, OperationState,
     OperationStatus, ProtocolError, ResourceLimits, ServerInfo, SessionConstraints, SessionContext,
     SessionInfo, StepState,
 };
@@ -315,24 +315,6 @@ impl From<pb::CancelResult> for CancelResult {
         CancelResult {
             operation_id: c.operation_id.map(|id| id.into()).unwrap_or_default(),
             result,
-        }
-    }
-}
-
-impl From<LeaseRenewal> for pb::LeaseRenewal {
-    fn from(l: LeaseRenewal) -> Self {
-        pb::LeaseRenewal {
-            operation_id: Some(l.operation_id.into()),
-            new_expiry: l.new_expiry,
-        }
-    }
-}
-
-impl From<pb::LeaseRenewal> for LeaseRenewal {
-    fn from(l: pb::LeaseRenewal) -> Self {
-        LeaseRenewal {
-            operation_id: l.operation_id.map(|id| id.into()).unwrap_or_default(),
-            new_expiry: l.new_expiry,
         }
     }
 }

@@ -63,6 +63,7 @@ fn merge_request(repo: &Path, trunk_sha: &str, hash: &str) -> GateRequest {
             "trunk": "main",
         }),
         session_token: None,
+        admitted_session_id: None,
     }
 }
 

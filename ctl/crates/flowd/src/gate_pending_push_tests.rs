@@ -25,6 +25,7 @@ fn request(repo: &std::path::Path, trunk_sha: &str) -> GateRequest {
             "trunk": "main",
         }),
         session_token: None,
+        admitted_session_id: None,
     }
 }
 

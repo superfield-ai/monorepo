@@ -219,6 +219,7 @@ fn merge_refusal(name: &str, created_at: u64, trust: TrustConfig) -> Option<Stri
             "receipt": serde_json::to_value(&rcpt).unwrap(),
         }),
         session_token: None,
+        admitted_session_id: None,
     };
     let response = resolve_gate(req, &ctx, &log_root, 1000, 42, NOW);
     std::fs::remove_dir_all(&log_root).ok();
