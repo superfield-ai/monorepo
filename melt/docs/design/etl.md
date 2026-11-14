@@ -40,7 +40,7 @@ A Melt app often lists items through `HttpApiSource`, then downloads each item's
 
 Each returns an `ItemBody`: `Fetched(bytes)`, `OverCap(declared length)`, or `Failed(reason)`. The rules it carries come from the source's `HttpApiConfig`:
 
-- The URL follows the source's trust rule: `https` with `trust_pem`, or plain `http` to a loopback host. Any other URL is `Failed`, and no request is sent. The token provider and the timeout are the source's.
+- The URL follows the source's trust rule: `https` with `trust_pem` or the opt-in `trust_public_roots` (never both), or plain `http` to a loopback host. Any other URL is `Failed`, and no request is sent. The token provider and the timeout are the source's.
 - A transport error, a timeout, HTTP 429 and any 5xx are retried. The wait doubles from `backoff_base` up to `backoff_cap`. A `Retry-After` in seconds replaces the backoff, capped by the same `backoff_cap`. After `max_attempts` tries the call is `Failed`.
 - Any other 4xx fails at once, with no retry.
 - A body over `cap` is `OverCap`. It is never read whole into memory. A declared `Content-Length` over the cap is refused before the body is read, and a body with no length stops being read once it passes the cap. It is not retried.
@@ -70,7 +70,7 @@ Proof: `tests/token_provider.rs` (no database) and the `token_` tests in `tests/
 
 Status: built in feature `melt-etl-graph-delta-source` (`docs/decisions.md`, 2026-11-13). Blueprint rules ETL-X-006, ETL-P-002, ETL-P-004, ETL-P-006, ETL-D-005 and ETL-D-008.
 
-`melt_etl::graph::GraphDeltaSource` reads a drive's `/drives/{id}/root/delta` feed. It is a `TokenSource`, so `Runner::run_tokens` runs it, not `Runner::run`. A `GraphDeltaConfig` names the Graph base URL, the drive id, `trust_pem`, and a `melt_http::TokenProvider` such as `melt_http::oauth::ClientCredentials`.
+`melt_etl::graph::GraphDeltaSource` reads a drive's `/drives/{id}/root/delta` feed. It is a `TokenSource`, so `Runner::run_tokens` runs it, not `Runner::run`. A `GraphDeltaConfig` names the Graph base URL, the drive id, `trust_pem` or the opt-in `trust_public_roots` for the public Graph endpoint, and a `melt_http::TokenProvider` such as `melt_http::oauth::ClientCredentials`.
 
 The token cursor:
 

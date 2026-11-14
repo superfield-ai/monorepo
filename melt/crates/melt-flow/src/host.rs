@@ -8,6 +8,10 @@
 //!   durable before the next command is issued.
 //! * A step that submits a model batch answers pending. The driver returns `Waiting`, and the handler ends the task
 //!   with [`Outcome::Parked`]. The queue wakes it. The next claim replays the log and the port adopts the batch.
+//! * Before the port submits a batch, the host appends a sending record to the execution's own log (a `StepPending`
+//!   with a looking handle and the send time). A crash before the batch's handle is logged leaves that record, and
+//!   the next claim finds the batch at the provider instead of submitting again. A product keeps no intent record of
+//!   its own (`crate::prompt_port`, "Finding a batch the log never recorded").
 //! * A flow with a `run` or `wait` step is refused by step id before any event is logged and before any model call. A
 //!   product never runs a shell.
 //! * A refusal by the model is a conclusion. It ends the flow as refused and the step is not retried.
@@ -41,9 +45,7 @@ use melt_worker::{current_trace, Handler, Outcome, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::log_store::{flow_digest, AppOpLogStore, AppOps, LogRefusal};
-use crate::prompt_port::{
-    HeldBatches, InferencePromptPort, IntentStore, MemoryIntents, RequestBuilder,
-};
+use crate::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder};
 
 /// Which flow the host asks the product for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +110,6 @@ pub struct FlowHandler {
     wake_after: Duration,
     budget: Option<Budget>,
     held: HeldBatches,
-    intents: Arc<dyn IntentStore>,
     /// One runtime for every task: the client's pooled connections stay on the runtime that made them.
     runtime: tokio::runtime::Runtime,
     last_state: Mutex<Option<ExecState>>,
@@ -131,7 +132,6 @@ impl FlowHandler {
             wake_after: DEFAULT_WAKE_AFTER,
             budget: None,
             held: Mutex::new(HashMap::new()),
-            intents: Arc::new(MemoryIntents::default()),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
@@ -152,13 +152,6 @@ impl FlowHandler {
     /// The budget a new execution starts with.
     pub fn with_budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
-        self
-    }
-
-    /// Where the port records an intent before it submits a batch. The default is in memory, which survives a new
-    /// task and not a crash. A product that must never pay twice across a crash supplies a durable store.
-    pub fn with_intents(mut self, intents: Arc<dyn IntentStore>) -> Self {
-        self.intents = intents;
         self
     }
 
@@ -231,8 +224,7 @@ impl FlowHandler {
             .and_then(|trace| parent_from_traceparent(&trace.traceparent()))
             .map(|parent| self.client.with_parent(parent));
         let client: &InferenceClient = traced.as_ref().unwrap_or(&self.client);
-        let mut port = InferencePromptPort::new(client, &*self.requests, &self.runtime, &self.held)
-            .with_intents(&*self.intents);
+        let mut port = InferencePromptPort::new(client, &*self.requests, &self.runtime, &self.held);
         // SCOUT(melt-protocol-dead-surface-removal) EDIT: the only caller of `without_adopt_for_test`; gate it with the defeat_adopt field behind
         // `#[cfg(any(test, feature = "defeat"))]`.
         if self.defeat_adopt {

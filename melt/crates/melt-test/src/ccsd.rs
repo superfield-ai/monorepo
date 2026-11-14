@@ -740,6 +740,19 @@ impl AdminHashReleaseBuilder {
 ///     melt_cred::ccsd::CcsdClient::connect(ccsd.socket(), std::time::Duration::from_secs(10)).unwrap();
 /// passwords.bootstrap_admin("admin", &mut client, ccsd.path()).unwrap();
 /// ```
+///
+/// Core runs in the test process, so it derives the released hash in the test's build profile, at the production cost:
+/// Argon2id, 64 MiB, 3 passes, 1 lane. Unoptimized, one release took 1.8 s on an idle host and 20 to 25 s at load 35
+/// to 67 on 16 cores, past the app's 10 s read, and startup failed with `WouldBlock`. Optimized, it takes about 0.1 s.
+/// Cargo reads profiles only from a workspace root, so a consuming app adds these lines to its own workspace
+/// `Cargo.toml` (this repository's root `Cargo.toml` carries them):
+///
+/// ```toml
+/// [profile.dev.package.argon2]
+/// opt-level = 3
+/// [profile.dev.package.blake2]
+/// opt-level = 3
+/// ```
 pub struct AdminHashRelease {
     // Field order is drop order: the daemon first, then core and its directories.
     _daemon: tokio::runtime::Runtime,

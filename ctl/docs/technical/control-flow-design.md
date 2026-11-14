@@ -301,9 +301,12 @@ this section wins.
   (`crates/flow/src/ports.rs`). The gate lane port
   adopts a running step by its runtime name
   (`ctl/crates/flowd/src/gate_lane_ports.rs`). The Melt batch port adopts a
-  batch by handle, but a crash between a batch submit and the `StepPending`
-  append submits the batch again, and a single model call has no idempotency key
-  at the provider (`melt/docs/design/flow.md`).
+  batch by handle. Before it submits, it logs a sending record through
+  `PortCall::log_sending`, which the driver appends as a `StepPending` and makes
+  durable before the port sends anything. A crash between the submit and the
+  batch's own `StepPending` then reissues with the sending record, and the port
+  finds the batch by its attempt tag. A single model call still has no
+  idempotency key at the provider (`melt/docs/design/flow.md`).
 - **The cut-over keeps workctl's record.** A running `flow_executions` row is
   not migrated to an event log. It stays workctl's record, `RowLog` seeds the
   driver from it with `ExecState::adopt`, and the execution finishes once on the
@@ -366,8 +369,8 @@ Settled by the owner on 2026-11-10.
    and the log append. The driver reissues under the same attempt key. The file
    log, a reply journal keyed by the attempt key, and the gate lane port honour
    it. The vendor CLI port and the run executor port do not, so a crash there
-   can repeat the effect, and the Melt batch port can submit a batch twice in
-   the window before `StepPending` is appended. Closing that gap for the vendor
+   can repeat the effect. The Melt batch port closes its window with a sending
+   record on the log (`PortCall::log_sending`). Closing that gap for the vendor
    and run ports is not built and stays open (see [As built](#as-built)).
 2. **Answered by step 8.** Running executions at the cut-over. A
    `flow_executions` row is not migrated. It stays workctl's record and

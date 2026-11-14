@@ -467,3 +467,132 @@ fn a_port_that_ignores_the_handle_starts_work_twice() {
         "the counter sees the double start"
     );
 }
+
+/// Logs a sending record before it starts work, checks the record is already
+/// in the file, then starts the work. With `sending` off it skips the record
+/// (the defeat run). It finds work it started only by a logged handle, as a
+/// port whose work is named by the provider's reply must.
+struct SendingPort {
+    path: PathBuf,
+    starts: Rc<RefCell<u32>>,
+    sending: bool,
+}
+
+impl PromptPort for SendingPort {
+    fn prompt(&mut self, call: &PortCall<'_>) -> PortReply {
+        if let Some(handle) = call.handle {
+            assert_eq!(
+                handle, "sending-1",
+                "the reissue carries the sending record"
+            );
+            return ok("adopted", 1);
+        }
+        if self.sending {
+            assert_eq!(call.log_sending("sending-1"), Ok(true));
+            let durable = std::fs::read_to_string(&self.path).unwrap();
+            assert!(
+                durable.contains("sending-1"),
+                "the record is durable before the work starts"
+            );
+        }
+        *self.starts.borrow_mut() += 1;
+        PortReply::Pending {
+            handle: format!("work-{}", self.starts.borrow()),
+        }
+    }
+}
+
+/// A file log that dies when the work's own handle is appended: the host
+/// crashed after the work started and before its `StepPending`.
+struct DiesAtWork(FileLog);
+
+impl LogStore for DiesAtWork {
+    fn replay(&mut self) -> Result<Vec<LogRecord>, String> {
+        self.0.replay()
+    }
+    fn append(&mut self, records: &[LogRecord]) -> Result<(), String> {
+        if records.iter().any(|r| {
+            matches!(&r.entry, Entry::Event(Event::StepPending { handle, .. }) if handle.starts_with("work-"))
+        }) {
+            return Err("the host died".to_string());
+        }
+        self.0.append(records)
+    }
+}
+
+/// The work's start count and the `StepPending` handles the log holds.
+fn crash_after_start(sending: bool) -> (u32, Vec<String>) {
+    let flow = flow("name: one\nsteps:\n  - id: s1\n    prompt: one\n");
+    let path = log_path(if sending { "sending" } else { "no-sending" });
+    let starts = Rc::new(RefCell::new(0));
+    let port = || SendingPort {
+        path: path.clone(),
+        starts: starts.clone(),
+        sending,
+    };
+    let mut log = DiesAtWork(FileLog::new(&path));
+    let err = Driver::new(&flow, &mut port(), None, &mut log)
+        .run(&start())
+        .expect_err("the host dies at the append");
+    assert!(matches!(err, DriverError::Log(_)), "{err:?}");
+    let mut log = FileLog::new(&path);
+    let _ = Driver::new(&flow, &mut port(), None, &mut log)
+        .run(&start())
+        .expect("the next run replays");
+    let handles = events(&path)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::StepPending { handle, .. } => Some(handle),
+            _ => None,
+        })
+        .collect();
+    let n = *starts.borrow();
+    (n, handles)
+}
+
+#[test]
+fn a_sending_record_is_durable_before_the_work_and_the_reissue_carries_it() {
+    let (starts, handles) = crash_after_start(true);
+    assert_eq!(starts, 1, "the work is started once");
+    assert_eq!(handles, ["sending-1"]);
+}
+
+/// Defeat run: with no sending record the reissue has no handle and starts
+/// the work again.
+#[test]
+fn defeat_run_without_a_sending_record_the_work_starts_twice() {
+    assert_eq!(crash_after_start(false).0, 2);
+}
+
+/// A sending record the store cannot make durable ends the run as a log
+/// error, whatever the port answered.
+#[test]
+fn a_sending_record_that_fails_to_append_ends_the_run_as_a_log_error() {
+    struct Refuses;
+    impl LogStore for Refuses {
+        fn replay(&mut self) -> Result<Vec<LogRecord>, String> {
+            Ok(Vec::new())
+        }
+        fn append(&mut self, records: &[LogRecord]) -> Result<(), String> {
+            if records
+                .iter()
+                .any(|r| matches!(r.entry, Entry::Event(Event::StepPending { .. })))
+            {
+                return Err("disk full".to_string());
+            }
+            Ok(())
+        }
+    }
+    struct Ignores;
+    impl PromptPort for Ignores {
+        fn prompt(&mut self, call: &PortCall<'_>) -> PortReply {
+            assert!(call.log_sending("sending-1").is_err());
+            ok("went ahead anyway", 1)
+        }
+    }
+    let flow = flow("name: one\nsteps:\n  - id: s1\n    prompt: one\n");
+    let err = Driver::new(&flow, &mut Ignores, None, &mut Refuses)
+        .run(&start())
+        .expect_err("the failed append ends the run");
+    assert_eq!(err, DriverError::Log("disk full".to_string()));
+}
