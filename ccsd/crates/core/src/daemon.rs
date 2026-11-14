@@ -12,11 +12,10 @@
 //! from its first byte. The daemon answers `Ping` with `Pong`. Any rejected
 //! frame gets an `Error` frame and the connection is closed.
 //!
-// SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: add KeyDelete and the per-UID quota to the key operations
-// listed in this paragraph.
-//! `KeyCreate`, `KeyInspect`, and `KeySign` act on keys owned by the peer's
+//! `KeyCreate`, `KeyInspect`, `KeySign`, and `KeyDelete` act on keys owned by the peer's
 //! UID, see [`crate::keys`]. A request for a key the peer does not own gets
-//! `Unauthorized`. A request for a missing key gets `UnknownKey`.
+//! `Unauthorized`. A request for a missing key gets `UnknownKey`. `KeyCreate` is refused with `Unavailable` once the peer's
+//! UID holds [`crate::keys::MAX_KEYS_PER_UID`] keys.
 //!
 //! The control messages (`PolicyApply`, `VaultInit`, `VaultImport`, `VaultImportNew`,
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
@@ -115,8 +114,6 @@ pub struct Config {
     pub allowed_uids: BTreeSet<u32>,
     /// Time allowed to receive one whole frame. Also bounds each reply write.
     pub frame_deadline: Duration,
-    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `pub key_store_dir: Option<PathBuf>` (a 0700 core-owned
-    // directory for the sealed key store), set from a new ccsd flag in src/bin/ccsd.rs, only if keys are made durable.
 }
 
 /// Where the daemon writes its log lines. The default is standard error.
@@ -187,8 +184,6 @@ impl Daemon {
         Ok(Self {
             listener,
             config: Arc::new(config),
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: if keys become durable, open the sealed store from a
-            // configured directory here (e.g. `KeyStore::open(&config.key_store_dir)?`) instead of an empty in-memory map.
             keys: Arc::new(KeyStore::default()),
             runtime: None,
             log: Arc::new(log),
@@ -377,8 +372,10 @@ async fn serve_connection(
                 .sign(peer.uid, &key_id, &message)
                 .map(Message::Signature)
                 .map_err(DaemonOutcomeError::Key),
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Message::KeyDelete(key_id) => keys.delete(peer.uid, &key_id)
-            // .map(|()| <reply, e.g. Message::KeyDeleted(key_id) or ControlOk>).map_err(DaemonOutcomeError::Key),`
+            Message::KeyDelete(key_id) => keys
+                .delete(peer.uid, &key_id)
+                .map(|()| Message::ControlOk)
+                .map_err(DaemonOutcomeError::Key),
             Message::PolicyApply { policy } => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
@@ -744,8 +741,7 @@ async fn serve_connection(
                 variable,
                 path,
             } => {
-                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.bind_verifier.as_ref())
-                else {
+                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.bind_verifier.as_ref()) else {
                     let _ = send_error(
                         &mut stream,
                         &config,
@@ -771,8 +767,7 @@ async fn serve_connection(
                     nonce,
                 };
                 let (rt, w) = (Arc::clone(rt), Arc::clone(w));
-                match tokio::task::spawn_blocking(move || w(&rt, &intent, &variable, &path)).await
-                {
+                match tokio::task::spawn_blocking(move || w(&rt, &intent, &variable, &path)).await {
                     Ok(Ok(receipt)) => {
                         if let Some(h) = &bind_hook {
                             h(BoundSession {
@@ -1273,13 +1268,9 @@ async fn serve_connection(
                     crate::runtime::ReauthPhases::default(),
                     submitted.elapsed(),
                 ));
-                if let Some(line) = slow_reauth_line(
-                    &connection_hash,
-                    submitted.elapsed(),
-                    queue,
-                    &phases,
-                    &out,
-                ) {
+                if let Some(line) =
+                    slow_reauth_line(&connection_hash, submitted.elapsed(), queue, &phases, &out)
+                {
                     log(format_args!("{line}"));
                 }
                 out.map(|auth| Message::ProxyRequestAuthorized {
@@ -1317,9 +1308,6 @@ async fn serve_connection(
             | Message::ActivationReceipt(_)
             | Message::ActivationReceiptEnv(_)
             | Message::KeyInfo { .. }
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: only if KeyDelete is answered by a new
-            // `Message::KeyDeleted(key_id)` and not ControlOk, add `| Message::KeyDeleted(_)` to this daemon-to-client
-            // list, and arms for it in protocol message_type, encode_body and decode.
             | Message::Signature(_)
             | Message::PolicyApplied { .. }
             | Message::ControlOk
@@ -1353,8 +1341,7 @@ async fn serve_connection(
                     KeyError::Unknown => ErrorCode::UnknownKey,
                     KeyError::NotOwner => ErrorCode::Unauthorized,
                     KeyError::Unavailable => ErrorCode::Unavailable,
-                    // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: map the new per-UID quota refusal
-                    // (e.g. `KeyError::QuotaExceeded => ErrorCode::Unavailable` or a new ErrorCode) if keys.rs adds one.
+                    KeyError::QuotaExceeded => ErrorCode::Unavailable,
                 };
                 log(format_args!(
                     "refused key request from {}: {e:?}",

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ccsd_core::keys::{KeyError, KeyStore};
+use ccsd_core::keys::{KeyError, KeyStore, MAX_KEYS_PER_UID};
 use ccsd_protocol::{
     read_frame, write_frame, ErrorCode, Frame, KeyId, Message, KEY_ID_LEN, PUBLIC_KEY_LEN,
     SIGNATURE_LEN, SIGN_DOMAIN,
@@ -25,8 +25,6 @@ struct Daemon {
 }
 
 impl Daemon {
-    // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: let the restart test pass a persistent key store directory
-    // (e.g. `start_in(dir: &Path, allowed_uids: &[u32])`) so a second daemon reopens the same sealed keys.
     fn start(allowed_uids: &[u32]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("ccsd.sock");
@@ -210,14 +208,56 @@ fn key_is_usable_only_by_its_owner_uid() {
     assert!(store.sign(1000, &id, b"m").is_ok());
 }
 
-// SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `one_uid_at_its_key_quota_leaves_room_for_another_uid`:
-// UID 1000 creates MAX_KEYS_PER_UID keys, the next create is refused, and UID 1001 still creates one. Defeat run: remove
-// the quota check in KeyStore::create and show this test fails.
-// SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `only_the_owner_uid_can_delete_a_key`: UID 1001's delete
-// gets NotOwner, UID 1000's delete succeeds, then sign and inspect return Unknown.
-// SCOUT(ccsd-key-store-quota-delete-and-durability) TEST: add `a_key_signs_after_a_daemon_restart` (spawn ccsd with a
-// key store dir via Daemon::start, KeyCreate, kill and restart on the same dir, KeySign verifies with the old public key),
-// unless the docs-only branch of the criterion is taken.
+#[test]
+fn one_uid_at_its_key_quota_leaves_room_for_another_uid() {
+    let store = KeyStore::default();
+    for _ in 0..MAX_KEYS_PER_UID {
+        store.create(1000).unwrap();
+    }
+    assert_eq!(store.create(1000).err(), Some(KeyError::QuotaExceeded));
+    // Another UID is not starved.
+    assert!(store.create(1001).is_ok());
+}
+
+#[test]
+fn a_deleted_key_frees_quota_for_its_owner() {
+    let store = KeyStore::default();
+    let ids: Vec<KeyId> = (0..MAX_KEYS_PER_UID)
+        .map(|_| store.create(1000).unwrap().0)
+        .collect();
+    assert_eq!(store.create(1000).err(), Some(KeyError::QuotaExceeded));
+    store.delete(1000, &ids[0]).unwrap();
+    assert!(store.create(1000).is_ok());
+}
+
+#[test]
+fn only_the_owner_uid_can_delete_a_key() {
+    let store = KeyStore::default();
+    let (id, _) = store.create(1000).unwrap();
+    assert_eq!(store.delete(1001, &id), Err(KeyError::NotOwner));
+    assert!(store.sign(1000, &id, b"m").is_ok());
+    assert_eq!(store.delete(1000, &id), Ok(()));
+    assert_eq!(store.sign(1000, &id, b"m"), Err(KeyError::Unknown));
+    assert_eq!(store.inspect(1000, &id), Err(KeyError::Unknown));
+    assert_eq!(store.delete(1000, &id), Err(KeyError::Unknown));
+}
+
+#[test]
+fn key_delete_over_the_socket_removes_the_key() {
+    let daemon = Daemon::start(&[own_uid()]);
+    let mut stream = daemon.connect();
+    let (key_id, _) = create(&mut stream);
+    assert_eq!(
+        call(&mut stream, Message::KeyDelete(key_id)),
+        Message::ControlOk
+    );
+    let mut second = daemon.connect();
+    assert_eq!(
+        call(&mut second, Message::KeyInspect(key_id)),
+        Message::Error(ErrorCode::UnknownKey)
+    );
+}
+
 #[test]
 fn keys_and_signatures_follow_the_es256_profile() {
     let store = KeyStore::default();

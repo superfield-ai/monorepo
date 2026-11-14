@@ -4366,15 +4366,14 @@ feasibility is prototyped under bounded tasks without weakening security invaria
 
 ### CCSD baseline
 
-<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: list `KeyDelete` (owner delete) and the per-UID quota with the key operations below, or scripts/check-runtime-contract.sh fails. -->
-
-CCSD implements four operations today: `Ping`, `KeyCreate`, `KeyInspect` and
-`KeySign` (`ccsd/crates/protocol`, `ccsd/crates/core/src/keys.rs`). They serve
+CCSD implements five operations today: `Ping`, `KeyCreate`, `KeyInspect`,
+`KeySign` and `KeyDelete` (`ccsd/crates/protocol`, `ccsd/crates/core/src/keys.rs`).
+Each UID may hold 64 keys, and keys live in memory only, so a restart destroys them. They serve
 proof of possession with a local peer identity. Workload leases, execution
 proxies, activation binding, provider adapters and container-log monitoring are
 not implemented. `credentials.mode: ccsd-proxy` is therefore refused. Features
 reuse these key operations and do not rebuild them. The replies are `Pong`,
-`KeyInfo`, `Signature` and `Error`.
+`KeyInfo`, `Signature`, `ControlOk` and `Error`.
 
 ### The immediate-procs defeat run flake, pinned
 

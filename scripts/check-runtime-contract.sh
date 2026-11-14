@@ -106,14 +106,12 @@ assert_match "seam records the trusted tier as rejected" '`trusted` tier +\| Dec
 assert_absent "seam does not accept the trusted tier" '`tier`.*`grant`, `trusted`' "$SEAM"
 
 # 5. CCSD key operations against the protocol code.
-# SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add KeyDelete to this op loop (protocol code, seam and ccsd
-# plan must list it) and to the allow-list regex in the `extra=` line below (^(KeyCreate|KeyInspect|KeySign|KeyInfo|KeyDelete)$).
-for op in Ping KeyCreate KeyInspect KeySign; do
+for op in Ping KeyCreate KeyInspect KeySign KeyDelete; do
   assert_match "protocol code defines $op" "^    $op" "$CCSD_LIB"
   assert_match "seam lists $op" "\`$op\`" "$SEAM"
   assert_match "ccsd plan lists $op" "\`$op\`" "$CCSD_PLAN"
 done
-extra=$(grep -oE '^    Key[A-Za-z]+' "$CCSD_LIB" | tr -d ' ' | sort -u | grep -vE '^(KeyCreate|KeyInspect|KeySign|KeyInfo)$' || true)
+extra=$(grep -oE '^    Key[A-Za-z]+' "$CCSD_LIB" | tr -d ' ' | sort -u | grep -vE '^(KeyCreate|KeyInspect|KeySign|KeyInfo|KeyDelete)$' || true)
 if [ -n "$extra" ]; then
   note_fail "protocol defines operations the documents do not list: $(echo $extra)"
 else

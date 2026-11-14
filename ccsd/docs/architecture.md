@@ -85,7 +85,6 @@ An attacker controlling core memory can forge later records and steal the audit 
 
 ### The daemon's runtime configuration
 
-<!-- SCOUT(ccsd-key-store-quota-delete-and-durability) DOC: only if keys are made durable, add the key store flag to the usage block and a row to the flag table below, and say that keys then survive a restart. -->
 Since 6 November 2026 (`ccsd-daemon-attaches-runtime`) the shipped `ccsd` binary attaches a `Runtime` built from its command line, and from nothing else: no file, no environment variable. Code: `ccsd/crates/core/src/bin/ccsd.rs`. Evidence: `ccsd/crates/core/tests/daemon_runtime.rs`, which starts the real `ccsd` and `ccsd-pg-broker` binaries.
 
 ```text

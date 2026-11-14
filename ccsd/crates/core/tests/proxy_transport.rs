@@ -222,7 +222,6 @@ impl TestHarness {
         let daemon_cfg = DaemonConfig {
             socket_path: core_socket.clone(),
             allowed_uids: BTreeSet::from([caller_uid, ADMIN_UID, MONITOR_UID, BROKER_UID]),
-            // SCOUT(ccsd-key-store-quota-delete-and-durability) EDIT: add `key_store_dir: None` if DaemonConfig gains the field.
             frame_deadline: Duration::from_secs(5),
         };
         let daemon = Daemon::bind(daemon_cfg)
