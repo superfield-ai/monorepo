@@ -75,6 +75,27 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
+/// Whether `feature` is coded and owed a sync and a CI run before any agent
+/// round (`workctl-resume-coded-feature-without-green-ci-runs-ci`). Coded: a
+/// branch head exists and the forge has seen commits on it. Owed: CI is not
+/// green and has never run on this head, or its run was lost
+/// (`ci_interrupted`). A head CI already failed on is not owed one: that
+/// verdict goes to the agent as a failing-test digest, and rerunning it is the
+/// 23 October waste. A run in flight is not owed another.
+pub fn ci_owed(feature: &Feature) -> bool {
+    if feature.draft
+        || feature.status.is_done()
+        || feature.ci_checks_green
+        || feature.ci_run_active()
+    {
+        return false;
+    }
+    let Some(head) = feature.branch_sha.as_deref() else {
+        return false;
+    };
+    feature.ci_interrupted || feature.ci_head_sha.as_deref() != Some(head)
+}
+
 /// Strip the markdown a model wraps a verdict in: `**BLOCKED**`, `# DONE`,
 /// `` `DONE` ``, `- BLOCKED:`.
 fn bare(line: &str) -> &str {

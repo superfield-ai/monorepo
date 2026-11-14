@@ -456,11 +456,18 @@ fn dispatch_one_unit_at(
         }
     }
 
+    // A coded feature whose head CI has not run on is owed a sync and CI, not
+    // an agent round (`workctl-resume-coded-feature-without-green-ci-runs-ci`).
+    // No agent runs, so no login is needed and no vendor can be exhausted.
+    let ci_owed = db.features.get(&feature_id).is_some_and(round_outcome::ci_owed);
+
     // Before the claim and the round: a login that expired since the cycle
     // began must not be discovered by a round that fails.
     let spec = vendor_policy::effective_spec(&db, &cfg.flow, &cfg.vendor);
-    if let Some(why) = vendor_login_refusal(&db, &spec, &cfg.login_env, now) {
-        return DispatchOutcome::LoginRefused(why);
+    if !ci_owed {
+        if let Some(why) = vendor_login_refusal(&db, &spec, &cfg.login_env, now) {
+            return DispatchOutcome::LoginRefused(why);
+        }
     }
 
     if let Err(e) = probe_forge_binary(&cfg.forge) {
@@ -507,14 +514,24 @@ fn dispatch_one_unit_at(
         parallel: 1,
         allow_unsandboxed: cfg.allow_unsandboxed,
     };
-    let round = run_batch(
-        &mut db,
-        &db_path,
-        &loop_args,
-        std::slice::from_ref(&feature_id),
-        &caller,
-        &execs,
-    );
+    let round = if ci_owed {
+        println!("[run] {} is coded and has no CI on its head: syncing for CI without an agent round", feature_id);
+        BatchReport {
+            worked: Vec::new(),
+            syncable: vec![feature_id.clone()],
+            no_progress: Vec::new(),
+            outcome: CommandOutcome::ok(),
+        }
+    } else {
+        run_batch(
+            &mut db,
+            &db_path,
+            &loop_args,
+            std::slice::from_ref(&feature_id),
+            &caller,
+            &execs,
+        )
+    };
     // Cause before symptom: a round that ended because every vendor is open
     // would otherwise read as "no progress" and count toward needs-operator,
     // when what it needs is a wait until a vendor reopens.
@@ -525,7 +542,7 @@ fn dispatch_one_unit_at(
     // asking the same question of the same policy is what keeps a feature
     // from being dispatched again and again into vendors that are all out.
     let spec = vendor_policy::effective_spec(&db, &cfg.flow, &cfg.vendor);
-    if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(&db_path, &spec, now_secs()) {
+    if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(&db_path, &spec, now_secs()).filter(|_| !ci_owed) {
         return DispatchOutcome::VendorExhausted {
             next_eligible_at,
             detail: format!(
@@ -563,7 +580,14 @@ fn dispatch_one_unit_at(
             return outcome;
         }
     }
-    let synced = match sync_noting_fast_gate(&mut db, &db_path, &cfg.forge, &feature_id, FastGate::Passed) {
+    let synced = match sync_noting_fast_gate(
+        &mut db,
+        &db_path,
+        &cfg.forge,
+        &feature_id,
+        // No round ran, so no fast gate did: carry a recorded one, claim none.
+        if ci_owed { FastGate::Carried } else { FastGate::Passed },
+    ) {
         Ok(synced) => synced,
         Err(paths) => return trunk_conflict_outcome(&paths),
     };
@@ -572,6 +596,11 @@ fn dispatch_one_unit_at(
             "{} could not be re-observed after the round",
             feature_id
         ));
+    }
+
+    if ci_owed {
+        // No round ran, so no round record is left to release later.
+        let _ = execs.release(&feature_id);
     }
 
     // An unfinished report falls through to the progress check: an agent that
