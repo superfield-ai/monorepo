@@ -396,9 +396,7 @@ impl Dispatcher {
             "canceling" => return self.reconcile_cancel(c, &d.request_id),
             _ => {}
         }
-        // SCOUT(platform-remove-caller-as-executor-routes) EDIT: with the caller result routes gone, 'a result published
-        // through the API' is no longer a way a request ends; reword this comment to name only a cancel.
-        // The request ended by another path: a cancel, or a result published through the API.
+        // The request ended by another path: a cancel. No customer route publishes a result (PLAT-N-1).
         if cancellation::canceling_or_canceled(&d.request_status) {
             // A cancel records the request and this record together, so this is a record the cancel did not move.
             // Treat it as the cancel would have.
@@ -413,9 +411,11 @@ impl Dispatcher {
             .map_err(dave::pg)?;
             return self.reconcile_cancel(c, &d.request_id);
         }
-        // SCOUT(platform-remove-caller-as-executor-routes) EDIT: a request ended outside the dispatcher is closed here as
-        // `request_ended_elsewhere` and the executor is sent nothing; if any such path survives, stop the executor
-        // (as `reconcile_cancel` does) and record usage for the time run before closing the record.
+        // A request that reached a terminal status outside the dispatcher and a cancel. No path does that now: the
+        // dispatcher alone records a result, and expiry applies only to a request whose result or cancel is
+        // recorded. The guard stays so a future path cannot leave a live record behind. A new path that ends a
+        // running request must stop its executor and record usage for the time run, as a cancel does, before it
+        // relies on this branch.
         match d.request_status.as_str() {
             "succeeded" | "failed" | "expired" | "unknown" => {
                 let ended = if d.request_status == "succeeded" {
@@ -733,10 +733,7 @@ impl Dispatcher {
                 )
                 .map_err(dave::pg)?;
             let dispatch_status = r.rows.first().ok_or_else(dave::not_found)?[0].clone();
-            // SCOUT(platform-remove-caller-as-executor-routes) EDIT: with the caller routes gone, "a result published
-            // through the API" is no longer a case; update this comment. The executor's report is dropped here, so
-            // usage recorded only below is lost when a request ended elsewhere.
-            // Someone else ended it first: another dispatcher, a cancel, or a result published through the API.
+            // Someone else ended it first: another dispatcher, or a cancel, which stops the executor itself.
             if !matches!(request_status.as_deref(), Some("queued" | "running"))
                 || !matches!(
                     dispatch_status.as_deref(),

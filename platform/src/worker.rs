@@ -128,21 +128,15 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "organization_restore.challenge"
         | "organization_restore.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: drop `request.usage`, `request.artifact_upload`,
-        // `request.publish`, `request.execute` and `request.dispatch` from this list with their routes.
         "request.submit"
         | "request.get"
         | "request.cancel"
-        | "request.usage"
-        | "request.artifact_upload"
-        | "request.publish"
         | "request.artifact_download"
         | "request.results_get"
         | "request.logs_get"
         | "request.digest_download"
         | "request.snapshot_get"
         | "request.snapshot_file"
-        | "request.execute"
         | "request.retention_cleanup"
         | "request.dispatch"
         | "request.dispatch_get" => crate::requests::worker_op(&config, call).await,

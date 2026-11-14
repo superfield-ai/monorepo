@@ -12,11 +12,8 @@
 //!   executor reports it stopped, then `cleanup_pending` until that report's inventory lists no child and no
 //!   credential grant. Only then is it `interrupted`. A request no executor ever held is `canceled`. An operation
 //!   the executor accepted and then lost leaves the request `unknown`, never `canceled`.
-// SCOUT(platform-remove-caller-as-executor-routes) EDIT: with the caller result routes gone, only the dispatcher
-// records a result; drop 'or the API', and 'no path publishes a result or artifact' now holds because no caller route
-// exists.
-//! - The first terminal outcome wins. A result the dispatcher or the API records before the cancel keeps the
-//!   request, and the cancel answers `409 already_terminal`. After the cancel, no path publishes a result or
+//! - The first terminal outcome wins. A result the dispatcher records before the cancel keeps the request, and the
+//!   cancel answers `409 already_terminal`. After the cancel, no path publishes a result or
 //!   artifact for the request and nothing bills it.
 //! - Every final outcome stays: the cancellation row is kept, and each request and final outcome is written to
 //!   the append-only `audit_log`.

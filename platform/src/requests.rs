@@ -28,7 +28,6 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use http_body_util::BodyExt;
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_http::{header, Request, Response, StatusCode};
 use melt_pg::Connection;
@@ -644,306 +643,6 @@ pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
     .await
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-posted usage; delete with its route and the
-// `request.usage` operation. Usage comes only from the dispatcher's completion.
-/// `POST /v1/requests/:id/usage`: post usage idempotently using the request's pinned usage identity.
-pub async fn usage(api: Arc<Api>, req: Request) -> Response {
-    let (agent, _) = match dave::caller(&req) {
-        Ok(c) => c,
-        Err((status, code)) => return dave::refuse(status, code),
-    };
-    let trace = dave::trace_of(&req);
-    let Some(req_id) = req
-        .param("id")
-        .filter(|id| uuid_shape(id).is_some())
-        .map(str::to_ascii_lowercase)
-    else {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_request_id");
-    };
-    let body_json = dave::body_json(req, MAX_BODY).await.unwrap_or(json!({}));
-    let quantity = body_json.get("quantity").and_then(Value::as_u64);
-    let model = body_json
-        .get("model")
-        .and_then(|m| serde_json::from_value::<crate::billing::ModelUsage>(m.clone()).ok());
-    let post = UsagePost {
-        request_id: req_id,
-        quantity,
-        model,
-    };
-    dave::worker(
-        &api,
-        "request.usage",
-        &json!({ "agent": agent, "post": post }),
-        &trace,
-    )
-    .await
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller artifact upload; delete with its route and the
-// `request.artifact_upload` operation (the dispatcher calls `store_artifact` directly).
-/// `PUT /v1/requests/:id/artifacts/:name`
-///
-/// A declared `content-length` over the artifact cap is refused before any body byte is read. Otherwise the body
-/// streams once, frame by frame, into the worker call as base64, and the read stops at the cap.
-pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
-    let (agent, _) = match dave::caller(&req) {
-        Ok(c) => c,
-        Err((status, code)) => return dave::refuse(status, code),
-    };
-    let Some(id) = req
-        .param("id")
-        .filter(|id| uuid_shape(id).is_some())
-        .map(str::to_ascii_lowercase)
-    else {
-        return refuse(StatusCode::NOT_FOUND, "not_found");
-    };
-    let Some(name) = req.param("name") else {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
-    };
-    if !valid_artifact_name(name) {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
-    }
-    let name = name.to_string();
-    let trace = dave::trace_of(&req);
-    let sha256_header = req
-        .header("x-artifact-sha256")
-        .or_else(|| req.header("digest"))
-        .map(str::to_string);
-    let incarnation = req.header("x-incarnation").unwrap_or("1").to_string();
-    if !valid_incarnation(&incarnation) {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_incarnation");
-    }
-    let mime_type = req
-        .header("content-type")
-        .unwrap_or("application/octet-stream")
-        .to_string();
-
-    let (max_artifact, _, _) = crate::quota::artifact_limits();
-    if declared_length(&req).is_some_and(|n| n > max_artifact) {
-        return over_artifact_cap();
-    }
-
-    let head = json!({
-        "agent": agent,
-        "request_id": id,
-        "name": name,
-        "expected_sha256": sha256_header,
-        "incarnation": incarnation,
-        "mime_type": mime_type,
-    });
-    stream_upload(&api, &head, req.body, max_artifact, &trace).await
-}
-
-/// The `content-length` a request declares, when it declares one.
-fn declared_length(req: &Request) -> Option<u64> {
-    req.header("content-length")
-        .and_then(|v| v.trim().parse().ok())
-}
-
-/// The bytes of standard base64 for `n` bytes.
-fn base64_len(n: u64) -> u64 {
-    n.div_ceil(3).saturating_mul(4)
-}
-
-/// The most bytes one artifact upload call to the worker carries: the artifact cap as base64, plus the JSON around it.
-fn artifact_call_limit() -> usize {
-    let (max_artifact, _, _) = crate::quota::artifact_limits();
-    usize::try_from(base64_len(max_artifact))
-        .unwrap_or(usize::MAX)
-        .saturating_add(MAX_BODY)
-}
-
-fn over_artifact_cap() -> Response {
-    dave::respond(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        &json!({ "error": "quota_exceeded", "limit": "artifact_max_bytes" }),
-    )
-}
-
-/// Send `head` with the upload body as its `content_base64` to the worker's `request.artifact_upload`. The body is
-/// read once, frame by frame, and each frame is encoded and written on as it arrives, so the edge never holds the
-/// whole artifact. A body past `cap` bytes stops the read and abandons the call, and the worker stores nothing.
-async fn stream_upload(
-    api: &Api,
-    head: &Value,
-    mut body: melt_http::Incoming,
-    cap: u64,
-    trace: &TraceContext,
-) -> Response {
-    enum Stop {
-        OverCap,
-        Body,
-        Worker,
-    }
-    // `head` is a JSON object: open it again to append the content field, then close the string and the object.
-    let mut prefix = head.to_string();
-    prefix.pop();
-    prefix.push_str(",\"content_base64\":\"");
-    let answer = async {
-        let mut call = api
-            .link
-            .start("request.artifact_upload", trace)
-            .await
-            .map_err(|_| Stop::Worker)?;
-        call.request()
-            .write_all(prefix.as_bytes())
-            .await
-            .map_err(|_| Stop::Worker)?;
-        let mut read = 0u64;
-        // Base64 encodes three bytes at a time. The one or two bytes a frame leaves over wait for the next frame.
-        let mut carry: Vec<u8> = Vec::with_capacity(2);
-        while let Some(frame) = body.frame().await {
-            let Ok(data) = frame.map_err(|_| Stop::Body)?.into_data() else {
-                continue;
-            };
-            read += data.len() as u64;
-            if read > cap {
-                return Err(Stop::OverCap);
-            }
-            let mut chunk = &data[..];
-            if !carry.is_empty() {
-                let take = (3 - carry.len()).min(chunk.len());
-                carry.extend_from_slice(&chunk[..take]);
-                chunk = &chunk[take..];
-                if carry.len() < 3 {
-                    continue;
-                }
-                let encoded = BASE64.encode(&carry);
-                carry.clear();
-                call.request()
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|_| Stop::Worker)?;
-            }
-            let whole = chunk.len() / 3 * 3;
-            if whole > 0 {
-                let encoded = BASE64.encode(&chunk[..whole]);
-                call.request()
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|_| Stop::Worker)?;
-            }
-            carry.extend_from_slice(&chunk[whole..]);
-        }
-        let mut tail = BASE64.encode(&carry);
-        tail.push_str("\"}");
-        call.request()
-            .write_all(tail.as_bytes())
-            .await
-            .map_err(|_| Stop::Worker)?;
-        call.finish_request().map_err(|_| Stop::Worker)?;
-        let status = call.status().await.map_err(|_| Stop::Worker)?;
-        let reply = call
-            .response()
-            .read_to_end(1 << 20)
-            .await
-            .map_err(|_| Stop::Worker)?;
-        let doc = serde_json::from_slice::<Value>(&reply).map_err(|_| Stop::Worker)?;
-        Ok((status, doc))
-    }
-    .await;
-    match answer {
-        Ok((status, doc)) => dave::respond(
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-            &doc,
-        ),
-        Err(Stop::OverCap) => over_artifact_cap(),
-        Err(Stop::Body) => refuse(StatusCode::BAD_REQUEST, "body_unreadable"),
-        Err(Stop::Worker) => refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
-    }
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller JSON artifact upload; delete with its route.
-/// `POST /v1/requests/:id/artifacts`: JSON upload helper
-pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
-    let (agent, _) = match dave::caller(&req) {
-        Ok(c) => c,
-        Err((status, code)) => return dave::refuse(status, code),
-    };
-    let Some(id) = req
-        .param("id")
-        .filter(|id| uuid_shape(id).is_some())
-        .map(str::to_ascii_lowercase)
-    else {
-        return refuse(StatusCode::NOT_FOUND, "not_found");
-    };
-    let trace = dave::trace_of(&req);
-    // The body carries the artifact as base64 inside JSON, so its bound is the artifact cap as base64 plus the JSON
-    // around it. A declared length past that is refused before any body byte is read.
-    let (max_artifact, _, _) = crate::quota::artifact_limits();
-    let limit = artifact_call_limit();
-    if declared_length(&req).is_some_and(|n| n > limit as u64) {
-        return over_artifact_cap();
-    }
-    let Some(doc) = dave::body_json(req, limit).await else {
-        return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
-    };
-    let Some(name) = doc["name"].as_str() else {
-        return refuse(StatusCode::BAD_REQUEST, "missing_name");
-    };
-    if !valid_artifact_name(name) {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
-    }
-    let content_base64 = if let Some(b64) = doc["content_base64"].as_str().or(doc["data"].as_str())
-    {
-        if b64.len() as u64 > base64_len(max_artifact) {
-            return over_artifact_cap();
-        }
-        b64.to_string()
-    } else if let Some(text) = doc["content"].as_str() {
-        if text.len() as u64 > max_artifact {
-            return over_artifact_cap();
-        }
-        BASE64.encode(text.as_bytes())
-    } else {
-        return refuse(StatusCode::BAD_REQUEST, "missing_content");
-    };
-    let expected_sha256 = doc["sha256"].as_str().map(str::to_string);
-    let incarnation = doc["incarnation"].as_str().unwrap_or("1").to_string();
-    if !valid_incarnation(&incarnation) {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_incarnation");
-    }
-    let mime_type = doc["mime_type"]
-        .as_str()
-        .unwrap_or("application/octet-stream")
-        .to_string();
-
-    let payload = json!({
-        "agent": agent,
-        "request_id": id,
-        "name": name,
-        "expected_sha256": expected_sha256,
-        "incarnation": incarnation,
-        "mime_type": mime_type,
-        "content_base64": content_base64,
-    });
-    dave::worker(&api, "request.artifact_upload", &payload, &trace).await
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: a member session publishes its own request's result
-// (PLAT-N-1, P1); delete with both routes and the `request.publish` operation.
-/// `POST /v1/requests/:id/publish` or `POST /v1/requests/:id/results`
-pub async fn publish(api: Arc<Api>, req: Request) -> Response {
-    let (agent, _) = match dave::caller(&req) {
-        Ok(c) => c,
-        Err((status, code)) => return dave::refuse(status, code),
-    };
-    let Some(id) = req
-        .param("id")
-        .filter(|id| uuid_shape(id).is_some())
-        .map(str::to_ascii_lowercase)
-    else {
-        return refuse(StatusCode::NOT_FOUND, "not_found");
-    };
-    let trace = dave::trace_of(&req);
-    let Some(mut doc) = dave::body_json(req, MAX_BODY).await else {
-        return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
-    };
-    doc["agent"] = agent.into();
-    doc["request_id"] = id.into();
-    dave::worker(&api, "request.publish", &doc, &trace).await
-}
-
 /// `GET /v1/requests/:id/artifacts/:name`
 pub async fn download_artifact(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
@@ -1155,13 +854,29 @@ pub async fn get_snapshot_file(api: Arc<Api>, req: Request) -> Response {
     call_snapshot_file_worker(&api, "request.snapshot_file", &payload, &trace).await
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller-as-executor `execute`; delete with its route and
-// the `request.execute` operation (`execute_op`).
-/// `POST /v1/requests/:id/execute`
-pub async fn execute(api: Arc<Api>, req: Request) -> Response {
-    let (agent, _) = match dave::caller(&req) {
-        Ok(c) => c,
-        Err((status, code)) => return dave::refuse(status, code),
+/// `POST /v1/requests/:id/dispatch`: advance the request's dispatch by one step now, instead of waiting for the
+/// worker's next sweep. Answers the dispatch record. `503 executor_unavailable` when no executor is configured.
+///
+/// Only the operator steps the dispatcher: a token with the `dispatch:operate` scope, which only the bootstrap token
+/// mints. A customer session never holds it, and a token that carries `agent:self` is refused even if it names the
+/// scope (`403 operator_only`). A step only moves the dispatcher, which alone records a request's result, artifacts,
+/// and usage (`platform/docs/architecture.md`, "Service request dispatch").
+pub async fn dispatch(api: Arc<Api>, req: Request) -> Response {
+    if let Some(denied) =
+        crate::edge::require_scope(&api, &req, crate::edge::SCOPE_DISPATCH_OPERATE).await
+    {
+        return denied;
+    }
+    let operator = req
+        .ctx
+        .claims
+        .as_ref()
+        .filter(|c| !c.scopes.iter().any(|s| s == crate::edge::SCOPE_AGENT_SELF))
+        .map(|c| c.sub.clone());
+    let Some(operator) = operator else {
+        let status = StatusCode::FORBIDDEN;
+        crate::edge::record_refusal(api.audit.as_ref(), &req, status, "operator_only").await;
+        return dave::refuse(status, "operator_only");
     };
     let Some(id) = req
         .param("id")
@@ -1171,21 +886,13 @@ pub async fn execute(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    let expected_digest = req.header("x-expected-manifest-digest").map(str::to_string);
-    let payload = json!({
-        "agent": agent,
-        "request_id": id,
-        "expected_manifest_digest": expected_digest,
-    });
-    dave::worker(&api, "request.execute", &payload, &trace).await
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: caller steps the dispatcher; delete (or require an
-// executor principal no customer session holds) with the `request.dispatch` operation; `get_dispatch` stays.
-/// `POST /v1/requests/:id/dispatch`: advance the request's dispatch by one step now, instead of waiting for the
-/// worker's next sweep. Answers the dispatch record. `503 executor_unavailable` when no executor is configured.
-pub async fn dispatch(api: Arc<Api>, req: Request) -> Response {
-    dispatch_call(api, req, "request.dispatch").await
+    dave::worker(
+        &api,
+        "request.dispatch",
+        &json!({ "operator": operator, "request_id": id }),
+        &trace,
+    )
+    .await
 }
 
 /// `GET /v1/requests/:id/dispatch`: the request's dispatch record: its operation ID, pinned versions, and state.
@@ -1285,6 +992,13 @@ struct GetInput {
     request_id: String,
 }
 
+/// The input of the operator's `request.dispatch` step. It names no tenant: the operator steps any request. The
+/// edge also sends the operator's subject, which the worker does not use.
+#[derive(Deserialize)]
+struct DispatchStepInput {
+    request_id: String,
+}
+
 #[derive(Deserialize)]
 struct SnapshotGetInput {
     agent: String,
@@ -1298,69 +1012,6 @@ struct SnapshotFileInput {
     agent: String,
     request_id: String,
     path: String,
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.execute` operation; the
-// same goes for `ArtifactUploadInput`, `PublishInput` (and its item type), `UsagePost` and `UsageInput` below.
-#[derive(Deserialize)]
-struct ExecuteInput {
-    agent: String,
-    request_id: String,
-    #[serde(default)]
-    expected_manifest_digest: Option<String>,
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.artifact_upload` op; `default_incarnation`
-// and `default_mime_type` below go with it once `PublishInput` is gone too.
-#[derive(Deserialize)]
-struct ArtifactUploadInput {
-    agent: String,
-    request_id: String,
-    name: String,
-    #[serde(default)]
-    expected_sha256: Option<String>,
-    #[serde(default = "default_incarnation")]
-    incarnation: String,
-    #[serde(default = "default_mime_type")]
-    mime_type: String,
-    content_base64: String,
-}
-
-fn default_incarnation() -> String {
-    "1".into()
-}
-
-fn default_mime_type() -> String {
-    "application/octet-stream".into()
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: item type of the deleted `request.publish` op's `PublishInput`.
-#[derive(Clone, Deserialize)]
-struct ArtifactPublishItem {
-    name: String,
-    sha256: String,
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.publish` op; `default_retention_days` below
-// goes with it.
-#[derive(Deserialize)]
-struct PublishInput {
-    agent: String,
-    request_id: String,
-    #[serde(default = "default_incarnation")]
-    incarnation: String,
-    status: String,
-    summary: Option<String>,
-    #[serde(default)]
-    logs: String,
-    #[serde(default)]
-    artifacts: Vec<ArtifactPublishItem>,
-    #[serde(default = "default_retention_days")]
-    retention_days: u64,
-}
-
-fn default_retention_days() -> u64 {
-    30
 }
 
 #[derive(Deserialize)]
@@ -1390,50 +1041,12 @@ struct CancelInput {
     incarnation: Option<String>,
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: body of the deleted caller-posted usage route (`request.usage`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsagePost {
-    pub request_id: String,
-    #[serde(default)]
-    pub quantity: Option<u64>,
-    #[serde(default)]
-    pub model: Option<crate::billing::ModelUsage>,
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: input of the deleted `request.usage` op.
-#[derive(Deserialize)]
-struct UsageInput {
-    agent: String,
-    post: UsagePost,
-}
-
 /// The worker's side of the request operations.
 pub async fn worker_op(config: &Config, mut call: Call) {
     let op = call.head.op.clone();
-    // Only an artifact upload carries artifact bytes, bounded by the artifact cap as base64. Every other call is small.
-    let upload = op == "request.artifact_upload";
-    let limit = if upload {
-        artifact_call_limit()
-    } else {
-        MAX_WORKER_CALL
-    };
-    let Ok(body) = call.read_body(limit).await else {
+    let Ok(body) = call.read_body(MAX_WORKER_CALL).await else {
         return;
     };
-    if upload {
-        // Parsed straight into its input, with no `Value` copy of the bytes in between.
-        let parsed = serde_json::from_slice::<ArtifactUploadInput>(&body);
-        drop(body);
-        let (status, doc) = match (config.billing.clone(), parsed) {
-            (None, _) => (503, json!({ "error": "requests_unavailable" })),
-            (Some(_), Err(_)) => (400, json!({ "error": "bad_request" })),
-            (Some(ledger), Ok(up)) => artifact_upload_op(config, &ledger.pool, up)
-                .await
-                .unwrap_or_else(|e| e),
-        };
-        let _ = call.respond(status, doc.to_string().as_bytes()).await;
-        return;
-    }
     let (status, doc) = match (
         config.billing.clone(),
         serde_json::from_slice::<Value>(&body),
@@ -1460,17 +1073,6 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
         },
         "request.cancel" => match serde_json::from_value::<CancelInput>(input) {
             Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id, c.incarnation).await,
-            Err(_) => Err((400, json!({ "error": "bad_request" }))),
-        },
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: the `request.usage` and `request.publish` arms (here),
-        // the `request.artifact_upload` branch of `worker_op`, and `request.execute` and `request.dispatch` (below) go
-        // with their routes.
-        "request.usage" => match serde_json::from_value::<UsageInput>(input) {
-            Ok(u) => usage_op(pool, &u.agent, u.post).await,
-            Err(_) => Err((400, json!({ "error": "bad_request" }))),
-        },
-        "request.publish" => match serde_json::from_value::<PublishInput>(input) {
-            Ok(pub_in) => publish_op(config, pool, pub_in).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.artifact_download" => {
@@ -1512,17 +1114,12 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Ok(f) => snapshot_file_op(config, pool, &f.agent, &f.request_id, &f.path).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
-        // SCOUT(platform-remove-caller-as-executor-routes) REMOVE: `request.execute` and `request.dispatch` arms.
-        "request.execute" => match serde_json::from_value::<ExecuteInput>(input) {
-            Ok(ex) => execute_op(config, pool, ex).await,
-            Err(_) => Err((400, json!({ "error": "bad_request" }))),
-        },
-        "request.dispatch" => match serde_json::from_value::<GetInput>(input) {
-            Ok(g) => dispatch_op(config, pool, &g.agent, &g.request_id, true).await,
+        "request.dispatch" => match serde_json::from_value::<DispatchStepInput>(input) {
+            Ok(d) => dispatch_step_op(config, pool, &d.request_id).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.dispatch_get" => match serde_json::from_value::<GetInput>(input) {
-            Ok(g) => dispatch_op(config, pool, &g.agent, &g.request_id, false).await,
+            Ok(g) => dispatch_get_op(pool, &g.agent, &g.request_id).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         _ => Err((404, json!({ "error": "unknown_operation" }))),
@@ -1886,97 +1483,6 @@ async fn cancel_op(
     .await
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: worker side of caller-posted usage; delete.
-async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<Answer, Answer> {
-    let (pool, agent, post) = (pool.clone(), agent.to_string(), post);
-    dave::blocking(move || {
-        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = dave::tenant(&mut c, &agent)?;
-        let r = c
-            .query(
-                "select kind, usage_identity, status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&post.request_id), Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        let Some(row) = r.rows.first() else {
-            return Err(dave::not_found());
-        };
-        let kind_str = row[0].as_deref().unwrap_or_default();
-        let default_uid = format!("usage:{}", post.request_id);
-        let usage_id = row[1].as_deref().unwrap_or(&default_uid);
-        let kind = match kind_str {
-            "audit" => Kind::Audit,
-            "ci" => Kind::Ci,
-            "task" => Kind::Task,
-            "deployment" => Kind::Deployment,
-            _ => return Err(dave::fail(500, "unknown_kind")),
-        };
-        let key = if defeat::on(Hook::ChangeUsageIdentity) {
-            format!("{}-defeat-duplicate-billing", usage_id)
-        } else {
-            usage_id.to_string()
-        };
-        let event = crate::billing::UsageEvent {
-            idempotency_key: key,
-            tenant_id: tenant,
-            agent_id: agent,
-            service: kind.billable_service().to_string(),
-            unit: kind.billable_unit().to_string(),
-            quantity: post.quantity.unwrap_or(1),
-            model: post.model,
-        };
-        // The usage and the end of the request's admission reservation commit together.
-        c.batch_execute("begin").map_err(dave::pg)?;
-        let recorded = crate::billing::record(&mut c, &event).and_then(|rec| {
-            crate::payments::reconcile_request(&mut c, &post.request_id)
-                .map(|_| rec)
-                .map_err(|e| match e {
-                    crate::payments::PaymentError::Billing(b) => b,
-                    other => crate::billing::BillingError::Invalid(other.to_string()),
-                })
-        });
-        match &recorded {
-            Ok(_) => {
-                c.batch_execute("commit").map_err(dave::pg)?;
-            }
-            Err(_) => {
-                let _ = c.batch_execute("rollback");
-            }
-        }
-        match recorded {
-            Ok(rec) => {
-                let entry = match &rec {
-                    crate::billing::Recorded::New(e) => e,
-                    crate::billing::Recorded::Replayed(e) => e,
-                };
-                Ok((
-                    200,
-                    json!({
-                        "recorded": true,
-                        "replayed": matches!(rec, crate::billing::Recorded::Replayed(_)),
-                        "entry_id": entry.entry_id,
-                        "amount_minor": entry.amount_minor,
-                        "currency": entry.currency,
-                        "idempotency_key": entry.event.idempotency_key,
-                    }),
-                ))
-            }
-            Err(crate::billing::BillingError::NotPriced { service, unit }) => {
-                Err((
-                    503,
-                    json!({
-                        "error": "service_not_priced",
-                        "service": service,
-                        "unit": unit,
-                    }),
-                ))
-            }
-            Err(e) => Err(dave::pg(e)),
-        }
-    })
-    .await
-}
-
 /// Record the usage event of a request whose dispatched run succeeded, under the usage identity admission pinned
 /// (`billing.md`: every billable operation records one usage event, and a retry never bills twice). Admission
 /// refuses a request when no price is in force, so only a request admitted under the `skip-payment-gate` defeat
@@ -2012,7 +1518,7 @@ pub(crate) fn record_completion_usage(c: &mut Connection, request_id: &str) -> R
         model: None,
     };
     match crate::billing::record(c, &event) {
-        // The identity already holds this run's usage, from an earlier step or from the caller.
+        // The identity already holds this run's usage, from an earlier dispatcher step.
         Ok(_) | Err(crate::billing::BillingError::KeyReused(_)) => Ok(()),
         // The price was withdrawn after admission. The result still stands, and the gap is logged.
         Err(crate::billing::BillingError::NotPriced { service, unit }) => {
@@ -2038,83 +1544,6 @@ async fn get_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, A
         )?
         .ok_or_else(dave::not_found)?;
         Ok((200, doc))
-    })
-    .await
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: worker side of caller artifact upload; delete. It decodes
-// base64 into a third copy before `store_artifact` checks the 10 MiB cap (PLAT-N-14 goes with it).
-async fn artifact_upload_op(
-    config: &Config,
-    pool: &melt_pg::Pool,
-    input: ArtifactUploadInput,
-) -> Result<Answer, Answer> {
-    let (pool, root) = (pool.clone(), config.root.clone());
-    dave::blocking(move || {
-        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = dave::tenant(&mut c, &input.agent)?;
-        if uuid_shape(&input.request_id).is_none() {
-            return Err(dave::not_found());
-        }
-        if !valid_artifact_name(&input.name) {
-            return Err((400, json!({ "error": "invalid_artifact_name" })));
-        }
-        if !valid_incarnation(&input.incarnation) {
-            return Err((400, json!({ "error": "invalid_incarnation" })));
-        }
-
-        let r = c
-            .query(
-                "select status, project_id::text from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&input.request_id), Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        let Some(req_row) = r.rows.first() else {
-            return Err(dave::not_found());
-        };
-        let status = req_row[0].as_deref().unwrap_or("queued");
-        let project_id = req_row[1].clone();
-        if status == "expired" {
-            return Err((410, json!({ "error": "request_expired" })));
-        }
-        // A canceled request takes no artifact: nothing of its run is published (`cancellation.rs`).
-        if crate::cancellation::canceling_or_canceled(status) {
-            return Err((409, json!({ "error": "request_canceled", "status": status })));
-        }
-        // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
-        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
-        // A CI result comes only through the dispatcher, with a verified receipt.
-        crate::ci_runs::refuse_caller_result(&mut c, &input.request_id)?;
-        if status == "succeeded" || status == "failed" {
-            return Err((409, json!({ "error": "result_already_published" })));
-        }
-
-        let bytes = BASE64
-            .decode(&input.content_base64)
-            .map_err(|_| (400, json!({ "error": "invalid_base64" })))?;
-        let (actual_sha256, size_bytes) = store_artifact(
-            &mut c,
-            &root,
-            &tenant,
-            project_id.as_deref(),
-            &input.request_id,
-            &input.incarnation,
-            &input.name,
-            &input.mime_type,
-            &bytes,
-            input.expected_sha256.as_deref(),
-        )?;
-
-        Ok((
-            201,
-            json!({
-                "request_id": input.request_id,
-                "name": input.name,
-                "sha256": actual_sha256,
-                "size_bytes": size_bytes,
-                "incarnation": input.incarnation,
-            }),
-        ))
     })
     .await
 }
@@ -2237,132 +1666,6 @@ pub(crate) fn store_artifact(
         .map_err(dave::pg)?;
 
     Ok((actual_sha256, size_bytes))
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: `publish_op` and `publish_locked` below. Today they refuse
-// only Blueprint and CI (`refuse_caller_result`) and record a task's or deployment's result from the caller.
-async fn publish_op(
-    config: &Config,
-    pool: &melt_pg::Pool,
-    input: PublishInput,
-) -> Result<Answer, Answer> {
-    let (pool, root) = (pool.clone(), config.root.clone());
-    dave::blocking(move || {
-        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = dave::tenant(&mut c, &input.agent)?;
-        if uuid_shape(&input.request_id).is_none() {
-            return Err(dave::not_found());
-        }
-        if !valid_incarnation(&input.incarnation) {
-            return Err((400, json!({ "error": "invalid_incarnation" })));
-        }
-        if input.status != "succeeded" && input.status != "failed" {
-            return Err((400, json!({ "error": "invalid_status" })));
-        }
-
-        // The request row stays locked until the result commits, so a cancel and a publication cannot both win
-        // (`cancellation.rs`).
-        c.batch_execute("begin").map_err(dave::pg)?;
-        let published = publish_locked(&mut c, &root, &tenant, &input);
-        match published {
-            Ok(answer) => {
-                c.batch_execute("commit").map_err(dave::pg)?;
-                Ok(answer)
-            }
-            Err(e) => {
-                let _ = c.batch_execute("rollback");
-                Err(e)
-            }
-        }
-    })
-    .await
-}
-
-fn publish_locked(
-    c: &mut Connection,
-    root: &Path,
-    tenant: &str,
-    input: &PublishInput,
-) -> Result<Answer, Answer> {
-    {
-        let r = c
-            .query(
-                "select status, project_id::text from service_requests
-                 where request_id = $1::uuid and tenant_id = $2::uuid for update",
-                &[Some(&input.request_id), Some(tenant)],
-            )
-            .map_err(dave::pg)?;
-        let Some(req_row) = r.rows.first() else {
-            return Err(dave::not_found());
-        };
-        let current_status = req_row[0].as_deref().unwrap_or("queued");
-        let project_id = req_row[1].clone();
-        if current_status == "expired" {
-            return Err((410, json!({ "error": "request_expired" })));
-        }
-        if crate::cancellation::canceling_or_canceled(current_status) {
-            return Err((
-                409,
-                json!({ "error": "request_canceled", "status": current_status }),
-            ));
-        }
-        // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
-        crate::blueprint::refuse_caller_result(c, &input.request_id)?;
-        // A CI result comes only through the dispatcher, with a verified receipt.
-        crate::ci_runs::refuse_caller_result(c, &input.request_id)?;
-
-        // Every published artifact's bytes must already be stored. Only an armed defeat hook skips the check.
-        for item in &input.artifacts {
-            if !valid_artifact_name(&item.name) {
-                return Err((400, json!({ "error": "invalid_artifact_name" })));
-            }
-            if !is_lower_hex(&item.sha256, 64) {
-                return Err((400, json!({ "error": "invalid_artifact_sha256" })));
-            }
-
-            if !defeat::on(Hook::PublishMetadataBeforeBytes) {
-                let file_path = root
-                    .join("artifacts")
-                    .join(tenant)
-                    .join(&input.request_id)
-                    .join(&input.incarnation)
-                    .join(&item.name);
-                if !file_path.exists() {
-                    return Err((
-                        422,
-                        json!({ "error": "artifact_bytes_missing", "name": item.name }),
-                    ));
-                }
-                let bytes = fs::read(&file_path).map_err(|_| dave::fail(500, "storage_failed"))?;
-                let actual_hash = hex::encode(Sha256::digest(&bytes));
-                if !actual_hash.eq_ignore_ascii_case(&item.sha256) {
-                    return Err((
-                        422,
-                        json!({ "error": "checksum_mismatch", "name": item.name }),
-                    ));
-                }
-            }
-        }
-
-        let retention_days = input.retention_days.clamp(1, 90);
-        let artifacts: Vec<(String, String)> = input
-            .artifacts
-            .iter()
-            .map(|a| (a.name.clone(), a.sha256.clone()))
-            .collect();
-        record_result(
-            c,
-            tenant,
-            project_id.as_deref(),
-            &input.request_id,
-            &input.incarnation,
-            &input.status,
-            input.summary.as_deref(),
-            &input.logs,
-            &artifacts,
-            retention_days,
-        )
-    }
 }
 
 /// Record a run's result and its artifact list, and move the request to the result's status. The artifacts'
@@ -3187,40 +2490,48 @@ async fn snapshot_file_op(
     .await
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) EDIT: with POST /dispatch gone, `advance` is always false; drop the flag, the step
-// branch and the `dispatcher` clone (unless an executor principal route is kept).
-/// One request's dispatch record, after one step when `advance` is set. Scoped to the caller's tenant.
-async fn dispatch_op(
-    config: &Config,
-    pool: &melt_pg::Pool,
-    agent: &str,
-    id: &str,
-    advance: bool,
-) -> Result<Answer, Answer> {
+/// One request's dispatch record, scoped to the caller's tenant.
+async fn dispatch_get_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, Answer> {
     let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
-    let dispatcher = config.dispatcher.clone();
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = dave::tenant(&mut c, &agent)?;
         if uuid_shape(&id).is_none() {
             return Err(dave::not_found());
         }
-        let owned = c
-            .query(
-                "select 1 from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&id), Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        if owned.rows.is_empty() {
+        let doc = crate::dispatch::doc(&mut c, &id, &tenant)?.ok_or_else(dave::not_found)?;
+        Ok((200, doc))
+    })
+    .await
+}
+
+/// The operator's step: advance one request's dispatch record by one step, then answer it. Any tenant's request.
+async fn dispatch_step_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    id: &str,
+) -> Result<Answer, Answer> {
+    let (pool, id) = (pool.clone(), id.to_string());
+    let dispatcher = config.dispatcher.clone();
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        if uuid_shape(&id).is_none() {
             return Err(dave::not_found());
         }
-        if advance {
-            let Some(d) = dispatcher else {
-                return Err((503, json!({ "error": "executor_unavailable" })));
-            };
-            if let Some(dispatch_id) = crate::dispatch::ensure(&mut c, &id)? {
-                d.step(&mut c, &dispatch_id)?;
-            }
+        let r = c
+            .query(
+                "select tenant_id::text from service_requests where request_id = $1::uuid",
+                &[Some(&id)],
+            )
+            .map_err(dave::pg)?;
+        let Some(tenant) = r.rows.first().and_then(|row| row[0].clone()) else {
+            return Err(dave::not_found());
+        };
+        let Some(d) = dispatcher else {
+            return Err((503, json!({ "error": "executor_unavailable" })));
+        };
+        if let Some(dispatch_id) = crate::dispatch::ensure(&mut c, &id)? {
+            d.step(&mut c, &dispatch_id)?;
         }
         let doc = crate::dispatch::doc(&mut c, &id, &tenant)?.ok_or_else(dave::not_found)?;
         Ok((200, doc))
@@ -3265,124 +2576,6 @@ pub(crate) fn verify_retained_source(
     }
 
     Ok(manifest)
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: worker side of the caller `execute` route; delete.
-async fn execute_op(
-    config: &Config,
-    pool: &melt_pg::Pool,
-    input: ExecuteInput,
-) -> Result<Answer, Answer> {
-    let (pool, root) = (pool.clone(), config.root.clone());
-    dave::blocking(move || {
-        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = dave::tenant(&mut c, &input.agent)?;
-        if uuid_shape(&input.request_id).is_none() {
-            return Err(dave::not_found());
-        }
-        let r = c
-            .query(
-                "select status, repository, commit_sha, snapshot_id::text, manifest_digest
-                 from service_requests
-                 where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&input.request_id), Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        let Some(req_row) = r.rows.first() else {
-            return Err(dave::not_found());
-        };
-        let status = req_row[0].as_deref().unwrap_or("queued");
-        let repository = req_row[1].as_deref().unwrap_or("");
-        let commit_sha = req_row[2].as_deref().unwrap_or("");
-        let snapshot_id = req_row[3].as_deref().unwrap_or("");
-        let manifest_digest = req_row[4].as_deref().unwrap_or("");
-
-        if crate::cancellation::canceling_or_canceled(status) {
-            return Err((
-                409,
-                json!({ "error": "request_canceled", "status": status }),
-            ));
-        }
-        if status == "expired" {
-            return Err((410, json!({ "error": "request_expired" })));
-        }
-
-        let repo = root
-            .join("repos")
-            .join(&tenant)
-            .join(format!("{repository}.git"));
-
-        // DEFEAT HOOK (test build only, `defeat.rs`): replace the retained snapshot with a later ref lookup.
-        if defeat::on(Hook::LookupCurrentRef) {
-            let ref_out = Command::new("git")
-                .arg("--git-dir")
-                .arg(&repo)
-                .args(["rev-parse", "--verify", "refs/heads/main"])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output();
-            let current_sha = match ref_out {
-                Ok(o) if o.status.success() => {
-                    String::from_utf8_lossy(&o.stdout).trim().to_string()
-                }
-                _ => {
-                    return Err((
-                        422,
-                        json!({
-                            "error": "source_lost",
-                            "detail": "ref_lookup_failed",
-                            "ref": "refs/heads/main"
-                        }),
-                    ));
-                }
-            };
-            if current_sha != commit_sha {
-                return Ok((
-                    200,
-                    json!({
-                        "status": "running",
-                        "request_id": input.request_id,
-                        "source_changed": true,
-                        "executed_commit": current_sha,
-                        "original_commit": commit_sha,
-                    }),
-                ));
-            }
-        }
-
-        // Standard execution from accepted snapshot
-        if let Some(expected) = &input.expected_manifest_digest {
-            if !expected.eq_ignore_ascii_case(manifest_digest) {
-                return Err((422, json!({ "error": "foreign_digest_rejected" })));
-            }
-        }
-
-        let manifest = verify_retained_source(&root, &tenant, repository, snapshot_id)?;
-
-        // Transition status to running if queued
-        if status == "queued" {
-            c.query(
-                "update service_requests set status = 'running' where request_id = $1::uuid",
-                &[Some(&input.request_id)],
-            )
-            .map_err(dave::pg)?;
-        }
-
-        Ok((
-            200,
-            json!({
-                "status": "running",
-                "request_id": input.request_id,
-                "snapshot_id": snapshot_id,
-                "commit_sha": commit_sha,
-                "tree_sha": manifest.tree_sha,
-                "manifest_digest": manifest_digest,
-                "files_count": manifest.files.len(),
-                "retained_source": true,
-            }),
-        ))
-    })
-    .await
 }
 
 fn read_result_doc(

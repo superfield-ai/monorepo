@@ -412,15 +412,25 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this helper steps the dispatcher through the customer route
-// `POST /v1/requests/:id/dispatch`; if that route is deleted, drive the dispatcher's own sweep instead (or step it
-// with an executor principal) here, and in the same-named helpers of `deploy_requests.rs`, `ci_runs.rs`,
-// `service_requests.rs`, `blueprint_audit.rs`, `reviewed_audit_dataset.rs` and `vision_acceptance.rs`.
-fn dispatch(api: &Api, a: &Agent, id: &str) -> Value {
+/// The operator's token: only the bootstrap token mints `dispatch:operate`, and no customer session holds it.
+fn operator_token(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        TOKEN,
+        None,
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// One dispatcher step for `id`, taken by the operator. The member only reads the record.
+fn dispatch(api: &Api, _a: &Agent, id: &str) -> Value {
     let r = call(
         &format!("{}/v1/requests/{id}/dispatch", api.origin),
         "POST",
-        &a.token,
+        &operator_token(api),
         None,
         None,
     );
@@ -559,11 +569,139 @@ fn tenant_with_task_project(api: &Api, scratch: &Dir, readme: &str) -> (Agent, S
     (a, sha)
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: add
-// `a_member_cannot_publish_the_result_of_its_own_running_task` here, on the real binary: submit a task, dispatch it to
-// running, POST `{"status":"failed","logs":""}` to `/v1/requests/:id/publish` (and `/results`) with the member
-// session; expect 404/403 and the request still `running`. Then let the dispatcher finish it and assert exactly one
-// usage row under its `usage_identity` (`billed(..) == 1`). Defeat: restore one caller route and the first part fails.
+/// Review finding PLAT-N-1 (feature `platform-remove-caller-as-executor-routes`), on the real binary: a member files
+/// a task and the dispatcher hands it to the provider. While it runs, the member tries to end it with its own result
+/// through every caller-as-executor route. Each is refused, the request stays `running` with its dispatch record
+/// `submitted`, no result is recorded, and nothing is billed. Only the dispatcher publishes a task's result.
+#[test]
+fn a_member_cannot_publish_the_result_of_its_own_running_task() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("caller_result");
+    let mut api = start_api(&pg, "task_caller_result", &provider, None);
+    let scratch = Dir::new("task_caller_result");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+
+    let (id, op, usage) = filed(submit_task(&api, &a, "t-own-result", &sha, "hang"));
+    assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
+    assert_eq!(
+        provider.fixture.live(),
+        vec![op.clone()],
+        "the provider runs it"
+    );
+
+    let forged = json!({ "status": "failed", "logs": "" });
+    for path in ["results", "publish"] {
+        let r = call(
+            &format!("{}/v1/requests/{id}/{path}", api.origin),
+            "POST",
+            &a.token,
+            None,
+            Some(&forged),
+        );
+        assert!(
+            r.status == 404 || r.status == 405,
+            "POST /{path} by the member: {} {}",
+            r.status,
+            r.body
+        );
+    }
+    let put = ureq::put(&format!(
+        "{}/v1/requests/{id}/artifacts/forged.json",
+        api.origin
+    ))
+    .set("Authorization", &format!("Bearer {}", a.token))
+    .set("Content-Type", "application/json")
+    .send_string("{}");
+    let put_status = match put {
+        Ok(r) => r.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => panic!("PUT artifact: {e}"),
+    };
+    assert!(
+        put_status == 404 || put_status == 405,
+        "PUT artifact: {put_status}"
+    );
+    for (path, body) in [
+        (
+            "artifacts",
+            json!({ "name": "forged.json", "content_base64": "e30=" }),
+        ),
+        ("usage", json!({ "quantity": 1 })),
+        ("execute", json!({})),
+    ] {
+        let r = call(
+            &format!("{}/v1/requests/{id}/{path}", api.origin),
+            "POST",
+            &a.token,
+            None,
+            Some(&body),
+        );
+        assert!(
+            r.status == 404 || r.status == 405,
+            "POST /{path} by the member: {} {}",
+            r.status,
+            r.body
+        );
+    }
+    // The member cannot step the dispatcher either: that is the operator's call.
+    let step = call(
+        &format!("{}/v1/requests/{id}/dispatch", api.origin),
+        "POST",
+        &a.token,
+        None,
+        None,
+    );
+    assert_eq!(step.status, 403, "{}", step.body);
+
+    // Nothing moved: still running, still submitted, no result, no bill, the job still alive on the provider.
+    let doc = request(&api, &a, &id);
+    assert_eq!(doc["status"], "running", "{doc}");
+    let rec = get(&api, &a, &format!("/v1/requests/{id}/dispatch")).json();
+    assert_eq!(rec["status"], "submitted", "{rec}");
+    let res = get(&api, &a, &format!("/v1/requests/{id}/results"));
+    assert_ne!(res.status, 200, "no result is recorded: {}", res.body);
+    assert_eq!(billed(&mut api, &usage), 0);
+    assert_eq!(provider.fixture.live(), vec![op.clone()]);
+
+    // Clean up through the real path: a cancel stops the exact child.
+    let c = cancel(&api, &a, &id);
+    assert!(c.status == 202 || c.status == 200, "{}", c.body);
+    let status = settle(&api, &a, &id, &["interrupted", "canceled"], 60);
+    assert!(status == "interrupted" || status == "canceled", "{status}");
+}
+
+/// Review finding PLAT-N-1, the billing half: a task's usage comes only from the dispatcher's completion. When the
+/// provider finishes the task, the dispatcher records its result and exactly one usage-ledger row under the identity
+/// admission pinned. Another operator step changes nothing.
+#[test]
+fn the_dispatcher_completing_a_task_writes_exactly_one_usage_row() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("one_usage");
+    let mut api = start_api(&pg, "task_one_usage", &provider, None);
+    let scratch = Dir::new("task_one_usage");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+
+    let (id, op, usage) = filed(submit_task(&api, &a, "t-one-usage", &sha, "ok"));
+    assert_eq!(billed(&mut api, &usage), 0, "filing bills nothing");
+    assert_eq!(
+        settle(&api, &a, &id, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    let res = get(&api, &a, &format!("/v1/requests/{id}/results")).json();
+    assert_eq!(res["status"], "succeeded", "{res}");
+    assert_eq!(res["incarnation"], op.as_str());
+    assert_eq!(billed(&mut api, &usage), 1);
+    let rec = dispatch(&api, &a, &id);
+    assert_eq!(rec["status"], "succeeded", "{rec}");
+    assert_eq!(
+        billed(&mut api, &usage),
+        1,
+        "a later step bills nothing more"
+    );
+}
+
 /// Criterion legacy-1 and the test plan: two projects file tasks through the public API. Each runs as a job on the
 /// provider, never in the API process. The result, the log and the artifacts are read back through the public API,
 /// a task that exits non-zero fails with its code, the run is billed once, and neither project can read the other's

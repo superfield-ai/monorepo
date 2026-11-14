@@ -485,10 +485,29 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
-// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
-fn dispatch(api: &Api, a: &Agent, id: &str) {
-    let r = post(api, a, &format!("/v1/requests/{id}/dispatch"), None);
+/// The operator's dispatcher token: only the bootstrap token mints `dispatch:operate`, and no customer session
+/// holds it.
+fn dispatch_operator(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        TOKEN,
+        None,
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// One dispatcher step for `id`, taken by the operator.
+fn dispatch(api: &Api, _a: &Agent, id: &str) {
+    let r = call(
+        &format!("{}/v1/requests/{id}/dispatch", api.origin),
+        "POST",
+        &dispatch_operator(api),
+        None,
+        None,
+    );
     assert_eq!(r.status, 200, "{}", r.body);
 }
 
