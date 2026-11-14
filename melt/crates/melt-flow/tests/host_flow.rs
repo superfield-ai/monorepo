@@ -400,8 +400,6 @@ impl Env {
         (Arc::new(client), spans)
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: this handler builds `StepRequest::Batch` for `b` steps; move it
-    // to a one-entry `StepRequest::Items` if `Batch` is deleted.
     /// The handler a product registers: `yaml` is the approved flow, and steps whose id starts with `b` are batches.
     fn handler(&self, client: Arc<InferenceClient>, yaml: &'static str) -> FlowHandler {
         let flow: Arc<FlowSource> =
@@ -414,7 +412,7 @@ impl Env {
         let build: Arc<RequestBuilder> = Arc::new(|step, prompt| {
             let request = InferenceRequest::new("model-a", prompt, 64);
             Ok(if step.id.starts_with('b') {
-                StepRequest::Batch(request)
+                StepRequest::Items(vec![("only".to_string(), request)])
             } else {
                 StepRequest::Call(request)
             })

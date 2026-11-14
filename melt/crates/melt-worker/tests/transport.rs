@@ -638,8 +638,6 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         api_b_spoofing_a.wait_wake("coder", &id_a, Duration::from_millis(50)),
         Err(ApiError::Rejected(_))
     ));
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: this raw OP_DRAIN body names tenant_a/coder/worker-a/inc-a1 to prove a spoof is refused with 403;
-    // the body fields go, or the test is rewritten for fingerprint-derived scope.
     let (drain_status, _) = api_b_spoofing_a
         .raw_call(
             OP_DRAIN,
@@ -657,9 +655,6 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
     );
 
     // Worker A spoofing another tenant, another agent_type, or another incarnation is refused with 403.
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: these three bodies spoof tenant, agent_type and incarnation and expect 403 from the
-    // tenant_mismatch, type_mismatch and incarnation_mismatch checks that go if scope comes from the fingerprint.
-    // Rewrite as "a body scope field is ignored and the fingerprint decides", or delete.
     for bad_body in [
         json!({
             "tenant": "tenant_b",
@@ -768,8 +763,6 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
             incarnation: "inc-a2".into(),
         },
     );
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: this raw OP_REGISTER body carries the four scope fields and expects 403 for a stale incarnation;
-    // adjust it if scope comes from the fingerprint.
     let (stale_st, _) = api_a
         .raw_call(
             OP_REGISTER,
@@ -1809,8 +1802,6 @@ fn park_over_quic_is_bound_to_the_claim_owner() {
     assert_eq!(live.id, task_id);
     assert_ne!(live.token, stale.token);
 
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: this closure builds a worker body with the four scope fields (tenant, agent_type, worker_id,
-    // incarnation); drop them if scope comes from the fingerprint.
     let body = |s: &WorkerScope, token: &str| {
         json!({
             "tenant": s.tenant,

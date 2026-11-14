@@ -305,8 +305,6 @@ fn binding(agent_type: &str, worker_id: &str) -> WorkerBinding {
     }
 }
 
-// SCOUT(melt-protocol-dead-surface-removal) TEST: this body builder carries tenant, agent_type, worker_id and incarnation; drop them (keep task_id,
-// token and page) if scope comes from the fingerprint. Callers: wrong_worker_case and the app-op tests.
 fn request(agent_type: &str, worker_id: &str, task: &str, token: &str) -> Value {
     json!({
         "tenant": TENANT,
@@ -384,9 +382,6 @@ fn a_caller_without_a_live_claim_is_refused_before_the_handler() {
     assert_eq!(env.handler_calls(), 0);
 }
 
-// SCOUT(melt-protocol-dead-surface-removal) TEST: if worker scope comes from the fingerprint, the wrong-worker,
-// tenant_mismatch, type_mismatch, worker_mismatch and incarnation_mismatch assertions move to fingerprint-derived
-// scope; proposed `a_body_scope_field_is_ignored_and_the_fingerprint_decides`.
 /// Worker B uses worker A's live claim, first naming itself, then naming worker A. Returns why the API let B reach
 /// the handler, if it did.
 fn wrong_worker_case(env: &Env) -> Result<(), String> {
@@ -416,10 +411,6 @@ fn a_claim_of_another_worker_is_refused_before_the_handler() {
     wrong_worker_case(&env).unwrap();
 }
 
-// SCOUT(melt-protocol-dead-surface-removal) TEST: this defeat run calls `set_enforce_caller_binding`, so the test
-// binary needs the `defeat` feature once the switch is gated. Add the test plan's release check (proposed
-// `a_release_build_exports_no_defeat_switch`): a release-profile build of melt-queue has no
-// `set_enforce_caller_binding` symbol.
 #[test]
 fn defeat_run_without_the_caller_binding_the_wrong_worker_case_fails() {
     let env = Env::new();
@@ -468,8 +459,6 @@ fn an_app_op_cannot_shadow_a_built_in_op_or_take_a_reserved_or_invalid_name() {
     let (status, body) = call(
         &env.client,
         "worker.claim",
-        // SCOUT(melt-protocol-dead-surface-removal) TEST: hand-written worker.claim body with the four scope fields; drop them if scope comes from the
-        // fingerprint.
         &json!({ "tenant": TENANT, "agent_type": AGENT, "worker_id": WORKER, "incarnation": "" }),
     );
     assert_ne!(status, 404, "{body}");

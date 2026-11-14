@@ -34,7 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use forge_flow::event_log::{step_replies, LogRecord};
-use forge_flow::{Driver, DriverError, Ended, LogStore, PortCall, PortReply, RunPort, Start};
+use forge_flow::{Driver, DriverError, Ended, LogStore, RunPort, Start};
+#[cfg(any(test, feature = "defeat"))]
+use forge_flow::{PortCall, PortReply};
 use forge_flow_model::reduce::{ExecState, Verdict};
 use forge_flow_model::spend::Budget;
 use forge_flow_model::types::{Flow, StepKind};
@@ -113,7 +115,9 @@ pub struct FlowHandler {
     /// One runtime for every task: the client's pooled connections stay on the runtime that made them.
     runtime: tokio::runtime::Runtime,
     last_state: Mutex<Option<ExecState>>,
+    #[cfg(any(test, feature = "defeat"))]
     defeat_adopt: bool,
+    #[cfg(any(test, feature = "defeat"))]
     defeat_run_check: bool,
 }
 
@@ -138,7 +142,9 @@ impl FlowHandler {
                 .build()
                 .expect("a runtime for the model client"),
             last_state: Mutex::new(None),
+            #[cfg(any(test, feature = "defeat"))]
             defeat_adopt: false,
+            #[cfg(any(test, feature = "defeat"))]
             defeat_run_check: false,
         }
     }
@@ -155,10 +161,9 @@ impl FlowHandler {
         self
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) EDIT: `defeat_adopt_for_test` and `defeat_run_check_for_test` below are
-    // public defeat switches (MELT-N-9); the second hands the driver a run port. Gate both, their fields and the
-    // `InferencePromptPort::without_adopt_for_test` they reach, behind `#[cfg(any(test, feature = "defeat"))]`.
+    // Defeat switches: compiled only under cfg(test) or the `defeat` feature, so no release build exports them.
     /// Defeat runs only: the prompt port ignores the logged handle, so a reissued batch step submits again.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn defeat_adopt_for_test(mut self) -> Self {
         self.defeat_adopt = true;
         self
@@ -166,6 +171,7 @@ impl FlowHandler {
 
     /// Defeat runs only: skip the refusal by step id, and give the driver a run port that refuses, so a prompt step
     /// before the run step still reaches the model.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn defeat_run_check_for_test(mut self) -> Self {
         self.defeat_run_check = true;
         self
@@ -211,22 +217,22 @@ impl FlowHandler {
             Err(why) => return Outcome::Terminal(why.to_string()),
         };
         log.bind(&flow);
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: reads the defeat_run_check field. Once the field is gated, this read and the
-        // `let mut refusing = NoRunPort;` block below must be gated or restructured so a release build compiles.
-        if !self.defeat_run_check {
+        #[cfg(any(test, feature = "defeat"))]
+        let skip_run_check = self.defeat_run_check;
+        #[cfg(not(any(test, feature = "defeat")))]
+        let skip_run_check = false;
+        if !skip_run_check {
             if let Some(why) = refuse_non_prompt(&flow) {
                 return Outcome::Terminal(why);
             }
         }
         let traced = current_trace()
-            // SCOUT(melt-protocol-dead-surface-removal) EDIT: caller of the third traceparent parser
-            // (`melt_inference::parent_from_traceparent`); follow it if that parser is merged or renamed.
             .and_then(|trace| parent_from_traceparent(&trace.traceparent()))
             .map(|parent| self.client.with_parent(parent));
         let client: &InferenceClient = traced.as_ref().unwrap_or(&self.client);
+        #[cfg_attr(not(any(test, feature = "defeat")), allow(unused_mut))]
         let mut port = InferencePromptPort::new(client, &*self.requests, &self.runtime, &self.held);
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the only caller of `without_adopt_for_test`; gate it with the defeat_adopt field behind
-        // `#[cfg(any(test, feature = "defeat"))]`.
+        #[cfg(any(test, feature = "defeat"))]
         if self.defeat_adopt {
             port = port.without_adopt_for_test();
         }
@@ -235,13 +241,16 @@ impl FlowHandler {
             budget: self.budget,
             ..Start::default()
         };
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: gate this block with the defeat_run_check field; a release build passes `None` as the run port.
+        #[cfg(any(test, feature = "defeat"))]
         let mut refusing = NoRunPort;
+        #[cfg(any(test, feature = "defeat"))]
         let run: Option<&mut dyn RunPort> = if self.defeat_run_check {
             Some(&mut refusing)
         } else {
             None
         };
+        #[cfg(not(any(test, feature = "defeat")))]
+        let run: Option<&mut dyn RunPort> = None;
         let result = Driver::new(&flow, &mut port, run, &mut log).run(&start);
         if let Ok(report) = &result {
             *self.last_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(report.state.clone());
@@ -363,11 +372,12 @@ fn refuse_non_prompt(flow: &Flow) -> Option<String> {
     })
 }
 
-// SCOUT(melt-protocol-dead-surface-removal) EDIT: only `defeat_run_check_for_test` installs this port. Gate it and its `impl RunPort` behind
-// `#[cfg(any(test, feature = "defeat"))]`, or it is dead code in a release build.
+// Compiled only under cfg(test) or the `defeat` feature: only `defeat_run_check_for_test` installs it.
+#[cfg(any(test, feature = "defeat"))]
 /// A run port that declines every call. Only the run check's defeat run installs it.
 struct NoRunPort;
 
+#[cfg(any(test, feature = "defeat"))]
 impl RunPort for NoRunPort {
     fn run(&mut self, call: &PortCall<'_>) -> PortReply {
         PortReply::Refused {

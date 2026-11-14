@@ -20,14 +20,14 @@
 //! - A blocking server checks each call's peer with [`Routes::admit`] before it reads any of the call's body.
 //!   A refused call gets the check's reply, and its body is never read. What a peer the check refuses can hold
 //!   in the server is bounded per connection: at most [`CONNECTION_RECEIVE_WINDOW`] bytes of unread stream data,
-//!   which QUIC flow control enforces, plus one request head (at most `58 +` [`MAX_OP_LEN`] bytes) on each of
+//!   which QUIC flow control enforces, plus one request head (at most `57 +` [`MAX_OP_LEN`] bytes) on each of
 //!   at most [`MAX_STREAMS`] open streams.
 //!
 //! Frame layout (all integers big-endian):
 //!
 //! ```text
-//! request  = version:u8 (1) | traceparent:55 bytes ASCII | op_len:u16 | op | body...
-//! response = version:u8 (1) | status:u16 | body...
+//! request  = traceparent:55 bytes ASCII | op_len:u16 | op | body...
+//! response = status:u16 | body...
 //! ```
 
 pub mod blocking;
@@ -52,10 +52,8 @@ pub use server::{
     HANDSHAKE_TIMEOUT, MAX_STREAMS,
 };
 
-// SCOUT(melt-protocol-dead-surface-removal) DOC: the ALPN already fixes the protocol version, so the frame version
-// byte in frame.rs repeats it. If the byte goes, change the "Frame layout" block in the module doc above to drop
-// `version:u8 (1)` from both frames; keep the ALPN as the one version marker.
-/// The ALPN protocol id. A peer that does not offer it cannot connect.
+/// The ALPN protocol id, the one protocol version marker: a peer that does not offer it cannot connect. A frame
+/// carries no version byte of its own, so a change of frame layout takes a new ALPN.
 pub const ALPN: &[u8] = b"melt-quic/1";
 /// Largest body `read_body` and `Connection::call` accept unless the caller gives another limit.
 pub const DEFAULT_MAX_BODY: usize = 16 * 1024 * 1024;

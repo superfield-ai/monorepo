@@ -340,7 +340,6 @@ Tests: `crates/melt-quic/tests/quic.rs` (`streamed_body_over_default_cap_reaches
 
 A database-free worker sometimes needs app state, such as an ingest cursor, an epoch or a filter, or needs the API server to commit a page in one server-side transaction. An app serves this through an app op: a buffered worker op it registers on the API server with `WorkerApiHandler::register_app_op(name, agent_types, handler)` (`crates/melt-queue/src/api.rs`). Melt owns the security. The app owns only what the handler does.
 
-<!-- SCOUT(melt-protocol-dead-surface-removal) DOC: this paragraph and list item 2 ("A certificate bound to another tenant, agent type, worker or incarnation is 403") describe the four body scope fields and their mismatch checks, which go if worker scope comes from the fingerprint. -->
 The worker sends a JSON body with its scope (`tenant`, `agent_type`, `worker_id`, `incarnation`), the `task_id` and claim `token` of the task it holds, and any app fields. The API server checks, in order, before the handler runs. Every refusal is a JSON reply:
 
 1. The name must be registered. An unregistered name answers `404 unsupported_op`, as before.

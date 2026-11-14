@@ -437,9 +437,6 @@ impl Env {
     }
 
     fn header(&self, task: &str, token: &str, length: u64, sha256: &str) -> Value {
-        // SCOUT(melt-protocol-dead-surface-removal) TEST: this header builder carries the four body scope fields; drop
-        // them if the scope comes from the fingerprint. The two bodies in
-        // `the_buffered_cap_still_applies_to_every_other_worker_operation` build the same fields.
         json!({
             "tenant": TENANT,
             "agent_type": AGENT,
@@ -795,8 +792,6 @@ fn a_caller_enrolled_for_another_worker_tenant_or_agent_type_is_refused_before_t
     let (task, token) = env.claimed("foreign");
     let len = 64 * 1024;
     let sha = Pattern::sha256(len, 9);
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: these `worker_mismatch`, `tenant_mismatch` and `type_mismatch`
-    // assertions go or move to fingerprint-derived scope if the four checks in `authorize_worker_call` are removed.
     for (name, binding, code) in [
         (
             "other-worker",

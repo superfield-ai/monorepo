@@ -215,9 +215,6 @@ fn json_reply(reply: BlockingReply) -> Result<Value, ApiError> {
     }
 }
 
-// SCOUT(melt-protocol-dead-surface-removal) EDIT: every worker call below sends `tenant`, `agent_type`, `worker_id`
-// and `incarnation`, which the API server only compares with the certificate binding. Drop them from each body if the
-// server derives the scope from the fingerprint (melt-queue api.rs `handle`).
 impl Api for QuicWorkerApi {
     fn claim(
         &self,

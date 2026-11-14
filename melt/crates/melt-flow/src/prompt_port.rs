@@ -1,6 +1,6 @@
 //! The product worker's [`PromptPort`]: a `prompt` step becomes a model call through `melt-inference`.
 //!
-//! A step is a single call, a one-item batch, or a batch of many items keyed by custom id, as the host's
+//! A step is a single call or a batch of many items keyed by custom id, as the host's
 //! [`RequestBuilder`] says. A single call answers `Finished`, `Refused` or `Failed` at once. A batch is submitted and
 //! answers `Pending`, and its handle is the
 //! [`BatchRecord`] as JSON. The driver logs that handle as `StepPending`. When the task wakes, the driver reissues the
@@ -24,9 +24,7 @@
 //!
 //! The port calls the host's [`RequestBuilder`] only when it may send a request: a first issue, or a reissue with no
 //! handle or a looking handle, which may submit. A reissue with a logged batch handle resumes that batch and builds
-//! nothing, so a product never builds a request the port will not send. That wake reads the reply shape from the
-//! logged record (one item under the id `one` is a one-item batch, which is why an `Items` step may not use `one`
-//! as its only id). A [`BuildError`] ends the step: `SourceChanged` answers `Refused`, `Other` answers `Failed`.
+//! nothing, so a product never builds a request the port will not send. A [`BuildError`] ends the step: `SourceChanged` answers `Refused`, `Other` answers `Failed`.
 //!
 //! # The attempt key on the wire
 //!
@@ -60,8 +58,6 @@
 //! * A single call has no idempotency key at the provider, so a crash between the reply and the log append pays for
 //!   the call again (design open question 1, out of scope for this port).
 
-// SCOUT(melt-protocol-dead-surface-removal) DOC: the module doc above says "a single call, a one-item batch, or a batch
-// of many items"; drop the one-item batch if `StepRequest::Batch` is removed.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -83,25 +79,9 @@ use tokio::runtime::Runtime;
 pub enum StepRequest {
     /// One call, answered in this task.
     Call(InferenceRequest),
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: `Batch` is `Items` with one fixed id and a different reply
-    // (`Shape::One`). Delete it (and `Shape::One`, `one_item_reply`); a product that wants the old meaning reads the
-    // one entry of an `Items` reply. Or record in the handoff why it stays.
-    /// A one-item batch. The task parks until the provider ends it.
-    Batch(InferenceRequest),
     /// A batch of many items, each under its own custom id. One batch, one reservation, one parked step. The reply
     /// is a JSON object keyed by custom id (module docs).
     Items(Vec<(String, InferenceRequest)>),
-}
-
-/// What a batch step's reply looks like once the batch ends.
-#[derive(Clone, Copy)]
-enum Shape {
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: `Shape::One` goes with `StepRequest::Batch`; `Shape` then has
-    // one variant, so drop the enum and the `Shape` parameter of `batch()`.
-    /// The one item's outcome is the step's outcome.
-    One,
-    /// Every item keeps its own outcome in a JSON reply.
-    Many,
 }
 
 /// Builds the model request of a prompt step from the step and its bound prompt. The port calls it only when it may
@@ -253,6 +233,7 @@ pub struct InferencePromptPort<'a> {
     build: &'a RequestBuilder,
     runtime: &'a Runtime,
     held: &'a HeldBatches,
+    #[cfg(any(test, feature = "defeat"))]
     adopt: bool,
 }
 
@@ -268,16 +249,25 @@ impl<'a> InferencePromptPort<'a> {
             build,
             runtime,
             held,
+            #[cfg(any(test, feature = "defeat"))]
             adopt: true,
         }
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) EDIT: public defeat switch on a production type (MELT-N-9); gate it,
-    // and the `adopt` field it flips, behind `#[cfg(any(test, feature = "defeat"))]`.
+    // Compiled only under cfg(test) or the `defeat` feature, so no release build exports it.
+    #[cfg(any(test, feature = "defeat"))]
     /// Defeat runs only: ignore the logged handle, as a port that cannot adopt would, so a reissue submits again.
     pub fn without_adopt_for_test(mut self) -> Self {
         self.adopt = false;
         self
+    }
+
+    /// Whether the port adopts a logged handle. A release build always does.
+    fn adopting(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.adopt;
+        #[cfg(not(any(test, feature = "defeat")))]
+        true
     }
 
     fn call(&self, request: InferenceRequest) -> PortReply {
@@ -287,27 +277,20 @@ impl<'a> InferencePromptPort<'a> {
         }
     }
 
-    fn batch(
-        &self,
-        call: &PortCall<'_>,
-        items: Vec<(String, InferenceRequest)>,
-        shape: Shape,
-    ) -> PortReply {
+    fn batch(&self, call: &PortCall<'_>, items: Vec<(String, InferenceRequest)>) -> PortReply {
         let tag = attempt_tag(call.key);
         let wire: Vec<(String, InferenceRequest)> = items
             .into_iter()
             .map(|(id, r)| (format!("{tag}_{id}"), r))
             .collect();
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: these reads of the `adopt` field (here and the `None if self.adopt` arm below) change when the field
-        // is gated behind the defeat feature; keep the adopting path as the only path in a release build.
-        let handle = if self.adopt { call.handle } else { None };
+        let handle = if self.adopting() { call.handle } else { None };
         match handle {
             // defeat-anchor: sending-record
-            None if self.adopt => self.first_send(call, wire),
+            None if self.adopting() => self.first_send(call, wire),
             None => self.submit(wire),
-            Some(logged) if is_looking(logged) => self.lookup(logged, &tag, wire, shape),
+            Some(logged) if is_looking(logged) => self.lookup(logged, &tag, wire),
             // `prompt` resumes a logged batch before it builds anything, so this arm is not reached from there.
-            Some(logged) => self.resume(logged, &tag, Some(shape)),
+            Some(logged) => self.resume(logged, &tag),
         }
     }
 
@@ -326,13 +309,7 @@ impl<'a> InferencePromptPort<'a> {
     }
 
     /// A sending record is on the log: find the batch it may have begun, wait for it, or submit.
-    fn lookup(
-        &self,
-        logged: &str,
-        tag: &str,
-        wire: Vec<(String, InferenceRequest)>,
-        shape: Shape,
-    ) -> PortReply {
+    fn lookup(&self, logged: &str, tag: &str, wire: Vec<(String, InferenceRequest)>) -> PortReply {
         let since = match PendingHandle::parse(logged) {
             Ok(PendingHandle::Looking { since, .. }) => {
                 since.unwrap_or(0).saturating_sub(SKEW_SECS)
@@ -369,7 +346,7 @@ impl<'a> InferencePromptPort<'a> {
                     let logged =
                         serde_json::to_string(&handle.record()).expect("a record serializes");
                     self.hold(handle);
-                    self.resume(&logged, tag, Some(shape))
+                    self.resume(&logged, tag)
                 }
                 Err(e) => from_error(e),
             };
@@ -395,9 +372,8 @@ impl<'a> InferencePromptPort<'a> {
             .insert(handle.batch_id().to_string(), handle);
     }
 
-    /// Poll a logged batch and answer with its results once it ends. With no `shape` (a wake that built no request)
-    /// the shape is read from the record ([`shape_of`]).
-    fn resume(&self, logged: &str, tag: &str, shape: Option<Shape>) -> PortReply {
+    /// Poll a logged batch and answer with its results once it ends.
+    fn resume(&self, logged: &str, tag: &str) -> PortReply {
         let record: BatchRecord = match serde_json::from_str(logged) {
             Ok(r) => r,
             Err(e) => {
@@ -406,7 +382,6 @@ impl<'a> InferencePromptPort<'a> {
                 }
             }
         };
-        let shape = shape.unwrap_or_else(|| shape_of(&record, tag));
         let held = self
             .held
             .lock()
@@ -432,12 +407,7 @@ impl<'a> InferencePromptPort<'a> {
             }
             Ok(_) => match self.runtime.block_on(self.client.fetch_batch(handle)) {
                 Err(e) => from_error(e),
-                Ok(results) => match shape {
-                    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this arm goes with `Shape::One`; the match
-                    // collapses to `items_reply`.
-                    Shape::One => one_item_reply(results.items),
-                    Shape::Many => items_reply(results.items, tag),
-                },
+                Ok(results) => items_reply(results.items, tag),
             },
         }
     }
@@ -448,45 +418,19 @@ impl PromptPort for InferencePromptPort<'_> {
         // A logged batch handle is resumed without building: the batch was sent, and no request is sent again. A call
         // never answers `Pending`, so a step with a logged batch handle is a batch step.
         // defeat-anchor: lazy-build
-        if self.adopt {
+        if self.adopting() {
             if let Some(logged) = call.handle.filter(|h| !is_looking(h)) {
-                return self.resume(logged, &attempt_tag(call.key), None);
+                return self.resume(logged, &attempt_tag(call.key));
             }
         }
         match (self.build)(call.step, call.prompt) {
             Err(e) => e.reply(),
             Ok(StepRequest::Call(request)) => self.call(request),
-            // SCOUT(melt-protocol-dead-surface-removal) REMOVE: this arm goes with `StepRequest::Batch`.
-            Ok(StepRequest::Batch(request)) => {
-                self.batch(call, vec![(item_id(call), request)], Shape::One)
-            }
             Ok(StepRequest::Items(items)) => match check_ids(&items) {
                 Err(reason) => PortReply::Failed { reason },
-                Ok(()) => self.batch(call, items, Shape::Many),
+                Ok(()) => self.batch(call, items),
             },
         }
-    }
-}
-
-// SCOUT(melt-protocol-dead-surface-removal) REMOVE: only the `StepRequest::Batch` arm uses this fixed id.
-/// The one item of a one-item batch: the tag and a fixed word.
-fn item_id(_call: &PortCall<'_>) -> String {
-    ONE_ITEM_ID.to_string()
-}
-
-// SCOUT(melt-protocol-dead-surface-removal) REMOVE: goes with `StepRequest::Batch`, with `shape_of` and the `check_ids`
-// refusal of a lone `one`.
-/// The fixed host id of a one-item batch's item. An `Items` step may not use it as its only id, so a record read on a
-/// wake that built nothing tells the two shapes apart.
-const ONE_ITEM_ID: &str = "one";
-
-/// The reply shape of a logged batch, read from its record: one item under the one-item batch's id is `One`.
-fn shape_of(record: &BatchRecord, tag: &str) -> Shape {
-    let one = format!("{tag}_{ONE_ITEM_ID}");
-    let mut ids = record.reserved_micros.keys();
-    match (ids.next(), ids.next()) {
-        (Some(id), None) if *id == one => Shape::One,
-        _ => Shape::Many,
     }
 }
 
@@ -511,28 +455,7 @@ fn check_ids(items: &[(String, InferenceRequest)]) -> Result<(), String> {
             return Err(format!("item id {id:?} repeats"));
         }
     }
-    if items.len() == 1 && items[0].0 == ONE_ITEM_ID {
-        return Err(format!(
-            "item id {ONE_ITEM_ID:?} alone is the one-item batch's id; name the item otherwise"
-        ));
-    }
     Ok(())
-}
-
-// SCOUT(melt-protocol-dead-surface-removal) REMOVE: only the `Shape::One` arm calls this.
-fn one_item_reply(items: Vec<BatchItemResult>) -> PortReply {
-    match items.into_iter().next() {
-        None => PortReply::Failed {
-            reason: "the batch ended with no item".to_string(),
-        },
-        Some(item) => match item.outcome {
-            Ok(done) => completed(done),
-            Err(ItemError::Refused(done)) => PortReply::Refused { reason: done.text },
-            Err(other) => PortReply::Failed {
-                reason: format!("the batch item did not complete: {other:?}"),
-            },
-        },
-    }
 }
 
 /// The ended many-item batch as one reply keyed by custom id. The step finishes whatever the items did.
