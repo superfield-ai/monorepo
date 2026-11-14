@@ -437,6 +437,15 @@ pub struct StepUp {
 }
 
 impl StepUp {
+    /// Only melt-auth makes one: [`Passwords::step_up`] and [`crate::passkey::Passkeys::finish_step_up`].
+    pub(crate) fn new(subject: String, session: String, verified_at: u64) -> Self {
+        Self {
+            subject,
+            session,
+            verified_at,
+        }
+    }
+
     /// The subject whose password was checked.
     pub fn subject(&self) -> &str {
         &self.subject

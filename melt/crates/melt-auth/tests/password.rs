@@ -2274,3 +2274,245 @@ fn if_the_audit_store_is_down_an_administrator_removes_no_passkey() {
     assert!(signs_in(&env, "bob", &mut b));
     assert!(admin_removals(&env).is_empty());
 }
+
+/// A full session for a subject with no password, as a grant-enrolled person has: `sessions.issue` directly.
+fn passkey_only_session(sessions: &Sessions, subject: &str) -> Claims {
+    let s = sessions.issue(subject, &[]).unwrap();
+    sessions.authenticate(&s.token).unwrap()
+}
+
+/// A passkey step-up of `claims`' session with `a`.
+fn passkey_step_up(
+    pk: &Passkeys,
+    claims: &Claims,
+    a: &mut SoftAuthenticator,
+) -> Result<password::StepUp, PasskeyError> {
+    let options = pk.begin_step_up(claims, IP)?;
+    pk.finish_step_up(claims, IP, a.assert(&options).as_bytes())
+}
+
+/// A passkey-only subject adds and removes a passkey only with a passkey step-up of this session within the window.
+/// The first enrolment (no password, no passkey) needs none. The last passkey of a subject with no password cannot be
+/// removed by the subject, and the administrator removal still works. The defeat run puts back the early `Ok(None)`
+/// for "no password" in `Passkeys::check_step_up` and `register`, and the no-step-up removal then succeeds.
+#[test]
+fn a_passkey_only_subject_needs_a_passkey_step_up_to_add_or_remove_a_passkey() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, admin_pw) = env.rotated_admin(&pw, &sessions);
+    let dave = passkey_only_session(&sessions, "dave");
+    let mut a1 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut a2 = SoftAuthenticator::new(ORIGIN, RP_ID);
+
+    // Nothing to step up with: no password, no passkey. No step-up begins, and the first registration needs none.
+    assert_eq!(
+        passkey_refusal(pk.begin_step_up(&dave, IP)),
+        passkey::Refusal::NoCredentials
+    );
+    let options = pk.begin_own_registration(&dave, "dave", None).unwrap();
+    let first = pk
+        .finish_own_registration(&dave, "dave", a1.register(&options).as_bytes())
+        .unwrap();
+    assert_eq!(credentials_of(&env, "dave"), 1);
+
+    // It ends once dave holds a credential: no step-up, no second registration, no removal.
+    assert_eq!(
+        passkey_refusal(pk.begin_own_registration(&dave, "dave", None)),
+        passkey::Refusal::StepUpRequired
+    );
+    assert_eq!(
+        passkey_refusal(pk.remove(&dave, &first, None)),
+        passkey::Refusal::StepUpRequired
+    );
+    assert_eq!(credentials_of(&env, "dave"), 1);
+
+    // A ceremony begun while dave had no passkey cannot finish as an own registration once he holds one.
+    let mut late = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let up = passkey_step_up(&pk, &dave, &mut a1).unwrap();
+    assert_eq!(up.subject(), "dave");
+    assert_eq!(up.verified_at(), NOW);
+
+    // A stale step-up.
+    env.clock
+        .fetch_add(passkey::STEP_UP_WINDOW_SECS + 1, Ordering::SeqCst);
+    assert_eq!(
+        passkey_refusal(pk.begin_own_registration(&dave, "dave", Some(&up))),
+        passkey::Refusal::StepUpStale
+    );
+    assert_eq!(
+        passkey_refusal(pk.remove(&dave, &first, Some(&up))),
+        passkey::Refusal::StepUpStale
+    );
+
+    // A step-up of another session of the same subject.
+    let other = passkey_only_session(&sessions, "dave");
+    let up_other = passkey_step_up(&pk, &other, &mut a1).unwrap();
+    assert_eq!(
+        passkey_refusal(pk.begin_own_registration(&dave, "dave", Some(&up_other))),
+        passkey::Refusal::StepUpNotThisSession
+    );
+    assert_eq!(
+        passkey_refusal(pk.remove(&dave, &first, Some(&up_other))),
+        passkey::Refusal::StepUpNotThisSession
+    );
+
+    // A fresh passkey step-up of this session adds a second passkey.
+    let up = passkey_step_up(&pk, &dave, &mut a1).unwrap();
+    let options = pk.begin_own_registration(&dave, "dave", Some(&up)).unwrap();
+    // The ceremony records the step-up time, so a finish after the window is refused.
+    let second = pk
+        .finish_own_registration(&dave, "dave", a2.register(&options).as_bytes())
+        .unwrap();
+    assert_eq!(credentials_of(&env, "dave"), 2);
+    let _ = &mut late;
+
+    // With two passkeys, one is removed with a fresh step-up. The last one is refused by name.
+    let up = passkey_step_up(&pk, &dave, &mut a2).unwrap();
+    pk.remove(&dave, &first, Some(&up)).unwrap();
+    assert_eq!(credentials_of(&env, "dave"), 1);
+    assert_eq!(
+        passkey_refusal(pk.remove(&dave, &second, Some(&up))),
+        passkey::Refusal::LastCredential
+    );
+    assert_eq!(credentials_of(&env, "dave"), 1);
+
+    // The administrator removal is unchanged.
+    let admin_up = pw.step_up(&admin, &red(&admin_pw), IP).unwrap();
+    pw.remove_passkeys_of(&pk, &admin, "dave", None, Some(&admin_up))
+        .unwrap();
+    assert_eq!(credentials_of(&env, "dave"), 0);
+
+    let audit = env.audit_actions();
+    assert!(audit.iter().any(|a| a == "passkey.step_up:dave:allowed"));
+    assert!(audit
+        .iter()
+        .any(|a| a.starts_with("passkey.remove:") && a.ends_with(":denied")));
+}
+
+/// A subject with a password and a passkey can use either kind of step-up. A subject with a password and no passkey
+/// may remove nothing, and may remove its last passkey (it still signs in with the password).
+#[test]
+fn a_subject_with_a_password_accepts_a_password_or_a_passkey_step_up_and_may_remove_its_last_passkey(
+) {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard);
+    let sessions = env.sessions();
+    let (admin, _) = env.rotated_admin(&pw, &sessions);
+    let (alice, alice_pw) = full_user(&pw, &sessions, &admin, "alice");
+    let mut a1 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let mut a2 = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let first = register_own(&pw, &pk, &alice, &alice_pw, &mut a1);
+
+    // A passkey step-up registers the second passkey.
+    let up = passkey_step_up(&pk, &alice, &mut a1).unwrap();
+    let options = pk
+        .begin_own_registration(&alice, "alice", Some(&up))
+        .unwrap();
+    let second = pk
+        .finish_own_registration(&alice, "alice", a2.register(&options).as_bytes())
+        .unwrap();
+    // A password step-up removes one, and the last may go because the password remains.
+    let up = pw.step_up(&alice, &alice_pw, IP).unwrap();
+    pk.remove(&alice, &first, Some(&up)).unwrap();
+    pk.remove(&alice, &second, Some(&up)).unwrap();
+    assert_eq!(credentials_of(&env, "alice"), 0);
+}
+
+/// An assertion begun for step-up in session A is refused in session B. A sign-in assertion is no step-up, and a
+/// step-up assertion is no sign-in. A step-up whose audit row cannot be written is refused.
+#[test]
+fn a_passkey_step_up_is_tied_to_its_session_and_refused_when_it_cannot_be_audited() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pw = env.passwords_with(guard.clone(), Env::policy());
+    let pk = env.passkeys_with(guard.clone());
+    let sessions = env.sessions();
+    let _ = env.rotated_admin(&pw, &sessions);
+    let dave = passkey_only_session(&sessions, "dave");
+    let dave_b = passkey_only_session(&sessions, "dave");
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&dave, "dave", None).unwrap();
+    pk.finish_own_registration(&dave, "dave", a.register(&options).as_bytes())
+        .unwrap();
+
+    // Begun in session A, finished in session B.
+    let options = pk.begin_step_up(&dave, IP).unwrap();
+    let response = a.assert(&options);
+    assert_eq!(
+        passkey_refusal(pk.finish_step_up(&dave_b, IP, response.as_bytes())),
+        passkey::Refusal::ChallengeForAnotherSession
+    );
+    // The challenge was single-use: session A cannot finish it now either.
+    assert!(pk.finish_step_up(&dave, IP, response.as_bytes()).is_err());
+
+    // The refusals above count against this address, so the rest come from others.
+    // A sign-in assertion is no step-up, and a step-up assertion is no sign-in.
+    let options = pk.begin_assertion("dave", "10.0.0.2").unwrap();
+    assert_eq!(
+        passkey_refusal(pk.finish_step_up(&dave, "10.0.0.2", a.assert(&options).as_bytes())),
+        passkey::Refusal::ChallengeForAnotherSession
+    );
+    let options = pk.begin_step_up(&dave, "10.0.0.3").unwrap();
+    assert_eq!(
+        passkey_refusal(pk.finish_assertion("dave", "10.0.0.3", a.assert(&options).as_bytes())),
+        passkey::Refusal::ChallengeForAnotherSession
+    );
+
+    let audit = env.audit_actions();
+    assert!(audit.iter().any(|a| a == "passkey.step_up:dave:denied"));
+}
+
+/// A step-up whose audit row cannot be written is refused, though the assertion verified.
+#[test]
+fn a_passkey_step_up_that_cannot_be_audited_is_refused() {
+    let env = Env::new();
+    let guard = Arc::new(LoginGuard::with_defaults());
+    let pk = env.passkeys_with(guard.clone());
+    let sessions = env.sessions();
+    let dave = passkey_only_session(&sessions, "dave");
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = pk.begin_own_registration(&dave, "dave", None).unwrap();
+    pk.finish_own_registration(&dave, "dave", a.register(&options).as_bytes())
+        .unwrap();
+
+    // The audit store is down: the assertion verifies and the step-up is refused.
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
+    dead.port = 1;
+    let clock = env.clock.clone();
+    let blind = Passkeys::new(
+        env.pool(),
+        Arc::new(AuditLog::new(
+            Pool::new(dead, 1),
+            Arc::new(Kms::new(vec![(1, [2u8; 32])]).unwrap()),
+        )),
+        guard,
+        &PasskeyConfig {
+            rp_id: RP_ID.into(),
+            origin: ORIGIN.into(),
+        },
+    )
+    .unwrap()
+    .with_clock(move || clock.load(Ordering::SeqCst));
+    let options = pk.begin_step_up(&dave, IP).unwrap();
+    assert!(matches!(
+        blind.finish_step_up(&dave, IP, a.assert(&options).as_bytes()),
+        Err(PasskeyError::AuditUnavailable(_))
+    ));
+    assert_eq!(
+        env.audit_actions()
+            .iter()
+            .filter(|a| *a == "passkey.step_up:dave:allowed")
+            .count(),
+        0
+    );
+}
