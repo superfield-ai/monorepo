@@ -41,20 +41,24 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::path_contain::contained_path;
-use crate::session::{ClientHandle, Hub, OpResult, Session};
+use crate::session::{ClientHandle, Hub, OpResult, Outbox, Session, OUTBOUND_QUEUE_CAP};
 use crate::ticket::{unix_now, verify_join_ticket, JoinTicketKey};
-use crate::{capability_registry, component_registry, validate_spec};
+use crate::{capability_registry, compile_schema, component_registry, validate_spec};
+
+/// The largest inbound WebSocket message the server accepts (frames.md §1.7).
+/// A larger message closes the connection. 256 KiB holds the biggest spec-op a
+/// session carries with room to spare.
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 /// Everything the axum app needs, shared across connections/requests.
 pub struct AppState {
     pub hub: Hub,
     pub chord_dir: PathBuf,
     pub known_components: BTreeSet<String>,
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: `pub schema_validator: jsonschema::Validator`
-    // (or the chosen crate's type), compiled once in AppState::new and passed to validate_spec in validate_handler.
+    /// `chord/schema.json`, compiled once at boot.
+    pub schema_validator: jsonschema::Validator,
     pub known_capabilities: BTreeSet<String>,
     /// The key join tickets are verified with (frames.md §4.1.1). With none,
     /// every join is refused.
@@ -81,9 +85,10 @@ impl AppState {
     /// Build the shared state from the boot inputs. [`build_app`] serves it
     /// over `/ws`; [`crate::vamp`] drives the same state in process.
     pub fn new(opts: BuildOpts) -> Self {
+        let schema_validator =
+            compile_schema(&opts.schema_json).expect("chord/schema.json must compile at boot");
         AppState {
-            // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: compile opts.schema_json once here into
-            // `schema_validator` and fail loudly at boot if the schema does not compile.
+            schema_validator,
             known_components: component_registry(&opts.schema_json),
             known_capabilities: capability_registry(&opts.capabilities_json),
             hub: Hub::new(opts.base_spec, opts.doc_seed, opts.fixtures_dir),
@@ -132,9 +137,12 @@ async fn chord_static(
 
 /// Additive, non-normative verdict endpoint — see the module doc comment.
 async fn validate_handler(State(state): State<Arc<AppState>>, Json(spec): Json<Value>) -> Response {
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: pass the compiled schema validator held in AppState
-    // once validate_spec takes it.
-    let observed = validate_spec(&spec, &state.known_components, &state.known_capabilities);
+    let observed = validate_spec(
+        &spec,
+        &state.schema_validator,
+        &state.known_components,
+        &state.known_capabilities,
+    );
     Json(observed).into_response()
 }
 
@@ -155,8 +163,6 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
     !authority.is_empty() && !authority.contains('/') && authority.eq_ignore_ascii_case(host)
 }
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: cap inbound frames with
-// `ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES)` (a few hundred KiB; SUITE-6).
 async fn ws_upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -165,7 +171,9 @@ async fn ws_upgrade(
     if !origin_allowed(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin upgrade refused").into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 /// The connection-bound join state (frames.md §1.5): blank until a valid
@@ -178,9 +186,9 @@ pub(crate) struct Joined {
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: replace the unbounded channel with
-    // `tokio::sync::mpsc::channel::<String>(OUTBOUND_QUEUE_CAP)`; a full queue (try_send Err) drops the slow connection (SUITE-6).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (queue, mut rx) = tokio::sync::mpsc::channel::<String>(OUTBOUND_QUEUE_CAP);
+    let tx = Outbox::new(queue);
+    let kick = tx.kick.clone();
     let conn_id = state.hub.next_conn_id();
 
     // Forward whatever the session broadcasts (or a direct diagnostic frame)
@@ -196,7 +204,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let mut joined: Option<Joined> = None;
 
-    while let Some(next) = ws_receiver.next().await {
+    loop {
+        // A full outbound queue kicks the connection: stop reading, close.
+        let next = tokio::select! {
+            next = ws_receiver.next() => next,
+            _ = kick.notified() => break,
+        };
+        let Some(next) = next else { break };
+        // An oversize message makes the read an error: the connection closes.
         let Ok(msg) = next else { break };
         match msg {
             Message::Text(text) => {
@@ -213,11 +228,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     send_task.abort();
 }
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: take the bounded `Sender<String>` and use `try_send`;
-// every `UnboundedSender<String>` parameter in this file (route_text, handle_join) changes with it.
-fn send_frame(tx: &UnboundedSender<String>, frame: Value) {
+fn send_frame(tx: &Outbox, frame: Value) {
     if let Ok(text) = serde_json::to_string(&frame) {
-        let _ = tx.send(text);
+        tx.deliver(text);
     }
 }
 
@@ -227,7 +240,7 @@ fn send_frame(tx: &UnboundedSender<String>, frame: Value) {
 pub(crate) fn route_text(
     state: &Arc<AppState>,
     conn_id: u64,
-    tx: &UnboundedSender<String>,
+    tx: &Outbox,
     joined: &mut Option<Joined>,
     text: &str,
 ) {
@@ -284,7 +297,7 @@ pub(crate) fn route_text(
 fn handle_join(
     state: &Arc<AppState>,
     conn_id: u64,
-    tx: &UnboundedSender<String>,
+    tx: &Outbox,
     joined: &mut Option<Joined>,
     obj: &serde_json::Map<String, Value>,
 ) {

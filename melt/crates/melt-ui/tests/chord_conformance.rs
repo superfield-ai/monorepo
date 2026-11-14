@@ -1,4 +1,4 @@
-//! Grade melt-ui against the four frozen verdict conformance vectors.
+//! Grade melt-ui against the seven frozen verdict conformance vectors.
 //!
 //! Mirrors `studio/chord-server-rs/tests/conformance_verdict.rs` per
 //! `chord/conformance/VECTOR-FORMAT.md` §5.3.
@@ -10,14 +10,12 @@ use std::path::{Path, PathBuf};
 use melt_ui::{Observation, Validator};
 use serde_json::Value;
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: this test discovers every vector in
-// chord/conformance/vectors/verdict and does `assert_eq!(basenames, frozen)` ("exact set of four frozen verdict
-// vectors"), so adding script-key, extra-property and bad-prop-type fails it; extend the list to seven, and
-// melt_ui::Validator (melt/crates/melt-ui/src/validator.rs, the `safeKey`/script check) must also reject them with
-// kind schema or the vectors fail there.
-const FROZEN_VERDICT_VECTORS: [&str; 4] = [
+const FROZEN_VERDICT_VECTORS: [&str; 7] = [
     "accept",
+    "bad-prop-type",
+    "extra-property",
     "missing-version",
+    "script-key",
     "unknown-component",
     "wrong-version",
 ];
@@ -71,7 +69,7 @@ fn all_frozen_verdict_vectors_pass() {
         .collect();
     assert_eq!(
         basenames, frozen,
-        "exact set of four frozen verdict vectors must be present"
+        "exact set of seven frozen verdict vectors must be present"
     );
 
     for vector in &FROZEN_VERDICT_VECTORS {

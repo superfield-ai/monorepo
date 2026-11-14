@@ -199,7 +199,7 @@ async fn join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates(
 }
 
 #[tokio::test]
-async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_while_nav_still_succeeds() {
+async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_and_so_is_its_nav() {
     let addr = boot().await;
     let mut ws = connect(addr).await;
 
@@ -232,17 +232,67 @@ async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_while_nav_
     assert_eq!(denied2["t"], "denied");
     assert_eq!(denied2["reason"], "role '' lacks capability 'entity.save'");
 
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: this assertion flips once `nav` is gated: the
-    // empty-role connection's nav is `denied` and the cursor does not move; rename the test to drop "while_nav_still_succeeds".
-    // nav is NOT authority-gated: the same empty-role connection succeeds.
+    // nav needs `view.navigate`: the same empty-role connection is denied.
     send(
         &mut ws,
         json!({ "t": "nav", "session": "s2", "docId": "d1", "headingId": "h1" }),
     )
     .await;
-    let navigated = recv(&mut ws).await;
-    assert_eq!(navigated["t"], "state");
-    assert_eq!(navigated["nav"]["headingId"], "h1");
+    let denied3 = recv(&mut ws).await;
+    assert_eq!(denied3["t"], "denied");
+    assert_eq!(denied3["op"], "nav");
+    assert_eq!(
+        denied3["reason"],
+        "role '' lacks capability 'view.navigate'"
+    );
+}
+
+#[tokio::test]
+async fn a_watch_role_nav_does_not_move_the_editor_cursor() {
+    let addr = boot().await;
+    let mut editor = connect(addr).await;
+    send(
+        &mut editor,
+        ticketed(json!({ "t": "join", "session": "s6", "actor": "E", "role": "editor" })),
+    )
+    .await;
+    let _ = recv(&mut editor).await;
+
+    let mut watcher = connect(addr).await;
+    send(
+        &mut watcher,
+        ticketed(json!({ "t": "join", "session": "s6", "actor": "W", "role": "watch" })),
+    )
+    .await;
+    let _ = recv(&mut watcher).await;
+    let _ = recv(&mut editor).await; // the join's presence broadcast
+
+    // The watch client's nav is denied, and nothing is broadcast.
+    send(
+        &mut watcher,
+        json!({ "t": "nav", "session": "s6", "docId": "d1", "headingId": "from-watch" }),
+    )
+    .await;
+    let denied = recv(&mut watcher).await;
+    assert_eq!(denied["t"], "denied");
+    assert_eq!(
+        denied["reason"],
+        "role 'watch' lacks capability 'view.navigate'"
+    );
+
+    // The editor's own nav still moves the cursor. Its state is the very
+    // next frame the editor receives, so the watch nav broadcast nothing.
+    send(
+        &mut editor,
+        json!({ "t": "nav", "session": "s6", "docId": "d1", "headingId": "from-editor" }),
+    )
+    .await;
+    let moved = recv(&mut editor).await;
+    assert_eq!(moved["t"], "state");
+    assert_eq!(moved["nav"]["headingId"], "from-editor");
+    // The watcher sees the editor's cursor, never its own.
+    let seen = recv(&mut watcher).await;
+    assert_eq!(seen["nav"]["headingId"], "from-editor");
 }
 
 #[tokio::test]
@@ -300,8 +350,55 @@ async fn spec_op_never_widens_authority_c6() {
     );
 }
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add `an_oversize_frame_is_refused` (a `nav` whose
-// headingId exceeds MAX_FRAME_BYTES closes the connection and the stored cursor is unchanged for other members).
+#[tokio::test]
+async fn an_oversize_frame_is_refused() {
+    let addr = boot().await;
+    let mut editor = connect(addr).await;
+    send(
+        &mut editor,
+        ticketed(json!({ "t": "join", "session": "s7", "actor": "E", "role": "editor" })),
+    )
+    .await;
+    let _ = recv(&mut editor).await;
+
+    // A nav whose headingId is larger than the inbound cap closes the
+    // connection.
+    let big = "x".repeat(chord_server_rs::server::MAX_FRAME_BYTES + 1);
+    let mut big_sender = connect(addr).await;
+    send(
+        &mut big_sender,
+        ticketed(json!({ "t": "join", "session": "s7", "actor": "B", "role": "editor" })),
+    )
+    .await;
+    let _ = recv(&mut big_sender).await;
+    let _ = recv(&mut editor).await;
+    send(
+        &mut big_sender,
+        json!({ "t": "nav", "session": "s7", "docId": "d1", "headingId": big }),
+    )
+    .await;
+    loop {
+        match big_sender.next().await {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+            Some(Ok(_)) => continue,
+        }
+    }
+
+    // The stored cursor never moved: the next state any member sees still
+    // carries the seeded heading.
+    send(
+        &mut editor,
+        json!({ "t": "doc-op", "session": "s7", "docId": "d1", "patch": { "title": "t2" } }),
+    )
+    .await;
+    // The oversize sender's departure broadcasts presence first.
+    let mut last = recv(&mut editor).await;
+    while last["spec"].is_null() || last["documents"][0]["title"] != "t2" {
+        last = recv(&mut editor).await;
+    }
+    assert!(last["nav"]["headingId"].is_null());
+}
+
 #[tokio::test]
 async fn bad_json_does_not_close_the_connection_and_unknown_op_is_reported() {
     let addr = boot().await;
@@ -588,4 +685,142 @@ async fn a_foreign_origin_upgrade_is_refused() {
         None
     );
     let _ = connect(addr).await;
+}
+
+// ---- Pinned vectors for the MUST items of chord/frames.md §13 -------------
+// Each test below is named in the §13 table. Items already covered by the
+// tests above are named there too.
+
+/// MUST 1: upgrades are accepted only at `/ws`.
+#[tokio::test]
+async fn must_01_an_upgrade_at_any_other_path_is_refused() {
+    let addr = boot().await;
+    let refused = tokio_tungstenite::connect_async(format!("ws://{addr}/other")).await;
+    assert!(refused.is_err(), "an upgrade at /other must not complete");
+}
+
+/// MUST 1: one WebSocket message is one JSON OBJECT. An array is `bad-message`.
+#[tokio::test]
+async fn must_01_a_non_object_message_and_a_non_string_t_are_bad_message() {
+    let addr = boot().await;
+    let mut ws = connect(addr).await;
+    send_raw(&mut ws, "[1,2]").await;
+    assert_eq!(
+        recv(&mut ws).await,
+        json!({ "t": "error", "reason": "bad-message" })
+    );
+    send_raw(&mut ws, "{\"t\":5}").await;
+    assert_eq!(
+        recv(&mut ws).await,
+        json!({ "t": "error", "reason": "bad-message" })
+    );
+}
+
+async fn joined_editor(addr: SocketAddr, session: &str) -> WsStream {
+    let mut ws = connect(addr).await;
+    send(
+        &mut ws,
+        ticketed(json!({ "t": "join", "session": session, "actor": "E", "role": "editor" })),
+    )
+    .await;
+    assert_eq!(recv(&mut ws).await["t"], "state");
+    ws
+}
+
+/// MUST 4: `doc-op` is last-writer-wins on `title` and `body` only, string or
+/// null only. Other keys and other value types are skipped silently.
+#[tokio::test]
+async fn must_04_doc_op_writes_only_title_and_body_as_string_or_null() {
+    let addr = boot().await;
+    let mut ws = joined_editor(addr, "m4").await;
+    send(
+        &mut ws,
+        json!({ "t": "doc-op", "session": "m4", "docId": "d1",
+                "patch": { "title": "T", "body": null, "id": "evil", "headings": [1], "extra": "z" } }),
+    )
+    .await;
+    let state = recv(&mut ws).await;
+    let doc = &state["documents"][0];
+    assert_eq!(doc["title"], "T");
+    assert!(doc["body"].is_null());
+    assert_eq!(doc["id"], "d1");
+    assert!(doc.get("extra").is_none());
+    assert!(doc.get("headings").is_none());
+
+    send(
+        &mut ws,
+        json!({ "t": "doc-op", "session": "m4", "docId": "d1", "patch": { "title": 7 } }),
+    )
+    .await;
+    let state = recv(&mut ws).await;
+    assert_eq!(state["documents"][0]["title"], "T");
+}
+
+/// MUST 6: a permitted `nav` defaults `docId` to the current one and
+/// `headingId` to null.
+#[tokio::test]
+async fn must_06_nav_defaults_doc_id_to_current_and_heading_id_to_null() {
+    let addr = boot().await;
+    let mut ws = joined_editor(addr, "m6").await;
+    send(
+        &mut ws,
+        json!({ "t": "nav", "session": "m6", "headingId": "h9" }),
+    )
+    .await;
+    let state = recv(&mut ws).await;
+    assert_eq!(state["nav"], json!({ "docId": "d1", "headingId": "h9" }));
+    send(&mut ws, json!({ "t": "nav", "session": "m6" })).await;
+    let state = recv(&mut ws).await;
+    assert_eq!(state["nav"], json!({ "docId": "d1", "headingId": null }));
+}
+
+/// MUST 9 and 14: errors are byte-exact, go to the originating connection
+/// only, and broadcast nothing. A missing `docId` renders as `undefined`.
+#[tokio::test]
+async fn must_09_and_14_error_reasons_are_byte_exact_and_never_broadcast() {
+    let addr = boot().await;
+    let mut a = joined_editor(addr, "m14").await;
+    let mut b = connect(addr).await;
+    send(
+        &mut b,
+        ticketed(json!({ "t": "join", "session": "m14", "actor": "F", "role": "editor" })),
+    )
+    .await;
+    let _ = recv(&mut b).await;
+    let _ = recv(&mut a).await;
+
+    let cases = [
+        (
+            json!({ "t": "doc-op", "session": "m14", "patch": {} }),
+            "unknown-doc:undefined",
+        ),
+        (
+            json!({ "t": "doc-op", "session": "m14", "docId": "nope", "patch": {} }),
+            "unknown-doc:nope",
+        ),
+        (
+            json!({ "t": "doc-op", "session": "m14", "docId": "d1" }),
+            "bad-patch",
+        ),
+        (
+            json!({ "t": "spec-op", "session": "m14", "spec": 3 }),
+            "bad-spec",
+        ),
+    ];
+    for (frame, reason) in cases {
+        send(&mut a, frame).await;
+        assert_eq!(
+            recv(&mut a).await,
+            json!({ "t": "error", "reason": reason })
+        );
+    }
+    // Nothing above reached the other member: its next frame is this state.
+    send(
+        &mut a,
+        json!({ "t": "nav", "session": "m14", "headingId": "after" }),
+    )
+    .await;
+    let seen = recv(&mut b).await;
+    assert_eq!(seen["t"], "state");
+    assert_eq!(seen["nav"]["headingId"], "after");
 }

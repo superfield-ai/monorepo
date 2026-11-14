@@ -1,10 +1,22 @@
 //! The multipart parser: a two-part fixture, every split point, and malformed input.
 
-use http_body_util::Full;
+use http_body_util::{Full, StreamBody};
+use hyper::body::Frame;
 use melt_http::{
-    boundary_from_content_type, Bytes, Event, Multipart, MultipartError, MultipartLimits, Parser,
-    PartHead,
+    boundary_from_content_type, Bytes, Multipart, MultipartError, MultipartLimits, PartHead,
 };
+
+/// The body in frames of `chunk` bytes, so the parser sees every split point.
+fn chunked(
+    body: &[u8],
+    chunk: usize,
+) -> StreamBody<impl futures_util::Stream<Item = Result<Frame<Bytes>, std::convert::Infallible>>> {
+    let frames: Vec<_> = body
+        .chunks(chunk)
+        .map(|c| Ok(Frame::data(Bytes::copy_from_slice(c))))
+        .collect();
+    StreamBody::new(futures_util::stream::iter(frames))
+}
 
 const FIXTURE: &[u8] = b"preamble ignored\r\n--BOUND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nQuarterly \"report\"\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.csv\"\r\nContent-Type: text/csv\r\n\r\nid,v\r\n1,2\r\n--not-the-boundary\r\n--BOUND--\r\nepilogue";
 
@@ -29,31 +41,20 @@ fn expected() -> Vec<(PartHead, Vec<u8>)> {
     ]
 }
 
-fn run(body: &[u8], chunk: usize) -> Result<Vec<(PartHead, Vec<u8>)>, MultipartError> {
-    let mut p = Parser::new("BOUND", 8192)?;
-    let mut parts: Vec<(PartHead, Vec<u8>)> = Vec::new();
-    let mut fed = 0;
-    loop {
-        match p.next_event()? {
-            Some(Event::Part(h)) => parts.push((h, Vec::new())),
-            Some(Event::Data(d)) => parts.last_mut().unwrap().1.extend_from_slice(&d),
-            Some(Event::PartEnd) => {}
-            Some(Event::End) => return Ok(parts),
-            None if fed < body.len() => {
-                let n = chunk.min(body.len() - fed);
-                p.feed(&body[fed..fed + n]);
-                fed += n;
-            }
-            None => p.finish(),
-        }
+async fn run(body: &[u8], chunk: usize) -> Result<Vec<(PartHead, Vec<u8>)>, MultipartError> {
+    let mut mp = Multipart::new(chunked(body, chunk), "BOUND", MultipartLimits::default())?;
+    let mut parts = Vec::new();
+    while let Some(head) = mp.next_part().await? {
+        parts.push((head, mp.bytes().await?.to_vec()));
     }
+    Ok(parts)
 }
 
-#[test]
-fn two_part_fixture_parses_at_every_chunk_size() {
+#[tokio::test]
+async fn two_part_fixture_parses_at_every_chunk_size() {
     for chunk in [1, 2, 3, 7, 16, 1000] {
         assert_eq!(
-            run(FIXTURE, chunk).unwrap(),
+            run(FIXTURE, chunk).await.unwrap(),
             expected(),
             "chunk size {chunk}"
         );
@@ -115,11 +116,11 @@ fn boundary_comes_from_the_content_type() {
             "{bad}"
         );
     }
-    assert!(Parser::new("", 10).is_err());
+    assert!(Multipart::new(Full::new(Bytes::new()), "", MultipartLimits::default()).is_err());
 }
 
-#[test]
-fn malformed_bodies_are_errors_not_panics() {
+#[tokio::test]
+async fn malformed_bodies_are_errors_not_panics() {
     let part = "--BOUND\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("empty body", b"".to_vec()),
@@ -165,19 +166,26 @@ fn malformed_bodies_are_errors_not_panics() {
     for (label, body) in cases {
         for chunk in [1, 5, 1000] {
             assert!(
-                run(&body, chunk).is_err(),
+                run(&body, chunk).await.is_err(),
                 "{label} (chunk {chunk}) must fail"
             );
         }
     }
 }
 
-#[test]
-fn oversize_header_block_is_refused() {
-    let mut p = Parser::new("BOUND", 64).unwrap();
-    p.feed(b"--BOUND\r\nX-Pad: ");
-    p.feed(&[b'a'; 200]);
-    assert!(matches!(p.next_event(), Err(MultipartError::TooLarge)));
+#[tokio::test]
+async fn oversize_header_block_is_refused() {
+    let mut body = b"--BOUND\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Pad: ".to_vec();
+    body.extend_from_slice(&[b'a'; 200]);
+    body.extend_from_slice(b"\r\n\r\nx\r\n--BOUND--\r\n");
+    let lim = MultipartLimits {
+        max_header_block: 64,
+        ..MultipartLimits::default()
+    };
+    assert!(matches!(
+        drain(lim, body).await,
+        Err(MultipartError::TooLarge)
+    ));
 }
 
 async fn drain(limits: MultipartLimits, body: Vec<u8>) -> Result<(), MultipartError> {
@@ -222,4 +230,26 @@ async fn body_part_and_count_limits() {
     ));
     assert_eq!(MultipartError::TooLarge.status(), 413);
     assert_eq!(MultipartError::Incomplete.status(), 400);
+}
+
+/// A delimiter line that carries more than the boundary (`--BOUNDARY` for boundary `BOUND`) is
+/// not a delimiter. The reader refuses it as a body that never reaches its closing boundary
+/// (`Incomplete`, 400) at every chunk size. The hand-written parser named the same fault
+/// `Malformed("bytes after boundary")`, so this case tells the two parsers apart.
+#[tokio::test]
+async fn a_delimiter_line_longer_than_the_boundary_is_refused_as_incomplete() {
+    let part = "Content-Disposition: form-data; name=\"a\"\r\n\r\n";
+    for body in [
+        format!("--BOUNDARY\r\n{part}x\r\n--BOUNDARY--\r\n"),
+        format!("--BOUND\r\n{part}x\r\n--BOUNDx\r\n"),
+    ] {
+        for chunk in [1, 7, 1000] {
+            let err = run(body.as_bytes(), chunk).await.unwrap_err();
+            assert!(
+                matches!(err, MultipartError::Incomplete),
+                "chunk {chunk}: {err:?}"
+            );
+            assert_eq!(err.status(), 400);
+        }
+    }
 }

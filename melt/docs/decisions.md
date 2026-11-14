@@ -4,6 +4,20 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-14: melt-http's multipart parser is `multer`
+
+Status: engineering choice inside the strategy's "Buy versus build" step 5, for feature `melt-multipart-parser-replaced-by-multer`. It carries out the replacement that `melt-protocol-dead-surface-removal` (2026-11-14, above) left open.
+Choice: `melt-http/src/multipart.rs` no longer holds a parser. `multer` 3.1 (MIT) parses, and the file keeps the layer above it: `MultipartLimits`, the 413 and 400 mapping, `boundary_from_content_type`, `PartHead`, and `Multipart` with `next_part`, `chunk` and `bytes`. `Parser` and `Event` are deleted from the public API. Their only caller was `tests/multipart.rs`. `Multipart` is no longer generic over the body: `Multipart::new` takes any `Send + Unpin + 'static` body.
+Valid uploads are unchanged. The two-part fixture, the streaming reader, the body, part and count limits, and the 413 upload test in `tests/http.rs` pass on the new parser. The old file's reason to build (the dependency count) was not a step of the procedure. Every crate `multer` needs but `version_check` was already in the tree.
+Engineering choices:
+- The body and part caps are `multer`'s `SizeLimit` (`whole_stream`, `per_field`), and an excess is `TooLarge` (413). The part count stays in `next_part`.
+- `multer` does not cap one part's header block in bytes. It buffers the block up to the body cap. `part_head` checks the block's size once `multer` returns the part and refuses an oversize block as `TooLarge`. A request is therefore refused after its header block arrived, not at `max_header_block` bytes, and the memory a hostile block can take is bounded by `max_body` (default 16 MiB).
+- `multer` is more lenient than the old parser where the format is already broken, and the status stays 400 where it refuses. A delimiter line longer than the boundary is `Incomplete`, not `Malformed("bytes after boundary")`. A boundary that opens the body in the middle of a line (`x--BOUND`) opens the first part, where the old parser read it as preamble. `tests/multipart.rs` pins the first, and its defeat run (below) restores the old parser to show the difference.
+- The part head keeps the old rules: a `Content-Disposition` of `form-data` and a name, else 400. `content_type` stays the raw header text, not a parsed media type.
+Defeat run, 14 November 2026: with `src/multipart.rs` and `src/lib.rs` restored from `main`, `a_delimiter_line_longer_than_the_boundary_is_refused_as_incomplete` fails (`Malformed("bytes after boundary")`, not `Incomplete`) and the other six multipart tests pass.
+
+Alternatives: keep the hand-written parser (refused: step 5 decides it, and the dependency count is not a step). `multipart` or `mpart-async` (refused: `multer` is the maintained async one and streams over any `Stream` of bytes). `axum` or `actix-multipart` (refused under step 6: melt-http is on hyper by decision, 2026-10-01).
+
 ## 2026-11-14: melt protocol dead surface
 
 Status: engineering choice inside the owner's review chapter 2 and 4 findings (MELT-N-9, MELT-N-10), for feature `melt-protocol-dead-surface-removal`. Each item is deleted, merged, or kept with the reason.
@@ -17,7 +31,7 @@ Choice, one line per item:
 - Traceparent parsers: merged to one, `anomaly::trace::TraceContext::parse`. `melt-http` and `melt-inference` call it. `melt-quic` calls it after its own checks of the frame's fixed 55 bytes and version 00, and `melt-queue` already delegates to `melt-quic`. `melt-http` now accepts a later `traceparent` version as the W3C spec asks, and `melt-inference` no longer trims or lowercases, because a task stores the canonical text.
 - Defeat switches on production types: compiled only under `cfg(test)` or the named `defeat` feature of `melt-queue` and `melt-flow`. The fields they flip, and the `authorize_*` bypass branches, are compiled out of a release build, which has no unauthenticated path. The crates' own tests and `melt-worker`'s tests turn the feature on as a dev-dependency. `tests/defeat_switches_gated.rs` in both crates fails when a switch loses its gate.
 - Deploy manifest `version`: added. Absent means 1, `1` parses, any other value is refused by name.
-- Multipart parser and `ureq`: recorded in `deps.md`. Step 5 says import `multer` for the parser, and the replacement is a separate feature. `tiny_http` and `ureq` under `anomaly` are settled by the strategy.
+- Multipart parser and `ureq`: recorded in `deps.md`. Step 5 says import `multer` for the parser, and the replacement is a separate feature (done, 2026-11-14, below). `tiny_http` and `ureq` under `anomaly` are settled by the strategy.
 
 Alternatives: keep the frame version byte as a second guard (it only repeats the ALPN, and a peer on another version cannot connect at all). Remove the scope fields in this feature (above).
 

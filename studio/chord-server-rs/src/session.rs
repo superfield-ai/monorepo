@@ -21,9 +21,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::Sender;
+use tokio::sync::Notify;
 
 use crate::path_contain::contained_path;
+
+/// The most frames one connection may have queued for its socket (frames.md
+/// §1.7). A member whose queue is full is a slow consumer: it is dropped, so
+/// no connection grows an unbounded queue.
+pub const OUTBOUND_QUEUE_CAP: usize = 256;
+
+/// The delivery side of one connection: a bounded queue of pre-serialized
+/// frames plus a `kick` that tells the socket loop to close the connection.
+#[derive(Clone)]
+pub struct Outbox {
+    pub tx: Sender<String>,
+    pub kick: Arc<Notify>,
+}
+
+impl Outbox {
+    pub fn new(tx: Sender<String>) -> Self {
+        Outbox {
+            tx,
+            kick: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Queue one frame. A full queue kicks the connection and returns false.
+    /// A closed queue (the socket already ended) returns false too.
+    pub fn deliver(&self, text: String) -> bool {
+        match self.tx.try_send(text) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.kick.notify_one();
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+}
 
 /// Fields of a document a `doc-op` is permitted to mutate (frames.md §4.2).
 /// `headings` is derived and `id` is identity — neither is writable.
@@ -112,9 +149,6 @@ fn raw_interpolate(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: an object or array `docId` renders
-        // as JSON text here but as `[object Object]` or `1,2` in TypeScript; pin with a shared vector or drop the
-        // byte-compatibility claim (SUITE-12 item 2).
         Some(other) => other.to_string(),
     }
 }
@@ -153,9 +187,7 @@ pub struct ClientHandle {
     pub conn_id: u64,
     pub actor: Option<String>,
     pub role: String,
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: make this the bounded `Sender<String>` created in
-    // server.rs handle_socket, so a slow member cannot grow an unbounded per-connection queue (SUITE-6).
-    pub sender: UnboundedSender<String>,
+    pub sender: Outbox,
 }
 
 /// The outcome of one mutating op (frames.md §6.3). `Applied` has already
@@ -276,13 +308,24 @@ impl Session {
     /// Broadcast one fresh `state` snapshot to every client in the session
     /// (§7.1, §7.2: built once, sent identically to all). Dead-connection
     /// sends are silently dropped (§7.3); they never abort the fan-out.
-    pub fn broadcast(&self) {
+    pub fn broadcast(&mut self) {
         let frame = self.snapshot();
         let text = serde_json::to_string(&frame).expect("state frame is always serializable");
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: use `try_send`; a member whose bounded queue is
-        // full is disconnected (removed from `clients`, its socket closed) instead of queueing without limit (SUITE-6).
+        // A member whose bounded queue is full is a slow consumer: it is
+        // kicked and removed, never queued for without limit (frames.md §1.7).
+        let mut dropped = Vec::new();
         for c in &self.clients {
-            let _ = c.sender.send(text.clone());
+            if c.sender.tx.is_closed() {
+                continue;
+            }
+            if !c.sender.deliver(text.clone()) {
+                dropped.push(c.conn_id);
+            }
+        }
+        if !dropped.is_empty() {
+            self.clients.retain(|c| !dropped.contains(&c.conn_id));
+            // Presence changed: the remaining members see it.
+            self.broadcast();
         }
     }
 
@@ -334,13 +377,11 @@ impl Session {
             }
         };
 
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: drop the `op != "nav"` exemption so `nav` needs
-        // the same role as the cursor it moves (`view.navigate`, never held by `watch`); update chord/frames.md §6.4 to match (SUITE-6).
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add `a_watch_role_nav_does_not_move_the_editor_cursor`
-        // in tests/ws_conformance.rs.
-        // `nav` is explicitly NOT authority-gated (§6.4) — any joined actor
-        // may move the shared cursor.
-        if op != "nav" && !is_allowed(&self.authority, &role, cap) {
+        // Every op, `nav` included, needs the capability its OP_CAPABILITY
+        // entry names, granted to the connection-bound role (§6.3, §6.4).
+        // `watch` is observe-only (§2): it is denied every op even when a
+        // baseline grants its role an action.
+        if role == "watch" || !is_allowed(&self.authority, &role, cap) {
             return OpResult::Denied {
                 op: op.to_string(),
                 reason: format!("role '{role}' lacks capability '{cap}'"),
@@ -379,9 +420,6 @@ impl Session {
         let Some(doc_index) = doc_index else {
             return Err(format!("unknown-doc:{}", raw_interpolate(doc_id_field)));
         };
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: an array `patch` gets `bad-patch`
-        // here but is accepted by studio/server/session.ts; pin the Rust answer with a shared frame vector or drop the
-        // byte-compatibility claim in chord/frames.md (SUITE-12 item 1).
         let patch: &Map<String, Value> = match msg.get("patch").and_then(Value::as_object) {
             Some(p) => p,
             None => return Err("bad-patch".to_string()),
@@ -600,9 +638,8 @@ mod tests {
             &Value::Null,
             "baseline".into(),
         );
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: switch to the bounded `mpsc::channel(..)` once
-        // ClientHandle.sender is bounded.
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = Outbox::new(tx);
         session.clients.push(ClientHandle {
             conn_id: 1,
             actor: Some("A".into()),
@@ -633,10 +670,9 @@ mod tests {
             &Value::Null,
             "baseline".into(),
         );
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: switch both channels to the bounded
-        // `mpsc::channel(..)` once ClientHandle.sender is bounded.
-        let (tx_a, _rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let (tx_b, _rx_b) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, _rx_a) = tokio::sync::mpsc::channel(8);
+        let (tx_b, _rx_b) = tokio::sync::mpsc::channel(8);
+        let (tx_a, tx_b) = (Outbox::new(tx_a), Outbox::new(tx_b));
         // A holds entity.save (editor); its spec-op succeeds and applies.
         session.clients.push(ClientHandle {
             conn_id: 1,
@@ -668,5 +704,102 @@ mod tests {
             &json!({ "t": "spec-op", "spec": json!({ "name": "x" }) }),
         );
         assert!(matches!(denied, OpResult::Denied { .. }));
+    }
+
+    #[test]
+    fn a_member_whose_outbound_queue_is_full_is_dropped_not_queued_without_limit() {
+        let mut session = Session::new(
+            "s1".into(),
+            &base_spec(),
+            None,
+            &Value::Null,
+            "baseline".into(),
+        );
+        // A capacity-1 queue that is never read: the second frame cannot fit.
+        let (slow_tx, mut slow_rx) = tokio::sync::mpsc::channel(1);
+        let slow = Outbox::new(slow_tx);
+        let kicked = slow.kick.clone();
+        let (fast_tx, mut fast_rx) = tokio::sync::mpsc::channel(8);
+        session.clients.push(ClientHandle {
+            conn_id: 1,
+            actor: Some("slow".into()),
+            role: "editor".into(),
+            sender: slow,
+        });
+        session.clients.push(ClientHandle {
+            conn_id: 2,
+            actor: Some("fast".into()),
+            role: "editor".into(),
+            sender: Outbox::new(fast_tx),
+        });
+        session.broadcast(); // fills the slow queue
+        assert_eq!(session.clients.len(), 2);
+        session.broadcast(); // overflows it
+        assert_eq!(session.clients.len(), 1);
+        assert_eq!(session.clients[0].conn_id, 2);
+        // The socket loop is told to close the slow connection.
+        let waker = futures_util::FutureExt::now_or_never(kicked.notified());
+        assert!(waker.is_some(), "the slow connection was kicked");
+        // The queue holds at most its cap; the fast member got every frame.
+        assert!(slow_rx.try_recv().is_ok());
+        assert!(slow_rx.try_recv().is_err());
+        assert!(fast_rx.try_recv().is_ok());
+        assert!(fast_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn watch_is_denied_every_op_even_when_a_baseline_grants_it_an_action() {
+        let spec = json!({
+            "roles": { "editor": ["go"], "watch": ["go", "save"] },
+            "actions": [
+                { "name": "go", "capability": "view.navigate" },
+                { "name": "save", "capability": "entity.save" }
+            ]
+        });
+        let mut session = Session::new("s1".into(), &spec, None, &Value::Null, "baseline".into());
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        for (conn_id, role) in [(1, "editor"), (2, "watch")] {
+            session.clients.push(ClientHandle {
+                conn_id,
+                actor: Some(role.into()),
+                role: role.into(),
+                sender: Outbox::new(tx.clone()),
+            });
+        }
+        let nav = json!({ "t": "nav", "headingId": "h" });
+        assert!(matches!(session.handle(2, &nav), OpResult::Denied { .. }));
+        assert!(matches!(session.handle(1, &nav), OpResult::Applied));
+    }
+
+    /// MUST 8: the frozen `OP_CAPABILITY` map.
+    #[test]
+    fn must_08_op_capability_is_the_frozen_map() {
+        assert_eq!(op_capability("doc-op"), Some("entity.save"));
+        assert_eq!(op_capability("spec-op"), Some("entity.save"));
+        assert_eq!(op_capability("nav"), Some("view.navigate"));
+        assert_eq!(op_capability("join"), None);
+    }
+
+    /// MUST 12: a seed shapes the active spec only. A hostile seed that
+    /// grants `viewer` the `save` action loses to the baseline authority.
+    #[test]
+    fn must_12_a_hostile_seed_never_widens_the_frozen_authority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("hostile.json"),
+            json!({
+                "name": "hostile",
+                "roles": { "viewer": ["save"] },
+                "actions": [{ "name": "save", "capability": "entity.save" }]
+            })
+            .to_string(),
+        )
+        .expect("write seed");
+        let hub = Hub::new(base_spec(), Value::Null, Some(dir.path().to_path_buf()));
+        let session = hub.get_or_create("s", Some("hostile"));
+        let session = session.lock().expect("session lock");
+        assert_eq!(session.spec["name"], "hostile");
+        assert!(!is_allowed(&session.authority, "viewer", "entity.save"));
+        assert!(is_allowed(&session.authority, "editor", "entity.save"));
     }
 }
