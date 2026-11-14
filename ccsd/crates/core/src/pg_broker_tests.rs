@@ -1961,10 +1961,14 @@ fn defeat_run_fsync_under_the_lock_new_connections_are_refused_under_load() {
 /// A runtime with one bound session of this UID and a role password, for a
 /// direct call to [`Runtime::authorize_db_connection`]. No Postgres.
 fn granting(e: &Env, defeat_durable_ack: bool) -> (Runtime, [u8; 16]) {
+    granting_with(e, |cfg| cfg.defeat_durable_ack = defeat_durable_ack)
+}
+
+fn granting_with(e: &Env, tweak: impl FnOnce(&mut crate::runtime::Config)) -> (Runtime, [u8; 16]) {
     const DEST: &str = "127.0.0.1:6549";
     *e.dest.borrow_mut() = DEST.to_string();
     let mut cfg = e.cfg();
-    cfg.defeat_durable_ack = defeat_durable_ack;
+    tweak(&mut cfg);
     let rt = Runtime::bootstrap(cfg).unwrap();
     let mut r = rule(
         "app-db",
@@ -2386,4 +2390,103 @@ fn a_stale_reauthorization_inside_the_window_keeps_the_connection_for_a_retry() 
         rt.reauthorize_db_connection(BROKER, session, hash, live(0)),
         unknown
     );
+}
+
+// ---- core's phase times of a slow reauthorization ---------------------------
+
+/// A reauthorization whose fsync takes `sync_ms`: its phase times and the
+/// log line the daemon writes for it.
+fn timed_reauth_with_slow_sync(
+    sync_ms: u64,
+    defeat_stamps: bool,
+) -> (crate::runtime::ReauthPhases, Option<String>) {
+    let e = env();
+    let (rt, session) = granting_with(&e, |cfg| cfg.defeat_phase_stamps = defeat_stamps);
+    let c = DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [9; 16],
+    };
+    let hash = db_connect_hash(&c);
+    let live = Liveness {
+        incarnation_id: [101; 16],
+        observed_at: e.now(),
+    };
+    rt.authorize_db_connection(BROKER, session, c, live.clone())
+        .expect("the grant");
+    rt.journal_sync_delay().store(sync_ms, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let (out, phases) = rt.reauthorize_db_connection_timed(BROKER, session, hash, live);
+    out.expect("the reauthorization");
+    let line = crate::daemon::slow_reauth_line(
+        &hash,
+        started.elapsed(),
+        Duration::from_millis(3),
+        &phases,
+        &Ok::<(), crate::runtime::Refusal>(()),
+    );
+    (phases, line)
+}
+
+/// A reauthorization whose disk sync blocks 2 s logs a phase line with a sync
+/// time of at least 2000 ms and a small lock wait, and the line carries the
+/// hash prefix the broker logs, so the two join.
+#[test]
+fn a_slow_disk_sync_is_named_in_the_phase_line_of_a_reauthorization() {
+    let (phases, line) = timed_reauth_with_slow_sync(2_000, false);
+    assert!(phases.sync >= Duration::from_millis(2_000), "{phases:?}");
+    assert!(phases.lock_wait < Duration::from_millis(500), "{phases:?}");
+    let line = line.expect("a call over a second logs a line");
+    let sync_ms: u64 = line
+        .split("sync_ms=")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("a sync_ms field");
+    let lock_ms: u64 = line
+        .split("lock_ms=")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("a lock_ms field");
+    assert!(sync_ms >= 2_000, "{line}");
+    assert!(lock_ms < 500, "{line}");
+    let c = DbConnect {
+        path: PATH,
+        destination: "127.0.0.1:6549",
+        database: DATABASE,
+        role: ROLE,
+        scopes: set(&["connect"]),
+        client_uid: me(),
+        connection_id: [9; 16],
+    };
+    assert!(
+        line.contains(&format!(
+            "hash={}",
+            crate::pg_broker::short(&db_connect_hash(&c))
+        )),
+        "{line}"
+    );
+    assert!(line.contains("queue_ms=3"), "{line}");
+}
+
+/// A quick call logs nothing.
+#[test]
+fn a_quick_reauthorization_logs_no_phase_line() {
+    let (_, line) = timed_reauth_with_slow_sync(0, false);
+    assert_eq!(line, None);
+}
+
+/// Defeat run: with the phase stamps dropped, the 2 s sync is not in the
+/// line, so the test above fails on it.
+#[test]
+fn defeat_run_without_phase_stamps_the_sync_time_is_missing() {
+    let (phases, line) = timed_reauth_with_slow_sync(2_000, true);
+    assert!(phases.sync < Duration::from_millis(2_000), "{phases:?}");
+    let line = line.expect("the call itself took over a second");
+    assert!(line.contains("sync_ms=0"), "{line}");
 }

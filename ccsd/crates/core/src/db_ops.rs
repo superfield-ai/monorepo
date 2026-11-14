@@ -202,6 +202,17 @@ impl Runtime {
     }
 }
 
+/// Where one reauthorization's time went inside core, from the call's start
+/// on its worker thread: waiting for the state lock (the keep-alive turn
+/// included), the checks under the lock, and the group-commit fsync wait after
+/// it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReauthPhases {
+    pub lock_wait: std::time::Duration,
+    pub checks: std::time::Duration,
+    pub sync: std::time::Duration,
+}
+
 impl Runtime {
     /// Reauthorizes an open database connection. Only a connection this
     /// broker UID opened with [`Runtime::authorize_db_connection`] qualifies:
@@ -213,11 +224,40 @@ impl Runtime {
         connection_hash: [u8; 32],
         live: Liveness,
     ) -> Result<ProxyAuthorization, Refusal> {
+        self.reauthorize_db_connection_timed(broker_uid, session_id, connection_hash, live)
+            .0
+    }
+
+    /// [`Runtime::reauthorize_db_connection`] with where its time went, for
+    /// the daemon to log when a call is slow (feature
+    /// `ccsd-broker-reset-root-cause-core-timing`).
+    pub fn reauthorize_db_connection_timed(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+        live: Liveness,
+    ) -> (Result<ProxyAuthorization, Refusal>, ReauthPhases) {
+        let started = std::time::Instant::now();
         // Goes ahead of new connections, so a queue of them on a slow disk
         // cannot age the broker's liveness past its bound. Its record is
         // fsynced after the lock is let go.
-        let g = self.lock_for_keep_alive()?;
-        self.deferred(g, |g| {
+        let g = match self.lock_for_keep_alive() {
+            Ok(g) => g,
+            Err(e) => {
+                return (
+                    Err(e),
+                    ReauthPhases {
+                        lock_wait: started.elapsed(),
+                        ..ReauthPhases::default()
+                    },
+                )
+            }
+        };
+        let lock_wait = started.elapsed();
+        #[cfg(test)]
+        let defeat_stamps = g.cfg.defeat_phase_stamps;
+        let (out, checks, sync) = self.deferred_phased(g, |g| {
             let is_db = g
                 .proxy_uses
                 .get(&(session_id, connection_hash))
@@ -231,7 +271,17 @@ impl Runtime {
                 );
             }
             g.reauthorize_stream(broker_uid, session_id, connection_hash, live)
-        })
+        });
+        let phases = ReauthPhases {
+            lock_wait,
+            checks,
+            sync,
+        };
+        #[cfg(test)]
+        if defeat_stamps {
+            return (out, ReauthPhases::default());
+        }
+        (out, phases)
     }
 
     /// Ends a database connection this broker UID opened. Anything else is
