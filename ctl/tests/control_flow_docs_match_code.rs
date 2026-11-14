@@ -46,18 +46,33 @@ const SHARED_CRATES: [&str; 3] = ["crates/flow", "crates/flow-model", "crates/co
 /// that the table covers: ctl packages (`ctl` itself or a path under `ctl/`) and
 /// [`SHARED_CRATES`].
 fn ctl_member_dirs(root_manifest: &str) -> Vec<String> {
+    members_list(root_manifest).0
+}
+
+/// The covered `members` entries, plus the text of the line the reader stopped at (the line that
+/// closes the list), so a reader that stops early is found from the failure message. Each line's
+/// `#` comment is stripped before the closing `]` is looked for, so a `]` inside a comment never
+/// ends the list.
+fn members_list(root_manifest: &str) -> (Vec<String>, String) {
     let from = root_manifest
         .find("members = [")
         .expect("the root Cargo.toml has a `members = [` list");
     let body = &root_manifest[from + "members = [".len()..];
-    let body = &body[..body.find(']').expect("the members list closes with `]`")];
-    body.lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter_map(|l| l.strip_prefix('"'))
-        .filter_map(|l| l.split('"').next())
-        .filter(|m| *m == "ctl" || m.starts_with("ctl/") || SHARED_CRATES.contains(m))
-        .map(str::to_string)
-        .collect()
+    let mut members = Vec::new();
+    let mut stopped_at = String::from("<end of file: the members list never closed>");
+    for line in body.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with(']') {
+            stopped_at = line.to_string();
+            break;
+        }
+        if let Some(m) = code.strip_prefix('"').and_then(|l| l.split('"').next()) {
+            if m == "ctl" || m.starts_with("ctl/") || SHARED_CRATES.contains(&m) {
+                members.push(m.to_string());
+            }
+        }
+    }
+    (members, stopped_at)
 }
 
 /// The value of `key = "..."` in an inline table or a plain line.
@@ -270,13 +285,31 @@ fn architecture() -> String {
 }
 
 #[test]
+fn a_bracket_in_a_members_comment_does_not_end_the_list() {
+    let manifest = "[workspace]\nmembers = [\n  \"crates/sharp\",\n  # see [workspace.dependencies].\n  # a [quoted-free] note ]\n  \"ctl\",\n  \"ctl/crates/a\", # trailing ] here\n  \"crates/flow\",\n  \"crates/flow-model\",\n  \"crates/contextctl\",\n  \"ccsd/x\",\n]\nresolver = \"2\"\n";
+    let (members, stopped_at) = members_list(manifest);
+    assert_eq!(
+        members,
+        [
+            "ctl",
+            "ctl/crates/a",
+            "crates/flow",
+            "crates/flow-model",
+            "crates/contextctl"
+        ]
+    );
+    assert_eq!(stopped_at, "]");
+}
+
+#[test]
 fn dependency_table_matches_workspace_manifests() {
     let doc = architecture();
     let manifests = workspace_manifest_edges();
     assert!(
         manifests.len() > 20,
-        "found only {} ctl packages; the members reader is broken",
-        manifests.len()
+        "found only {} ctl packages; the members reader is broken (it stopped at the line: {:?})",
+        manifests.len(),
+        members_list(&read(&workspace_root().join("Cargo.toml"))).1
     );
     let problems = dependency_table_mismatches(section(&doc, "### Workspace crates"), &manifests);
     assert!(
