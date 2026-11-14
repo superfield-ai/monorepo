@@ -109,9 +109,8 @@ describe('operator chat send path (headless Chromium, real server)', () => {
       const session = 'chat-e2e';
       const page = await browser.newPage();
       try {
-        // SCOUT(studio-token-gate-origin-and-baseline) TEST: pass the token in the fragment (here and in the OP2 test below).
         await page.goto(
-          `${base}/studio/app.html?session=${session}&actor=OP&token=${TOKEN}`,
+          `${base}/studio/app.html?session=${session}&actor=OP#token=${TOKEN}`,
         );
         // Controls enable only once the control socket has JOINED (operator role kept
         // because the token authenticated) — proves the gated join succeeded.
@@ -164,7 +163,7 @@ describe('XSS safety: agent-origin chat text is a text node, never HTML', () => 
       const page = await browser.newPage();
       try {
         await page.goto(
-          `${base}/studio/app.html?session=${session}&actor=OP2&token=${TOKEN}`,
+          `${base}/studio/app.html?session=${session}&actor=OP2#token=${TOKEN}`,
         );
         await page.waitForFunction(
           () => !(document.getElementById('chatBtn') as HTMLButtonElement).disabled,

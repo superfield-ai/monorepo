@@ -43,8 +43,33 @@ afterAll(async () => {
   if (server) await server.close();
 });
 
-// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `an upgrade with a foreign Origin is refused` using a ws
-// client with a foreign Origin header; open() sends no Origin, so existing tests are unaffected.
+/** Attempt an upgrade with an `Origin` header; resolves the HTTP status it was refused with, or 'open'. */
+function upgradeWithOrigin(origin: string): Promise<number | 'open'> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(wsBase, { headers: { Origin: origin } });
+    ws.on('open', () => {
+      ws.close();
+      resolve('open');
+    });
+    ws.on('unexpected-response', (_req: any, res: any) => resolve(res.statusCode));
+    ws.on('error', () => resolve(0));
+  });
+}
+
+describe('WebSocket upgrade Origin check (SUITE-3)', () => {
+  it('an upgrade with a foreign Origin is refused', async () => {
+    expect(await upgradeWithOrigin('http://evil.example')).toBe(403);
+    expect(await upgradeWithOrigin('null')).toBe(403);
+    expect(await upgradeWithOrigin('not a url')).toBe(403);
+  });
+
+  it('accepts this server\'s own origin and a client that sends no Origin', async () => {
+    expect(await upgradeWithOrigin(wsBase.replace('ws://', 'http://').replace('/ws', ''))).toBe('open');
+    const c = await open(); // no Origin header
+    c.ws.close();
+  });
+});
+
 /** Open a ws client that buffers every decoded frame in `client.frames`. */
 function open(): Promise<any> {
   const ws = new WebSocket(wsBase);

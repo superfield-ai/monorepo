@@ -64,9 +64,8 @@ export function parseArgs(argv: string[]): Args {
     port: 0,
     iterations: 1,
     publish: true,
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the default publish target is `baseline`, the file every new
-    // session freezes authority from (SUITE-2); either default to a non-authority name or have publishFixture refuse a
-    // spec whose `roles` or `actions` differ from the pinned baseline.
+    // `baseline` is the file every new session freezes authority from; publishFixture REFUSES a
+    // write to it that changes `roles` or `actions` (SUITE-2).
     publishName: 'baseline',
     headful: false,
     session: 'studio',
@@ -105,10 +104,10 @@ export function urlsFor(host: string, port: number, session: string, token: stri
   // the wrapper's control socket; the watch surface needs none. `preview` is now a bare
   // read-only view of the SAME live session (no `-preview` session hack) — the wrapper's
   // checkpoint picker covers saved versions of record.
-  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: move the token out of the query string into the URL fragment
-  // (`#token=...`), which studio/web/app.html reads once and clears with history.replaceState (SUITE-15).
+  // The token rides the URL FRAGMENT (`#token=...`), which studio/web/app.html reads once and
+  // clears with history.replaceState: it never reaches a server, a query string or a proxy log (SUITE-15).
   return {
-    live: `${origin}/studio/app.html?session=${session}&actor=you&token=${token}`,
+    live: `${origin}/studio/app.html?session=${session}&actor=you#token=${token}`,
     watch: `${origin}/studio/watch.html?session=${session}`,
     preview: `${origin}/chord-client-js/index.html?session=${session}&actor=you&role=viewer`,
   };
@@ -120,8 +119,9 @@ export function urlsFor(host: string, port: number, session: string, token: stri
 interface SessionRuntime {
   task: StudioTask;
   token: string;
-  // SCOUT(studio-token-gate-origin-and-baseline) ADD: a `vouch: string` field, the one-time secret the agent joins
-  // with (set where the up-front sessions vouch their agent, and from the ForkResult in onFork).
+  // The one-time secret the agent joins with (set where the up-front sessions mint it, and from
+  // the ForkResult in onFork). The actor name below is a display name, not a credential.
+  vouch: string;
   agentActor: string;
   // A runtime FORK (issue #6): an EDITABLE session seeded from a checkpoint AFTER boot.
   // The seed IS its starting point, so it SKIPS the initial from-prompt generation loop
@@ -178,10 +178,8 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
     runAgentStream(o, (ev) => ctx.studio.broadcastAgentStream(S, ev.kind, ev.text))) as typeof import('../../agent/llm-cli').runAgentCLI;
 
   // Open the agent actor in a (headless by default) browser + start the screencast.
-  // The agent joins as the VOUCHED `agentActor`, so the gate keeps its editor role.
-  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: open the agent actor with the one-time vouch secret minted for this
-  // session, not on the strength of its actor name.
-  const actor = await ctx.harness.openActor({ session: S, actor: rt.agentActor, role: 'editor' });
+  // The agent joins with its one-time vouch secret, so the gate keeps its editor role.
+  const actor = await ctx.harness.openActor({ session: S, actor: rt.agentActor, role: 'editor', vouch: rt.vouch });
   ctx.studio.markAgent(S, rt.task.label);
   await actor.waitFor(() => !!document.body);
   const screencast = await startScreencast(actor, (dataUrl) => ctx.studio.broadcastFrame(S, dataUrl));
@@ -235,8 +233,6 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
     );
 
     if (rt.task.publish) {
-      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the agent's spec is written here, roles included; this must
-      // not be able to change the authority the next session freezes (SUITE-2).
       const path = await publishFixture({ projectDir: ctx.projectDir, name: rt.task.publishName, spec: result.spec });
       console.log(`[studio ${S}] iteration ${iter}: published version of record -> ${path}`);
       if (rt.task.publishName === 'baseline') {
@@ -298,8 +294,6 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
       const session = ctx.server.hub.sessions.get(S);
       if (!session) throw new Error(`session '${S}' is no longer live`);
       const publishName = name && name.trim() ? name.trim() : rt.task.publishName;
-      // SCOUT(studio-token-gate-origin-and-baseline) EDIT: an operator commit writes the live spec here; same rule, it
-      // must not widen the authority baseline (SUITE-2).
       const path = await publishFixture({ projectDir: ctx.projectDir, name: publishName, spec: session.spec });
       return path;
     },
@@ -366,9 +360,8 @@ async function main(): Promise<void> {
     // up-front path shares the EXACT token entropy/format and agent-actor format as
     // the runtime fork path, so a security-parameter change can never update one and
     // miss the other.
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: this spread gives no vouch secret; the secret is minted
-    // by `vouchConnection` where the agent is vouched, so add the `vouch` field there.
     ...mintSessionCredentials(),
+    vouch: '', // minted by studio.vouchConnection in configure below, before the socket listens
   }));
 
   // 2. Bind loopback by DEFAULT (private); --public binds all interfaces (0.0.0.0).
@@ -390,9 +383,7 @@ async function main(): Promise<void> {
       hub.use(studio);
       for (const rt of runtimes) {
         studio.registerToken(rt.task.id, rt.token);
-        // SCOUT(studio-token-gate-origin-and-baseline) EDIT: mint the agent's vouch secret here and keep it in the
-        // SessionRuntime for openActor, replacing the name-based vouch.
-        studio.vouchActor(rt.task.id, rt.agentActor);
+        rt.vouch = studio.vouchConnection(rt.task.id);
       }
     },
   });
@@ -422,9 +413,6 @@ async function main(): Promise<void> {
     const u = urlsFor(displayHost, server.port, rt.task.id, rt.token);
     console.log('-------------------------------------------------------------');
     console.log(` session : ${rt.task.id}${rt.task.label !== rt.task.id ? `  (${rt.task.label})` : ''}`);
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the token is printed here and inside the live URL (SUITE-15);
-    // print the fragment form only, so the token never reaches a query string or proxy log.
-    console.log(` token   : ${rt.token}`);
     console.log(` live    : ${u.live}`);
     console.log(` watch   : ${u.watch}`);
     console.log(` preview : ${u.preview}`);
@@ -472,9 +460,7 @@ async function main(): Promise<void> {
   // (`attachLoop`). The fork's agent joins as the server-vouched `agentActor`, so it is
   // privileged token-free; the operator's secret token stays with the requesting client.
   studio.onFork((result) => {
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the fork's agent loop is opened from result.agentActor and
-    // reaches openActor by name; require and carry the fork's vouch secret from the ForkResult into forkRt below.
-    if (!result.attachLoop || !result.agentActor) return;
+    if (!result.attachLoop || !result.agentActor || !result.vouch) return;
     const forkTask: StudioTask = {
       id: result.sessionId,
       label: `fork of ${result.seed}`,
@@ -488,6 +474,7 @@ async function main(): Promise<void> {
       task: forkTask,
       token: result.token,
       agentActor: result.agentActor,
+      vouch: result.vouch,
       fork: { seed: result.seed },
     };
     void runSession(ctx, forkRt).catch((err) => {

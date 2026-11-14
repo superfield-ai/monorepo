@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -138,12 +138,33 @@ async fn validate_handler(State(state): State<Arc<AppState>>, Json(spec): Json<V
     Json(observed).into_response()
 }
 
-// SCOUT(studio-token-gate-origin-and-baseline) EDIT: read the Origin header (take `headers: HeaderMap`) and answer 403
-// before the upgrade when Origin is present and is not this server's own origin (SUITE-3).
-// SCOUT(studio-token-gate-origin-and-baseline) TEST: add `a_foreign_origin_upgrade_is_refused` in tests/ws_conformance.rs.
+/// True when an upgrade carries no `Origin` (not a browser) or an `Origin` whose host:port equals the
+/// request's `Host`. Anything else is a cross-origin upgrade (SUITE-3) and is refused with a 403.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Some(origin) = origin.to_str().ok() else {
+        return false;
+    };
+    // `Origin` is `scheme://host[:port]`; compare its authority to `Host`, ignoring case.
+    let authority = origin.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    !authority.is_empty() && !authority.contains('/') && authority.eq_ignore_ascii_case(host)
+}
+
 // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: cap inbound frames with
 // `ws.max_message_size(MAX_FRAME_BYTES).max_frame_size(MAX_FRAME_BYTES)` (a few hundred KiB; SUITE-6).
-async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+async fn ws_upgrade(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin upgrade refused").into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 

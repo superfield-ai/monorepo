@@ -52,6 +52,9 @@ export class Store extends EventTarget {
     // the studio ext's beforeJoin; watch/viewer roles need none. Sent only when set,
     // so an un-tokened session (and the framework default) is byte-identical.
     token = null,
+    // The one-time vouch secret the studio's OWN agent joins with instead of the token. Sent only
+    // when set (join frame `vouch`), so every other join frame is unchanged.
+    vouch = null,
     // The app-signed join ticket (frames.md §4.1.1). A server that verifies tickets binds the role the ticket
     // carries and ignores `role`, so a join with a ticket sends no `role`. Absent, the join frame is unchanged.
     ticket = null,
@@ -65,6 +68,7 @@ export class Store extends EventTarget {
     this.role = role;
     this.seedRef = seedRef;
     this.token = token;
+    this.vouch = vouch;
     this.ticket = ticket;
     this.wsUrl = wsUrlFromLocation(wsUrl);
     this.specUrl = specUrl;
@@ -130,9 +134,9 @@ export class Store extends EventTarget {
         if (this.ticket != null && this.ticket !== '') joinFrame.ticket = this.ticket;
         else joinFrame.role = this.role;
         if (this.seedRef != null && this.seedRef !== '') joinFrame.seed = this.seedRef;
-        // SCOUT(studio-token-gate-origin-and-baseline) ADD: carry the agent's one-time vouch secret (new constructor
-        // option `vouch`) as `joinFrame.vouch` beside the token, never in the URL query.
         if (this.token != null && this.token !== '') joinFrame.token = this.token;
+        // The agent's one-time vouch secret rides the join frame beside the token, never the URL query.
+        if (this.vouch != null && this.vouch !== '') joinFrame.vouch = this.vouch;
         this._send(joinFrame);
         if (!settled) { settled = true; clearTimeout(timer); resolve(true); }
       });

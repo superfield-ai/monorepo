@@ -281,6 +281,20 @@ export interface Started {
 }
 
 /**
+ * True when an upgrade's `Origin` is absent (not a browser) or names the same host:port the
+ * request was addressed to. An unparseable Origin, or an Origin with no Host, is refused.
+ */
+export function originMatchesHost(origin: string | undefined, host: string | undefined): boolean {
+  if (origin === undefined) return true;
+  if (!host) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Boot the server.
  * @param opts port 0 => ephemeral. host '0.0.0.0' binds all interfaces (public
  *   dev-serving, C14). projectDir selects the active project (architecture §1.1); its
@@ -323,9 +337,14 @@ export function start({
       socket.destroy();
       return;
     }
-    // SCOUT(studio-token-gate-origin-and-baseline) EDIT: refuse the upgrade (write a 403 and destroy the socket) when
-    // `req.headers.origin` is present and is not this server's own origin (SUITE-3).
-    // SCOUT(studio-token-gate-origin-and-baseline) TEST: `an upgrade with a foreign Origin is refused` for this server.
+    // Refuse a cross-origin upgrade (SUITE-3): a page on another origin must not drive this
+    // socket with the visitor's browser. A browser always sends Origin; a non-browser client
+    // sends none and is let through (it holds no ambient browser authority).
+    if (!originMatchesHost(req.headers.origin, req.headers.host)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
 

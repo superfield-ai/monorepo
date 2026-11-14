@@ -406,10 +406,18 @@ export async function boot() {
   const role = params.get('role') || 'editor';
   const wsUrl = params.get('ws') || null;
   const seedRef = params.get('seed') || null;
-  // SCOUT(studio-token-gate-origin-and-baseline) EDIT: the agent reaches this boot() through harness.openActor and
-  // index.html; read the token from location.hash (not location.search), also read the vouch secret from the
-  // fragment, and pass `vouch` into the Store built below, or the store.js and harness changes cannot deliver it.
-  const token = params.get('token') || null;
+  // The token and the vouch secret ride the URL FRAGMENT (`#token=...&vouch=...`), which the browser never
+  // sends to a server or a proxy log. A legacy `?token=` query is no longer read.
+  const hashParams = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+  const token = hashParams.get('token') || null;
+  const vouch = hashParams.get('vouch') || null;
+  if (token || vouch) {
+    try {
+      history.replaceState(null, '', location.pathname + location.search);
+    } catch {
+      /* keep the fragment if the history API is unavailable */
+    }
+  }
 
   let schema = null;
   try {
@@ -418,7 +426,7 @@ export async function boot() {
     console.error('failed to load schema.json', e);
   }
 
-  const store = new Store({ session, actor, role, wsUrl, seedRef, token });
+  const store = new Store({ session, actor, role, wsUrl, seedRef, token, vouch });
   if (typeof window !== 'undefined') window.__SF_STORE__ = store;
 
   const mount = document.getElementById('app');
