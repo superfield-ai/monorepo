@@ -1,5 +1,6 @@
 //! The health contract: one probe per service, run by the launcher inside the container's network namespace.
-//! The probe kinds and health states mirror `crate::deployment::HealthProbe` and `HealthStatus`.
+//! The probe kinds and health states are defined here. The `deployment` module behind the `redesign-pending`
+//! feature has its own `HealthProbe` and `HealthStatus` of the same shape; nothing here imports it.
 //!
 //! Moved from `melt-runtime` by feature `fastenv-launcher-from-melt`, with its tests. What moved is the contract
 //! (the probe kinds, the timing, the states) and the dispatch of one attempt ([`probe_once`]). How a probe reaches

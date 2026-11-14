@@ -7,22 +7,22 @@
 //   - docs/prd.md
 //   - crates/fastenv/docs/architecture.md
 
-// SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: 28 modules below are reached
-// only from the `fastenv` command line or tests (about 20,955 lines): fork, exec, diff, du, discard,
-// gc, boundary, bench, doctor, ci_executor, ci_import, ci_gate, manifest, deployment,
-// container_runtime, host_control_plane, host_ebpf, guest_ebpf, guest_harness, registry,
-// build_base, export_patch, mount_path, parity_check (declared in main.rs), e2e_smoke,
-// privileged_harness, security_regression, efficiency. The owner records per item in
-// docs/engineering-strategy.md: name its consumer and milestone, move it behind a cargo feature,
-// or delete it. Consumers to weigh: the fast gate runs `fastenv lint-manifest` (manifest), and
-// library code imports two of these modules, so exec and registry are not command-line-only:
-// service.rs (crate::exec::ExecOptions; crate::registry::{Registry, RegistryError}), telemetry.rs
-// (crate::exec::{self, ExecOptions, Outcome}) and quota.rs (crate::registry::QuotaMode).
+// The feature `redesign-pending` (off by default) holds the 26 command-line-only modules marked
+// below and `parity_check` in main.rs: the fork, exec, diff and du mechanisms the PRD calls
+// redesign-pending, the version 0 socket that serves them (service::v0), and the command-line verbs
+// that reach them. Its consumer is the service seam of Stage 4 item 2, milestone M6
+// (docs/engineering-strategy.md section 8, "Orphan code decisions"). `manifest` and its static gate
+// (`manifest_lint`) stay in the default build, because the fast gate runs `fastenv lint-manifest`.
+// The default build, and every crate that links fastenv, compiles none of these modules
+// (crates/fastenv/docs/architecture.md, "The redesign-pending feature").
 pub mod activation;
 pub mod attest_wire;
 pub mod backend;
+#[cfg(feature = "redesign-pending")]
 pub mod bench;
+#[cfg(feature = "redesign-pending")]
 pub mod boundary;
+#[cfg(feature = "redesign-pending")]
 pub mod build_base;
 // ci_executor / ci_gate / ci_import — CI job-manifest decoupling seams
 // (dev-scout stubs, issue #821; canonical docs/adr-ci-execution-manifest.md).
@@ -31,31 +31,49 @@ pub mod build_base;
 //   ci_executor — run the job graph (real impl #822)
 //   ci_import   — round-trip GHA YAML <-> manifest (real impl #823)
 //   ci_gate     — enforce the four invariants + ci-taxonomy (real impl #824)
+#[cfg(feature = "redesign-pending")]
 pub mod ci_executor;
+#[cfg(feature = "redesign-pending")]
 pub mod ci_gate;
+#[cfg(feature = "redesign-pending")]
 pub mod ci_import;
 pub mod conformance;
+#[cfg(feature = "redesign-pending")]
 pub mod container_runtime;
 // deployment — deployment-tier runtime seam (dev-scout stub, issue #663).
 // Compile-safe, no-op supervisor for long-lived workloads; real impl is #662.
+#[cfg(feature = "redesign-pending")]
 pub mod deployment;
+#[cfg(feature = "redesign-pending")]
 pub mod diff;
+#[cfg(feature = "redesign-pending")]
 pub mod discard;
 // docker — the optional Docker backend (feature `docker`, off by default; service-seam.md, "Docker backend, as implemented").
 #[cfg(feature = "docker")]
 pub mod docker;
+#[cfg(feature = "redesign-pending")]
 pub mod doctor;
+#[cfg(feature = "redesign-pending")]
 pub mod du;
+#[cfg(feature = "redesign-pending")]
 pub mod e2e_smoke;
+#[cfg(feature = "redesign-pending")]
 pub mod exec;
+#[cfg(feature = "redesign-pending")]
 pub mod export_patch;
+#[cfg(feature = "redesign-pending")]
 pub mod fork;
+#[cfg(feature = "redesign-pending")]
 pub mod gc;
 // grant — the fastenv host grant: probe and refusals (redesign-architecture.md section 3).
 pub mod grant;
+#[cfg(feature = "redesign-pending")]
 pub mod guest_ebpf;
+#[cfg(feature = "redesign-pending")]
 pub mod guest_harness;
+#[cfg(feature = "redesign-pending")]
 pub mod host_control_plane;
+#[cfg(feature = "redesign-pending")]
 pub mod host_ebpf;
 // journal — the durable operation journal of the runtime service (service-seam.md, version 1).
 pub mod journal;
@@ -67,6 +85,9 @@ pub mod layer_cache;
 // manifest — the versioned, substrate-agnostic CI job-manifest schema
 // (issue #821). The foundational contract the three seams above consume.
 pub mod manifest;
+// manifest_lint — the static gate `fastenv lint-manifest` runs on a CI manifest (moved from ci_gate).
+pub mod manifest_lint;
+#[cfg(feature = "redesign-pending")]
 pub mod mount_path;
 // ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
 pub mod agent_volume_wire;
@@ -78,10 +99,12 @@ pub mod ns;
 // Core never calls it (N-8); docs/ext-vm-design.md states what it proves.
 pub mod org_vm;
 pub mod org_vm_guest;
+#[cfg(feature = "redesign-pending")]
 pub mod privileged_harness;
 pub mod quota;
 // recovery — daemon restart: adopt or kill by proven process identity.
 pub mod recovery;
+#[cfg(feature = "redesign-pending")]
 pub mod registry;
 // relay — the bounded TCP relay: setup-time socketpairs with immutable endpoint
 // ids that carry a job's queue, database and collector traffic and a declared
@@ -107,6 +130,7 @@ pub mod reservations;
 mod rootless_guardrail;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
 pub mod run_cgroup;
+#[cfg(feature = "redesign-pending")]
 pub mod security_regression;
 // socket_grant — job-scoped signed tokens for the service socket (09-security.md).
 pub mod socket_grant;
@@ -144,6 +168,7 @@ pub mod wire_streams;
 // Hero Pass synthesis proposals (see docs/prototypes/hero-pass/coverage.md). Inert type seams only:
 // none is registered with the service, the journal, or any backend. Not a stable API.
 pub mod containment;
+#[cfg(feature = "redesign-pending")]
 pub mod efficiency;
 pub mod foundation;
 pub mod lifecycle;

@@ -1,7 +1,10 @@
 # The fastenv service seam
 
 Status: version 0 (the `fork`, `exec`, `diff` and `du` operations below) is
-implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
+implemented in `crates/fastenv/src/service/v0.rs`, feature `fastenv-service-seam`.
+It is built only with the non-default cargo feature `redesign-pending`
+([architecture.md](architecture.md) section 13). Its consumer is Stage 4 item 2,
+milestone M6.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
 end of this document, is served for a bounded set of operations:
 `fastenv-wire-lifecycle-server` implements `capabilities`, `create`, `prepare`,
@@ -60,6 +63,10 @@ fastenv server speaks version 1.
 connects. A connection carries any number of requests. Each request is one
 line of JSON. Each reply is one line of JSON, in order. `exec` blocks its
 connection until the task ends, so a caller opens one connection per task.
+
+A default build has no version 0 socket and no `--socket` flag. Its `fastenv
+serve` needs `--wire-socket` and `--wire-config`, and serves version 1 only. A
+build with the `redesign-pending` feature serves version 0 as above.
 
 ## Replies
 
@@ -474,7 +481,8 @@ Rules as implemented:
   `Defeat::SubstituteConnectionPeer` checks the connection creator in place of
   the sender. The transferred-descriptor request is then admitted and reaches
   the service, which shows the sender check is what refuses it.
-- Evidence is `crates/fastenv/tests/socket_grant.rs`:
+- Evidence is `crates/fastenv/tests/socket_grant.rs`, module
+  `gated_v0_connection`, which runs only with the `redesign-pending` feature:
   `real_processes_direct_token_and_transferred_descriptor_with_defeat`,
   `stale_peer_and_revoked_old_connection_cases`,
   `a_request_from_a_sender_that_exited_before_the_gate_read_it_is_refused`,

@@ -5,22 +5,28 @@
 //   - crates/fastenv/docs/architecture.md
 //   - docs/implementation-plan.md
 
-// parity_check references crate::Cli so it must be declared in main.rs.
-// SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: parity_check is one of the 28
-// command-line-only modules (see crates/fastenv/src/lib.rs); declared here, follows the owner's keep,
-// flag or delete decision.
+// parity_check references crate::Cli so it must be declared in main.rs. It is one of the
+// command-line-only modules behind the `redesign-pending` feature (crates/fastenv/src/lib.rs).
+#[cfg(feature = "redesign-pending")]
 pub mod parity_check;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use fastenv::telemetry::{self, JobTrace, Step, Telemetry};
-// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a delete or flag decision on
-// bench, boundary, ci_import, deployment, doctor, exec or gc removes these imports and their
-// subcommand arms in this file.
-use fastenv::{bench, boundary, ci_import, deployment, doctor, exec, gc, grant, quota};
+use fastenv::grant;
 use std::path::PathBuf;
 
+// The command-line verbs over the fork, exec, diff and du mechanisms, the deployment tier and the CI
+// manifest executor are built only with the `redesign-pending` feature (crates/fastenv/docs/architecture.md,
+// "The redesign-pending feature"). The default binary keeps serve, watchdog, issue-watcher-token, probe
+// and lint-manifest.
+#[cfg(feature = "redesign-pending")]
+use fastenv::telemetry::{self, JobTrace, Step, Telemetry};
+#[cfg(feature = "redesign-pending")]
+use fastenv::{bench, boundary, ci_import, deployment, doctor, exec, gc, quota};
+
+#[cfg(feature = "redesign-pending")]
 use boundary::{GuestRuntime, HostControlPlane, LocalHostControlPlane};
+#[cfg(feature = "redesign-pending")]
 use exec::GuestNetworkMode;
 
 /// OCI-native copy-on-write workspace forking for AI agent orchestration.
@@ -38,6 +44,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Build and register a base snapshot from a local directory.
+    #[cfg(feature = "redesign-pending")]
     BuildBase {
         /// Path to the source directory to package as a base.
         dir: PathBuf,
@@ -46,6 +53,7 @@ enum Commands {
         name: String,
     },
     /// Fork a new writable workspace from the named base snapshot.
+    #[cfg(feature = "redesign-pending")]
     Fork {
         /// Name of the base snapshot to fork from.
         #[arg(long)]
@@ -61,6 +69,7 @@ enum Commands {
         quota: Option<String>,
     },
     /// Discard a fork and release its snapshot resources.
+    #[cfg(feature = "redesign-pending")]
     Discard {
         /// Fork identifier to discard
         fork_id: String,
@@ -69,6 +78,7 @@ enum Commands {
     ///
     /// Runs the probe first. Without the fastenv host grant it refuses by
     /// name and exits 3; it never runs the job in a weaker mode.
+    #[cfg(feature = "redesign-pending")]
     Exec {
         /// Fork identifier to run inside
         fork_id: String,
@@ -100,13 +110,15 @@ enum Commands {
         #[arg(long = "bind")]
         binds: Vec<String>,
     },
-    /// Serve fork, exec, diff, and du to Platform over a unix socket.
+    /// Serve the version 1 lifecycle server on --wire-socket, and with the redesign-pending feature
+    /// the version 0 seam (fork, exec, diff, and du) on --socket.
     ///
     /// The wire protocol is crates/fastenv/docs/service-seam.md.
     Serve {
         // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: the version 0 socket has no
         // default; drop "(default: <root>/service/fastenv.sock)" and say it is opt-in and ungated.
         /// Socket path (default: <root>/service/fastenv.sock). Mode 0600.
+        #[cfg(feature = "redesign-pending")]
         #[arg(long)]
         socket: Option<PathBuf>,
         /// Also open the version 1 lifecycle server on this socket (mode 0600). Needs --wire-config.
@@ -165,16 +177,19 @@ enum Commands {
     /// other refusal or error.
     Probe,
     /// Show a unified diff of changes made inside a fork.
+    #[cfg(feature = "redesign-pending")]
     Diff {
         /// Fork identifier to diff
         fork_id: String,
     },
     /// Report disk usage of a fork's upper (writable) layer.
+    #[cfg(feature = "redesign-pending")]
     Du {
         /// Fork identifier to inspect
         fork_id: String,
     },
     /// Export a fork's changes as a patch archive.
+    #[cfg(feature = "redesign-pending")]
     ExportPatch {
         /// Fork identifier to export
         fork_id: String,
@@ -183,6 +198,7 @@ enum Commands {
         output: Option<PathBuf>,
     },
     /// Garbage-collect stale or orphaned forks and snapshots.
+    #[cfg(feature = "redesign-pending")]
     Gc {
         /// Maximum age of a fork before it is evicted (e.g. "24h", "30m", "0s").
         /// Forks older than this value are eviction candidates.
@@ -198,16 +214,19 @@ enum Commands {
         dry_run: bool,
     },
     /// Print the host mount path for an active fork's overlayfs.
+    #[cfg(feature = "redesign-pending")]
     MountPath {
         /// Fork identifier
         fork_id: String,
     },
     /// Unmount the overlayfs for an active fork.
+    #[cfg(feature = "redesign-pending")]
     Unmount {
         /// Fork identifier to unmount
         fork_id: String,
     },
     /// Run a performance benchmark against core fastenv operations.
+    #[cfg(feature = "redesign-pending")]
     Bench {
         /// Base snapshot name to fork from (required).
         #[arg(long)]
@@ -235,6 +254,7 @@ enum Commands {
     /// firecracker binary, crun binary, /dev/net/tun, overlayfs, kernel
     /// version, and free memory.  Exit code 0 = all required checks pass;
     /// exit code 1 = one or more required checks failed.
+    #[cfg(feature = "redesign-pending")]
     Doctor {
         /// Emit machine-readable JSON instead of human-readable output.
         #[arg(long)]
@@ -265,6 +285,7 @@ enum Commands {
     ///
     /// Canonical docs: crates/fastenv/docs/architecture.md §11,
     /// docs/technical-requirements.md.
+    #[cfg(feature = "redesign-pending")]
     Up {
         /// Path to the FastenvManifest JSON file describing the workloads.
         #[arg(long)]
@@ -282,6 +303,7 @@ enum Commands {
     /// workspace that is discarded after the job (no host-disk accumulation),
     /// enforcing the per-job `TestContract` loudly. This is FastENV running the
     /// manifest itself — NOT an ACT-style GitHub-runner emulator.
+    #[cfg(feature = "redesign-pending")]
     RunManifest {
         /// Path to the CiManifest JSON file describing the job graph.
         #[arg(long)]
@@ -295,6 +317,7 @@ enum Commands {
     /// Unsupported GHA constructs (marketplace `uses:`, `strategy.matrix`,
     /// reusable workflows, `${{ }}` contexts, scripted `run:`) fail loudly,
     /// naming the construct — they are never silently dropped.
+    #[cfg(feature = "redesign-pending")]
     ImportWorkflow {
         /// Path to the `.github/workflows/*.yml` file to import.
         workflow: PathBuf,
@@ -306,6 +329,7 @@ enum Commands {
     ///
     /// A downstream adapter at the GitHub boundary: an OUTPUT, not the source
     /// of truth. Re-attaches a fixed substrate (`runs-on`, `on:`).
+    #[cfg(feature = "redesign-pending")]
     EmitGha {
         /// Path to the CiManifest JSON file.
         manifest: PathBuf,
@@ -320,7 +344,7 @@ enum Commands {
     /// / gate fields. Exits non-zero (loud red) if any violation is found.
     ///
     /// Canonical docs: docs/adr-ci-execution-manifest.md (the gate is the
-    /// enforcement boundary), crate::ci_gate (the gate itself).
+    /// enforcement boundary), crate::manifest_lint (the gate itself).
     LintManifest {
         /// Path to the CiManifest JSON file to validate.
         manifest: PathBuf,
@@ -339,13 +363,17 @@ fn main() -> Result<()> {
     init_tracing();
 
     let cli = Cli::parse();
+    #[cfg(feature = "redesign-pending")]
     let host = LocalHostControlPlane::new();
+    #[cfg(feature = "redesign-pending")]
     let guest = host.guest();
 
     match cli.command {
+        #[cfg(feature = "redesign-pending")]
         Commands::BuildBase { dir, name } => {
             guest.build_base(&dir, &name, &cli.root)?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Fork { base, name, quota } => {
             let quota_bytes = quota.as_deref().map(quota::parse_quota_size).transpose()?;
             let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
@@ -355,6 +383,7 @@ fn main() -> Result<()> {
             tel.flush(std::time::Duration::from_secs(2));
             r?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Discard { fork_id } => {
             let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
             let r = telemetry::traced(&tel, job.as_ref(), Step::Discard, || {
@@ -363,6 +392,7 @@ fn main() -> Result<()> {
             tel.flush(std::time::Duration::from_secs(2));
             r?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Exec {
             fork_id,
             command,
@@ -421,20 +451,35 @@ fn main() -> Result<()> {
             }
         }
         Commands::Serve {
+            #[cfg(feature = "redesign-pending")]
             socket,
             wire_socket,
             wire_config,
         } => {
+            // The default build has no version 0 seam (service::v0 is behind `redesign-pending`), so
+            // it serves only version 1 and needs both of its flags.
+            #[cfg(not(feature = "redesign-pending"))]
+            if wire_socket.is_none() || wire_config.is_none() {
+                anyhow::bail!(
+                    "serve needs --wire-socket and --wire-config: this build has no version 0 \
+                     socket (it needs the redesign-pending feature)"
+                );
+            }
             // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: do not bind the ungated
             // version 0 socket by default. Bind it only when `--socket` is given (no default path),
             // or delete it; the main thread then blocks on the version 1 server.
-            let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
-            if let Some(dir) = socket.parent() {
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("cannot create {}", dir.display()))?;
-            }
-            let listener = fastenv::service::bind(&socket)?;
-            eprintln!("fastenv: serving on {}", socket.display());
+            #[cfg(feature = "redesign-pending")]
+            let listener = {
+                let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
+                if let Some(dir) = socket.parent() {
+                    std::fs::create_dir_all(dir)
+                        .with_context(|| format!("cannot create {}", dir.display()))?;
+                }
+                let listener = fastenv::service::bind(&socket)?;
+                eprintln!("fastenv: serving on {}", socket.display());
+                listener
+            };
+            let mut v1 = None;
             if let (Some(wire_socket), Some(wire_config)) = (wire_socket, wire_config) {
                 let text = std::fs::read_to_string(&wire_config)
                     .with_context(|| format!("cannot read {}", wire_config.display()))?;
@@ -463,16 +508,25 @@ fn main() -> Result<()> {
                         }
                     });
                 }
-                std::thread::spawn(move || {
+                v1 = Some(std::thread::spawn(move || {
                     if let Err(e) = server.serve(wire_listener) {
                         eprintln!("fastenv: version 1 server stopped: {e}");
                         std::process::exit(1);
                     }
-                });
+                }));
             }
             // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: serve version 0 here only when
             // it was asked for; otherwise join the version 1 server thread instead of returning.
-            fastenv::service::serve(listener, cli.root.clone())?;
+            #[cfg(feature = "redesign-pending")]
+            {
+                let _ = &v1;
+                fastenv::service::serve(listener, cli.root.clone())?;
+            }
+            #[cfg(not(feature = "redesign-pending"))]
+            if let Some(v1) = v1 {
+                v1.join()
+                    .map_err(|_| anyhow::anyhow!("the version 1 server thread panicked"))?;
+            }
         }
         Commands::Watchdog { wire_config } => {
             let text = std::fs::read_to_string(&wire_config)
@@ -527,6 +581,7 @@ fn main() -> Result<()> {
         Commands::Probe => {
             std::process::exit(grant::run_probe_command());
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Diff { fork_id } => {
             let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
             let r = telemetry::traced(&tel, job.as_ref(), Step::Diff, || {
@@ -535,12 +590,15 @@ fn main() -> Result<()> {
             tel.flush(std::time::Duration::from_secs(2));
             r?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Du { fork_id } => {
             guest.du_fork(&fork_id, &cli.root)?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::ExportPatch { fork_id, output } => {
             guest.export_patch(&fork_id, &cli.root, output.as_deref())?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Gc {
             max_age,
             max_forks,
@@ -555,6 +613,7 @@ fn main() -> Result<()> {
             };
             guest.run_gc(&cli.root, &opts)?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::MountPath { fork_id } => {
             tracing::warn!(
                 command = "mount-path",
@@ -564,6 +623,7 @@ fn main() -> Result<()> {
             );
             guest.mount_path(&fork_id, &cli.root)?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Unmount { fork_id } => {
             tracing::warn!(
                 command = "unmount",
@@ -573,6 +633,7 @@ fn main() -> Result<()> {
             );
             guest.unmount_fork(&fork_id, &cli.root)?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Bench {
             base,
             iterations,
@@ -591,6 +652,7 @@ fn main() -> Result<()> {
             let json = serde_json::to_string_pretty(&result).context("serialize bench result")?;
             println!("{json}");
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Doctor {
             json,
             firecracker_path,
@@ -610,6 +672,7 @@ fn main() -> Result<()> {
             };
             std::process::exit(exit_code);
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::Up {
             manifest,
             health_gate,
@@ -649,6 +712,7 @@ fn main() -> Result<()> {
                 );
             }
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::RunManifest { manifest, base } => {
             // CI-tier 'run-manifest' (issue #822): FastENV executes the manifest
             // job graph natively — no hosted-runner emulation. Delegates directly
@@ -662,15 +726,17 @@ fn main() -> Result<()> {
                 "ci-tier 'run-manifest' executed the job graph"
             );
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::ImportWorkflow { workflow, output } => {
             ci_import::run_import_workflow(&workflow, output.as_deref())?;
         }
+        #[cfg(feature = "redesign-pending")]
         Commands::EmitGha { manifest, output } => {
             ci_import::run_emit_gha(&manifest, output.as_deref())?;
         }
         Commands::LintManifest { manifest } => {
             // Static manifest gate (issue #824): parse the CiManifest and run
-            // the real validator in crate::ci_gate. Violations print to stderr
+            // the real validator in crate::manifest_lint. Violations print to stderr
             // and exit non-zero (loud red) so a false-green manifest is rejected
             // BEFORE it runs; a clean manifest prints OK and exits 0.
             let raw = std::fs::read_to_string(&manifest)
@@ -678,7 +744,7 @@ fn main() -> Result<()> {
             let parsed: fastenv::manifest::CiManifest = serde_json::from_str(&raw)
                 .with_context(|| format!("parse CiManifest: {}", manifest.display()))?;
 
-            match fastenv::ci_gate::run_lint(&parsed) {
+            match fastenv::manifest_lint::run_lint(&parsed) {
                 Ok(()) => {
                     println!(
                         "OK: manifest '{}' ({}) passes the ci-taxonomy + test-coverage gate",
@@ -724,7 +790,8 @@ mod tests {
         use clap::CommandFactory;
         let cmd = Cli::command();
         let subcommands: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
-        let expected = [
+        #[cfg(feature = "redesign-pending")]
+        let gated = [
             "build-base",
             "fork",
             "discard",
@@ -745,6 +812,10 @@ mod tests {
             // GHA backward-compat adapter subcommands (issue #823).
             "import-workflow",
             "emit-gha",
+        ];
+        #[cfg(not(feature = "redesign-pending"))]
+        let gated: [&str; 0] = [];
+        let always = [
             // Static manifest gate (issue #824): validates a CiManifest against
             // the four executed-coverage invariants + ci-taxonomy class rules.
             "lint-manifest",
@@ -757,6 +828,7 @@ mod tests {
             // CCSD watcher token from the operator socket (docs/service-seam.md).
             "issue-watcher-token",
         ];
+        let expected: Vec<&str> = gated.iter().chain(always.iter()).copied().collect();
         for name in &expected {
             assert!(
                 subcommands.contains(name),
@@ -772,6 +844,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "redesign-pending")]
     #[test]
     fn up_subcommand_parses_manifest_arg() {
         // The deployment-tier entrypoint must parse its --manifest argument
@@ -792,6 +865,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "redesign-pending")]
     #[test]
     fn up_subcommand_parses_health_gate_flags() {
         let cli = Cli::try_parse_from([
@@ -817,6 +891,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "redesign-pending")]
     #[test]
     fn run_manifest_subcommand_parses_args() {
         // The CI-tier executor entrypoint must parse --manifest/--base into the
