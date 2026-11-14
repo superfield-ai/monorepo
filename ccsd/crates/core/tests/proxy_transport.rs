@@ -37,6 +37,7 @@ const STORE: [u8; 16] = [9; 16];
 const ADMIN_UID: u32 = 2;
 const MONITOR_UID: u32 = 4000;
 const BROKER_UID: u32 = 3000;
+const PG_BROKER_UID: u32 = 3001;
 const TEST_SECRET: &[u8] = b"SYNTHETIC-TOKEN-e2e-secret-key-123";
 const ALLOWED_DEST: &str = "api.example.test:443";
 
@@ -118,6 +119,10 @@ impl TestHarness {
         ]
         .into_iter()
         .collect();
+        rt_cfg
+            .brokers
+            .insert(PG_BROKER_UID, "pg-provider".to_string());
+        rt_cfg.pg_providers = BTreeSet::from(["pg-provider".to_string()]);
         rt_cfg.adapters = [("test-adapter".to_string(), test_adapter_spec())]
             .into_iter()
             .collect();
@@ -154,6 +159,16 @@ impl TestHarness {
             1,
             "test-adapter",
             Zeroizing::new(TEST_SECRET.to_vec()),
+        )
+        .unwrap();
+
+        rt.import_secret(
+            caller_uid,
+            caller_uid,
+            "/app/pgkey",
+            1,
+            "pg-provider",
+            Zeroizing::new(b"role-password".to_vec()),
         )
         .unwrap();
 
@@ -997,12 +1012,124 @@ async fn test_e09_tls_trust_failure_fails_closed() {
     assert_eq!(untrusted_upstream.received.lock().unwrap().len(), 0);
 }
 
-// SCOUT(ccsd-proxy-slot-release-and-timeouts) TEST: add `failed_upstream_attempts_release_their_slots`: 5,000 distinct
-// requests to an upstream that refuses connect (more than MAX_PROXY_USES), then a Postgres broker AuthorizeDbConnection
-// still succeeds (not TooManyOpen). Defeat run: remove the ProxySlot guard and show the broker request is refused.
-// SCOUT(ccsd-proxy-slot-release-and-timeouts) TEST: add `an_upstream_that_never_finishes_the_handshake_gets_no_credential`:
-// an upstream that accepts TCP and never answers the TLS ClientHello is dropped at the deadline and its capture holds
-// zero bytes of the credential.
+/// An address nothing listens on: a connect to it is refused at once.
+async fn refused_addr() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap()
+}
+
+/// Sends one direct https request and reads until the proxy closes the
+/// connection, which happens after the proxy has ended the slot in core.
+async fn direct_request_to_eof(proxy_addr: SocketAddr, n: usize) -> String {
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "POST https://api.example.test:8443/v1/chat{n} HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi"
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    let _ = client.read_to_end(&mut all).await;
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+/// A Postgres broker asks for one connection grant.
+fn pg_grant(h: &TestHarness, conn_id: u8) -> Result<(), ccsd_core::runtime::Refusal> {
+    let c = ccsd_core::runtime::DbConnect {
+        path: "/app/pgkey",
+        destination: "db.example.test:5432",
+        database: "d",
+        role: "r",
+        scopes: BTreeSet::from(["chat".to_string()]),
+        client_uid: own_uid(),
+        connection_id: [conn_id; 16],
+    };
+    let live = ccsd_core::runtime::Liveness {
+        incarnation_id: h.incarnation_id,
+        observed_at: h.time.load(Ordering::SeqCst),
+    };
+    h.runtime
+        .authorize_db_connection(PG_BROKER_UID, h.session_id, c, live)
+        .map(|_| ())
+}
+
+/// CCSD-N-3: every failed upstream attempt releases its slot. Defeat run: make
+/// `ProxySlot::end` and `Drop` do nothing and the first test fails.
+async fn run_failed_attempts_then_pg_grant(attempts: usize) -> Result<(), String> {
+    let harness = TestHarness::setup(false).await;
+    let (proxy_addr, _) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        refused_addr().await,
+        rustls::RootCertStore::empty(),
+        true,
+        Duration::from_secs(5),
+    )
+    .await;
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut tasks = Vec::new();
+    for n in 0..attempts {
+        let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        tasks.push(tokio::spawn(async move {
+            let r = direct_request_to_eof(proxy_addr, n).await;
+            drop(permit);
+            r
+        }));
+    }
+    for t in tasks {
+        let r = t.await.unwrap();
+        if !r.contains("Cannot connect upstream") {
+            return Err(format!("attempt not refused at connect: {r}"));
+        }
+    }
+    pg_grant(&harness, 1).map_err(|e| format!("pg broker refused: {e:?}"))
+}
+
+#[tokio::test]
+async fn failed_upstream_attempts_release_their_slots() {
+    // More than MAX_PROXY_USES (4,096): a leak fills core and refuses the broker.
+    run_failed_attempts_then_pg_grant(5000).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_upstream_that_never_finishes_the_handshake_gets_no_credential() {
+    let harness = TestHarness::setup(false).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let closed = Arc::new(AtomicBool::new(false));
+    let (cap, cl) = (Arc::clone(&captured), Arc::clone(&closed));
+    tokio::spawn(async move {
+        // Accepts TCP, reads whatever arrives, and never answers the ClientHello.
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => cap.lock().unwrap().extend_from_slice(&buf[..n]),
+            }
+        }
+        cl.store(true, Ordering::SeqCst);
+    });
+    let upstream_ca = PerRunCa::generate().unwrap();
+    let (proxy_addr, _) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        addr,
+        roots_of(&upstream_ca),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let resp = direct_request_to_eof(proxy_addr, 0).await;
+    assert!(resp.starts_with("HTTP/1.1 504"), "{resp}");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(closed.load(Ordering::SeqCst), "upstream was not dropped");
+    assert!(!contains(&captured.lock().unwrap(), TEST_SECRET));
+    // The slot was released too.
+    assert!(pg_grant(&harness, 2).is_ok());
+}
+
 // ---------------------------------------------------------------------------
 // TEST 8: Supported client and refusal matrix exposure
 // ---------------------------------------------------------------------------
