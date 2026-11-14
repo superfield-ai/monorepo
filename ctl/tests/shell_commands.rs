@@ -485,8 +485,7 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
         "import {} --force\nadd-feature later \"a later problem\" feature/later\nexit\n",
         backup.display()
     );
-    // `import` is gate-family: a real scratch flowd grants it
-    // (`flowd-gate-authority`).
+    // `import` is plan-only; the scratch flowd grant is harmless and unused.
     let out = session_with_flowd_grant(&repo, &store, &["import"], &script);
     let said = stdout(&out);
     assert!(
@@ -516,8 +515,10 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// **`flowd-gate-authority`.** The shell routes a gate-family line to
-/// flowd exactly the way `run()` routes the command line. With no flowd
+/// **`flowd-gate-authority`.** A gate-family line in the shell reaches flowd
+/// exactly as it does on the command line. `release-tag` stands for the family
+/// since `set-ci`, `import` and the other plan-only commands left it
+/// (`forgectl-gate-authority-not-caller-chosen`). With no flowd
 /// running (this test starts none), the refusal is the fixed "flowd is not
 /// running or not reachable" message (`docs/technical/daemon.md` §4). Checks both halves: the refusal names
 /// the command, and — because a refusal inside the shell must not end the
@@ -538,18 +539,19 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
     let out = session_without_flowd(
         &repo,
         &store,
-        "set-ci auth --green true\n\
+        "release-tag g 1.0.0 --sha 0123456789abcdef0123456789abcdef01234567\n\
          add-feature after \"a later problem\" feature/after\n\
          exit\n",
     );
-    let said = stdout(&out);
+    // The refusal comes from the command's own arm now, so it is on stderr.
+    let said = format!("{}{}", stdout(&out), stderr(&out));
     assert!(
         said.contains("flowd is not running or not reachable"),
         "the shell must print the same flowd-unreachable refusal the command line does:\n{}",
         said
     );
     assert!(
-        said.contains("forgectl set-ci"),
+        said.contains("forgectl release-tag"),
         "and name the command that needed it:\n{}",
         said
     );
@@ -569,7 +571,7 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
     let after = stdout(&forgectl(&repo, &store, &["show-feature", "auth"]));
     assert!(
         !after.contains("green=true") && after.contains("green=false"),
-        "the refused set-ci must not have touched the feature:\n{}",
+        "the refused release-tag must not have touched the feature:\n{}",
         after
     );
 
@@ -583,10 +585,8 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
 #[test]
 fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
     let (root, repo, store) = repo_and_store("import-no-file");
-    // A real scratch flowd grants `import` so this exercises `import`'s own
-    // "stdin is the command stream" refusal rather than the gate authority
-    // check ahead of it — `import` has needed gate authority since
-    // `gate-sha-binding` (`flowd-gate-authority`).
+    // `import` is plan-only, so this exercises its own "stdin is the command
+    // stream" refusal; the scratch flowd grant is harmless and unused.
     let out = session_with_flowd_grant(
         &repo,
         &store,
