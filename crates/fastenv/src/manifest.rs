@@ -19,7 +19,7 @@
 //   - the EXECUTOR (issue #822, crate::ci_executor) runs the job graph;
 //   - the GHA IMPORTER/ADAPTER (issue #823, crate::ci_import) round-trips
 //     `.github/workflows/*.yml` <-> `CiManifest`;
-//   - the VALIDATION/GATE hook (issue #824, crate::ci_gate) enforces the four
+//   - the VALIDATION/GATE hook (issue #824, crate::manifest_lint) enforces the four
 //     test-coverage invariants + the ci-taxonomy classification.
 //
 // Those three seams live in their own modules so the downstream features own
@@ -472,7 +472,8 @@ mod tests {
     /// COMPILE-SAFE and usable as trait objects, WITHOUT asserting any real
     /// behaviour (calling them is the downstream issues' job — the stubs panic
     /// via `unimplemented!`). This is the disjoint-surface guard: each seam is
-    /// referenceable from the schema crate.
+    /// referenceable from the schema crate. The seams sit behind the `redesign-pending` feature.
+    #[cfg(feature = "redesign-pending")]
     #[test]
     fn seams_are_wired_and_compile_safe() {
         let _executor: Box<dyn crate::ci_executor::CiExecutor> =

@@ -18,22 +18,27 @@
 //!     instead of substituting polling.
 //!   - Run repository-required fast gates and the applicable feature/profile CI.
 
+// The two version 0 service tests below need the `redesign-pending` feature (service::v0, registry, du).
+#[cfg(feature = "redesign-pending")]
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
+#[cfg(feature = "redesign-pending")]
 use fastenv::du;
+#[cfg(feature = "redesign-pending")]
 use fastenv::quota::admission::{AdmissionError, StorageCapability};
 use fastenv::quota::bounded_scratch::{
     storage_capability_matrix, AuthorityLevel, BoundKind, BoundedScratch, EnforcementMode,
     HeadroomTestBench, StorageDomainHeadroom, StorageMechanism,
 };
-use fastenv::quota::{
-    check_hostile_writer_admission, is_hostile_writer_profile, measure_partition,
-    operator_prerequisites,
-};
+#[cfg(feature = "redesign-pending")]
+use fastenv::quota::{check_hostile_writer_admission, is_hostile_writer_profile};
+use fastenv::quota::{measure_partition, operator_prerequisites};
+#[cfg(feature = "redesign-pending")]
 use fastenv::registry::{ForkEntry, QuotaMode, Registry};
+#[cfg(feature = "redesign-pending")]
 use fastenv::service::{self, Request, Response, TaskLimits};
 
 fn tmp() -> TempDir {
@@ -223,6 +228,7 @@ fn three_domain_storage_partition_accounting() {
     assert!(part.check_limits(5000, 2).is_err());
 }
 
+#[cfg(feature = "redesign-pending")]
 #[test]
 fn hostile_writer_profile_refusal_without_proven_hard_bounds() {
     // 1. Admission ledger level
@@ -295,6 +301,7 @@ fn hostile_writer_profile_refusal_without_proven_hard_bounds() {
     }
 }
 
+#[cfg(feature = "redesign-pending")]
 #[test]
 fn service_du_measures_writable_layers_volumes_and_spools() {
     let d = tmp();

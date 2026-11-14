@@ -41,9 +41,17 @@ use rustix::fd::{FromRawFd, OwnedFd};
 use rustix::ioctl::{Getter, Opcode, Setter};
 use serde::{Deserialize, Serialize};
 
-// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: library code importing `registry`; a delete or
-// feature flag of that module (lib.rs marker) forces this import and its uses to change.
-use crate::registry::QuotaMode;
+// Quota enforcement mode for a fork, and the upper-layer walk. Both moved here from the
+// `redesign-pending` modules registry and du, which re-export them, so the default build's storage
+// accounting imports no gated module (crates/fastenv/docs/architecture.md, "The redesign-pending
+// feature").
+/// Quota enforcement mode for a fork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaMode {
+    Soft,
+    Hard,
+}
 
 // ---------------------------------------------------------------------------
 // Three-domain storage partition accounting
@@ -153,11 +161,62 @@ pub fn measure_partition(root: &Path, fork_id: &str) -> std::io::Result<StorageP
     let ws = fork_dir.join("workspace");
     let spool = fork_dir.join("spool");
 
-    let (up_b, up_i) = crate::du::walk_upper_stats(&upper).unwrap_or((0, 0));
-    let (ws_b, ws_i) = crate::du::walk_upper_stats(&ws).unwrap_or((0, 0));
-    let (sp_b, sp_i) = crate::du::walk_upper_stats(&spool).unwrap_or((0, 0));
+    let (up_b, up_i) = walk_upper_stats(&upper).unwrap_or((0, 0));
+    let (ws_b, ws_i) = walk_upper_stats(&ws).unwrap_or((0, 0));
+    let (sp_b, sp_i) = walk_upper_stats(&spool).unwrap_or((0, 0));
 
     Ok(StoragePartition::new(up_b, up_i, ws_b, ws_i, sp_b, sp_i))
+}
+
+/// Recursively walk `upper_dir` and return the total size of all regular
+/// files in bytes. Symlinks and directories are not counted. If `upper_dir`
+/// does not exist, 0 is returned (a fork with no writes has an empty or
+/// absent upper/).
+pub fn walk_upper_bytes(upper_dir: &Path) -> Result<u64> {
+    let (bytes, _) = walk_upper_stats(upper_dir)?;
+    Ok(bytes)
+}
+
+/// Recursively walk `upper_dir` and return (bytes, inodes) of all regular files.
+pub fn walk_upper_stats(upper_dir: &Path) -> Result<(u64, u64)> {
+    // Only an absent directory is empty. Any other failure to look (a parent made unreadable) is an error,
+    // never zero: the disk limit counts it as over (exec.rs `Watch::over`).
+    match std::fs::metadata(upper_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e).with_context(|| format!("stat: {}", upper_dir.display())),
+        Ok(_) => {}
+    }
+
+    let mut bytes: u64 = 0;
+    let mut inodes: u64 = 0;
+    walk_dir_stats_inner(upper_dir, &mut bytes, &mut inodes)?;
+    Ok((bytes, inodes))
+}
+
+fn walk_dir_stats_inner(dir: &Path, bytes: &mut u64, inodes: &mut u64) -> Result<()> {
+    // An unreadable directory returns Err. The disk limit (exec.rs `Watch::over`) counts that as over the
+    // limit, never as zero. Callers that only report usage (service.rs du, ci_executor, gc) read it as 0.
+    let entries = std::fs::read_dir(dir).with_context(|| format!("read_dir: {}", dir.display()))?;
+
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read dir entry in {}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("file_type: {}", path.display()))?;
+
+        if file_type.is_dir() {
+            walk_dir_stats_inner(&path, bytes, inodes)?;
+        } else if file_type.is_file() {
+            let meta = entry
+                .metadata()
+                .with_context(|| format!("metadata: {}", path.display()))?;
+            *bytes += meta.len();
+            *inodes += 1;
+        }
+    }
+
+    Ok(())
 }
 
 /// Explicit documentation of operator prerequisites for bounded storage.

@@ -7,7 +7,7 @@
 #   scripts/ci-gates.sh platform  fast, plus Platform's tests, git round trip and smoke only (the platform CI profile)
 #   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, and the fastenv manifest gate (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
-#   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
+#   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace and the fastenv redesign-pending feature (developer host)
 #
 # Each step prints its name. The script stops at the first failure and exits
 # non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
@@ -439,11 +439,11 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" --check-builds
   rm -f "$edges_meta" "$edges_nodes"
 
-  # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this step goes, or fastenv's manifest module
-  # stays, if the owner deletes or flags the manifest module (crates/fastenv/src/lib.rs).
   step "fastenv manifest gate"
   # fastenv's static gate on the committed example CI manifest. It rejects a manifest that would
-  # report a false green. It reads one file and needs no database or network.
+  # report a false green. It reads one file and needs no database or network. It runs the default
+  # build: `manifest` and its static gate (`manifest_lint`) stay out of the `redesign-pending` feature
+  # (docs/engineering-strategy.md section 8, "Orphan code decisions").
   cargo run -q -p fastenv --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
 fi
 
@@ -716,6 +716,14 @@ if [ "$mode" = "full" ]; then
   # `ci` above for the set that never skips.
   step "cargo test"
   cargo test --workspace
+
+  step "fastenv redesign-pending feature"
+  # FastEnv's command-line-only modules and its version 0 socket sit behind the non-default cargo
+  # feature `redesign-pending`, so no default build, `fast` clippy or `ci` package run compiles them
+  # (docs/engineering-strategy.md section 8, "Orphan code decisions"; consumer: Stage 4 item 2, M6).
+  # This step builds, lints and tests fastenv with the feature on. No other mode runs it.
+  cargo clippy -p fastenv --all-targets --features redesign-pending -- -D warnings
+  cargo test -p fastenv --features redesign-pending
 fi
 
 end_step

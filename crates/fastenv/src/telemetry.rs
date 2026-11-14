@@ -28,9 +28,12 @@ use anomaly::trace::{random_hex, TraceContext};
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
-// SCOUT(orphan-code-keep-or-delete-decisions) EDIT: library code importing `exec`; a delete or
-// feature flag of that module (lib.rs marker) forces this import and its uses to change.
-use crate::exec::{self, ExecOptions, Outcome};
+// The exec span of the version 0 seam (`exec_traced`) wraps `crate::exec`, a `redesign-pending` module,
+// so it lives in the gated child module below. The default build's span code imports no gated module.
+#[cfg(feature = "redesign-pending")]
+mod exec_span;
+#[cfg(feature = "redesign-pending")]
+pub use exec_span::exec_traced;
 
 /// The one variable a job inherits from fastenv. The caller passes it too.
 pub const TRACEPARENT: &str = "TRACEPARENT";
@@ -389,44 +392,19 @@ pub fn traced<T>(
     result
 }
 
-/// Run an exec and emit its span. `opts.trace` supplies the trace. Without it
-/// this is `exec::run_exec_outcome`.
-pub fn exec_traced(
-    tel: &Telemetry,
-    fork_id: &str,
-    command: &[String],
-    root: &Path,
-    opts: &ExecOptions,
-) -> Result<Outcome> {
-    let Some(job) = opts.trace.as_ref() else {
-        return exec::run_exec_outcome(fork_id, command, root, opts);
-    };
-    let start = now_nanos();
-    let result = exec::run_exec_outcome(fork_id, command, root, opts);
-    let secrets: Vec<String> = opts
-        .secret_leases
-        .iter()
-        .map(|l| l.secret_value.clone())
-        .collect();
-    record_exec(tel, job, start, &result, &secrets);
-    result
-}
-
+/// Emit the exec step's span: the job's exit code, the launch error if it never ran, and the cgroup
+/// usage. The `exec` span id is the job's own, so a job's children nest under it. Its one caller outside
+/// the tests is `exec_span::exec_traced`, behind the `redesign-pending` feature.
+#[cfg_attr(not(feature = "redesign-pending"), allow(dead_code))]
 fn record_exec(
     tel: &Telemetry,
     job: &JobTrace,
     start: i64,
-    result: &Result<Outcome>,
+    exit_code: i32,
+    error: Option<String>,
+    usage: Option<&CgroupUsage>,
     secrets: &[String],
 ) {
-    let (exit_code, error, usage) = match result {
-        Ok(o) => (
-            o.exit_code,
-            o.stopped.as_ref().map(|r| r.to_string()),
-            o.usage.as_ref(),
-        ),
-        Err(e) => (1, Some(format!("{e:#}")), None),
-    };
     tel.emit(
         job,
         StepRecord {
@@ -543,12 +521,8 @@ mod tests {
         })
         .unwrap_err();
         let d = usage_dir();
-        let out = Outcome {
-            exit_code: 0,
-            stopped: None,
-            usage: Some(CgroupUsage::read(d.path())),
-        };
-        record_exec(&tel, &j, now_nanos(), &Ok(out), &[]);
+        let usage = CgroupUsage::read(d.path());
+        record_exec(&tel, &j, now_nanos(), 0, None, Some(&usage), &[]);
         let spans = collect(&keep, &tel);
         let mut names: Vec<_> = spans.iter().map(|s| s.name.as_str()).collect();
         names.sort();
@@ -596,12 +570,7 @@ mod tests {
     fn a_nonzero_exit_is_a_failing_span_that_passes_the_check() {
         let keep = Keep::default();
         let tel = Telemetry::with_sink(keep.clone());
-        let out = Outcome {
-            exit_code: 3,
-            stopped: None,
-            usage: None,
-        };
-        record_exec(&tel, &job(), now_nanos(), &Ok(out), &[]);
+        record_exec(&tel, &job(), now_nanos(), 3, None, None, &[]);
         let spans = collect(&keep, &tel);
         assert_eq!(spans[0].status_code, 2);
         assert_eq!(spans[0].attributes[EXIT_CODE], 3);
@@ -614,8 +583,11 @@ mod tests {
         let tel = Telemetry::with_sink(keep.clone());
         let j = job();
         let secrets = vec![SECRET.to_owned()];
-        let failed: Result<Outcome> = Err(anyhow::anyhow!("launch failed with {SECRET} in argv"));
-        record_exec(&tel, &j, now_nanos(), &failed, &secrets);
+        let failed = format!(
+            "{:#}",
+            anyhow::anyhow!("launch failed with {SECRET} in argv")
+        );
+        record_exec(&tel, &j, now_nanos(), 1, Some(failed), None, &secrets);
         let spans = collect(&keep, &tel);
         assert_eq!(spans.len(), 1);
         let text = format!("{:?}", spans);

@@ -13,6 +13,8 @@
 > 12 states the CI backend rule. Section 10 records the isolation decision
 > (OD-5, option (c), the fastenv host grant), and
 > [redesign-architecture.md](redesign-architecture.md) holds the redesign.
+> Section 13 names the cargo feature `redesign-pending` that keeps the
+> command-line-only modules out of the default build.
 
 ## 1. Overview
 
@@ -600,3 +602,24 @@ default). The docker backend reaches the same store. The registry is pull-only
 and digest-only, keeps upstream repository paths, and is off unless flowd's
 node config has an `oci_registry:` section. The redesign says what fastenv does
 when it is off.
+
+## 13. The redesign-pending feature
+
+Owner rule, 14 November 2026: exclude from default builds and tests, never delete code. The FLAG row for FastEnv in [docs/engineering-strategy.md](../../../docs/engineering-strategy.md) section 8, "Orphan code decisions", applies it here (`fastenv-cli-only-modules-behind-cargo-feature`).
+
+**What the feature holds.** The cargo feature `redesign-pending` of `crates/fastenv` is off by default. It holds 27 of the 28 modules that only the `fastenv` command line or tests reach (review chapter 6, `docs/code-reviews/20261111-2007-fable/06-fastenv-ccsd.md:49`). They are `fork`, `exec`, `diff`, `du`, `discard`, `gc`, `boundary`, `bench`, `doctor`, `ci_executor`, `ci_import`, `ci_gate`, `deployment`, `container_runtime`, `host_control_plane`, `host_ebpf`, `guest_ebpf`, `guest_harness`, `registry`, `build_base`, `export_patch`, `mount_path`, `parity_check` (declared in `src/main.rs`), `e2e_smoke`, `privileged_harness`, `security_regression` and `efficiency`. It also holds the version 0 socket that serves fork, exec, diff and du (`src/service/v0.rs`), the exec span that wraps `exec` (`src/telemetry/exec_span.rs`), and every `fastenv` verb over these modules. Sections 1 to 9 and 11 above describe this code.
+
+**Its consumer.** Stage 4 item 2 still names `fork`, `exec`, `diff` and `du` for a service seam Platform calls, milestone M6. The [PRD](prd.md) calls these mechanisms redesign-pending (section 0.2). That consumer turns the feature on. Until then no default build compiles them.
+
+**What stays in the default build.** The live version 1 server, and every crate that links fastenv (`melt-runtime`, `melt-quic`, `melt-cli`, `ccsd-core`), build with default features only. `cargo tree -e features -i fastenv --workspace` shows no dependent that turns `redesign-pending` on. The default `fastenv` binary keeps `serve`, `watchdog`, `issue-watcher-token`, `probe` and `lint-manifest`. Its `serve` has no version 0 socket, so it needs `--wire-socket` and `--wire-config`. The items the default build borrowed from gated modules moved into default modules, and the gated modules re-export them:
+
+| Item                                                                                                     | Was in                                | Now in                                               |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------- |
+| `QuotaMode`                                                                                              | `registry`                            | `quota`                                              |
+| `walk_upper_bytes`, `walk_upper_stats`                                                                   | `du`                                  | `quota`                                              |
+| The static manifest gate (`run_lint`, `StaticManifestGate`, `GateRule`, `GateViolation`, `ManifestGate`) | `ci_gate`                             | `manifest_lint`                                      |
+| The exec span record (`record_exec`)                                                                     | `telemetry`, typed on `exec::Outcome` | `telemetry`, typed on its exit code, error and usage |
+
+`manifest` and `manifest_lint` stay in the default build, because the fast gate runs `fastenv lint-manifest` ("fastenv manifest gate" in `scripts/ci-gates.sh`). `launcher::health` defines its own probe kinds and states and imports nothing from `deployment`. No default-build file imports a gated module.
+
+**Where it is built and tested.** The `fast` clippy and the `ci` package run use default features, so they leave the feature out. The step "fastenv redesign-pending feature" of `scripts/ci-gates.sh full` lints and tests fastenv with the feature on. Tests that need it say so: `tests/gha_adapter.rs`, `tests/service_seam.rs` and the benches `container_runtime` and `fork_latency` declare `required-features`. Mixed test files mark the tests that need it with `#[cfg(feature = "redesign-pending")]`.

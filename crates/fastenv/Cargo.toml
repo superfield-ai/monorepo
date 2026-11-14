@@ -16,6 +16,12 @@ path = "src/main.rs"
 name = "fastenv-ns"
 path = "src/bin/fastenv-ns.rs"
 
+# The efficiency benchmark reads `fastenv::efficiency`, a `redesign-pending` module.
+[[bin]]
+name = "efficiency-bench"
+path = "src/bin/efficiency-bench.rs"
+required-features = ["redesign-pending"]
+
 # Library target exposes modules for benchmarks and integration tests.
 [lib]
 name = "fastenv"
@@ -23,13 +29,16 @@ path = "src/lib.rs"
 
 # Benchmark binaries — require criterion.
 # Run with: cargo bench --features youki
+# Both read `fastenv::container_runtime`, a `redesign-pending` module.
 [[bench]]
 name = "container_runtime"
 harness = false
+required-features = ["redesign-pending"]
 
 [[bench]]
 name = "fork_latency"
 harness = false
+required-features = ["redesign-pending"]
 
 # e2e_runtime is replaced by fork_latency (issue #121); file is a tombstone.
 [[bench]]
@@ -48,6 +57,14 @@ youki = ["dep:libcontainer"]
 # by default (prd.md section 0): fastenv never reaches for Docker unless a caller
 # selects it. It adds no dependency.
 docker = []
+# The command-line-only modules (fork, exec, diff, du, registry, the deployment tier, the CI manifest
+# executor and the rest; src/lib.rs names all 26, and parity_check in src/main.rs), the version 0 socket
+# that serves fork, exec, diff and du (src/service/v0.rs), and the command-line verbs over them. Off by
+# default: the live server and every crate that links fastenv build without it. Its consumer is the
+# service seam of Stage 4 item 2, milestone M6 (docs/engineering-strategy.md section 8, "Orphan code
+# decisions"). `scripts/ci-gates.sh full` builds and tests it ("fastenv redesign-pending feature").
+# It adds no dependency.
+redesign-pending = []
 
 [dependencies]
 libcontainer = { version = "0.7", optional = true }
@@ -97,6 +114,18 @@ ccsd-protocol = { path = "../../ccsd/crates/protocol" }
 # request head. A spec-bound codec, imported, never written here ("Buy versus build",
 # step 5); the version hyper already brings into the lock.
 httparse = "1.10"
+
+# Integration tests that exercise only `redesign-pending` code: the GitHub Actions adapter in
+# ci_import, and the version 0 socket of `fastenv serve` (service::v0). Mixed files gate their own tests with #[cfg(feature = "redesign-pending")].
+[[test]]
+name = "gha_adapter"
+path = "tests/gha_adapter.rs"
+required-features = ["redesign-pending"]
+
+[[test]]
+name = "service_seam"
+path = "tests/service_seam.rs"
+required-features = ["redesign-pending"]
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

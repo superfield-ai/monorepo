@@ -68,13 +68,8 @@ pub struct BaseEntry {
     pub cache_lower_paths: Vec<PathBuf>,
 }
 
-/// Quota enforcement mode for a fork.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum QuotaMode {
-    Soft,
-    Hard,
-}
+// QuotaMode moved to `crate::quota` (a default module) because the version 1 server borrows it.
+pub use crate::quota::QuotaMode;
 
 /// Metadata for a writable fork (copy-on-write overlay).
 #[derive(Debug, Clone, Serialize, Deserialize)]

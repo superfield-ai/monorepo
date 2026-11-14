@@ -1200,6 +1200,8 @@ fn grant_host_no_orphan_survives_a_killed_parent() {
 /// user namespace (G-3) and pivots into it (I-1). The job reads the base and
 /// cache layers, cannot write the fork root or any path outside its workspace
 /// and /tmp (read-only root plus Landlock), and discard leaves nothing behind.
+// fork, registry and discard are `redesign-pending` modules.
+#[cfg(feature = "redesign-pending")]
 #[test]
 fn grant_host_an_overlay_fork_runs_rootless_and_discards_clean() {
     if !grant_host("grant_host_an_overlay_fork_runs_rootless_and_discards_clean") {

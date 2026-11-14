@@ -35,6 +35,7 @@ mod main {
             env!("CARGO_BIN_EXE_fastenv")
         }
 
+        #[cfg(feature = "redesign-pending")]
         fn hermetic_contract() -> TestContract {
             TestContract {
                 min_executed_tests: 0,
@@ -58,6 +59,8 @@ mod main {
         /// `fastenv::ci_executor::run_manifest` inside `main()` reaches the
         /// operating system as a non-zero process exit code, not just an
         /// in-process `Result`.
+        // `fastenv run-manifest` is a `redesign-pending` verb.
+        #[cfg(feature = "redesign-pending")]
         #[test]
         fn run_manifest_cli_nonzero_on_failed_job() {
             let tmp = tempfile::tempdir().expect("tempdir");
