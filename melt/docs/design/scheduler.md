@@ -209,7 +209,21 @@ The server checks the caller before it reads any of a call's body. `WorkerApiSer
 - **Controller calls** (`worker.drain`, `worker.finish`): the caller's certificate fingerprint must be enrolled as a `ControllerBinding { tenant }` matching the target worker's tenant, and the target `(tenant, agent_type, worker_id, incarnation)` must match the enrolled `WorkerBinding` before `Queue::begin_drain` or `Queue::finish_drain` runs. A worker certificate is never allowed to drain another worker.
 - **Enrollment calls** (`worker.enroll`, `worker.revoke`): the caller must be an enrolled `ControllerBinding` of the request's tenant. See "Replica credentials".
 
-<!-- SCOUT(melt-queue-tenant-scope-scout) DOC: decision pending: the list above reads as tenant isolation, but `task_queue` and `worker_registry` have no tenant column and controller reads and `worker.enroll` act by agent type (MELT-N-6). Record here one decision: one queue per tenant, or a tenant column with the schema change (filed as a feature with a defeat run), and name the test that would fail if a second tenant's controller read the first's queue, or state that none exists. -->
+### Tenant scope of the queue
+
+Decision, 14 November 2026 (feature `melt-queue-tenant-scope-scout`, review finding MELT-N-6): one queue per tenant. The tenant in a `WorkerBinding` or `ControllerBinding` is a check on the caller, not a column in the store. `task_queue` and `worker_registry` have no tenant column and gain none. The list above is therefore isolation of callers within one tenant's queue, and it is isolation between tenants only when each tenant has its own API server and database.
+
+Evidence that no planned deployment puts two tenants' callers on one queue:
+
+- The deploy spec names one `queue_api.tenant` per deployment (`docs/design/deploy.md`, "Worker scaling"). Each deployment has its own fastenv deployment, its own API server and its own database.
+- At this revision only test code calls `enroll_controller` (`crates/melt-queue/src/api.rs`). Each such test enrolls one tenant, except the transport test named below, which enrolls two on one handler to show a refusal.
+- Platform's one shared table is the billing usage queue (`platform/src/billing.rs`, "Queue"). Its rows carry every tenant's usage and one Platform-owned worker drains it. No tenant controller or tenant worker certificate is enrolled against it, so no tenant caller can reach it.
+
+Where the code reads by agent type alone, because of this decision: `Queue::pending_count` (`crates/melt-queue/src/views.rs`), `Queue::list_workers` and `Queue::idle_workers` (`registry.rs`), `Queue::has_runnable` and `Queue::authorize_wake` (`registry.rs`), the claim query (`lib.rs`, `Queue::claim_as`) and `handle_pending`, `handle_workers`, `handle_idle`, `handle_enroll` (`api.rs`). Each is correct for one tenant per queue. Each would leak across tenants if two tenants shared a queue.
+
+Defeat check: no test makes a second tenant's controller read the first tenant's queue, and none can fail today, because the store has no tenant to separate. The one cross-tenant test is `caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with_defeat_run` (`crates/melt-worker/tests/transport.rs`). It refuses a tenant B controller's `worker.drain` of a tenant A worker, and it never reads a queue.
+
+Reopen condition: a deployment that serves two tenants from one API server and one database. That change needs a tenant column, a tenant argument on every query above, and a cross-tenant defeat test. File it then as its own feature. No schema feature is filed now.
 
 ## Replica credentials
 

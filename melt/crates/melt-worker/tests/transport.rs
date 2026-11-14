@@ -479,8 +479,6 @@ fn real_api_and_registered_worker_processes_execute_without_db_credentials() {
         || {
             let accepting = env
                 .queue
-                // SCOUT(melt-queue-tenant-scope-scout) EDIT: forced to change if list_workers gains a tenant argument
-                // (the same call recurs later in this file and in tests/payload_handoff.rs).
                 .list_workers("coder")
                 .unwrap()
                 .iter()
@@ -689,9 +687,6 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         assert_eq!(st, 403, "mismatched scope must be refused: {bad_body}");
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) TEST: no test has a controller read another tenant's queue
-    // (scheduler.pending, scheduler.workers, scheduler.idle) or enroll for another agent type; the defeat test for the
-    // decision goes here (state none exists in the decision).
     // Controller from tenant_b attempting to drain worker-a in tenant_a is refused with 403.
     let ctrl_b = QuicControllerClient::connect(
         env.addr(),
