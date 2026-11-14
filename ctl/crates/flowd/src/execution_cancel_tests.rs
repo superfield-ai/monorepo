@@ -307,3 +307,62 @@ fn cancel_answers_stopping_without_waiting_for_a_slow_step_teardown() {
     assert_eq!(engine.cancel_attempt(execution_id).unwrap(), AttemptStatus::Cancelled);
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// `forge-flowd-execution-probe-cancel-tests-fail`: cancelling a prepared
+/// attempt answers `STOPPING` (`RunningStep`) without waiting for a slow
+/// workspace removal. The attempt ends `Cancelled`, slot freed, only after
+/// the removal finishes.
+#[test]
+fn cancel_of_a_prepared_attempt_does_not_wait_on_slow_workspace_removal() {
+    let root = scratch_root("cancel-prepared-slow-removal");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]),
+    );
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+    let engine = Arc::new(h.engine);
+    engine.arm_background_cancel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_hook = Arc::clone(&entered);
+    *engine.workspace_removal_hook.lock().unwrap() = Some(Arc::new(move || {
+        entered_hook.store(true, Ordering::SeqCst);
+        // Held open past the 5 s control deadline's worth of any real wait.
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
+    }));
+    let begun = engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap();
+    let execution_id = begun.execution_id;
+
+    let cancel_engine = Arc::clone(&engine);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        done_tx.send(cancel_engine.cancel_attempt(execution_id)).unwrap();
+    });
+    let answered = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+    let answered = answered.expect("cancel of a prepared attempt waited on workspace removal");
+    assert_eq!(answered.unwrap(), AttemptStatus::RunningStep);
+    // Removal is blocked: nothing is settled and the slot is not free.
+    assert_ne!(engine.get_attempt(execution_id).unwrap().status, AttemptStatus::Cancelled);
+    // A second cancel while stopping also answers at once.
+    assert_eq!(engine.cancel_attempt(execution_id).unwrap(), AttemptStatus::RunningStep);
+
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if engine.get_attempt(execution_id).unwrap().status == AttemptStatus::Cancelled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out after 60s waiting for the attempt to settle Cancelled after removal"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(entered.load(Ordering::SeqCst));
+    std::fs::remove_dir_all(&root).ok();
+}
