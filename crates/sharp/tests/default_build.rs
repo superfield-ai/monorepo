@@ -15,7 +15,15 @@ fn sharp(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn a_gated_verb_is_refused_by_name_in_the_default_build() {
-    for verb in ["land", "task", "mono", "projection", "undo", "clone", "read"] {
+    for verb in [
+        "land",
+        "task",
+        "mono",
+        "projection",
+        "undo",
+        "clone",
+        "read",
+    ] {
         let out = sharp(&[verb, "--help"]);
         assert_eq!(out.status.code(), Some(1), "{verb} must be refused");
         let err = String::from_utf8_lossy(&out.stderr);
