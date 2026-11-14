@@ -1,12 +1,10 @@
 # Superfield
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below calls Superfield the on-prem Forge appliance of `docs/prd.md`; the appliance crates were removed on 2 November 2026 and the strategy sells a hosted Platform. Change it with the owner's PRD decision (rewrite, or retire with a pointer to `platform/docs/prd.md`), as must "The sections below describe the Forge" and "The product requirements in `docs/prd.md` still stand" further down. -->
-
-**Superfield is a software-factory appliance — the Forge of [`docs/prd.md`](docs/prd.md): a self-contained system a company installs on infrastructure it controls, where AI agents run a continuous autonomous loop — planning, coding, testing, reviewing, deploying.**
+**Superfield is a hosted software delivery and application runtime service, Platform ([`platform/docs/prd.md`](platform/docs/prd.md)): a customer's agent makes Superfield a Git remote and pushes to it, and AI agents run a continuous autonomous loop — planning, coding, testing, reviewing, deploying.**
 
 It is built for companies with more than $10M in annual revenue that do not hire full-time engineers — a skeletal technical staff with a technical lead under whatever title (CIO, CTO, COO). The operational bar is IT-admin grade: administrable by the generalist who runs the company firewall and the Microsoft 365 tenant. Humans steer intent and approve **outcomes** — behavior demonstrations of completed changes, never code diffs; agents do the work.
 
-> **Terminology.** Earlier drafts called Superfield an "Agent IDE." That term is retired; this README uses the PRD's vocabulary — **Forge** (the appliance), **Studio** (the control panel). See the [Glossary](#glossary).
+> **Terminology.** Earlier drafts called Superfield an "Agent IDE" and later an on-prem "Forge" appliance. Both are retired (the appliance crates were removed on 2 November 2026). See the [Glossary](#glossary).
 
 ---
 
@@ -28,37 +26,34 @@ This repository is a monorepo with one Cargo workspace. The plan of record is [`
 
 **Licensing.** `platform/` and `blueprint/` are proprietary and unpublished. Every other product is MIT or Apache-2.0 at the licensee's option. See [`LICENSE.md`](LICENSE.md). No open product may depend on `platform/`, or copy Blueprint rule text.
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below names the on-prem appliance the owner's PRD decision retires; reword or drop it with the PRD decision. -->
-
-The sections below describe the Forge, the on-prem appliance in `crates/`.
+The sections below describe the hosted Platform and the libraries it builds on, following [`docs/engineering-strategy.md`](docs/engineering-strategy.md).
 
 ---
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this section says Superfield ships as a self-contained on-prem appliance, which was removed on 2 November 2026; rewrite or retire it with the owner's PRD decision. -->
+## Phase 1 — Hosted Platform
 
-## Phase 1 — The Appliance
+Superfield is delivered as a hosted service at `app.superfield.co`, built on Melt (`platform/`, `melt/`). It is not an on-prem appliance: the on-prem Forge and its `sf-*` crates were removed on 2 November 2026, and the requirements in [`platform/docs/prd.md`](platform/docs/prd.md) replace the old `docs/prd.md`. No production host is chosen yet and no customer can pay, so Platform is not yet released (`docs/engineering-strategy.md` section 5, Stage 3 "Exit not met").
 
-Superfield ships as a self-contained **appliance**: a system that a company installs on infrastructure it controls — no cloud account and **no GitHub** (see `docs/technical-requirements.md`). The target install experience is an on-prem NAS/firewall appliance: a signed, checksummed release an IT generalist runs and administers through Studio. That installer is a **planned requirement, not yet shipped** — today the binary is built from source via the developer path below. The binary is the Forge described in [`docs/prd.md`](docs/prd.md): the knowledge base, project management, and CI orchestration in one process, backed by one store.
+| Layer        | What it does                                                                                                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Platform** | The Git remote, onboarding, billing and the agent Dave (`platform/`).                                                                                                                             |
+| **Melt**     | The application framework Platform runs on: HTTP, QUIC, data, auth, jobs, deploy (`melt/`).                                                                                                       |
+| **fastenv**  | The execution environment for isolated tasks (`crates/fastenv`), with `melt-runtime` calling it as the one container launcher.                                                                    |
+| **ccsd**     | The credential daemon for secrets and approvals (`ccsd/`).                                                                                                                                        |
+| **Nexum**    | The knowledge-graph library (`crates/nexum`): documents, blocks, embeddings, page revisions. It has no consumer and is excluded from default builds and tests (owner decision, 14 November 2026). |
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: in the table below, the `fastenv` row calls it "the appliance's own execution environment" (`docs/prd.md` §9), and the Company brain row reads pages with the removed `superfield` binary; correct both with the PRD decision. -->
-
-| Layer             | What it does                                                                                                                                                                                                                                                                                    |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Company brain** | One PostgreSQL store unifying the knowledge base, embeddings, project graph, and transactional record; its knowledge-graph component is **Nexum** (`crates/nexum`). Knowledge pages (`prd`, `architecture`, `plan`, `strategy`, `technical`, `project`) are read with `superfield page <name>`. |
-| **fastenv**       | The appliance's own execution environment (`crates/fastenv`) for isolated workloads — no Kubernetes, Docker daemon, or k3s in the target state (`docs/prd.md` §9).                                                                                                                              |
-
-> **Retired prototype.** An earlier TypeScript/Bun orchestrator drove the loop over GitHub issues/PRs and deployed via k3s. It was scaffolding to prove the loop and is **not** part of the appliance; GitHub is never required. Its internals remain only in git history, and are not documented as appliance architecture (`docs/architecture.md`).
+> **Retired prototype.** An earlier TypeScript/Bun orchestrator drove the loop over GitHub issues/PRs and deployed via k3s. It was scaffolding to prove the loop. Its internals remain only in git history (`docs/architecture.md`).
 
 ## Phase 2 — Self-Improving App Platforms _(R&D)_
 
-The retired prototype leaned on Git and GitHub as its delivery plane. Phase 2 is the R&D successor: it replaces that plane with infrastructure purpose-built for agent iteration speed (the appliance itself already requires no GitHub — see Phase 1):
+The retired prototype leaned on Git and GitHub as its delivery plane. Phase 2 is the R&D successor: it replaces that plane with infrastructure purpose-built for agent iteration speed (Platform asks for no GitHub — see Phase 1):
 
 | Component   | Repo                                           | Role                                                                                                  |
 | ----------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | **Sharp**   | `crates/sharp` (imported into this repository) | Agent-native VCS, backwards-compatible with Git. Branching-free change tracking at sub-second cadence |
 | **FastEnv** | _(in active development — `crates/fastenv`)_   | Ultrafast container forking for sub-second CI inner loops — a fresh isolated env per test run         |
 
-> **Nexum** names exactly one thing: the knowledge-graph component of the company brain inside the appliance (see Phase 1 and the [Glossary](#glossary)). An earlier Phase-2 use of the name for an external synthetic-corpus repo is retired (2026-07-02): nothing learned inside a customer's brain crosses into another customer's — there is no cross-customer flywheel. (Sovereignty is directional positioning, not an absolute: data-at-rest stays on-prem, while inference transits the model API via the partner — decided 2026-07-03.)
+> **Nexum** names exactly one thing: the knowledge-graph library in `crates/nexum` (see the [Glossary](#glossary)). An earlier Phase-2 use of the name for an external synthetic-corpus repo is retired (2026-07-02): nothing learned inside a customer's brain crosses into another customer's — there is no cross-customer flywheel. (Sovereignty is directional positioning, not an absolute: data-at-rest stays on-prem, while inference transits the model API via the partner — decided 2026-07-03.)
 
 **The end goal: self-improving app platforms** — applications that continuously audit and improve themselves, with Superfield as the safe, observable, reversible runtime for autonomous self-modification.
 
@@ -66,7 +61,7 @@ The retired prototype leaned on Git and GitHub as its delivery plane. Phase 2 is
 
 | Term                           | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Forge / appliance / daemon** | One thing: the system the PRD describes, delivered through Melt and Platform (the `superfield` binary was removed on 2 November 2026). "Forge" is the PRD's name for it, "appliance" its delivery form, the daemon its supervised runtime.                                                                                                                                                                                          |
+| **Forge / appliance / daemon** | Retired terms for the on-prem system that `docs/prd.md` described. The `superfield` binary and the `sf-*` crates were removed on 2 November 2026. The product is now the hosted Platform (`platform/docs/prd.md`).                                                                                                                                                                                                                  |
 | **Studio / control panel**     | One surface: the control panel. The PRD says "control panel"; the routes say Studio. The `/studio/*` HTTP API of `crates/sf-serve` was removed on 2 November 2026; the browser UI in `packages/control` was retired, and Chord surfaces rendered by Wham replace it (`docs/engineering-strategy.md` section 3). Its primary mode (decided 2026-07-02) is batch review of completed candidate outcomes, not a live steering cockpit. |
 | **Nexum**                      | The knowledge-graph component of the company brain (`crates/nexum`): documents, blocks, embeddings, page revisions. The brain is broader than Nexum — source code, change history, and validation results live in the `sharp`/`forge` schemas. Nexum has no other current meaning, and no data crosses between customers' brains.                                                                                                   |
 | **Orchestrator**               | In the PRD, the CI job **orchestrator seed app** — the PRD's only bare use of the term; every other use must be qualified. Qualified uses here: the `orchestrator` schema and routes (daemon control); the retired TypeScript orchestrator (the prototype), whose `orchestrator/` directory is deleted.                                                                                                                             |
@@ -82,9 +77,7 @@ The `superfield` binary and the `sf-*` appliance crates behind it were removed o
 - A Rust toolchain (see `rust-version` in `Cargo.toml`).
 - `cargo build` builds the workspace: `nexum`, `sharp`, `fastenv`, and the imported products (Melt, Platform, Anomaly, CCSD, Wham, ctl).
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below must follow the owner's PRD decision for `docs/prd.md`. -->
-
-The product requirements in `docs/prd.md` still stand. They are delivered through Melt and Platform. See `docs/engineering-strategy.md` for the plan of record.
+`docs/prd.md` is retired. The product requirements are in `platform/docs/prd.md`. See `docs/engineering-strategy.md` for the plan of record.
 
 ---
 
@@ -108,9 +101,9 @@ source scripts/dev-env.sh
 crates/
   nexum/         Knowledge graph — documents, blocks, embeddings, page revisions
   sharp/         Agent-native VCS and semantic-merge gate
-  fastenv/       Appliance execution environment (workload isolation, no k3s)
+  fastenv/       Execution environment (workload isolation, no k3s)
 docs/
-  prd.md            Canonical product requirements
+  prd.md            Retired; points at platform/docs/prd.md
   technical-requirements.md  Required software, derived from the vision
-  architecture.md   Technical design of the appliance substrate
+  architecture.md   Technical design of the removed appliance substrate (history)
 ```
