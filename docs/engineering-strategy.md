@@ -896,8 +896,6 @@ A KEEP row names its consumer and milestone. A FLAG row keeps the code out of th
 
 The scout markers that name `orphan-code-keep-or-delete-decisions` in the code stay until the follow-up features land. Each follow-up feature removes the markers at its own sites.
 
-<!-- SCOUT(github-close-stale-issues-and-plan-issue) DOC: the Nexum decision in the "Orphan code decisions" subsection above must record issue 893 (`edge_semantic_search` has no `workspace_id` filter, `crates/nexum/src/query.rs`) before the owner closes 893. -->
-
 ## Appendix: customer milestones
 
 Platform's customer-facing milestones, merged here from the former `platform/docs/plan.md`. Each must be usable by itself. The stages in section 5 say in what order the upstream work unblocks them. M0B is Stage 0 and the start of Stage 1. M1 is Stage 2. M1B and M2 are Stage 3. M3, M5, and M6 are Stage 4. M4, M7, and M8 are Stage 5. M9 is Stage 6.
