@@ -100,8 +100,6 @@ fn merged_feature(name: &str, dirty: bool) -> (Fixture, Output) {
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-qm", "auth"]);
 
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the set-ci round trip is removed, grant only
-    // merge-feature here; the scratch flowd stays for merge-feature.
     let (socket, _log_root) = start_scratch_flowd_granting(&["set-ci", "merge-feature"], None);
     let xdg = xdg_config_home_for(&socket);
     for args in [

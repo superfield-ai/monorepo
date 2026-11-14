@@ -198,15 +198,6 @@ fn run_shell(db: &mut Database, db_path: &Path, agent: Option<&str>) -> i32 {
                         .chain(args),
                 ) {
                     Ok(cli) => {
-                        // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: comment-only follow-up; the call
-                        // stays. Reword the comment below to match gate_precheck once its command list changes.
-                        // Entering the shell is not an escape hatch around
-                        // flowd: gate-family commands go to flowd here exactly
-                        // as `run` sends them.
-                        if let Err(failure) = gate_precheck(&cli.command, db.config()) {
-                            println!("{}", failure.message());
-                            continue;
-                        }
                         let outcome = execute_command(db, cli.command, agent, now_secs());
                         // A refusal inside the shell is reported on the line
                         // that caused it and nowhere else. The session's exit
@@ -480,19 +471,9 @@ pub fn run() {
     // or touch the plan store, so that a refused caller leaves no trace — no
     // bootstrap, no commit, no store where there was none.
     //
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: comment-only follow-up; the call stays. If
-    // the round trip is removed for set-ci, set-default-branch and import (gate.rs gate_precheck), reword the
-    // paragraph below to name only the commands gate_precheck still sends.
-    // `flowd-gate-authority`: `gate_precheck` sends the flowd round trip for
-    // the gate-family commands (`set-ci`, `set-default-branch`, `import`)
-    // whose request needs nothing the plan store would add; `merge-feature`
-    // is deliberately left alone here (see `gate_precheck`'s own doc
-    // comment) and resolved inside `cmd::completion`'s own arm, once the
-    // store is loaded and its request can be built. Nothing else is gated.
-    if let Err(failure) = gate_precheck(&cli.command, &config) {
-        eprintln!("{}", failure.message());
-        std::process::exit(failure.exit_code());
-    }
+    //
+    // `gate_precheck` is gone: no remaining gate-family command can be resolved
+    // before the store loads (`forgectl-gate-authority-not-caller-chosen`).
     // Handled before the normal load: importing is exactly how a database that
     // the running binary cannot read (a schema mismatch, most often) gets
     // recovered, so it must not depend on that load having already succeeded.
