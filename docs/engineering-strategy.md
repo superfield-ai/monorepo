@@ -234,8 +234,6 @@ The Blueprint rules change in `blueprint/` in this repository, and it merges lik
 
 ### Planner only, decided 30 October 2026
 
-<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below says this repository does not run `flowd`; `forgectl adopt-merged` starts flowd when the socket refuses (`ctl/src/fragments/gate.rs`). After the change, either adopt-merged, set-ci, set-default-branch and import need no flowd under planner only, or this paragraph says adopt-merged starts it. -->
-
 Owner decision 30 October 2026: for now forgectl is the planner and nothing else. This repository does not run `workctl` or `flowd`, and it does not use forgectl's CI, sync, or merge commands. The first dogfooding run (29 to 30 October) merged four features in six and a half hours and none in the last three. The postmortem is [docs/postmortems/2026-10-30-workctl-dogfood.md](postmortems/2026-10-30-workctl-dogfood.md). It lists what must be true before the loop is used again.
 
 What stays in force:
@@ -538,9 +536,9 @@ Nothing in forgectl gates plan edits. Any process that can run forgectl can add,
 
 **Capabilities removed, decided 4 November 2026.** The owner removed forgectl's `spec`, `plan`, and `replan` capability families and the `forgectl show-capabilities` command. They came from the `FORGECTL_CAPS` environment variable. Any agent could set that variable for itself at any time, so the gate protected nothing. forgectl no longer reads the variable for any decision. When it is set and not empty, forgectl prints one line to stderr saying it is ignored, and the command runs unchanged. A better gate for forgectl agents is future work. It needs a new owner decision, and `ctl/docs/technical/capability-grants.md` holds the options already weighed.
 
-<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below must state the truth: on a developer host the gate family is advisory, because the caller picks the daemon through FLOWD_SOCKET, XDG_CONFIG_HOME or HOME, and flowd only answers "done" while forgectl writes the plan itself. Record the owner decision here: remove the gate round trip for plan-only commands, or bind the socket path to a root-owned config the caller cannot redirect. -->
+`gate` is different and stays, but it is advisory on a developer host. flowd's policy file decides the gate-family commands (`merge-feature`, `release-tag`, and `pr merge`). A refusal exits 3 and names the policy file. flowd's policy on this host grants `gate` to the developer. The caller picks the daemon: `FLOWD_SOCKET`, `XDG_CONFIG_HOME` and `HOME` choose the socket, so a caller can point forgectl at a daemon it runs. For `merge-feature --no-push` flowd only answers `done` and forgectl writes the plan itself. The gate is not a security boundary until the socket is bound to a root-owned config the caller cannot redirect. That binding is future work and needs an owner decision.
 
-`gate` is different and stays. flowd's policy file decides the gate-family commands (`set-ci`, `merge-feature`, `adopt-merged`, `release-tag`, `set-default-branch`, `import`, and `pr merge`). A refusal exits 3 and names the policy file. flowd's policy on this host grants `gate` to the developer.
+**Plan-only commands leave the gate, change of 14 November 2026 (`forgectl-gate-authority-not-caller-chosen`).** `set-ci`, `adopt-merged`, `set-default-branch` and `import` no longer send a gate request. flowd only ever answered `done` for them and forgectl writes the plan or config in this process, so the round trip proved nothing (review findings CTL-N-5 and CTL-N-6). `adopt-merged` no longer starts flowd. This is the first of the two options the feature offered. Owner ratification of it is still to be recorded here. Until the ctl release that carries it is installed, the installed build still sends the round trip.
 
 The ctl release with this change is on `PATH` (forgectl 0.20.0). Run plan edits with no capability variable. Setting `FORGECTL_CAPS` does nothing.
 

@@ -144,11 +144,9 @@ pub fn resolve_gate(
     if request.command == "merge-feature" && !is_no_push_merge {
         resolve_merge_feature(&request, ctx, log_root, uid, pid, policy_entry, now)
     } else {
-        // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: for set-ci, set-default-branch,
-        // import, adopt-merged and a no-push merge flowd's whole answer is `done` and the caller writes the plan, so
-        // a stub socket answering `done` is indistinguishable (CTL-N-5). This arm stays: merge-feature --no-push
-        // still sends a gate request (ctl/src/cmd/completion.rs:465). Only the set-ci, set-default-branch, import and
-        // adopt-merged cases stop reaching it under the ctl-side option; under a root-owned-socket option nothing here changes.
+        // `merge-feature --no-push` is the one arm left whose whole answer is `done`: the caller writes the plan, so a
+        // stub socket answering `done` is indistinguishable (CTL-N-5). set-ci, set-default-branch, import and
+        // adopt-merged no longer reach flowd (`forgectl-gate-authority-not-caller-chosen`).
         // §7.1's table, second row: "Policy + audit only; returns `done`.
         // The caller performs the local write." — nothing else for flowd
         // to do for `set-ci`/`set-default-branch`/`import`,

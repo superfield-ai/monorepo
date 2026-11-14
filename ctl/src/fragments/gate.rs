@@ -1,24 +1,20 @@
-// SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: decision pending: if set-ci, set-default-branch, import and
-// adopt-merged leave the gate family, reword this header to name only the commands that still send a gate request.
 // --- Gate authority: flowd ---
 //
-// `flowd-gate-authority`: every gate-family command (`set-ci`,
-// `merge-feature`, `set-default-branch`, `import`) sends a `gate` request to
-// flowd over its unix socket, and nothing local decides it
-// (`docs/technical/daemon.md` §4, §7). This module is the client side of
+// `flowd-gate-authority`: the gate-family commands (`merge-feature`,
+// `release-tag`) send a `gate` request to flowd over its unix socket
+// (`docs/technical/daemon.md` §4, §7). `set-ci`, `adopt-merged`,
+// `set-default-branch` and `import` left the family
+// (`forgectl-gate-authority-not-caller-chosen`): this process writes the plan
+// and flowd only answered `done`. The gate is advisory on a developer host,
+// because the caller picks the daemon through `FLOWD_SOCKET`, `XDG_CONFIG_HOME`
+// or `HOME`. This module is the client side of
 // that: it builds the request, sends it, and turns the answer into the exit
 // code and message the caller (`run`/`run_shell`) owes.
 //
-// `merge-feature` is the one command this module does *not* fully resolve
-// on its own: flowd's own sequence for it (§7.1) needs the feature's head
-// sha, branch, and the caller's expected trunk tip — none of which exist
-// until the plan store is loaded — so [`gate_precheck`] deliberately leaves
-// it alone and `cmd::completion`'s `MergeFeature` arm calls [`send_gate`]
-// itself, once it has that data in hand. Every other gate-family command
-// needs nothing beyond its own CLI arguments, so `gate_precheck` resolves
-// them early, before
-// the plan store is even loaded, preserving the "a refused command must not
-// touch the store" property `run`'s own comment already documents.
+// `merge-feature` needs the feature's head sha, branch, and the caller's
+// expected trunk tip, none of which exist until the plan store is loaded, so
+// `cmd::completion`'s `MergeFeature` arm calls [`send_gate`] itself once it
+// has that data in hand.
 
 /// Why a gate request did not succeed, already carrying the exit code the
 /// caller owes (`docs/technical/daemon.md` §4's client-side mapping).
@@ -185,55 +181,6 @@ pub fn gate_project_name(config: &forge_core::config::Config) -> String {
         .unwrap_or_default()
 }
 
-/// The gate family's command name, spelled the way the wire protocol and
-/// `policy.yaml`'s `commands:` list both spell it.
-fn gate_command_name(command: &Commands) -> &'static str {
-    match command {
-        Commands::SetCi { .. } => "set-ci",
-        Commands::MergeFeature { .. } => "merge-feature",
-        Commands::ReleaseTag { .. } => "release-tag",
-        // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: drop adopt-merged (and set-ci,
-        // set-default-branch, import) from the gate-family classifier if their round trip is removed; keep in sync
-        // with is_gate_command in capabilities.rs and the gate_commands() test in tests/gate_authority.rs.
-        Commands::AdoptMerged { .. } => "adopt-merged",
-        Commands::SetDefaultBranch { .. } => "set-default-branch",
-        Commands::Import { .. } => "import",
-        other => unreachable!(
-            "gate_command_name called for a non-gate command: {:?}",
-            command_name(other)
-        ),
-    }
-}
-
-// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: trim the SetCi, AdoptMerged,
-// SetDefaultBranch and Import arms (and this doc comment's mention of the two id-less commands) in step with
-// gate_command_name above, or the unreachable! fallthrough is the only thing left to catch them.
-/// The feature id a gate command's request names — empty for the two
-/// commands with no single feature to name (`set-default-branch`, `import`),
-/// which only a wildcard `policy.yaml` `features:` entry can then match
-/// (`crates/flowd/src/policy.rs`'s `feature_matches`).
-fn gate_feature_id(command: &Commands) -> String {
-    match command {
-        Commands::SetCi { id, .. } => id.clone(),
-        Commands::MergeFeature { id, .. } => id.clone(),
-        Commands::ReleaseTag { group, .. } => group.clone(),
-        Commands::AdoptMerged { id, .. } => id.clone(),
-        Commands::SetDefaultBranch { .. } => String::new(),
-        Commands::Import { .. } => String::new(),
-        other => unreachable!(
-            "gate_feature_id called for a non-gate command: {:?}",
-            command_name(other)
-        ),
-    }
-}
-
-/// Whether this node's configuration names a flowd at all (a socket or an
-/// endpoint set by some layer above the built-in default). A node that names
-/// none has no protected executor.
-pub fn node_names_a_flowd(config: &forge_core::config::Config) -> bool {
-    config.flowd_socket.is_set() || config.flowd_endpoint.is_set()
-}
-
 /// Send one `gate` request to flowd and translate the answer.
 ///
 /// `repo` is the caller's own repository — `merge-feature`'s only use for
@@ -250,9 +197,6 @@ pub fn send_gate(
     feature_id: &str,
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: this lazy spawn starts flowd for every
-    // planner command that reaches send_gate (adopt-merged today); under planner only the plan-only commands must not
-    // reach here, or the strategy and AGENTS.md must say adopt-merged starts flowd.
     // `forgectl-merge-feature-spawns-flowd-like-run-ci`: a flowd that exited
     // for being idle is started here the same way `run-ci` and `ci-exec`
     // start it, on the first refused connect, so a loop that waited on CI does not
@@ -291,8 +235,6 @@ pub fn send_gate_with_spawn(
     let attempt = || send_gate_v1(config, command, feature_id, args.clone());
     // The first connect is the only one when flowd answers. Only a refused
     // connect starts flowd, so a reachable socket sees exactly one client.
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: the refused-connect branch below is
-    // where flowd gets spawned (CTL-N-6); drop the spawn for plan-only commands if the owner removes their round trip.
     match attempt() {
         Err(forge_core::bound::BoundError::Unreachable(first)) => {
             let spawned = ensure_reachable(socket);
@@ -450,54 +392,4 @@ pub fn send_gate_v2(
 
         Ok(output)
     })
-}
-
-// SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if set-ci, set-default-branch, import and
-// adopt-merged leave the gate family, reword this doc comment to name only the commands gate_precheck still sends, and
-// drop `Commands::AdoptMerged { .. }` from the early-return matches! below (it is listed only because it is gate-family today).
-/// Resolve the flowd gate check for `command`, for the four gate-family
-/// commands that carry everything their request needs in their own CLI
-/// arguments — `set-ci`, `set-default-branch`, `import`.
-/// `Ok(())` also covers every non-gate command (nothing to do) and
-/// `merge-feature` (deliberately left to `cmd::completion`'s own arm — see
-/// this module's doc comment).
-///
-/// Called early, before
-/// the plan store is loaded: a refused command must not touch the store,
-/// and none of these four needs one to build its request.
-pub fn gate_precheck(
-    command: &Commands,
-    config: &forge_core::config::Config,
-) -> Result<(), GateFailure> {
-    if !is_gate_command(command) {
-        return Ok(());
-    }
-    // `Commands::Pr { command: PrCommands::Merge { .. } }` is `pr merge`'s
-    // hidden gh-compatible alias for `merge-feature` (`cmd/pr.rs` dispatches
-    // it straight into the same `Commands::MergeFeature` arm), so it needs
-    // the plan-store data `merge-feature` itself needs and is deferred the
-    // same way, for the same reason.
-    if matches!(
-        command,
-        Commands::MergeFeature { .. } | Commands::ReleaseTag { .. } | Commands::AdoptMerged { .. }
-    ) || matches!(
-            command,
-            Commands::Pr {
-                command: crate::PrCommands::Merge { .. }
-            }
-        )
-    {
-        return Ok(());
-    }
-    // `set-default-branch` on a node that names no flowd has no protected
-    // executor to ask, so it needs no flowd client (`consumer-first-gate`).
-    if matches!(command, Commands::SetDefaultBranch { .. }) && !node_names_a_flowd(config) {
-        return Ok(());
-    }
-    let cmd_name = gate_command_name(command);
-    let feature_id = gate_feature_id(command);
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: set-ci, set-default-branch and import
-    // reach flowd here only to get `done` back before this process writes the plan; remove the round trip for them,
-    // or bind the socket to a root-owned config.
-    send_gate(config, cmd_name, &feature_id, serde_json::json!({})).map(|_| ())
 }
