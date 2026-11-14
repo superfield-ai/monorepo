@@ -678,8 +678,6 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/billing/eligibility/challenges", move |req| {
             credit(c1.clone(), req, "credit.device_challenge")
         })
-        // SCOUT(platform-anti-sybil-signals-scout) DOC: trace start: this route reaches `credit::decide`, which scores
-        // the browser, device and harness signals and then calls `bind_and_record`; cite these lines in the trace.
         .post("/v1/billing/eligibility", move |req| {
             credit(c2.clone(), req, "credit.decide")
         })

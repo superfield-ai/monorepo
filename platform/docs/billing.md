@@ -30,8 +30,6 @@ Browser attributes such as user agent and screen size are not sufficient proof. 
 
 **Abuse controls.**
 
-<!-- SCOUT(platform-anti-sybil-signals-scout) DOC: decision pending: "One tenant per signal" below says a second identity from the same device or harness installation "is refused credit", which holds only for an honest client (each signal is free to forge, `credit.rs`); state the forge cost of each signal and the expected loss per day at the $10 advance. -->
-
 <!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: "is refused credit" below holds only for an honest client and contradicts the open weaknesses this page lists; correct it, or name platform-anti-sybil-signals-scout as the change that settles it. -->
 
 - **One tenant per signal.** A signal that verifies is bound to the first tenant that presents it. The same signal from another tenant scores `reused` and no point. So a second identity from the same device or the same harness installation is refused credit. A signal that did not verify binds nothing.
@@ -44,7 +42,24 @@ Browser attributes such as user agent and screen size are not sufficient proof. 
 
 **Everyone else.** A decision below the threshold carries no offer. It carries the pay-as-you-go billing page instead. Without an advance the admission headroom is zero. So the first billable request answers `402` with that billing page before any work runs.
 
-<!-- SCOUT(platform-anti-sybil-signals-scout) DOC: decision pending: record the owner's dated decision here (accept the loss with a cap, add a signal the server can verify, or drop the advance) and name the feature filed for it. -->
+### Forgery cost and the owner decision
+
+Decision, 14 November 2026 (feature `platform-anti-sybil-signals-scout`, review finding PLAT-N-7). **The three signals cost nothing to forge, and "refused credit" above holds only for a client that replays a value.** A script that makes fresh values for every identity passes all three signals for every identity. Trace: `POST /v1/billing/eligibility` (`src/edge.rs`, the `credit.decide` route) calls `credit::decide` (`src/credit.rs`), which scores `browser_signal`, `device_signal` and `harness_signal` and then calls `bind_and_record`. `bind_and_record` refuses only a fingerprint that another tenant already holds, and a fresh value is never held.
+
+| Signal  | What a script supplies per identity                                                                                                         | Cost to forge                                                                                                                  | Where it is checked                   |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
+| Browser | A fresh P-256 key, paired and then proved through the browser-session routes                                                                | One key generation and about seven rate-limited open requests, with no human step                                              | `browser_signal` (`src/credit.rs`)    |
+| Device  | A second fresh P-256 key that is not an agent key, signing one device challenge                                                             | One key generation and one signature. The server cannot see where the key is held                                              | `device_signal` (`src/credit.rs`)     |
+| Harness | A supported harness name, any 16 to 128 character installation ID, and a version                                                            | A random string. The trust level is `reported` and no proof exists                                                             | `harness_signal` (`src/credit.rs`)    |
+
+The only per-identity cost is the open-route rate limit. It is per peer address, 60 requests per minute by default (`PLATFORM_OPEN_ROUTE_RATE`, `src/quota.rs`). An identity needs about seven of those requests (pairing, claim challenge, claim, and the browser-session challenge and proof, plus the session pair). That is about eight identities a minute from one address, or about 12,000 a day. The limit is keyed by source, so more addresses raise it in proportion.
+
+**Expected loss per day at the $10 advance.** The ceiling is the number of identities times $10, so one address could be offered about $120,000 of headroom a day. The loss is smaller than that, because it is what the advance's headroom lets a forged tenant spend before the first `402`, at the price in force, and Platform pays the model provider for that spend. It is zero today for a real customer, because no customer can pay (`platform-real-payment-provider`) and no price is in source. The loss starts when a real provider and a price exist and an unpaid advance stays unpaid (see "Open items"). From then it grows by up to $10 per forged identity, with no cap other than the rate limit.
+
+**Defeat check.** Before this change no test failed when all three signals were forged, because both tests that name the rule replay one device key and one installation ID. `a_script_with_fresh_forged_signals_per_identity_is_eligible_every_time` (`src/credit.rs`) now forges fresh values per identity. It passes while the gap is open and holds a defeat run: the same script, replaying one device key and installation, is refused. It must be changed to expect a refusal when a verifiable signal lands.
+
+**Owner decision.** Add a signal the server can verify, and extend no advance until it exists. The signal is a verified payment instrument held by the tenant, checked through the provider interface. Until it lands, no advance is offered to a real customer, which costs nothing today because nobody can pay. The harness attestation stays an open item, since no harness offers one. The scout records this as the decision that the finding's remedy and the plan already point to. It is reversible by the owner: a cap on the loss, or dropping the advance, are the other two options and need no code from this feature. The change is the plan feature `platform-advance-requires-verified-payment-instrument`. It waits on `platform-real-payment-provider`.
+
 
 **Open items.** Each needs an owner decision or a later version:
 

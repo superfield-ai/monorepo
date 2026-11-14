@@ -107,9 +107,6 @@ const HARNESS: [&str; 6] = [
     "0.44.0",
 ];
 
-// SCOUT(platform-anti-sybil-signals-scout) TEST: decision pending: the body asserts `not eligible: score 1 of 3` and
-// `device reused` for a second identity that copies the first identity's `device_key_id` and the same HARNESS args.
-// It encodes the honest-client refusal; change it if the decision adds a verifiable signal, a cap, or drops the advance.
 #[test]
 fn sf_signs_with_a_separate_device_key_shows_the_terms_and_accepts_only_on_command() {
     let pg = melt_runtime::testpg::start();
