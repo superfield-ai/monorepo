@@ -890,9 +890,7 @@ fn forged_references_and_version_drift_fail_closed_and_policy_is_read_live() {
         ("shell.exec", "unknown_capability"),
         ("entity.save", "capability_not_offered"),
         ("studio.publish", "capability_not_offered"),
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: decision pending: drop this row if
-        // surface.promote is deleted from chord/capabilities.json.
-        ("surface.promote", "capability_not_offered"),
+        ("studio.steer", "capability_not_offered"),
     ] {
         let r = check(base(json!({ "capabilities": ["view.navigate", cap] })));
         assert_eq!(

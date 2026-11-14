@@ -68,10 +68,8 @@
       ]
     }
   },
-  "actions": [
-    { "name": "promote", "capability": "surface.promote", "entity": "Variant" }
-  ],
+  "actions": [],
   "roles": {
-    "operator": ["variants", "tasks", "promote"]
+    "operator": ["variants", "tasks"]
   }
 }

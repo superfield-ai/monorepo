@@ -35,7 +35,7 @@ C13, `docs/protocol.md` §209, `docs/architecture.md` §116).
   invents no new component, capability, or spec vocabulary.
 - **No logic in the spec (C1/C2).** The spec is a domain model (entities / views /
   surfaces / actions / roles); behaviour lives only in named, server-owned
-  capabilities (e.g. `surface.promote`).
+  capabilities (e.g. `entity.save`).
 - **One model, many surfaces (C12).** A separately-designed desktop and mobile
   surface over the same model.
 

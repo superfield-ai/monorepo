@@ -63,12 +63,6 @@ const CAPABILITIES = {
     const headingId = (payload && (payload.id ?? payload.headingId)) ?? null;
     ctx.store.sendNav(doc ? doc.id : null, headingId);
   },
-  // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) REMOVE: decision pending: this handler calls
-  // store.sendPromote, which no server implements; delete it with the capability or route it to the new wire op.
-  'surface.promote': (payload, ctx) => {
-    const id = payload && (payload.id ?? payload.variantId);
-    ctx.store.sendPromote(id);
-  },
 };
 
 const NAV_AWARE = new Set(['outline', 'markdown-preview', 'markdown-editor']);
