@@ -98,6 +98,9 @@ fn print_continuous_event(event: &ContinuousEvent) {
         ContinuousEvent::EngineeringStop { reason } => {
             println!("[run] stopping: {}", reason)
         }
+        ContinuousEvent::LoginStop { reason } => {
+            println!("[run] stopping, nothing parked: {}", reason)
+        }
         ContinuousEvent::StackStale { id, reason } => {
             println!("[run] {} is stale: {} — it is rebased before it syncs or merges", id, reason)
         }

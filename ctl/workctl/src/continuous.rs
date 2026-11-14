@@ -144,6 +144,9 @@ struct ContinuousConfig {
     /// dependency that is coded and in CI. Zero is the old rule, that a
     /// dependency must merge first. Needs worktrees.
     stack_depth: usize,
+    /// Where the vendor logins are looked for: the process environment, or a
+    /// test's own. See `vendor_login_refusal`.
+    login_env: fn(&str) -> Option<String>,
 }
 
 /// Why `--workers` above one cannot start, if it cannot.
@@ -228,6 +231,43 @@ enum DispatchOutcome {
     /// file, because every unit it dispatched from here on would fail for
     /// the same reason and be blamed on the feature.
     Engineering(String),
+    /// A vendor login the run needs is missing or expired. Nothing about any
+    /// feature is wrong, so nothing is claimed, counted or parked: the runner
+    /// stops and names the login and the fix. Retrying cannot help, and a
+    /// round run anyway would read as no progress and park the feature as a
+    /// spin (postmortem resume condition 3).
+    LoginRefused(String),
+}
+
+/// The first refusal among the logins the vendor policy `spec` needs, worded
+/// for the operator, or `None` when every login is present and unexpired.
+///
+/// This is `forge_sandbox::check_login`, asked before any claim, worktree or
+/// round. Asked inside the round it surfaces as "the agent round did not
+/// complete cleanly", which the loop counts as a stall against the feature.
+/// A vendor with no login profile, a login held by a credential manager (it
+/// is fetched into a confined run, which this check has none of) and a
+/// credential config that cannot be read are not login failures here: they
+/// keep the refusals they always had.
+fn vendor_login_refusal(db: &Database, spec: &str, env: &dyn Fn(&str) -> Option<String>, now: u64) -> Option<String> {
+    let resolved = vendor_policy::resolve_policy(db, spec).ok()?;
+    let credentials = forge_agent::credentials::load_default(env).ok()?;
+    let home = std::path::PathBuf::from(env("HOME")?);
+    let mut seen = HashSet::new();
+    for vendor_id in resolved.policy.vendor_ids() {
+        if !seen.insert(vendor_id) {
+            continue;
+        }
+        let (harness, login) = login_identity(db, vendor_id);
+        let Ok(Some(prepared)) = forge_agent::credentials::prepare_login(&harness, login.as_deref(), &credentials, env, None)
+        else {
+            continue;
+        };
+        if let Err(why) = forge_sandbox::check_login(&prepared.profile, &home, now) {
+            return Some(format!("vendor {vendor_id} cannot run: {why}"));
+        }
+    }
+    None
 }
 
 /// Read both sidecar stores the loop's bookkeeping stands on, without
@@ -282,6 +322,7 @@ struct DispatchConfig {
     /// doc.
     stall_timeout_secs: u64,
     stack_depth: usize,
+    login_env: fn(&str) -> Option<String>,
 }
 
 impl DispatchConfig {
@@ -299,6 +340,7 @@ impl DispatchConfig {
             verbose: cfg.verbose,
             stall_timeout_secs: cfg.stall_timeout.as_secs(),
             stack_depth: if cfg.worktree { cfg.stack_depth } else { 0 },
+            login_env: cfg.login_env,
         }
     }
 }
@@ -412,6 +454,13 @@ fn dispatch_one_unit_at(
         if !(cfg.merge && report_holds) {
             return attempt_merge_only(&cfg, &db_path, &feature_id);
         }
+    }
+
+    // Before the claim and the round: a login that expired since the cycle
+    // began must not be discovered by a round that fails.
+    let spec = vendor_policy::effective_spec(&db, &cfg.flow, &cfg.vendor);
+    if let Some(why) = vendor_login_refusal(&db, &spec, &cfg.login_env, now) {
+        return DispatchOutcome::LoginRefused(why);
     }
 
     if let Err(e) = probe_forge_binary(&cfg.forge) {
@@ -1023,6 +1072,9 @@ enum ContinuousEvent {
     /// A store this loop stands on cannot be read. The runner stops; nothing
     /// is parked and nothing is marked needs-operator.
     EngineeringStop { reason: String },
+    /// A vendor login the run needs is missing or expired. The runner stops;
+    /// nothing is parked and nothing is marked needs-operator.
+    LoginStop { reason: String },
     /// A stacked feature's dependency failed CI or moved on: the feature is
     /// marked stale, and is rebased before it syncs or merges.
     StackStale { id: String, reason: String },
@@ -1349,6 +1401,9 @@ fn run_continuous(
     // not be read, which ends the loop with an engineering error rather than
     // blaming a feature. Nothing is parked on this path.
     let mut engineering_stop: Option<String> = None;
+    // `workctl-resume-login-failure-halts-loop`: set when a vendor login the
+    // run needs is missing or expired. Ends the loop, parks nothing.
+    let mut login_stop: Option<String> = None;
     // Features this process has a durable parking record for: written by
     // `park_feature_with_policy` as each park lands, and compared against
     // the store at the top of every cycle. What is in here and no longer on
@@ -1408,6 +1463,15 @@ fn run_continuous(
                 break;
             }
         };
+        // Before anything that could park, claim or dispatch: every login the
+        // policy needs must be present and unexpired. See `vendor_login_refusal`.
+        let login_spec = vendor_policy::effective_spec(db, &cfg.flow, &cfg.vendor);
+        if let Some(reason) = vendor_login_refusal(db, &login_spec, &cfg.login_env, now_secs()) {
+            on_event(&ContinuousEvent::LoginStop { reason: reason.clone() });
+            login_stop = Some(reason);
+            stop_every_unit(&mut active_dispatches);
+            break;
+        }
         // A stacked feature whose dependency failed CI or moved on is marked
         // stale here, whether or not a unit is working it.
         match stacking::refresh_marks(db, db_path, &stacking::StackStore::at(db_path)) {
@@ -1621,6 +1685,12 @@ fn run_continuous(
                     });
                     engineering_stop.get_or_insert(reason);
                 }
+                DispatchOutcome::LoginRefused(reason) => {
+                    // A login is missing or expired. Park nothing, mark
+                    // nothing needs-operator, stop.
+                    on_event(&ContinuousEvent::LoginStop { reason: reason.clone() });
+                    login_stop.get_or_insert(reason);
+                }
                 DispatchOutcome::Progressed => {
                     retry_state.remove(&feature_id);
                     no_progress.remove(&feature_id);
@@ -1693,7 +1763,7 @@ fn run_continuous(
                 }
             }
         }
-        if engineering_stop.is_some() {
+        if engineering_stop.is_some() || login_stop.is_some() {
             stop_every_unit(&mut active_dispatches);
             break;
         }
@@ -1965,6 +2035,18 @@ fn run_continuous(
             reason
         );
         return trouble.then(CommandOutcome::failed());
+    }
+
+    // A missing or expired login is the operator's to fix, and a run that
+    // went on would charge it to the features. A refusal, like the other
+    // conditions an operator clears before a restart.
+    if let Some(reason) = login_stop {
+        println!(
+            "\n=== stopped: vendor login ===\n{}\n\
+             No feature was parked and none was marked needs-operator. Fix the login, then run `workctl run` again.",
+            reason
+        );
+        return CommandOutcome::refused();
     }
 
     // Last, and overriding whatever else this run also reported: a stale
