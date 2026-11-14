@@ -246,10 +246,68 @@ fn main() {
     );
 }
 
-// SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) TEST: add beside this
-// `a_semantic_merge_over_a_crate_whose_build_rs_writes_a_marker_leaves_no_marker`, using `require_rust_analyzer()`
-// and `make_temp_project` (a fixture crate whose build.rs writes a file to a temp path; run `semantic_merge_rust`
-// with `rust_analyzer_path` set; assert the file does not exist).
+/// A crate whose `build.rs` writes `marker`, so a marker on disk proves the build script ran on the host.
+fn make_build_rs_project(marker: &std::path::Path) -> TempDir {
+    let (dir, _) = make_temp_project("fn main() {}\n");
+    std::fs::write(
+        dir.path().join("build.rs"),
+        format!(
+            "fn main() {{ std::fs::write({:?}, \"ran\").unwrap(); }}\n",
+            marker.display().to_string()
+        ),
+    )
+    .expect("write build.rs");
+    dir
+}
+
+/// Start rust-analyzer on `dir` the way the semantic merge does, optionally with `options` replacing its default,
+/// and return once the workspace has loaded.
+async fn load_workspace(dir: &TempDir, options: Option<serde_json::Value>) {
+    let mut client = sharp::rust_analyzer_client::RustAnalyzerClient::new(
+        sharp::rust_analyzer_client::RustAnalyzerClientOptions {
+            rust_analyzer_path: Some(require_rust_analyzer()),
+            workspace_root: dir.path().to_path_buf(),
+            timeout_ms: 90_000,
+        },
+    )
+    .expect("client");
+    if let Some(o) = options {
+        client.set_initialization_options(o);
+    }
+    client.start().await.expect("start");
+    client.stop().await.expect("stop");
+}
+
+/// SUITE-10: the semantic merge starts rust-analyzer through `RustAnalyzerClient::new`, so its default options are
+/// what stop the merged crate's build script from running in the analyzer. The compile gate that follows is a
+/// separate `cargo check` and is not covered here.
+#[tokio::test]
+async fn a_semantic_merge_over_a_crate_whose_build_rs_writes_a_marker_leaves_no_marker() {
+    require_cargo();
+    let out = TempDir::new().expect("tempdir");
+    let marker = out.path().join("marker");
+    let dir = make_build_rs_project(&marker);
+    load_workspace(&dir, None).await;
+    assert!(
+        !marker.exists(),
+        "rust-analyzer's default options ran the crate's build script"
+    );
+}
+
+/// Defeat run for the test above: with the empty options the client used to default to, the marker is written.
+#[tokio::test]
+async fn rust_analyzer_with_empty_options_runs_the_build_script() {
+    require_cargo();
+    let out = TempDir::new().expect("tempdir");
+    let marker = out.path().join("marker");
+    let dir = make_build_rs_project(&marker);
+    load_workspace(&dir, Some(serde_json::json!({}))).await;
+    assert!(
+        marker.exists(),
+        "the fixture does not show build scripts running without the hardening"
+    );
+}
+
 /// **Compilation gate via semantic_merge_rust**: a merge whose output would
 /// not compile is refused with `SharpError::MergeRefused`.
 #[tokio::test]

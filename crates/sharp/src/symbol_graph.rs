@@ -1216,12 +1216,6 @@ async fn select_inner(
         timeout_ms: opts.timeout_ms,
     })
     .map_err(|e| format!("rust-analyzer error: {e}"))?;
-    client.set_initialization_options(json!({
-        "cargo": { "buildScripts": { "enable": false } },
-        "procMacro": { "enable": false },
-        "checkOnSave": false,
-        "cachePriming": { "enable": false }
-    }));
     client
         .start()
         .await

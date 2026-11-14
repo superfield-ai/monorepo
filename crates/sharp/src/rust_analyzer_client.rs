@@ -146,6 +146,19 @@ impl Default for RustAnalyzerClientOptions {
 
 // ── Client ──────────────────────────────────────────────────────────────────
 
+/// The `initializationOptions` every client starts with: the four switches that
+/// would otherwise run the analyzed workspace's build scripts and proc macros
+/// on the host (SUITE-10). Symbol selection and the semantic merge both read
+/// the workspace with these.
+pub fn hardened_initialization_options() -> Value {
+    json!({
+        "cargo": { "buildScripts": { "enable": false } },
+        "procMacro": { "enable": false },
+        "checkOnSave": false,
+        "cachePriming": { "enable": false }
+    })
+}
+
 /// Manages the lifecycle of a single `rust-analyzer` subprocess and exposes
 /// high-level methods for rename-location enumeration.
 pub struct RustAnalyzerClient {
@@ -176,20 +189,17 @@ impl RustAnalyzerClient {
             stdout: None,
             next_id: 1,
             initialized: false,
-            // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: default to the four hardening options
-            // (`cargo.buildScripts.enable: false`, `procMacro.enable: false`, `checkOnSave: false`,
-            // `cachePriming.enable: false`) instead of an empty object, so no caller starts rust-analyzer with build
-            // scripts on (SUITE-10); symbol_graph.rs then drops its own copy.
-            initialization_options: json!({}),
+            initialization_options: hardened_initialization_options(),
             server_status: None,
         })
     }
 
-    /// Set the `initializationOptions` sent with `initialize`. Call it before
-    /// [`Self::start`]. Symbol selection uses it to turn off build scripts,
-    /// proc-macro expansion, `cargo check` on save and cache priming, so the
-    /// server reads the workspace without compiling anything
-    /// (`crate::symbol_graph`).
+    /// Replace the `initializationOptions` sent with `initialize`. Call it
+    /// before [`Self::start`]. The default is
+    /// [`hardened_initialization_options`]: build scripts, proc-macro
+    /// expansion, `cargo check` on save and cache priming are all off, so the
+    /// server reads the workspace without running its code. Replacing the
+    /// default is the caller's choice to run that code on the host.
     pub fn set_initialization_options(&mut self, options: Value) {
         self.initialization_options = options;
     }
