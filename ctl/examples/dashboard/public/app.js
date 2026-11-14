@@ -355,8 +355,9 @@ document.addEventListener("click", async (e) => {
 /* ---------- up next ---------- */
 const UP_NEXT_COUNT = 10;
 
-/* The first ten ready features in `forgectl show` pick order, then the unblocked-but-claimed ones. Always rendered, even
-   when nothing is ready, so the section never disappears under the reader. */
+/* The first ten ready features in dev queue order (`workctl queue`), then the unblocked-but-claimed ones. Without the
+   queue, forgectl's own order, labelled a listing, not a recommendation. Always rendered, even when nothing is ready, so
+   the section never disappears under the reader. */
 function renderUpNext(d) {
   const order = d.readyOrder ?? [];
   const picks = order.slice(0, UP_NEXT_COUNT).map((id) => d.features[id]).filter(Boolean);
@@ -368,7 +369,7 @@ function renderUpNext(d) {
     ? `${held.length} more unblocked but claimed`
     : "";
   setText($("upnext-note"), order.length
-    ? `${picks.length} of ${order.length} ready, in pick order${heldNote ? ` · ${heldNote}` : ""}`
+    ? `${picks.length} of ${order.length} ready, in ${d.orderSource ?? "forgectl listing, not a recommendation"} order${heldNote ? ` · ${heldNote}` : ""}`
     : held.length
       ? `nothing unclaimed is ready · ${heldNote}`
       : "nothing is ready to pick");
@@ -399,7 +400,7 @@ function renderActivity(d) {
     setText($("act-title"), `In progress · ${running.length}`);
     const clash = next && stateOf(next) === "prog";
     setHTML($("act-note"), clash
-      ? `forgectl next returns ${esc(next.id)}, which is already claimed`
+      ? `the next pick, ${esc(next.id)}, is already claimed`
       : next
         ? `next unclaimed pick is ${esc(next.id)}`
         : "");
@@ -691,7 +692,7 @@ function featureRow(d, id) {
     <div class="fmain">
       <div class="ftop">
         <span class="fname">${esc(id)}</span>
-        ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in forgectl's pick order">#${f.rank + 1}</span>` : ""}
+        ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in the dev queue (workctl queue), or forgectl's listing without it">#${f.rank + 1}</span>` : ""}
         <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
         ${claimPill}
         ${f.unblockedClaimed ? '<span class="pill st-wait" title="nothing blocks it, but another caller holds the claim">unblocked, claimed</span>' : ""}
@@ -1016,6 +1017,7 @@ function applyPatch(p) {
     generatedAt: p.generatedAt,
     meta: p.meta,
     readyOrder: p.readyOrder,
+    orderSource: p.orderSource ?? data.orderSource,
     claimedUnblockedOrder: p.claimedUnblockedOrder ?? data.claimedUnblockedOrder,
     next: p.next,
     groups: p.groups ?? data.groups,

@@ -6,7 +6,7 @@ argument-hint: "[slots=3 | status | stop]"
 
 # cheap-loop
 
-A loop that uses forgectl as the planner only. It does not use `workctl`, `flowd`, or forgectl's CI, sync, or merge commands. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](../../../docs/engineering-strategy.md) section 4.
+A loop that uses forgectl as the planner only. It does not use `workctl` (except the read-only `workctl queue`), `flowd`, or forgectl's CI, sync, or merge commands. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](../../../docs/engineering-strategy.md) section 4.
 
 Commands for worktrees, gates, and the CI image are in "The loop" in [AGENTS.md](../../../AGENTS.md). Follow them. Do not copy them here.
 
@@ -36,15 +36,16 @@ A tick is short and never blocks on a worker. Do these in order.
 1. **Reap.** List the features claimed by `cheap-loop-*` (`forgectl show --claimed --json`, field `claimed_by`). A claimed feature with no live worker for two ticks in a row gets `forgectl release-claim <id>`. Its worktree stays so the next worker resumes from it.
 2. **Merge what is ready.** For each worker that reported GREEN, run "Merge" below. One merge at a time.
 3. **Count free slots.** `free = N - live workers`. If `free` is 0, report the slot table and stop.
-4. **Pick.** Run `forgectl next -n <free> --json` (read only). It already leaves out claimed features and names why. If it lists none, say so and stop. `forgectl show --claimed` lists unblocked features that a worker already holds.
-   `next` is the only picker. Never claim a ready feature it skips. forgectl reports file overlaps and does not refuse them: this loop is the integrator, so it enforces. Hold back a pick whose `overlaps` list is non-empty (it shares a path with another pick or with a claimed feature) or whose `touchpoints_declared` is `false`. Take the rest. A held-back pick waits for a later tick. An ordering that must hold is a `depends_on` edge (`forgectl add-dependency`), never a flag.
+4. **Pick.** Run `workctl queue --json` (read only; it starts no loop, agent or flowd). Its `queue` array is the dev queue in order: dependencies closed and no one else's claim, then bump, then `priority_rank`, then `downstream_value`, then id. Its `left_out` array names ready features it skipped and why. Take picks from the head of `queue`, up to `free`. If it lists none, say so and stop. `forgectl show --claimed` lists unblocked features that a worker already holds.
+   The queue is the only picker. forgectl's `next` order is a listing, not a recommendation. Never claim a ready feature the queue leaves out. This loop is the integrator, so it enforces the file policy: run `forgectl show-feature <id>` on each pick, and hold back one whose touchpoints are empty or share a path with another pick or a claimed feature. Take the rest. A held-back pick waits for a later tick. An ordering that must hold is a `depends_on` edge (`forgectl add-dependency`), never a flag.
+   If `workctl queue` answers `unrecognized subcommand` (exit 2), the ctl build on `PATH` predates it. Pick with `forgectl next -n <free> --json` for that tick, hold back a pick whose `overlaps` is non-empty or whose `touchpoints_declared` is `false`, and tell the user the build on `PATH` lacks the dev queue.
 5. **Claim and start.** For each pick:
-   - `FORGECTL_AGENT=cheap-loop-<id> forgectl claim <id>`.
+   - `FORGECTL_AGENT=cheap-loop-<id> forgectl claim <id>`. If the claim is refused (someone took it since the queue was read), skip the pick and read the queue again next tick.
    - `forgectl ensure-worktree <id>`. This puts the worktree under `~/tmp/superfield-worktrees/`. Do not use the Agent tool's own worktree isolation: it puts the worktree inside the repo.
    - Start one background subagent (Agent tool, run in the background) with the worker prompt below.
 6. **Report** one line per slot: feature, phase, and age.
 
-Never start more than N workers. Never claim a feature that `forgectl show --ready` does not list.
+Never start more than N workers. Never claim a feature that `workctl queue --json` does not list in `queue`.
 
 ## Worker prompt
 

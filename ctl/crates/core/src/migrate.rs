@@ -8,9 +8,13 @@
 //! it would be — through the same selector functions over simulated
 //! completion sequences, reporting every point where they disagree.
 //!
-//! The order being preserved is the selector's own, read off
-//! [`dag::open_ordering_keys`]: nothing in this module sorts group names or
-//! reinvents `plan_score`. See
+//! The order being preserved is the legacy selector's: bump, rank, then the
+//! legacy plan score (leaf-group position times ten plus risk), then id.
+//! forgectl's selectors dropped that score with
+//! `workctl-dev-queue-from-forgectl-scores` and now list by bump, rank and
+//! id, so this module keeps a private copy of it ([`legacy_plan_score`],
+//! [`legacy_ordered`]): it previews the legacy selector by definition, and
+//! its proposed ranks must not change because the selector moved on. See
 //! `docs/code-reivew/20260917-134455-astra/05-groups-priority-and-migration.md`,
 //! "Migration without priority loss".
 //!
@@ -49,6 +53,105 @@ use crate::Database;
 /// The spacing between consecutive proposed ranks, so an ordinary later move
 /// fits between two neighbours without a renumber.
 pub const RANK_GAP: i64 = 10;
+
+/// Legacy plan order for a feature that belongs to no group: far past any
+/// real group index, so ungrouped work sorted last.
+const LEGACY_UNGROUPED_ORDER: u32 = 99;
+
+/// The legacy plan score, kept here and nowhere else: earlier leaf group
+/// wins, risk breaks ties within a group, ungrouped work last. `u32`, since
+/// at 26 leaf groups `order * 10` passes 255.
+fn legacy_plan_score(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    sorted_leaf_ids: &[&str],
+    feature_id: &str,
+) -> Option<u32> {
+    let f = features.get(feature_id)?;
+    let group_order = sorted_leaf_ids
+        .iter()
+        .position(|gid| {
+            groups.get(*gid).is_some_and(|g| {
+                g.children
+                    .contains(&GroupChild::Feature(feature_id.to_string()))
+            })
+        })
+        .map(|p| p as u32)
+        .unwrap_or(LEGACY_UNGROUPED_ORDER);
+    Some(group_order * 10 + f.risk as u32)
+}
+
+/// The legacy comparator: bump first, rank ascending, legacy plan score
+/// ascending, id ascending.
+fn legacy_cmp(a: &OrderEntry, b: &OrderEntry) -> std::cmp::Ordering {
+    b.bumped
+        .cmp(&a.bumped)
+        .then_with(|| a.priority_rank.cmp(&b.priority_rank))
+        .then_with(|| a.plan_order.cmp(&b.plan_order))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// `ids` as legacy order entries, sorted by [`legacy_cmp`].
+fn legacy_entries(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    ids: impl IntoIterator<Item = String>,
+) -> Vec<OrderEntry> {
+    let sorted_leaf_ids = dag::sorted_leaf_group_ids(features, groups);
+    let mut entries: Vec<OrderEntry> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let f = features.get(&id)?;
+            let plan_order = legacy_plan_score(features, groups, &sorted_leaf_ids, &id)?;
+            Some(OrderEntry {
+                groups: direct_parents(groups, &id),
+                bumped: f.bumped_now,
+                priority_rank: f.priority_rank,
+                plan_order,
+                id,
+            })
+        })
+        .collect();
+    entries.sort_by(legacy_cmp);
+    entries
+}
+
+/// The legacy selector's pick order over the ready set the current selector
+/// computes: eligibility is unchanged, only the order is the legacy one.
+fn legacy_ordered(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    eligible: Vec<String>,
+) -> Vec<String> {
+    legacy_entries(features, groups, eligible)
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
+}
+
+/// The legacy wave over an ordered list, the rule `dag::select_batch` has
+/// always used: every bumped feature or else the head, then the next ones in
+/// order until the wave holds `max_speculative + 1`.
+fn wave_of(
+    features: &HashMap<String, Feature>,
+    ordered: &[String],
+    max_speculative: usize,
+) -> Vec<String> {
+    let bumped = ordered
+        .iter()
+        .take_while(|id| features.get(*id).is_some_and(|f| f.bumped_now))
+        .count();
+    let mut wave: Vec<String> = ordered[..bumped.max(1).min(ordered.len())].to_vec();
+    for id in ordered {
+        if wave.len() > max_speculative {
+            break;
+        }
+        if !wave.contains(id) {
+            wave.push(id.clone());
+        }
+    }
+    wave
+}
 
 /// What the caller wants simulated and what it has already acknowledged.
 #[derive(Debug, Clone, Default)]
@@ -172,9 +275,10 @@ pub struct Diagnostic {
 pub struct Snapshot {
     /// `dag::ready_features`, sorted: dependency-ready, claim-blind.
     pub ready: Vec<String>,
-    /// `dag::ready_ordered`: the pick order.
+    /// The pick order: the legacy selector's on the legacy side,
+    /// `dag::ready_ordered` on the proposed side.
     pub order: Vec<String>,
-    /// `dag::select_batch`: the wave.
+    /// The wave, by the same split.
     pub wave: Vec<String>,
 }
 
@@ -332,16 +436,13 @@ fn enumerate_legacy(db: &Database) -> LegacyEnumeration {
     let features = &db.features;
     let groups = &db.groups;
 
-    let order: Vec<OrderEntry> = dag::open_ordering_keys(features, groups)
-        .into_iter()
-        .map(|k| OrderEntry {
-            groups: direct_parents(groups, &k.id),
-            id: k.id,
-            bumped: k.bumped,
-            priority_rank: k.priority_rank,
-            plan_order: k.plan_order,
-        })
-        .collect();
+    let order: Vec<OrderEntry> = legacy_entries(
+        features,
+        groups,
+        dag::open_ordering_keys(features, groups)
+            .into_iter()
+            .map(|k| k.id),
+    );
 
     let mut group_ids: Vec<&String> = groups.keys().collect();
     group_ids.sort();
@@ -448,17 +549,15 @@ fn propose(
 
     // Ranks: the legacy order with the bump rung flattened, so a bump stays
     // the transient thing it is and the rank records the plan beneath it.
-    let mut unbumped: Vec<crate::rank::OrderingKey> = legacy
+    let mut unbumped: Vec<OrderEntry> = legacy
         .order
         .iter()
-        .map(|e| crate::rank::OrderingKey {
-            id: e.id.clone(),
+        .map(|e| OrderEntry {
             bumped: false,
-            priority_rank: e.priority_rank,
-            plan_order: e.plan_order,
+            ..e.clone()
         })
         .collect();
-    crate::rank::sort_keys(&mut unbumped);
+    unbumped.sort_by(legacy_cmp);
     let ranks: Vec<RankAssignment> = unbumped
         .iter()
         .enumerate()
@@ -602,19 +701,29 @@ impl Plan {
         }
     }
 
+    /// The plan's ready set, order and wave. `legacy` orders by the legacy
+    /// selector ([`legacy_ordered`], [`wave_of`]); otherwise by forgectl's
+    /// own `dag::ready_ordered` and `dag::select_batch`.
     fn snapshot(
         &self,
         history: &[SelectRecord],
         caller: Option<&str>,
         now: u64,
         max_speculative: usize,
+        legacy: bool,
     ) -> Snapshot {
         let gated = self.gated();
         let mut ready = dag::ready_features(&self.features, &gated);
         ready.sort();
+        let current = dag::ready_ordered(&self.features, &gated, history, caller, now);
+        if legacy {
+            let order = legacy_ordered(&self.features, &self.groups, current);
+            let wave = wave_of(&self.features, &order, max_speculative);
+            return Snapshot { ready, order, wave };
+        }
         Snapshot {
             ready,
-            order: dag::ready_ordered(&self.features, &gated, history, caller, now),
+            order: current,
             wave: dag::select_batch(
                 &self.features,
                 &gated,
@@ -754,8 +863,8 @@ pub fn preview(
     let limit = options.steps.unwrap_or(usize::MAX);
     let mut step = 0;
     loop {
-        let before = old.snapshot(history, caller, now, options.max_speculative);
-        let after = new.snapshot(history, caller, now, options.max_speculative);
+        let before = old.snapshot(history, caller, now, options.max_speculative, true);
+        let after = new.snapshot(history, caller, now, options.max_speculative, false);
         for (kind, a, b) in [
             (DivergenceKind::ReadySet, &before.ready, &after.ready),
             (DivergenceKind::PickOrder, &before.order, &after.order),
@@ -1099,6 +1208,64 @@ mod tests {
             &[]
         )
         .is_none());
+    }
+
+    /// `workctl-dev-queue-from-forgectl-scores`: forgectl's selector lists
+    /// by bump, rank and id now, and the preview keeps the legacy order with
+    /// its private score. On the linear fixture the selector would hand out
+    /// `a` first (id order); the legacy side still says `b` (lower risk in
+    /// the first group), and the proposed ranks are the ones the legacy
+    /// selector implied before the change.
+    #[test]
+    fn the_preview_keeps_the_legacy_order_the_selector_dropped() {
+        let db = linear_phases();
+        let gated = db.gated();
+        assert_eq!(
+            dag::ready_ordered(&db.features, &gated, &[], None, 0),
+            ["a", "b"],
+            "forgectl lists equal ranks by id"
+        );
+        let preview = preview(&db, None, 0, &options());
+        assert_eq!(preview.steps[0].legacy.order, ["b", "a"]);
+        assert_eq!(preview.steps[0].proposed.order, ["b", "a"]);
+        let order: Vec<(&str, u32)> = preview
+            .legacy
+            .order
+            .iter()
+            .map(|e| (e.id.as_str(), e.plan_order))
+            .collect();
+        assert_eq!(order, [("b", 1), ("a", 3), ("c", 12), ("d", 12)]);
+        let ranked: Vec<(&str, i64)> = preview
+            .proposal
+            .ranks
+            .iter()
+            .map(|r| (r.id.as_str(), r.rank))
+            .collect();
+        assert_eq!(ranked, [("b", 10), ("a", 20), ("c", 30), ("d", 40)]);
+    }
+
+    /// The legacy score is `group_index * 10 + risk`. Held in a u8 that
+    /// arithmetic saturated at 255, so from the 26th leaf group onward every
+    /// feature tied and risk stopped discriminating.
+    #[test]
+    fn the_legacy_score_does_not_saturate_past_twenty_five_groups() {
+        let mut features = Vec::new();
+        let mut groups = Vec::new();
+        for i in 0..30 {
+            let fid = format!("f{:02}", i);
+            features.push(feature(&fid, 5));
+            groups.push(group(&format!("g{:02}", i), &[fid.as_str()]));
+        }
+        let db = db_with(features, groups);
+        let ids = dag::sorted_leaf_group_ids(&db.features, &db.groups);
+        let s26 = legacy_plan_score(&db.features, &db.groups, &ids, "f26").unwrap();
+        let s29 = legacy_plan_score(&db.features, &db.groups, &ids, "f29").unwrap();
+        assert!(
+            s26 < s29,
+            "scores must keep separating past group 25: {} vs {}",
+            s26,
+            s29
+        );
     }
 
     #[test]

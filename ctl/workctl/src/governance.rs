@@ -1027,7 +1027,11 @@ fn run_work_with(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str
             }
             id
         }
-        None => match db.select_next(Some(caller), now_secs()) {
+        None => match queue::build(&db.features, &db.gated(), &db.select_history, Some(caller), now_secs())
+            .ids()
+            .into_iter()
+            .next()
+        {
             Some(id) => id,
             None => {
                 println!("The forge has nothing ready to work on.");
@@ -1431,12 +1435,11 @@ fn run_loop_with(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str
 
         // Ask the forge what to do, skipping anything already given up on.
         //
-        // select_next picks the primary; select_batch tops up with speculative
-        // work. Both are needed: select_batch only considers features assigned
-        // to a phase, so on its own it never picks up unphased work.
+        // The dev queue's head is the primary; a wave off the queue tops up
+        // with speculative work (`queue`, `workctl-dev-queue-from-forgectl-scores`).
         // A feature the forge already considers ready has nothing left for an
-        // agent to do. Selection does not know that — `select_next` scores by
-        // phase and risk, not by merge readiness — so without this check a
+        // agent to do. The queue does not know that — it orders by bump, rank
+        // and downstream value, not by merge readiness — so without this check a
         // finished feature stays selectable and the loop pays an agent to
         // redo work that is already done.
         let done_here = |db: &Database, id: &String| -> bool {
@@ -1446,8 +1449,11 @@ fn run_loop_with(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str
         let now = now_secs();
         let mut batch: Vec<String> = Vec::new();
         let mut finished: Vec<String> = Vec::new();
-        if let Some(primary) = db
-            .select_next(Some(caller), now)
+        let gated = db.gated();
+        if let Some(primary) = queue::build(&db.features, &gated, &db.select_history, Some(caller), now)
+            .ids()
+            .into_iter()
+            .next()
             .filter(|id| !skip.contains(id))
         {
             if done_here(db, &primary) {
@@ -1457,7 +1463,7 @@ fn run_loop_with(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str
             }
         }
         if args.parallel > 1 {
-            let wave = db.select_batch_with_skips(Some(caller), now, args.parallel - 1);
+            let wave = queue::wave(&db.features, &gated, &db.select_history, Some(caller), now, args.parallel - 1);
             let held = loop_top_up(
                 db,
                 wave,

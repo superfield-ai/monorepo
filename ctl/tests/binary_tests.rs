@@ -131,6 +131,8 @@ mod sandbox_gate_release;
 mod save_exit_codes;
 #[path = "scheduled_mode_dag_labels.rs"]
 mod scheduled_mode_dag_labels;
+#[path = "scores_command.rs"]
+mod scores_command;
 #[path = "scratch_home_guard.rs"]
 mod scratch_home_guard;
 #[path = "set_criteria_checklist.rs"]

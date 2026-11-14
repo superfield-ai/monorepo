@@ -753,11 +753,16 @@
         assert!(db.select_next(None, 0).is_none());
     }
 
+    /// Groups order nothing since `workctl-dev-queue-from-forgectl-scores`:
+    /// the listing is bump, rank, id. `b` sits in the earlier phase and, with
+    /// the lower rank, is listed first; the phase alone would not put it there.
     #[test]
-    fn select_next_respects_phase_order() {
+    fn select_next_respects_rank_not_phase_order() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        db.add_feature(make_feature("b"));
+        let mut b = make_feature("b");
+        b.priority_rank = -1;
+        db.add_feature(b);
         let mut p1 = make_group("p1");
         p1.children = vec![GroupChild::Feature("b".to_string())];
         db.add_group(p1);
