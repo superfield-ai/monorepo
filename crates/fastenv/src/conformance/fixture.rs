@@ -258,6 +258,7 @@ impl Backend for JournalFixture {
             logs: false,
             bounds: Bounds::default(),
             incarnation_env: false,
+            incarnation_root_pid: false,
         })
     }
 

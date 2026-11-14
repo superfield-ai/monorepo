@@ -34,9 +34,7 @@
 # package: ctl's binaries link it and its tests need ctl's environment, so the `ctl` lane holds it and the
 # unfiltered set holds it once.
 list_ci_packages() {
-  # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the Nexum selector branch in the Python below (p["name"] == "nexum")
-  # is dropped if Nexum is deleted; tests/coverage-truth-selftest.sh and coverage-truth.toml (path = "crates/nexum")
-  # assert nexum is selected and counted, so they change too. The marker sits here: the Python is a string literal.
+  # nexum is never selected: the owner excluded it from default builds and tests on 14 November 2026.
   # A Wham delete drops the Wham branch too (p["name"] in ("ui-core", "wham-core", ...) and top == "wham").
   cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
@@ -57,8 +55,6 @@ for p in meta["packages"]:
     elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-font", "wham-ui") and top == "wham":
         print(p["name"])
     elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
-        print(p["name"])
-    elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):
         print(p["name"])
     elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):
         print(p["name"])

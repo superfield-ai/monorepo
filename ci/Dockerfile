@@ -187,19 +187,8 @@ RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
     && test "$(git -C /opt/rustsec-advisory-db rev-parse HEAD)" = "$(cat /opt/cargo-audit/advisory-db.rev)" \
     && chmod -R a+rX /opt/rustsec-advisory-db
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Nexum (about 90 MB of weights): the
-# COPY, RUN and ENV NEXUM_MODEL_DIR lines below.
-# The governed embedding weights (docs/architecture.md, "Model weights"). The CI job has no egress, so
-# scripts/fetch-embed-weights.sh installs them here, at build time, at the revision models/embedding.lock pins,
-# and checks every file against models/embedding.sha256. nexum's embedding tests read them through
-# NEXUM_MODEL_DIR. Nexum compiles in the same manifest and refuses a missing file or a wrong digest.
-COPY models/embedding.lock models/embedding.sha256 /opt/embed-weights-src/models/
-COPY scripts/fetch-embed-weights.sh /opt/embed-weights-src/scripts/
-RUN bash /opt/embed-weights-src/scripts/fetch-embed-weights.sh /opt/embed-weights \
-    && chmod -R a+rX /opt/embed-weights \
-    && rm -rf /opt/embed-weights-src
-ENV NEXUM_MODEL_DIR=/opt/embed-weights
-
+# The image carries no embedding weights and sets no NEXUM_MODEL_DIR: nexum is outside every gate (owner decision, 14 November 2026).
+# scripts/fetch-embed-weights.sh and models/embedding.* stay for a hand run.
 # The entrypoint refuses to run the CI command as uid 0.
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint

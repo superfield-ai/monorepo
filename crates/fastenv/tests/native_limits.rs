@@ -260,6 +260,7 @@ fn an_unobserved_disk_use_is_absent_from_the_encoding_and_never_zero() {
         service_id: ServiceId::parse("s").unwrap(),
     };
     let mut v = ServiceView {
+        root_pid: None,
         scope,
         generation: None,
         incarnation: None,

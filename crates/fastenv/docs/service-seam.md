@@ -1246,6 +1246,12 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
   snapshot's `note` and the lifecycle event's `data.note`. The catalog case `limits-oom-cpu-pids-and-observed-disk`
   (`conformance/cases_limits.rs`) reads it.
+- Root pid (feature `fastenv-incarnation-root-pid`, capability `incarnation_root_pid`, listed as
+  `incarnation-root-pid`). Each `ServiceView` in a snapshot carries `root_pid`, the host pid of the incarnation's
+  root process, only while the incarnation is `running` and the journalled process is still that process (same start
+  time and cgroup). Every other process of the job descends from it, so a caller can bind a peer's `SO_PEERCRED` pid
+  to the incarnation. It is absent from the encoding before the job runs and once it stops, never a stale or invented
+  pid. A provider that does not declare the capability reports none.
 - Observed disk (feature `fastenv-observed-disk-in-snapshot`). Each `ServiceView` in a snapshot carries `disk`, the
   incarnation's observed disk use: `bound`, `bytes`, `inodes`, `limit_bytes`, `over` and `final_reading`. The server
   walks the incarnation's exclusive-write volumes with `quota::volume::Volumes::observe_usage` at snapshot time, and

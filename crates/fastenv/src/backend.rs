@@ -605,6 +605,13 @@ pub struct ServiceView {
     /// built before the field reads the same snapshot. `None` means not observed, never zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskUsage>,
+    /// The host pid of the incarnation's root process, while it is running (feature
+    /// `fastenv-incarnation-root-pid`, `Capabilities::incarnation_root_pid`). Every other process
+    /// of the job descends from it. `None` once the incarnation stops, before it runs, or on a
+    /// provider that does not declare the capability: never a stale or invented pid. Absent from
+    /// the encoding when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pid: Option<u32>,
 }
 
 /// What a provider observed of one incarnation's disk use: the bytes and inodes its writable
@@ -747,6 +754,10 @@ pub struct Capabilities {
     /// (`incarnation-env`). Omitted from the encoding when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incarnation_env: bool,
+    /// The snapshot reports the host pid of a running incarnation's root process in
+    /// `ServiceView::root_pid` (`incarnation-root-pid`). Omitted from the encoding when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incarnation_root_pid: bool,
 }
 
 impl Capabilities {

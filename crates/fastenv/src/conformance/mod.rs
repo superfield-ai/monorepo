@@ -1155,5 +1155,6 @@ fn empty_caps() -> Capabilities {
         logs: false,
         bounds: Default::default(),
         incarnation_env: false,
+        incarnation_root_pid: false,
     }
 }

@@ -23,7 +23,7 @@ cd "$ROOT"
 AGENT_ENSURE=".agents/agent-ensure-feature.md"
 TESTING_INV="docs/testing-invariants.md"
 AGENT_WARN=".agents/agent-warnings.md"
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with the todo-app block further down if evals/ is deleted.
+# The evals/ README is a document, so this check reads it as one (evals/ is excluded from gates, not deleted).
 TODO_APP_README="evals/scenarios/todo-app/README.md"
 
 fail=0
@@ -52,22 +52,6 @@ assert_absent() {
 }
 
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
-
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: item 13 below asserts Nexum's CI wiring; remove
-# it (its assert_absent and assert_match lines) if Nexum is deleted.
-# 13. The nexum embedder must NOT be verified by a manual local command. The
-#     forgectl CI gate (`scripts/ci-gates.sh ci`) runs `cargo test -p nexum`,
-#     and no nexum test is #[ignore]d (nexum-architecture-and-test-harness);
-#     agent-ensure-feature.md must point at that gate, not instruct a hand-run
-#     `cargo test -p nexum … --ignored`. This closes the gap (#763) that let
-#     the embedder merge unexecuted.
-# The manual form is `cargo test … -p nexum … -- --ignored` (a bare `--ignored`).
-assert_absent "agent-ensure-feature.md has no manual nexum embedder verify" \
-  "cargo test .*-p nexum.* -- +--ignored" "$AGENT_ENSURE"
-assert_match "agent-ensure-feature.md points at the CI-backed embedder job" \
-  "nexum embedder coverage" "$AGENT_ENSURE"
-assert_match "agent-ensure-feature.md names the gate that runs nexum's tests" \
-  "scripts/ci-gates.sh ci. runs .cargo test -p nexum." "$AGENT_ENSURE"
 
 # SCOUT(docs-reconcile-canonical-documents-with-code) TEST: defeat check: keep every AGENT_WARN assert_match (INV1 to
 # INV4 and the curated-filterset and check-coverage-truth block) passing after retiring the entries; proposed name
@@ -137,8 +121,6 @@ assert_match "curated filterset documents re-inclusion conditions (agent-warning
 assert_match "check-coverage-truth.sh --workspace over-claim risk named (agent-warnings)" \
   "check-coverage-truth.sh.*over-claim risk" "$AGENT_WARN"
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: if evals/ is deleted, this block and the
-# TODO_APP_README variable at the top go with it.
 # --- evals/scenarios/todo-app/README.md (issue #906) ------------------------
 
 # The README must not claim the scenario is documentation-only / has no runner.

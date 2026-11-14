@@ -305,6 +305,7 @@ impl ProcBackend {
             logs: false,
             bounds: Bounds::default(),
             incarnation_env: true,
+            incarnation_root_pid: false,
         }
     }
 }
@@ -520,6 +521,7 @@ impl Backend for ProcBackend {
                     _ => Lifecycle::Exited,
                 };
                 services.push(ServiceView {
+                    root_pid: None,
                     scope: scope.clone(),
                     generation: Generation::new(v["generation"].as_u64().unwrap()),
                     incarnation: IncarnationId::parse(i["id"].as_str().unwrap()).ok(),

@@ -26,14 +26,10 @@
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
 # sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Nexum has no dependent crate; if deleted, drop it
-# from `ci` here and from the "database test harness" step; if kept, a feature adds edge_semantic_search's workspace filter.
-# nexum runs in `ci` (nexum-architecture-and-test-harness). Its database
-# tests get Postgres from melt testpg on the digest-pinned pgvector image, with the
-# schema applied by the crate's own harness (crates/nexum/src/testdb.rs). nexum's
-# embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
-# None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
-# step below fails if one does.
+# nexum is in no gate mode (owner decision of 14 November 2026, docs/engineering-strategy.md "What CI evidence
+# covers"). It stays a workspace member and its code stays. Every workspace-wide cargo command here passes
+# `--exclude nexum`, and ci/select-packages.sh never selects it. A hand run asks for it by name:
+# `cargo test -p nexum` and `cargo clippy -p nexum --all-targets -- -D warnings`.
 # fastenv runs in `ci` (fastenv-ci-regression-coverage). Its runnable unit and contract/integration
 # tests run in CI, while host-grant launcher and unshared namespace defeat probes are declared
 # by name in ci/not-run-in-ci.tsv and ci/skips.tsv.
@@ -43,9 +39,12 @@
 # cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
 # need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
 # wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the TypeScript Studio runs in no gate (studio apart
-# from chord-server-rs, below); if kept, a gate step runs its tests (studio-token-gate-origin-and-baseline needs that).
-# The older Forge crates (crates/* apart from sharp, nexum, and fastenv, the rest of wham, and studio apart
+# The TypeScript Studio (studio/server, studio/studio, studio/agent, studio/vamp) is in no gate mode: the owner
+# excluded it from default builds and tests on 14 November 2026, and its code stays. That list is `excluded` in
+# ci/check-studio-ts-excluded.sh, which `fast` runs: it fails a gate script that starts running their bun or vitest
+# suites. ci/select-packages.sh selects no Cargo package for a change under them. A hand run asks by name:
+# `cd studio && bun run test`.
+# The older Forge crates (crates/* apart from sharp and fastenv, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
@@ -231,14 +230,6 @@ step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this step (scripts/check-db-test-harness.py, whose CRATES is
-# crates/nexum) leaves the gate if Nexum is deleted.
-step "database test harness"
-# nexum's tests get Postgres from melt testpg only, and skip nothing: no DATABASE_URL, no
-# #[ignore], no docker CLI, no published host port. It reads its test code and needs no build.
-check python3 scripts/check-db-test-harness.py --selftest
-check python3 scripts/check-db-test-harness.py
-
 step "no run-time downloads"
 # The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget
 # unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
@@ -251,6 +242,8 @@ step "bun lockfile version"
 # This reads the files only and fails here first, in every mode.
 check bash ci/check-bun-lockfile-version.sh --selftest
 check bash ci/check-bun-lockfile-version.sh
+check bash ci/check-studio-ts-excluded.sh --selftest
+check bash ci/check-studio-ts-excluded.sh
 
 step "dependency audit"
 # cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
@@ -316,14 +309,8 @@ check python3 scripts/check-sharp-source-links.py
 check python3 scripts/check-sharp-readme-links.py --selftest
 check python3 scripts/check-sharp-readme-links.py
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: evals/ (503 lines, runner deleted) is an orphan;
-# if the owner deletes evals/, this step, tests/eval-tier2-nightly-gate-selftest.sh and scripts/eval-tier2-nightly-*
-# leave the fast gate with it (acceptance criterion 3).
-step "Tier-2 eval gate"
-# The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope
-# scripts/eval-tier2-nightly-aggregate.py builds, against committed fixtures. The
-# live eval itself needs a model key and egress, so no gate runs it.
-check bash tests/eval-tier2-nightly-gate-selftest.sh
+# evals/ is excluded from every gate mode (owner decision 14 November 2026). The Tier-2 eval gate
+# self-test, tests/eval-tier2-nightly-gate-selftest.sh, runs only when asked by name.
 
 step "run-time skip gate"
 # ctl's `ci-report-counts-skips`, folded in here. A test that returns early
@@ -425,7 +412,7 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   cargo fmt --all --check
 
   step "clippy"
-  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets --exclude nexum -- -D warnings
 
   # No separate `cargo check`: clippy --all-targets type-checks the same targets with the same features, so a check
   # after it compiled nothing new and took 9 to 11 seconds to say so.
@@ -717,7 +704,7 @@ if [ "$mode" = "full" ]; then
   # initdb, or a pgvector image is absent, and some tests are #[ignore]d. See
   # `ci` above for the set that never skips.
   step "cargo test"
-  cargo test --workspace
+  cargo test --workspace --exclude nexum
 
   step "fastenv redesign-pending feature"
   # FastEnv's command-line-only modules and its version 0 socket sit behind the non-default cargo
