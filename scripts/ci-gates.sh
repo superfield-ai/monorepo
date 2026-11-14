@@ -25,7 +25,8 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
-# sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
+# sharp runs in `ci`: it is git-backed, has no database and no postgres feature. Its default build holds only
+# `symbol-selection`. The "sharp non-selection-verbs feature" step tests the rest with the feature on.
 # nexum is in no gate mode (owner decision of 14 November 2026, docs/engineering-strategy.md "What CI evidence
 # covers"). It stays a workspace member and its code stays. Every workspace-wide cargo command here passes
 # `--exclude nexum`, and ci/select-packages.sh never selects it. A hand run asks for it by name:
@@ -634,6 +635,15 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
       step "contextctl library-only tests"
       "${ctl_env[@]}" cargo test "${fail_fast_args[@]}" -p contextctl --no-default-features --lib --test boundary \
         "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    fi
+    # Sharp's non-default `non-selection-verbs` feature (land, merge, mono, task, episode, hooks, the semantic-merge
+    # ladder) has no caller in the default build, so this step builds and tests it with the feature on, and the
+    # flagged code does not rot. It runs in `ci`, `ctl` and `platform` whenever `sharp` is selected, the same as the
+    # default-feature run above (docs/engineering-strategy.md, "What CI evidence covers").
+    if [[ " ${selected[*]} " == *" sharp "* ]] && { [ "$test_status" -eq 0 ] || [ "${#fail_fast_args[@]}" -gt 0 ]; }; then
+      step "sharp non-selection-verbs feature"
+      cargo test "${fail_fast_args[@]}" -p sharp --features non-selection-verbs "${skip_args[@]}" 2>&1 |
+        tee -a "$test_log" || test_status=$?
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"

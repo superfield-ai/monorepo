@@ -1,5 +1,6 @@
 //! Sharp has one store, git (`docs/git-backed-design.md` §1, §14). Its manifest
-//! names no database client, no `postgres` feature and no Superfield crate,
+//! names no database client, no `postgres` feature and no Superfield crate (its one feature,
+//! `non-selection-verbs`, gates code and adds no dependency),
 //! and the resolved dependency graph holds no `sqlx`.
 
 use std::path::Path;
@@ -22,7 +23,7 @@ fn manifest_code() -> Vec<String> {
 #[test]
 fn the_manifest_has_no_database_dependency_and_no_postgres_feature() {
     let code = manifest_code();
-    for banned in ["sqlx", "postgres", "sf-db", "[features]"] {
+    for banned in ["sqlx", "postgres", "sf-db"] {
         let hits: Vec<&String> = code.iter().filter(|l| l.contains(banned)).collect();
         assert!(
             hits.is_empty(),
