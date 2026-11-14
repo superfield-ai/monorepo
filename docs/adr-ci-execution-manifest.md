@@ -2,18 +2,14 @@
 
 **Date:** 2026-06-27
 **Accepted:** 2026-07-01 (closes #821–#828)
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: add a status note below that says what runs today: no gate runs `fastenv run-manifest`; only `lint-manifest` runs. -->
-
 **Status:** Accepted
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the **Related** line below names `.github/workflows/`, which no longer exists (every workflow retired 19 October 2026); name `scripts/ci-gates.sh` and `.forgectl.yaml` instead. -->
 
-**Related:** `crates/fastenv`, `.github/workflows/`, `docs/testing-invariants.md`, `coverage-truth.toml`, the `ci-taxonomy-audit` gate, the `_shared/test-coverage-policy.md` invariants
+**What runs today (14 November 2026):** the executor is implemented but not load-bearing (issue 848). No gate runs `fastenv run-manifest`. The only wiring is `fastenv lint-manifest` on `crates/fastenv/docs/examples/monorepo-ci.manifest.json` in the fast gate (`scripts/ci-gates.sh:447`). CI runs from `scripts/ci-gates.sh` and `.forgectl.yaml`, and those are the source of truth for CI. The sections below are the decision as accepted on 1 July 2026, when the manifest served a CI inside an on-prem appliance that was removed on 2 November 2026.
+**Related:** `crates/fastenv`, `scripts/ci-gates.sh`, `.forgectl.yaml`, `docs/testing-invariants.md`, `coverage-truth.toml`, the `ci-taxonomy-audit` gate, the `_shared/test-coverage-policy.md` invariants
 
 ---
 
 ## Context
-
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: this section and the Decision speak of "the appliance" throughout; the appliance was removed on 2 November 2026. Say whose CI the manifest serves today. -->
 
 The appliance has to run a project's test/build/gate graph reproducibly in two
 places: a developer's machine and the appliance's own CI. The obvious shortcut
@@ -107,10 +103,9 @@ YAML emitted as a generated adapter only if the project keeps pushing to GitHub.
 
 **Positive**
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the first item below claims "One source of truth runs identically in dev and appliance CI"; the real source of truth for CI is `scripts/ci-gates.sh`, and no gate runs the manifest. Correct it. -->
-
-- One source of truth runs identically in dev and appliance CI — parity is
-  structural, not emulated.
+- The intent: one source of truth runs identically in dev and CI, so parity is
+  structural, not emulated. Today `scripts/ci-gates.sh` is the source of truth
+  for CI, and no gate runs the manifest.
 - The GitHub-runner emulation bug class disappears for native runs.
 - The manifest is auditable: `ci-taxonomy-audit` and the four
   `test-coverage-policy` invariants apply directly to a persisted artifact —
@@ -136,9 +131,7 @@ local script.
 
 **Delivered (as of 2026-07-01, closing #821–#828)**
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the sentence below says "nothing here is open follow-up"; `run-manifest` runs in no gate, the only wiring is `lint-manifest` on `crates/fastenv/docs/examples/monorepo-ci.manifest.json` (whose jobs mirror the deleted workflows), and `ci_import.rs` converts workflow files this repository no longer has. State the executor is implemented but not load-bearing (issue 848). -->
-
-The whole decision has shipped and merged; nothing here is open follow-up:
+The decision's code shipped and merged, but it is not load-bearing: `run-manifest` runs in no gate, the only wiring is `lint-manifest` on the committed example (whose jobs mirror the deleted workflows), and `ci_import.rs` converts workflow files this repository no longer has (issue 848):
 
 - **Manifest schema (#821/#825)** — the typed `v1` schema lives in
   `crates/fastenv/src/manifest.rs` (documented in

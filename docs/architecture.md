@@ -26,9 +26,7 @@ Each node in the graph carries:
 
 **Target integration.** The Blueprint is a binding input to the validation gate: no change merges without conformance to the constraints it encodes. Advisory-only consultation is insufficient for the appliance.
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the paragraph below cites the current loader's fail-open fallback and `forge.validation_runs` under the Gardening Loop Engine; both were removed with the appliance crates on 2 November 2026. Correct it to what runs today. -->
-
-**Governance decision (ratified 2026-07-02, red-team review R-03).** The Blueprint is governed as a **versioned, fail-closed rule set held in the brain**: a missing or unparseable rule graph is a boot failure (fail-closed, like the policy engine), and per-change conformance verdicts are recorded in `forge.validation_runs`. The current loader does not yet meet this bar — its fail-open fallback is a documented defect (see §BlueprintRules under the Gardening Loop Engine).
+**Governance decision (ratified 2026-07-02, red-team review R-03).** The Blueprint is governed as a **versioned, fail-closed rule set held in the brain**: a missing or unparseable rule graph is a boot failure (fail-closed, like the policy engine), and per-change conformance verdicts are recorded in `forge.validation_runs`. The loader that had a fail-open fallback, and `forge.validation_runs`, were removed with the appliance crates on 2 November 2026 (`sf-remove-appliance-crates`). No shipped loader meets this bar today. The Blueprint engine's fail-closed handling is the feature `blueprint-engine-fails-closed-and-bounds-rule-disclosure`.
 
 ## Nexum — Company Knowledge Graph
 
