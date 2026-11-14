@@ -616,6 +616,46 @@ fn catalogs_are_scoped_to_the_audience_and_match_what_the_routes_authorize() {
         "a billing browser reads no project data"
     );
     assert!(!bc.to_string().contains(&a_project));
+    // A page on another origin cannot post with the cookie: `origin_check` refuses it 403 before any handler.
+    // A member's bearer call sends neither header and is unaffected (every `post` above and below).
+    let sibling = format!("https://evil.{}", api.origin.trim_start_matches("http://"));
+    for path in ["/v1/catalog", "/v1/catalog/check"] {
+        for forged in [
+            ("Origin", "https://evil.example.test"),
+            ("Origin", sibling.as_str()),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ] {
+            let r = call(
+                &api,
+                "POST",
+                path,
+                None,
+                &[("Cookie", &cookie), forged],
+                Some(&json!({})),
+            );
+            assert_eq!(
+                (r.status, r.error().as_str()),
+                (403, "forbidden"),
+                "{path} {forged:?}: {}",
+                r.body
+            );
+        }
+        // The same origin is not refused by the layer (the handler may still answer as it does today).
+        let r = call(
+            &api,
+            "POST",
+            path,
+            None,
+            &[
+                ("Cookie", &cookie),
+                ("Origin", api.origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            Some(&json!({})),
+        );
+        assert_ne!(r.status, 403, "{path}: {}", r.body);
+    }
     // The cookie opens nothing a member route guards.
     for (method, path) in [
         ("GET", "/v1/projects"),
