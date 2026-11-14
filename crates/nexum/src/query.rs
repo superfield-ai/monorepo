@@ -554,11 +554,14 @@ pub enum EdgeProbe {
     },
 }
 
-// SCOUT(nexum-edge-semantic-search-workspace-filter) EDIT: add `pub workspace_id: Uuid` here, the only search options
-// struct without one (SUITE-11).
 /// Options for [`edge_semantic_search`].
 #[derive(Debug, Clone)]
 pub struct EdgeSemanticOptions {
+    /// Workspace (tenant) to restrict results to.
+    ///
+    /// Every query filters by `documents.workspace_id = workspace_id` so that
+    /// one workspace cannot observe another workspace's edges.
+    pub workspace_id: Uuid,
     /// UUID of the corpus to search within.  Both endpoint blocks must belong
     /// to documents in this corpus.
     pub corpus_id: Uuid,
@@ -602,8 +605,6 @@ pub async fn edge_semantic_search(
         ));
     }
 
-    let limit = opts.limit.min(100) as i64;
-
     let vec = embedder.embed_one(&probe_text)?;
     let vec_str = format!(
         "[{}]",
@@ -613,17 +614,26 @@ pub async fn edge_semantic_search(
             .join(",")
     );
 
+    edge_semantic_rows_by_vector(pool, &vec_str, &opts).await
+}
+
+/// The SQL half of [`edge_semantic_search`], taking an already-formatted
+/// probe vector so tests can drive it without embedding weights.
+async fn edge_semantic_rows_by_vector(
+    pool: &PgPool,
+    vec_str: &str,
+    opts: &EdgeSemanticOptions,
+) -> Result<Vec<EdgeResult>, QueryError> {
+    let limit = opts.limit.min(100) as i64;
+
     // Optional layer filter mirrors the TS `layerFilter` clause.  Layers are
-    // bound as a Postgres text[] parameter ($4) rather than interpolated.
+    // bound as a Postgres text[] parameter ($5) rather than interpolated.
     let layer_filter = if opts.layers.is_empty() {
         ""
     } else {
-        " AND l.layer = ANY($4)"
+        " AND l.layer = ANY($5)"
     };
 
-    // SCOUT(nexum-edge-semantic-search-workspace-filter) EDIT: add
-    // `AND sd.workspace_id = $N AND dd.workspace_id = $N` to the WHERE clause below and bind `opts.workspace_id`
-    // (SUITE-11: today a corpus id from another workspace returns its blocks and titles).
     let sql = format!(
         r#"
         SELECT l.id, l.layer, l.rel_type, l.weight::double precision,
@@ -637,7 +647,9 @@ pub async fn edge_semantic_search(
         JOIN nexum.documents dd ON dd.id = db.doc_id
         WHERE l.edge_embedding IS NOT NULL
           AND sd.corpus_id = $2
-          AND dd.corpus_id = $2{layer_filter}
+          AND dd.corpus_id = $2
+          AND sd.workspace_id = $4
+          AND dd.workspace_id = $4{layer_filter}
         ORDER BY l.edge_embedding <=> $1::vector
         LIMIT $3
         "#,
@@ -645,9 +657,10 @@ pub async fn edge_semantic_search(
     );
 
     let mut q = sqlx::query_as::<_, EdgeRow>(&sql)
-        .bind(&vec_str)
+        .bind(vec_str)
         .bind(opts.corpus_id)
-        .bind(limit);
+        .bind(limit)
+        .bind(opts.workspace_id);
     if !opts.layers.is_empty() {
         q = q.bind(&opts.layers);
     }
@@ -765,6 +778,62 @@ mod tests {
     }
 
     // ── Integration tests (a seeded database from crate::testdb) ──────────
+
+    /// SUITE-11: an edge search scoped to one workspace never returns another
+    /// workspace's edges, even when the corpus id is the other workspace's and
+    /// the edges are identical. Needs no embedding weights.
+    #[tokio::test]
+    async fn edge_semantic_search_never_returns_another_workspaces_edges() {
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
+        let vec_str = format!("[{}]", vec!["0.1"; 384].join(","));
+
+        let mut ws = Vec::new();
+        for label in ["a", "b"] {
+            let workspace_id = seed_test_workspace(&pool).await;
+            let corpus_id = seed_test_corpus(&pool, workspace_id).await;
+            let doc_id = seed_test_document(&pool, corpus_id, workspace_id, label).await;
+            let src =
+                seed_test_block_bare(&pool, doc_id, workspace_id, &format!("src {label}")).await;
+            let dst =
+                seed_test_block_bare(&pool, doc_id, workspace_id, &format!("dst {label}")).await;
+            seed_test_link(&pool, src, dst, workspace_id, "ai").await;
+            sqlx::query(
+                "UPDATE nexum.links SET edge_embedding = $1::vector WHERE workspace_id = $2",
+            )
+            .bind(&vec_str)
+            .bind(workspace_id)
+            .execute(&pool)
+            .await
+            .expect("edge embedding update failed");
+            ws.push((workspace_id, corpus_id));
+        }
+        let (ws_a, corpus_a) = ws[0];
+        let (_ws_b, corpus_b) = ws[1];
+        let opts = |workspace_id, corpus_id| EdgeSemanticOptions {
+            workspace_id,
+            corpus_id,
+            probe: EdgeProbe::Text("unused".into()),
+            layers: vec![],
+            limit: 10,
+        };
+
+        // Control: A sees its own edge in its own corpus.
+        let own = edge_semantic_rows_by_vector(&pool, &vec_str, &opts(ws_a, corpus_a))
+            .await
+            .expect("search must succeed");
+        assert_eq!(own.len(), 1, "workspace A must see its own edge");
+
+        // A cannot read B's corpus.
+        let cross = edge_semantic_rows_by_vector(&pool, &vec_str, &opts(ws_a, corpus_b))
+            .await
+            .expect("search must succeed");
+        assert!(
+            cross.is_empty(),
+            "workspace A must never see workspace B's edges, got {}",
+            cross.len()
+        );
+    }
 
     /// Full-text search returns results for a known query on seeded data.
     ///
