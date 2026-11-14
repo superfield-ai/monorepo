@@ -18,6 +18,9 @@
 # section 3 table. A crate the strategy names no product for would
 # stay in "core".
 [crates]
+# cdp-runner is a Chromium driver over the Chrome DevTools Protocol. It links no other product's crate, Wham's included
+# (ci/check-wham-excluded.sh).
+cdp-runner = "cdp-runner"
 fastenv = "fastenv"
 # contextctl is ctl's context assembly library, moved to the shared crates/ directory so a product worker can link it
 # (owner decision, 10 November 2026, melt/docs/decisions.md; feature contextctl-library-for-products). It is its own
@@ -48,9 +51,10 @@ sharp = "sharp"
 # first to do so (feature melt-flow-product-worker-host). The allow row below already names product flow, so it is unchanged.
 # melt may link contextctl (owner decision, 10 November 2026). melt-flow's dev-dependency on it, default features off,
 # is the first (feature contextctl-library-for-products).
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a Wham delete edits this row; "wham" is
-# here for cdp-runner (melt-ui, melt-telemetry, web-reference) and ui-core, ui-wasm, wham-test (examples/wham-demo).
-melt = ["wham", "anomaly", "ccsd", "fastenv", "studio", "flow", "contextctl"]
+# melt links cdp-runner, the Chromium test driver, as a dev-dependency (melt-ui, melt-telemetry, web-reference). It lives in
+# crates/ and knows no Wham crate (feature wham-out-of-default-gates-cdp-runner-moves-out). "wham" stays for ui-core,
+# ui-wasm and wham-test, which examples/wham-demo links: Wham is research kept outside the default gates.
+melt = ["cdp-runner", "wham", "anomaly", "ccsd", "fastenv", "studio", "flow", "contextctl"]
 # ctl links the flow crates it moved out of ctl/crates (forge-flow and forge-flow-model). They link nothing of ctl.
 # ctl links contextctl, which it moved out of ctl/crates: workctl, forge-flowd, contextctl-governance and contextctl-retention.
 ctl = ["flow", "contextctl"]
@@ -71,7 +75,6 @@ fastenv = ["anomaly", "ccsd"]
 # Its deploy harness runs CCSD core and the real CCSD Postgres broker in the test process through melt-cli's shared
 # test support, as melt-cli's own deploy tests do, so each deployed workload reaches Postgres through its own broker
 # (feature platform-db-password-via-ccsd-broker). ccsd-core is a dev-dependency only: no Platform binary links CCSD.
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a Wham delete edits this row.
 platform = ["melt", "wham", "studio", "ccsd"]
 # core is the workspace root and any older Forge crate. The sf-* appliance crates were removed on 2 November 2026,
 # so no crate under crates/ maps to core now. The row stays for the root manifest.
@@ -85,3 +88,5 @@ nexum = ["melt"]
 # run a real in-process fastenv version 1 server (fastenv-serves-attest-and-receipt). No ccsd library or binary links it.
 ccsd = ["melt", "fastenv"]
 # sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).
+# wham links cdp-runner: wham-cdp drives the demo page through the generic Chromium driver. The driver links no Wham crate.
+wham = ["cdp-runner"]

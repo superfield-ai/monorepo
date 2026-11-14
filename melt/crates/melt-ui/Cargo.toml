@@ -21,11 +21,9 @@ melt-http = { version = "0.1.0", path = "../melt-http", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: if Wham is deleted, this cdp-runner
-# dev-dependency must move (cdp-runner kept or relocated) or tests/browser_steps.rs loses its browser driver.
-# wham's Chromium driver. The browser_steps test drives a melt-http page by accessibility role
+# The Chromium driver at crates/cdp-runner. The browser_steps test drives a melt-http page by accessibility role
 # and name through it. A Superfield library link, allowed in scripts/product-deps.toml.
-cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
+cdp-runner = { version = "0.1.0", path = "../../../crates/cdp-runner" }
 bytes = "1"
 http = "1"
 

@@ -28,11 +28,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 [dev-dependencies]
 melt-data = { version = "0.1.0", path = "../../crates/melt-data" }
 melt-runtime = { version = "0.1.0", path = "../../crates/melt-runtime" }
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: if Wham is deleted, this cdp-runner
-# dependency must move with cdp-runner or the browser journey test loses its driver.
-# wham's Chromium driver, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml). It is a
+# The Chromium driver at crates/cdp-runner, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml). It is a
 # test driver for any page. This app links no wham renderer.
-cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
+cdp-runner = { version = "0.1.0", path = "../../../crates/cdp-runner" }
 # The Chord server and Vamp's publication checks, in the studio product (allowed in scripts/product-deps.toml).
 # It stays a dev-dependency: the app mints Chord join tickets with its own signer (src/chord_ticket.rs), and the
 # tests prove this server accepts them.

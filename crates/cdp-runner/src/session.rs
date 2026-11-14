@@ -9,14 +9,14 @@ use std::process::Child;
 use std::time::Duration;
 
 /// A live browser session. Created with [`BrowserSession::open`] for any URL,
-/// or [`BrowserSession::launch`] for the Wham demo. Dropping it kills Chromium
+/// with a static server attached by [`BrowserSession::attach_server`]. Dropping it kills Chromium
 /// and removes its profile.
 pub struct BrowserSession {
     pub(crate) ws: WebSocket,
     /// Where `take_screenshot` writes PNGs. `None` makes it a no-op.
     pub screenshot_dir: Option<PathBuf>,
     chrome: Option<Child>,
-    pub(crate) server: Option<StaticServer>,
+    server: Option<StaticServer>,
     profile_dir: Option<PathBuf>,
     /// The URL the browser was opened at.
     pub url: String,
@@ -44,6 +44,16 @@ impl BrowserSession {
             profile_dir: Some(launched.profile_dir),
             url: url.to_string(),
         })
+    }
+
+    /// Keep `server` alive as long as this session: it is dropped with the browser.
+    pub fn attach_server(&mut self, server: StaticServer) {
+        self.server = Some(server);
+    }
+
+    /// A command channel for raw CDP calls that the role-and-name steps do not cover.
+    pub fn cdp(&mut self) -> CdpClient<'_> {
+        CdpClient::new(&mut self.ws)
     }
 
     /// How long each CDP command waits for its reply. The default is

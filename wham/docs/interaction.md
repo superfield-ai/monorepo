@@ -75,4 +75,4 @@ A scroll region is distinct from `begin_region(label)`, the plain `region` landm
 ## Tests
 
 - Host tests in `crates/ui-core/src/ui/interaction.rs` cover the focus trap, Escape, the scrim, the popup, pointer and keyboard moves, drop zones, the collapsible, columns, the sidebar and the split.
-- Browser tests in `crates/cdp-runner/tests/cdp.rs` drive the `workspace` demo scenario (`?scenario=workspace`): the focus trap and Escape, a drop that waits for the mock server, the keyboard move, and the landmarks. See [testing.md](testing.md).
+- Browser tests in `crates/wham-cdp/tests/cdp.rs` drive the `workspace` demo scenario (`?scenario=workspace`): the focus trap and Escape, a drop that waits for the mock server, the keyboard move, and the landmarks. See [testing.md](testing.md).

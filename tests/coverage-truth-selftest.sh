@@ -121,7 +121,7 @@ done
 # ── A dropped test step must be caught ───────────────────────────────────────
 # check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
 # cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
-# manifest is untouched). The control keeps the sharp, fastenv, flow, and contextctl selectors and must pass. It
+# manifest is untouched). The control keeps the sharp, fastenv, flow, and contextctl selectors and the cdp-runner test step, and must pass. It
 # names clippy, not cargo check, because clippy --all-targets is what compiles every crate in the
 # real gates. The guard drops sharp's, so the crates/sharp row over-claims and must be rejected.
 SYNTH_KEEP="$TMPDIR/gates-keep.sh"
@@ -132,6 +132,7 @@ SYNTH_KEEP="$TMPDIR/gates-keep.sh"
   echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
   echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
   echo 'if p["name"] == "contextctl" and os.path.dirname(rel) == os.path.join("crates", "contextctl"):'
+  echo 'cargo test -p cdp-runner --lib'
 } > "$SYNTH_KEEP"
 if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
   echo "ok    [dropped-step:control] synthetic gates with the sharp, fastenv, flow, and contextctl selectors pass"
@@ -148,6 +149,7 @@ SYNTH_DROP="$TMPDIR/gates-drop.sh"
   echo 'elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):'
   echo 'elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):'
   echo 'if p["name"] == "contextctl" and os.path.dirname(rel) == os.path.join("crates", "contextctl"):'
+  echo 'cargo test -p cdp-runner --lib'
 } > "$SYNTH_DROP"
 if CI_GATES_OVERRIDE="$SYNTH_DROP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
   echo "FAIL  [dropped-step] the gates no longer run sharp's tests but the check PASSED (silent over-claim)" >&2

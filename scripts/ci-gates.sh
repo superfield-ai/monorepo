@@ -8,6 +8,7 @@
 #   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, and the fastenv manifest gate (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace and the fastenv redesign-pending feature (developer host)
+#   scripts/ci-gates.sh wham   fast, plus clippy and tests for Wham's packages and melt/examples/wham-demo, the one mode that builds them (opt in)
 #
 # Each step prints its name. The script stops at the first failure and exits
 # non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
@@ -34,18 +35,19 @@
 # fastenv runs in `ci` (fastenv-ci-regression-coverage). Its runnable unit and contract/integration
 # tests run in CI, while host-grant launcher and unshared namespace defeat probes are declared
 # by name in ci/not-run-in-ci.tsv and ci/skips.tsv.
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Wham (wontfix research) still runs in `ci` here and
-# in the "wham cdp-runner" steps below; a delete or flag decision removes these lines and those steps.
-# wham's host-side crates (ui-core, wham-core, wham-elements, wham-font, wham-ui) and the
-# cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
-# need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
-# wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
+# Wham (every package under wham/ and melt/examples/wham-demo) is in no default gate mode (owner decision of 14 November
+# 2026, "What CI evidence covers"). It stays workspace members and its code stays. Every workspace-wide cargo command
+# here passes `--exclude` for each name in `wham_packages` below, and ci/select-packages.sh never selects one.
+# ci/check-wham-excluded.sh holds the list and fails when a package outside Wham depends on a Wham crate. The one
+# mode that builds and tests Wham is `scripts/ci-gates.sh wham`.
+# cdp-runner (crates/cdp-runner, no Wham crate) is the Chromium driver of melt-telemetry, melt-ui and web-reference. Its
+# unit tests and its browser tests (crates/cdp-runner/tests/browser.rs) run in `ci`. They need no database and no wasm.
 # The TypeScript Studio (studio/server, studio/studio, studio/agent, studio/vamp) is in no gate mode: the owner
 # excluded it from default builds and tests on 14 November 2026, and its code stays. That list is `excluded` in
 # ci/check-studio-ts-excluded.sh, which `fast` runs: it fails a gate script that starts running their bun or vitest
 # suites. ci/select-packages.sh selects no Cargo package for a change under them. A hand run asks by name:
 # `cd studio && bun run test`.
-# The older Forge crates (crates/* apart from sharp and fastenv, the rest of wham, and studio apart
+# The older Forge crates (crates/* apart from sharp, fastenv and cdp-runner, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
@@ -104,11 +106,17 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | docs | ctl | blueprint | platform | ci | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|platform|ci|full]" >&2
+case "$mode" in fast | docs | ctl | blueprint | platform | ci | full | wham) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|platform|ci|full|wham]" >&2
   exit 2
   ;;
 esac
+
+# Wham's packages, left out of every mode but `wham` (owner decision, 14 November 2026). ci/check-wham-excluded.sh
+# holds this list equal to the packages under wham/ and melt/examples/wham-demo, so it is one line, kept literal.
+wham_packages=(wham-core wham-elements wham-font wham-ui ui-core ui-wasm wham-test wham-cdp melt-example-wham-demo)
+wham_excludes=()
+for wham_pkg in "${wham_packages[@]}"; do wham_excludes+=(--exclude "$wham_pkg"); done
 
 # Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
 # step fails. The test step adds the time of each test binary (see test_times).
@@ -245,6 +253,8 @@ check bash ci/check-bun-lockfile-version.sh --selftest
 check bash ci/check-bun-lockfile-version.sh
 check bash ci/check-studio-ts-excluded.sh --selftest
 check bash ci/check-studio-ts-excluded.sh
+check bash ci/check-wham-excluded.sh --selftest
+check bash ci/check-wham-excluded.sh
 
 step "dependency audit"
 # cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
@@ -413,7 +423,7 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   cargo fmt --all --check
 
   step "clippy"
-  cargo clippy --workspace --all-targets --exclude nexum -- -D warnings
+  cargo clippy --workspace --all-targets --exclude nexum "${wham_excludes[@]}" -- -D warnings
 
   # No separate `cargo check`: clippy --all-targets type-checks the same targets with the same features, so a check
   # after it compiled nothing new and took 9 to 11 seconds to say so.
@@ -561,7 +571,7 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   # `ci-merge-runs-select-by-package-graph`). The change includes uncommitted and untracked files. CI_FULL=1 tests
   # every package: a full run by hand, which nothing schedules (no backstop, owner decision of 25 October 2026).
   select_packages
-  # The platform lane has no wham code to drive: the selector's cdp-runner answer never applies to it.
+  # The platform lane tests Platform's packages: the selector's cdp-runner answer never applies to it.
   if [ "$mode" = "platform" ]; then run_cdp=0; fi
   export CI_SELECTION_RECORD="$selection_json"
 
@@ -664,19 +674,14 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
 
   if [ "$mode" = "ci" ] || [ "$mode" = "platform" ]; then
     if [ "$mode" = "ci" ] && [ "$run_cdp" = 1 ]; then
-      # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Wham, or kept if cdp-runner moves out
-      # (melt-ui, melt-telemetry and web-reference use it as a test driver).
-      step "wham cdp-runner unit tests"
+      step "cdp-runner unit tests"
       cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
       # The browser tests run as a step of their own, after the workspace's `cargo test` has exited, so
-      # Chromium and the wasm build never share the lane's memory with the big test binaries. Two threads
-      # bound the Chromium processes. The first test builds examples/web/pkg (ensure_wasm_bundle).
-      # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with Wham, or kept if cdp-runner moves out
-      # (melt-ui, melt-telemetry and web-reference use it as a test driver).
-      step "wham cdp-runner browser tests"
-      cargo test -p cdp-runner --test cdp -- --test-threads=2 2>&1 | tee -a "$test_log"
+      # Chromium never shares the lane's memory with the big test binaries. Two threads bound the Chromium processes.
+      step "cdp-runner browser tests"
+      cargo test -p cdp-runner --test browser -- --test-threads=2 2>&1 | tee -a "$test_log"
     elif [ "$mode" = "ci" ]; then
-      echo "skipped: wham cdp-runner unit tests, not reachable from the change"
+      echo "skipped: cdp-runner unit and browser tests, not reachable from the change"
     fi
 
     if [ "$run_roundtrip" = 1 ]; then
@@ -709,12 +714,34 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   ci/skips.sh
 fi
 
+if [ "$mode" = "wham" ]; then
+  # The one opt-in mode that builds and tests Wham (owner decision, 14 November 2026). Run it by hand on a host
+  # with Chromium (CDP_CHROME_BIN), the wasm32-unknown-unknown target and the wasm-bindgen CLI that ci/wasm-bindgen-cli.version
+  # names (`ci-image-wasm-toolchain-for-browser-tests`): wham-cdp's browser tests build ui-wasm for the demo page.
+  wham_p=()
+  for wham_pkg in "${wham_packages[@]}"; do [ "$wham_pkg" = wham-cdp ] || wham_p+=(-p "$wham_pkg"); done
+
+  step "wham clippy"
+  cargo clippy -p wham-cdp "${wham_p[@]}" --all-targets -- -D warnings
+
+  step "wham host tests"
+  cargo test "${wham_p[@]}"
+
+  step "wham cdp unit tests"
+  cargo test -p wham-cdp --lib
+
+  step "wham browser tests"
+  # After the host tests have exited, so Chromium and the wasm build never share memory with them. Two threads
+  # bound the Chromium processes. The first test builds wham/examples/web/pkg (ensure_wasm_bundle).
+  cargo test -p wham-cdp --test cdp --test shapes -- --test-threads=2
+fi
+
 if [ "$mode" = "full" ]; then
   # Some older Forge crates return early from database tests when DATABASE_URL,
   # initdb, or a pgvector image is absent, and some tests are #[ignore]d. See
   # `ci` above for the set that never skips.
   step "cargo test"
-  cargo test --workspace --exclude nexum
+  cargo test --workspace --exclude nexum "${wham_excludes[@]}"
 
   step "fastenv redesign-pending feature"
   # FastEnv's command-line-only modules and its version 0 socket sit behind the non-default cargo

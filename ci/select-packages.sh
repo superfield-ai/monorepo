@@ -35,7 +35,7 @@
 # unfiltered set holds it once.
 list_ci_packages() {
   # nexum is never selected: the owner excluded it from default builds and tests on 14 November 2026.
-  # A Wham delete drops the Wham branch too (p["name"] in ("ui-core", "wham-core", ...) and top == "wham").
+  # Wham is never selected either (owner decision, 14 November 2026): nothing under wham/, and not melt/examples/wham-demo.
   cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
@@ -48,11 +48,11 @@ for p in meta["packages"]:
         top = "ctl"
     if only and top != only:
         continue
+    if rel.startswith("wham" + os.sep) or rel.startswith(os.path.join("melt", "examples", "wham-demo") + os.sep):
+        continue
     if top in ("platform", "melt", "ccsd", "anomaly", "ctl"):
         print(p["name"])
     elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
-        print(p["name"])
-    elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-font", "wham-ui") and top == "wham":
         print(p["name"])
     elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
         print(p["name"])
@@ -159,8 +159,8 @@ select_packages() {
         'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$pinned/readers" || true
       cargo metadata --format-version 1 >"$pinned/meta.json"
       local scope
-      # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: drop ",cdp-runner" from the scope if Wham
-      # is deleted and cdp-runner does not move out of wham/.
+      # cdp-runner (crates/cdp-runner) is outside `packages`: the selector may answer it, and `ci` runs its tests
+      # as steps of their own.
       scope=$(IFS=,; echo "${packages[*]},cdp-runner")
       printf 'changed since %s (commits, staged, unstaged, untracked): %s files; selector and document list from %s (%s)\n' \
         "${base:0:9}" "$changed_count" "$trunk" "$(git rev-parse --short "$trunk")"
@@ -182,8 +182,6 @@ select_packages() {
         run_cdp=0
         for n in "${picked[@]}"; do
           [ -z "$n" ] && continue
-          # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: the run_cdp flag goes with Wham unless
-          # cdp-runner moves out of wham/.
           [ "$n" = cdp-runner ] && run_cdp=1
           for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
         done

@@ -4,9 +4,9 @@
 # Chrome for Testing publishes no checksum. The digest below is the one this
 # repository recorded from its first verified download (20 October 2026). The
 # script refuses any archive with another digest. The pin also lives in
-# wham/crates/cdp-runner/src/pin.rs, and a unit test keeps the two equal.
+# crates/cdp-runner/src/pin.rs, and a unit test keeps the two equal.
 #
-# Usage: bash wham/scripts/install-chrome.sh
+# Usage: bash crates/cdp-runner/scripts/install-chrome.sh
 # Result: $CDP_CACHE_DIR or ~/.cache/cdp-runner, then
 #         chrome-for-testing/<version>/chrome-linux64/chrome
 set -euo pipefail

@@ -14,8 +14,6 @@ It is built for companies with more than $10M in annual revenue that do not hire
 
 This repository is a monorepo with one Cargo workspace. The plan of record is [`docs/engineering-strategy.md`](docs/engineering-strategy.md). Work is tracked in the repository's own forgectl plan. GitHub is a backup mirror.
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `wham/` row in the table below follows the keep, flag or delete decision recorded in `docs/engineering-strategy.md`. -->
-
 | Directory    | Purpose                                                                      |
 | ------------ | ---------------------------------------------------------------------------- |
 | `melt/`      | Application framework that owns its stack: HTTP, QUIC, data, auth, jobs      |
@@ -23,8 +21,8 @@ This repository is a monorepo with one Cargo workspace. The plan of record is [`
 | `ccsd/`      | Credential daemon: sealed secret store, execution proxy, approvals           |
 | `chord/`     | Normative contract for server-driven UI                                      |
 | `studio/`    | Chord server, client, and Vamp harness                                       |
-| `wham/`      | GPU-rendered canvas forms UI in Rust and WebAssembly                         |
-| `crates/`    | `nexum`, `sharp`, and `fastenv`                                              |
+| `wham/`      | Research: GPU-rendered canvas forms UI, kept outside the default gates       |
+| `crates/`    | `cdp-runner`, `nexum`, `sharp`, and `fastenv`                                |
 | `ctl/`       | `forgectl`, `workctl`, `flowd`, and `contextctl`: the forge and agent loop   |
 | `blueprint/` | Architecture rules, their validator, and audit model research. Closed source |
 

@@ -8,22 +8,24 @@ members = [
     "crates/flow",
     "crates/flow-model",
     "crates/contextctl",
+    # The Chromium test driver of melt-telemetry, melt-ui and web-reference. It knows no Wham crate.
+    "crates/cdp-runner",
     # Imported products. Each directory stays a product; see LICENSE.md.
     "anomaly/crates/*",
     "melt/crates/*",
-    # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: this member goes if Wham is deleted.
+    # Wham research (kept outside the default gates, 14 November 2026): see "Wham" below.
     "melt/examples/wham-demo",
     "melt/examples/web-reference",
     "ccsd/crates/*",
-    # SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: Wham (wontfix research) members below and the
-    # [profile.release.package.*] Wham entries go if the owner deletes Wham.
+    # Wham stays a set of workspace members, and every gate passes `--exclude` for each (owner decision, 14 November
+    # 2026). ci/check-wham-excluded.sh holds that list and fails when a crate outside Wham depends on a Wham crate.
     "wham/crates/wham-core",
     "wham/crates/wham-elements",
     "wham/crates/wham-font",
     "wham/crates/wham-ui",
     "wham/crates/ui-core",
     "wham/crates/ui-wasm",
-    "wham/crates/cdp-runner",
+    "wham/crates/wham-cdp",
     "wham/crates/wham-test",
     "studio/chord-server-rs",
     "platform",
@@ -111,8 +113,7 @@ libc = "0.2"
 # Wham targets WebAssembly, where size matters. Cargo honors profiles only at the
 # workspace root, so Wham's former size-first release profile is applied to its
 # crates alone. The server crates keep the default speed-first release profile.
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed if Wham is deleted (this comment block
-# and the wham-core, wham-elements, wham-ui, ui-core and ui-wasm profile entries below).
+# Wham is research kept outside the default gates (14 November 2026).
 [profile.release.package.wham-core]
 opt-level = "z"
 [profile.release.package.wham-elements]

@@ -109,9 +109,10 @@ impl WebSocket {
     }
 }
 
-pub(crate) struct CdpClient<'a> {
-    pub(crate) ws: &'a mut WebSocket,
-    pub(crate) next_id: u64,
+/// A CDP command channel over one session's WebSocket. Get one with [`crate::BrowserSession::cdp`].
+pub struct CdpClient<'a> {
+    ws: &'a mut WebSocket,
+    next_id: u64,
     /// The per-command reply limit, copied from the connection.
     timeout: Duration,
 }
@@ -126,7 +127,7 @@ impl<'a> CdpClient<'a> {
         }
     }
 
-    pub(crate) fn send(&mut self, method: &str, params: &str) -> Result<u64, String> {
+    pub fn send(&mut self, method: &str, params: &str) -> Result<u64, String> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = format!(
@@ -139,7 +140,7 @@ impl<'a> CdpClient<'a> {
     }
 
     /// Send a CDP command and return its full response.
-    pub(crate) fn call(&mut self, method: &str, params: &str) -> Result<Value, String> {
+    pub fn call(&mut self, method: &str, params: &str) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = format!(
@@ -154,15 +155,11 @@ impl<'a> CdpClient<'a> {
         Ok(resp)
     }
 
-    pub(crate) fn eval_str(&mut self, expr: &str) -> Result<String, String> {
+    pub fn eval_str(&mut self, expr: &str) -> Result<String, String> {
         self.eval_str_timeout(expr, self.timeout)
     }
 
-    pub(crate) fn eval_str_timeout(
-        &mut self,
-        expr: &str,
-        timeout: Duration,
-    ) -> Result<String, String> {
+    pub fn eval_str_timeout(&mut self, expr: &str, timeout: Duration) -> Result<String, String> {
         let id = self.next_id;
         self.next_id += 1;
         let params = format!(
@@ -181,7 +178,7 @@ impl<'a> CdpClient<'a> {
         extract_eval_value(&resp)
     }
 
-    pub(crate) fn eval_void(&mut self, expr: &str) -> Result<(), String> {
+    pub fn eval_void(&mut self, expr: &str) -> Result<(), String> {
         let id = self.next_id;
         self.next_id += 1;
         let params = format!(
@@ -205,7 +202,7 @@ impl<'a> CdpClient<'a> {
 
     /// Wait for the reply to command `id`. On timeout the error names the
     /// method, the time waited, and the configured limit.
-    pub(crate) fn wait_for_id(&mut self, id: u64, method: &str) -> Result<Value, String> {
+    pub fn wait_for_id(&mut self, id: u64, method: &str) -> Result<Value, String> {
         let timeout = self.timeout;
         let start = Instant::now();
         while start.elapsed() < timeout {

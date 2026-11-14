@@ -1,6 +1,6 @@
 # Chromium-Driven Testing
 
-`cdp-runner` is a test library that drives a real Chromium over the Chrome DevTools Protocol. Any crate opens any URL through it and selects elements by accessibility role and name, the way a screen reader would. It buys the protocol plumbing and never hand-writes it:
+`cdp-runner` (at `crates/cdp-runner` in the monorepo root, no Wham crate) is a test library that drives a real Chromium over the Chrome DevTools Protocol. Any crate opens any URL through it and selects elements by accessibility role and name, the way a screen reader would. It buys the protocol plumbing and never hand-writes it:
 
 - `tungstenite` is the WebSocket client. It sends a random key on each connection. It refuses a server whose Sec-WebSocket-Accept does not match.
 - `ureq` makes the HTTP calls to Chromium's `/json` endpoints.
@@ -36,23 +36,23 @@ The external test that proves the library is `melt/crates/melt-ui/tests/browser_
 
 Chromium is found in this order: `CDP_CHROME_BIN`, the pinned Chrome for Testing build, the newest Playwright build under `~/.cache/ms-playwright`, then `PATH`. A browser test that finds none fails with `chrome binary not found`.
 
-The pin is `cdp_runner::pin::CHROME_VERSION` with the sha256 of the first verified download, recorded on 20 October 2026 because Chrome for Testing publishes no checksum. `wham/scripts/install-chrome.sh` downloads that archive, refuses any other digest, and unpacks it under `~/.cache/cdp-runner` (or `$CDP_CACHE_DIR`). A unit test keeps the script and the constants equal.
+The pin is `cdp_runner::pin::CHROME_VERSION` with the sha256 of the first verified download, recorded on 20 October 2026 because Chrome for Testing publishes no checksum. `crates/cdp-runner/scripts/install-chrome.sh` downloads that archive, refuses any other digest, and unpacks it under `~/.cache/cdp-runner` (or `$CDP_CACHE_DIR`). A unit test keeps the script and the constants equal.
 
 ```bash
-bash wham/scripts/install-chrome.sh
+bash crates/cdp-runner/scripts/install-chrome.sh
 ```
 
 ## The Wham demo
 
-The demo flows (`BrowserSession::launch`, `navigate_to_app`, `navigate_to_scenario`, `choose_file`, ...) know the demo app at `examples/web` and its `window.__app`. `launch` serves `examples/web` from the process on a free loopback port.
+The demo flows (`DemoSession::launch`, `navigate_to_app`, `navigate_to_scenario`, `choose_file`, ...) know the demo app at `examples/web` and its `window.__app`. `launch` serves `examples/web` from the process on a free loopback port.
 
 ```bash
 cd crates/ui-wasm && wasm-pack build --target web --out-dir ../../examples/web/pkg
-cargo run -p cdp-runner     # the six-step demo walk
-cargo test -p cdp-runner    # the demo's browser tests, plus the unit tests
+cargo run -p wham-cdp      # the six-step demo walk
+cargo test -p wham-cdp     # the demo's browser tests, plus the unit tests
 ```
 
-Each run launches Chromium in a clean temporary profile that no other launch shares. With port 0 Chromium picks its own debug port and cdp-runner reads it from `DevToolsActivePort`. A failed launch reports Chromium's exit status and the last 20 lines of its stderr. `BrowserSession::launch` builds the wasm bundle into `examples/web/pkg` (ignored by git) on first use with `cdp_runner::ensure_wasm_bundle`. It needs the `wasm32-unknown-unknown` target and the `wasm-bindgen` CLI at the version `Cargo.lock` pins, and fails naming the missing tool. `CDP_REBUILD_WASM=1` rebuilds a present bundle. The `ci` mode of `scripts/ci-gates.sh` runs `cargo test -p cdp-runner --lib`, then the browser tests (`cargo test -p cdp-runner --test cdp -- --test-threads=2`) as a step of their own on the CI image's Chromium. The `platform` lane runs no wham browser tests.
+Each run launches Chromium in a clean temporary profile that no other launch shares. With port 0 Chromium picks its own debug port and cdp-runner reads it from `DevToolsActivePort`. A failed launch reports Chromium's exit status and the last 20 lines of its stderr. `BrowserSession::launch` builds the wasm bundle into `examples/web/pkg` (ignored by git) on first use with `cdp_runner::ensure_wasm_bundle`. It needs the `wasm32-unknown-unknown` target and the `wasm-bindgen` CLI at the version `Cargo.lock` pins, and fails naming the missing tool. `CDP_REBUILD_WASM=1` rebuilds a present bundle. The `ci` mode of `scripts/ci-gates.sh` runs `cargo test -p cdp-runner --lib`, then the browser tests (`cargo test -p wham-cdp --test cdp -- --test-threads=2`) as a step of their own on the CI image's Chromium. The `platform` lane runs no wham browser tests.
 
 ### Environment Variables
 - `CDP_CHROME_BIN`: path to a Chromium or Chrome binary, ahead of the pin.
@@ -66,7 +66,7 @@ Each run launches Chromium in a clean temporary profile that no other launch sha
 
 ## Interaction Tests
 
-The `workspace` demo scenario (`?scenario=workspace`) exercises the machinery in [interaction.md](interaction.md). Four tests in `crates/cdp-runner/tests/cdp.rs` drive it through `BrowserSession` helpers such as `press_key`, `pointer_down`, `children_of` and `focused_name`:
+The `workspace` demo scenario (`?scenario=workspace`) exercises the machinery in [interaction.md](interaction.md). Four tests in `crates/wham-cdp/tests/cdp.rs` drive it through `BrowserSession` helpers such as `press_key`, `pointer_down`, `children_of` and `focused_name`:
 
 - `focus_trap_keeps_tab_inside_the_dialog_and_escape_returns_focus`
 - `a_drop_asks_the_server_and_the_item_moves_only_once_it_confirms`
@@ -78,7 +78,7 @@ The demo's mock server confirms a move 900 ms after it is requested. The drag te
 Run the suite serially, because each test starts its own Chromium:
 
 ```bash
-cargo test -p cdp-runner --test cdp -- --test-threads=1
+cargo test -p wham-cdp --test cdp -- --test-threads=1
 ```
 
 ## Visual Regression Testing
@@ -90,7 +90,7 @@ captured during a test run is compared against a committed baseline image in
 ### Generating / Updating Baselines
 
 ```bash
-CDP_SCREENSHOT_DIR=screenshots CDP_UPDATE_BASELINES=1 cargo test -p cdp-runner -- --nocapture
+CDP_SCREENSHOT_DIR=screenshots CDP_UPDATE_BASELINES=1 cargo test -p wham-cdp -- --nocapture
 ```
 
 This captures screenshots and copies them into `tests/screenshots/baseline/`.
@@ -139,7 +139,7 @@ The tests check where the textarea sits when it takes focus. iOS Safari scrolls 
 
 ## Shape Pixel Tests
 
-`cargo test -p cdp-runner --test shapes` renders rounded rectangles with per-corner radii, a pill, a circle, a 1-pixel border, a chevron polygon and a soft shadow at 1x and 2x, in one draw call. It reads the pixels back from a real WebGL2 context in Chromium and compares them with the CPU twin of the shader in `wham-core/src/shape.rs`.
+`cargo test -p wham-cdp --test shapes` renders rounded rectangles with per-corner radii, a pill, a circle, a 1-pixel border, a chevron polygon and a soft shadow at 1x and 2x, in one draw call. It reads the pixels back from a real WebGL2 context in Chromium and compares them with the CPU twin of the shader in `wham-core/src/shape.rs`.
 
 The test page uses the same GLSL (`wham_core::shape::glsl`), vertex packing (`ShapeVertex::write_floats`) and attribute table (`SHAPE_ATTRIBS`) as `ui-wasm`'s renderer. It does not load the wasm module. A missing Chromium fails the test. Headless Chromium that cannot use its sandbox needs `--no-sandbox` in the binary named by `CDP_CHROME_BIN`.
 

@@ -145,8 +145,8 @@ RUN rustup component add rustfmt clippy rust-analyzer rust-src \
     && test -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library/core" \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
 
-# The browser tests of wham's cdp-runner (wham/crates/cdp-runner/tests/cdp.rs) build `ui-wasm` for
-# wasm32-unknown-unknown and run the wasm-bindgen CLI (cdp_runner::ensure_wasm_bundle). The CI job has no
+# The browser tests of the Wham demo (wham/crates/wham-cdp/tests/cdp.rs, run by the opt-in `wham` gate mode only) build `ui-wasm` for
+# wasm32-unknown-unknown and run the wasm-bindgen CLI (wham_cdp::ensure_wasm_bundle). The CI job has no
 # egress, so both arrive here at build time. The target comes from rustup at the toolchain the base image
 # pins. wasm-bindgen-cli is the one version ci/wasm-bindgen-cli.version names, which must equal the
 # `wasm-bindgen` crate in Cargo.lock (the CLI refuses a module built by another version; the
