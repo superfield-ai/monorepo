@@ -79,7 +79,8 @@ const MAX_CONTENT_REPOS: usize = 20;
 const MAX_FENCED_LINES: usize = 3;
 
 /// Dave's tables, part of Platform's master seed (`seed.rs`). Conversations and their turns are kept with
-/// the tenant. No deletion exists yet: the retention period is an open owner item.
+/// the tenant, for the tenant's retention window (`conversation_retention.rs`). Each turn records the policy version
+/// it was kept under.
 pub const DAVE_DDL: &[&str] = &[
     "create table if not exists dave_conversations (
         conversation_id uuid primary key,
@@ -99,6 +100,15 @@ pub const DAVE_DDL: &[&str] = &[
         created_at timestamptz not null default now()
     )",
     "create unique index if not exists dave_turns_request on dave_turns (conversation_id, request_key)",
+    "alter table dave_turns add column if not exists retention_version integer not null default 0",
+    "create table if not exists dave_retention (
+        tenant_id uuid not null references tenants (tenant_id),
+        version integer not null check (version >= 1),
+        days integer not null check (days between 1 and 90),
+        set_by uuid not null,
+        set_at timestamptz not null default now(),
+        primary key (tenant_id, version)
+    )",
 ];
 
 // ---- The provider ----
@@ -264,6 +274,9 @@ impl ModelProvider for OpenAiCompatible {
 /// Dave's configured provider, held by the worker.
 pub struct Dave {
     pub provider: Box<dyn ModelProvider>,
+    /// The window, in days, that a tenant with no policy of its own keeps messages (`conversation_retention.rs`).
+    /// Always set: Dave does not start without one.
+    pub retention_days: i64,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -420,6 +433,9 @@ impl Dave {
     ///   name the configured engine above as the one it replaces, and its evidence is judged again here.
     ///   Unset it to roll back to the configured engine.
     ///
+    /// - `PLATFORM_DAVE_RETENTION_DAYS`: the window a tenant keeps messages before it sets one, 1 to 90 days, default 30.
+    ///   A value outside it is an error (`conversation_retention.rs`).
+    ///
     /// None set means Dave is off, and the conversation routes answer 503. Some but not all, or a bad value,
     /// is an error, so a misconfigured server refuses to start. A promotion record that fails its gates, or
     /// names another prior engine, is an error too: Dave never falls back on his own.
@@ -465,6 +481,7 @@ impl Dave {
         };
         Ok(Some(Dave {
             provider: Box::new(provider),
+            retention_days: crate::conversation_retention::window_from_env()?,
         }))
     }
 }
@@ -1595,8 +1612,11 @@ fn record_turn(
     let outcome = (|| {
         let inserted = c
             .query(
-                "insert into dave_turns (conversation_id, request_key, message, reply)
-                 values ($1::uuid, $2, $3, $4::jsonb)
+                "insert into dave_turns (conversation_id, request_key, message, reply, retention_version)
+                 values ($1::uuid, $2, $3, $4::jsonb, coalesce(
+                     (select max(r.version) from dave_retention r
+                      join dave_conversations c on c.tenant_id = r.tenant_id
+                      where c.conversation_id = $1::uuid), 0))
                  on conflict (conversation_id, request_key) do nothing returning turn_id::text",
                 &[Some(id), Some(key), Some(text), Some(&doc.to_string())],
             )

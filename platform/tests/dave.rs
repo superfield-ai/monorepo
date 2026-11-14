@@ -1507,3 +1507,335 @@ fn defeat_promotion_refuses_citations_for_correctness_a_tenant_context_leak_and_
         "granted_unwithdrawn_at_admission_and_training"
     );
 }
+
+// ---- Conversation retention (`src/conversation_retention.rs`, onboarding.md "Conversation retention") ----
+
+fn count(api: &mut Api, sql: &str) -> i64 {
+    api.db.query(sql, &[]).unwrap().rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Make every stored turn and conversation `days` older.
+fn age(api: &mut Api, days: i64) {
+    api.db
+        .batch_execute(&format!(
+            "update dave_turns set created_at = created_at - interval '{days} days';
+             update dave_conversations set created_at = created_at - interval '{days} days'"
+        ))
+        .unwrap();
+}
+
+fn retention(api: &Api, a: &Agent, method: &str, path: &str, days: Option<Value>) -> Reply {
+    let body = days.map(|d| json!({ "days": d }));
+    call(
+        &format!("{}/v1/dave/retention{path}", api.origin),
+        method,
+        Some(&a.token),
+        None,
+        body.as_ref(),
+    )
+}
+
+/// What one run of the retention flow saw.
+struct Flow {
+    /// The turns' policy versions, in order, once both messages are recorded.
+    versions: Vec<String>,
+    first: Value,
+    turns_after_first: i64,
+    second: Value,
+    turns_after_second: i64,
+    conversations_after_second: i64,
+    ledger_before: usize,
+    ledger_after: usize,
+    expire_audits: Vec<Value>,
+}
+
+/// A tenant sends a message under the deployment's window (version 0), sets 90 days (version 1), and sends another.
+/// Both age 40 days and the job runs: only the version 0 message is past its window. They age 60 more days and the
+/// job runs again: the second message and the now empty conversation go.
+fn retention_flow(api: &mut Api) -> Flow {
+    let a = claim(&api.origin);
+    let id = open(api, &a, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let owed = say(api, &a, &id, Some("k0"), "Hello Dave.");
+    assert_eq!(owed.status, 402, "{}", owed.body);
+    pay(
+        owed.json()["billing_url"].as_str().unwrap(),
+        &a,
+        &api.origin,
+        250,
+    );
+    let r = say(api, &a, &id, Some("k1"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+
+    // The tenant has no policy: the deployment's window answers, as version 0.
+    let r = retention(api, &a, "GET", "", None);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (got, window) = (r.json(), 30);
+    assert_eq!(
+        (got["version"].as_i64(), got["days"].as_i64()),
+        (Some(0), Some(window))
+    );
+    assert_eq!(got["default"], true);
+    // The window is bounded to 1..90 days: nothing outside it is stored.
+    for bad in [json!(0), json!(91), json!(-1), json!("30"), json!(null)] {
+        let r = retention(api, &a, "POST", "", Some(bad.clone()));
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+        assert_eq!(r.json()["error"], "retention_out_of_bounds");
+    }
+    assert_eq!(count(api, "select count(*)::text from dave_retention"), 0);
+    let r = retention(api, &a, "POST", "", Some(json!(90)));
+    assert_eq!(
+        (r.status, r.json()["version"].as_i64()),
+        (200, Some(1)),
+        "{}",
+        r.body
+    );
+    // A caller with no token is refused.
+    let r = call(
+        &format!("{}/v1/dave/retention", api.origin),
+        "GET",
+        None,
+        None,
+        None,
+    );
+    assert_eq!(r.status, 401, "{}", r.body);
+
+    let r = say(api, &a, &id, Some("k2"), "Hello again, Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let versions = api
+        .db
+        .query(
+            "select retention_version::text from dave_turns order by created_at",
+            &[],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone().unwrap())
+        .collect::<Vec<_>>();
+    let ledger_before = ledger(api, &a.tenant).len();
+
+    age(api, 40);
+    let r = retention(api, &a, "POST", "/expire", None);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let first = r.json();
+    let turns_after_first = count(api, "select count(*)::text from dave_turns");
+
+    age(api, 60);
+    let r = retention(api, &a, "POST", "/expire", None);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let second = r.json();
+    let turns_after_second = count(api, "select count(*)::text from dave_turns");
+    let conversations_after_second = count(api, "select count(*)::text from dave_conversations");
+    let ledger_after = ledger(api, &a.tenant).len();
+
+    // A policy change is a version of its own, audited, and the history keeps both.
+    let r = retention(api, &a, "POST", "", Some(json!(1)));
+    assert_eq!(
+        (r.status, r.json()["version"].as_i64()),
+        (200, Some(2)),
+        "{}",
+        r.body
+    );
+    let got = retention(api, &a, "GET", "", None).json();
+    assert_eq!(
+        (got["version"].as_i64(), got["days"].as_i64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(got["history"].as_array().unwrap().len(), 2);
+    let sets = api
+        .db
+        .query(
+            "select detail::text from audit_log where action = 'dave.retention.set' order by id",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(sets.len(), 2);
+    let set: Value = serde_json::from_str(sets[0][0].as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&set["tenant_id"], &set["version"], &set["days"]),
+        (&json!(a.tenant), &json!("1"), &json!(90))
+    );
+
+    let expire_audits = api
+        .db
+        .query(
+            "select detail::text from audit_log where action = 'dave.retention.expire' order by id",
+            &[],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| serde_json::from_str(r[0].as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(first["version"], 1);
+    Flow {
+        versions,
+        first,
+        turns_after_first,
+        second,
+        turns_after_second,
+        conversations_after_second,
+        ledger_before,
+        ledger_after,
+        expire_audits,
+    }
+}
+
+/// A conversation past its window is deleted and its usage events stay. A change of policy is a new version that
+/// applies only to messages recorded after it. Each run writes an audit entry with the tenant, the version and the
+/// count. Defeat run: the build that skips the retention step leaves every message in place, so the same
+/// assertions fail.
+#[test]
+fn conversations_past_the_window_are_deleted_audited_and_leave_their_usage_events() {
+    let pg = melt_runtime::testpg::start();
+    let fake = FakeProvider::start();
+    let mut api = start_api(&pg, "dave_retention", &fake);
+    let f = retention_flow(&mut api);
+    assert_eq!(f.versions, ["0", "1"]);
+    // 40 days: the version 0 message (30 days) is past its window. The version 1 message (90 days) is not.
+    assert_eq!(
+        f.first["removed"],
+        json!({ "messages": 1, "conversations": 0 })
+    );
+    assert_eq!(f.turns_after_first, 1);
+    // 100 days: the version 1 message goes, and then the empty conversation.
+    assert_eq!(
+        f.second["removed"],
+        json!({ "messages": 1, "conversations": 1 })
+    );
+    assert_eq!((f.turns_after_second, f.conversations_after_second), (0, 0));
+    // Usage events stay.
+    assert_eq!((f.ledger_before, f.ledger_after), (2, 2));
+    // One audit entry per run: the tenant, the policy version, the count removed.
+    assert_eq!(f.expire_audits.len(), 2);
+    assert_eq!(f.expire_audits[0]["version"], 1);
+    assert_eq!(f.expire_audits[0]["removed"], 1);
+    assert_eq!(f.expire_audits[1]["removed"], 1);
+    assert_eq!(f.expire_audits[1]["conversations_removed"], 1);
+    assert!(f.expire_audits[0]["tenant_id"].as_str().is_some());
+
+    // Defeat run.
+    let mut api = start_api(&pg, "dave_retention_defeat", &fake);
+    let cmd = platform_cmd_of(
+        common::defeat::build(),
+        &pg,
+        "dave_retention_defeat",
+        &api._dir.0,
+        &fake.base_url,
+        DAVE_MODEL,
+    );
+    let port = common::defeat::respawn(&mut api.child, cmd, "skip-conversation-retention");
+    api.origin = format!("http://127.0.0.1:{port}");
+    let f = retention_flow(&mut api);
+    assert_eq!(
+        (
+            f.turns_after_first,
+            f.turns_after_second,
+            f.conversations_after_second
+        ),
+        (2, 2, 1),
+        "without the retention step nothing is deleted, so the assertions above fail"
+    );
+}
+
+/// Dave does not start without a window: a deployment window outside 1 to 90 days, or not a number, refuses to
+/// start. One inside it starts, and a tenant with no policy gets it as version 0.
+#[test]
+fn dave_refuses_to_start_without_a_valid_retention_window() {
+    let pg = melt_runtime::testpg::start();
+    let fake = FakeProvider::start();
+    let api = start_api(&pg, "dave_retention_start", &fake);
+    let cmd = || {
+        platform_cmd(
+            &pg,
+            "dave_retention_start",
+            &api._dir.0,
+            &fake.base_url,
+            DAVE_MODEL,
+        )
+    };
+    for bad in ["0", "91", "-1", "thirty", "1.5"] {
+        let refused = common::try_spawn_ready(cmd().env("PLATFORM_DAVE_RETENTION_DAYS", bad));
+        assert!(refused.is_err(), "a window of {bad:?} started");
+    }
+    let refused = common::try_spawn_ready(cmd().env("PLATFORM_DAVE_RETENTION_SWEEP_SECS", "0"));
+    assert!(refused.is_err(), "a sweep of 0 seconds started");
+    let (mut child, port) = common::spawn_ready(cmd().env("PLATFORM_DAVE_RETENTION_DAYS", "7"));
+    let a = claim(&format!("http://127.0.0.1:{port}"));
+    let got = call(
+        &format!("http://127.0.0.1:{port}/v1/dave/retention"),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    )
+    .json();
+    assert_eq!(
+        (got["version"].as_i64(), got["days"].as_i64()),
+        (Some(0), Some(7))
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The worker deletes expired messages on its own schedule, with no caller, and audits the run under the system
+/// actor.
+#[test]
+fn the_worker_deletes_expired_messages_on_its_schedule_and_audits_the_run() {
+    let pg = melt_runtime::testpg::start();
+    let fake = FakeProvider::start();
+    let mut api = start_api(&pg, "dave_retention_sweep", &fake);
+    let cmd = platform_cmd(
+        &pg,
+        "dave_retention_sweep",
+        &api._dir.0,
+        &fake.base_url,
+        DAVE_MODEL,
+    );
+    let mut cmd = cmd;
+    let _ = api.child.kill();
+    let _ = api.child.wait();
+    let (child, port) = common::spawn_ready(cmd.env("PLATFORM_DAVE_RETENTION_SWEEP_SECS", "1"));
+    api.child = child;
+    api.origin = format!("http://127.0.0.1:{port}");
+    let a = claim(&api.origin);
+    let id = open(&api, &a, "support")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    api.db
+        .batch_execute(&format!(
+            "insert into dave_turns (conversation_id, request_key, message, reply, created_at)
+             values ('{id}', 'old', 'm', '{{}}'::jsonb, now() - interval '31 days');
+             insert into dave_turns (conversation_id, request_key, message, reply)
+             values ('{id}', 'new', 'm', '{{}}'::jsonb)"
+        ))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while count(&mut api, "select count(*)::text from dave_turns") != 1 {
+        assert!(std::time::Instant::now() < deadline, "the sweep never ran");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let row = api
+        .db
+        .query(
+            "select actor_id, detail::text from audit_log where action = 'dave.retention.expire' order by id limit 1",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(row[0][0].as_deref(), Some("system:platform-retention"));
+    let detail: Value = serde_json::from_str(row[0][1].as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&detail["tenant_id"], &detail["removed"]),
+        (&json!(a.tenant), &json!(1))
+    );
+}
