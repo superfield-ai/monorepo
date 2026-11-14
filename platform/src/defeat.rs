@@ -78,6 +78,8 @@ pub enum Hook {
     KeepSnapshotOnCancel,
     /// Run the conversation retention job without deleting anything (`conversation_retention.rs`).
     SkipConversationRetention,
+    /// Meter every provider Dave asked, not the one reply, so a failover writes a second usage event (`dave.rs`).
+    MeterEveryAttempt,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -109,7 +111,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 28] = [
+    const NAMES: [(&str, Hook); 29] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -156,6 +158,7 @@ mod armed {
             "skip-conversation-retention",
             Hook::SkipConversationRetention,
         ),
+        ("meter-every-attempt", Hook::MeterEveryAttempt),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {
