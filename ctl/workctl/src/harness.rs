@@ -151,6 +151,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// The dev queue: what to work on next, in order. Read-only; starts no
+    /// loop, no agent and no flowd, and writes nothing.
+    ///
+    /// Built from `forgectl scores`: dependencies closed and not claimed by
+    /// anyone else (the caller's own claim stays), then bump, then
+    /// priority_rank ascending, then downstream_value descending (the work
+    /// that unblocks the most cumulative priority and risk), then id. A
+    /// supervisor that is not workctl reads `--json` and claims each pick
+    /// with `forgectl claim <id>`.
+    Queue {
+        /// Print the queue as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Release parked features so the loop tries them again
     ///
     /// A park is durable and shared (`<plan>.parking-store.json`), so a
@@ -690,6 +704,12 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             status::run(db_path, &flowd_socket, Ok(&*db), json)
         }
         Commands::Sandbox { command } => execute_sandbox(db, command),
+        Commands::Queue { json } => {
+            let caller = caller_identity(db);
+            let q = queue::build(&db.features, &db.gated(), &db.select_history, Some(&caller), now_secs());
+            queue::print(&q, json);
+            CommandOutcome::ok()
+        }
         Commands::Eval { command } => eval_cmd::execute_eval(db_path, &command),
         Commands::Work {
             vendor,

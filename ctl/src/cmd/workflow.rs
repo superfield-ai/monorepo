@@ -488,6 +488,7 @@ pub(super) fn execute(
                 };
                 let out = serde_json::json!({
                     "n": n,
+                    "order": forge_core::rank::ORDER_NOTE,
                     "picks": sel.picks.iter().enumerate().map(|(i, id)| pick(i, id)).collect::<Vec<_>>(),
                     "skipped": sel.skipped.iter().map(|s| serde_json::json!({
                         "id": s.id, "kind": s.reason.kind(), "reason": s.reason.explain(),
@@ -647,7 +648,11 @@ pub(super) fn execute(
                     .iter()
                     .map(|s| serde_json::json!({"id": s.feature_id, "reason": s.reason.explain()}))
                     .collect();
-                let out = serde_json::json!({"picks": picks, "skipped": skipped});
+                let out = serde_json::json!({
+                    "order": forge_core::rank::ORDER_NOTE,
+                    "picks": picks,
+                    "skipped": skipped,
+                });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
             } else if batch.is_empty() {
                 println!("No features ready to develop.");
@@ -1360,6 +1365,7 @@ fn lease_batch_json(result: &forge_core::LeaseBatchResult) -> String {
         .collect();
     serde_json::json!({
         "outcome": outcome,
+        "order": forge_core::rank::ORDER_NOTE,
         "assignments": assignments,
         "merge_ready": merge_ready,
         "renewed": renewed,
@@ -1473,9 +1479,9 @@ fn print_select_batch_accounting(
             }
         }
         // The ordering inputs per eligible candidate, in the order the
-        // selector ranked them: bump first, then priority_rank, then the
-        // legacy plan order, then id. See `forge_core::rank`.
-        println!("ORDER (bump, then rank, then plan_order, then id)");
+        // selector listed them: bump first, then priority_rank, then id.
+        // See `forge_core::rank`.
+        println!("ORDER (bump, then rank, then id; a listing, not a recommendation: the dev queue is workctl queue)");
         for key in &explanation.ordering {
             println!("  {}", key.explain());
         }

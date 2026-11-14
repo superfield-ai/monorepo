@@ -429,15 +429,14 @@
     }
 
     /// `select_next` and `select_batch` used to order a group by two different
-    /// rules: `plan_score` ranks by risk within a group, while `select_batch`
-    /// walked `children` in the order someone typed the `group-add-feature`
+    /// rules: one ranked by risk within a group, while `select_batch` walked
+    /// `children` in the order someone typed the `group-add-feature`
     /// commands. Both are live — `tick` goes through `select_batch` — so the
     /// plan handed out one feature and started another.
     ///
-    /// The fixture is built so the two rules cannot agree by accident:
-    /// `bold` is listed first and is the riskier, `careful` is listed second
-    /// and is the safer, and id order matches `children` order rather than
-    /// risk order so a lexicographic tie-break would side with the old code.
+    /// Both read the one listing comparator now (bump, rank, id), so neither
+    /// `children` order nor risk decides: `careful` is listed second and is
+    /// the safer, and its lower rank is what puts it first.
     #[test]
     fn select_next_and_select_batch_order_a_group_the_same_way() {
         let mut features = HashMap::new();
@@ -449,6 +448,7 @@
         features.insert("careful".to_string(), {
             let mut f = make_feature("careful");
             f.risk = 1;
+            f.priority_rank = -1;
             f
         });
         let mut groups = HashMap::new();
@@ -467,7 +467,7 @@
         assert_eq!(
             batch.first(),
             next.as_ref(),
-            "both selectors must rank within a group by the one plan order"
+            "both selectors must list a group by the one comparator"
         );
     }
 
@@ -700,20 +700,22 @@
         );
     }
 
-    /// With nothing bumped the ordering is plain plan order, so this change is
-    /// not a behavioural one for the ordinary case.
+    /// With nothing bumped and every rank equal, forgectl lists by id: group
+    /// position and risk are not in the order (`workctl-dev-queue-from-forgectl-scores`).
     #[test]
-    fn ready_ordered_with_no_bumps_is_plan_order() {
-        let (features, groups) = two_group_fixture();
+    fn ready_ordered_with_no_bumps_is_rank_then_id() {
+        let (mut features, groups) = two_group_fixture();
+        // `d` sits in the later group and is the riskiest; risk and group do
+        // not move it.
+        features.get_mut("a").unwrap().risk = 10;
+        features.get_mut("d").unwrap().risk = 1;
         let ordered = ready_ordered(&features, &groups, &[], None, 0);
-        let sorted_leaf_ids = sorted_leaf_group_ids(&features, &groups);
-        let mut expected: Vec<(String, u32)> = ready_features_for(&features, &groups, None, 0)
-            .into_iter()
-            .filter_map(|id| plan_score(&features, &groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
-            .collect();
-        expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        let expected: Vec<String> = expected.into_iter().map(|(id, _)| id).collect();
+        let mut expected = ready_features_for(&features, &groups, None, 0);
+        expected.sort();
         assert_eq!(ordered, expected);
+        assert_eq!(ordered, ["a", "b", "c", "d"]);
+        features.get_mut("c").unwrap().priority_rank = -1;
+        assert_eq!(ready_ordered(&features, &groups, &[], None, 0), ["c", "a", "b", "d"]);
     }
 
     /// The plan's spine is the *open* phases, so an archived group is not one
@@ -767,42 +769,6 @@
             sorted_leaf_group_ids(&features, &groups),
             vec!["a-old", "b-now"],
             "a group that is no longer complete is back in the plan"
-        );
-    }
-
-    /// Plan order is `group_index * 10 + risk`. Held in a u8 that arithmetic
-    /// saturated at 255, so from the 26th leaf group onward every feature tied
-    /// and risk stopped discriminating.
-    #[test]
-    fn plan_order_does_not_saturate_past_twenty_five_groups() {
-        let mut features = HashMap::new();
-        let mut groups = HashMap::new();
-        for i in 0..30 {
-            let fid = format!("f{:02}", i);
-            features.insert(fid.clone(), {
-                let mut f = make_feature(&fid);
-                f.risk = 5;
-                f
-            });
-            let gid = format!("g{:02}", i);
-            groups.insert(gid.clone(), {
-                let mut g = make_group(&gid);
-                g.children.push(GroupChild::Feature(fid));
-                g
-            });
-        }
-        let ids = sorted_leaf_group_ids(&features, &groups);
-        let s26 = plan_score(&features, &groups, &ids, "f26").unwrap();
-        let s29 = plan_score(&features, &groups, &ids, "f29").unwrap();
-        assert!(
-            s26 < s29,
-            "scores must keep separating past group 25: {} vs {}",
-            s26,
-            s29
-        );
-        assert_eq!(
-            select_next(&features, &groups, &[], None, 0),
-            Some("f00".to_string())
         );
     }
 
@@ -1362,40 +1328,34 @@
         f
     }
 
-    /// What `ready_ordered` did before `priority_rank` existed, written out
-    /// independently: bumped-and-eligible first by id, then plan score, then
-    /// id. The fixture here is what `two_group_fixture` and the risk tests
-    /// above describe, so a drift in either direction shows.
-    fn legacy_order(
+    /// forgectl's listing order, written out independently: bumped and
+    /// eligible first by id, then rank, then id. Nothing forgectl derives.
+    fn listing_order(
         features: &HashMap<String, Feature>,
         groups: &HashMap<String, Group>,
     ) -> Vec<String> {
-        let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
         let mut bumped: Vec<String> = features
             .iter()
             .filter(|(id, f)| f.bumped_now && selectable(features, groups, &[], None, 0, id))
             .map(|(id, _)| id.clone())
             .collect();
         bumped.sort();
-        let mut scored: Vec<(String, u32)> = features
-            .keys()
-            .filter(|id| !bumped.contains(id))
-            .filter(|id| selectable(features, groups, &[], None, 0, id))
-            .filter_map(|id| {
-                plan_score(features, groups, &sorted_leaf_ids, id).map(|s| (id.clone(), s))
-            })
+        let mut ranked: Vec<(String, i64)> = features
+            .iter()
+            .filter(|(id, _)| !bumped.contains(id))
+            .filter(|(id, _)| selectable(features, groups, &[], None, 0, id))
+            .map(|(id, f)| (id.clone(), f.priority_rank))
             .collect();
-        scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        bumped.extend(scored.into_iter().map(|(id, _)| id));
+        ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        bumped.extend(ranked.into_iter().map(|(id, _)| id));
         bumped
     }
 
-    /// A plan nobody has ranked — every feature at the default 0 — is ordered
-    /// exactly as it was before the key existed: groups, risk, bumps and the
-    /// id tie-break all land the same. This is what makes the format bump a
-    /// no-op for the live schedule.
+    /// A plan nobody has ranked — every feature at the default 0 — lists
+    /// bumped work first, then by id. Groups and risk no longer order it:
+    /// that rung left forgectl's comparator (`workctl-dev-queue-from-forgectl-scores`).
     #[test]
-    fn all_zero_ranks_preserve_the_legacy_order() {
+    fn all_zero_ranks_list_bumps_then_id() {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
         let layout: [(&str, &[&str]); 3] = [("g1", &["b", "a", "c"]), ("g2", &["e", "d"]), ("g3", &["f"])];
@@ -1415,16 +1375,15 @@
         assert!(features.values().all(|f| f.priority_rank == 0));
 
         let ordered = ready_ordered(&features, &groups, &[], None, 0);
-        assert_eq!(ordered, legacy_order(&features, &groups));
+        assert_eq!(ordered, listing_order(&features, &groups));
         assert_eq!(
             ordered,
-            ["e", "f", "a", "c", "b", "d", "loose"],
-            "bumped by id, then group order, then risk, then id, ungrouped last"
+            ["e", "f", "a", "b", "c", "d", "loose"],
+            "bumped by id, then id: group and risk are not in the listing"
         );
     }
 
-    /// A lower rank runs ahead of an earlier group and a lower risk: rank
-    /// sits above the legacy plan order, not beside it.
+    /// A lower rank runs ahead of an earlier group and a lower risk.
     #[test]
     fn a_lower_rank_outranks_group_order_and_risk() {
         let (mut features, groups) = two_group_fixture();
@@ -1630,8 +1589,7 @@
         let c = &explanation.ordering[1];
         assert!(!c.bumped);
         assert_eq!(c.priority_rank, -2);
-        assert!(c.plan_order > explanation.ordering[2].plan_order, "c sits in the later group");
-        assert_eq!(c.explain(), format!("c: bump=none rank=-2 plan_order={} tie-break=id", c.plan_order));
+        assert_eq!(c.explain(), "c: bump=none rank=-2 tie-break=id");
     }
 
     // --- Milestone barriers ---
@@ -1902,12 +1860,12 @@ fn an_interrupted_ci_run_is_named_as_such_and_not_as_checks_not_green() {
         assert_eq!(ready, vec!["other".to_string(), "ui".to_string()]);
         assert_eq!(
             ready_ordered(&features, &groups, &[], None, 0),
-            vec!["ui".to_string(), "other".to_string()],
-            "resolved, it takes its place in pick order (lower risk first)"
+            vec!["other".to_string(), "ui".to_string()],
+            "resolved, it takes its place in listing order (equal ranks by id)"
         );
         assert_eq!(
             select_next(&features, &groups, &[], None, 0),
-            Some("ui".to_string())
+            Some("other".to_string())
         );
         assert!(crate::view::waits_on(&features, &groups, "ui").is_empty());
     }

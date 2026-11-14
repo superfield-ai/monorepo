@@ -448,7 +448,13 @@ FORGECTL_AGENT=<name> workctl work \
   --feature <feature-id> --sync --timeout 1800 --max-steps 25
 ```
 
-Leave `--feature` off to let the forge select the next ready feature. The
+Leave `--feature` off to take the head of the dev queue. forgectl reports
+scores and lists ready work in plan-data order; workctl builds the dev queue
+(owner decision, 12 November 2026, [decisions.md](decisions.md)):
+dependencies closed and no one else's claim, then bump, then
+`priority_rank` ascending, then `downstream_value` descending, then id.
+`workctl queue --json` prints it read-only, and `work`, `loop` and `run`
+pick from it in process (`workctl/src/queue.rs`). The
 continuous form is `workctl run --vendor claude --flow develop-feature`
 with `--limit`/`--max-idle` bounds; it merges only with `--merge`, which
 needs flowd gate authority (`docs/technical/daemon.md` section 5.2).

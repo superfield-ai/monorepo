@@ -13,8 +13,8 @@
 // (so work another process just added becomes visible without a restart),
 // pick eligible features, and dispatch each with an outer timeout. `--workers
 // N` (default 1) lets up to N units run at once: the picks come from the
-// plan's ready wave (`select_batch`), so no two running features declare
-// overlapping touchpoints, and a unit finishing, failing, timing out or
+// dev queue (`queue::wave`), held to workctl's file policy so no two running
+// features declare overlapping touchpoints, and a unit finishing, failing, timing out or
 // parking never touches another unit's feature. Merges stay serial. No ready
 // work is WAIT, not termination — log "no ready work", sleep the configured
 // idle timeout (interruptibly), and recheck. A feature whose dispatch fails
@@ -1042,11 +1042,11 @@ fn pick_candidate(
     execs: &ExecutionStore,
     parking: &ParkingStore,
 ) -> Option<String> {
-    // The whole pick order, not `select_batch`: a wave is cut at its width,
-    // so a second ready feature can be missing from it. `ready_ordered`'s
-    // head is `select_next`, so the first admitted entry is the same pick
-    // whenever the primary is admitted.
-    db.ready_ordered(Some(caller), now)
+    // The whole dev queue, not a wave: a wave is cut at its width, so a
+    // second ready feature can be missing from it. The first admitted entry
+    // is the queue's head whenever the head is admitted.
+    queue::build(&db.features, &db.gated(), &db.select_history, Some(caller), now)
+        .ids()
         .into_iter()
         .find(|id| candidate_admitted(db, id, now, needs_operator, retry_state, execs, parking))
 }
@@ -1130,9 +1130,9 @@ struct WavePick {
     held_back: Vec<(String, String)>,
 }
 
-/// Up to `free` features to start now, in the plan's pick order.
+/// Up to `free` features to start now, in dev queue order.
 ///
-/// They come from the plan's ready wave, `select_batch`, shown a view in
+/// They come from a wave off the dev queue (`queue::wave`), shown a view in
 /// which everything this run must not offer is held by someone else. workctl's
 /// own policy then holds each pick against `occupied` — units in flight plus
 /// every pick taken so far, as it grows, because a forgectl wave may overlap
@@ -1151,7 +1151,9 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> WavePick {
             f.claimed_at = Some(ctx.now);
         }
     };
-    for id in db.ready_ordered(Some(ctx.caller), ctx.now) {
+    let gated = db.gated();
+    let dev_queue = queue::build(&db.features, &gated, &db.select_history, Some(ctx.caller), ctx.now);
+    for id in dev_queue.ids() {
         let in_flight = ctx.held.contains(&id) || ctx.running.contains(&id);
         let admitted =
             !in_flight && candidate_admitted(db, &id, ctx.now, ctx.needs_operator, ctx.retry_state, ctx.execs, ctx.parking);
@@ -1177,14 +1179,7 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> WavePick {
         if chosen.len() >= free {
             break;
         }
-        let wave = forge_core::select_batch_with_skips(
-            &view,
-            &db.gated(),
-            &db.select_history,
-            Some(ctx.caller),
-            ctx.now,
-            free - 1,
-        );
+        let wave = queue::wave(&view, &gated, &db.select_history, Some(ctx.caller), ctx.now, free - 1);
         if wave.picks.is_empty() {
             break;
         }

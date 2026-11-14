@@ -138,6 +138,11 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     add(&repo, &store, "g3", "docs", "docs/b.md", &[]);
     add(&repo, &store, "g4", "held", "web/x.ts", &[]);
     ok(&repo, &store, &["set-status", "base", "wontfix"]);
+    // `workctl-dev-queue-from-forgectl-scores`: groups order nothing, so the
+    // ranks write down the order the group layout used to give.
+    for (id, rank) in [("lead", "-3"), ("clash", "-2"), ("docs", "-1")] {
+        ok(&repo, &store, &["set-priority-rank", id, "--rank", rank]);
+    }
     let claimed = run(&repo, &store, Some("worker"), &["claim", "held"]);
     assert!(
         claimed.status.success(),

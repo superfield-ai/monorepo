@@ -582,6 +582,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::ShowGroup { .. }
             | Commands::Show(_)
             | Commands::ShowReady
+            | Commands::Scores(_)
             | Commands::ShowPlan { .. }
             | Commands::ShowWaterfall
             | Commands::CheckMergeReady { .. }
@@ -1101,6 +1102,7 @@ pub(super) fn execute(
                         "all": all,
                     },
                     "caller": caller,
+                    "order": forge_core::rank::ORDER_NOTE,
                     "release_due": release_due_now
                         .iter()
                         .map(|g| serde_json::json!({
@@ -1271,6 +1273,51 @@ pub(super) fn execute(
             }
             println!();
             println!("  +=done  >=ready  =unblocked but claimed  ~=spinning  .=blocked");
+            CommandOutcome::ok()
+        }
+
+        Commands::Scores(crate::ScoresArgs { json }) => {
+            // Read-only: plan data in, numbers out. No select history, no
+            // caller, nothing written (`workctl-dev-queue-from-forgectl-scores`).
+            let scores = db.scores(now);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&scores).unwrap_or_default()
+                );
+                return CommandOutcome::ok();
+            }
+            if scores.is_empty() {
+                println!("No open features.");
+                return CommandOutcome::ok();
+            }
+            println!(
+                "{:<48} {:>6} {:>6} {:>4} {:>5} {:>5}  waits_on / claim",
+                "id", "rank", "weight", "risk", "deps", "value"
+            );
+            for s in &scores {
+                let mut waits: Vec<String> = s.depends_on_open.clone();
+                waits.extend(s.external_open.iter().map(|r| format!("external:{r}")));
+                waits.extend(s.barriers_open.iter().map(|b| format!("barrier:{b}")));
+                waits.extend(s.group_gates_open.iter().map(|g| format!("group:{g}")));
+                let claim = match (&s.claimed_by, s.claim_active) {
+                    (Some(by), true) => format!(" claimed by {by}"),
+                    _ => String::new(),
+                };
+                println!(
+                    "{:<48} {:>6} {:>6} {:>4} {:>5} {:>5}  {}{}{}",
+                    s.id,
+                    s.priority_rank,
+                    s.priority_weight,
+                    s.risk,
+                    s.dependents_transitive_open.len(),
+                    s.downstream_value,
+                    if s.bumped { "bumped " } else { "" },
+                    waits.join(", "),
+                    claim
+                );
+            }
+            println!("forgectl reports scores; the dev queue is `workctl queue`.");
             CommandOutcome::ok()
         }
 

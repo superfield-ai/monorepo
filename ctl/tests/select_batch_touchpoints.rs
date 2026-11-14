@@ -144,6 +144,11 @@ fn feature(repo: &Path, store: &Path, id: &str, group: &str, touchpoints: &str) 
         ],
     );
     forgectl(repo, store, &["group-add-feature", group, id]);
+    // Groups order nothing since `workctl-dev-queue-from-forgectl-scores`:
+    // the rank keeps `primary` at the head of forgectl's listing.
+    if id == "primary" {
+        forgectl(repo, store, &["set-priority-rank", id, "--rank", "-1"]);
+    }
 }
 
 /// The concrete case from the August 2026 problem statement: two ready
