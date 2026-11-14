@@ -406,9 +406,31 @@ fn the_operator_applies_a_policy_and_binds_a_session_for_a_named_workload() {
             && r.outcome == OUTCOME_ALLOWED));
 }
 
-// SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) TEST: add `a_policy_apply_with_a_bad_signature_is_refused`:
-// on `started(.., admin: true)`, `call(socket, Message::PolicyApply { policy, signature: Some([0; 64]) })` answers
-// RuntimeRefused (or, if the field is removed, the old two-item body is refused as malformed), and the policy epoch is unchanged.
+/// The wire carries no policy signature. A frame in the old shape, a policy and
+/// a signature option, is refused as malformed and no policy is applied.
+#[test]
+fn a_policy_apply_with_a_bad_signature_is_refused() {
+    let (sock_dir, store) = (private_dir(), private_dir());
+    let ccsd = started(sock_dir.path(), store.path(), true);
+    let mut s = UnixStream::connect(&ccsd.socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // [1, 32, request_id, [h'010203', []]]
+    let mut payload = vec![0x84, 0x01, 0x18, 0x20, 0x50];
+    payload.extend_from_slice(&[7u8; 16]);
+    payload.extend_from_slice(&[0x82, 0x43, 1, 2, 3, 0x80]);
+    let mut wire = (payload.len() as u32).to_be_bytes().to_vec();
+    wire.extend_from_slice(&payload);
+    s.write_all(&wire).unwrap();
+    let reply = read_frame(&mut s).unwrap().message;
+    assert!(matches!(reply, Message::Error(_)), "{reply:?}");
+    assert!(
+        !audit(&store.path().join("s"))
+            .iter()
+            .any(|r| r.action == AuditAction::PolicyApply as u8),
+        "a refused frame applied a policy"
+    );
+}
+
 #[test]
 fn a_caller_that_is_not_an_administrator_is_refused_by_name() {
     let (sock_dir, store) = (private_dir(), private_dir());

@@ -5,6 +5,5 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-# SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) ADD: `zeroize = "1.9.0"` (the version core and scanner use) so
-# Frame::decode_payload can hold its canonical re-encoding in `Zeroizing`.
 ciborium = "0.2"
+zeroize = "1.9.0"

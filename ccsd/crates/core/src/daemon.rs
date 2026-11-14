@@ -337,13 +337,7 @@ async fn serve_connection(
                 .map_err(DaemonOutcomeError::Key),
             // SCOUT(ccsd-key-store-quota-delete-and-durability) ADD: `Message::KeyDelete(key_id) => keys.delete(peer.uid, &key_id)
             // .map(|()| <reply, e.g. Message::KeyDeleted(key_id) or ControlOk>).map_err(DaemonOutcomeError::Key),`
-            // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: the arm below binds `signature: _` and drops it.
-            // Verify a present signature with Policy::verify_signature (policy.rs) and refuse a bad one, or refuse any
-            // frame whose signature is Some until verification exists, or remove the field from the wire.
-            Message::PolicyApply {
-                policy,
-                signature: _,
-            } => {
+            Message::PolicyApply { policy } => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
                         &mut stream,
@@ -1378,9 +1372,7 @@ async fn read_frame(
             .await
             .map_err(ReadError::Io)?;
         let len = check_length(prefix).map_err(|e| ReadError::Refused(e.code(), e.to_string()))?;
-        // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) EDIT: hold the inbound payload in
-        // `zeroize::Zeroizing::new(vec![0u8; len])` so a SecretStore or VaultImport body is wiped after decode.
-        let mut payload = vec![0u8; len];
+        let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
         stream
             .read_exact(&mut payload)
             .await

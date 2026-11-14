@@ -1222,11 +1222,6 @@ impl Runtime {
         Ok(self.guard()?.audit.signer.public_key())
     }
 
-    // SCOUT(ccsd-monitor-tail-policy-signature-and-wipes) ADD: if PolicyApply keeps its signature field, add a separate
-    // method beside this one (for example `apply_signed_policy(uid, bytes, signature: &[u8; 64])`) that verifies the
-    // signature with Policy::verify_signature against a configured policy-signer key, refuses a bad one, then applies.
-    // Call it from daemon.rs only when the frame's signature is Some. Leave apply_policy's signature unchanged: its
-    // many test callers need no edit. Otherwise remove the field from the wire.
     /// Applies a canonical policy. Requires a development administrator.
     pub fn apply_policy(&self, uid: u32, bytes: &[u8]) -> Result<u64, Refusal> {
         let mut g = self.guard()?;
