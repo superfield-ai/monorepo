@@ -232,3 +232,16 @@ forgectl config keys: ok (.../.forgectl.yaml)
 The self-test adds `ci.bogus_key_zzz` to a copy and requires a failure that names `ci.bogus_key_zzz`. Defeat run: with the `rc` test replaced by `false`, the self-test printed "selftest: an unknown ci key passed" and exited 1.
 
 Condition 3 rechecked by `workctl-resume-login-failure-halts-loop` (merged 14 November 2026). `run_continuous` now asks `vendor_login_refusal` (`ctl/workctl/src/continuous.rs`) at the top of every cycle and again before each claim. A missing or expired login stops the run with `=== stopped: vendor login ===`, the login's own message (`claude login has expired. Run `claude` on the host, sign in with /login, then retry.`) and the fix, exit `EXIT_REFUSED`, and parks and claims nothing. Command: `cargo test --offline -p workctl an_expired_login_stops_the_run_and_parks_no_feature`. Output: `test tests::an_expired_login_stops_the_run_and_parks_no_feature ... ok`, `1 passed; 0 failed`. Defeat run: with the check made to return no refusal, the same test fails and shows the old behaviour, `NoProgress` twice, then `NeedsOperator` and `Parked { reason: Spin }`. Quota is unchanged: it still pauses dispatch with `VendorExhausted` and parks nothing. A login held by a credential manager is not checked up front, because it is fetched into a confined run, and keeps its old refusal. The installed build (`workctl 0.21.0 (bff23ee2)`) does not have this until the owner cuts a ctl release, so the condition is met in source and not yet in the build on `PATH`.
+
+### Condition 6 recheck by the status feature, 14 November 2026
+
+Condition 6 is met in the source, and not yet in the installed build. `workctl status` now lists each CI run in flight with its feature and age, read from the plan store (`ci_run_started_at` stamped and `ci_run_pid` still alive, `Feature::ci_run_active`). It says "cannot say" when the plan is unreadable (`ctl/workctl/src/status.rs`, the `ci_runs` field and the `ci-runs` source). No flowd protocol change was needed, so no wire version decision is open. The installed `workctl 0.21.0 (bff23ee2)` lacks this until the owner cuts a ctl release. Evidence from a workspace build of this change (`workctl 0.21.0 (b65abf80-dirty)`), run read-only against the real plan:
+
+```
+$ target/cli/debug/workctl status
+Sources:
+  ci-runs          ok — 0 in flight, read from the plan store
+In CI: nothing
+```
+
+The test is `status_lists_each_ci_run_in_flight_with_its_feature_and_age` in `ctl/workctl/src/tests/status.rs`. A live run shows with its feature, id and age, a dead run does not, and an unreadable plan prints "In CI: cannot say". Defeat run: with the `ci_run_active` filter forced to false the test failed ("left: 0, right: 1"), and it passed again after the revert (`workctl-resume-status-reports-ci-in-flight`).

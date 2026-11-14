@@ -338,6 +338,61 @@
         assert_eq!(row.liveness, WorkerLiveness::Unknown);
     }
 
+    fn ci_inputs<'a>(plan: Result<&'a Database, String>, sock: &Path, now: u64) -> StatusInputs<'a> {
+        StatusInputs {
+            plan,
+            executions: Ok(Vec::new()),
+            parked: Ok(Vec::new()),
+            flowd: probe_flowd(sock),
+            builds: no_runner_builds(),
+            replies: Ok(Vec::new()),
+            now,
+            live_check: &|_| Liveness::Unverifiable,
+        }
+    }
+
+    #[test]
+    fn status_lists_each_ci_run_in_flight_with_its_feature_and_age() {
+        let now = 1_700_000_000;
+        let db_path = status_scratch("ci-in-flight");
+        let mut db = status_plan(now);
+        let mut running = work_feature();
+        running.id = "in-ci".to_string();
+        running.ci_run_id = Some("run-9".to_string());
+        running.ci_run_started_at = Some(now - 125);
+        running.ci_run_pid = Some(std::process::id());
+        db.add_feature(running);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let mut died = work_feature();
+        died.id = "ci-died".to_string();
+        died.ci_run_started_at = Some(now - 500);
+        died.ci_run_pid = Some(dead_pid);
+        db.add_feature(died);
+        let sock = db_path.join("flowd.sock");
+        let inputs = |plan| ci_inputs(plan, &sock, now);
+        let report = build_report(&inputs(Ok(&db)));
+        assert_eq!(report.ci_runs.len(), 1, "{:?}", report.ci_runs);
+        assert_eq!(report.ci_runs[0].feature_id, "in-ci");
+        assert_eq!(report.ci_runs[0].age_secs, 125);
+        let table = render_table(&report);
+        assert!(table.contains("In CI:") && table.contains("in-ci") && table.contains("2m05s"), "{table}");
+        assert!(!table.contains("ci-died"), "{table}");
+
+        // A readable plan with nothing in CI says so.
+        let quiet = status_plan(now);
+        let idle = build_report(&inputs(Ok(&quiet)));
+        assert!(render_table(&idle).contains("In CI: nothing"));
+
+        // An unreadable plan says it cannot say, never "nothing".
+        let unknown = build_report(&inputs(Err("boom".to_string())));
+        assert!(unknown.ci_runs.is_empty());
+        let table = render_table(&unknown);
+        assert!(table.contains("In CI: cannot say"), "{table}");
+        assert!(!table.contains("In CI: nothing"), "{table}");
+    }
+
     #[test]
     fn status_command_runs_against_an_unreadable_plan_without_failing() {
         let now = 1_700_000_000;

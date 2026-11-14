@@ -12,6 +12,10 @@
 //! - the **OS** (worker liveness) — a check that cannot be performed is
 //!   [`WorkerLiveness::Unknown`], a distinct state from `Dead`, never a
 //!   failure;
+//! - **CI in flight** — read from the plan store, not from flowd: a feature
+//!   whose `ci_run_started_at` is stamped and whose `ci_run_pid` is still
+//!   alive is in CI (`Feature::ci_run_active`). A plan that cannot be read
+//!   says "cannot say", never "nothing in CI";
 //! - **flowd** — the wire protocol (`forge_core::bound::wire`) has only
 //!   `run_step` and `gate` requests, neither of which is a status query, so
 //!   this command only reports whether the socket is reachable and labels
@@ -112,10 +116,23 @@ pub struct BuildView {
     pub detail: String,
 }
 
+/// One CI run in flight, read from the plan store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CiRunView {
+    pub feature_id: String,
+    pub run_id: Option<String>,
+    pub started_at: u64,
+    pub age_secs: u64,
+    pub age: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     pub generated_at: u64,
     pub sources: Vec<SourceHealth>,
+    /// Every CI run in flight, oldest first. Empty with the `ci-runs`
+    /// source `ok` means none; empty with it `unavailable` means unknown.
+    pub ci_runs: Vec<CiRunView>,
     pub builds: BuildView,
     pub rows: Vec<StatusRow>,
     /// The newest stored reply of every feature and flow, whether or not an
@@ -157,7 +174,7 @@ pub fn probe_flowd(socket: &Path) -> SourceHealth {
             source: "flowd".into(),
             state: "not-queried".into(),
             detail: format!(
-                "socket reachable at {}; protocol has no status request, records not queried",
+                "socket reachable at {}; protocol has no status request, records not queried (CI runs in flight are read from the plan store: see ci-runs)",
                 socket.display()
             ),
         },
@@ -306,6 +323,41 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
         }
     };
     sources.push(inputs.flowd.clone());
+    let ci_runs: Vec<CiRunView> = match &inputs.plan {
+        Ok(db) => {
+            let mut runs: Vec<CiRunView> = db
+                .features
+                .values()
+                .filter(|f| f.ci_run_active())
+                .filter_map(|f| {
+                    let started_at = f.ci_run_started_at?;
+                    let age_secs = now.saturating_sub(started_at);
+                    Some(CiRunView {
+                        feature_id: f.id.clone(),
+                        run_id: f.ci_run_id.clone(),
+                        started_at,
+                        age_secs,
+                        age: fmt_duration(age_secs),
+                    })
+                })
+                .collect();
+            runs.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then(a.feature_id.cmp(&b.feature_id)));
+            sources.push(SourceHealth {
+                source: "ci-runs".into(),
+                state: "ok".into(),
+                detail: format!("{} in flight, read from the plan store", runs.len()),
+            });
+            runs
+        }
+        Err(_) => {
+            sources.push(SourceHealth {
+                source: "ci-runs".into(),
+                state: "unavailable".into(),
+                detail: "cannot say what is in CI: plan store unreadable".into(),
+            });
+            Vec::new()
+        }
+    };
     let replies = match &inputs.replies {
         Ok(v) => {
             sources.push(SourceHealth {
@@ -370,6 +422,7 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
     StatusReport {
         generated_at: now,
         sources,
+        ci_runs,
         builds: inputs.builds.clone(),
         rows,
         replies,
@@ -580,6 +633,19 @@ pub fn render_table(report: &StatusReport) -> String {
         }
     }
     out.push('\n');
+    let ci_readable = report.sources.iter().any(|s| s.source == "ci-runs" && s.state == "ok");
+    if !ci_readable {
+        out.push_str("In CI: cannot say (plan store unreadable)\n\n");
+    } else if report.ci_runs.is_empty() {
+        out.push_str("In CI: nothing\n\n");
+    } else {
+        out.push_str("In CI:\n");
+        for c in &report.ci_runs {
+            let run = c.run_id.as_deref().unwrap_or("no run id");
+            out.push_str(&format!("  {:<40} {} ({})\n", c.feature_id, c.age, run));
+        }
+        out.push('\n');
+    }
     if !report.replies.is_empty() {
         out.push_str("Last replies:\n");
         for r in &report.replies {
