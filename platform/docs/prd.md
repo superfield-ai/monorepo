@@ -24,8 +24,7 @@ The expert builder depends on an open release of the open products. Every open p
 
 Every customer starts with the same two products:
 
-<!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: the parenthesis below contrasts this remote with the on-prem Forge appliance of `docs/prd.md`; reword it with the owner's PRD decision. -->
-1. **The Superfield Git remote** (the owner's "forge"; not the on-prem Forge appliance of [`docs/prd.md`](../../docs/prd.md)). Platform cannot inspect, audit, test, or deploy code it does not hold in its own execution environment, so the remote comes before every other service.
+1. **The Superfield Git remote** (the owner's "forge"; not the on-prem Forge appliance, whose requirements document was retired from `docs/prd.md` and stays in git history). Platform cannot inspect, audit, test, or deploy code it does not hold in its own execution environment, so the remote comes before every other service.
 2. **Dave**, the Superfield agent (working name). After claim, the customer's agent opens a conversation with Dave. In onboarding mode Dave has the agent add the Superfield remote and push, then finds out which service the customer most likely needs: Blueprint code review, CI, a FastEnv task, a new Melt app, or a fully managed deployment on Melt. In support mode Dave answers questions about the customer's account, usage, and requests.
 
 The first Dave is deliberately simple: a small, versioned set of skills over a cheap open-weights model served by an external provider through an OpenAI-compatible API (candidates include DigitalOcean, OpenCode, and OpenRouter; the provider is configuration, not code). Dave advises and files requests through the same public API the customer's agent uses; he grants nothing. Grounding Dave in Blueprint rules is the later expert model (strategy Stage 6).
