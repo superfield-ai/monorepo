@@ -95,8 +95,6 @@ fn external_dependency_unresolved_blocks_the_merge_gate_until_resolved() {
     git(&repo, &["commit", "-qm", "ui"]);
     git(&repo, &["checkout", "-q", "main"]);
 
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the set-ci round trip is removed, drop the set-ci
-    // grant and this comment; keep the scratch flowd and xdg, since the merge-feature step below still passes xdg.
     // `set-ci` is gate-family, so the fixture needs a flowd that grants it.
     let (socket, _log_root) = start_scratch_flowd_granting(&["set-ci"], None);
     let xdg = xdg_config_home_for(&socket);

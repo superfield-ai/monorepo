@@ -216,24 +216,10 @@ pub(super) fn execute(
                 Some(Some(old)) => Some(old),
                 None => None,
             };
-            // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: flowd only answers `done` here
-            // and this process writes the plan, so the round trip proves nothing and starts flowd under planner only
-            // (CTL-N-6); remove it for adopt-merged, or keep it and say in the strategy and AGENTS.md that it starts flowd.
-            // Gate-family, like `merge-feature`: flowd's policy decides, with
-            // the resolved commit in the request so the audit line names it.
-            if let Err(failure) = send_gate(
-                db.config(),
-                "adopt-merged",
-                &id,
-                serde_json::json!({
-                    "project": gate_project_name(db.config()),
-                    "commit": sha,
-                    "ci_exit": ci_exit,
-                }),
-            ) {
-                eprintln!("{}", failure.message());
-                return CommandOutcome::with_code(failure.exit_code());
-            }
+            // Plan-only: no flowd round trip. flowd only answered `done` and
+            // this process writes the plan, so asking proved nothing and
+            // started the daemon under planner only
+            // (`forgectl-gate-authority-not-caller-chosen`).
             let on_trunk = forge_git::git_is_ancestor(&sha, &trunk);
             let branch = db
                 .features

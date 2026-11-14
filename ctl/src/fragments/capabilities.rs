@@ -55,9 +55,8 @@ pub fn warn_if_stale_caps() {
 /// variants; overridden rather than fragmenting the style.
 macro_rules! gate_family {
     (gate: [$($gate:ident),* $(,)?], ungated: [$($other:ident),* $(,)?] $(,)?) => {
-        /// Whether flowd's policy decides `command` (`set-ci`,
-        /// `merge-feature`, `adopt-merged`, `release-tag`,
-        /// `set-default-branch`, `import`, and `pr merge`).
+        /// Whether flowd's policy decides `command` (`merge-feature`,
+        /// `release-tag`, and `pr merge`).
         #[allow(clippy::unneeded_struct_pattern)]
         pub fn is_gate_command(command: &Commands) -> bool {
             match command {
@@ -83,26 +82,22 @@ macro_rules! gate_family {
 }
 
 gate_family! {
-    // A gate verdict is mutable, hand-settable state: `set-ci` stamps it,
-    // `merge-feature` merges on the strength of it, `adopt-merged` declares a
-    // feature merged, `release-tag` cuts a release from it, and
-    // `set-default-branch` changes which branch that verdict is even about.
-    // `import --force` replaces every feature and group in the store
-    // wholesale. Each lets a caller declare something safe to ship, so flowd's
-    // policy decides each (`docs/technical/daemon.md` section 5.2).
-    // SCOUT(forgectl-gate-authority-not-caller-chosen) EDIT: decision pending: if the round trip is removed, move
-    // SetCi, AdoptMerged, SetDefaultBranch and Import from gate: to ungated: (this list drives is_gate_command,
-    // gate_commands() and gate_precheck); also fix the comment block above it and the doc comment on
-    // is_gate_command that name these commands.
+    // The gate family is the commands whose effect flowd performs itself:
+    // `merge-feature` (flowd pushes trunk) and `release-tag` (flowd cuts the
+    // tag). `set-ci`, `adopt-merged`, `set-default-branch` and `import` write
+    // the plan or the config in this process and flowd only ever answered
+    // `done`, so they left the family (`forgectl-gate-authority-not-caller-chosen`).
+    // Even for the two that remain the gate is advisory on a developer host:
+    // the caller picks the daemon through `FLOWD_SOCKET`, `XDG_CONFIG_HOME` or `HOME`.
     gate: [
-        SetCi,
         MergeFeature,
-        AdoptMerged,
         ReleaseTag,
-        SetDefaultBranch,
-        Import,
     ],
     ungated: [
+        SetCi,
+        AdoptMerged,
+        SetDefaultBranch,
+        Import,
         AddDependency,
         RemoveDependency,
         AddExternalDependency,

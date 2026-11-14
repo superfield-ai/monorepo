@@ -12,8 +12,6 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the paragraph below says "Do not run `workctl` or `flowd`", yet the `forgectl adopt-merged` step further down starts flowd when its socket refuses. After the owner decision, either adopt-merged needs no flowd, or this file says that adopt-merged starts it. -->
-
 forgectl is the planner only. Do not run `workctl` or `flowd`. The one exception is the read-only `workctl queue`, which builds the dev queue. See "Owner decision 12 November 2026" under "Planner only" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4. Do not use `forgectl run-ci`, `sync-all`, `check-merge-ready`, or `merge-feature`. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
 
 Run every command from the repository root. Build a feature in a git worktree under `~/tmp/superfield-worktrees/monorepo/<name>`, never in the main checkout.
@@ -44,8 +42,6 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
   -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
   monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
-
-<!-- SCOUT(forgectl-gate-authority-not-caller-chosen) DOC: the `forgectl adopt-merged` item below starts flowd when the socket refuses (`ctl/src/fragments/gate.rs`). Say so here, or drop the note once adopt-merged no longer needs flowd under planner only. -->
 
 - Register the build dir when you create it: `forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.

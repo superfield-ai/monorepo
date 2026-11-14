@@ -723,3 +723,25 @@ fn sweep_dead_scratch_dirs_b72f05f2() {
         }
     }
 }
+
+/// A stand-in for a flowd the caller runs: a unix socket that counts every
+/// connection and closes it at once. A plan-only command that trusts or even
+/// contacts it shows up as a nonzero count
+/// (`forgectl-gate-authority-not-caller-chosen`).
+pub fn start_stub_flowd_socket(
+    dir: &Path,
+) -> (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let path = dir.join("stub-flowd.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(conn);
+        }
+    });
+    (path, count)
+}
