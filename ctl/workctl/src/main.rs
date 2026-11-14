@@ -21,6 +21,8 @@ include!("read_only_sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
+include!("continuous_merge.rs");
+include!("continuous_workers.rs");
 include!("continuous_parking.rs");
 include!("continuous_abandon.rs");
 include!("continuous_stack.rs");
