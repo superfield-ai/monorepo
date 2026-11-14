@@ -204,8 +204,6 @@ pub fn grant_for_spec(spec: &Value) -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted (melt builds fastenv's Grant).
-        delegate: false,
     }
 }
 

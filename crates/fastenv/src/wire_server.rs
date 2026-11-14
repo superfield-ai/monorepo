@@ -1346,10 +1346,14 @@ impl Server {
         if req.get("hello").is_some() {
             return self.hello(req);
         }
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: dispatch on the verb the gate
-        // admitted (`admitted.verb`, or `socket_grant::verb_of(req)` when `admitted` is None), not on
-        // `query` first and `body.op` second. A line with both `query` and `body.op` never gets here.
-        match req.get("query").and_then(Value::as_str) {
+        // The verb is named by the one reader the gate uses (`socket_grant::verb_of`). A line that
+        // names both a query and a body op is refused there, and refused here again when the
+        // server is called without the gate.
+        let verb = match socket_grant::verb_of(req) {
+            Ok(v) => v,
+            Err(r) => return refusal_reply(&r),
+        };
+        match verb.query() {
             Some("operation") => return self.query_operation(principal, req),
             Some("snapshot") => return self.query_snapshot(principal, req),
             Some(q) if crate::nest_wire::is_nest_query(q) => {
@@ -1387,11 +1391,8 @@ impl Server {
         // The controller and replica family is its own request shape on the
         // same connection: it carries no `Mutation`, so it is dispatched
         // before the envelope is decoded.
-        if let Some(op) = req
-            .get("body")
-            .and_then(|b| b.get("op"))
-            .and_then(Value::as_str)
-        {
+        if verb.query().is_none() {
+            let op = verb.op();
             if crate::reservations::is_controller_op(op) {
                 return self.controller(principal, req);
             }
@@ -1409,12 +1410,11 @@ impl Server {
         self.mutate(principal, admitted, &env)
     }
 
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: derive the stream kind from the verb
-    // the gate admitted (shared `verb_of`), not from a second read of `query`.
-    /// Which stream a line opens, if it opens one at all.
+    /// Which stream a line opens, if it opens one at all. The verb is the gate's reader's.
     fn stream_query(req: &Value) -> Option<StreamKind> {
-        req.get("query")
-            .and_then(Value::as_str)
+        socket_grant::verb_of(req)
+            .ok()?
+            .query()
             .and_then(StreamKind::of_query)
     }
 
