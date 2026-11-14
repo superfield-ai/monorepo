@@ -7,7 +7,7 @@
 //!   over whatever the worker put under those keys.
 //! - An oversize batch (rows or bytes) is refused by name, `telemetry_batch_too_large`, and an over-rate batch by
 //!   name, `telemetry_rate_limited`. Nothing from a refused batch is stored.
-//! - A caller bound to another worker is refused, and an API server with no sink answers unsupported.
+//! - A client scope that names another worker is not read, and an API server with no sink answers unsupported.
 //! - The worker's own check refuses a batch over the default row bound before it sends a byte.
 //! - A worker runs each task under a `worker.task` span whose parent is the span that enqueued it, from the task's
 //!   traceparent, and exports it here (feature melt-queue-task-trace-context). A task whose stored traceparent is
@@ -448,7 +448,7 @@ fn an_over_rate_batch_is_refused_by_name_and_nothing_from_it_is_stored() {
 }
 
 #[test]
-fn a_caller_bound_to_another_worker_is_refused() {
+fn a_client_scope_naming_another_worker_is_not_read_and_the_rows_carry_the_certificates_worker() {
     let env = Env::new(true);
     let other = env.pki.issue("worker-b");
     env.handler
@@ -461,8 +461,14 @@ fn a_caller_bound_to_another_worker_is_refused() {
         scope(WORKER),
     )
     .unwrap();
-    refused(spoof.export_telemetry(&spans(1)), "worker_mismatch");
-    assert!(env.stored().is_empty());
+    // The client names worker A, and the body carries no scope. The rows are stamped with the certificate's worker.
+    spoof.export_telemetry(&spans(1)).unwrap();
+    let rows = env.stored();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    for (_, resource) in rows {
+        assert_eq!(resource["melt.worker.id"], "worker-b");
+        assert_ne!(resource["melt.worker.id"], WORKER);
+    }
 }
 
 #[test]

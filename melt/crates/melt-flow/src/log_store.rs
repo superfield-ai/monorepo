@@ -31,19 +31,14 @@ pub fn flow_digest(flow: &Flow) -> String {
 
 /// A way to call an app op for a claimed task. The API client implements it.
 pub trait AppOps: Send + Sync {
-    /// Call `op` for `task`. The caller adds the worker's scope, the task id and the claim token to `body`.
+    /// Call `op` for `task`. The caller adds the task id and the claim token to `body`. The worker's scope is its certificate's, never the body's.
     /// Returns the reply status and JSON, or why the call could not be made.
     fn app_op(&self, op: &str, task: &Task, body: Value) -> Result<(u16, Value), String>;
 }
 
 impl AppOps for QuicWorkerApi {
     fn app_op(&self, op: &str, task: &Task, mut body: Value) -> Result<(u16, Value), String> {
-        let scope = self.scope();
         let map = body.as_object_mut().ok_or("an app op body is an object")?;
-        map.insert("tenant".into(), json!(scope.tenant));
-        map.insert("agent_type".into(), json!(scope.agent_type));
-        map.insert("worker_id".into(), json!(scope.worker_id));
-        map.insert("incarnation".into(), json!(scope.incarnation));
         map.insert("task_id".into(), json!(task.id));
         map.insert("token".into(), json!(task.token));
         self.raw_call(op, &body).map_err(|e| format!("{e:?}"))

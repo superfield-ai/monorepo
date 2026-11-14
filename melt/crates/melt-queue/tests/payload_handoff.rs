@@ -787,12 +787,13 @@ fn a_replay_after_commit_is_refused_and_the_stored_bytes_are_unchanged() {
 }
 
 #[test]
-fn a_caller_enrolled_for_another_worker_tenant_or_agent_type_is_refused_before_the_claim_query() {
+fn a_header_cannot_name_another_scope_so_a_caller_of_another_worker_tenant_or_agent_type_gets_no_claim(
+) {
     let env = Env::new();
     let (task, token) = env.claimed("foreign");
     let len = 64 * 1024;
     let sha = Pattern::sha256(len, 9);
-    for (name, binding, code) in [
+    for (name, binding) in [
         (
             "other-worker",
             WorkerBinding {
@@ -801,7 +802,6 @@ fn a_caller_enrolled_for_another_worker_tenant_or_agent_type_is_refused_before_t
                 worker_id: "worker-b".into(),
                 incarnation: String::new(),
             },
-            "worker_mismatch",
         ),
         (
             "other-tenant",
@@ -811,7 +811,6 @@ fn a_caller_enrolled_for_another_worker_tenant_or_agent_type_is_refused_before_t
                 worker_id: "worker-c".into(),
                 incarnation: String::new(),
             },
-            "tenant_mismatch",
         ),
         (
             "other-type",
@@ -821,26 +820,20 @@ fn a_caller_enrolled_for_another_worker_tenant_or_agent_type_is_refused_before_t
                 worker_id: "worker-d".into(),
                 incarnation: String::new(),
             },
-            "type_mismatch",
         ),
     ] {
         let id = env.pki.issue(name);
         env.handler.enroll_worker(id.fingerprint(), binding);
         let client = BlockingClient::new(env.addr(), "localhost", &id, &env.pki.trust()).unwrap();
-        let queries = env.handler.payload_claim_queries();
-        // The header names worker A, its task and its live token.
+        // The header names worker A's scope, its task and its live token. The scope is not read: the call runs as
+        // the certificate's worker, which holds no claim of the task.
         let (status, body) = Env::send_with(
             &client,
             &env.header(&task, &token, len, &sha),
             &mut Pattern::new(len, 9),
         );
-        assert_eq!(status, 403, "{name}: {body}");
-        assert_eq!(error_code(&body), code, "{name}");
-        assert_eq!(
-            env.handler.payload_claim_queries(),
-            queries,
-            "{name}: the claim query never ran"
-        );
+        assert_eq!(status, 409, "{name}: {body}");
+        assert_eq!(error_code(&body), "invalid_token", "{name}");
     }
     assert_eq!(env.counts(), (0, 0, 0));
     assert!(!env.committed(&task));

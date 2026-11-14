@@ -215,20 +215,19 @@ fn json_reply(reply: BlockingReply) -> Result<Value, ApiError> {
     }
 }
 
+// A worker op names no tenant, agent type, worker id or incarnation: the API server takes them from the certificate
+// binding. The `agent_type`, `worker_id` and `identity` arguments the trait still carries are the worker's own, and
+// this client does not send them.
 impl Api for QuicWorkerApi {
     fn claim(
         &self,
-        agent_type: &str,
-        worker_id: &str,
+        _agent_type: &str,
+        _worker_id: &str,
         claim_secs: u32,
     ) -> Result<Option<Task>, ApiError> {
         let v = self.rpc_json(
             OP_CLAIM,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": agent_type,
-                "worker_id": worker_id,
-                "incarnation": "",
                 "claim_secs": claim_secs,
             }),
         )?;
@@ -239,10 +238,6 @@ impl Api for QuicWorkerApi {
         self.rpc_json(
             OP_START,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": task_id,
                 "token": token,
             }),
@@ -254,10 +249,6 @@ impl Api for QuicWorkerApi {
         self.rpc_json(
             OP_HEARTBEAT,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": task_id,
                 "token": token,
                 "extend_secs": extend_secs,
@@ -270,10 +261,6 @@ impl Api for QuicWorkerApi {
         self.rpc_json(
             OP_SUBMITTING,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": task_id,
                 "token": token,
             }),
@@ -285,10 +272,6 @@ impl Api for QuicWorkerApi {
         self.rpc_json(
             OP_COMPLETE,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": task_id,
                 "token": token,
             }),
@@ -306,10 +289,6 @@ impl Api for QuicWorkerApi {
         let v = self.rpc_json(
             OP_FAIL,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": task_id,
                 "token": token,
                 "error": error,
@@ -327,10 +306,6 @@ impl Api for QuicWorkerApi {
         self.rpc_json(
             OP_PARK,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": task_id,
                 "token": token,
                 "wake_after_secs": wake_after_secs,
@@ -343,10 +318,6 @@ impl Api for QuicWorkerApi {
         self.rpc_json(
             OP_AUDIT,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": self.scope.agent_type,
-                "worker_id": self.scope.worker_id,
-                "incarnation": self.scope.incarnation,
                 "task_id": record.task_id,
                 "token": record.token,
                 "record_agent_type": record.agent_type,
@@ -368,10 +339,6 @@ impl Api for QuicWorkerApi {
         }
         let (spans, logs) = batch.to_json();
         let body = json!({
-            "tenant": self.scope.tenant,
-            "agent_type": self.scope.agent_type,
-            "worker_id": self.scope.worker_id,
-            "incarnation": self.scope.incarnation,
             "spans": spans,
             "logs": logs,
         })
@@ -402,17 +369,13 @@ impl Api for QuicWorkerApi {
 
     fn register(
         &self,
-        agent_type: &str,
-        identity: &WorkerIdentity,
+        _agent_type: &str,
+        _identity: &WorkerIdentity,
         slots: u32,
     ) -> Result<(), ApiError> {
         self.rpc_json(
             OP_REGISTER,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": agent_type,
-                "worker_id": identity.worker_id,
-                "incarnation": identity.incarnation,
                 "slots": slots,
             }),
         )?;
@@ -421,8 +384,8 @@ impl Api for QuicWorkerApi {
 
     fn claim_registered(
         &self,
-        agent_type: &str,
-        identity: &WorkerIdentity,
+        _agent_type: &str,
+        _identity: &WorkerIdentity,
         claim_secs: u32,
     ) -> Result<Option<Task>, ApiError> {
         let mut claims = self.claims.lock().unwrap_or_else(|p| p.into_inner());
@@ -435,10 +398,6 @@ impl Api for QuicWorkerApi {
         };
         claims.unanswered = Some(request);
         let body = json!({
-            "tenant": self.scope.tenant,
-            "agent_type": agent_type,
-            "worker_id": identity.worker_id,
-            "incarnation": identity.incarnation,
             "claim_secs": claim_secs,
             "claim_request": request,
         });
@@ -465,10 +424,6 @@ impl Api for QuicWorkerApi {
         let v = self.rpc_json_once(
             OP_ACTIVITY,
             json!({
-                "tenant": self.scope.tenant,
-                "agent_type": report.agent_type,
-                "worker_id": report.identity.worker_id,
-                "incarnation": report.identity.incarnation,
                 "seq": report.seq,
                 "state": state,
                 "claim_ids": report.claim_ids,
@@ -482,8 +437,8 @@ impl Api for QuicWorkerApi {
 
     fn wait_wake(
         &self,
-        agent_type: &str,
-        identity: &WorkerIdentity,
+        _agent_type: &str,
+        _identity: &WorkerIdentity,
         timeout: Duration,
     ) -> Result<Wake, ApiError> {
         let slice_cap = self.wake_slice_ms.load(Ordering::SeqCst);
@@ -494,10 +449,6 @@ impl Api for QuicWorkerApi {
         let recovery_on = self.reconnect_recovery_enabled.load(Ordering::SeqCst);
         let want_snapshot = self.needs_reconnect_snapshot.load(Ordering::SeqCst) && recovery_on;
         let body = json!({
-            "tenant": self.scope.tenant,
-            "agent_type": agent_type,
-            "worker_id": identity.worker_id,
-            "incarnation": identity.incarnation,
             "timeout_ms": timeout_ms,
             "reconnect_snapshot": want_snapshot,
         })
@@ -527,10 +478,6 @@ impl Api for QuicWorkerApi {
         };
         if w == Wake::Quiet && reply.reconnected && !want_snapshot && recovery_on {
             let probe = json!({
-                "tenant": self.scope.tenant,
-                "agent_type": agent_type,
-                "worker_id": identity.worker_id,
-                "incarnation": identity.incarnation,
                 "timeout_ms": 20,
                 "reconnect_snapshot": true,
             })
@@ -565,10 +512,6 @@ impl Api for QuicWorkerApi {
         body: &mut dyn Read,
     ) -> Result<PayloadReceipt, ApiError> {
         let header = json!({
-            "tenant": self.scope.tenant,
-            "agent_type": self.scope.agent_type,
-            "worker_id": self.scope.worker_id,
-            "incarnation": self.scope.incarnation,
             "task_id": task_id,
             "token": token,
             "name": meta.name,
@@ -619,10 +562,6 @@ impl Api for QuicWorkerApi {
         out: &mut dyn Write,
     ) -> Result<PayloadRead, ApiError> {
         let request = json!({
-            "tenant": self.scope.tenant,
-            "agent_type": self.scope.agent_type,
-            "worker_id": self.scope.worker_id,
-            "incarnation": self.scope.incarnation,
             "task_id": task_id,
             "token": token,
             "name": name,

@@ -22,6 +22,10 @@
 #              (feature ci-selector-includes-working-tree-and-runtime-readers);
 #   reads      a change to a file a package declares in `[package.metadata.ci] reads` selects that package, the way
 #              forge-flowd reads ctl/scripts/install-flowd.sh; a selector that ignores `reads` misses it (defeat).
+#   scans      a package whose test walks files as data (`[package.metadata.ci] scans`, like forge-uds walking ctl's
+#              sources) is selected alone when they change, not with the packages that depend on it, and a change in
+#              that package's own source still selects its dependents. Declared as `reads` the scan selects the
+#              dependents too, which the scans defeat catches (feature workctl-resume-ci-gate-under-ten-minutes).
 #   symbol     level three's record (ci-merge-runs-select-by-symbol-graph) is stored beside the package selection in
 #              shadow mode, and falls back with a reason here: this fixture has no Sharp to build, a docs change has
 #              no Rust item, a full run is a full run. crates/sharp/tests/symbol_selection.rs runs the placed cases.
@@ -66,6 +70,10 @@ mk flowd flowd
 # flowd's tests run a script that belongs to `other`, with no Cargo edge between them (like ctl's install-flowd.sh).
 printf '\n[package.metadata.ci]\nreads = ["crates/other/scripts/install.sh"]\n' >>"$W/crates/flowd/Cargo.toml"
 echo "echo install" >"$W/crates/other/scripts/install.sh"
+# leaf's tests walk a directory of `other`'s as data, and mid and top depend on leaf (like forge-uds scanning ctl).
+printf '\n[package.metadata.ci]\nscans = ["crates/other/scanned"]\n' >>"$W/crates/leaf/Cargo.toml"
+mkdir -p "$W/crates/other/scanned"
+echo "data" >"$W/crates/other/scanned/data.txt"
 printf '\n[package.metadata.ci]\nbun = ["webapp"]\n' >>"$W/crates/web/Cargo.toml"
 echo 'pub fn d() { let _ = include_str!("../../../docs/guide.md"); }' >"$W/crates/docsreader/src/lib.rs"
 echo '{"name": "webapp", "dependencies": {}}' >"$W/web/package.json"
@@ -135,6 +143,10 @@ want forgectl-yaml "$ALL" 'echo "# x" >>.forgectl.yaml'
 want lane-with-unplaced "$ALL" 'echo "r" >>blueprint/rules/a.yaml; echo x >stray.bin'
 want reads "flowd other" 'echo "# x" >>crates/other/scripts/install.sh'
 want reads-not-elsewhere "other" 'echo "// x" >>crates/other/src/lib.rs'
+# Both directions of the scans narrowing. A scanned file selects the scanner and its owner, not leaf's dependents.
+want scans-leaf-not-dependents "leaf other" 'echo "x" >>crates/other/scanned/data.txt'
+# A change to the scanning crate's own source still reaches everything built on it.
+want scans-owner-still-reaches-dependents "leaf mid top" 'echo "// x" >>crates/leaf/src/lib.rs'
 
 # The working tree counts (CTL-N-3): the gate runs before a commit, so an edit nobody committed yet is the change.
 # Like choose, with no commit. $2 names the select-packages.sh to source (default the branch's). It writes the reason
@@ -334,5 +346,23 @@ got=$(choose 'echo "# x" >>crates/other/scripts/install.sh') || fail "reads defe
 echo "  ok reads defeat: a selector without reads selects [$got], not flowd"
 (cd "$W" && git checkout -q -f main && git reset -q --hard HEAD~1)
 want reads-restored "flowd other" 'echo "# x" >>crates/other/scripts/install.sh'
+
+# Defeat: the old broad rule. Every scan is treated as a run-time read, so a scanned file selects the scanner's
+# dependents. The scans case then selects mid and top as well, which the case catches.
+(
+  cd "$W"
+  git checkout -q -f main
+  sed -i 's/^        for path in ci.get("reads", \[\]):$/        for path in ci.get("reads", []) + ci.get("scans", []):/' ci/affected-packages.py
+  grep -q 'ci.get("reads", \[\]) + ci.get("scans", \[\])' ci/affected-packages.py ||
+    { echo "the reads loop is not where the scans defeat expects it" >&2; exit 1; }
+  git add -A
+  git commit -q -m "defeat: scans widen to reads"
+) || fail "scans defeat: could not break the selector"
+got=$(choose 'echo "x" >>crates/other/scanned/data.txt') || fail "scans defeat: select_packages failed"
+[ "$got" = "selected:leaf mid other top " ] || fail "scans defeat: the old broad rule should select the dependents, got [$got]"
+[ "$got" != "selected:leaf other " ] || fail "scans defeat: the broken selector was not caught"
+echo "  ok scans defeat: the old broad rule selects [$got], so the scans case fails"
+(cd "$W" && git checkout -q -f main && git reset -q --hard HEAD~1)
+want scans-restored "leaf other" 'echo "x" >>crates/other/scanned/data.txt'
 
 echo "ci-select-selftest: OK"
