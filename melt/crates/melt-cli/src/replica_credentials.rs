@@ -374,8 +374,7 @@ impl QueueReplicaCredentials {
     }
 
     /// Bind each replica's socket to its incarnation's process through `binding`. Call before `with_secrets`.
-    /// No production provider supplies one yet (the fastenv capability `incarnation-root-pid`), so only tests call it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Production supplies one when the provider declares `incarnation-root-pid` (`ProviderProcessBinding`).
     pub fn with_process_binding(
         mut self,
         binding: Arc<dyn ReplicaProcessBinding>,
@@ -393,7 +392,7 @@ impl QueueReplicaCredentials {
     ) -> Result<QueueReplicaCredentials, String> {
         if !secrets.is_empty() && self.binding.is_none() {
             return Err(format!(
-                "secrets {:?}: the fastenv provider cannot name the process of an incarnation \
+                "secrets {:?}: the provider cannot name the process of an incarnation \
                  (capability `incarnation-root-pid`, fastenv feature `fastenv-incarnation-root-pid`), so the \
                  scheduler cannot keep one replica off another's lease socket and serves no secret scope to a \
                  scaled service",
