@@ -8,9 +8,13 @@ An agent never checks out. It reads objects by id, sends changed files, and rece
 
 The design of record is [`docs/git-backed-design.md`](docs/git-backed-design.md). Section numbers below refer to it.
 
-## What is built and what is specified only
+## The `non-selection-verbs` feature
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: only `sharp symbol-selection` has a consumer (ci/select-packages.sh); the owner records keep (consumer and milestone), flag, or delete for the rest (land, merge, mono, task, episode, hooks; about 14,900 lines) in docs/engineering-strategy.md, and a delete is filed as its own feature. -->
+The default build (`cargo build -p sharp`) holds one verb, `sharp symbol-selection`, the only one with a consumer (`ci/select-packages.sh`). Every other verb sits behind the non-default cargo feature `non-selection-verbs`: `read`, `tree`, `show`, `log`, `diff`, `blame`, `write-changeset`, `projection`, `dilemma`, `resolve`, `land`, `undo`, `task`, `admit`, `clone`, `fetch`, `push`, `mono` and `watch`, with the modules behind them (episodes, hooks, the semantic-merge ladder, textmerge). Without the feature they are refused by name (`unrecognized subcommand 'land'`, exit 1). CA-5 in [`docs/technical/code-aware-sdlc.md`](../../docs/technical/code-aware-sdlc.md), the symbol-aware merge path, is the consumer that turns the feature on. `sharp-land-gate-policy-from-trunk-and-no-build-scripts` must land first. The gate step "sharp non-selection-verbs feature" in `scripts/ci-gates.sh` tests it with the feature on. Build it with `cargo build -p sharp --features non-selection-verbs`.
+
+The rest of this README describes the build with the feature on.
+
+## What is built and what is specified only
 
 Built, with tests, in this crate:
 

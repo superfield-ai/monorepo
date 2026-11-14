@@ -19,9 +19,11 @@ use serde_json::Value;
 
 use crate::error::SharpError;
 use crate::gitlib::Repo;
+use crate::symbol_graph;
+#[cfg(feature = "non-selection-verbs")]
 use crate::{
     admit, blameverb, changeset, diffverb, dilemma, land, logverb, mono, ops, projection_git,
-    readverbs, show, symbol_graph, task, transport, watch,
+    readverbs, show, task, transport, watch,
 };
 
 type RunFn = fn(&ArgMatches, &Repo) -> Result<Value, SharpError>;
@@ -34,96 +36,115 @@ struct Verb {
 
 /// Every verb of the §10 table, in table order.
 const VERBS: &[Verb] = &[
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "read",
         command: readverbs::command,
         run: readverbs::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "tree",
         command: readverbs::tree_command,
         run: readverbs::tree_run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "show",
         command: show::command,
         run: show::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "log",
         command: logverb::command,
         run: logverb::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "diff",
         command: diffverb::command,
         run: diffverb::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "blame",
         command: blameverb::command,
         run: blameverb::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "write-changeset",
         command: changeset::command,
         run: changeset::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "projection",
         command: projection_git::command,
         run: projection_git::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "dilemma",
         command: dilemma::command,
         run: dilemma::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "resolve",
         command: dilemma::resolve_command,
         run: dilemma::resolve_run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "land",
         command: land::command,
         run: land::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "undo",
         command: ops::command,
         run: ops::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "task",
         command: task::command,
         run: task::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "admit",
         command: admit::command,
         run: admit::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "clone",
         command: transport::command,
         run: transport::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "fetch",
         command: transport::fetch_command,
         run: transport::fetch_run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "push",
         command: transport::push_command,
         run: transport::push_run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "mono",
         command: mono::command,
         run: mono::run,
     },
+    #[cfg(feature = "non-selection-verbs")]
     Verb {
         name: "watch",
         command: watch::command,
@@ -137,7 +158,10 @@ const VERBS: &[Verb] = &[
 ];
 
 /// Verbs that run without an existing repository.
+#[cfg(feature = "non-selection-verbs")]
 const REPO_FREE: &[&str] = &["clone"];
+#[cfg(not(feature = "non-selection-verbs"))]
+const REPO_FREE: &[&str] = &[];
 
 fn root_command() -> Command {
     let mut cmd = Command::new("sharp")
@@ -190,6 +214,7 @@ pub fn main() -> i32 {
 
     if REPO_FREE.contains(&name) {
         // Transport verbs that create a repository do not open one first.
+        #[cfg(feature = "non-selection-verbs")]
         return match transport::clone_run(sub) {
             Ok(value) => {
                 println!("{value}");
