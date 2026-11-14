@@ -434,6 +434,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (tl1, tl2, tl3, tl4, tl5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (tl6, tl7, tl8, tl9, tl10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (tl11, tl12) = (l.clone(), l.clone());
+    let (dr1, dr2, dr3) = (l.clone(), l.clone(), l.clone());
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -494,6 +495,15 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/conversations/:id", move |req| {
             crate::dave::get(v2.clone(), req)
+        })
+        .get("/v1/dave/retention", move |req| {
+            crate::conversation_retention::get(dr1.clone(), req)
+        })
+        .post("/v1/dave/retention", move |req| {
+            crate::conversation_retention::put(dr2.clone(), req)
+        })
+        .post("/v1/dave/retention/expire", move |req| {
+            crate::conversation_retention::expire_now(dr3.clone(), req)
         })
         .post("/v1/conversations/:id/messages", move |req| {
             crate::dave::message(v3.clone(), req)

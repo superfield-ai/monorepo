@@ -12,6 +12,7 @@ mod blueprint;
 mod cancellation;
 mod ci_runs;
 mod claims;
+mod conversation_retention;
 mod credit;
 mod dave;
 mod defeat;
@@ -346,6 +347,15 @@ async fn run_worker() -> BoxResult<()> {
         blueprint: blueprint_release,
         deploys,
     };
+    // Dave's expired messages are deleted on a schedule, audited (`conversation_retention.rs`).
+    if let (Some(d), Some(_)) = (&config.dave, &config.billing) {
+        conversation_retention::spawn_sweep(
+            melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 2),
+            d.retention_days,
+            conversation_retention::sweep_interval()
+                .map_err(|e| format!("worker refuses to start: {e}"))?,
+        );
+    }
     worker::run(config, &bundle).await
 }
 
@@ -367,6 +377,7 @@ async fn run_api() -> BoxResult<()> {
     // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
     quota::SizeCaps::from_env()?;
     telemetry::sweep_interval()?;
+    conversation_retention::sweep_interval()?;
     registry::onboarding_purge_interval()?;
     // The open onboarding routes are rate limited per source, and the push rate per tenant.
     let open_rate = quota::OpenRouteRate::from_env()?;
@@ -434,6 +445,10 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DAVE_MODEL",
         "PLATFORM_DAVE_API_KEY_FILE",
         "PLATFORM_DAVE_TIMEOUT_SECS",
+        // The conversation retention window and how often the worker deletes expired messages
+        // (`conversation_retention.rs`).
+        conversation_retention::WINDOW_ENV,
+        conversation_retention::SWEEP_ENV,
         // A promoted engine's record (`engine_promotion.rs`). The worker judges it again at start.
         "PLATFORM_DAVE_PROMOTION_FILE",
         // The executor the dispatcher submits service requests to, and the dispatcher's settings.

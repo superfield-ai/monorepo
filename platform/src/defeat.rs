@@ -76,6 +76,8 @@ pub enum Hook {
     SkipReconnect,
     /// Keep a canceled request's source snapshot and pin ref instead of releasing them (`requests.rs`).
     KeepSnapshotOnCancel,
+    /// Run the conversation retention job without deleting anything (`conversation_retention.rs`).
+    SkipConversationRetention,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -107,7 +109,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 27] = [
+    const NAMES: [(&str, Hook); 28] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -150,6 +152,10 @@ mod armed {
         ),
         ("skip-reconnect", Hook::SkipReconnect),
         ("keep-snapshot-on-cancel", Hook::KeepSnapshotOnCancel),
+        (
+            "skip-conversation-retention",
+            Hook::SkipConversationRetention,
+        ),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

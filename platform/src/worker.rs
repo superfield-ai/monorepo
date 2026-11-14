@@ -124,6 +124,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "organization_restore.challenge"
         | "organization_restore.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
+        "dave.retention_get" | "dave.retention_put" | "dave.retention_expire" => {
+            crate::conversation_retention::worker_op(&config, call).await
+        }
         "request.submit"
         | "request.get"
         | "request.cancel"
