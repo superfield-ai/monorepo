@@ -23,7 +23,7 @@ cd "$ROOT"
 AGENT_ENSURE=".agents/agent-ensure-feature.md"
 TESTING_INV="docs/testing-invariants.md"
 AGENT_WARN=".agents/agent-warnings.md"
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: removed with the todo-app block further down if evals/ is deleted.
+# The evals/ README is a document, so this check reads it as one (evals/ is excluded from gates, not deleted).
 TODO_APP_README="evals/scenarios/todo-app/README.md"
 
 fail=0
@@ -137,8 +137,6 @@ assert_match "curated filterset documents re-inclusion conditions (agent-warning
 assert_match "check-coverage-truth.sh --workspace over-claim risk named (agent-warnings)" \
   "check-coverage-truth.sh.*over-claim risk" "$AGENT_WARN"
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: if evals/ is deleted, this block and the
-# TODO_APP_README variable at the top go with it.
 # --- evals/scenarios/todo-app/README.md (issue #906) ------------------------
 
 # The README must not claim the scenario is documentation-only / has no runner.

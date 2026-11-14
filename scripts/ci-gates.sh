@@ -316,14 +316,8 @@ check python3 scripts/check-sharp-source-links.py
 check python3 scripts/check-sharp-readme-links.py --selftest
 check python3 scripts/check-sharp-readme-links.py
 
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: evals/ (503 lines, runner deleted) is an orphan;
-# if the owner deletes evals/, this step, tests/eval-tier2-nightly-gate-selftest.sh and scripts/eval-tier2-nightly-*
-# leave the fast gate with it (acceptance criterion 3).
-step "Tier-2 eval gate"
-# The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope
-# scripts/eval-tier2-nightly-aggregate.py builds, against committed fixtures. The
-# live eval itself needs a model key and egress, so no gate runs it.
-check bash tests/eval-tier2-nightly-gate-selftest.sh
+# evals/ is excluded from every gate mode (owner decision 14 November 2026). The Tier-2 eval gate
+# self-test, tests/eval-tier2-nightly-gate-selftest.sh, runs only when asked by name.
 
 step "run-time skip gate"
 # ctl's `ci-report-counts-skips`, folded in here. A test that returns early
