@@ -142,13 +142,46 @@ fn check_default_dir_follows_the_workspace_target_dir_config() {
         .find_map(|l| l.trim().strip_prefix("target-dir = "))
         .map(|v| v.trim_matches('"').to_string())
         .expect("the workspace config sets build.target-dir");
-    let out = Command::new(root().join("scripts/check-release.sh"))
+    // A scratch workspace of our own, so the answer never depends on whether the
+    // real tree already holds release binaries. It carries the real config's
+    // `build.target-dir` line and a copy of the script, and nothing is built in it.
+    let ws = scratch("wsdir");
+    std::fs::create_dir_all(ws.join(".cargo")).unwrap();
+    std::fs::create_dir_all(ws.join("ctl/scripts")).unwrap();
+    std::fs::create_dir_all(ws.join("ctl/src")).unwrap();
+    std::fs::write(
+        ws.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"{configured}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ctl\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("ctl/Cargo.toml"),
+        "[package]\nname = \"scratch-ctl\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("ctl/src/lib.rs"), "").unwrap();
+    std::fs::copy(
+        root().join("scripts/check-release.sh"),
+        ws.join("ctl/scripts/check-release.sh"),
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(ws.join("ctl/scripts/check-release.sh"))
         .env_remove("CARGO_TARGET_DIR")
         .env("FORGE_GIT_COMMIT_OVERRIDE", "0000000")
         .output()
         .expect("scripts/check-release.sh must run");
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let want = workspace_root().join(&configured).join("release/forgectl");
+    let want = ws
+        .canonicalize()
+        .unwrap()
+        .join(&configured)
+        .join("release/forgectl");
     assert!(
         text.contains(want.to_str().unwrap()),
         "expected the default dir to be {} in:\n{text}",
