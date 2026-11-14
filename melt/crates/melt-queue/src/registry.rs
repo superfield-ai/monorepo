@@ -13,8 +13,6 @@
 
 use crate::{channel_for, require_uuid, valid_agent_type, Queue, QueueError};
 
-// SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: `worker_registry` has no tenant column either, so
-// `list_workers` and `idle_workers` answer by agent type alone. Same decision as `QUEUE_DDL` in lib.rs.
 /// Idempotent DDL for the registry. Appended to `QUEUE_DDL`.
 pub const REGISTRY_DDL: &str = "CREATE TABLE IF NOT EXISTS worker_registry (
         worker_id        TEXT PRIMARY KEY CHECK (length(worker_id) BETWEEN 1 AND 128),
@@ -165,9 +163,6 @@ impl Queue {
         if r.slots == 0 || r.slots > 64 {
             return Err(QueueError::Invalid("slots must be 1 to 64".into()));
         }
-        // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: if the decision is a tenant column, the worker_registry insert below writes it,
-        // and the repeat-registration check (`select agent_type, incarnation, state ... where worker_id = $1`) compares it.
-        // `Registration<'a>` gains the field.
         let slots = r.slots.to_string();
         let mut c = self.pool.get(self.wait)?;
         let inserted = c.query(
@@ -333,8 +328,6 @@ impl Queue {
         result
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: query filters by agent_type alone; add tenant if
-    // the decision is a tenant column.
     /// Workers of a type that are provably idle: accepting, reporting recently, no claim in their last report,
     /// no live claim in the queue, and idle for at least `idle_after_secs`. A silent worker is never listed.
     pub fn idle_workers(
@@ -359,8 +352,6 @@ impl Queue {
         Ok(rows.rows.into_iter().filter_map(|r| r[0].clone()).collect())
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: query filters by agent_type alone; add tenant if
-    // the decision is a tenant column.
     pub fn list_workers(&self, agent_type: &str) -> Result<Vec<WorkerRecord>, QueueError> {
         if !valid_agent_type(agent_type) {
             return Err(QueueError::Invalid("bad agent type".into()));
@@ -389,9 +380,6 @@ impl Queue {
             .collect()
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the wake channel is `task_queue_<agent_type>` (channel_for) and the worker_registry
-    // check below is by agent type alone, so a worker hears another tenant's wakes on a shared queue. Scope both if the
-    // decision is a tenant column.
     /// The LISTEN channel a registered worker may hear. A draining, stopped, unknown or foreign worker gets none.
     /// A wake is a hint to claim, never authority to execute.
     pub fn authorize_wake(
@@ -414,8 +402,6 @@ impl Queue {
         Ok(channel)
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the runnable check below reads task_queue by agent_type alone; add the tenant if
-    // the decision is a tenant column. api.rs handle_wake calls it.
     /// True when at least one pending task for `agent_type` is runnable now (`run_after <= now()`).
     /// Queried by the authenticated wake transport after `LISTEN` is established on connect or reconnect
     /// so notifications fired before `LISTEN` never strand runnable work at `min=0` or across outages.

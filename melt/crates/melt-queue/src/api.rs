@@ -636,12 +636,6 @@ impl WorkerApiHandler {
         }
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: at this revision only test code calls this
-    // (melt-cli scheduler_wiring.rs, scheduler_real_recovery.rs, tests/native_typical_real.rs; melt-worker
-    // tests/payload_handoff.rs and tests/transport.rs). Each enrolls one tenant, except melt-worker tests/transport.rs
-    // (`caller_binding_blocks_spoofing...`), the only test that enrolls a `tenant_a` and a `tenant_b` controller on one
-    // handler and queue; it exercises only `begin_drain` across tenants, never a controller read. The scout cites it
-    // to answer whether any planned deployment enrolls controllers of two tenants on one API server.
     /// Bind a scheduler controller's leaf certificate fingerprint to `tenant`.
     pub fn enroll_controller(
         &self,
@@ -1234,9 +1228,6 @@ impl WorkerApiHandler {
         }
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: `authorize_controller_scope` checks the certificate's
-    // tenant against the body's tenant, then this read and `handle_workers`/`handle_idle` query by agent type alone, so
-    // a controller of tenant A reads tenant B's counts and workers on a shared queue. Cite these lines in the decision.
     fn handle_pending(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
         if let Err(resp) = self.authorize_controller_scope(peer, scope) {
             return resp;
@@ -1247,8 +1238,6 @@ impl WorkerApiHandler {
         }
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: reads workers by agent type alone (list_workers),
-    // no tenant scope; cite in the decision.
     fn handle_workers(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
         if let Err(resp) = self.authorize_controller_scope(peer, scope) {
             return resp;
@@ -1270,8 +1259,6 @@ impl WorkerApiHandler {
         }
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: idle workers read by agent type alone
-    // (idle_workers), no tenant scope; cite in the decision.
     fn handle_idle(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
         if let Err(resp) = self.authorize_controller_scope(peer, scope) {
             return resp;
@@ -1312,9 +1299,6 @@ impl WorkerApiHandler {
         }
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: a controller of tenant A may enroll a certificate
-    // for any agent type under a new worker id, and the claim query is by agent type, so that worker claims another
-    // tenant's tasks on a shared queue. The decision names whether this stays (one queue per tenant) or gains a check.
     /// `worker.enroll`: an enrolled controller of the target's tenant binds a fresh replica certificate to
     /// `(tenant, agent_type, worker_id, incarnation)`. It is refused for a fingerprint already bound to a
     /// controller or to another worker binding, and for a worker ID currently bound under another tenant or agent
@@ -1533,8 +1517,6 @@ impl WorkerApiHandler {
         if (reconnect_snapshot || newly_opened) && self.wake_reconnect_query.load(Ordering::SeqCst)
         {
             self.reconnect_snapshots.fetch_add(1, Ordering::SeqCst);
-            // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the wake path asks has_runnable by agent type alone; pass the bound tenant too
-            // if the decision is a tenant column.
             match self.queue.has_runnable(&bound.agent_type) {
                 Ok(true) => {
                     if let Ok(mut c) = conn_arc.lock() {

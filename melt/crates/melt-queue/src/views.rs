@@ -32,9 +32,6 @@ pub fn view_name(agent_type: &str) -> Result<String, QueueError> {
     Ok(format!("task_queue_view_{agent_type}"))
 }
 
-// SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: the view `task_queue_view_<type>` filters by agent_type alone and `view_name` names
-// it by type alone; a tenant column needs a tenant filter or a per-tenant view here, or the pending_count tenant filter
-// has nothing to read.
 /// Create, or refresh, the view for `agent_type` and let `app_role` read it. Run as the admin in the app database.
 pub fn create_type_view(
     admin: &mut Connection,
@@ -116,8 +113,6 @@ impl Queue {
         }))
     }
 
-    // SCOUT(melt-queue-tenant-scope-scout) EDIT: decision pending: controller read of task_queue by agent type view
-    // only; add tenant filter if the decision is a tenant column.
     /// How many tasks of this type wait to be claimed now. What a heartbeat tells a worker of the type.
     pub fn pending_count(&self, agent_type: &str) -> Result<u64, QueueError> {
         let view = self.require_view(agent_type)?;
