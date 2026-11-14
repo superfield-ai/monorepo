@@ -114,16 +114,15 @@ fn items_of(prompt: &str) -> Vec<(String, InferenceRequest)> {
         .collect()
 }
 
-// SCOUT(melt-protocol-dead-surface-removal) TEST: this builder returns `StepRequest::Batch` for `b` steps; switch it
-// to a one-entry `StepRequest::Items` and update the tests that read the `Shape::One` reply if `Batch` is deleted.
-/// A step whose id starts with `b` is a one-item batch. Any other step is a many-item batch whose items are the
+/// A step whose id starts with `b` is a batch of one entry under the id `only`. Any other step is a many-item batch whose items are the
 /// comma-separated custom ids of its prompt (an empty prompt is an empty item list).
 fn builder() -> Box<RequestBuilder> {
     Box::new(|step: &FlowStep, prompt: &str| {
         if step.id.starts_with('b') {
-            return Ok(StepRequest::Batch(InferenceRequest::new(
-                "model-a", prompt, 64,
-            )));
+            return Ok(StepRequest::Items(vec![(
+                "only".to_string(),
+                InferenceRequest::new("model-a", prompt, 64),
+            )]));
         }
         Ok(StepRequest::Items(items_of(prompt)))
     })
@@ -602,12 +601,11 @@ fn items_bad_ids_fail_before_submit() {
     let (build, held) = (builder(), HeldBatches::default());
     let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
     let long = "x".repeat(48);
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 4] = [
         ("repeat", "a,b,a"),
         ("bad character", "a,b c"),
         ("too long", long.as_str()),
         ("empty list", ""),
-        ("the one-item batch's id alone", "one"),
     ];
     for (name, prompt) in cases {
         match ask(&mut port, "i1", prompt, None) {
@@ -619,28 +617,6 @@ fn items_bad_ids_fail_before_submit() {
     // The longest allowed id (64 less the tag and the underscore) and every allowed character still submit.
     let ok = "A".repeat(47);
     pending(ask(&mut port, "i1", &format!("{ok},a-b_9"), None)).expect("good ids submit");
-    rig.stop();
-}
-
-// SCOUT(melt-protocol-dead-surface-removal) TEST: this test asserts the plain `Shape::One` reply text (`answer
-// ..._one`, not the Items JSON). Delete it or rewrite it for a one-entry `Items` reply if `StepRequest::Batch` is
-// removed.
-#[test]
-fn one_item_batch_reply_unchanged() {
-    let rig = Rig::new();
-    let (client, _) = rig.client();
-    let (build, held) = (builder(), HeldBatches::default());
-    let mut port = InferencePromptPort::new(&client, &*build, &rig.port_rt, &held);
-    let handle = pending(ask(&mut port, "b1", "hello", None)).unwrap();
-    let (text, usd, tokens) = finished(ask(&mut port, "b1", "hello", Some(&handle))).unwrap();
-    assert_eq!(
-        text,
-        format!("answer {}_one", attempt_tag(&key_of("b1"))),
-        "the plain completion text, not the Items JSON"
-    );
-    assert_eq!(tokens, 15);
-    assert!((usd - micros(10, 5) as f64 / 1e6).abs() < 1e-12);
-    assert_eq!(rig.posts(), 1);
     rig.stop();
 }
 
@@ -982,7 +958,7 @@ fn panicking_builder() -> Box<RequestBuilder> {
 }
 
 /// A wake that resumes a logged batch handle never calls the builder: in the same process (the port holds the
-/// handle), and on a new client that adopts the batch. Both batch shapes keep their reply.
+/// handle), and on a new client that adopts the batch. A one-entry batch replies as Items too.
 #[test]
 fn a_resumed_batch_never_calls_the_builder() {
     let rig = Rig::new();
@@ -1014,8 +990,10 @@ fn a_resumed_batch_never_calls_the_builder() {
     let v: Value = serde_json::from_str(&text).unwrap();
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["a", "b"], "the many-item reply");
-    let (text, _, _) = finished(ask(&mut port, "b1", "hello", Some(&one))).expect("one item ends");
-    assert_eq!(text, format!("answer {}_one", attempt_tag(&key_of("b1"))));
+    let (text, _, _) = finished(ask(&mut port, "b1", "hello", Some(&one))).expect("one entry ends");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["only"], "a one-entry batch replies as Items");
     assert_eq!(rig.posts(), 2, "a resume submits nothing");
     rig.stop();
 }

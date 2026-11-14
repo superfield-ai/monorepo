@@ -169,10 +169,6 @@ mod tests {
         assert_eq!(editor_res.capability, "entity.save");
         assert!(editor_res.privileged);
 
-        // SCOUT(melt-protocol-dead-surface-removal) TEST: this asserts the `lacks capability` reason the capability
-        // check in action.rs produces. The viewer holds no action with capability `entity.save`, so deleting that
-        // check alone makes the named-grant check answer `role 'viewer' is not granted action 'save'` and this fails.
-        // Either move the `lacks capability` text into the named-grant denial, or change this test and chord/frames.md.
         // Privileged action execution by viewer fails with normative Chord reason
         let viewer_err = service
             .execute_action("viewer", "save", None)

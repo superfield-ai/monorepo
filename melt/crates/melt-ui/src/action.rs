@@ -76,29 +76,22 @@ pub fn execute_action(
             reason: format!("unknown action '{action_name}'"),
         })?;
 
-    // SCOUT(melt-protocol-dead-surface-removal) REMOVE: dead since the named-grant fix: a role granted the named action
-    // always passes `is_allowed` for that action's capability, so the named-grant check below decides alone. Delete this
-    // block. Keep the normative Chord reason `role '<role>' lacks capability '<cap>'` (chord/frames.md, asserted by
-    // the tests in lib.rs and tests/role_scoped_surface.rs) for the denial, or change those tests and the frame spec.
-    // Check authority against required capability
-    if !authority.is_allowed(role, &action_def.capability) {
-        let reason = format!(
-            "role '{}' lacks capability '{}'",
-            role, action_def.capability
-        );
+    // One check decides: the named action must be granted to the role, not merely a sibling with the same
+    // capability. The capability check that came first never changed the verdict, so it only names the reason: a
+    // role that holds no action with this capability gets the normative Chord reason (`chord/frames.md`).
+    if !authority.is_action_granted(role, action_name) {
+        let reason = if authority.is_allowed(role, &action_def.capability) {
+            format!("role '{role}' is not granted action '{action_name}'")
+        } else {
+            format!(
+                "role '{}' lacks capability '{}'",
+                role, action_def.capability
+            )
+        };
         return Err(ActionError::Denied {
             role: role.to_string(),
             capability: action_def.capability.clone(),
             reason,
-        });
-    }
-
-    // The named action must be granted to the role, not merely a sibling with the same capability.
-    if !authority.is_action_granted(role, action_name) {
-        return Err(ActionError::Denied {
-            role: role.to_string(),
-            capability: action_def.capability.clone(),
-            reason: format!("role '{role}' is not granted action '{action_name}'"),
         });
     }
 

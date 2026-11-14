@@ -34,8 +34,13 @@ melt-cred = { version = "0.1.0", path = "../melt-cred", optional = true }
 [features]
 # Off by default. The API server (never a worker) turns it on to register the log app ops.
 api-server = ["dep:melt-pg", "dep:melt-queue", "dep:melt-cred"]
+# Compiles the host's defeat switches (`defeat_adopt_for_test`, `defeat_run_check_for_test`) and the port's
+# `without_adopt_for_test`, which turn a production check off for a defeat run. No release build enables it. The
+# crate's own tests turn it on through the self dev-dependency below.
+defeat = []
 
 [dev-dependencies]
+melt-flow = { path = ".", features = ["defeat"] }
 # `tests/contextctl_link.rs`: a Melt crate links contextctl's library without the `harness` feature (no clap, no
 # libc, no ctl crate, no process) and assembles a bundle from an app-supplied store (owner decision, 10 November 2026,
 # melt/docs/decisions.md; feature contextctl-library-for-products).
@@ -55,11 +60,6 @@ melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-test = { version = "=0.1.0", path = "../melt-test" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 
-# SCOUT(melt-protocol-dead-surface-removal) ADD: a `defeat = []` feature under [features] for the host's defeat
-# switches, and add it to this test's `required-features` (host_flow.rs calls both defeat switches).
-# tests/multi_batch.rs (:516, :649) also calls `without_adopt_for_test()` and has no [[test]] entry, so it needs the
-# feature too. Prefer a self dev-dependency with features = ["defeat"]: a `required-features` entry would stop CI's
-# plain `cargo test -p melt-flow` running multi_batch, which docs/design/flow.md says it does.
 [[test]]
 name = "host_flow"
 required-features = ["api-server"]

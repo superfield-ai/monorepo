@@ -22,9 +22,10 @@ Exit codes: 0 when the release runs or nothing needed to change, 1 when the rele
 
 One YAML file. Unknown fields are refused at every level.
 
-<!-- SCOUT(melt-protocol-dead-surface-removal) DOC: document the new top-level `version` field here and in the example below (the one supported value, whether it may be absent, and that an unknown version is refused). -->
+`version` is the one top-level version marker. This build reads version 1. A spec that leaves it out is read as version 1, so a spec written before the field still parses. Any other value, a string included, is refused by name before any other field is read (`melt-protocol-dead-surface-removal`).
 
 ```yaml
+version: 1 # optional; absent means 1; any other value is refused
 release: platform-1 # a label for people and for deployments.jsonl
 runtime:
   root: /var/lib/melt # absolute, on ext4, xfs, or tmpfs (never overlayfs)

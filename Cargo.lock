@@ -4906,6 +4906,7 @@ dependencies = [
  "melt-core",
  "melt-cred",
  "melt-data",
+ "melt-flow",
  "melt-http",
  "melt-inference",
  "melt-pg",
@@ -5012,6 +5013,7 @@ dependencies = [
 name = "melt-quic"
 version = "0.1.0"
 dependencies = [
+ "anomaly",
  "fastenv",
  "libc",
  "quinn",

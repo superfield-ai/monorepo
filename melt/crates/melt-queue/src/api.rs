@@ -255,8 +255,11 @@ pub struct WorkerApiHandler {
     claim_memos: Mutex<ClaimMemos>,
     #[cfg(any(test, feature = "recorded-audits"))]
     audits: Mutex<std::collections::VecDeque<RecordedWorkerAudit>>,
+    #[cfg(any(test, feature = "defeat"))]
     enforce_caller_binding: AtomicBool,
+    #[cfg(any(test, feature = "defeat"))]
     wake_reconnect_query: AtomicBool,
+    #[cfg(any(test, feature = "defeat"))]
     wake_outage: AtomicBool,
     max_wake_wait_ms: AtomicU64,
     rejected_calls: AtomicU64,
@@ -281,10 +284,35 @@ struct PayloadState {
     limits: RwLock<PayloadLimits>,
     open_streams: AtomicUsize,
     open_keys: Mutex<HashSet<PayloadKey>>,
+    #[cfg(any(test, feature = "defeat"))]
     bound_check: AtomicBool,
+    #[cfg(any(test, feature = "defeat"))]
     claim_recheck: AtomicBool,
+    #[cfg(any(test, feature = "defeat"))]
     read_claim_check: AtomicBool,
     claim_queries: AtomicU64,
+}
+
+impl PayloadState {
+    // Defeat reads: a release build has no switch, so every check always runs.
+    fn bound_check_on(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.bound_check.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "defeat")))]
+        true
+    }
+    fn claim_recheck_on(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.claim_recheck.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "defeat")))]
+        true
+    }
+    fn read_claim_check_on(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.read_claim_check.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "defeat")))]
+        true
+    }
 }
 
 impl Default for PayloadState {
@@ -295,8 +323,11 @@ impl Default for PayloadState {
             limits: RwLock::new(PayloadLimits::default()),
             open_streams: AtomicUsize::new(0),
             open_keys: Mutex::new(HashSet::new()),
+            #[cfg(any(test, feature = "defeat"))]
             bound_check: AtomicBool::new(true),
+            #[cfg(any(test, feature = "defeat"))]
             claim_recheck: AtomicBool::new(true),
+            #[cfg(any(test, feature = "defeat"))]
             read_claim_check: AtomicBool::new(true),
             claim_queries: AtomicU64::new(0),
         }
@@ -370,8 +401,11 @@ impl WorkerApiHandler {
             claim_memos: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "recorded-audits"))]
             audits: Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(any(test, feature = "defeat"))]
             enforce_caller_binding: AtomicBool::new(true),
+            #[cfg(any(test, feature = "defeat"))]
             wake_reconnect_query: AtomicBool::new(true),
+            #[cfg(any(test, feature = "defeat"))]
             wake_outage: AtomicBool::new(false),
             max_wake_wait_ms: AtomicU64::new(250),
             rejected_calls: AtomicU64::new(0),
@@ -444,23 +478,22 @@ impl WorkerApiHandler {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) EDIT: this switch and the next two (`set_payload_claim_recheck`,
-    // `set_payload_read_claim_check`) are public defeat switches on a production type (MELT-N-9). Put each behind
-    // `#[cfg(any(test, feature = "defeat"))]` so no release build exports them.
-    /// Enable or disable the payload length bound, declared and counted (default `true`; `false` for defeat
-    /// testing only).
+    // Defeat switches: compiled only under cfg(test) or the `defeat` feature, so no release build exports them.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn set_payload_bound_check(&self, enabled: bool) {
         self.payload.bound_check.store(enabled, Ordering::SeqCst);
     }
 
     /// Enable or disable the claim re-check during and after a payload stream (default `true`; `false` for defeat
     /// testing only). The check at open always runs.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn set_payload_claim_recheck(&self, enabled: bool) {
         self.payload.claim_recheck.store(enabled, Ordering::SeqCst);
     }
 
     /// Enable or disable every claim check of `worker.payload_read`, at open, mid-stream and after the last byte
     /// (default `true`; `false` for defeat testing only). The caller binding still runs.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn set_payload_read_claim_check(&self, enabled: bool) {
         self.payload
             .read_claim_check
@@ -579,8 +612,9 @@ impl WorkerApiHandler {
     /// needs one of the two, so the server runs this before it reads any of a call's body. A revoked fingerprint
     /// fails it from its next call on, even on a connection it already holds.
     pub fn admits(&self, fingerprint: &str) -> bool {
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the defeat switch also opens the transport admit check.
-        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+        // The defeat switch also opens the transport admit check; it exists only under cfg(test) or the `defeat` feature.
+        #[cfg(any(test, feature = "defeat"))]
+        if !self.enforce_caller_binding_on() {
             return true;
         }
         self.workers_by_peer
@@ -648,20 +682,20 @@ impl WorkerApiHandler {
             .insert(peer_fingerprint.into(), binding);
     }
 
-    // SCOUT(melt-protocol-dead-surface-removal) EDIT: `set_enforce_caller_binding(false)` turns off every certificate
-    // check (MELT-N-9). Gate it, `set_wake_reconnect_query` and `set_wake_outage` behind
-    // `#[cfg(any(test, feature = "defeat"))]`; a release-profile build must have no symbol for it.
-    /// Enable or disable caller/incarnation binding enforcement (default `true`; `false` for defeat testing only).
+    // Defeat switches: compiled only under cfg(test) or the `defeat` feature, so no release build exports them.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn set_enforce_caller_binding(&self, enabled: bool) {
         self.enforce_caller_binding.store(enabled, Ordering::SeqCst);
     }
 
     /// Enable or disable the post-`LISTEN` wake reconnection snapshot query (default `true`; `false` for defeat testing only).
+    #[cfg(any(test, feature = "defeat"))]
     pub fn set_wake_reconnect_query(&self, enabled: bool) {
         self.wake_reconnect_query.store(enabled, Ordering::SeqCst);
     }
 
     /// Simulate a wake stream outage on the API server, dropping active Postgres `LISTEN` sessions.
+    #[cfg(any(test, feature = "defeat"))]
     pub fn set_wake_outage(&self, outage: bool) {
         self.wake_outage.store(outage, Ordering::SeqCst);
         if outage {
@@ -705,6 +739,28 @@ impl WorkerApiHandler {
             .contains_key(worker_id)
     }
 
+    // Defeat reads: a release build has no switch, so the certificate checks and the wake paths always run.
+    fn enforce_caller_binding_on(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.enforce_caller_binding.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "defeat")))]
+        true
+    }
+
+    fn wake_reconnect_query_on(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.wake_reconnect_query.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "defeat")))]
+        true
+    }
+
+    fn wake_outage_on(&self) -> bool {
+        #[cfg(any(test, feature = "defeat"))]
+        return self.wake_outage.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "defeat")))]
+        false
+    }
+
     fn drop_listener(&self, worker_id: &str) {
         self.listeners
             .lock()
@@ -737,10 +793,9 @@ impl WorkerApiHandler {
         {
             return Err(self.reject(400, "invalid_incarnation", "incarnation is required"));
         }
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: this branch returns `Ok(claimed.clone())` with no certificate check: the consumer of the defeat
-        // switch (MELT-N-9). Remove it, or gate it with the `enforce_caller_binding` field behind
-        // `#[cfg(any(test, feature = "defeat"))]`, so no release build contains an unauthenticated path.
-        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+        // The defeat bypass exists only under cfg(test) or the `defeat` feature: no release build has an unauthenticated path.
+        #[cfg(any(test, feature = "defeat"))]
+        if !self.enforce_caller_binding_on() {
             return Ok(claimed.clone());
         }
         let Some(bound) = self
@@ -756,8 +811,6 @@ impl WorkerApiHandler {
                 "peer certificate is not enrolled as a worker",
             ));
         };
-        // SCOUT(melt-protocol-dead-surface-removal) REMOVE: if worker scope comes from the fingerprint, these four
-        // checks and their codes (`tenant_mismatch`, `type_mismatch`, `worker_mismatch`, `incarnation_mismatch`) go.
         if bound.tenant != claimed.tenant {
             return Err(self.reject(
                 403,
@@ -822,8 +875,9 @@ impl WorkerApiHandler {
                 "worker_id and incarnation are required",
             ));
         }
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the same defeat-switch bypass for the controller check; gate or remove it with the field.
-        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+        // The defeat bypass exists only under cfg(test) or the `defeat` feature.
+        #[cfg(any(test, feature = "defeat"))]
+        if !self.enforce_caller_binding_on() {
             return Ok(());
         }
         let Some(ctrl) = self
@@ -878,10 +932,6 @@ impl WorkerApiHandler {
                 )
             }
         };
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the scope is sent twice: every worker body carries `tenant`,
-        // `agent_type`, `worker_id`, `incarnation`, and `authorize_worker_call` requires each to equal the certificate's
-        // binding. Derive a worker call's scope from the caller's fingerprint and drop the four body fields (controller
-        // calls keep their target), or record in the handoff why they stay.
         let scope = WorkerBinding {
             tenant: str_field(&req, "tenant"),
             agent_type: str_field(&req, "agent_type"),
@@ -1203,8 +1253,9 @@ impl WorkerApiHandler {
         if !valid_agent_type(&scope.agent_type) {
             return Err(self.reject(400, "invalid_agent_type", "bad agent type"));
         }
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: the same defeat-switch bypass for the controller check; gate or remove it with the field.
-        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+        // The defeat bypass exists only under cfg(test) or the `defeat` feature.
+        #[cfg(any(test, feature = "defeat"))]
+        if !self.enforce_caller_binding_on() {
             return Ok(());
         }
         let ctrl = self
@@ -1442,7 +1493,7 @@ impl WorkerApiHandler {
             Ok(b) => b,
             Err(resp) => return resp,
         };
-        if self.wake_outage.load(Ordering::SeqCst) {
+        if self.wake_outage_on() {
             self.drop_listener(&bound.worker_id);
             return json_response(
                 503,
@@ -1514,8 +1565,7 @@ impl WorkerApiHandler {
 
         // Reconnect state query: after LISTEN is active on the connection, check for runnable
         // pending tasks so work enqueued at min=0 or during a wake disconnect is never stranded.
-        if (reconnect_snapshot || newly_opened) && self.wake_reconnect_query.load(Ordering::SeqCst)
-        {
+        if (reconnect_snapshot || newly_opened) && self.wake_reconnect_query_on() {
             self.reconnect_snapshots.fetch_add(1, Ordering::SeqCst);
             match self.queue.has_runnable(&bound.agent_type) {
                 Ok(true) => {
@@ -1535,7 +1585,7 @@ impl WorkerApiHandler {
         let deadline = Instant::now() + wait_budget;
         let mut conn = conn_arc.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if self.wake_outage.load(Ordering::SeqCst) {
+            if self.wake_outage_on() {
                 drop(conn);
                 self.drop_listener(&bound.worker_id);
                 return json_response(
@@ -1584,7 +1634,7 @@ impl WorkerApiHandler {
     ) -> Result<WorkerBinding, (u16, Vec<u8>)> {
         let require_inc = !scope.incarnation.is_empty();
         let bound = self.authorize_worker_call(peer, scope, require_inc)?;
-        if self.enforce_caller_binding.load(Ordering::SeqCst) {
+        if self.enforce_caller_binding_on() {
             match self.queue.verify_claim_owner(
                 task_id,
                 &bound.agent_type,
@@ -1848,9 +1898,6 @@ impl WorkerApiHandler {
                 return json_response(400, json!({ "error": "bad_payload_header", "message": m }))
             }
         };
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: second site that reads the four scope fields from the body
-        // (here the payload header); derive from the fingerprint like the `authorize_worker_call` site, or record why it
-        // stays.
         let scope = WorkerBinding {
             tenant: str_field(&header, "tenant"),
             agent_type: str_field(&header, "agent_type"),
@@ -1895,7 +1942,7 @@ impl WorkerApiHandler {
                 json!({ "error": "invalid_hash", "message": "sha256 must be 64 lowercase hex characters" }),
             );
         }
-        let bound_check = state.bound_check.load(Ordering::SeqCst);
+        let bound_check = state.bound_check_on();
         if bound_check && length > limits.max_bytes {
             return self.reject(
                 413,
@@ -1935,7 +1982,7 @@ impl WorkerApiHandler {
             Ok(up) => Staged(Some(up)),
             Err(e) => return sink_error(e),
         };
-        let claim_recheck = state.claim_recheck.load(Ordering::SeqCst);
+        let claim_recheck = state.claim_recheck_on();
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_CHUNK];
         let (mut counted, mut since_check) = (0u64, 0u64);
@@ -2083,8 +2130,6 @@ impl WorkerApiHandler {
                 ))
             }
         };
-        // SCOUT(melt-protocol-dead-surface-removal) EDIT: third site that reads the four scope fields from the body
-        // (payload read); derive from the fingerprint, or record why it stays.
         let scope = WorkerBinding {
             tenant: str_field(&req, "tenant"),
             agent_type: str_field(&req, "agent_type"),
@@ -2120,7 +2165,7 @@ impl WorkerApiHandler {
                 json!({ "error": "invalid_hash", "message": "sha256 must be 64 lowercase hex characters" }),
             ));
         }
-        if state.read_claim_check.load(Ordering::SeqCst) {
+        if state.read_claim_check_on() {
             self.prove_payload_claim(&bound, &task_id, &token)?;
         }
         let key = PayloadKey {
@@ -2152,7 +2197,7 @@ impl WorkerApiHandler {
                 "the stored payload does not have the sha256 the caller expects",
             ));
         }
-        if state.bound_check.load(Ordering::SeqCst) && stored.length > limits.max_bytes {
+        if state.bound_check_on() && stored.length > limits.max_bytes {
             return Err(self.reject(
                 413,
                 "payload_too_large",
@@ -2180,9 +2225,9 @@ impl WorkerApiHandler {
         } = open;
         let limits = self.payload_limits();
         let state = &self.payload;
-        let claim_check = state.read_claim_check.load(Ordering::SeqCst);
-        let claim_recheck = claim_check && state.claim_recheck.load(Ordering::SeqCst);
-        let bound_check = state.bound_check.load(Ordering::SeqCst);
+        let claim_check = state.read_claim_check_on();
+        let claim_recheck = claim_check && state.claim_recheck_on();
+        let bound_check = state.bound_check_on();
         let fail = |reply: &mut ReplyStream| {
             self.rejected_calls.fetch_add(1, Ordering::SeqCst);
             reply.reset();

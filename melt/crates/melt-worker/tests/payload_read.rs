@@ -548,9 +548,6 @@ fn another_worker_cannot_read_a_task_it_does_not_hold() {
     let c = env.other_worker("worker-c", binding("worker-c"), scope(WORKER));
     let queries = env.handler.payload_claim_queries();
     let (r, out) = Env::read_with(&c, &task.id, &task.token, None);
-    // SCOUT(melt-protocol-dead-surface-removal) TEST: asserts the `worker_mismatch` code that goes if worker scope
-    // comes from the fingerprint. The defeat test below calls `set_payload_read_claim_check`, which then needs the
-    // `defeat` feature.
     assert!(rejected_with(&r, "worker_mismatch"), "{r:?}");
     assert_eq!(out.len, 0);
     assert_eq!(env.handler.payload_claim_queries(), queries);
