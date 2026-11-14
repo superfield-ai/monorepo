@@ -29,10 +29,8 @@ fn make_scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: the two `forge-flowd-proto-http` absence
-// asserts in this test exist only to prove nobody depends on the deleted crate; drop them, keep the gRPC presence checks.
 // 1. The production dependency graph contains exactly one public v2 carrier (gRPC over server-authenticated TLS).
-// The HTTP/JSON prototype carrier must be completely isolated and excluded from production client dependencies.
+// No other carrier crate exists in the repository.
 #[test]
 fn test_single_production_carrier_dependency_graph() {
     let output = Command::new("cargo")
@@ -50,22 +48,6 @@ fn test_single_production_carrier_dependency_graph() {
     assert!(
         tree.contains("forge-flowd-protocol"),
         "production client must depend on forge-flowd-protocol"
-    );
-    assert!(
-        !tree.contains("forge-flowd-proto-http"),
-        "prototype HTTP/JSON carrier must NOT appear in production client dependency tree"
-    );
-
-    // Also check forgectl binary dependency tree
-    let forgectl_output = Command::new("cargo")
-        .args(["tree", "-p", "forgectl", "--prefix", "none"])
-        .output()
-        .expect("cargo tree -p forgectl must succeed");
-    assert!(forgectl_output.status.success());
-    let forgectl_tree = String::from_utf8_lossy(&forgectl_output.stdout);
-    assert!(
-        !forgectl_tree.contains("forge-flowd-proto-http"),
-        "prototype HTTP/JSON carrier must NOT appear in forgectl dependency tree"
     );
 }
 

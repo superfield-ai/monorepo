@@ -32,32 +32,36 @@ fn services() -> std::collections::BTreeMap<String, Vec<String>> {
     out
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: drop PreviewRun, GetOperation, LookupRequest, CancelOperation
-// and RenewOperationLease from the expected Flowd list, and rename the test (it no longer keeps every RPC).
+/// The five RPCs that only ever answered `unimplemented` (PreviewRun, GetOperation,
+/// LookupRequest, CancelOperation, RenewOperationLease) are gone, and nothing else moved.
 #[test]
-fn the_existing_services_keep_every_rpc_they_had() {
+fn the_flowd_service_has_the_ten_implemented_rpcs_and_not_the_five_deleted_ones() {
     let s = services();
     assert_eq!(
         s["Flowd"],
         [
             "GetServerInfo",
-            "PreviewRun",
             "BeginExecution",
             "SubmitRun",
             "GetExecution",
             "PerformGate",
-            "GetOperation",
-            "LookupRequest",
             "WatchOperation",
-            "CancelOperation",
             "CancelExecution",
-            "RenewOperationLease",
             "CreateChildSession",
             "RotateCredential",
             "RevokeSession"
         ]
     );
     assert_eq!(s["FlowdAdmin"], ["EnrollController", "RevokeSession"]);
+    for deleted in [
+        "PreviewRun",
+        "GetOperation",
+        "LookupRequest",
+        "CancelOperation",
+        "RenewOperationLease",
+    ] {
+        assert!(!s["Flowd"].iter().any(|rpc| rpc == deleted), "{deleted}");
+    }
 }
 
 #[test]

@@ -215,15 +215,19 @@ pub fn has_passing_run_for_group(
     })
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: `#[serde(skip_serializing_if = "Option::is_none")]
-// pub session_id: Option<String>` so a v2 gate's audit line names the session; `uid` then carries the session's uid, never 0.
 /// One line of `gate-audit.jsonl` — `docs/technical/daemon.md` §7.2's exact
 /// fields: "time, caller uid and pid, command, feature id, outcome."
 #[derive(Debug, Clone, Serialize)]
 pub struct GateAuditLine {
     pub ts: String,
+    /// The caller's uid: `SO_PEERCRED`'s on the unix socket, the admitted
+    /// session's uid on the v2 carrier. Never the daemon's.
     pub uid: u32,
     pub pid: u32,
+    /// The v2 session the request was admitted for. Absent on the unix
+    /// socket, which has no session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub command: String,
     pub project: String,
     pub feature_id: String,
@@ -501,11 +505,11 @@ mod tests {
         let dir = scratch_dir("gate-audit-fields");
         append_gate_audit(
             &dir,
-            // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal sets the new `session_id` field to None.
             &GateAuditLine {
                 ts: now_ts(),
                 uid: 1000,
                 pid: 48213,
+                session_id: None,
                 command: "merge-feature".to_string(),
                 project: "ctl".to_string(),
                 feature_id: "flowd-gate-authority".to_string(),
@@ -533,11 +537,11 @@ mod tests {
         let dir = scratch_dir("gate-audit-refusal");
         append_gate_audit(
             &dir,
-            // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal sets the new `session_id` field to None.
             &GateAuditLine {
                 ts: now_ts(),
                 uid: 1000,
                 pid: 1,
+                session_id: None,
                 command: "merge-feature".to_string(),
                 project: "ctl".to_string(),
                 feature_id: "f1".to_string(),
@@ -561,11 +565,11 @@ mod tests {
         let dir = scratch_dir("gate-audit-mode");
         append_gate_audit(
             &dir,
-            // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal sets the new `session_id` field to None.
             &GateAuditLine {
                 ts: now_ts(),
                 uid: 1000,
                 pid: 1,
+                session_id: None,
                 command: "set-ci".to_string(),
                 project: "ctl".to_string(),
                 feature_id: "f1".to_string(),

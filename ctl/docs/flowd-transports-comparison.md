@@ -7,17 +7,13 @@ as prototype-only reference per [flowd-transports.md §4.6, §6, §8.1, §10, §
 
 ## Prototype Scope
 
-Both carriers implement the minimal RPC surface per
+The gRPC carrier implements the RPC surface per
 [flowd-transports.md §8.1](flowd-transports.md#81-a-bounded-service-surface):
 
 - `GetServerInfo` — authenticated protocol/build/profile information
-- `PreviewRun` — validate spec without starting
 - `SubmitRun` — submit a run for execution, return OperationId
-- `PerformGate` — typed gate action with idempotency key
-- `GetOperation` — return authorized state/result for an operation
+- `PerformGate` — typed gate action with idempotency key, checked against the session's project and uid, a replay returns the first result
 - `WatchOperation` — stream authorized events after a sequence number
-- `CancelOperation` — request cancellation with explicit result
-- `RenewOperationLease` — extend a renewable run lease
 
 ### Security Architecture & Seam Separation
 
@@ -63,13 +59,14 @@ erroneous inversion of the empirical table data. gRPC is measurably smaller,
 faster to stream, and brings standard typed schema generation and HTTP/2
 multiplexing.
 
-### Reproducible Benchmark Measurements (2026-09-13)
+### Benchmark Measurements (2026-09-13)
+
+These numbers were taken while the HTTP/JSON prototype crate existed. The crate and its harness (`scripts/carrier_benchmark.sh`) were deleted on 2026-11-14 (`flowd-v2-gate-carries-session-and-drops-dead-transports`), so the HTTP rows below are a record and cannot be reproduced.
 
 Hardware environment:
 - **Host**: Linux x86_64, Kernel 6.8.0-136-generic
 - **CPU**: 12th Gen Intel(R) Core(TM) i9-12900 (16 vCPUs)
 - **Memory**: 62 GiB RAM
-- **Harness**: `scripts/carrier_benchmark.sh`
 
 #### 1. Dependency Package Count
 
@@ -131,10 +128,8 @@ Rationale:
    capability tokens cleanly separated from server-authenticated TLS channel establishment.
 4. **Protobuf Schema Discipline**: Strongly-typed IDL (`proto/flowd.proto`) with
    versioned normalization prevents ad-hoc JSON drift across clients.
-5. **Prototype Isolation**: `crates/flowd-proto-http` is retained as a benchmark
-   reference only and is excluded from the workspace and production dependencies.
-
-<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: item 5 above says crates/flowd-proto-http is retained as a benchmark reference; it is deleted. Also update the package-count and artifact-size table rows, the test_dependency_packaging_single_production_carrier bullet, and the file tree below. -->
+5. **No Second Carrier**: the HTTP/JSON prototype crate (`crates/flowd-proto-http`) was
+   measured, then deleted on 2026-11-14. gRPC is the only carrier in the repository.
 
 ## Verified Test Coverage
 
@@ -157,7 +152,7 @@ The following test suites verify the corrected carrier, auth, and packaging inva
    - `test_server_authenticated_tls_rejects_impostor_server`: verifies TLS handshake rejects impostor server certs signed by untrusted CAs with `ClientError::Tls`.
    - `test_rpc_bearer_auth_missing_and_invalid_distinction`: verifies RPC calls distinguish missing credentials (`missing bearer credential`) from invalid credentials (`invalid or unknown bearer credential`).
    - `test_wire_serialization_correlation_only`: verifies JSON wire format is correlation-only and tokens are redacted.
-   - `test_dependency_packaging_single_production_carrier`: verifies `cargo tree -p forge-flowd-client` includes `forge-flowd-proto-grpc` and excludes `forge-flowd-proto-http`.
+   - `test_dependency_packaging_single_production_carrier`: verifies `cargo tree -p forge-flowd-client` includes `forge-flowd-proto-grpc`.
    - `test_build_tls_config_server_auth`: verifies `build_tls_config` configures server-only auth without client certificates.
 
 ## Files and Packaging
@@ -166,8 +161,6 @@ The following test suites verify the corrected carrier, auth, and packaging inva
 crates/flowd-protocol/          # Protocol types (correlation-only SessionContext, BearerToken, ExecutionSpec, Endpoint)
 crates/flowd-client/            # Production FlowdClient trait, GrpcFlowdClient, build_tls_config
 crates/flowd-proto-grpc/        # Production gRPC carrier (FlowdService, FlowdServer, proto/flowd.proto)
-crates/flowd-proto-http/        # Prototype-only reference (excluded from workspace & client dependencies)
-scripts/carrier_benchmark.sh    # Reproducible carrier benchmark harness
 scripts/gen_test_certs.sh       # Test certificate generation script
 ```
 

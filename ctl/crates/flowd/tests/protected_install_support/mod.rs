@@ -1340,11 +1340,10 @@ impl Install {
         );
     }
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: once the v2 gate uses the session's uid, the `- uid: 0` entry
-    // below must name the operator session's uid (and the doc comment must stop saying uid 0), or the
-    // op_client.perform_gate calls in protected_install_container.rs are refused.
-    /// `policy.yaml`: root (uid 0, what the v2 gate resolves as) may run
-    /// every gate command on every project, plus the registered projects.
+    /// `policy.yaml`: uid 0 may run every gate command on every project, plus
+    /// the registered projects. The v2 gate matches the session's uid, and
+    /// the operator session is bootstrapped by `flowd bootstrap operator` as
+    /// root (`bootstrap`), so its session uid is 0.
     pub fn write_policy(&self, projects: &[ProjectSpec]) {
         let mut text = String::from(
             "gate:\n  - uid: 0\n    project: \"*\"\n    commands: [merge-feature, set-ci, set-default-branch, import]\n",

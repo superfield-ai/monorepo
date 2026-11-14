@@ -137,13 +137,6 @@ pub struct CancelResult {
     pub result: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct LeaseRenewal {
-    #[prost(message, optional, tag = "1")]
-    pub operation_id: ::core::option::Option<OperationId>,
-    #[prost(uint64, tag = "2")]
-    pub new_expiry: u64,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProtocolError {
     #[prost(enumeration = "ProtocolErrorCode", tag = "1")]
     pub code: i32,
@@ -161,20 +154,6 @@ pub struct GetServerInfoResponse {
     #[prost(message, optional, tag = "1")]
     pub info: ::core::option::Option<ServerInfo>,
     #[prost(message, optional, tag = "2")]
-    pub error: ::core::option::Option<ProtocolError>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PreviewRunRequest {
-    #[prost(message, optional, tag = "1")]
-    pub spec: ::core::option::Option<ExecutionSpec>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PreviewRunResponse {
-    #[prost(message, optional, tag = "1")]
-    pub operation_id: ::core::option::Option<OperationId>,
-    #[prost(string, repeated, tag = "2")]
-    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(message, optional, tag = "3")]
     pub error: ::core::option::Option<ProtocolError>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -340,32 +319,6 @@ pub struct PerformGateResponse {
     pub error: ::core::option::Option<ProtocolError>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetOperationRequest {
-    #[prost(message, optional, tag = "1")]
-    pub operation_id: ::core::option::Option<OperationId>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetOperationResponse {
-    #[prost(message, optional, tag = "1")]
-    pub state: ::core::option::Option<OperationState>,
-    #[prost(message, optional, tag = "2")]
-    pub error: ::core::option::Option<ProtocolError>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct LookupRequestRequest {
-    #[prost(string, tag = "1")]
-    pub session_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub idempotency_key: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct LookupRequestResponse {
-    #[prost(message, optional, tag = "1")]
-    pub state: ::core::option::Option<OperationState>,
-    #[prost(message, optional, tag = "2")]
-    pub error: ::core::option::Option<ProtocolError>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchOperationRequest {
     #[prost(message, optional, tag = "1")]
     pub operation_id: ::core::option::Option<OperationId>,
@@ -379,30 +332,6 @@ pub struct WatchOperationResponse {
     #[prost(bool, tag = "2")]
     pub more: bool,
     #[prost(message, optional, tag = "3")]
-    pub error: ::core::option::Option<ProtocolError>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CancelOperationRequest {
-    #[prost(message, optional, tag = "1")]
-    pub operation_id: ::core::option::Option<OperationId>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CancelOperationResponse {
-    #[prost(message, optional, tag = "1")]
-    pub result: ::core::option::Option<CancelResult>,
-    #[prost(message, optional, tag = "2")]
-    pub error: ::core::option::Option<ProtocolError>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RenewOperationLeaseRequest {
-    #[prost(message, optional, tag = "1")]
-    pub operation_id: ::core::option::Option<OperationId>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RenewOperationLeaseResponse {
-    #[prost(message, optional, tag = "1")]
-    pub renewal: ::core::option::Option<LeaseRenewal>,
-    #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<ProtocolError>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

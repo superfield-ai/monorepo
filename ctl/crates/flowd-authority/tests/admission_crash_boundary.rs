@@ -161,9 +161,9 @@ fn legacy_layout_opens_and_rebuilds_identical_indexes() {
     let op_id = OperationId::new();
     let t = now();
 
-    // SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: this literal gains the new uid field (any fixed test uid).
     let session = StoredSession {
         session_id: session_id.to_string(),
+        uid: 1000,
         parent_session_id: None,
         depth: 0,
         actions: HashSet::from(["operation.read".to_string()]),

@@ -48,6 +48,7 @@ fn request(args: serde_json::Value, repo: &Path) -> GateRequest {
         repo: repo.display().to_string(),
         args,
         session_token: None,
+        admitted_session_id: None,
     }
 }
 

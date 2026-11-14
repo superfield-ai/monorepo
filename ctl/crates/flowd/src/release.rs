@@ -493,6 +493,7 @@ pub(crate) mod tests {
                 "trunk": "main",
             }),
             session_token: None,
+            admitted_session_id: None,
         }
     }
 

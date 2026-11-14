@@ -915,20 +915,14 @@ determines the conclusion; no parsing arbitrary cargo/pytest output for trust.
 flowd may validate command specifications and runtime policy without reviewing
 source or interpreting an agent's intentions.
 
-<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: drop the PreviewRun, GetOperation, LookupRequest and CancelOperation rows below (their RPCs are deleted); also fix the later mentions of PreviewRun and LookupRequest (the CONTROL permit list, the timeout recovery sentence, "Zero Blind Retry"), and say PerformGate is checked against the session's project and a replay returns the recorded result. -->
-
 | Method | Meaning |
 |---|---|
 | `GetServerInfo` | Authenticated protocol/build/profile information; no plan or grant enumeration |
-| `PreviewRun` | Resolve one concrete request without starting it; still requires scoped authorization |
 | `BeginExecution` | Admit preparation of a run-only manifest and reserve capacity, or return busy; return durable execution and preparation-operation IDs |
 | `SubmitRun` | Durably admit the next manifest step in that execution; return its operation ID |
 | `GetExecution` | Read authorized attempt state, readiness, step IDs, and final receipt |
-| `PerformGate` | Admit a typed gate action with exact arguments and an idempotency key |
-| `GetOperation` | Return authorized state/result for an admitted operation |
-| `LookupRequest` | Recover an admission by session and idempotency key after its reply was lost; requires read authority |
+| `PerformGate` | Admit a typed gate action with exact arguments and an idempotency key. Policy is matched and audited with the session's uid and project, a project other than the session's is refused, and a replay of the same key returns the first recorded result and runs nothing |
 | `WatchOperation` | Stream authorized, scrubbed events after a sequence number |
-| `CancelOperation` | Request cancellation with an explicit result such as stopping, completed, or too late |
 | `CancelExecution` | Cancel the entire attempt, including between steps; invalidate it for passing evidence |
 | `RenewExecutionLease` | Extend the attempt lease within its admitted absolute deadline and current authority |
 
@@ -936,8 +930,7 @@ Enrollment/session administration has separate methods and credentials. Method
 names are proposed interfaces, not currently available commands. All effectful
 admissions, including `BeginExecution`, require caller-generated idempotency
 keys. Beginning an execution is itself a recoverable operation; its admission
-record names the execution context before preparation starts. Preview is neither
-a reservation nor permission to skip admission checks. Cancellation is idempotent;
+record names the execution context before preparation starts. Cancellation is idempotent;
 lease renewal names an
 absolute requested deadline, not an additive duration that retries could extend.
 Cancelling a required step also invalidates its attempt. Attempt state covers
@@ -970,8 +963,8 @@ and required step IDs. `SubmitRun` against an execution ID accepts exactly
 the next manifest step, executes it confined in the attempt's isolated
 shared workspace, and reports the step result plus the attempt's terminal
 state. A failed, cancelled or abandoned attempt cannot pass; a retry starts
-a fresh workspace and a complete attempt. `PreviewRun`, `PerformGate`,
-`RenewExecutionLease`, `WatchOperation`, `LookupRequest` and the
+a fresh workspace and a complete attempt. `PerformGate`,
+`RenewExecutionLease`, `WatchOperation` and the
 enrollment/session surface remain as specified; receipt signing (§7.2) and
 protected ref updates (§7.3) are `flowd-v2-peer-receipts-protected-push`.
 
@@ -1181,8 +1174,8 @@ default; its server application must stop work it spawned. See the
 
 Losing any RPC connection, including the submission reply, does not terminate
 a durably admitted run. Before admission, cancelling a handler may prevent
-admission; a client observing a timeout still uses `LookupRequest` to resolve
-the race. Accepted effects belong to an executor task independent of the RPC
+admission; a client observing a timeout retries `PerformGate` with the same
+idempotency key, which returns the recorded result. Accepted effects belong to an executor task independent of the RPC
 handler, not to a future destroyed by gRPC cancellation.
 
 An operation lease and runtime limit bound unattended work, and explicit
@@ -1223,7 +1216,7 @@ restart from forgetting the resources already in use.
 **Numeric Budgets and Concurrency Partitions (`flowd-v2-runtime-supervision`):**
 - **Concurrency partitions**:
   - `MAX_CONCURRENT_BUILDS = 10`: bounds concurrent heavy container executions and confined builders admitted across projects to prevent CPU/IO exhaustion.
-  - `MAX_CONCURRENT_CONTROL = 50`: dedicated semaphore capacity for small authenticated read and cancel operations (`GetServerInfo`, `PreviewRun`, `GetOperation`, `CancelOperation`, `CancelExecution`, `RenewExecutionLease`, session management). Small control operations are isolated from build workloads and cannot be starved.
+  - `MAX_CONCURRENT_CONTROL = 50`: dedicated semaphore capacity for small authenticated read and cancel operations (`GetServerInfo`, `CancelExecution`, `RenewExecutionLease`, session management). Small control operations are isolated from build workloads and cannot be starved.
   - `MAX_CONCURRENT_WATCHERS = 100`: dedicated streaming capacity for concurrent event watchers.
 - **Latency and timing budgets**:
   - **Daemon startup and self-check budget**: `<= 2.0s`. Ensures fast daemon restart, crash recovery, and socket re-binding.
@@ -1507,13 +1500,10 @@ ambient UID-derived authority) remain in production contracts.
 | **Atomic File Checkpointing** | `forge_flowd_proto_grpc::durable` (in-repo Kubelet-style atomic checkpointing via `rename(2)` and directory `sync_all`) | Pure Rust, zero SQLite/C dependencies (`rusqlite` eliminated); human-readable and inspectable JSON state files; single-daemon authority model ensures single writer; crash recovery transitions active operations to `Reconciling`. | Retains terminal capacity reservation; temporary file cleanup (`*.tmp.*`) on startup; directory fsync on parent after rename. |
 | **Receipt Signing & Verification** | `ring` 0.17 (`ring::signature::Ed25519KeyPair` and `ring::signature::ED25519`) | Robust, constant-time Ed25519 cryptographic signing; domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`); dedicated key custody isolated from TLS and SSH push keys. | Keys checked for distinctness at startup; revocation policy in `~/.config/flowd/policy.yaml` re-read on every request. |
 
-<!-- SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) DOC: the prototype HTTP/JSON carrier is deleted, not excluded; rewrite the paragraph below to say only the gRPC carrier exists. -->
-
 **Single Public Production Carrier Invariant:**
 The production client dependency graph (`forge-flowd-client` and `forgectl`) contains
 strictly **one public v2 carrier**: `forge-flowd-proto-grpc` (gRPC over server-authenticated TLS).
-The prototype HTTP/JSON carrier (`crates/flowd-proto-http`) is completely excluded from the workspace
-and production dependency graph, verified by `test_single_production_carrier_dependency_graph`.
+No other carrier exists in the repository: the HTTP/JSON prototype (`crates/flowd-proto-http`) was deleted on 14 November 2026 (`flowd-v2-gate-carries-session-and-drops-dead-transports`).
 
 ### 11.2 Measured Budgets and Configured Limits
 
@@ -1643,7 +1633,7 @@ The codebase was audited to confirm that superseded assumptions have been comple
 - **Zero External Identity Issuers**: Flowd is the self-contained local authority. No OAuth2 / OIDC provider is required or contacted.
 - **Zero Caller-Asserted Scope**: Protocol `SessionContext` contains only `session_id` for tracing. Untrusted JSON cannot inject actions, constraints, or grants. Verified by `test_absence_of_superseded_security_and_operational_assumptions`.
 - **Zero Pending-Work Queue in flowd**: Flowd admits or returns `RESOURCE_EXHAUSTED` immediately. Work selection and retry ownership remain in workctl and forgectl.
-- **Zero Blind Retry**: Lost submissions or uncertain pushes are reconciled via `LookupRequest` and `git ls-remote`. Automated key retry is strictly prohibited.
+- **Zero Blind Retry**: Lost submissions or uncertain pushes are reconciled by retrying the gate request with the same idempotency key (the server returns the recorded result) and by `git ls-remote`. Automated key retry is strictly prohibited.
 - **Zero Ambient UID Authority in v2**: Ambient OS UID authority is retired; all v2 operations require opaque session credentials. In isolated deployments, the legacy listener is disabled or session-routed. Verified by `test_absence_of_superseded_security_and_operational_assumptions`.
 
 ### 11.7 Dated Amendments

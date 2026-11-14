@@ -177,11 +177,15 @@ pub struct StoredOneAction {
     pub consumed_operation_id: Option<OperationId>,
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: `pub uid: u32` with `#[serde(default)]` so older durable
-// session files still load; this is the session record the marker on AuthorizedContext below means.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
     pub session_id: String,
+    /// The OS uid the session was created for: the bootstrapping process's
+    /// uid for a root session, inherited by every session delegated from
+    /// it. The v2 gate matches and audits policy with it, never uid 0.
+    /// `default` lets a session file written before this field still load.
+    #[serde(default)]
+    pub uid: u32,
     pub parent_session_id: Option<String>,
     pub depth: u32,
     pub actions: HashSet<String>,
@@ -286,12 +290,27 @@ pub struct AuditRecord {
     pub timestamp: u64,
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) ADD: `pub uid: u32`, the uid recorded when the
-// session is created (persist it on the session record at the session-creation sites in durable/sessions.rs), so
-// perform_gate can build GateSession { session_id, uid, project } and policy evaluation and audit use it, not uid 0.
+/// What one admission decided, with the admitted session's uid and project
+/// binding read in the same locked step. The v2 gate hands the uid and
+/// project to policy and audit, so neither is looked up a second time.
+#[derive(Debug, Clone)]
+pub struct AdmittedOperation {
+    pub operation_id: OperationId,
+    /// True when an identical earlier request (same session and
+    /// idempotency key) was found; nothing new was admitted.
+    pub recovered: bool,
+    pub session_id: String,
+    /// The admitted session's uid ([`StoredSession::uid`]).
+    pub uid: u32,
+    /// The project the session is bound to, if any.
+    pub project_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthorizedContext {
     pub session_id: String,
+    /// The stored session's uid (see [`StoredSession::uid`]).
+    pub uid: u32,
     pub parent_session_id: Option<String>,
     pub depth: u32,
     pub actions: HashSet<String>,

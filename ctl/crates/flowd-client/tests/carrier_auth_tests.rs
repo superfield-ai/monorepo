@@ -303,8 +303,6 @@ fn test_wire_serialization_correlation_only() {
     assert!(!display_rep.contains("super-secret"));
 }
 
-// SCOUT(flowd-v2-gate-carries-session-and-drops-dead-transports) TEST: drop the `forge-flowd-proto-http` absence
-// assert in this test once the crate is deleted; keep the gRPC presence check.
 #[test]
 fn test_dependency_packaging_single_production_carrier() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -323,12 +321,6 @@ fn test_dependency_packaging_single_production_carrier() {
     assert!(
         stdout.contains("forge-flowd-proto-grpc"),
         "forge-flowd-client must depend on forge-flowd-proto-grpc"
-    );
-
-    // Must NOT include HTTP/JSON prototype carrier
-    assert!(
-        !stdout.contains("forge-flowd-proto-http"),
-        "forge-flowd-client must NOT depend on forge-flowd-proto-http"
     );
 }
 

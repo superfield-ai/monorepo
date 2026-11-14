@@ -136,6 +136,7 @@ pub fn send_gate(socket_path: &Path, repo: &Path, feature_id: &str) -> wire::Gat
         repo: repo.display().to_string(),
         args: serde_json::json!({}),
         session_token: None,
+        admitted_session_id: None,
     };
     wire::write_frame(&mut stream, &serde_json::to_vec(&request).unwrap()).unwrap();
     let bytes = wire::read_frame(&mut stream).unwrap();
