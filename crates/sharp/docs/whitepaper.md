@@ -232,8 +232,6 @@ different things. An integrator picks one by entry point.
 | `semantic_merge_ts`              | Its own unit tests only                               | None                                                  | `pre-merge`, when set  | Yes                                      |
 | `tier1_merge`                    | `crates/sharp/tests/scenarios.rs` and unit tests only | None                                                  | `pre-merge`, when set  | No                                       |
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, say in this paragraph that the gate's policy file and the pre-merge hooks are read from the target tip, not the candidate tree. -->
-
 **The CLI path** (`merge_with_ladder` and `compute` in
 `src/projection_git.rs`, `run` and `gate` in `src/land.rs`). `sharp
 projection` runs gitoxide's tree merge (`gitlib::merge_trees`). Each
@@ -249,10 +247,10 @@ unresolved becomes a term, and the projection's status is `dilemma` (exit 2).
 A projection with no terms also runs the gate. When the merged tree fails it
 and the branch alone passes, that failure is a term too (`honesty_terms`).
 `sharp land` refuses a dilemma projection. It then runs the gate in a scratch
-directory: `[gate] command` from `.sharp/policy.toml`, or `cargo check`,
+directory: `[gate] command` from the target tip's `.sharp/policy.toml` (never the candidate's), or `cargo check`,
 `tsc --noEmit` or `go vet ./...` detected from the tree (`detect_gate`). A
 failure or a timeout refuses the landing with `MergeRefused`. A `pre-merge`
-hook veto refuses it with `HookVeto`. A tree with no detected gate command
+hook, read from the target tip and not the candidate tree, vetoes and refuses it with `HookVeto`. A tree with no detected gate command
 runs only the hooks. No language server runs on this path.
 
 **The Rust library path** (`semantic_merge_rust` in `src/semantic_merge.rs`).

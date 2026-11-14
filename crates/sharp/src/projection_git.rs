@@ -710,9 +710,8 @@ fn honesty_terms(
     if s.ours.is_empty() || s.theirs.is_empty() {
         return Ok((Vec::new(), None));
     }
-    // SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) EDIT: load the policy from `trunk`, not from the
-    // merged candidate `tree`, matching land::gate.
-    let policy = crate::land::load_policy(repo, tree)?;
+    // The policy comes from `trunk`, not the merged candidate `tree`, matching land::gate (SUITE-9).
+    let policy = crate::land::load_trunk_policy(repo, trunk)?;
     if crate::land::detect_gate(repo, tree, &policy)?.is_none() {
         return Ok((Vec::new(), None));
     }

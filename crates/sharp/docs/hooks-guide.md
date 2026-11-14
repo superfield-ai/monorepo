@@ -50,11 +50,10 @@ declared but have no call sites anywhere in the crate — treat `PreCommit`,
 server-side event described in `hooks.md` does not exist as a `HookEvent`
 variant in the Rust crate at all.
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, the pre-merge hooks that `land` runs come from the target tip's `.sharp/hooks/pre-merge/`, not from the candidate tree; update this paragraph and "Discovery" below. -->
-
 So in practice, "a hook" today means **a pre-merge hook**: an executable file
-under `.sharp/hooks/pre-merge/` that runs against the candidate merged tree and
-can veto it.
+under `.sharp/hooks/pre-merge/` of the target (trunk) tip that runs against the
+candidate merged tree and can veto it. `land` reads the hooks from the target
+tip, never from the candidate tree.
 
 ---
 
@@ -63,7 +62,9 @@ can veto it.
 ### Discovery
 
 `discover_hooks(workspace_root, HookEvent::PreMerge)` reads
-`<workspace_root>/.sharp/hooks/pre-merge/`. Every entry that is a regular file
+`<workspace_root>/.sharp/hooks/pre-merge/`. `land` extracts the target tip's
+directory to a scratch directory and passes that as `workspace_root`, so the
+candidate's own `.sharp/hooks` is never read. Every entry that is a regular file
 (symlinks are resolved) **and** has any POSIX execute bit set (`mode & 0o111`)
 is collected. The list is sorted lexicographically — that sort order is the run
 order, so prefix names with numbers (`10-clippy`, `20-tsc`) to control

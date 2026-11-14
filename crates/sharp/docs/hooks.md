@@ -18,9 +18,7 @@ Reference for the Sharp hooks system (whitepaper.md, "The merge paths as built";
 | `run_hook_gate` in `src/tier1.rs`                 | `tier1_merge` with `Tier1Options::workspace_root` set | a `Dilemma` outcome |
 | `semantic_merge_ts` in `src/semantic_merge_ts.rs` | `TsMergeOptions::workspace_root` set                  | `HookVeto`          |
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, say `land` discovers hooks in the target (trunk) tip, not the candidate tree. -->
-
-`semantic_merge_rust` and `sharp projection` run no hook. The library call sites discover hooks under `workspace_root`. `land` discovers them in the candidate tree.
+`semantic_merge_rust` and `sharp projection` run no hook. The library call sites discover hooks under `workspace_root`. `land` discovers them in the target (trunk) tip, not the candidate tree.
 
 | Event         | When it fires                                                    | Veto? | Status    |
 | ------------- | ---------------------------------------------------------------- | ----- | --------- |
@@ -47,9 +45,7 @@ my-repo/
             └── 20-clippy
 ```
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, rewrite this paragraph: land reads pre-merge hooks from the target (trunk) tip, so the branch being landed cannot add, change or remove one. -->
-
-`land` discovers hooks in the candidate tree it materialised, so the hooks that run are the ones committed on the branch being landed. A hook is versioned and reviewed like any other file.
+`land` discovers hooks in the target (trunk) tip, so the branch being landed cannot add, change or remove one. A hook is versioned and reviewed like any other file, and it takes effect once it is on trunk.
 
 No stock example hooks ship with Sharp. The TypeScript prototype's examples were deleted with it. [`hooks-guide.md`](./hooks-guide.md) shows hooks to copy.
 
@@ -100,10 +96,8 @@ Hooks are executables that run with the **full developer environment**. They inh
 - Any secrets present in environment variables at the time `sharp land` is invoked
 - The current user's filesystem access
 
-<!-- SCOUT(sharp-land-gate-policy-from-trunk-and-no-build-scripts) DOC: if the land gate is kept, say that pre-merge hooks come from the target tip, so a landing branch cannot add or remove one; rewrite this threat-model paragraph and the "Review hooks like code" bullet. -->
+This is the same threat model as Git hooks, with one difference: a hook comes from the target tip, so a landing branch cannot add or remove one. Implications:
 
-This is the same threat model as Git hooks, with one difference: a hook comes from the branch being landed. Implications:
-
-- **Review hooks like code.** A branch that adds a malicious hook runs it on the landing host when it lands. Land only branches whose `.sharp/hooks/` you trust.
+- **Review hooks like code.** A hook that reaches trunk runs on the landing host at every later landing. Review changes under `.sharp/hooks/` before they land.
 - **Run `land` with least privilege.** Do not run it as root.
 - **Environment isolation.** For production use, consider wrapping hooks with an explicit `env -i` invocation to control exactly which environment variables are visible.
