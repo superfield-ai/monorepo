@@ -14,7 +14,7 @@
     {
       "token": "view.navigate",
       "effect": "Move the shared cursor / navigation to a target view (e.g. outline -> editor). Backs the nav wire operation.",
-      "requiredAuthority": "A role granted an action carrying view.navigate under the server's PINNED baseline authority. Non-privileged: it neither writes authoritative state nor steers/publishes, so it is never token-gated.",
+      "requiredAuthority": "A role granted an action carrying view.navigate under the server's PINNED baseline authority. Never held by a `watch` client. Non-privileged: it neither writes authoritative state nor steers/publishes, so it is not token-gated.",
       "privileged": false
     },
     {

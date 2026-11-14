@@ -18,17 +18,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chord_server_rs::pin::verify_contract_pin;
-use chord_server_rs::{capability_registry, component_registry, validate_spec, Observation};
+use chord_server_rs::{
+    capability_registry, compile_schema, component_registry, validate_spec, Observation,
+};
 use serde_json::Value;
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add the reject vectors `script-key`,
-// `extra-property` and `bad-prop-type` (each expecting verdict reject with kind `schema`) to this list and to
-// chord/conformance/vectors/verdict/; the defeat run restores the six-fact check and shows `script-key` passes.
-/// The four verdict vectors frozen at `runtimeVersion` 1
-/// (`chord/conformance/vectors/verdict/README.md`).
-const FROZEN_VERDICT_VECTORS: [&str; 4] = [
+/// The seven verdict vectors frozen at `runtimeVersion` 1
+/// (`chord/conformance/vectors/verdict/README.md`): the four first vectors
+/// plus the three schema-gate rejects.
+const FROZEN_VERDICT_VECTORS: [&str; 7] = [
     "accept",
+    "bad-prop-type",
+    "extra-property",
     "missing-version",
+    "script-key",
     "unknown-component",
     "wrong-version",
 ];
@@ -57,6 +60,7 @@ fn all_verdict_vectors_are_graded_and_pass() {
     verify_contract_pin(&root.join("chord")).unwrap_or_else(|err| panic!("{err}"));
     let schema_json = read_json(&root.join("chord/schema.json"));
     let capabilities_json = read_json(&root.join("chord/capabilities.json"));
+    let schema = compile_schema(&schema_json).expect("chord/schema.json compiles");
     let known_components = component_registry(&schema_json);
     let known_capabilities = capability_registry(&capabilities_json);
     assert!(
@@ -94,7 +98,7 @@ fn all_verdict_vectors_are_graded_and_pass() {
         vectors_dir.display()
     );
 
-    // runtimeVersion 1 freezes exactly four verdict vectors. A deleted or
+    // runtimeVersion 1 freezes exactly seven verdict vectors. A deleted or
     // renamed vector must fail here, not shrink the graded set.
     let frozen: BTreeSet<String> = FROZEN_VERDICT_VECTORS
         .iter()
@@ -103,7 +107,7 @@ fn all_verdict_vectors_are_graded_and_pass() {
     assert_eq!(
         basenames,
         frozen,
-        "the verdict vectors under {} must be exactly the four frozen ones",
+        "the verdict vectors under {} must be exactly the seven frozen ones",
         vectors_dir.display()
     );
 
@@ -115,9 +119,7 @@ fn all_verdict_vectors_are_graded_and_pass() {
         ))
         .unwrap_or_else(|err| panic!("failed to parse expected observation for {basename}: {err}"));
 
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: pass the compiled schema validator once
-        // validate_spec takes it.
-        let observed = validate_spec(&spec, &known_components, &known_capabilities);
+        let observed = validate_spec(&spec, &schema, &known_components, &known_capabilities);
 
         assert_eq!(
             observed, expected,

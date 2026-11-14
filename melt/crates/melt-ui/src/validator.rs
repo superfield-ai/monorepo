@@ -144,11 +144,6 @@ pub fn privileged_capabilities(capabilities_json: &Value) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: this runs the same hand-rolled check as the old
-// chord-server-rs. `validate_surface_node` rejects forbidden keys but not undeclared properties or an object-valued
-// prop, so the new `extra-property` and `bad-prop-type` vectors (see the marker in tests/chord_conformance.rs) fail
-// here. Validate against the full schema (additionalProperties, prop value types), and update the embedded
-// contract/ copy with it.
 /// Validate a domain spec against the pinned runtimeVersion 1 contract.
 pub fn validate_spec(
     spec: &Value,
@@ -157,6 +152,23 @@ pub fn validate_spec(
 ) -> Observation {
     let mut kinds: BTreeSet<DiagnosticKind> = BTreeSet::new();
     let mut schema_ok = true;
+
+    // Top-level `additionalProperties: false`.
+    if let Some(obj) = spec.as_object() {
+        const TOP_LEVEL_KEYS: [&str; 8] = [
+            "name",
+            "runtimeVersion",
+            "entities",
+            "session",
+            "views",
+            "surfaces",
+            "actions",
+            "roles",
+        ];
+        if obj.keys().any(|k| !TOP_LEVEL_KEYS.contains(&k.as_str())) {
+            schema_ok = false;
+        }
+    }
 
     // Top-level required fields: ["name", "runtimeVersion", "entities", "surfaces"]
     for field in ["name", "runtimeVersion", "entities", "surfaces"] {
@@ -288,6 +300,12 @@ fn validate_surface_node(
 
     let mut ok = true;
 
+    // `additionalProperties: false` on a node.
+    const NODE_KEYS: [&str; 5] = ["component", "props", "bind", "action", "children"];
+    if obj.keys().any(|k| !NODE_KEYS.contains(&k.as_str())) {
+        ok = false;
+    }
+
     // Check forbidden control flow keys on the node itself
     for forbidden in FORBIDDEN_SAFE_KEYS {
         if obj.contains_key(forbidden) {
@@ -312,8 +330,17 @@ fn validate_surface_node(
     // Check props safeKey
     if let Some(props_val) = obj.get("props") {
         if let Some(props_obj) = props_val.as_object() {
-            for key in props_obj.keys() {
+            for (key, value) in props_obj {
                 if FORBIDDEN_SAFE_KEYS.contains(&key.as_str()) {
+                    ok = false;
+                }
+                // A prop is a string, number, boolean, or an array of those.
+                let scalar = |v: &Value| v.is_string() || v.is_number() || v.is_boolean();
+                let typed = match value {
+                    Value::Array(items) => items.iter().all(scalar),
+                    other => scalar(other),
+                };
+                if !typed {
                     ok = false;
                 }
             }

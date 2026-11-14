@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use chord_server_rs::pin::{sha256_hex, verify_contract_pin, PinError, PIN_FILE};
 use serde_json::Value;
 
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) TEST: add `script-key`, `extra-property` and `bad-prop-type`
-// to this list once those vectors are pinned.
-/// The four frozen verdict vectors, each a spec half and an expected half.
-const VERDICT_VECTORS: [&str; 4] = [
+/// The seven frozen verdict vectors, each a spec half and an expected half.
+const VERDICT_VECTORS: [&str; 7] = [
     "accept",
+    "bad-prop-type",
+    "extra-property",
     "missing-version",
+    "script-key",
     "unknown-component",
     "wrong-version",
 ];
