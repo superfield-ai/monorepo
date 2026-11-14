@@ -14,7 +14,7 @@ It is built for companies with more than $10M in annual revenue that do not hire
 
 This repository is a monorepo with one Cargo workspace. The plan of record is [`docs/engineering-strategy.md`](docs/engineering-strategy.md). Work is tracked in the repository's own forgectl plan. GitHub is a backup mirror.
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `studio/`, `wham/` and `crates/` (`sharp`) rows in the table below follow the keep, flag or delete decisions recorded in `docs/engineering-strategy.md`. -->
+<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `wham/` and `crates/` (`sharp`) rows in the table below follow the keep, flag or delete decisions recorded in `docs/engineering-strategy.md`. -->
 
 | Directory    | Purpose                                                                      |
 | ------------ | ---------------------------------------------------------------------------- |

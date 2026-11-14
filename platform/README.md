@@ -66,7 +66,7 @@ For a greenfield project, create the repository through `/v1/repos` first, then 
 | `ccsd` | Credential brokerage and storage |
 | `melt` | First-class Rust application framework and deployment contract |
 | `studio/chord` | Versioned server-driven UI protocol and component/capability registry |
-| `studio/vamp` | Conformance and executed UI evaluation before publication |
+| `studio/vamp` | Conformance and executed UI evaluation before publication. Kept and excluded from default builds and tests (owner decision, 14 November 2026): run `cd studio && bun run test` by name |
 | `wham` | Optional Rust/Wasm forms renderer with its own accessibility model |
 | `anomaly` | Intended telemetry interface; currently implemented first in `melt-telemetry` and `melt-probe` |
 

@@ -6,10 +6,11 @@ edition = "2021"
 publish = false
 description = "Independent Rust implementation of the frozen chord/ contract: a validator (chord/schema.json + chord/capabilities.json) plus an axum + tokio-tungstenite /ws server implementing chord/frames.md. Shares zero code with chord-server-ts."
 
-# Its tests read the pinned contract copy in ../chord-runtime-js, so a change under studio/ selects them
-# (ci/affected-packages.py reads `bun` as an edge from the package.json package of that name).
+# Its tests read the pinned contract (chord/, reached as studio/chord) and the copy in ../chord-runtime-js, so a change under
+# those paths selects them. The rest of studio/ is the TypeScript Studio, excluded from default builds and tests
+# by the owner decision of 14 November 2026: it selects no Cargo package (ci/affected-packages.py reads `reads`).
 [package.metadata.ci]
-bun = ["superfield-studio"]
+reads = ["chord", "studio/chord", "studio/chord-runtime-js"]
 
 [lib]
 name = "chord_server_rs"

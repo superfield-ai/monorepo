@@ -48,7 +48,7 @@ sharp = "sharp"
 # first to do so (feature melt-flow-product-worker-host). The allow row below already names product flow, so it is unchanged.
 # melt may link contextctl (owner decision, 10 November 2026). melt-flow's dev-dependency on it, default features off,
 # is the first (feature contextctl-library-for-products).
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a Wham or Studio delete edits this row; "wham" is
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a Wham delete edits this row; "wham" is
 # here for cdp-runner (melt-ui, melt-telemetry, web-reference) and ui-core, ui-wasm, wham-test (examples/wham-demo).
 melt = ["wham", "anomaly", "ccsd", "fastenv", "studio", "flow", "contextctl"]
 # ctl links the flow crates it moved out of ctl/crates (forge-flow and forge-flow-model). They link nothing of ctl.
@@ -71,7 +71,7 @@ fastenv = ["anomaly", "ccsd"]
 # Its deploy harness runs CCSD core and the real CCSD Postgres broker in the test process through melt-cli's shared
 # test support, as melt-cli's own deploy tests do, so each deployed workload reaches Postgres through its own broker
 # (feature platform-db-password-via-ccsd-broker). ccsd-core is a dev-dependency only: no Platform binary links CCSD.
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a Wham or Studio delete edits this row.
+# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a Wham delete edits this row.
 platform = ["melt", "wham", "studio", "ccsd"]
 # core is the workspace root and any older Forge crate. The sf-* appliance crates were removed on 2 November 2026,
 # so no crate under crates/ maps to core now. The row stays for the root manifest.
