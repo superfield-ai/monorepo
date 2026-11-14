@@ -113,6 +113,7 @@ impl Fake {
             logs: false,
             bounds: Bounds::default(),
             incarnation_env: false,
+            incarnation_root_pid: false,
         };
         if self.typical {
             c.profiles.push("native-worker".into());
@@ -380,6 +381,7 @@ impl Backend for Fake {
                 .or_else(|| s.incs.last());
             services.push(match pick {
                 Some(i) => ServiceView {
+                    root_pid: None,
                     scope: scope.clone(),
                     generation: Generation::new(i.gen),
                     incarnation: Some(i.id.clone()),
@@ -390,6 +392,7 @@ impl Backend for Fake {
                     disk: None,
                 },
                 None => ServiceView {
+                    root_pid: None,
                     scope: scope.clone(),
                     generation: Generation::new(s.gens.len() as u64),
                     incarnation: None,

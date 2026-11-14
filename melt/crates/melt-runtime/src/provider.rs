@@ -164,6 +164,7 @@ impl Backend for LocalProvider {
             logs: true,
             bounds: Bounds::default(),
             incarnation_env: false,
+            incarnation_root_pid: false,
         })
     }
 
@@ -231,6 +232,7 @@ impl Backend for LocalProvider {
                 (false, _) => (Lifecycle::Exited, HealthState::Unobserved),
             };
             services.push(ServiceView {
+                root_pid: None,
                 scope: scope.clone(),
                 generation: None,
                 incarnation: st

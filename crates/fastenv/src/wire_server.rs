@@ -286,6 +286,10 @@ pub enum Defeat {
     /// that reads "the process started" as "the service is ready" does. A job that never listens
     /// then reads healthy in the snapshot.
     HealthyWithoutProbe,
+    /// Report this server's own pid as every running incarnation's root pid
+    /// (`fastenv-incarnation-root-pid`), the way a provider that has no job pid would. A job's child
+    /// does not descend from the server, so the root-of-the-job-tree check fails.
+    RootPidIsServer,
     /// Spend a readiness probe's relay pair even when nothing in the job accepted
     /// (`relay::Defeat::RefusedProbeSpendsPair`). A job that starts listening after more probes than
     /// its health endpoint has pairs then reads unhealthy.
@@ -873,6 +877,7 @@ impl Server {
                 | Defeat::NoNaturalExit
                 | Defeat::LaunchOnConnectionThread
                 | Defeat::HealthyWithoutProbe
+                | Defeat::RootPidIsServer
                 | Defeat::RelayRefusedProbeSpendsPair
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
@@ -1113,6 +1118,9 @@ impl Server {
             // where the launcher delivers that environment, and never otherwise
             // (`fastenv-server-delivers-job-env-and-files`).
             incarnation_env: launcher.delivers_env(),
+            // The journalled identity of every incarnation carries its root pid
+            // (`fastenv-incarnation-root-pid`).
+            incarnation_root_pid: true,
         };
 
         let activation = match &cfg.activation {
@@ -1669,6 +1677,7 @@ impl Server {
                 .filter(|v| v.scope == scope)
                 .map(|mut v| {
                     v.disk = v.incarnation.as_ref().and_then(|i| self.observed_disk(i));
+                    v.root_pid = v.incarnation.as_ref().and_then(|i| self.root_pid(i));
                     v
                 })
                 .collect(),
@@ -3684,6 +3693,30 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    // ---- the root pid -----------------------------------------------------------
+
+    /// The host pid of `inc`'s root process, only while `inc` is `Running` and the journalled process
+    /// is still that process now (same start time and cgroup). Any other state, a gone process or a
+    /// reused pid is `None`: a stopped incarnation never reports a pid, and a pid is never invented
+    /// (`fastenv-incarnation-root-pid`).
+    fn root_pid(&self, inc: &IncarnationId) -> Option<u32> {
+        let view = self.journal.incarnation(inc)?;
+        if view.lifecycle != Lifecycle::Running {
+            return None;
+        }
+        let id = view.identity?;
+        match self.probe.observe(id.pid) {
+            Ok(Some(o)) if o.start_time == id.start_time && o.cgroup == id.cgroup => {
+                #[cfg(debug_assertions)]
+                if self.cfg.defeat == Defeat::RootPidIsServer {
+                    return Some(std::process::id());
+                }
+                Some(id.pid)
+            }
+            _ => None,
+        }
     }
 
     // ---- observed disk use ------------------------------------------------------
