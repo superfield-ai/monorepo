@@ -437,6 +437,7 @@ impl Registry {
     /// recovery key are written together or not at all, so a tenant is never without a recovery key
     /// (`platform/docs/architecture.md`, "The first claim creates the tenant"). Returns the agent ID, or why it
     /// could not be bound.
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_claim(
         &self,
         agent_id: &str,
@@ -904,6 +905,7 @@ impl Registry {
     /// it must still be live, unclaimed, and unrevoked, and no agent may hold the key yet. The agent is a member with
     /// the member grants recorded. It gets no recovery authority: that is the tenant's recovery key, which this never
     /// touches.
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_enrollment(
         &self,
         agent_id: &str,
