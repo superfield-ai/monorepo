@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
-use common::browser::{call, Browser};
+use common::browser::{call, call_with, Browser};
 use common::ccsd::Ccsd;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
@@ -203,6 +203,44 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
     assert!(r.body.contains("15.01 USD"), "{}", r.body);
     assert!(!r.body.contains(&x), "the page names no principal");
     let r = call(&checkout_x, "POST", Some(&cookie_a), Some(&prepaid));
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["amount_minor"], 2001);
+
+    // A page on another origin cannot borrow the cookie. `SameSite=Strict` lets a sibling subdomain through, so the
+    // edge's `origin_check` refuses it before any handler runs, and no checkout reaches the worker.
+    let host = origin.trim_start_matches("http://");
+    let sibling = format!("http://evil.{host}");
+    for headers in [
+        vec![("Origin", "https://evil.example.test")],
+        vec![("Origin", sibling.as_str())],
+        vec![("Sec-Fetch-Site", "same-site")],
+        vec![("Sec-Fetch-Site", "cross-site")],
+    ] {
+        let r = call_with(
+            &checkout_x,
+            "POST",
+            Some(&cookie_a),
+            &headers,
+            Some(&prepaid),
+        );
+        assert_eq!(r.status, 403, "{headers:?}: {}", r.body);
+        assert_eq!(r.json()["error"], "forbidden", "{headers:?}");
+        assert!(
+            !r.body.contains("amount_minor"),
+            "{headers:?}: reached the worker"
+        );
+    }
+    // The billing page's own fetch sends these headers, and gets the worker's answer.
+    let r = call_with(
+        &checkout_x,
+        "POST",
+        Some(&cookie_a),
+        &[
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        Some(&prepaid),
+    );
     assert_eq!(r.status, 201, "{}", r.body);
     assert_eq!(r.json()["amount_minor"], 2001);
 

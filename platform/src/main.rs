@@ -53,7 +53,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use melt_http::Server;
 use melt_quic::{Client, Identity, Trust};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -403,6 +402,7 @@ async fn run_api() -> BoxResult<()> {
             "PLATFORM_PUBLIC_ORIGIN must be an http(s) origin with no trailing slash".into(),
         );
     }
+    edge::check_public_origin(&origin)?;
     // A server that serves TLS itself never hands out a plain origin.
     if listen.tls.is_some() && !origin.starts_with("https://") {
         return Err("PLATFORM_PUBLIC_ORIGIN must be https when the edge serves TLS".into());
@@ -553,14 +553,8 @@ async fn run_api() -> BoxResult<()> {
         audit: audit.clone(),
         bootstrap: token.clone(),
     });
-    // The first layer is the outermost: an open route that writes a row is rate limited per source before anything
-    // else runs, so a burst past the limit answers 429 and writes nothing.
-    let mut server = Server::new(edge::router(api))
-        .layer(melt_http::rate_limit_paths(
-            Arc::new(open_rate.limiter()),
-            edge::RATE_LIMITED_OPEN_ROUTES,
-        ))
-        .layer(edge::auth_layer(&token, authenticator, audit));
+    let mut server = edge::server(api, &token, authenticator, audit, open_rate.limiter())
+        .map_err(|e| format!("PLATFORM_PUBLIC_ORIGIN: {e}"))?;
     if let Some(tls) = listen.tls {
         server = server.tls(tls);
     }
