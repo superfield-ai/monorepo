@@ -3,6 +3,81 @@
 Entries record a build that a library could have covered, and the step of "Buy versus build"
 (`docs/engineering-strategy.md`, section 3) that decided it. Newest first.
 
+## 12 November 2026: forgectl reports scores, workctl builds the dev queue (`workctl-dev-queue-from-forgectl-scores`)
+
+This entry records owner decisions, not a buy-versus-build choice. It sits here because it changes what forgectl
+and workctl build.
+
+- **The owner's words, verbatim.**
+  1. "Among two tasks that have equal weight (per human score) the one task that unlocks the most downstream
+     dependents should be prioritized. As such the graph opens up to more parallelizable work when that happens."
+  2. "forgectl needs to be unopinioned, as much as possible. people can set controls at another level of integration"
+  3. "my current thinking is that forgectl should not decide the next task. workctl should decide the next task based
+     on its algorithm. forgectl needs to provide different ranks and scores, which workctl can use to calculate a dev
+     queue. I suggest workctl do this: first filter issues based on having no dependencies. Then pick ones with highest
+     priority marks, of issues with same priortiy pick the ones whose downstream "value" is the highest (meaning that
+     the cumulative priority and risks ("value") of that tasks and its dependents)."
+  4. "yes update our docs to use workctl queue"
+  5. "and also the examples dashboard needs to know to use workctl queue"
+- **forgectl reports.** `forgectl scores [--json]` lists every open feature, sorted by id, with `depends_on_open`,
+  `external_open`, `barriers_open`, `group_gates_open`, `deps_closed`, `claimed_by`, `claim_active`, `bumped`,
+  `priority_rank`, `priority_weight`, `risk`, `dependents_direct_open`, `dependents_transitive_open` and
+  `downstream_value` (`dag::scores`). Plan data only: no select history, no touchpoints, no caller. It writes nothing.
+- **The value formula.** `w(f) = priority_weight(f) + risk(f)`. `priority_weight(f) = L - i(f)`, where the distinct
+  `priority_rank` values of the open features are sorted ascending, `i(f)` is the 0-based index of `f`'s rank, and
+  `L` is the number of distinct ranks: the highest priority gets `L`, the lowest gets 1.
+  `downstream_value(t) = w(t) + Σ w(d)` over every open feature `d` that reaches `t` through one or more `depends_on`
+  edges or a barrier whose prerequisites name `t`, each `d` once however many paths reach it. Done features and
+  external dependencies are never edges, so no value flows through them. Group dependencies gate `deps_closed` and are
+  left out of value: under `any` or `n-of-m` one feature does not block the dependent group.
+- **The rejected alternative.** `priority_weight = max_rank_in_plan - priority_rank + 1`. Ranks are sparse insertion
+  marks (the live plan spaces them by 10, from -1 to 900), so a rank-0 dependent would weigh 901 beside a risk of at
+  most 10: risk would never count, and the gap a planner left for insertion would read as importance. A plain count of
+  open dependents was rejected too: it ignores the owner's "cumulative priority and risks".
+- **workctl builds the dev queue.** `workctl queue [--json]` (`workctl/src/queue.rs`) keeps features whose
+  `deps_closed` is true and that no one but the caller holds, then orders them by bump, `priority_rank` ascending,
+  `downstream_value` descending, and id. It is read-only and starts no loop, agent or flowd. `pick_wave` (`workctl
+  run`), the `workctl loop` top-up and `workctl work` take their candidates from it in queue order; workctl's own
+  policy (holds, parking, merge-ready, the file-overlap policy) then applies as before.
+- **forgectl's pick commands keep their shape.** `next`, `next -n N`, `show --ready`, `select-next`, `select-batch` and
+  `lease-batch` list eligible work by bump, `priority_rank` ascending, then id. `plan_order` (leaf-group position times
+  ten plus risk) left the comparator, `OrderingKey` and every `--explain` line. Their `--json` carries
+  `"order": "listing, not a recommendation; the dev queue is workctl queue"`, and their `--help` says the same. The
+  migrate-groups preview keeps a private copy of the legacy score (`crates/core/src/migrate.rs`), because it previews
+  the legacy selector by definition; its proposed ranks are unchanged.
+- **Spin detection (the open question on `forgectl claim`).** Decided: `forgectl claim` records no select, and the spin
+  guard stays where it is. `workctl queue` applies forgectl's own `is_spinning` to the select history it reads, and
+  names a spinning feature under `left_out`. Recording a select on `claim` was rejected: a supervisor renews its lease
+  by claiming again, so three renewals with no branch movement would trip the guard on work that is going fine.
+  `lease-batch` and workctl's own loop keep feeding the history as before. A supervisor that claims by id with
+  `forgectl claim` relies on its own retry and parking rules instead.
+- **Atomic claims (open question 4 of the request).** Default kept: no `lease-batch --ids`. A supervisor claims each
+  queue pick with `forgectl claim <id>`; a refused claim means someone took it, and the supervisor reads the queue
+  again.
+
+### Old and new order on the live plan
+
+Read at plan commit a871a527 (`monorepo.plan`, branch `plan`), on a copy of the store, read only, unnamed caller.
+All 13 ready features are the same under both builds; only the order changed.
+
+- `forgectl next -n 5 --json`, the build on `PATH` (0.20.0, b085db23, before the parallel-by-default change):
+  `ccsd-broker-reset-root-cause-core-timing`, `melt-queue-tenant-scope-scout`, `platform-anti-sybil-signals-scout`,
+  `blueprint-engine-fails-closed-and-bounds-rule-disclosure` (four: that build still skipped overlapping and
+  same-group picks). Its `show --ready` head was `flowd-lock-leak-fix-not-in-ctl-on-path` (plan order).
+- `forgectl next -n 5 --json`, this build: `ccsd-broker-reset-root-cause-core-timing`,
+  `flowd-lock-leak-fix-not-in-ctl-on-path`, `platform-remove-caller-as-executor-routes`,
+  `orphan-code-keep-or-delete-decisions`, `fastenv-one-verb-reader-for-gate-and-server` (bump, rank, id).
+- `workctl queue --json`, this build, as `id (rank, value)`: `ccsd-broker-reset-root-cause-core-timing (0, 37)`,
+  `flowd-lock-leak-fix-not-in-ctl-on-path (0, 36)`, `platform-remove-caller-as-executor-routes (60, 66)`,
+  `orphan-code-keep-or-delete-decisions (150, 165)`, `fastenv-one-verb-reader-for-gate-and-server (190, 34)`,
+  `ccsd-key-store-quota-delete-and-durability (245, 30)`, `ccsd-proxy-slot-release-and-timeouts (250, 28)`,
+  `ccsd-monitor-tail-policy-signature-and-wipes (255, 26)`, `melt-queue-tenant-scope-scout (300, 48)`,
+  `platform-anti-sybil-signals-scout (330, 22)`, `forgectl-gate-authority-not-caller-chosen (400, 68)`,
+  `blueprint-engine-fails-closed-and-bounds-rule-disclosure (500, 22)`, `loop-resume-conditions-checked (600, 19)`.
+  The two rank-0 features are the only tie; value puts `ccsd-broker-reset-root-cause-core-timing` first.
+- Every one of the 39 open features' `downstream_value` and transitive dependents was recomputed from
+  `forgectl export` by an independent script with the formula above: 0 mismatches.
+
 ## 12 November 2026: every feature is presumed parallel safe; forgectl stores and reports, integrators enforce (`forgectl-same-group-parallel-by-default`)
 
 This entry records owner decisions, not a buy-versus-build choice. It sits here because it changes what ctl
@@ -42,7 +117,7 @@ builds and what the plan stores.
   names a claimed overlap. Each held-back pick prints a SKIP line. The paused loop behaves as it did when it resumes.
 - **Decision 3 resolves two open questions.** It answers (a) `plan_order` and (b) the most-unblocking request:
   ordering moves out of forgectl into workctl through the request `workctl-dev-queue-from-forgectl-scores`. This
-  feature changes no ordering and leaves `plan_order` in place until that request lands.
+  feature changed no ordering; that one removed `plan_order` (entry above).
 - **Questions still open, with the default taken.** Each default is "keep a deterministic tie-break; add no new
   ordering heuristic without an owner call".
   - Spin detection (`is_spinning`, `SPIN_THRESHOLD` 3) hides eligible work on a select-history heuristic and could

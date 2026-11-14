@@ -10,8 +10,10 @@ path = "src/main.rs"
 
 # Run-time reads (ci/affected-packages.py): tests/development_flow.rs (ctl_ships_no_development_flow_of_its_own)
 # reads ../flows, which belongs to the forgectl package that workctl does not depend on.
+# tests/queue_cli.rs builds forgectl to read `forgectl scores --json` beside `workctl queue --json`.
 [package.metadata.ci]
 reads = ["ctl/flows"]
+builds = ["forgectl"]
 
 [dependencies]
 # `uds-path-length-independent`: every Unix socket bind and connect.

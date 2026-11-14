@@ -24,12 +24,20 @@ This is ~250 lines of TypeScript with **no npm dependencies and no forgectl
 dependency**. It does not link the Rust crates. It does not open a database
 connection or speak a wire protocol. It does not authenticate against an API,
 negotiate a schema version, or pin a client library that has to be upgraded in
-lockstep with the tool. It runs two commands and reads what comes back:
+lockstep with the tool. It runs three commands and reads what comes back:
 
 ```
-forgectl export      → JSON on stdout: every feature and group, fully specced
-forgectl show --json → readiness, pick order, what is unblocked but claimed, what is blocked
+forgectl export        → JSON on stdout: every feature and group, fully specced
+forgectl show --json   → readiness, what is unblocked but claimed, what is blocked
+workctl queue --json   → the dev queue: what to work on next, in order
 ```
+
+forgectl reports scores and lists ready work in plan-data order (bump, then
+rank, then id): a listing, not a recommendation. workctl builds the dev queue
+from those scores (owner decision, 12 November 2026, `ctl/docs/decisions.md`).
+"Up next" and the next pick follow `workctl queue --json` when it runs; with no
+`workctl` on `PATH`, or one older than `queue`, they show forgectl's order and
+say it is a listing.
 
 That is the whole integration surface. It works because forgectl keeps its
 state as ordinary files in an ordinary git repository and prints ordinary text
@@ -79,10 +87,11 @@ Roughly what produced this directory, if you want to reproduce or fork it:
 
 ## How it works
 
-`export` carries the structured plan. `show --json` carries the readiness verdict
-and pick order — that is the tool's own judgement about what may be worked on
-next, so the dashboard reports it rather than re-deriving it from the export
-and risking a second, disagreeing answer.
+`export` carries the structured plan. `show --json` carries the readiness
+verdict — forgectl's own judgement about what may be worked on — and
+`workctl queue --json` carries the order to work it in. The dashboard reports
+both rather than re-deriving either from the export and risking a second,
+disagreeing answer.
 
 Claim state is also a forgectl verdict, not client-side lease arithmetic.
 Every exported feature carries `claim_state`, `claim_reclaimable`, and the
@@ -302,9 +311,10 @@ human (failed, or stale), no colour for a branch never run.
 | `HOST` | `0.0.0.0` | listen address; use `127.0.0.1` to keep it local |
 | `POLL_MS` | `5000` | how often to re-read the plan |
 | `FORGECTL_BIN` | — | override the binary |
+| `WORKCTL_BIN` | — | override the `workctl` binary that answers `queue --json` |
 
 Binary resolution follows `AGENTS.md`: `$FORGECTL_BIN`, then `forgectl` on
-`PATH`. Never a build under `target/` — a half-built binary would take the
+`PATH`; `$WORKCTL_BIN`, then `workctl` on `PATH`, else no queue. Never a build under `target/` — a half-built binary would take the
 dashboard down with the workflow.
 
 ## Notes

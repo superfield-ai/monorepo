@@ -2,11 +2,13 @@
 /**
  * forgectl plan dashboard — a live view of the plan DAG.
  *
- * Polls `forgectl export` and `forgectl show --json` on an interval, and pushes a new
- * snapshot to every connected browser over SSE whenever the plan actually
- * changed. `export` carries the structured plan; `show` carries the
- * readiness verdict and pick order, which are the tool's own judgement rather
- * than something this server should re-derive.
+ * Polls `forgectl export`, `forgectl show --json` and `workctl queue --json` on
+ * an interval, and pushes a new snapshot to every connected browser over SSE
+ * whenever the plan actually changed. `export` carries the structured plan;
+ * `show` carries forgectl's readiness verdict; `workctl queue` carries the dev
+ * queue, the order "up next" follows (owner decision, 12 November 2026). With
+ * no `workctl queue` to run, forgectl's own order is shown, labelled a
+ * listing, not a recommendation. None of it is re-derived here.
  *
  * Multi-repo: pass repo paths as positional CLI args, or set DASHBOARD_REPOS
  * (colon-separated). Falls back to a single repo at REPO_ROOT (the old default).
@@ -14,7 +16,7 @@
 
 import { resolve, join, basename } from "node:path";
 import { existsSync, statSync } from "node:fs";
-import { parseShowJson, parseShowPlan, type PlanRead } from "./show";
+import { parseShowJson, parseShowPlan, parseQueueJson, applyQueue, type PlanRead, type QueueRead } from "./show";
 import {
   parseTestTotals,
   dedupeCiFailures,
@@ -104,6 +106,7 @@ Environment:
   HOST           listen address (default 0.0.0.0; 127.0.0.1 keeps it local)
   POLL_MS        how often to re-read the plan (default 5000)
   FORGECTL_BIN   the forgectl binary to run
+  WORKCTL_BIN    the workctl binary whose queue --json orders "up next"
   DASHBOARD_REPOS  colon-separated repo paths, used when none are given
 
 Endpoints: / (dashboard), /events (SSE), /api/plan, /healthz
@@ -205,10 +208,33 @@ async function readPlan(project: Project): Promise<PlanRead> {
   }
 }
 
+/** Resolve the workctl binary: `$WORKCTL_BIN`, else the installed one on PATH, else none. */
+function resolveWorkctl(): string | null {
+  return Bun.env.WORKCTL_BIN || Bun.which("workctl");
+}
+
+/**
+ * `workctl queue --json`, the dev queue, or null when there is no workctl or
+ * it predates `queue` (it refuses an unknown subcommand). Read-only: it starts
+ * no loop, no agent and no flowd.
+ */
+async function readQueue(project: Project): Promise<QueueRead | null> {
+  const bin = resolveWorkctl();
+  if (!bin) return null;
+  try {
+    const proc = Bun.spawn([bin, "queue", "--json"], { cwd: project.root, stdout: "pipe", stderr: "pipe" });
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    return code === 0 ? parseQueueJson(out) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function snapshot(project: Project) {
-  const [exported, shown, gitRefsText] = await Promise.all([
+  const [exported, listed, queue, gitRefsText] = await Promise.all([
     forgectlFor(project, "export"),
     readPlan(project),
+    readQueue(project),
     (async () => {
       const proc = Bun.spawn(["git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], { cwd: project.root, stdout: "pipe" });
       const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
@@ -222,7 +248,7 @@ async function snapshot(project: Project) {
   const parsed = JSON.parse(exported.out);
   // Envelope is {schema_version, db}; older exports were just {db:…}.
   const db = parsed.db ?? parsed;
-  const plan = shown;
+  const plan = applyQueue(listed, queue);
 
   const readyRank = new Map(plan.ready.map((r, i) => [r.id, i]));
   // Unblocked and barrier-complete, but another caller holds the claim.
@@ -420,6 +446,7 @@ async function snapshot(project: Project) {
     groups,
     features,
     readyOrder: plan.ready.map((r) => r.id),
+    orderSource: plan.orderSource,
     claimedUnblockedOrder: plan.claimedUnblocked.map((r) => r.id),
     next: plan.next,
     ciSummary,
@@ -451,6 +478,7 @@ function makePatch(from: any, to: any) {
     generatedAt: to.generatedAt,
     meta: to.meta,          // ~15 scalars
     readyOrder: to.readyOrder,
+    orderSource: to.orderSource,
     claimedUnblockedOrder: to.claimedUnblockedOrder,
     next: to.next,
     ciSummary: to.ciSummary,

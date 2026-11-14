@@ -1,13 +1,17 @@
-    /// One feature per group, in the argument's order: `sorted_leaf_group_ids`
-    /// sorts by group id and these are `g0`, `g1`, … so plan order is the
+    /// One feature per group, in the argument's order: each gets
+    /// `priority_rank` equal to its position, so the listing order is the
     /// order written here. Since the owner decisions of 12 November 2026
-    /// (`ctl/docs/decisions.md`) groups order nothing; the fixture keeps the
-    /// shape the refusal tests used, and the tests below now read the report.
+    /// (`ctl/docs/decisions.md`) groups order nothing, and since
+    /// `workctl-dev-queue-from-forgectl-scores` neither does group position;
+    /// the fixture keeps the shape the refusal tests used, and the tests
+    /// below read the report.
     fn wave(specs: &[(&str, &[&str])]) -> (HashMap<String, Feature>, HashMap<String, Group>) {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
         for (i, (id, paths)) in specs.iter().enumerate() {
-            features.insert((*id).to_string(), touching(make_feature(id), paths));
+            let mut f = touching(make_feature(id), paths);
+            f.priority_rank = i as i64;
+            features.insert((*id).to_string(), f);
             let gid = format!("g{}", i);
             let mut g = make_group(&gid);
             g.children = vec![GroupChild::Feature((*id).to_string())];

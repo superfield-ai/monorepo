@@ -72,15 +72,15 @@ pub(crate) fn direct_parent<'a>(
 ///
 /// An archived group is not one of them, and that is why `features` is a
 /// parameter. This list is the plan's spine — it is the denominator in
-/// `plan-position`'s "#k/N" and the group ranking `plan_score` reads, which is
-/// the order both selectors now go in — and a group that finished is not part
+/// `plan-position`'s "#k/N" and the group ranking the migration preview's
+/// legacy score reads (`crate::migrate`) — and a group that finished is not part
 /// of the shape of the work that is left. Its stub has no children, so it is
 /// always a leaf and would otherwise sit in the list forever, growing the
 /// count a human is shown with every month of history. The test is the same
 /// one `Database::group_archived` uses, both halves of it: a group that has
 /// been reopened still carries the date it was filed under, because clearing
 /// that is not what moves its file.
-fn sorted_leaf_group_ids<'a>(
+pub(crate) fn sorted_leaf_group_ids<'a>(
     features: &HashMap<String, Feature>,
     groups: &'a HashMap<String, Group>,
 ) -> Vec<&'a str> {
@@ -463,11 +463,6 @@ pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
 /// counts as spinning. Shared so the two selectors cannot disagree about it.
 const SPIN_THRESHOLD: usize = 3;
 
-/// Plan order for a feature that belongs to no group. Deliberately far past any
-/// real group index: ungrouped work sorts last, because grouped work is planned
-/// work. It is still selectable when nothing grouped is ready.
-const UNGROUPED_ORDER: u32 = 99;
-
 /// How long a claim blocks other callers from selecting the same feature.
 /// Long enough for a real single-session agent run to finish; short enough
 /// that a crashed or abandoned session does not block a feature indefinitely.
@@ -604,7 +599,10 @@ pub(crate) fn is_claim_blocking(f: &Feature, caller: Option<&str>, now: u64) -> 
     claim_active(f, now) && f.claimed_by.as_deref() != caller
 }
 
-pub(crate) fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
+/// Whether `feature_id` was handed out `SPIN_THRESHOLD` times running with
+/// no branch movement. Public so `workctl queue` applies the same spin guard
+/// every forgectl selector does, off the same select history.
+pub fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
     let recent: Vec<&SelectRecord> = history
         .iter()
         .rev()
@@ -701,40 +699,9 @@ fn bumped_ready(
         .collect()
 }
 
-/// Legacy plan-order score: earlier group wins, risk breaks ties within a
-/// group. Since `priority_rank` exists this is the tie-break *beneath* an
-/// equal rank (see [`crate::rank`]), which is what keeps an unranked plan
-/// ordered exactly as before.
-///
-/// `u32` rather than `u8`: at 26 leaf groups `order * 10` passes 255, so a
-/// `u8` saturated and every group from the 26th onward tied at the same score
-/// with risk no longer able to separate them.
-fn plan_score(
-    features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
-    sorted_leaf_ids: &[&str],
-    feature_id: &str,
-) -> Option<u32> {
-    let f = features.get(feature_id)?;
-    let group_order = sorted_leaf_ids
-        .iter()
-        .position(|gid| {
-            groups
-                .get(*gid)
-                .map(|g| {
-                    g.children
-                        .contains(&GroupChild::Feature(feature_id.to_string()))
-                })
-                .unwrap_or(false)
-        })
-        .map(|p| p as u32)
-        .unwrap_or(UNGROUPED_ORDER);
-    Some(group_order * 10 + f.risk as u32)
-}
-
 /// Every eligible candidate with the inputs the comparator reads, already in
-/// pick order. See [`crate::rank`] for the precedence: bump, then
-/// `priority_rank`, then the legacy plan score, then id.
+/// listing order. See [`crate::rank`] for the precedence: bump, then
+/// `priority_rank`, then id.
 ///
 /// Eligibility is `selectable`'s list and is applied *before* any ordering
 /// input is read, which is what makes "a rank never bypasses a dependency"
@@ -751,27 +718,27 @@ pub fn ordering_keys(
     })
 }
 
+/// The ordering inputs of one feature: its own plan marks and nothing
+/// forgectl derives.
+fn ordering_key(id: &str, f: &Feature) -> OrderingKey {
+    OrderingKey {
+        id: id.to_string(),
+        bumped: f.bumped_now,
+        priority_rank: f.priority_rank,
+    }
+}
+
 /// [`ordering_keys`] over whatever `eligible` lets through, in the same
 /// comparator order.
 pub(crate) fn ordering_keys_where(
     features: &HashMap<String, Feature>,
-    gates: &impl Gates,
+    _gates: &impl Gates,
     eligible: impl Fn(&str) -> bool,
 ) -> Vec<OrderingKey> {
-    let sorted_leaf_ids = sorted_leaf_group_ids(features, gates.groups());
     let mut keys: Vec<OrderingKey> = features
         .iter()
         .filter(|(id, _)| eligible(id))
-        .filter_map(|(id, f)| {
-            plan_score(features, gates.groups(), &sorted_leaf_ids, id).map(|plan_order| {
-                OrderingKey {
-                    id: id.clone(),
-                    bumped: f.bumped_now,
-                    priority_rank: f.priority_rank,
-                    plan_order,
-                }
-            })
-        })
+        .map(|(id, f)| ordering_key(id, f))
         .collect();
     // The iteration above is over a `HashMap`; the comparator is total and
     // ends on id, so the result is the same on every call.
@@ -780,38 +747,185 @@ pub(crate) fn ordering_keys_where(
 }
 
 /// Every *open* feature's ordering inputs, in comparator order, with no
-/// eligibility filter at all — the total tie-break order the legacy selector
-/// would pick in if everything were eligible at once.
-///
-/// This is what the group-to-rank migration preview (`crate::migrate`) reads
-/// to assign explicit ranks: [`ordering_keys`] only ranks what is selectable
-/// right now, and a rank has to be assigned to blocked work too, in the
-/// place the legacy scorer would have put it. Same `plan_score`, same
-/// comparator, so the order here is the selector's and not a second guess
-/// at it.
+/// eligibility filter at all. The group-to-rank migration preview
+/// (`crate::migrate`) reads the ids and plan marks from here and orders them
+/// by its own private legacy score.
 pub fn open_ordering_keys(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    _groups: &HashMap<String, Group>,
 ) -> Vec<OrderingKey> {
-    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
     let mut keys: Vec<OrderingKey> = features
         .iter()
         .filter(|(_, f)| !f.status.is_done())
-        .filter_map(|(id, f)| {
-            plan_score(features, groups, &sorted_leaf_ids, id).map(|plan_order| OrderingKey {
-                id: id.clone(),
-                bumped: f.bumped_now,
-                priority_rank: f.priority_rank,
-                plan_order,
-            })
-        })
+        .map(|(id, f)| ordering_key(id, f))
         .collect();
     crate::rank::sort_keys(&mut keys);
     keys
 }
 
-/// The ready set in the order the forge would actually pick from it: bumped
-/// and eligible first, then `priority_rank`, then plan score, tie-broken by id.
+/// One open feature's facts and scores, as `forgectl scores --json` prints
+/// them. Plan data only: no select history, no touchpoints, no caller.
+///
+/// forgectl reports, it does not rank (owner decision, 12 November 2026,
+/// `ctl/docs/decisions.md`). `workctl queue` builds the dev queue from these
+/// numbers; nothing in forgectl orders by them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FeatureScore {
+    pub id: String,
+    pub status: String,
+    /// Open same-plan feature dependencies, sorted.
+    pub depends_on_open: Vec<String>,
+    /// External dependency refs with no recorded evidence, in the feature's
+    /// own order.
+    pub external_open: Vec<String>,
+    /// Barriers the feature lists that are not complete, sorted.
+    pub barriers_open: Vec<String>,
+    /// Groups the feature's direct parent depends on that are not complete.
+    pub group_gates_open: Vec<String>,
+    /// All four lists above are empty: the same `feature_deps_closed` and
+    /// `gates_clear` code eligibility uses.
+    pub deps_closed: bool,
+    /// Who last took the feature, live or not.
+    pub claimed_by: Option<String>,
+    /// The claim's lease has not run out.
+    pub claim_active: bool,
+    pub bumped: bool,
+    pub priority_rank: i64,
+    /// `L - i`: `L` distinct open ranks sorted ascending, `i` this feature's
+    /// rank's 0-based index. The highest priority (lowest rank) gets `L`.
+    pub priority_weight: u64,
+    pub risk: u8,
+    /// Open features naming this one directly, by `depends_on` or through a
+    /// barrier whose prerequisites include it. Sorted.
+    pub dependents_direct_open: Vec<String>,
+    /// Every open feature that reaches this one through one or more such
+    /// edges, each once. Sorted.
+    pub dependents_transitive_open: Vec<String>,
+    /// `w(t) + sum of w(d)` over `dependents_transitive_open`, with
+    /// `w = priority_weight + risk`.
+    pub downstream_value: u64,
+}
+
+/// The dense priority weight of every distinct open rank: `L - i`.
+fn priority_weights(features: &HashMap<String, Feature>) -> HashMap<i64, u64> {
+    let mut ranks: Vec<i64> = features
+        .values()
+        .filter(|f| !f.status.is_done())
+        .map(|f| f.priority_rank)
+        .collect();
+    ranks.sort_unstable();
+    ranks.dedup();
+    let levels = ranks.len() as u64;
+    ranks
+        .into_iter()
+        .enumerate()
+        .map(|(i, rank)| (rank, levels - i as u64))
+        .collect()
+}
+
+/// Every open feature's scores, sorted by id. Done features are absent.
+///
+/// Reverse edges are built once: `d` depends on `t` when `t` is in
+/// `d.dependencies`, or in the prerequisites of a barrier `d` lists. Only
+/// edges between two open features exist, so a done feature carries no value
+/// through it and an external dependency is never an edge. Group
+/// dependencies are left out of value (one feature does not block a group
+/// under `any` or `n-of-m`); they still gate `deps_closed`.
+///
+/// `downstream_value(t) = w(t) + sum of w(d)` over every open `d` reaching
+/// `t`, each counted once however many paths reach it.
+pub fn scores(
+    features: &HashMap<String, Feature>,
+    gates: &impl Gates,
+    now: u64,
+) -> Vec<FeatureScore> {
+    let open = |id: &str| features.get(id).is_some_and(|f| !f.status.is_done());
+    let weights = priority_weights(features);
+    let w = |f: &Feature| weights.get(&f.priority_rank).copied().unwrap_or(0) + f.risk as u64;
+
+    // reverse[t] = the open features that name t directly.
+    let mut reverse: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (d_id, d) in features.iter().filter(|(_, f)| !f.status.is_done()) {
+        let mut named: Vec<&str> = d.dependencies.iter().map(String::as_str).collect();
+        if let Some(barriers) = gates.barriers() {
+            for b in d.barriers.iter().filter_map(|b| barriers.get(b)) {
+                named.extend(b.prerequisites.iter().map(String::as_str));
+            }
+        }
+        for t in named {
+            if t != d_id.as_str() && open(t) {
+                reverse.entry(t).or_default().insert(d_id.as_str());
+            }
+        }
+    }
+
+    let mut out: Vec<FeatureScore> = features
+        .iter()
+        .filter(|(_, f)| !f.status.is_done())
+        .map(|(id, f)| {
+            let mut direct: Vec<String> = reverse
+                .get(id.as_str())
+                .map(|s| s.iter().map(|d| d.to_string()).collect())
+                .unwrap_or_default();
+            direct.sort();
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut stack: Vec<&str> = vec![id.as_str()];
+            while let Some(cur) = stack.pop() {
+                for d in reverse.get(cur).into_iter().flatten() {
+                    if *d != id.as_str() && seen.insert(d) {
+                        stack.push(d);
+                    }
+                }
+            }
+            let mut transitive: Vec<String> = seen.iter().map(|d| d.to_string()).collect();
+            transitive.sort();
+            let downstream_value = w(f) + seen.iter().map(|d| w(&features[*d])).sum::<u64>();
+
+            let mut depends_on_open: Vec<String> = f
+                .dependencies
+                .iter()
+                .filter(|d| !features.get(*d).is_some_and(|x| x.status.is_done()))
+                .cloned()
+                .collect();
+            depends_on_open.sort();
+            depends_on_open.dedup();
+            let external_open: Vec<String> = unresolved_external_dependencies(f)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let barriers_open = barrier::open_barriers(features, gates, id);
+            let group_gates_open = direct_parent(gates.groups(), id)
+                .map(|g| group_blocked(features, gates.groups(), &g.id))
+                .unwrap_or_default();
+            // The eligibility code itself, not a re-derivation from the lists.
+            let deps_closed = feature_deps_closed(features, id) && gates_clear(features, gates, id);
+            FeatureScore {
+                id: id.clone(),
+                status: f.status.to_string(),
+                depends_on_open,
+                external_open,
+                barriers_open,
+                group_gates_open,
+                deps_closed,
+                claimed_by: f.claimed_by.clone(),
+                claim_active: claim_active(f, now),
+                bumped: f.bumped_now,
+                priority_rank: f.priority_rank,
+                priority_weight: weights.get(&f.priority_rank).copied().unwrap_or(0),
+                risk: f.risk,
+                dependents_direct_open: direct,
+                dependents_transitive_open: transitive,
+                downstream_value,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The ready set in forgectl's listing order: bumped and eligible first, then
+/// `priority_rank`, tie-broken by id. A listing of plan data, not a
+/// recommendation: the dev queue is `workctl queue` (see [`crate::rank`]).
 ///
 /// This exists so "what comes next" has exactly one definition. It had two —
 /// `select_next` consulted bumps, while `show-plan`'s READY NOW walked the
@@ -1293,8 +1407,8 @@ pub struct BatchExplanation {
     /// not end up in `picks`, each with the full reason. Sorted by id, so two
     /// runs over the same store print the same order.
     pub skipped: Vec<ExplainedSkip>,
-    /// Every *eligible* candidate's ordering inputs — bump, rank, legacy plan
-    /// order, id — in the order the selector ranked them. Same call as
+    /// Every *eligible* candidate's ordering inputs — bump, rank, id — in the
+    /// order the selector listed them. Same call as
     /// [`ordering_keys`], so what is printed is what was weighed.
     pub ordering: Vec<OrderingKey>,
 }
@@ -1414,14 +1528,13 @@ pub fn dominant_skip_cause(skipped: &[ExplainedSkip]) -> Option<(String, usize)>
 ///
 /// `pos k/N` is membership order, not pick order: it is the feature's index in
 /// its group's `children` vector, i.e. the order the `group-add-feature`
-/// commands were run. The selectors rank within a group by risk (`plan_score`),
-/// so for a group whose `children` order and risk order disagree this reports
-/// `pos 1/2` for a feature `select-next` and `select_batch` will hand out
-/// second. Deliberately left as-is: which of the two a human should be shown
+/// commands were run. The selectors list within a rank by id, so for a group
+/// whose `children` order and id order disagree this reports `pos 1/2` for a
+/// feature `select-next` and `select_batch` will hand out second. Deliberately left as-is: which of the two a human should be shown
 /// is `docs/technical/grouping-vs-scheduling.md`'s question.
 ///
-/// The `#k/N` beside it is the scorer's ranking **only when the feature's
-/// direct parent is a leaf group**, and it is worth saying which case is not
+/// The `#k/N` beside it is the leaf group's place in the plan's spine **only
+/// when the feature's direct parent is a leaf group**, and it is worth saying which case is not
 /// covered rather than leaving the number looking authoritative everywhere.
 /// `group_order` is a lookup into [`sorted_leaf_group_ids`], so a parent that
 /// also holds sub-groups is not in that list at all and the `unwrap_or(0)`
@@ -1826,4 +1939,5 @@ mod tests {
     include!("dag_tests/touchpoints.rs");
     include!("dag_tests/docs_trunk_merge.rs");
     include!("dag_tests/view.rs");
+    include!("dag_tests/scores.rs");
 }

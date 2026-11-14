@@ -142,3 +142,65 @@ export function parseShowPlan(text: string) {
   };
 }
 
+
+/**
+ * The dev queue, read from `workctl queue --json` (owner decision, 12 November
+ * 2026, `ctl/docs/decisions.md`): forgectl reports scores and lists ready work
+ * in plan-data order; workctl builds the queue. "Up next" and the next pick
+ * follow the queue when the command exists. forgectl's own order is a
+ * listing, not a recommendation, and is shown as such when it does not.
+ */
+export type QueueEntry = {
+  id: string;
+  priorityRank: number;
+  downstreamValue: number;
+  bumped: boolean;
+  risk: number;
+};
+export type QueueRead = {
+  order: string;
+  queue: QueueEntry[];
+  leftOut: { id: string; reason: string }[];
+};
+
+/** Where the dashboard's ready order came from. */
+export const ORDER_QUEUE = "workctl queue (the dev queue)";
+export const ORDER_LISTING = "forgectl listing, not a recommendation";
+
+/** Read `workctl queue --json`. */
+export function parseQueueJson(stdout: string): QueueRead {
+  const j = JSON.parse(stdout);
+  return {
+    order: String(j.order ?? ""),
+    queue: (j.queue ?? []).map((e: any) => ({
+      id: String(e.id),
+      priorityRank: Number(e.priority_rank ?? 0),
+      downstreamValue: Number(e.downstream_value ?? 0),
+      bumped: Boolean(e.bumped),
+      risk: Number(e.risk ?? 0),
+    })),
+    leftOut: (j.left_out ?? []).map((l: any) => ({ id: String(l.id), reason: String(l.reason) })),
+  };
+}
+
+/**
+ * `plan` with its ready list in dev queue order and `next` set to the queue's
+ * head. forgectl's readiness facts stay the authority on what is ready: a
+ * queued id forgectl does not list as ready is dropped, and a ready id the
+ * queue does not hold keeps its forgectl place after the queued ones. With no
+ * queue, the plan is unchanged and labelled a listing.
+ */
+export function applyQueue(plan: PlanRead, q: QueueRead | null): PlanRead & { orderSource: string } {
+  if (!q) return { ...plan, orderSource: ORDER_LISTING };
+  const readyById = new Map(plan.ready.map((r) => [r.id, r] as const));
+  const queued = q.queue.map((e) => readyById.get(e.id)).filter((r): r is Ready => Boolean(r));
+  const inQueue = new Set(queued.map((r) => r.id));
+  const ready = queued.concat(plan.ready.filter((r) => !inQueue.has(r.id)));
+  const head = ready[0];
+  const next = !head
+    ? null
+    : plan.next?.id === head.id
+      ? plan.next
+      : nextFromPosition(head.id, head.risk, null);
+  return { ...plan, ready, next, orderSource: ORDER_QUEUE };
+}
