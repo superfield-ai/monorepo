@@ -43,6 +43,12 @@ pub use melt_lease::{parse_refusal, ClientError, LeaseClient, MAX_LINE};
 
 /// Reads the uid of the process at the other end of a connected Unix stream, from the kernel (`SO_PEERCRED`).
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    peer_cred(stream).map(|(_, uid)| uid)
+}
+
+/// Reads the pid and the uid of the process at the other end of a connected Unix stream, from the kernel
+/// (`SO_PEERCRED`), as `(pid, uid)`. The pid is the peer's at connect time. Nothing the peer sends changes it.
+pub fn peer_cred(stream: &UnixStream) -> io::Result<(u32, u32)> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -68,8 +74,12 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
             "SO_PEERCRED returned a short ucred",
         ));
     }
-    Ok(cred.uid)
+    Ok((cred.pid as u32, cred.uid))
 }
+
+/// Decides, from the kernel's `(pid, uid)` of a connecting peer, whether it may talk to this server at all. A peer
+/// it refuses gets its connection closed before it sends a byte the server reads, so no lease policy runs for it.
+pub type PeerGate = Arc<dyn Fn(u32, u32) -> bool + Send + Sync>;
 
 /// Where the server's log lines go.
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -102,6 +112,7 @@ pub struct LeaseServer {
     store: Arc<LeaseStore>,
     opts: ServerOptions,
     log: LogSink,
+    gate: Option<PeerGate>,
 }
 
 impl fmt::Debug for LeaseServer {
@@ -140,7 +151,15 @@ impl LeaseServer {
             store,
             opts,
             log: Arc::new(|line: &str| eprintln!("{line}")),
+            gate: None,
         })
+    }
+
+    /// Admit only a peer the gate accepts, by the pid and uid the kernel reports. This is in addition to the
+    /// store's per-uid policy: a peer with the right uid and the wrong process is refused.
+    pub fn with_peer_gate(mut self, gate: PeerGate) -> LeaseServer {
+        self.gate = Some(gate);
+        self
     }
 
     /// Send log lines to `log` instead of stderr.
@@ -184,11 +203,12 @@ impl LeaseServer {
             let store = self.store.clone();
             let log = self.log.clone();
             let timeout = self.opts.io_timeout;
+            let gate = self.gate.clone();
             let count = active.clone();
             let spawned = std::thread::Builder::new()
                 .name("melt-cred-conn".into())
                 .spawn(move || {
-                    let _ = serve_connection(stream, &store, &log, timeout);
+                    let _ = serve_connection(stream, &store, &log, timeout, gate.as_ref());
                     count.fetch_sub(1, Ordering::SeqCst);
                 });
             if spawned.is_err() {
@@ -299,11 +319,20 @@ fn serve_connection(
     store: &LeaseStore,
     log: &LogSink,
     timeout: Duration,
+    gate: Option<&PeerGate>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     // The identity of this connection, from the kernel. Nothing the peer sends changes it.
-    let uid = peer_uid(&stream)?;
+    let (pid, uid) = peer_cred(&stream)?;
+    if let Some(gate) = gate {
+        if !gate(pid, uid) {
+            log(&format!(
+                "refused peer pid={pid} uid={uid}: not this socket's process"
+            ));
+            return Ok(());
+        }
+    }
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     while let Some(line) = read_line(&mut reader)? {
@@ -365,6 +394,67 @@ mod tests {
         assert!(parse_request("READ lease=zz").is_err());
         assert!(parse_request("NOPE").is_err());
         assert!(parse_request("").is_err());
+    }
+
+    /// A peer whose pid the gate refuses gets nothing even with the right uid, and the same peer is served once the
+    /// gate admits its pid. Defeat run: with no gate the right uid is served (the shared-uid limit).
+    #[test]
+    fn a_peer_outside_the_bound_process_is_refused_even_with_the_right_uid() {
+        use crate::kms::{Kms, KEY_LEN};
+        use crate::lease::{LeasePolicy, LeaseStore, ManualClock};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let dir = tempfile::Builder::new()
+            .prefix("mcg")
+            .tempdir_in(
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("tmp"))
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(std::env::temp_dir),
+            )
+            .unwrap();
+        let mk = |gate: Option<PeerGate>, name: &str| {
+            let kms = Kms::new(vec![(1, [7u8; KEY_LEN])]).unwrap();
+            let policy = LeasePolicy::new().allow(uid, "s", Duration::from_secs(60));
+            let store = Arc::new(LeaseStore::new(
+                kms,
+                policy,
+                Arc::new(ManualClock::starting_at(Duration::from_secs(1_800_000_000))),
+            ));
+            store.put("s", b"gate-canary").unwrap();
+            let mut srv =
+                LeaseServer::bind(&dir.path().join(name), store, ServerOptions::default())
+                    .unwrap()
+                    .with_log(Arc::new(|_: &str| {}));
+            if let Some(g) = gate {
+                srv = srv.with_peer_gate(g);
+            }
+            srv.spawn().unwrap()
+        };
+        let bound = Arc::new(AtomicU32::new(1));
+        let b = bound.clone();
+        let gated = mk(
+            Some(Arc::new(move |pid, _| pid == b.load(Ordering::SeqCst))),
+            "g.sock",
+        );
+        let read = |path: &Path| -> Result<Vec<u8>, String> {
+            let mut c = LeaseClient::connect(path).map_err(|e| e.to_string())?;
+            let g = c
+                .issue("s", Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            c.read(&g.id)
+                .map(|s| s.expose().to_vec())
+                .map_err(|e| e.to_string())
+        };
+        assert!(
+            read(gated.path()).is_err(),
+            "pid 1 is bound; this process is not"
+        );
+        bound.store(std::process::id(), Ordering::SeqCst);
+        assert_eq!(read(gated.path()).unwrap(), b"gate-canary");
+        let open = mk(None, "o.sock");
+        assert_eq!(read(open.path()).unwrap(), b"gate-canary");
     }
 
     #[test]
