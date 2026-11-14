@@ -3,7 +3,9 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use melt_pg::{ConnectOptions, Connection, PgError};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use melt_pg::{ConnectOptions, Connection, PgError, Transaction};
 
 use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
@@ -147,6 +149,37 @@ fn options_from(
     opts.timeout = Some(t.client);
     opts.statement_timeout = Some(t.statement);
     Ok(Some(opts))
+}
+
+/// One audit row an identity or project change writes in the transaction that makes the change. The audit log
+/// lives in the application database, so the row commits with the change or the change rolls back with it.
+pub struct AuditRow {
+    pub action: String,
+    pub actor_id: String,
+    pub actor_kind: melt_core::ActorKind,
+    pub resource_type: String,
+    pub resource_id: String,
+    pub detail: Option<serde_json::Value>,
+}
+
+impl AuditRow {
+    /// Write the row as an allowed entry on `tx`. An error aborts the caller's transaction.
+    pub fn write(&self, tx: &mut Transaction<'_>) -> Result<(), PgError> {
+        let detail = self.detail.as_ref().map(serde_json::Value::to_string);
+        tx.query(
+            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, detail)
+             values ($1, $2, $3, $4, $5, 'allowed', $6::jsonb)",
+            &[
+                Some(&self.action),
+                Some(&self.actor_id),
+                Some(self.actor_kind.as_str()),
+                Some(&self.resource_type),
+                Some(&self.resource_id),
+                detail.as_deref(),
+            ],
+        )
+        .map(|_| ())
+    }
 }
 
 // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: one mutex-guarded connection serves every identity and Git
@@ -336,6 +369,46 @@ impl Registry {
         })
     }
 
+    /// The context a melt-auth challenge was issued with: the bytes after its id, nonce and key, which name what
+    /// the challenge is for (`superfield-session`, `superfield-recovery`, and so on). `None` for an unknown or
+    /// malformed challenge.
+    pub fn challenge_context(&self, challenge_id: &str) -> Result<Option<Vec<u8>>, PgError> {
+        if uuid_shape(challenge_id).is_none() {
+            return Ok(None);
+        }
+        let stored = self.with(|c| {
+            c.query(
+                "select message from auth_challenges where id = $1::uuid",
+                &[Some(challenge_id)],
+            )
+        })?;
+        let Some(message) = stored.rows.first().and_then(|row| row[0].clone()) else {
+            return Ok(None);
+        };
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(message) else {
+            return Ok(None);
+        };
+        // The layout is melt-auth's `encode`: the tag, then the id, the nonce, the key and the context, each with
+        // a four byte big-endian length.
+        let Some(mut rest) = bytes.strip_prefix(melt_auth::challenge::CHALLENGE_TAG) else {
+            return Ok(None);
+        };
+        for field in 0..4 {
+            let Some((len, tail)) = rest.split_at_checked(4) else {
+                return Ok(None);
+            };
+            let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+            let Some((value, tail)) = tail.split_at_checked(len) else {
+                return Ok(None);
+            };
+            if field == 3 {
+                return Ok(Some(value.to_vec()));
+            }
+            rest = tail;
+        }
+        Ok(None)
+    }
+
     /// What a claim challenge was issued for. A claim recorded before the recovery key was bound at the first
     /// claim has no recovery key, and can never complete.
     pub fn claim_target(&self, claim_id: &str) -> Result<Option<ClaimTarget>, PgError> {
@@ -359,11 +432,8 @@ impl Registry {
         })
     }
 
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: the claim statement must also write the `recovery_key.claim`
-    // audit row in its own transaction (take the audit entry as a parameter, or stage it), so the audit is never
-    // written after the commit with its error discarded; the claims.rs claim callers change with it.
     /// Bind the address to a new agent in a new tenant whose active recovery key is `recovery_key`, in one
-    /// statement: the address must still be live and unclaimed. The tenant, the agent, its grants, and the
+    /// transaction, with its audit row: the address must still be live and unclaimed. The tenant, the agent, its grants, and the
     /// recovery key are written together or not at all, so a tenant is never without a recovery key
     /// (`platform/docs/architecture.md`, "The first claim creates the tenant"). Returns the agent ID, or why it
     /// could not be bound.
@@ -375,11 +445,13 @@ impl Registry {
         public_key: &str,
         recovery_key: &str,
         now: u64,
+        audit: Option<&AuditRow>,
     ) -> Result<ClaimOutcome, PgError> {
         let n = now.to_string();
         let bound = self.with(|c| {
-            c.query(
-                "with p as (
+            c.transaction(|tx| {
+                let bound = tx.query(
+                    "with p as (
                     update pairings set claimed_by = $1::uuid, claimed_at = now()
                     where address = $2 and claimed_by is null and expires_at > $4::bigint
                     and not exists (select 1 from agents where public_key = $3)
@@ -399,16 +471,21 @@ impl Registry {
                     select a.agent_id, unnest(string_to_array($6, ',')) from a
                 )
                 select agent_id from a",
-                &[
-                    Some(agent_id),
-                    Some(address),
-                    Some(public_key),
-                    Some(&n),
-                    Some(tenant_id),
-                    Some(&MEMBER_GRANTS.join(",")),
-                    Some(recovery_key),
-                ],
-            )
+                    &[
+                        Some(agent_id),
+                        Some(address),
+                        Some(public_key),
+                        Some(&n),
+                        Some(tenant_id),
+                        Some(&MEMBER_GRANTS.join(",")),
+                        Some(recovery_key),
+                    ],
+                )?;
+                if let (false, Some(row)) = (bound.rows.is_empty(), audit) {
+                    row.write(tx)?;
+                }
+                Ok(bound)
+            })
         })?;
         if !bound.rows.is_empty() {
             return Ok(ClaimOutcome::Claimed(agent_id.to_string()));
@@ -821,9 +898,6 @@ impl Registry {
         })
     }
 
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the enrollment audit row in this same transaction (take
-    // the audit entry as a parameter, or stage it); the claims.rs enrollment caller drops its after-commit
-    // `log.record_with_detail`.
     /// Bind the address to a new agent in an existing tenant, in one transaction. The tenant row is locked first,
     /// as rotation locks it, so `owner_key` is checked against the recovery key that is active now: an approval by a
     /// key rotated away since it was checked answers `None` and writes nothing. Then one statement binds the address:
@@ -838,6 +912,7 @@ impl Registry {
         public_key: &str,
         owner_key: &str,
         now: u64,
+        audit: Option<&AuditRow>,
     ) -> Result<Option<ClaimOutcome>, PgError> {
         if uuid_shape(tenant_id).is_none() {
             return Ok(None);
@@ -857,7 +932,7 @@ impl Registry {
                 if locked.rows.is_empty() || owner.rows.is_empty() {
                     return Ok(None);
                 }
-                tx.query(
+                let r = tx.query(
                     "with p as (
                     update pairings set claimed_by = $1::uuid, claimed_at = now()
                     where address = $2 and claimed_by is null and revoked_at is null
@@ -883,8 +958,11 @@ impl Registry {
                         Some(&MEMBER_GRANTS.join(",")),
                         Some(MEMBER_ROLE),
                     ],
-                )
-                .map(Some)
+                )?;
+                if let (false, Some(row)) = (r.rows.is_empty(), audit) {
+                    row.write(tx)?;
+                }
+                Ok(Some(r))
             })
         })?;
         let Some(bound) = bound else {
@@ -916,9 +994,6 @@ impl Registry {
         }))
     }
 
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the restore audit row in this same transaction (take the
-    // audit entry as a parameter, or stage it); the claims.rs restore caller drops its after-commit
-    // `log.record_with_detail`.
     /// Restore a tenant after every agent key is lost (`platform/docs/onboarding.md`, "Recovery after losing every
     /// agent key"), in one transaction. The tenant row is locked first, as rotation locks it, so the
     /// owner key is checked against the recovery key that is active now. Then one statement claims the new address,
@@ -936,6 +1011,7 @@ impl Registry {
         owner_key: &str,
         owner_fingerprint: &str,
         now: u64,
+        audit: Option<&dyn Fn(&Restored) -> AuditRow>,
     ) -> Result<RestoreOutcome, PgError> {
         if uuid_shape(tenant_id).is_none() {
             return Ok(RestoreOutcome::OwnerKeyNotActive);
@@ -1007,11 +1083,15 @@ impl Registry {
                         .map(str::to_string)
                         .collect()
                 };
-                Ok(Some(r.rows.first().map(|row| Restored {
+                let restored = r.rows.first().map(|row| Restored {
                     agent_id: row[0].clone().unwrap_or_default(),
                     retired_agents: split(&row[1]),
                     revoked_addresses: split(&row[2]),
-                })))
+                });
+                if let (Some(restored), Some(build)) = (&restored, audit) {
+                    build(restored).write(tx)?;
+                }
+                Ok(Some(restored))
             })
         })?;
         Ok(match done {
@@ -1030,9 +1110,6 @@ impl Registry {
         })
     }
 
-    // SCOUT(platform-edge-hygiene-and-dead-surface) EDIT: write the rotation audit row in this same transaction (take the
-    // audit entry as a parameter, or stage it); the claims.rs rotate caller drops its after-commit
-    // `log.record_with_detail`.
     /// Rotate recovery key authority, in one transaction (`platform/docs/onboarding.md`, "Safe rotation"). The
     /// tenant row is locked, `current_key` must be the active key, and `new_key` must be no agent's key, live or
     /// retired: an agent holding the recovery key would hold ownership. Then the old key becomes superseded and the
@@ -1042,6 +1119,7 @@ impl Registry {
         tenant_id: &str,
         current_key: &str,
         new_key: &str,
+        audit: Option<&AuditRow>,
     ) -> Result<RotateOutcome, PgError> {
         if uuid_shape(tenant_id).is_none() {
             return Ok(RotateOutcome::KeySuperseded);
@@ -1074,6 +1152,9 @@ impl Registry {
                     "insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at) values ($1::uuid, $2, 'active', now())",
                     &[Some(tenant_id), Some(new_key)],
                 )?;
+                if let Some(row) = audit {
+                    row.write(tx)?;
+                }
                 Ok(RotateOutcome::Rotated)
             })
         })

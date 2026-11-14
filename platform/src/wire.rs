@@ -287,17 +287,6 @@ pub struct Refusal {
     pub recovered: Option<Recovered>,
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: record of the dead `billing.admit` operation; delete.
-/// `billing.admit`.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Admit {
-    pub origin: String,
-    pub agent: String,
-    pub service: String,
-    pub unit: String,
-}
-
 /// `credit.device_challenge`, `credit.decide`, `credit.accept`, and `credit.ledger`. `request` is the agent's
 /// body, as it sent it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -340,23 +329,6 @@ pub struct Settle {
 #[serde(deny_unknown_fields)]
 pub struct MockSession {
     pub session_id: String,
-}
-
-// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: records of the dead `ledger.totals` and `usage.enqueue`
-// operations (`LedgerTotals` here, `Enqueued` below); delete with `billing::handle`.
-/// `ledger.totals`.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LedgerTotals {
-    pub tenant_id: String,
-}
-
-/// What `usage.enqueue` answers with 202. `created` is false when the idempotency key was queued before.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Enqueued {
-    pub task_id: String,
-    pub created: bool,
 }
 
 /// The head of a `git.backend` request.
@@ -413,6 +385,12 @@ pub fn valid_component(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// A repository name: a component that does not end in `.git`. The Git handler and the path check read `x.git`
+/// as `x`, so such a name is refused at creation and never exists as a distinct repository.
+pub fn valid_repo_name(value: &str) -> bool {
+    valid_component(value) && !value.ends_with(".git")
 }
 
 /// A header value or name must not smuggle a line break into the block.

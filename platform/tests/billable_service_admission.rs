@@ -409,9 +409,7 @@ fn setup_repo_with_services(api: &Api, agent: &Agent, scratch: &Dir, repo_name: 
 
     for s in ["audit", "ci", "task", "app"] {
         let en = call(
-            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-            // `/v1/projects/{pid}/services/{s}/enable`.
-            &format!("{}/v1/projects/{pid}/enable", api.origin),
+            &format!("{}/v1/projects/{pid}/services/{s}/enable", api.origin),
             "POST",
             Some(&agent.token),
             None,

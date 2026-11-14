@@ -570,9 +570,7 @@ fn customer(api: &Api, scratch: &Dir) -> Customer {
     );
     assert_eq!(attach.status, 200, "{}", attach.body);
     let en = call(
-        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-        // `/v1/projects/{pid}/services/app/enable`.
-        &format!("{}/v1/projects/{pid}/enable", api.origin),
+        &format!("{}/v1/projects/{pid}/services/app/enable", api.origin),
         "POST",
         &a.token,
         None,
@@ -2095,9 +2093,16 @@ fn workload(label: &str) -> Workload {
                     })
                     .unwrap_or_default();
                 let body = format!("{label}|{host}|{target}");
+                // Every forwarding header the application received, so a test can see what the edge let through.
+                let seen = text
+                    .lines()
+                    .map(str::to_ascii_lowercase)
+                    .filter(|l| l.starts_with("x-forwarded-") || l.starts_with("forwarded:"))
+                    .collect::<Vec<_>>()
+                    .join(";");
                 let _ = write!(
                     conn,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Seen-Forwarded: {seen}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -2119,27 +2124,46 @@ fn edge_addr(api: &Api) -> SocketAddr {
         .unwrap()
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add a customer-edge test that sends `X-Forwarded-For: 10.0.0.1`
-// and `Forwarded: for=10.0.0.1` through this edge and shows the deployed app sees only the edge's own values (e.g. an
-// `edge_get_with_headers` helper beside this one). Defeat: restore header pass-through and the upstream sees the forged one.
 /// `GET target` from the customer edge with `Host: host`. Answers the status and the body.
 fn edge_get(api: &Api, host: &str, target: &str) -> (u16, String) {
+    let (status, body, _) = edge_get_with(api, host, target, &[]);
+    (status, body)
+}
+
+/// As [`edge_get`], with `extra` request headers. Answers the status, the body and the forwarding headers the
+/// application saw (`X-Seen-Forwarded`, set by [`workload`]).
+fn edge_get_with(
+    api: &Api,
+    host: &str,
+    target: &str,
+    extra: &[(&str, &str)],
+) -> (u16, String, String) {
     let mut s = TcpStream::connect(edge_addr(api)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     write!(
         s,
-        "GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n"
     )
     .unwrap();
     let mut raw = String::new();
     let _ = s.read_to_string(&mut raw);
+    let seen = raw
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("x-seen-forwarded:")
+                .then(|| l["x-seen-forwarded:".len()..].trim())
+        })
+        .unwrap_or_default()
+        .to_string();
     let status = raw
         .split(' ')
         .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
-    (status, body)
+    (status, body, seen)
 }
 
 fn live_manifest(domain: &str) -> Value {
@@ -2355,6 +2379,26 @@ fn live_traffic_telemetry_health_rollback_and_release_for_two_projects() {
     assert_eq!(
         edge_get(&api, &format!("{DOMAIN_B}:8443"), "/orders"),
         (200, format!("b-v1|{DOMAIN_B}:8443|/orders"))
+    );
+    // The edge speaks for the client's address and host: a forged forwarding header never reaches the application.
+    // The application sees the edge's own `x-forwarded-for` (the peer, here loopback) and `x-forwarded-host`, once
+    // each, and no `forwarded` header. Defeat run: with the client's headers passed through again, the application
+    // also saw `x-forwarded-for: 10.0.0.1`, and this assertion failed.
+    let (status, _, seen) = edge_get_with(
+        &api,
+        DOMAIN_A,
+        "/hello",
+        &[
+            ("X-Forwarded-For", "10.0.0.1"),
+            ("X-Forwarded-Host", "evil.example.test"),
+            ("X-Forwarded-Proto", "https"),
+            ("Forwarded", "for=10.0.0.1;host=evil.example.test"),
+        ],
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        seen,
+        format!("x-forwarded-host: {DOMAIN_A};x-forwarded-for: 127.0.0.1")
     );
     assert_eq!(edge_get(&api, "unknown.apps.example.test", "/").0, 404);
     assert_eq!(

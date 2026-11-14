@@ -31,10 +31,10 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
-use crate::wire::{self, Enqueued, LedgerTotals};
-
 /// melt-queue's agent type for usage events, and the one job type.
 pub const QUEUE_AGENT: &str = "usage_ledger";
+// No edge caller is left: only the tests call this.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const QUEUE_JOB: &str = "usage.record";
 
 /// The catalog and ledger tables, part of Platform's master seed (`seed.rs`).
@@ -421,6 +421,7 @@ impl UsageEvent {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn to_payload(&self) -> Value {
         let mut p = serde_json::json!({
             "request_id": self.idempotency_key,
@@ -690,72 +691,10 @@ impl Ledger {
     }
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) REMOVE: `usage.enqueue` and `ledger.totals` have no edge caller;
-// delete `handle` and the `wire::{Enqueued, LedgerTotals}` import; `enqueue` is then left with test callers only.
-/// The worker's billing operations, for the API to call. JSON in, JSON out:
-/// - `usage.enqueue`: a usage event -> 202 [`Enqueued`]; 400 invalid.
-/// - `ledger.totals`: a [`LedgerTotals`] -> 200 a list of `{currency, amount_minor, entries}`.
-///
-/// A refusal is `{"error", "message"}`. Both answer 503 without a database and 500 when the store fails.
-pub fn handle(op: &str, body: &str, ledger: Option<&Ledger>) -> (u16, String) {
-    let refused = |status: u16, error: &str, message: &str| {
-        let doc = serde_json::json!({ "error": error, "message": message });
-        (status, doc.to_string())
-    };
-    let Some(ledger) = ledger else {
-        return refused(503, "billing_unavailable", "billing needs the database");
-    };
-    let result = match op {
-        "usage.enqueue" => serde_json::from_str::<Value>(body)
-            .map_err(|_| BillingError::Invalid("the event is not JSON".into()))
-            .and_then(|mut v| {
-                // The tenant comes from the agent, never from the caller.
-                let agent = v["agent"]
-                    .as_str()
-                    .ok_or_else(|| BillingError::Invalid("the event names its agent".into()))?
-                    .to_string();
-                let mut c = ledger.pool.get(Duration::from_secs(5))?;
-                let tenant = tenant_of_agent(&mut c, &agent)?.ok_or_else(|| {
-                    BillingError::Invalid("the agent has no tenant yet; renew its session".into())
-                })?;
-                if v.get("tenant").is_some_and(|t| t != tenant.as_str()) {
-                    return Err(BillingError::Invalid("the event names another tenant".into()));
-                }
-                v["tenant"] = tenant.into();
-                UsageEvent::from_payload(&v)
-            })
-            .and_then(|ev| enqueue(&ledger.queue, &ev))
-            .map(|q| {
-                let done = Enqueued {
-                    task_id: q.id,
-                    created: q.created,
-                };
-                (202, wire::to_body(&done))
-            }),
-        "ledger.totals" => wire::parse::<LedgerTotals>(body.as_bytes())
-            .ok_or_else(|| BillingError::Invalid("the request is not a tenant".into()))
-            .and_then(|r| {
-                let mut c = ledger.pool.get(Duration::from_secs(5))?;
-                tenant_totals(&mut c, &r.tenant_id)
-            })
-            .map(|totals| {
-                let list: Vec<Value> = totals
-                    .iter()
-                    .map(|t| serde_json::json!({ "currency": t.currency, "amount_minor": t.amount_minor, "entries": t.entries }))
-                    .collect();
-                (200, Value::Array(list).to_string())
-            }),
-        _ => Ok(refused(404, "unknown_operation", "")),
-    };
-    match result {
-        Ok(answer) => answer,
-        Err(BillingError::Invalid(m)) => refused(400, "invalid", &m),
-        Err(_) => refused(500, "store_failed", ""),
-    }
-}
-
 /// Put a usage event on melt-queue under its idempotency key. A second enqueue of the key returns the
 /// existing task.
+// No edge caller is left: only the tests call this.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn enqueue(queue: &Queue, ev: &UsageEvent) -> Result<melt_queue::Enqueued, BillingError> {
     ev.validate()?;
     let payload = ev.to_payload();
@@ -1224,29 +1163,11 @@ mod tests {
         assert_eq!(d.replayed, 1);
         assert_eq!(count(&mut c, "req-1"), 1);
 
-        // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: drop the `handle("usage.enqueue" | "ledger.totals")`
-        // assertions from here to the end of this test with the dead operations.
-        // The worker's operations: enqueue as JSON, and totals per tenant.
-        // The worker resolves the tenant from the agent, and refuses a payload that names another.
-        let mut payload = by("req-2", 1).to_payload();
-        payload.as_object_mut().unwrap().remove("tenant");
-        let (status, body) = handle("usage.enqueue", &payload.to_string(), Some(&ledger));
-        assert_eq!(status, 202, "{body}");
-        let done: crate::wire::Enqueued = serde_json::from_str(&body).unwrap();
-        assert!(done.created, "{body}");
-        payload["tenant"] = "someone-else".into();
-        assert_eq!(
-            handle("usage.enqueue", &payload.to_string(), Some(&ledger)).0,
-            400
-        );
+        // A usage event enqueued directly is recorded once, and the tenant's totals add up.
+        enqueue(&ledger.queue, &by("req-2", 1)).unwrap();
         drain(&ledger.queue, &ledger.pool, "test-worker", 10).unwrap();
-        let ask = serde_json::json!({ "tenant_id": t }).to_string();
-        let (status, body) = handle("ledger.totals", &ask, Some(&ledger));
-        assert_eq!(status, 200);
-        let totals: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(totals[0]["amount_minor"], 9);
-        assert_eq!(totals[0]["entries"], 2);
-        assert_eq!(handle("usage.enqueue", "{}", Some(&ledger)).0, 400);
-        assert_eq!(handle("ledger.totals", "agent-a", None).0, 503);
+        let totals = tenant_totals(&mut c, &t).unwrap();
+        assert_eq!(totals[0].amount_minor, 9);
+        assert_eq!(totals[0].entries, 2);
     }
 }

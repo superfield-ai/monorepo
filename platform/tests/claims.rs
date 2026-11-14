@@ -401,11 +401,126 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     );
 }
 
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add `only_a_session_challenge_yields_a_session`: a recovery
-// challenge (`POST /v1/recoveries/challenges`) signed by the agent key and submitted to `POST /v1/sessions` answers 401.
-// SCOUT(platform-edge-hygiene-and-dead-surface) TEST: add `an_audit_write_failure_refuses_the_claim` (a trigger that
-// raises on `audit_log` insert; the claim answers an error and leaves no `claims` or agent row) and the same for a
-// recovery-key rotation (`an_audit_write_failure_refuses_the_rotation`) and an agent enrollment.
+/// Make the audit log refuse every insert, as an audit store that is down would.
+fn break_audit(db: &mut Connection) {
+    db.batch_execute(
+        "create function refuse_audit() returns trigger language plpgsql as $$
+         begin raise exception 'audit store down'; end $$;
+         create trigger refuse_audit before insert on audit_log
+         for each row execute function refuse_audit()",
+    )
+    .unwrap();
+}
+
+/// A claim's audit row is written in the claim's own transaction. With the audit store down the claim is refused,
+/// and no tenant, agent or claimed address is left behind. Defeat run: writing the audit after the claim commits
+/// (the old `let _ = log.record_with_detail`) answers 201 and leaves the agent, so this test failed.
+#[test]
+fn an_audit_write_failure_refuses_the_claim() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(Some((&pg, "claims_audit_down")), "audit-down");
+    let ccsd = Ccsd::start();
+    let mut ccsd = ccsd.client();
+    let key = ccsd.create_key().unwrap();
+    let address = pair(api.port);
+    let rk = RecoveryKey::new();
+    let c = challenge(api.port, &address, &key, &rk);
+    assert_eq!(c.status, 201, "{}", c.body);
+    let c = c.json();
+    let sig = sign(&mut ccsd, &key, c["message"].as_str().unwrap());
+    let proof = rk.proof(&c);
+    let mut admin = Connection::connect(&opts(&pg, "claims_audit_down")).unwrap();
+    break_audit(&mut admin);
+    let refused = submit(
+        api.port,
+        c["claim_id"].as_str().unwrap(),
+        &key,
+        &sig,
+        &proof,
+    );
+    assert!(
+        refused.status >= 500,
+        "{}: {}",
+        refused.status,
+        refused.body
+    );
+    assert!(!refused.body.contains("token"), "{}", refused.body);
+    for table in ["agents", "tenants", "tenant_recovery_keys"] {
+        assert_eq!(rows(&mut admin, table), 0, "{table}");
+    }
+    let claimed = admin
+        .query(
+            &format!("select count(*)::text from pairings where address = '{address}' and claimed_by is not null"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(claimed.rows[0][0].as_deref(), Some("0"));
+}
+
+/// A session challenge is the only challenge that yields a session. A recovery challenge signed by an enrolled
+/// agent's own key is refused at `POST /v1/sessions`. Defeat run: with the check removed, the same submission
+/// answered 200 and issued a session, so this test failed.
+#[test]
+fn only_a_session_challenge_yields_a_session() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(Some((&pg, "claims_session_only")), "session-only");
+    let ccsd = Ccsd::start();
+    let mut ccsd = ccsd.client();
+    let key = ccsd.create_key().unwrap();
+    let address = pair(api.port);
+    let rk = RecoveryKey::new();
+    let c = challenge(api.port, &address, &key, &rk).json();
+    let sig = sign(&mut ccsd, &key, c["message"].as_str().unwrap());
+    let claimed = submit(
+        api.port,
+        c["claim_id"].as_str().unwrap(),
+        &key,
+        &sig,
+        &rk.proof(&c),
+    );
+    assert_eq!(claimed.status, 201, "{}", claimed.body);
+
+    // A recovery challenge for a second, live address, signed by the same agent key.
+    let second = pair(api.port);
+    let recovery = http(
+        api.port,
+        "POST",
+        "/v1/recoveries/challenges",
+        None,
+        &serde_json::json!({ "pairing_address": second, "public_key": b64(&key.public_key) }),
+    );
+    assert_eq!(recovery.status, 201, "{}", recovery.body);
+    let recovery = recovery.json();
+    let sig = sign(&mut ccsd, &key, recovery["message"].as_str().unwrap());
+    let body = serde_json::json!({
+        "challenge_id": recovery["challenge_id"], "public_key": b64(&key.public_key), "signature": sig,
+    });
+    let refused = http(api.port, "POST", "/v1/sessions", None, &body);
+    assert_eq!(refused.status, 401, "{}", refused.body);
+    assert!(!refused.body.contains("token"), "{}", refused.body);
+
+    // A session challenge for the same key still yields a session.
+    let s = http(
+        api.port,
+        "POST",
+        "/v1/sessions/challenges",
+        None,
+        &serde_json::json!({ "public_key": b64(&key.public_key) }),
+    )
+    .json();
+    let sig = sign(&mut ccsd, &key, s["message"].as_str().unwrap());
+    let ok = http(
+        api.port,
+        "POST",
+        "/v1/sessions",
+        None,
+        &serde_json::json!({
+            "challenge_id": s["challenge_id"], "public_key": b64(&key.public_key), "signature": sig,
+        }),
+    );
+    assert_eq!(ok.status, 201, "{}", ok.body);
+}
+
 #[test]
 fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     let pg = melt_runtime::testpg::start();

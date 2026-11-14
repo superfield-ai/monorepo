@@ -627,9 +627,7 @@ fn customer(api: &Api, scratch: &Dir) -> Customer {
         let en = post(
             api,
             &a,
-            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-            // `/v1/projects/{pid}/services/{service}/enable`.
-            &format!("/v1/projects/{pid}/enable"),
+            &format!("/v1/projects/{pid}/services/{service}/enable"),
             Some(&json!({ "service": service })),
         );
         assert_eq!(en.status, 200, "{service}: {}", en.body);
@@ -1120,9 +1118,7 @@ fn deny_other_principal(
     if c.status != 404 {
         return Err(format!("another principal's cancel answered {}", c.status));
     }
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: if `/v1/artifacts/:digest` is the alias deleted, call
-    // `/v1/artifacts/by-digest/{digest}` here.
-    let r = get(api, intruder, &format!("/v1/artifacts/{digest}"));
+    let r = get(api, intruder, &format!("/v1/artifacts/by-digest/{digest}"));
     if r.status != 403 && r.status != 404 {
         return Err(format!(
             "another principal read the owner's artifact by digest: {}",

@@ -373,9 +373,7 @@ fn tenant(api: &Api, scratch: &Dir) -> Agent {
     assert_eq!(
         a.post(
             api,
-            // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: move this deleted alias to
-            // `/v1/projects/{pid}/services/audit/enable`.
-            &format!("/v1/projects/{pid}/enable"),
+            &format!("/v1/projects/{pid}/services/audit/enable"),
             &json!({ "service": "audit" })
         )
         .status,

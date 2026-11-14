@@ -721,10 +721,9 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
             &json!({ "tenant_id": tenant, "action": "provision", "public_key": public_of(&support_key) }),
         ),
     );
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the dead `provision` branch is deleted; update this
-    // `403 recovery_key_bound_at_claim` expectation to the generic unknown-action refusal.
-    assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(r.error(), "recovery_key_bound_at_claim");
+    // `provision` is no action: it is an unknown action like any other.
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.error(), "unknown_action");
     // Defeat target: support signs a real restore approval for the owner's key. The proof fails and is audited.
     let a = approval(
         &api,
@@ -1212,10 +1211,9 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
         None,
         Some(&json!({ "tenant_id": tenant, "action": "provision", "public_key": guess_public })),
     );
-    // SCOUT(platform-edge-hygiene-and-dead-surface) TEST: the dead `provision` branch is deleted; update this
-    // `403 recovery_key_bound_at_claim` expectation to the generic unknown-action refusal.
-    assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(r.error(), "recovery_key_bound_at_claim");
+    // `provision` is no action: it is an unknown action like any other.
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.error(), "unknown_action");
     let replacement = new_key();
     let r = approval(
         &api,
