@@ -11,6 +11,11 @@
 //! - Run real prepaid/advance/exhausted-balance requests for each service kind, concurrent retries, lost
 //!   completion and ledger redelivery; verify denial precedes provider side effects and each charge occurs once.
 //! - Defeat run: Skip the payment gate or change usage identity on retry and show unpaid work or duplicate billing.
+//!
+//! Usage comes only from the dispatcher's completion (review finding PLAT-N-1, feature
+//! `platform-remove-caller-as-executor-routes`): no customer route posts usage. These tests run a fake executor that
+//! finishes every operation it holds, and the operator steps the dispatcher. The change-usage-identity defeat run
+//! retired with the caller usage route, the hook's only gate.
 
 mod common;
 
@@ -57,6 +62,8 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
 }
 
 struct Api {
+    /// Keeps the fake executor's listener alive for the server's lifetime.
+    _executor: FakeExecutor,
     child: Child,
     origin: String,
     db: Connection,
@@ -116,7 +123,99 @@ impl Drop for Api {
     }
 }
 
+/// A fake executor: it holds every operation submitted to it and reports each one `succeeded` at once, echoing the
+/// pinned versions, so a dispatcher step completes the request and the dispatcher records its usage.
+struct FakeExecutor {
+    url: String,
+}
+
+impl FakeExecutor {
+    fn start() -> FakeExecutor {
+        use std::collections::HashMap;
+        use std::io::{BufRead, Read, Write};
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let held: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                    let (status, reply) = match (method.as_str(), segments.as_slice()) {
+                        ("POST", ["operations"]) => {
+                            let op: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            let id = op["operation_id"].as_str().unwrap_or("").to_string();
+                            held.lock().unwrap().entry(id.clone()).or_insert(op);
+                            (202, json!({ "operation_id": id }))
+                        }
+                        ("GET", ["operations", id]) => match held.lock().unwrap().get(*id) {
+                            Some(op) => (
+                                200,
+                                json!({
+                                    "operation_id": id,
+                                    "status": "succeeded",
+                                    "tool_version": op["tool_version"],
+                                    "policy_version": op["policy_version"],
+                                    "commit_sha": op["commit_sha"],
+                                    "manifest_digest": op["manifest_digest"],
+                                    "summary": "finished",
+                                    "logs": "ok\n",
+                                    "artifacts": [],
+                                    "inventory": { "children": [], "credential_grants": [] },
+                                }),
+                            ),
+                            None => (404, json!({ "error": "not_found" })),
+                        },
+                        ("POST", ["operations", _, "cancel"]) => (200, json!({ "canceled": true })),
+                        _ => (404, json!({ "error": "not_found" })),
+                    };
+                    let text = reply.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        FakeExecutor { url }
+    }
+}
+
 fn start_api(pg: &TestPg, db: &str, extra_env: &[(&str, &str)]) -> Api {
+    let executor = FakeExecutor::start();
+    let mut extra_env: Vec<(&str, &str)> = extra_env.to_vec();
+    // The operator steps the dispatcher; the worker's own sweep stays out of the way.
+    let executor_url = executor.url.clone();
+    extra_env.push(("PLATFORM_EXECUTOR_URL", &executor_url));
+    extra_env.push(("PLATFORM_DISPATCH_INTERVAL_SECS", "3600"));
+    let extra_env = extra_env.as_slice();
     let dir = Dir::new("api");
     let platform = || platform_cmd(common::defeat::shipped(), pg, db, &dir.0, extra_env);
     Connection::connect(&opts(pg, DATABASE))
@@ -131,6 +230,7 @@ fn start_api(pg: &TestPg, db: &str, extra_env: &[(&str, &str)]) -> Api {
     );
     let (child, port) = common::spawn_ready(&mut platform());
     Api {
+        _executor: executor,
         child,
         origin: format!("http://127.0.0.1:{port}"),
         db: Connection::connect(&opts(pg, db)).unwrap(),
@@ -345,6 +445,60 @@ fn get_balance(db: &mut Connection, tenant: &str) -> i64 {
     rows[0][0].as_deref().unwrap_or("0").parse::<i64>().unwrap()
 }
 
+/// The ledger rows under one usage identity, with their amounts.
+fn ledger_amounts(db: &mut Connection, usage_identity: &str) -> Vec<i64> {
+    db.query(
+        "select amount_minor::text from usage_ledger where idempotency_key = $1",
+        &[Some(usage_identity)],
+    )
+    .unwrap()
+    .rows
+    .iter()
+    .map(|r| r[0].as_deref().unwrap().parse().unwrap())
+    .collect()
+}
+
+/// The operator's dispatcher token: only the bootstrap token mints `dispatch:operate`, and no customer session
+/// holds it.
+fn dispatch_operator(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        Some(TOKEN),
+        None,
+        &[],
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// One operator step of the dispatcher for `id`. Answers the dispatch record.
+fn step(api: &Api, id: &str) -> Value {
+    let r = call(
+        &format!("{}/v1/requests/{id}/dispatch", api.origin),
+        "POST",
+        Some(&dispatch_operator(api)),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
+}
+
+/// Step the dispatcher until the fake executor's run of `id` is recorded `succeeded`. The dispatcher's completion
+/// records the request's one usage event.
+fn complete(api: &Api, id: &str) {
+    for _ in 0..20 {
+        if step(api, id)["status"] == "succeeded" {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    panic!("request {id} never succeeded: {}", step(api, id));
+}
+
 fn add_prepaid_credit(db: &mut Connection, tenant: &str, amount_minor: u64) {
     let payment_id = uuid::Uuid::new_v4().to_string();
     db.query(
@@ -392,9 +546,6 @@ const DEFAULT_PRICES: &str = r#"{
     ]
 }"#;
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test and the three below that post
-// `/v1/requests/:id/usage` (`operation_crossing_balance_..`, `concurrent_retries_..`, `defeat_runs_skip_payment_gate_..`)
-// must record usage through dispatcher completion once the caller usage route is deleted.
 /// Feature `platform-billing-fails-closed-with-reserved-admission`, criterion legacy-1: with no price version loaded,
 /// each of audit, CI, task and deployment answers `503 service_not_priced`, naming its service and unit, the same
 /// way, and writes no request, no dispatch, and no reservation. Even a funded tenant runs nothing unbilled.
@@ -539,25 +690,23 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     let deploy_doc = deploy_res.json();
     let deploy_id = deploy_doc["request_id"].as_str().unwrap();
 
-    // Post usage for all 4 requests
-    for (id, expected_amount) in [(audit_id, 5), (ci_id, 10), (task_id, 15), (deploy_id, 20)] {
-        let u_res = call(
-            &format!("{}/v1/requests/{id}/usage", api.origin),
-            "POST",
-            Some(&prepaid_agent.token),
-            None,
-            &[],
-            Some(&json!({ "quantity": 1 })),
-        );
-        assert_eq!(u_res.status, 200, "{}", u_res.body);
-        let u_json = u_res.json();
-        assert_eq!(u_json["recorded"], true);
-        assert_eq!(u_json["amount_minor"], expected_amount);
+    // The dispatcher completes each run and records its one usage event. A CI run is green only on a verified flowd
+    // receipt (`ci_runs.rs`), which this fake executor does not sign, so the CI request is admitted here and billed
+    // in `tests/ci_runs.rs`.
+    let _ = ci_id;
+    for (doc, id, expected_amount) in [
+        (&audit_doc, audit_id, 5),
+        (&task_doc, task_id, 15),
+        (&deploy_doc, deploy_id, 20),
+    ] {
+        complete(&api, id);
+        let identity = doc["usage_identity"].as_str().unwrap();
+        assert_eq!(ledger_amounts(&mut api.db, identity), vec![expected_amount]);
     }
 
-    // Verify balance: 100 - (5 + 10 + 15 + 20) = 50
+    // Verify balance: 100 - (5 + 15 + 20) = 60
     let bal = get_balance(&mut api.db, &prepaid_agent.tenant);
-    assert_eq!(bal, 50);
+    assert_eq!(bal, 60);
 
     // 2. Advance customer: 0 prepaid balance, accepted advance admits requests
     let adv_agent = claim(&api.origin);
@@ -574,17 +723,13 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     );
     assert_eq!(adv_task.status, 201, "{}", adv_task.body);
     let adv_task_id = adv_task.json()["request_id"].as_str().unwrap().to_string();
+    let adv_identity = adv_task.json()["usage_identity"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let u_adv = call(
-        &format!("{}/v1/requests/{adv_task_id}/usage", api.origin),
-        "POST",
-        Some(&adv_agent.token),
-        None,
-        &[],
-        Some(&json!({ "quantity": 1 })),
-    );
-    assert_eq!(u_adv.status, 200, "{}", u_adv.body);
-    assert_eq!(u_adv.json()["amount_minor"], 15);
+    complete(&api, &adv_task_id);
+    assert_eq!(ledger_amounts(&mut api.db, &adv_identity), vec![15]);
 
     // 3. Exhausted-balance customer: 0 prepaid balance and no advance
     let exh_agent = claim(&api.origin);
@@ -658,8 +803,6 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
     assert_eq!(usage_count, 0, "no usage recorded on denial");
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: posts `/v1/requests/:id/usage`; record usage through the
-// dispatcher's completion instead.
 #[test]
 fn operation_crossing_balance_completes_and_later_requests_get_402() {
     let pg = melt_runtime::testpg::start();
@@ -674,40 +817,31 @@ fn operation_crossing_balance_completes_and_later_requests_get_402() {
     // Give tenant 6 minor units of prepaid balance
     add_prepaid_credit(&mut api.db, &agent.tenant, 6);
 
-    // Request 1: CI costs 10 minor units. Admitted because balance > 0 (6 > 0).
+    // Request 1: a task costs 15 minor units. Admitted because balance > 0 (6 > 0).
     let r1 = call(
-        &format!("{}/v1/ci/runs", api.origin),
+        &format!("{}/v1/tasks", api.origin),
         "POST",
         Some(&agent.token),
         Some("k-cross-1"),
         &[],
-        Some(
-            &json!({ "repository": "cross-box", "commit_sha": sha, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
-        ),
+        Some(&json!({ "repository": "cross-box", "commit_sha": sha, "operation": "test" })),
     );
     assert_eq!(r1.status, 201, "{}", r1.body);
     let r1_id = r1.json()["request_id"].as_str().unwrap().to_string();
+    let r1_identity = r1.json()["usage_identity"].as_str().unwrap().to_string();
 
-    // Work completes and posts usage (10 minor units).
-    // The operation completes successfully even though it takes balance to 6 - 10 = -4.
-    let u1 = call(
-        &format!("{}/v1/requests/{r1_id}/usage", api.origin),
-        "POST",
-        Some(&agent.token),
-        None,
-        &[],
-        Some(&json!({ "quantity": 1 })),
-    );
-    assert_eq!(u1.status, 200, "{}", u1.body);
-    assert_eq!(u1.json()["amount_minor"], 10);
+    // The run completes and the dispatcher records its usage (15 minor units), even though it takes the balance to
+    // 6 - 15 = -9.
+    complete(&api, &r1_id);
+    assert_eq!(ledger_amounts(&mut api.db, &r1_identity), vec![15]);
 
     let bal = get_balance(&mut api.db, &agent.tenant);
-    assert_eq!(bal, -4);
-    // The overdraft bound in billing.md: past zero by less than the one admitted request's price (10).
-    assert!(-bal < 10);
+    assert_eq!(bal, -9);
+    // The overdraft bound in billing.md: past zero by less than the one admitted request's price (15).
+    assert!(-bal < 15);
 
-    // Later request from the same tenant: balance is negative (-4) and no advance.
-    // Must receive 402 Payment Required with amount_owed = 4!
+    // Later request from the same tenant: balance is negative (-9) and no advance.
+    // Must receive 402 Payment Required with amount_owed = 9!
     let r2 = call(
         &format!("{}/v1/tasks", api.origin),
         "POST",
@@ -719,14 +853,14 @@ fn operation_crossing_balance_completes_and_later_requests_get_402() {
     assert_eq!(r2.status, 402, "{}", r2.body);
     let r2_json = r2.json();
     assert_eq!(r2_json["error"], "payment_required");
-    assert_eq!(r2_json["amount_owed"]["minor"], 4);
+    assert_eq!(r2_json["amount_owed"]["minor"], 9);
     assert_eq!(r2_json["amount_owed"]["currency"], "USD");
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: posts `/v1/requests/:id/usage` twice; with the caller usage
-// route gone, drive the retries and the lost completion through the dispatcher.
+/// Retries bill once. A retried submission answers the same record and usage identity, and the run's usage comes
+/// only from the dispatcher's completion: one ledger row, which a repeated completion step does not add to.
 #[test]
-fn concurrent_retries_and_lost_completion_post_usage_once() {
+fn concurrent_retries_and_a_repeated_completion_bill_once() {
     let pg = melt_runtime::testpg::start();
     let db = "billable_idempotent_usage";
     let mut api = start_api(&pg, db, &[]);
@@ -780,31 +914,12 @@ fn concurrent_retries_and_lost_completion_post_usage_once() {
         .unwrap();
     assert_eq!(count, 1);
 
-    // Lost completion and redelivery: executor posts usage
-    let u1 = call(
-        &format!("{}/v1/requests/{req_id}/usage", api.origin),
-        "POST",
-        Some(&agent.token),
-        None,
-        &[],
-        Some(&json!({ "quantity": 1 })),
-    );
-    assert_eq!(u1.status, 200, "{}", u1.body);
-    assert_eq!(u1.json()["recorded"], true);
-    assert_eq!(u1.json()["replayed"], false);
-
-    // Redelivery / retry after lost reply
-    let u2 = call(
-        &format!("{}/v1/requests/{req_id}/usage", api.origin),
-        "POST",
-        Some(&agent.token),
-        None,
-        &[],
-        Some(&json!({ "quantity": 1 })),
-    );
-    assert_eq!(u2.status, 200, "{}", u2.body);
-    assert_eq!(u2.json()["recorded"], true);
-    assert_eq!(u2.json()["replayed"], true);
+    // The dispatcher completes the run and records its usage once. Further steps, as after a lost reply, change
+    // nothing: the record is terminal and the identity already holds its one event.
+    complete(&api, &req_id);
+    for _ in 0..2 {
+        assert_eq!(step(&api, &req_id)["status"], "succeeded");
+    }
 
     // Usage ledger has exactly one row for this usage identity
     let ledger_count: i64 = api
@@ -943,13 +1058,12 @@ fn unpriced_service_reported_honestly_as_503() {
     assert_eq!(dep_res.json()["service"], "deployment");
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: the `post_usage` closure posts `/v1/requests/:id/usage`; the
-// change-usage-identity half has no gate once the caller usage route is deleted, so rework it or retire it with the hook.
-/// Defeat runs for the payment gate and the usage identity. The shipped build refuses unpaid work and bills a
-/// retry once, even for a request that carries every old `x-defeat-*` header under a `PLATFORM_DEFEAT` setting
-/// that names the hook. The defeat build with the hook armed admits the unpaid work and bills the retry twice.
+/// Defeat run for the payment gate. The shipped build refuses unpaid work, even for a request that carries every old
+/// `x-defeat-*` header under a `PLATFORM_DEFEAT` setting that names the hook. The defeat build with the hook armed
+/// admits the unpaid work. (The change-usage-identity run retired with the caller usage route, its only gate: usage
+/// now comes only from the dispatcher, and the retry test above shows it bills once.)
 #[test]
-fn defeat_runs_skip_payment_gate_and_change_usage_identity() {
+fn defeat_run_skip_payment_gate() {
     use common::defeat::{all_old_headers, build, shipped};
     let pg = melt_runtime::testpg::start();
     let db = "billable_defeat_runs";
@@ -990,61 +1104,5 @@ fn defeat_runs_skip_payment_gate_and_change_usage_identity() {
         defeat_admitted.status, 201,
         "skipping payment gate admitted unpaid work: {}",
         defeat_admitted.body
-    );
-    let req_id = defeat_admitted.json()["request_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // Defeat 2: change the usage identity on a retry.
-    // Give the tenant credit so usage can be charged.
-    add_prepaid_credit(&mut api.db, &agent.tenant, 100);
-    let usage_rows = |api: &mut Api| -> i64 {
-        api.db
-            .query(
-                "select count(*)::text from usage_ledger where tenant_id = $1",
-                &[Some(&agent.tenant)],
-            )
-            .unwrap()
-            .rows[0][0]
-            .as_deref()
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
-    let post_usage = |api: &Api, headers: &[(&str, &str)]| {
-        let r = call(
-            &format!("{}/v1/requests/{req_id}/usage", api.origin),
-            "POST",
-            Some(&agent.token),
-            None,
-            headers,
-            Some(&json!({ "quantity": 1 })),
-        );
-        assert_eq!(r.status, 200, "{}", r.body);
-        r.json()
-    };
-
-    // The shipped build bills the first post and replays the retry, whatever the request carries.
-    api.rearm(&pg, shipped(), "change-usage-identity");
-    assert_eq!(post_usage(&api, &[])["replayed"], false);
-    assert_eq!(
-        post_usage(&api, &all_old_headers())["replayed"],
-        true,
-        "the shipped build bills a retry once"
-    );
-    assert_eq!(usage_rows(&mut api), 1);
-
-    // The defeat build with the hook armed posts the retry under a new identity and bills it again.
-    api.rearm(&pg, build(), "change-usage-identity");
-    assert_eq!(
-        post_usage(&api, &[])["replayed"],
-        false,
-        "changed identity bypassed deduplication"
-    );
-    assert_eq!(
-        usage_rows(&mut api),
-        2,
-        "defeat run proved changing usage identity creates duplicate billing"
     );
 }

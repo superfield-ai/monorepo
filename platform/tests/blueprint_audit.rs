@@ -613,12 +613,35 @@ fn file_audit(api: &Api, a: &Agent, key: &str, commit: &str) -> Reply {
     )
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher through the customer
-// `POST /v1/requests/:id/dispatch`; if that route is deleted, wait on the dispatcher's sweep instead.
-/// Step the request's dispatch through the public API until it ends. Answers the request record.
+/// The operator's token for dispatcher steps, minted by the bootstrap token. No customer session holds
+/// `dispatch:operate`.
+fn operator_token(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        Some(TOKEN),
+        None,
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(r.status, 201, "{}", r.text());
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// One operator step of the request's dispatch.
+fn dispatch_step(api: &Api, id: &str) -> Reply {
+    call(
+        &format!("{}/v1/requests/{id}/dispatch", api.origin),
+        "POST",
+        Some(&operator_token(api)),
+        None,
+        Some(&json!({})),
+    )
+}
+
+/// Step the request's dispatch as the operator until it ends. Answers the request record.
 fn dispatch_to_end(api: &Api, a: &Agent, id: &str) -> Value {
     for _ in 0..20 {
-        let step = a.post(api, &format!("/v1/requests/{id}/dispatch"), &json!({}));
+        let step = dispatch_step(api, id);
         assert_eq!(step.status, 200, "{}", step.text());
         let doc = a.get(api, &format!("/v1/requests/{id}")).json();
         if doc["status"] == "succeeded" || doc["status"] == "failed" {
@@ -648,8 +671,6 @@ fn report_of(api: &Api, a: &Agent, id: &str) -> (Value, Value) {
 
 // ---- The tests ----
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test asserts the caller's `/publish` and `/artifacts`
-// are refused for an audit (and steps `/dispatch`); with the routes deleted those answers become 404, update them.
 /// Criteria 1 and 2. Each pilot scenario is pushed, audited at that commit, and then the branch moves on. The audit
 /// still reads its own retained snapshot, returns exactly its labels from the pinned release, and reports every
 /// catalog rule as not evaluated. A retry is the same request. A crash after the evaluation finds the same report.
@@ -741,11 +762,7 @@ fn the_pilot_fixture_audits_its_retained_snapshot_from_the_pinned_release() {
     // The first audit: one step runs the evaluation and lands it with the executor, then the worker dies before
     // the result is read. After a restart the same operation's report is found, and nothing is evaluated twice.
     let first_id = filed[0].2["request_id"].as_str().unwrap().to_string();
-    let step = a.post(
-        &api,
-        &format!("/v1/requests/{first_id}/dispatch"),
-        &json!({}),
-    );
+    let step = dispatch_step(&api, &first_id);
     assert_eq!(step.status, 200, "{}", step.text());
     assert_eq!(step.json()["status"], "submitted", "{}", step.text());
     let op_file = api.data_dir.join("blueprint-audit").join(format!(
@@ -856,20 +873,29 @@ fn the_pilot_fixture_audits_its_retained_snapshot_from_the_pinned_release() {
     assert_eq!(model.json()["error"], "unsupported_audit_profile");
     assert_eq!(model.json()["model_judgments"], "unsupported");
 
-    // The caller cannot write a Blueprint audit's result or artifacts. They come only from the release.
+    // The caller cannot write a Blueprint audit's result or artifacts: no customer route does. They come only
+    // from the release, through the dispatcher.
+    let (before, _) = report_of(&api, &a, &first_id);
     let forged = a.post(
         &api,
         &format!("/v1/requests/{first_id}/publish"),
         &json!({ "status": "succeeded", "incarnation": "1", "summary": "clean", "artifacts": [] }),
     );
-    assert_eq!(forged.status, 403, "{}", forged.text());
-    assert_eq!(forged.json()["error"], "result_owned_by_executor");
+    assert_eq!(forged.status, 404, "{}", forged.text());
+    let forged = a.post(
+        &api,
+        &format!("/v1/requests/{first_id}/results"),
+        &json!({ "status": "succeeded", "incarnation": "1", "summary": "clean", "artifacts": [] }),
+    );
+    assert_eq!(forged.status, 405, "{}", forged.text());
     let upload = a.post(
         &api,
         &format!("/v1/requests/{again_id}/artifacts"),
         &json!({ "name": "extra.json", "content": "{}", "incarnation": "1" }),
     );
-    assert_eq!(upload.status, 403, "{}", upload.text());
+    assert_eq!(upload.status, 404, "{}", upload.text());
+    let (after, _) = report_of(&api, &a, &first_id);
+    assert_eq!(after, before, "the result is unchanged");
 }
 
 fn load_prices(pg: &TestPg, db: &str, scratch: &Dir) {
@@ -938,11 +964,9 @@ fn item_ids(list: &Value) -> Vec<String> {
         .collect()
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test posts `/v1/requests/:id/usage` and
-// `/v1/requests/:id/dispatch` as members; update for the deleted caller routes (usage only from the dispatcher).
 /// Criterion 3. A foreign tenant can neither file against nor read another tenant's audit. An unpaid audit is
 /// refused with 402 before any snapshot work; a paid one bills once under its pinned usage identity, through
-/// retries, extra dispatch steps, and the caller's own usage post. The result is durable and carries EULA
+/// retries and extra dispatch steps. No customer route posts usage, and no member session steps the dispatcher. The result is durable and carries EULA
 /// provenance: a dataset admits the audit output while the grant stands and excludes it after withdrawal, while the
 /// result keeps the acceptance record. Defeat: the stale consent snapshot would have admitted it.
 #[test]
@@ -1009,11 +1033,11 @@ fn authority_payment_usage_and_eula_provenance_hold_for_blueprint_audits() {
     ] {
         assert_eq!(b.get(&api, &path).status, 404, "{path}");
     }
-    assert_eq!(
-        b.post(&api, &format!("/v1/requests/{id}/dispatch"), &json!({}))
-            .status,
-        404
-    );
+    // A member session never steps the dispatcher, its own tenant's or another's.
+    let step = b.post(&api, &format!("/v1/requests/{id}/dispatch"), &json!({}));
+    assert_eq!(step.status, 403, "{}", step.text());
+    let step = a.post(&api, &format!("/v1/requests/{id}/dispatch"), &json!({}));
+    assert_eq!(step.status, 403, "{}", step.text());
     assert_eq!(count(&mut api.db), "1");
 
     // The audit runs, and bills once.
@@ -1023,7 +1047,7 @@ fn authority_payment_usage_and_eula_provenance_hold_for_blueprint_audits() {
     accept(&report, name, &commit, &digest).unwrap();
     assert_eq!(ledger(&mut api.db, &usage_key), vec!["5".to_string()]);
     for _ in 0..2 {
-        a.post(&api, &format!("/v1/requests/{id}/dispatch"), &json!({}));
+        assert_eq!(dispatch_step(&api, &id).status, 200);
     }
     let retry = file_audit(&api, &a, "audit-paid", &commit);
     assert_eq!(retry.status, 200, "{}", retry.text());
@@ -1033,8 +1057,7 @@ fn authority_payment_usage_and_eula_provenance_hold_for_blueprint_audits() {
         &format!("/v1/requests/{id}/usage"),
         &json!({ "quantity": 1 }),
     );
-    assert_eq!(posted.status, 200, "{}", posted.text());
-    assert_eq!(posted.json()["replayed"], true);
+    assert_eq!(posted.status, 404, "{}", posted.text());
     assert_eq!(ledger(&mut api.db, &usage_key), vec!["5".to_string()]);
     assert_eq!(
         a.get(&api, &format!("/v1/requests/{id}/dispatch")).json()["attempts"],

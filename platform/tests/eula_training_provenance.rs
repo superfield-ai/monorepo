@@ -92,8 +92,146 @@ fn platform_cmd(exe: &Path, pg: &TestPg, db: &str, data_dir: &Path) -> Command {
             "PLATFORM_DB_TIMEOUT_SECS",
             melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
         )
+        // Audit results come only from the dispatcher, so every server here dispatches to the test's executor.
+        // The sweep waits an hour: the tests step it as the operator.
+        .env("PLATFORM_EXECUTOR_URL", executor_url())
+        .env("PLATFORM_EXECUTOR_TIMEOUT_SECS", "10")
+        .env("PLATFORM_DISPATCH_CLAIM_TTL_SECS", "30")
+        .env("PLATFORM_DISPATCH_INTERVAL_SECS", "3600")
         .stderr(Stdio::null());
     cmd
+}
+
+// ---- The executor in the test process ----
+
+/// A fake executor shared by every server in this test process. It accepts each operation and reports it
+/// succeeded at once, echoing the pinned versions, with no artifacts.
+fn executor_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
+            Default::default();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let accepted = accepted.clone();
+                std::thread::spawn(move || exec_serve(stream, &accepted));
+            }
+        });
+        url
+    })
+}
+
+fn exec_respond(stream: &mut std::net::TcpStream, status: u16, body: &Value) {
+    use std::io::Write;
+    let text = body.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    );
+}
+
+fn exec_serve(
+    mut stream: std::net::TcpStream,
+    accepted: &std::sync::Mutex<std::collections::HashMap<String, Value>>,
+) {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let (method, path) = (
+        parts.next().unwrap_or("").to_string(),
+        parts.next().unwrap_or("").to_string(),
+    );
+    let mut length = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method.as_str(), segments.as_slice()) {
+        ("POST", ["operations"]) => {
+            let op: Value = serde_json::from_slice(&body).unwrap();
+            let id = op["operation_id"].as_str().unwrap().to_string();
+            accepted.lock().unwrap().entry(id.clone()).or_insert(op);
+            exec_respond(&mut stream, 202, &json!({ "operation_id": id }));
+        }
+        ("GET", ["operations", id]) => {
+            let op = accepted.lock().unwrap().get(*id).cloned();
+            match op {
+                Some(op) => exec_respond(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "operation_id": id,
+                        "status": "succeeded",
+                        "tool_version": op["tool_version"],
+                        "policy_version": op["policy_version"],
+                        "commit_sha": op["commit_sha"],
+                        "manifest_digest": op["manifest_digest"],
+                        "summary": "audit finished",
+                        "logs": "evaluated\n",
+                        "artifacts": [],
+                        "inventory": { "children": [], "credential_grants": [] },
+                    }),
+                ),
+                None => exec_respond(&mut stream, 404, &json!({ "error": "not_found" })),
+            }
+        }
+        ("POST", ["operations", id, "cancel"]) => exec_respond(
+            &mut stream,
+            200,
+            &json!({ "canceled": true, "operation_id": id }),
+        ),
+        _ => exec_respond(&mut stream, 404, &json!({ "error": "not_found" })),
+    }
+}
+
+/// Run an audit to its result the only way one gets a result: the operator steps the dispatcher, which submits
+/// it to the executor and records the executor's report. No customer route publishes a result.
+fn run_audit(api: &Api, request_id: &str) {
+    let operator = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        Some(TOKEN),
+        None,
+        &[],
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(operator.status, 201, "{}", operator.body);
+    let operator = operator.json()["token"].as_str().unwrap().to_string();
+    for _ in 0..20 {
+        let step = call(
+            &format!("{}/v1/requests/{request_id}/dispatch", api.origin),
+            "POST",
+            Some(&operator),
+            None,
+            &[],
+            None,
+        );
+        assert_eq!(step.status, 200, "{}", step.body);
+        if step.json()["status"] == "succeeded" {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("audit {request_id} never succeeded");
 }
 
 impl Drop for Api {
@@ -309,8 +447,6 @@ fn setup_repo_and_project(api: &Api, a: &Agent, scratch: &Dir) -> String {
     sha
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this test produces audit results by posting the caller's
-// `/v1/requests/:id/publish`; drive the dispatcher to publish them instead.
 #[test]
 fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     let pg = melt_runtime::testpg::start();
@@ -408,22 +544,8 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     assert_eq!(audit1.status, 201, "{}", audit1.body);
     let req1_id = audit1.json()["request_id"].as_str().unwrap().to_string();
 
-    // Publish results for audit 1
-    let pub1 = call(
-        &format!("{}/v1/requests/{req1_id}/publish", api.origin),
-        "POST",
-        Some(&a.token),
-        None,
-        &[],
-        Some(&json!({
-            "status": "succeeded",
-            "incarnation": "1",
-            "summary": "Audit run 1 complete",
-            "logs": "Audit rules evaluated cleanly.",
-            "artifacts": []
-        })),
-    );
-    assert_eq!(pub1.status, 201, "{}", pub1.body);
+    // The dispatcher records audit 1's result.
+    run_audit(&api, &req1_id);
 
     // Retrieve results for audit 1 and verify consent lineage / rights provenance
     let res1 = call(
@@ -559,21 +681,7 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     assert_eq!(audit2.status, 201, "{}", audit2.body);
     let req2_id = audit2.json()["request_id"].as_str().unwrap().to_string();
 
-    let pub2 = call(
-        &format!("{}/v1/requests/{req2_id}/publish", api.origin),
-        "POST",
-        Some(&a.token),
-        None,
-        &[],
-        Some(&json!({
-            "status": "succeeded",
-            "incarnation": "1",
-            "summary": "Audit run 2 complete",
-            "logs": "Strict checks completed.",
-            "artifacts": []
-        })),
-    );
-    assert_eq!(pub2.status, 201, "{}", pub2.body);
+    run_audit(&api, &req2_id);
 
     let res2 = call(
         &format!("{}/v1/requests/{req2_id}/results", api.origin),
@@ -730,9 +838,7 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     assert_eq!(sf_json["withdrawn"], true);
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: publishes through the caller `/publish` route; switch to a
-// dispatcher-published result.
-/// One tenant's agent with one published audit result under an accepted EULA.
+/// One tenant's agent with one audit result, recorded by the dispatcher, under an accepted EULA.
 fn tenant_with_audit(api: &Api, tag: &str) -> (Agent, String) {
     let a = claim(&api.origin);
     let version = call(
@@ -768,21 +874,7 @@ fn tenant_with_audit(api: &Api, tag: &str) -> (Agent, String) {
     );
     assert_eq!(audit.status, 201, "{}", audit.body);
     let request_id = audit.json()["request_id"].as_str().unwrap().to_string();
-    let publish = call(
-        &format!("{}/v1/requests/{request_id}/publish", api.origin),
-        "POST",
-        Some(&a.token),
-        None,
-        &[],
-        Some(&json!({
-            "status": "succeeded",
-            "incarnation": "1",
-            "summary": format!("private findings of tenant {tag}"),
-            "logs": "evaluated",
-            "artifacts": []
-        })),
-    );
-    assert_eq!(publish.status, 201, "{}", publish.body);
+    run_audit(api, &request_id);
     (a, request_id)
 }
 

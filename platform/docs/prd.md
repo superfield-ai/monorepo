@@ -66,7 +66,6 @@ A customer may use any one-off service without Melt. A Melt application on manag
 ## Requirements
 
 <!-- SCOUT(docs-reconcile-canonical-documents-with-code) DOC: P15 in the table below says a browser receives its "organization-assigned audience role"; the code has one role, `billing`, given by the pairing the agent holds (onboarding.md "Browser roles"); reconcile P15 with that. -->
-<!-- SCOUT(platform-remove-caller-as-executor-routes) DOC: row P6 below says the customer can publish artifacts; only the dispatcher publishes after this change, so reword it to retrieve only (an owner decision recorded in this canonical PRD). -->
 
 | ID | Requirement and acceptance evidence |
 |---|---|
@@ -75,7 +74,7 @@ A customer may use any one-off service without Melt. A Melt application on manag
 | P3 | Audit output cites an immutable Blueprint release and exact source commit. Findings distinguish deterministic rule checks from model judgment and include inspectable evidence. |
 | P4 | Model-assisted architecture advice is grounded in retrieved Blueprint rules and tenant-authorized code. Training or distillation uses only source and outputs covered by the accepted general EULA's training grant, until the user withdraws that grant. Withdrawal excludes the covered data from future training, including previously collected data; existing trained models need not be retired or untrained. Acceptance and withdrawal have inspectable versioned records. One customer's private code never enters another customer's model context through this training grant. See [Training permission](#training-permission). |
 | P5 | CI runs alone, with commit-bound results and protected execution. A green status cannot be asserted by a customer workload or stale job. |
-| P6 | On-demand tasks, audits, and CI runs have explicit runtime, resource, network, credential, and versioned retention limits. The customer can publish and retrieve bounded, content-verified artifacts and logs scoped to tenant/project/request/incarnation, with auditable cleanup and no raw secrets or host paths returned. |
+| P6 | On-demand tasks, audits, and CI runs have explicit runtime, resource, network, credential, and versioned retention limits. The customer can retrieve bounded, content-verified artifacts and logs scoped to tenant/project/request/incarnation, which only the dispatcher publishes from the executor's report (owner decision, 13 November 2026, from review finding PLAT-N-1), with auditable cleanup and no raw secrets or host paths returned. |
 | P7 | A deployment specifies an artifact digest, runtime class, resources, network exposure, database attachment, health contract, and rollback target. Operations are observable and reversible. |
 | P8 | Telemetry has tenant-scoped collection and retention. `melt` can emit native telemetry; other workloads use documented open protocols. |
 | P9 | Secrets are issued by CCSD under scoped policy. Secret values do not enter source control, audit reports, job logs, or model prompts. |

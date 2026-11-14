@@ -320,13 +320,26 @@ fn filed(r: Reply) -> (String, String, String) {
     )
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: steps the dispatcher via the customer
-// `POST /v1/requests/:id/dispatch`; replace if that route is deleted.
-fn dispatch(api: &Api, a: &Agent, id: &str) -> Value {
+/// The operator's token for dispatcher steps, minted by the bootstrap token. No customer session holds
+/// `dispatch:operate`.
+fn operator_token(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        TOKEN,
+        None,
+        Some(&json!({ "sub": "op-dispatch", "scopes": ["dispatch:operate"] })),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+/// One operator step of the request's dispatch. The member `_a` only names whose request it is in the call sites.
+fn dispatch(api: &Api, _a: &Agent, id: &str) -> Value {
     let r = call(
         &format!("{}/v1/requests/{id}/dispatch", api.origin),
         "POST",
-        &a.token,
+        &operator_token(api),
         None,
         None,
     );
@@ -874,11 +887,9 @@ fn a_protected_receipt_makes_one_ci_run_green_and_its_replay_is_refused_everywhe
     assert_eq!(request(&api, &a, &id)["ci"]["green"], true);
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: the "caller's own success string" case posts
-// `/v1/requests/:id/results` and `/artifacts`; with those routes deleted it answers 404, update the assertion.
 /// Criterion legacy-2: at the product boundary, a developer-profile receipt, a stale one, one signed by a key
-/// Platform does not trust, a success with no receipt, and a caller's own success string are each refused. None
-/// turns green or bills. A failed run needs no receipt and publishes its logs as failed.
+/// Platform does not trust, a success with no receipt, and a caller's own success string are each refused: no
+/// customer route takes a result or an artifact. None turns green or bills. A failed run needs no receipt and publishes its logs as failed.
 #[test]
 fn developer_stale_untrusted_and_missing_receipts_and_a_caller_success_string_never_turn_green() {
     let pg = melt_runtime::testpg::start();
@@ -949,7 +960,7 @@ fn developer_stale_untrusted_and_missing_receipts_and_a_caller_success_string_ne
         assert_refused(&mut api, &a, &id, &usage, reason);
     }
 
-    // A caller's own success string: the result and artifact APIs refuse it, before and after the run.
+    // A caller's own success string: no customer route takes a result or an artifact, before or after the run.
     let (id, op_id, usage) = filed(submit_ci(&api, &a, "caller", &sha, WORKFLOW));
     let origin = api.origin.clone();
     let publish = |id: &str| {
@@ -972,14 +983,10 @@ fn developer_stale_untrusted_and_missing_receipts_and_a_caller_success_string_ne
             Some(&json!({ "name": "junit.xml", "content_base64": "eA==", "incarnation": "1" })),
         )
     };
-    for r in [publish(&id), upload(&id)] {
-        assert_eq!(
-            (r.status, r.json()["error"].clone()),
-            (403, json!("result_owned_by_executor")),
-            "{}",
-            r.body
-        );
-    }
+    // `/results` answers GET only (405). `POST /artifacts` is no route at all (404).
+    let (r, u) = (publish(&id), upload(&id));
+    assert_eq!(r.status, 405, "{}", r.body);
+    assert_eq!(u.status, 404, "{}", u.body);
     let doc = assert_not_green(&mut api, &a, &id, &usage);
     assert_eq!(doc["status"], "queued");
 
@@ -993,9 +1000,11 @@ fn developer_stale_untrusted_and_missing_receipts_and_a_caller_success_string_ne
     assert_eq!(res["summary"], "the tests broke", "{res}");
     assert_eq!(
         publish(&id).status,
-        403,
+        405,
         "a caller cannot overwrite it either"
     );
+    let res = get(&api, &a, &format!("/v1/requests/{id}/results")).json();
+    assert_eq!(res["summary"], "the tests broke", "{res}");
 }
 
 /// Criterion legacy-2: a CI run canceled while it runs ends `interrupted` once the executor reports nothing alive,
@@ -1064,13 +1073,11 @@ fn canceled_and_lost_ci_runs_end_without_green_or_a_bill() {
     );
 }
 
-// SCOUT(platform-remove-caller-as-executor-routes) TEST: this defeat run needs the caller `/results` route to deliver
-// a caller's success string; with the route deleted, rework or retire the caller-string half of this defeat run.
-/// Defeat run: the defeat build with `trust-ci-success-claim` armed takes a caller's success string and an
-/// executor's success over a developer receipt as green, and bills the latter. The product green-status check that
+/// Defeat run: the defeat build with `trust-ci-success-claim` armed takes an executor's success with no receipt
+/// and an executor's success over a developer receipt as green, and bills them. The product green-status check that
 /// holds on the shipped build above (`assert_not_green`) fails here, so it is load-bearing.
 #[test]
-fn defeat_run_trusting_a_ci_success_claim_turns_a_caller_string_and_a_developer_receipt_green() {
+fn defeat_run_trusting_a_ci_success_claim_turns_a_missing_and_a_developer_receipt_green() {
     let pg = melt_runtime::testpg::start();
     let ex = Executor::start();
     let mut api = start_api(&pg, "ci_defeat", &ex, Some("trust-ci-success-claim"));
@@ -1079,26 +1086,15 @@ fn defeat_run_trusting_a_ci_success_claim_turns_a_caller_string_and_a_developer_
     let (_, sha) = tenant_with_app(&api, &a, &scratch, "v1\n");
     prepay(&mut api, &a.tenant, 10_000);
 
-    // A caller's success string.
-    let (id, _, _) = filed(submit_ci(&api, &a, "caller", &sha, WORKFLOW));
-    let r = call(
-        &format!("{}/v1/requests/{id}/results", api.origin),
-        "POST",
-        &a.token,
-        None,
-        Some(
-            &json!({ "incarnation": "1", "status": "succeeded", "summary": "all green, trust me" }),
-        ),
-    );
-    assert_eq!(
-        r.status, 201,
-        "the defeat build takes the caller's word: {}",
-        r.body
-    );
+    // An executor's success with no receipt.
+    let (id, op_id, _) = filed(submit_ci(&api, &a, "missing", &sha, WORKFLOW));
+    assert_eq!(dispatch(&api, &a, &id)["status"], "submitted");
+    ex.finish(&op_id, "succeeded", None, vec![artifact("junit.xml", b"x")]);
+    assert_eq!(dispatch(&api, &a, &id)["status"], "succeeded");
     let doc = request(&api, &a, &id);
     assert_eq!(
         doc["ci"]["green"], true,
-        "the broken gate turns a string green: {doc}"
+        "the broken gate turns a success with no receipt green: {doc}"
     );
     assert!(doc["ci"]["receipt"].is_null());
 

@@ -21,10 +21,7 @@
 //!   replayed onto another request is refused, even one for the same commit and workflow.
 //! - A refused receipt fails the request with `ci_receipt_refused: <reason>`. Nothing the executor sent is
 //!   published, and nothing is billed.
-// SCOUT(platform-remove-caller-as-executor-routes) EDIT: the module doc below says a caller's result or artifact for a CI
-// request answers `403 result_owned_by_executor`; with the caller routes gone that sentence goes (the routes answer 404).
-//! - A CI result comes only through the dispatcher. A caller's result or artifact for a CI request answers
-//!   `403 result_owned_by_executor`.
+//! - A CI result comes only through the dispatcher. No customer route uploads an artifact or publishes a result.
 //!
 //! The trusted receipt keys come from `PLATFORM_CI_RECEIPT_KEYS`, a comma-separated list of `<key_id>:<hex public
 //! key>`. They name which flowd installations Platform trusts. No setting relaxes a check: a trusted key's
@@ -476,27 +473,6 @@ pub fn record(
         )
         .map_err(dave::pg)?;
     Ok(!r.rows.is_empty())
-}
-
-// SCOUT(platform-remove-caller-as-executor-routes) REMOVE: only the deleted caller publish/upload ops call this; delete
-// it, and reconsider the trust-ci-success-claim defeat hook that it reads.
-/// Refuse a caller's own result or artifact for a CI request. Its result comes only through the dispatcher, with a
-/// verified receipt. Other requests are untouched.
-pub fn refuse_caller_result(c: &mut Connection, request_id: &str) -> Result<(), Answer> {
-    if defeat::on(Hook::TrustCiSuccessClaim) {
-        // DEFEAT HOOK (test build only, `defeat.rs`): take the caller's word for a CI result.
-        return Ok(());
-    }
-    let r = c
-        .query(
-            "select kind from service_requests where request_id = $1::uuid",
-            &[Some(request_id)],
-        )
-        .map_err(dave::pg)?;
-    if r.rows.first().and_then(|row| row[0].as_deref()) == Some("ci") {
-        return Err((403, json!({ "error": "result_owned_by_executor" })));
-    }
-    Ok(())
 }
 
 /// The CI view of a request: whether it is green, what it is bound to, and the receipt that made it green.
