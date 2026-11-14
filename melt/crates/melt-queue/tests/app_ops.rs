@@ -343,7 +343,11 @@ fn a_bound_worker_with_a_live_claim_reaches_the_handler_with_its_binding_and_tas
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].binding, binding(AGENT, WORKER));
     assert_eq!(calls[0].task_id, task);
-    assert_eq!(calls[0].body, req);
+    // The handler gets the binding and no scope field of the body.
+    assert_eq!(
+        calls[0].body,
+        json!({ "task_id": task, "token": token, "page": 7 })
+    );
 }
 
 #[test]
@@ -393,10 +397,11 @@ fn wrong_worker_case(env: &Env) -> Result<(), String> {
             "B as itself: expected 409 invalid_token, got {status} {body}"
         ));
     }
+    // A body field cannot name another scope: the call runs as B, and B holds no claim of A's task.
     let (status, body) = call(&other, OP, &request(AGENT, WORKER, &task, &token));
-    if (status, error_code(&body)) != (403, "worker_mismatch") {
+    if (status, error_code(&body)) != (409, "invalid_token") {
         return Err(format!(
-            "B as A: expected 403 worker_mismatch, got {status} {body}"
+            "B as A: expected 409 invalid_token, got {status} {body}"
         ));
     }
     if env.handler_calls() != 0 {

@@ -604,7 +604,9 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         Err(ApiError::Rejected(_))
     ));
 
-    // Worker B spoofing Worker A's scope on register, activity, claim, wake, and drain is refused with 403.
+    // A worker body cannot name another scope: the server reads the tenant, agent type, worker id and incarnation of
+    // a worker op from the caller's certificate and never from the body. Worker B names worker A's scope, and
+    // other scopes, on a claim. Each call runs as worker B, which holds no registration, so the task stays pending.
     let api_b_spoofing_a = QuicWorkerApi::connect(
         env.addr(),
         "localhost",
@@ -614,30 +616,25 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
     )
     .unwrap();
     let task_id = env.enqueue("coder", "spoof-target-1");
-
-    assert!(matches!(
-        api_b_spoofing_a.register("coder", &id_a, 2),
-        Err(ApiError::Rejected(_))
-    ));
-    assert!(matches!(
-        api_b_spoofing_a.report_activity(&melt_worker::ActivityReport {
-            agent_type: "coder".into(),
-            identity: id_a.clone(),
-            seq: 2,
-            state: melt_worker::Lifecycle::Draining,
-            claim_ids: vec![],
-            free_slots: 0,
-        }),
-        Err(ApiError::Rejected(_))
-    ));
-    assert!(matches!(
-        api_b_spoofing_a.claim_registered("coder", &id_a, 30),
-        Err(ApiError::Rejected(_))
-    ));
-    assert!(matches!(
-        api_b_spoofing_a.wait_wake("coder", &id_a, Duration::from_millis(50)),
-        Err(ApiError::Rejected(_))
-    ));
+    for named in [
+        json!({ "tenant": "tenant_a", "agent_type": "coder", "worker_id": "worker-a", "incarnation": "inc-a1" }),
+        json!({ "tenant": "tenant_b", "agent_type": "coder", "worker_id": "worker-a", "incarnation": "inc-a1" }),
+        json!({ "tenant": "tenant_a", "agent_type": "reviewer", "worker_id": "worker-a", "incarnation": "inc-a1" }),
+        json!({ "tenant": "tenant_a", "agent_type": "coder", "worker_id": "worker-a", "incarnation": "inc-spoofed" }),
+    ] {
+        let mut body = named.clone();
+        body["claim_secs"] = json!(30);
+        let (st, reply) = api_b_spoofing_a.raw_call(OP_CLAIM, &body).unwrap();
+        assert!(
+            st != 200 || reply["task"].is_null(),
+            "worker B must not take a task by naming another scope: {named} -> {st} {reply}"
+        );
+        assert_eq!(
+            env.task_status(&task_id),
+            ("pending".into(), None),
+            "{named}"
+        );
+    }
     let (drain_status, _) = api_b_spoofing_a
         .raw_call(
             OP_DRAIN,
@@ -653,34 +650,6 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
         drain_status, 403,
         "a worker certificate must never be allowed to drain another worker"
     );
-
-    // Worker A spoofing another tenant, another agent_type, or another incarnation is refused with 403.
-    for bad_body in [
-        json!({
-            "tenant": "tenant_b",
-            "agent_type": "coder",
-            "worker_id": "worker-a",
-            "incarnation": "inc-a1",
-            "claim_secs": 30,
-        }),
-        json!({
-            "tenant": "tenant_a",
-            "agent_type": "reviewer",
-            "worker_id": "worker-a",
-            "incarnation": "inc-a1",
-            "claim_secs": 30,
-        }),
-        json!({
-            "tenant": "tenant_a",
-            "agent_type": "coder",
-            "worker_id": "worker-a",
-            "incarnation": "inc-spoofed",
-            "claim_secs": 30,
-        }),
-    ] {
-        let (st, _) = api_a.raw_call(OP_CLAIM, &bad_body).unwrap();
-        assert_eq!(st, 403, "mismatched scope must be refused: {bad_body}");
-    }
 
     // Controller from tenant_b attempting to drain worker-a in tenant_a is refused with 403.
     let ctrl_b = QuicControllerClient::connect(
@@ -698,19 +667,36 @@ fn caller_binding_blocks_spoofing_across_tenant_type_worker_and_incarnation_with
 
     // Confirm the task is still untouched in pending and worker-a is still Accepting!
     assert_eq!(env.task_status(&task_id), ("pending".into(), None));
-    assert!(env.handler.rejected_calls() >= 8);
+    assert!(env.handler.rejected_calls() >= 2);
 
-    // --- DEFEAT RUN 1: Remove caller/incarnation authorization before queue calls ---
-    // With caller binding disabled, worker-b spoofing worker-a's identity steals the foreign claim!
+    // --- DEFEAT RUN 1: read the scope from the body again ---
+    // With caller binding disabled, worker-b naming worker-a's scope in the body takes worker-a's claim!
     env.handler.set_enforce_caller_binding(false);
-    let foreign_claim = api_b_spoofing_a
-        .claim_registered("coder", &id_a, 30)
-        .expect("without caller binding, spoofed claim succeeds")
-        .expect("foreign task stolen by spoofing caller");
+    let (st, stolen) = api_b_spoofing_a
+        .raw_call(
+            OP_CLAIM,
+            &json!({
+                "tenant": "tenant_a",
+                "agent_type": "coder",
+                "worker_id": "worker-a",
+                "incarnation": "inc-a1",
+                "claim_secs": 30,
+            }),
+        )
+        .unwrap();
+    assert_eq!(st, 200, "{stolen}");
     assert_eq!(
-        foreign_claim.id, task_id,
-        "defeat run detected foreign claim stolen when caller/incarnation binding is removed"
+        stolen["task"]["id"], task_id,
+        "defeat run detected foreign claim stolen when the scope is read from the body again"
     );
+    struct Stolen {
+        id: String,
+        token: String,
+    }
+    let foreign_claim = Stolen {
+        id: stolen["task"]["id"].as_str().unwrap().into(),
+        token: stolen["task"]["token"].as_str().unwrap().into(),
+    };
 
     // Restore caller/incarnation binding: worker-b cannot even heartbeat or complete the stolen claim
     // using its own identity because verify_claim_owner sees claimed_by = worker-a != worker-b!

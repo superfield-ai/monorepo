@@ -31,8 +31,12 @@
 //! App ops ([`WorkerApiHandler::register_app_op`]) let an app serve its own buffered operations to a database-free
 //! worker. Melt binds the caller with the same `authorize_worker_call` as every built-in worker op, refuses an agent
 //! type the op does not allow, and runs the same live-claim proof as both payload directions, all before the app's
-//! handler runs. The handler gets the bound [`WorkerBinding`], the proven task id and the JSON body. A name can
+//! handler runs. The handler gets the bound [`WorkerBinding`], the proven task id and the JSON body, without any scope field the body named. A name can
 //! never shadow a built-in op, and an unregistered name still answers `404 unsupported_op`.
+//!
+//! A worker op takes its tenant, agent type, worker id and incarnation from the caller's certificate binding, never from
+//! the body or the payload header. Controller and enrollment ops (`pending`, `workers`, `idle`, `enroll`, `revoke`,
+//! `drain`, `finish`) name a target in the body, which is not a copy of the caller.
 //!
 //! `worker.audit` records a worker's hash-only account of one task run in the durable audit log. It binds the caller
 //! like every worker op, refuses a task another worker holds (`403 claim_owner_mismatch`), and refuses a token that is
@@ -773,30 +777,28 @@ impl WorkerApiHandler {
         json_response(status, json!({ "error": code, "message": message }))
     }
 
+    /// The caller's worker scope, taken from its enrolled certificate and never from the request. A body that
+    /// names a tenant, agent type, worker id or incarnation is not read for them on a release build: the call runs
+    /// as the bound worker or, when no worker is bound to the certificate, is refused (`401`). `require_incarnation`
+    /// refuses a binding that carries no incarnation (`400 invalid_incarnation`).
+    #[cfg_attr(
+        not(any(test, feature = "defeat")),
+        allow(
+            unused_variables,
+            reason = "the body is read only by the defeat switch"
+        )
+    )]
     fn authorize_worker_call(
         &self,
         peer: &Peer,
-        claimed: &WorkerBinding,
+        req: &Value,
         require_incarnation: bool,
     ) -> Result<WorkerBinding, (u16, Vec<u8>)> {
-        if !valid_tenant(&claimed.tenant) {
-            return Err(self.reject(400, "invalid_tenant", "bad tenant identifier"));
-        }
-        if !valid_agent_type(&claimed.agent_type) {
-            return Err(self.reject(400, "invalid_agent_type", "bad agent type"));
-        }
-        if claimed.worker_id.is_empty() || claimed.worker_id.len() > 128 {
-            return Err(self.reject(400, "invalid_worker_id", "bad worker id"));
-        }
-        if require_incarnation
-            && (claimed.incarnation.is_empty() || claimed.incarnation.len() > 128)
-        {
-            return Err(self.reject(400, "invalid_incarnation", "incarnation is required"));
-        }
-        // The defeat bypass exists only under cfg(test) or the `defeat` feature: no release build has an unauthenticated path.
+        // The defeat bypass exists only under cfg(test) or the `defeat` feature: no release build has an unauthenticated
+        // path, or a path that takes its scope from the body. It reads the scope from the body again.
         #[cfg(any(test, feature = "defeat"))]
         if !self.enforce_caller_binding_on() {
-            return Ok(claimed.clone());
+            return Ok(body_scope(req));
         }
         let Some(bound) = self
             .workers_by_peer
@@ -811,34 +813,11 @@ impl WorkerApiHandler {
                 "peer certificate is not enrolled as a worker",
             ));
         };
-        if bound.tenant != claimed.tenant {
+        if require_incarnation && bound.incarnation.is_empty() {
             return Err(self.reject(
-                403,
-                "tenant_mismatch",
-                "caller certificate is not bound to this tenant",
-            ));
-        }
-        if bound.agent_type != claimed.agent_type {
-            return Err(self.reject(
-                403,
-                "type_mismatch",
-                "caller certificate is not bound to this agent type",
-            ));
-        }
-        if bound.worker_id != claimed.worker_id {
-            return Err(self.reject(
-                403,
-                "worker_mismatch",
-                "caller certificate is not bound to this worker id",
-            ));
-        }
-        if (require_incarnation || !bound.incarnation.is_empty() || !claimed.incarnation.is_empty())
-            && bound.incarnation != claimed.incarnation
-        {
-            return Err(self.reject(
-                403,
-                "incarnation_mismatch",
-                "caller certificate is not bound to this incarnation",
+                400,
+                "invalid_incarnation",
+                "the caller certificate is bound to no incarnation",
             ));
         }
         let current = self
@@ -932,38 +911,34 @@ impl WorkerApiHandler {
                 )
             }
         };
-        let scope = WorkerBinding {
-            tenant: str_field(&req, "tenant"),
-            agent_type: str_field(&req, "agent_type"),
-            worker_id: str_field(&req, "worker_id"),
-            incarnation: str_field(&req, "incarnation"),
-        };
+        // The target of a controller or enrollment op. A worker op never reads it: its scope is the certificate's.
+        let scope = body_scope(&req);
 
         match head.op.as_str() {
-            OP_REGISTER => self.handle_register(&peer, &scope, &req),
-            OP_ACTIVITY => self.handle_activity(&peer, &scope, &req),
-            OP_CLAIM => self.handle_claim(&peer, &scope, &req),
+            OP_REGISTER => self.handle_register(&peer, &req),
+            OP_ACTIVITY => self.handle_activity(&peer, &req),
+            OP_CLAIM => self.handle_claim(&peer, &req),
             OP_PENDING => self.handle_pending(&peer, &scope),
             OP_WORKERS => self.handle_workers(&peer, &scope),
             OP_IDLE => self.handle_idle(&peer, &scope, &req),
             OP_DRAIN => self.handle_drain(&peer, &scope),
             OP_FINISH => self.handle_finish(&peer, &scope, &req),
-            OP_WAKE => self.handle_wake(&peer, &scope, &req),
-            OP_START => self.handle_start(&peer, &scope, &req),
-            OP_HEARTBEAT => self.handle_heartbeat(&peer, &scope, &req),
-            OP_SUBMITTING => self.handle_submitting(&peer, &scope, &req),
-            OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
-            OP_FAIL => self.handle_fail(&peer, &scope, &req),
-            OP_PARK => self.handle_park(&peer, &scope, &req),
-            OP_AUDIT => self.handle_audit(&peer, &scope, &req),
-            OP_TELEMETRY => self.handle_telemetry(&peer, &scope, &req),
+            OP_WAKE => self.handle_wake(&peer, &req),
+            OP_START => self.handle_start(&peer, &req),
+            OP_HEARTBEAT => self.handle_heartbeat(&peer, &req),
+            OP_SUBMITTING => self.handle_submitting(&peer, &req),
+            OP_COMPLETE => self.handle_complete(&peer, &req),
+            OP_FAIL => self.handle_fail(&peer, &req),
+            OP_PARK => self.handle_park(&peer, &req),
+            OP_AUDIT => self.handle_audit(&peer, &req),
+            OP_TELEMETRY => self.handle_telemetry(&peer, &req),
             OP_ENROLL => self.handle_enroll(&peer, &scope, &req),
             OP_REVOKE => self.handle_revoke(&peer, &scope, &req),
             OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
                 400,
                 json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
             ),
-            op => self.handle_app_op(&peer, &scope, op, req),
+            op => self.handle_app_op(&peer, op, req),
         }
     }
 
@@ -1004,13 +979,7 @@ impl WorkerApiHandler {
     /// Serve one app op. Every refusal comes before the app's handler runs, in this order: an unregistered name
     /// (`404 unsupported_op`), the caller binding (`401`/`403`, as for every built-in worker op), an agent type the
     /// op does not allow (`403 agent_type_not_allowed`), and the live-claim proof (`409 invalid_token`).
-    fn handle_app_op(
-        &self,
-        peer: &Peer,
-        scope: &WorkerBinding,
-        op: &str,
-        req: Value,
-    ) -> (u16, Vec<u8>) {
+    fn handle_app_op(&self, peer: &Peer, op: &str, mut req: Value) -> (u16, Vec<u8>) {
         let Some((agent_types, handler)) = self
             .app_ops
             .read()
@@ -1023,7 +992,7 @@ impl WorkerApiHandler {
                 json!({ "error": "unsupported_op", "message": "unknown worker API operation" }),
             );
         };
-        let bound = match self.authorize_worker_call(peer, scope, !scope.incarnation.is_empty()) {
+        let bound = match self.authorize_worker_call(peer, &req, false) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1033,6 +1002,12 @@ impl WorkerApiHandler {
                 "agent_type_not_allowed",
                 "this operation is not offered to the caller's agent type",
             );
+        }
+        // The handler sees the bound scope in `binding`. A scope the body names is not passed on.
+        if let Some(map) = req.as_object_mut() {
+            for key in ["tenant", "agent_type", "worker_id", "incarnation"] {
+                map.remove(key);
+            }
         }
         let task_id = str_field(&req, "task_id");
         let token = str_field(&req, "token");
@@ -1056,8 +1031,8 @@ impl WorkerApiHandler {
         json_response(status, body)
     }
 
-    fn handle_register(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
-        let bound = match self.authorize_worker_call(peer, scope, true) {
+    fn handle_register(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, req, true) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1082,8 +1057,8 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_activity(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
-        let bound = match self.authorize_worker_call(peer, scope, true) {
+    fn handle_activity(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, req, true) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1154,9 +1129,8 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_claim(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
-        let require_inc = !scope.incarnation.is_empty();
-        let bound = match self.authorize_worker_call(peer, scope, require_inc) {
+    fn handle_claim(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, req, false) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1488,8 +1462,8 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_wake(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
-        let bound = match self.authorize_worker_call(peer, scope, true) {
+    fn handle_wake(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, req, true) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1629,11 +1603,10 @@ impl WorkerApiHandler {
     fn authorize_task_call(
         &self,
         peer: &Peer,
-        scope: &WorkerBinding,
+        req: &Value,
         task_id: &str,
     ) -> Result<WorkerBinding, (u16, Vec<u8>)> {
-        let require_inc = !scope.incarnation.is_empty();
-        let bound = self.authorize_worker_call(peer, scope, require_inc)?;
+        let bound = self.authorize_worker_call(peer, req, false)?;
         if self.enforce_caller_binding_on() {
             match self.queue.verify_claim_owner(
                 task_id,
@@ -1651,10 +1624,10 @@ impl WorkerApiHandler {
         Ok(bound)
     }
 
-    fn handle_start(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_start(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
-        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+        if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
         }
         match self.queue.start(&task_id, &token) {
@@ -1663,7 +1636,7 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_heartbeat(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_heartbeat(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
         let Some(extend_secs) = req
@@ -1676,7 +1649,7 @@ impl WorkerApiHandler {
                 json!({ "error": "invalid", "message": "extend_secs must be u32" }),
             );
         };
-        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+        if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
         }
         match self.queue.heartbeat(&task_id, &token, extend_secs) {
@@ -1685,10 +1658,10 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_submitting(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_submitting(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
-        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+        if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
         }
         match self.queue.submitting(&task_id, &token) {
@@ -1697,10 +1670,10 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_complete(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_complete(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
-        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+        if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
         }
         match self.queue.complete(&task_id, &token) {
@@ -1709,7 +1682,7 @@ impl WorkerApiHandler {
         }
     }
 
-    fn handle_fail(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_fail(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
         let error = str_field(req, "error");
@@ -1717,7 +1690,7 @@ impl WorkerApiHandler {
             .get("terminal")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+        if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
         }
         match self.queue.fail(&task_id, &token, &error, terminal) {
@@ -1729,7 +1702,7 @@ impl WorkerApiHandler {
     /// Serve one `worker.park`: the same caller binding and claim owner check as `worker.fail`, then the token
     /// guard of [`Queue::park`]. `wake_after_secs` must be a whole number of seconds, 0 to
     /// [`crate::MAX_PARK_SECS`].
-    fn handle_park(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_park(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
         let Some(wake_after_secs) = req
@@ -1742,7 +1715,7 @@ impl WorkerApiHandler {
                 json!({ "error": "invalid", "message": "wake_after_secs must be u32" }),
             );
         };
-        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+        if let Err(resp) = self.authorize_task_call(peer, req, &task_id) {
             return resp;
         }
         match self.queue.park(&task_id, &token, wake_after_secs) {
@@ -1756,8 +1729,8 @@ impl WorkerApiHandler {
     /// (`413 telemetry_batch_too_large`), a malformed or invalid row (`422 invalid_telemetry_row`), and the caller's
     /// rows per second (`429 telemetry_rate_limited`). Only a batch that passes all of them reaches the sink, stamped
     /// with the enrolled identity. The reply counts the rows the sink accepted and the rows it dropped (its queue full).
-    fn handle_telemetry(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
-        let bound = match self.authorize_worker_call(peer, scope, !scope.incarnation.is_empty()) {
+    fn handle_telemetry(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, req, false) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1801,10 +1774,10 @@ impl WorkerApiHandler {
     /// and the claim owner (`401`/`403`, as for `worker.complete`), the live-claim proof of `task_id` with `token`
     /// (`409 invalid_token`, [`crate::Queue::live_claim_task`]), a record agent type other than the bound one
     /// (`403 type_mismatch`), and a malformed hash (`400 invalid_hash`).
-    fn handle_audit(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+    fn handle_audit(&self, peer: &Peer, req: &Value) -> (u16, Vec<u8>) {
         let task_id = str_field(req, "task_id");
         let token = str_field(req, "token");
-        let bound = match self.authorize_task_call(peer, scope, &task_id) {
+        let bound = match self.authorize_task_call(peer, req, &task_id) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -1898,14 +1871,8 @@ impl WorkerApiHandler {
                 return json_response(400, json!({ "error": "bad_payload_header", "message": m }))
             }
         };
-        let scope = WorkerBinding {
-            tenant: str_field(&header, "tenant"),
-            agent_type: str_field(&header, "agent_type"),
-            worker_id: str_field(&header, "worker_id"),
-            incarnation: str_field(&header, "incarnation"),
-        };
-        // The caller is bound to its enrolled worker before any claim query runs.
-        let bound = match self.authorize_worker_call(&peer, &scope, !scope.incarnation.is_empty()) {
+        // The caller is bound to its enrolled worker before any claim query runs. The header names no scope.
+        let bound = match self.authorize_worker_call(&peer, &header, false) {
             Ok(b) => b,
             Err(resp) => return resp,
         };
@@ -2130,14 +2097,8 @@ impl WorkerApiHandler {
                 ))
             }
         };
-        let scope = WorkerBinding {
-            tenant: str_field(&req, "tenant"),
-            agent_type: str_field(&req, "agent_type"),
-            worker_id: str_field(&req, "worker_id"),
-            incarnation: str_field(&req, "incarnation"),
-        };
-        // The caller is bound to its enrolled worker before any claim query runs.
-        let bound = self.authorize_worker_call(&peer, &scope, !scope.incarnation.is_empty())?;
+        // The caller is bound to its enrolled worker before any claim query runs. The body names no scope.
+        let bound = self.authorize_worker_call(&peer, &req, false)?;
         let limits = self.payload_limits();
         let state = &self.payload;
         if state.open_streams.fetch_add(1, Ordering::SeqCst) >= limits.max_streams {
@@ -2462,6 +2423,17 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The scope a body names: the target of a controller or enrollment op, and under the defeat switch the claimed scope
+/// of a worker op.
+fn body_scope(v: &Value) -> WorkerBinding {
+    WorkerBinding {
+        tenant: str_field(v, "tenant"),
+        agent_type: str_field(v, "agent_type"),
+        worker_id: str_field(v, "worker_id"),
+        incarnation: str_field(v, "incarnation"),
+    }
 }
 
 fn str_field(v: &Value, key: &str) -> String {

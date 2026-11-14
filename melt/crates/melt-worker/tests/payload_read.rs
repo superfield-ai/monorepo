@@ -541,16 +541,14 @@ fn another_worker_cannot_read_a_task_it_does_not_hold() {
     let env = Env::new();
     other_worker_case(&env).unwrap();
 
-    // A certificate bound to worker C that claims to be worker A is refused by the caller binding, before any
-    // claim query.
+    // A certificate bound to worker C that claims to be worker A is not worker A: the scope is the certificate's, so
+    // the read runs as worker C, which holds no claim of the task.
     let task = env.claimed("spoofed");
     env.store(&task.id, 64 * 1024, 5);
     let c = env.other_worker("worker-c", binding("worker-c"), scope(WORKER));
-    let queries = env.handler.payload_claim_queries();
     let (r, out) = Env::read_with(&c, &task.id, &task.token, None);
-    assert!(rejected_with(&r, "worker_mismatch"), "{r:?}");
+    assert!(rejected_with(&r, "invalid_token"), "{r:?}");
     assert_eq!(out.len, 0);
-    assert_eq!(env.handler.payload_claim_queries(), queries);
     assert_eq!(env.untouched(), (0, 0));
 }
 
