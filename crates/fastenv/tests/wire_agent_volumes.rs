@@ -67,8 +67,6 @@ fn grant_of(granted: &[&str]) -> Grant {
         profiles: BTreeSet::new(),
         ceilings: Default::default(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
-        delegate: false,
     }
 }
 

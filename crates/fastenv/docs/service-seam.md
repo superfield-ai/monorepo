@@ -56,17 +56,18 @@ fastenv server speaks version 1.
 
 ## Transport
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: fastenv serve no longer binds this version 0 socket by default; say it is opt-in (or gone), ungated and has no line bound, and drop "The default is <root>/service/fastenv.sock". -->
-
-`fastenv serve [--socket PATH]` listens on a unix socket. The default is
-`<root>/service/fastenv.sock`. The socket is mode 0600, so only the owner
+`fastenv serve --socket PATH` listens on a unix socket, only when the operator
+opts in with `--socket`. There is no default path, and `fastenv serve` binds no
+version 0 socket without it. The seam is ungated: it takes no token and puts no
+bound on a request line. The socket is mode 0600, so only the owner
 connects. A connection carries any number of requests. Each request is one
 line of JSON. Each reply is one line of JSON, in order. `exec` blocks its
 connection until the task ends, so a caller opens one connection per task.
 
 A default build has no version 0 socket and no `--socket` flag. Its `fastenv
 serve` needs `--wire-socket` and `--wire-config`, and serves version 1 only. A
-build with the `redesign-pending` feature serves version 0 as above.
+build with the `redesign-pending` feature serves version 0 as above, on
+`--socket` only.
 
 ## Replies
 
@@ -311,8 +312,6 @@ Evidence is the unit and integration tests of `fastenv-backend-trait`
 They run against a test double and the migration provider. No fastenv server and
 no container ran for them.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: in the "Socket grant (socket_grant.rs)" row below, replace "Not wired to fastenv serve" and "delegation" with the new state: the version 0 socket is not bound by default, and delegation is deleted or names its caller. -->
-
 | Part                                                               | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Version negotiation, unknown version and field refusal             | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -324,7 +323,7 @@ no container ran for them.
 | Restart recovery (`recovery.rs`)                                   | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Corruption and competing roots                                     | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Domain watchdog (`watchdog.rs`)                                    | Implemented as a library and as a separate process: one locked, epoch-fenced watchdog per domain, fsynced deadline/cgroup enrollment pinned to the journal's process identity, acknowledgment before activation, enforcement through a re-checked pidfd, admission closed and jobs terminated when it is lost, and `unavailable`/`unknown` where a deadline cannot be established. `fastenv watchdog` starts it for a real server and a throwaway server starts its own. See "The independent domain watchdog, as implemented" and "Starting the domain watchdog"                                                                                      |
-| Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation. `fastenv serve` binds no version 0 socket by default, and `delegate_token` and `revoke_token` are deleted. See "Socket grant, as implemented"                                                                                                                                                                                                                                                                                                                                                                                     |
 | `unknown` for a lost reply, a mismatched reply, no resend          | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Bounded, cancellable streams with an explicit gap                  | Implemented as `Stream` and `StreamSender`, and served over the socket by `fastenv-wire-event-log-streams`: one connection per stream, durable cursors, explicit retention gaps, authority rechecked for the stream's life, and a slow reader bounded and charged. See "The wire event and log streams, as implemented"                                                                                                                                                                                                                                                                                                                                |
 | `events` and `logs` as a server (`wire_streams.rs`)                | Implemented and served: scoped by the authenticated principal and by the journal's record of which service an incarnation belongs to, 16 streams per principal, a ledger charge per stream, cancellation by closing the write half, and the redacted public stream as the only source of a log byte. `events` is advertised by every daemon; `logs` only where a capture spool is configured                                                                                                                                                                                                                                                           |
@@ -428,8 +427,6 @@ independent processes while the connection creator remains alive. It ran no
 container, no namespace launcher and no `fastenv serve`. It is developer-host
 (advisory) evidence.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: in the rules below, the "Delegation" and "revoke_token" sentences go if those verbs are deleted, and the "Requests" read list must drop list, adopt, diff and du and point to the one verb table (verb, read or mutation, charge). The `grant-wider-than-parent` and `delegation-not-granted` reasons in the error table further down (the "Delegation or budget rules" row) go with delegate_token too. -->
-
 Rules as implemented:
 
 - A token is `fgt1.<service generation>.<hex claims>.<hex HMAC-SHA256>`, the MAC
@@ -505,25 +502,31 @@ Rules as implemented:
   An incarnation the journal shows as exited, failed or removed ends its tokens
   on the next request, whether or not anyone called `retire_incarnation`.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: delete the Delegation and revoke_token sentences in the bullet below if those verbs go. -->
-
-- Delegation is the `delegate_token` request. The parent needs `delegate` in its
-  grant, which is false by default. A child grant that is not a subset of its
-  parent is refused (`grant-wider-than-parent`). It is never clamped. A child
-  names an enrolled principal and expires no later than its parent. The issue
-  is journaled (`Delegate` record, token ID only) before the token is returned.
-  A holder revokes itself or a token it issued with `revoke_token`.
+- Delegation has no wire verb: `delegate_token` and `revoke_token` are deleted.
+  `Authority::issue_child` is the library call. A child grant that is not a
+  subset of its parent is refused (`grant-wider-than-parent`). It is never
+  clamped. A child names an enrolled principal and expires no later than its
+  parent. The issue is journaled (`Delegate` record, token ID only) before the
+  token is returned. Only the operator or the server revokes a token
+  (`Authority::revoke`).
 - Budget: `mutation_budget` counts admitted mutations. A mutation is charged to
   the token and every ancestor under one lock, or to none. A charge is not
   refunded when the operation later fails.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: in the bullet below drop list, adopt, diff and du from the read list and point to the one verb table (verb, read or mutation, charge); drop the version 0 fork-ownership sentences too if fork leaves the gate table. -->
-
-- Requests: every operation named in the grant is checked, reads (`status`,
-  `list`, `adopt`, `events`, `logs`, `diff`, `du`) the same as mutations. A
-  scope is `(deployment_id, service_id)`. Image, endpoint, mount, tier, profile
+- Verbs: one function, `socket_grant::verb_of`, names the verb of a line. The
+  gate and the server both call it. A line names exactly one of a top-level `op`
+  (version 0), `body.op` or `query`, and a line that carries both a query and a
+  body op is refused (field `request`, reason `token-invalid`). Each verb has one
+  row in one table (`socket_grant::VERBS`): its name, whether it reads or
+  mutates, and what it charges. A mutation is charged to the budget and a read
+  is not. The agent volume `create`, `put` and `remove` are mutations. `attest`
+  is a read. A verb with no row is `operation-not-granted`. `fork`, `diff` and
+  `du` are rows for the version 0 seam only.
+- Requests: every operation named in the grant is checked, reads the same as
+  mutations. A scope is `(deployment_id, service_id)`. Image, endpoint, mount, tier, profile
   and per-request resource ceilings must each be named in the grant. A resource
-  with no ceiling in the grant is refused. A version 0 fork is owned by the
+  with no ceiling in the grant is refused. A version 0 fork (the
+  `redesign-pending` seam through `service::serve_gated`) is owned by the
   principal whose `fork` succeeded. Any other principal, and any fork the gate
   did not see created, is `scope-denied`.
 - Refused outright, in any grant: host hooks (`post_exit`, `hooks`,
@@ -545,14 +548,13 @@ refusals in the safe direction, and the owner has not ruled on the spelling:
 | `recovery-incomplete`, `persistence-failed`                                                                                     | Recovery has not completed, or the journal cannot take a record                   |
 | `peer-unverifiable`                                                                                                             | The peer is gone or cannot be pinned                                              |
 | `operation-not-granted`, `scope-denied`, `scope-required`, `not-granted`                                                        | The grant lacks the operation, the scope, a scope on the request, or a named item |
-| `grant-wider-than-parent`, `delegation-not-granted`, `ttl-invalid`, `budget-exhausted`                                          | Delegation or budget rules                                                        |
+| `grant-wider-than-parent`, `ttl-invalid`, `budget-exhausted`                                                                    | Delegation or budget rules                                                        |
 | `host-hook-refused`, `host-path-refused`, `host-account-unauthorized`, `reserved-attribute`, `unsupported-tier`, `not-enrolled` | The refused-outright list, an unenrolled principal, or a foreign host account     |
-
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: the first bullet below must say the ungated version 0 seam is no longer bound by fastenv serve by default (or is deleted). -->
 
 Not implemented by this feature, and not claimed:
 
-- The version 0 seam of `fastenv serve` does not use the gate. One operator
+- The version 0 seam does not use the gate, and `fastenv serve` does not bind it
+  unless `--socket` opts in. One operator
   command issues a token: `fastenv issue-watcher-token`, for CCSD's lifecycle
   watcher only ("The watcher token, as implemented"). Every other token is
   issued by the library (`Authority::issue_root`), `service::serve_gated` and the
@@ -1159,11 +1161,9 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 - `ns::FEATURES` now lists `pinned-root`. That is the launcher feature this build needs, so a stale installed
   launcher is detected and the grant-host test reports "not run" naming it.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: drop "also opens ... beside the existing fork and exec seam. Without both flags nothing changes" in the paragraph below; fastenv serve binds no version 0 socket by default. -->
-
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
-(`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
-flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
+(`service::bind`, `Server::serve`) on `PATH` (mode 0600). `fastenv serve` binds no version 0 socket by default.
+Without both flags it binds nothing. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
 `state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and three integrations:
 
 - `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
@@ -1889,14 +1889,13 @@ What each operation does:
 - `operation` returns the stored operation of a request ID under the presenting
   principal. A request the principal never made is `not_found`, never success.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: replace "the gate reads the operation from body.op or from query" with: one function names the verb of a line, the gate and the server both use it, and a line carrying both query and body.op is refused. -->
-
 Authority. Every request line presents a `fgt1` job token and is bound to the
 kernel's `SCM_CREDENTIALS` for the process that wrote that line, pinned through
 a pidfd (`socket_grant`). The principal, the scope, the image, the tier, the
 profile and every per-request ceiling come from the token's grant, never from
-the request. On a version 1 line the gate reads the operation from `body.op` or
-from `query`, and the tier, profile, image digest, egress, volumes and limits
+the request. On a version 1 line one function (`socket_grant::verb_of`) names the verb, and
+the gate and the server both use it. A line carrying both `query` and `body.op`
+is refused. The gate reads the tier, profile, image digest, egress, volumes and limits
 from `body.spec`, so a host hook, a host path, a host account, a reserved
 attribute (including inside the spec's own `env`, `labels` or `annotations`
 maps), an undeclared endpoint and the `trusted` tier are each refused by name.
@@ -1984,10 +1983,8 @@ Not implemented by this feature, and not claimed:
   buffers, and limit-event delivery. `prepare` takes the workload reservation
   and nothing else.
 
-<!-- SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: the bullet below "fastenv serve still serves version 0 only" must change: fastenv serve binds no version 0 socket by default and serves version 1 with --wire-socket. -->
-
-- No operator command issues a token, and `fastenv serve` still serves version 0
-  only. `service::serve_v1` takes a `Server` a caller built, and the only
+- No operator command issues a token. `fastenv serve` binds no version 0 socket
+  by default and serves version 1 with `--wire-socket`. `service::serve_v1` takes a `Server` a caller built, and the only
   callers are the tests above.
 - Grant-tier proof. `grant_host_the_v1_lifecycle_server_runs_a_real_service`
   has not run: it needs `FASTENV_HOST_GRANT=1` on a grant host, a `fastenv-ns`

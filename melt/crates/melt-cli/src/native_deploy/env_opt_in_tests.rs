@@ -450,8 +450,6 @@ pub(super) fn fastenv_for(dir: &Path, services: &[&str]) -> Fastenv {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted (melt builds fastenv's Grant).
-        delegate: false,
     };
     let token = auth
         .issue_root(PRINCIPAL, "job-melt-deploy", deploy, None, None)

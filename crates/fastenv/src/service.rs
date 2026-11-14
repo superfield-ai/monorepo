@@ -10,7 +10,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -33,13 +33,6 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
         .context("cannot restrict the socket to its owner")?;
     Ok(listener)
-}
-
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: once `fastenv serve` binds the
-// version 0 socket only on an explicit `--socket`, this default has no caller (main.rs Serve arm).
-/// The path of the socket under a data root, when the caller names none.
-pub fn default_socket(root: &Path) -> PathBuf {
-    root.join("service").join("fastenv.sock")
 }
 
 // ---- the version 1 lifecycle server (feature `fastenv-wire-lifecycle-server`) ---

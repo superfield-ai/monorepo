@@ -3,8 +3,8 @@
 //! Behind the `redesign-pending` feature with the fork, exec, diff, du and registry modules it calls
 //! (crates/fastenv/docs/architecture.md, "The redesign-pending feature"). Its consumer is the task
 //! seam of Stage 4 item 2, milestone M6 (docs/engineering-strategy.md section 8, "Orphan code
-//! decisions"). `super` keeps what the version 1 server and the default build share: `bind`,
-//! `default_socket` and `serve_v1`.
+//! decisions"). `super` keeps what the version 1 server and the default build share: `bind` and
+//! `serve_v1`. `fastenv serve` binds this seam only when `--socket` is given.
 //!
 //! Canonical docs: crates/fastenv/docs/service-seam.md (the wire protocol).
 
@@ -406,9 +406,8 @@ pub fn handle_traced(root: &Path, req: Request, tel: &Telemetry) -> Response {
     }
 }
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: this ungated, unbounded version 0 loop
-// (no token, `BufReader::lines` with no line bound) is reached only when the operator opts in to
-// the version 0 socket; say so in the doc comment of `serve` and in service-seam.md "Transport".
+// This ungated, unbounded version 0 loop (no token, `BufReader::lines` with no line bound) is
+// reached only when the operator opts in with `fastenv serve --socket`.
 fn serve_connection(root: &Path, tel: &Telemetry, stream: UnixStream) -> Result<()> {
     let mut writer = stream.try_clone().context("clone the socket")?;
     for line in BufReader::new(stream).lines() {

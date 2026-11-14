@@ -263,8 +263,6 @@ fn grant(deployment: &str, image: &str) -> Grant {
         .map(|(k, v)| (k.to_string(), v))
         .collect::<BTreeMap<_, _>>(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted (melt builds fastenv's Grant).
-        delegate: false,
     }
 }
 

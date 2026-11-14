@@ -13,6 +13,7 @@
 //
 // - `an_operator_issues_a_watcher_token_that_reads_attest_and_nothing_else`
 // - `a_wider_scope_is_refused_and_no_token_is_issued`
+// - `a_capabilities_token_cannot_run_attest_by_adding_a_query`
 // - `defeat_run_without_the_scope_check_a_wider_token_admits_a_request_beyond_attest`
 // - `a_token_issued_to_another_process_is_refused`
 // - `an_unrecorded_principal_or_a_daemon_with_no_receipt_issuer_issues_nothing`
@@ -230,7 +231,7 @@ fn a_wider_scope_is_refused_and_no_token_is_issued() {
     for ops in [
         wider("exec"),
         wider("create"),
-        wider("list"),
+        wider("replace"),
         wider("operation"),
         vec![],
         vec!["attest".to_owned(), "attest".to_owned()],
@@ -250,11 +251,58 @@ fn a_wider_scope_is_refused_and_no_token_is_issued() {
     assert!(text(&attest).contains("operation-not-granted"), "{attest}");
 }
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) TEST: add
-// `a_capabilities_token_cannot_run_attest_by_adding_a_query`: a token granting only `capabilities`
-// sends `{"body":{"op":"capabilities"},"query":"attest"}` (and `attest_snapshot`,
-// `present_receipt`) over the real socket (`Rig::call`) and is refused, no attest reply. Defeat
-// run: restore the two readers (gate reads body.op, server reads query) and the attest runs.
+/// FENV-N-1. The gate read `body.op` and the server read `query`, so a token that granted only
+/// `capabilities` ran `attest`, `attest_snapshot` and `present_receipt`. One reader names the verb now
+/// and a line that carries both is refused, over the real socket, with no attest reply.
+#[test]
+fn a_capabilities_token_cannot_run_attest_by_adding_a_query() {
+    let r = rig("onev", true, |_| {});
+    let req = IssueRequest {
+        principal: WATCHER.into(),
+        pid: std::process::id(),
+        ops: vec!["capabilities".to_owned()],
+        ttl_secs: None,
+    };
+    // The operator's scope check keeps a watcher token to the three frames, so the capabilities-only
+    // token comes from the defeated issuer. It is the narrow token the finding describes.
+    let t = watcher_token::issue_with_defeat(
+        &r.server,
+        &watchers(),
+        &req,
+        watcher_token::Defeat::SkipScopeCheck,
+    )
+    .expect("a capabilities-only token");
+    for query in ["attest", "attest_snapshot", "present_receipt"] {
+        let reply = r.call(
+            t.token.expose(),
+            json!({
+                "body": {"op": "capabilities"},
+                "query": query,
+                "incarnation": "00000000-0000-4000-8000-000000000009",
+            }),
+        );
+        assert_ne!(reply["ok"], json!(true), "{query}: {reply}");
+        assert!(
+            reply.get("result").is_none(),
+            "{query} ran under a capabilities token: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["message"],
+            json!("token-invalid"),
+            "{query}: a line naming a body op and a query is refused as one line: {reply}"
+        );
+        // The same query alone is another verb, which the token does not grant.
+        let alone = r.call(
+            t.token.expose(),
+            json!({"query": query, "incarnation": "00000000-0000-4000-8000-000000000009"}),
+        );
+        assert!(
+            text(&alone).contains("operation-not-granted"),
+            "{query}: {alone}"
+        );
+    }
+}
+
 #[test]
 fn defeat_run_without_the_scope_check_a_wider_token_admits_a_request_beyond_attest() {
     let r = rig("defeat", true, |_| {});

@@ -65,8 +65,6 @@ pub const SCOPE_REQUIRED: &str = "scope-required";
 pub const POLICY_FENCED: &str = "policy-fenced";
 pub const NOT_GRANTED: &str = "not-granted";
 pub const GRANT_WIDER_THAN_PARENT: &str = "grant-wider-than-parent";
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: delete with delegate_token unless a caller is named.
-pub const DELEGATION_NOT_GRANTED: &str = "delegation-not-granted";
 pub const TTL_INVALID: &str = "ttl-invalid";
 pub const BUDGET_EXHAUSTED: &str = "budget-exhausted";
 pub const RESERVED_ATTRIBUTE: &str = "reserved-attribute";
@@ -132,11 +130,6 @@ pub struct Grant {
     /// Mutations the token and its whole descendant tree may admit. `None`
     /// sets no limit of its own. A child is charged against every ancestor.
     pub mutation_budget: Option<u64>,
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: the delegate grant flag goes with
-    // delegate_token (also DELEGATION_NOT_GRANTED and the field in every Grant literal and test fixture)
-    // unless a caller is named.
-    /// Whether the holder may issue child tokens. False by default.
-    pub delegate: bool,
 }
 
 impl Grant {
@@ -159,9 +152,6 @@ impl Grant {
                 (Some(c), Some(p)) => c <= p,
                 (None, Some(_)) => false,
             }
-            // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: this clause goes with the
-            // `delegate` field if delegate_token is deleted.
-            && (!self.delegate || parent.delegate)
     }
 }
 
@@ -228,13 +218,10 @@ pub const WATCHER_OPS: [&str; 3] = ["attest", "attest_snapshot", "present_receip
 /// A watcher token was asked for with no operation, or with one outside [`WATCHER_OPS`].
 pub const WATCHER_SCOPE_REFUSED: &str = "watcher-scope-refused";
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) DOC: once `attest` has one row (a read) in the
-// one verb table, the sentence below about `attest` also being a lifecycle mutation in MUTATIONS is
-// false; rewrite it and decide whether the watcher grant keeps an unset mutation budget.
 /// The grant of a watcher token: exactly `ops`, each one of [`WATCHER_OPS`], and nothing else. No
 /// deployment, service, image, endpoint, mount, tier, profile or ceiling, and no delegation. The
-/// mutation budget is left unset: `attest` is also the name of a lifecycle mutation in [`MUTATIONS`],
-/// so a zero budget would refuse the watcher's own frame, and the op set already admits nothing
+/// mutation budget is left unset: `attest` is a read with no charge in [`VERBS`], so
+/// a budget would never be spent, and the op set already admits nothing
 /// else. An empty list, an
 /// operation outside the three, or a name given twice is refused as [`WATCHER_SCOPE_REFUSED`]: the
 /// operator gets the scope it asked for or no token.
@@ -607,6 +594,45 @@ impl Authority {
         self.issue(principal, job, grant, ttl_ms, job_deadline_ms, &[], None)
     }
 
+    /// Issue a child of a live token to another enrolled principal. The child's grant is within its
+    /// parent's, it expires no later than its parent, and it is charged against every ancestor's
+    /// budget. This is a library call: no wire verb reaches it (`delegate_token` is deleted), and the
+    /// tests are its only caller today.
+    pub fn issue_child(
+        &self,
+        parent_token_id: &str,
+        principal: &str,
+        grant: Grant,
+        ttl_ms: Option<u64>,
+    ) -> Result<Issued, Refusal> {
+        self.check_ready()?;
+        let parent = self
+            .lock()
+            .tokens
+            .get(parent_token_id)
+            .map(|t| t.claims.clone())
+            .ok_or_else(|| refuse("token_id", TOKEN_INVALID))?;
+        if self.journal.is_revoked(&parent.tid)
+            || parent.ancestors.iter().any(|a| self.journal.is_revoked(a))
+        {
+            return Err(refuse("token", GRANT_REVOKED));
+        }
+        if self.clock.now_ms() >= parent.exp_ms {
+            return Err(refuse("token", GRANT_EXPIRED));
+        }
+        let mut ancestors = parent.ancestors.clone();
+        ancestors.push(parent.tid.clone());
+        self.issue(
+            principal,
+            &parent.job,
+            grant,
+            ttl_ms,
+            Some(parent.exp_ms),
+            &ancestors,
+            Some(&parent.grant),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn issue(
         &self,
@@ -961,9 +987,7 @@ impl Authority {
     ) -> Result<String, Refusal> {
         let (claims, _) = self.verify(token, peer)?;
         let v = view_of(request)?;
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: look the verb up in the one verb
-        // table and require its row to be a read, instead of `READS.contains`.
-        if !READS.contains(&v.op.as_str()) {
+        if !verb_row(&v.op).is_some_and(|r| r.kind == VerbKind::Read) {
             return Err(refuse("op", OPERATION_NOT_GRANTED));
         }
         if !claims.grant.ops.contains(&v.op) {
@@ -1008,92 +1032,107 @@ fn valid_label(s: &str) -> bool {
 
 // ---- requests ---------------------------------------------------------------
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) ADD: replace MUTATIONS and READS with one
-// table, one row per served verb, e.g. `struct VerbRow { name: &'static str, kind: VerbKind,
-// charges: Charge }` with `enum VerbKind { Read, Mutation }`, `enum Charge { None, MutationBudget }`
-// and `const VERBS: &[VerbRow]`.
-// No name appears twice. SCOPELESS / INCARNATION_SCOPED may become a column of the same row.
-/// Operations that change state. Each one is charged to the budget.
-const MUTATIONS: &[&str] = &[
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `fork` has no server on the version 1
-    // socket; delete it from the gate table or name its caller (version 0 `service::serve_gated`).
-    "fork",
-    "exec",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `pull` has no server; delete it.
-    "pull",
-    "create",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `bind_resource` has no server; delete it.
-    "bind_resource",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `register_mount` has no server; delete it.
-    "register_mount",
-    "acquire_controller",
-    "renew_controller",
-    "reserve_replica",
-    // The two the controller family needs to report a replica's state and to
-    // acknowledge its cleanup (`reservations`, 06-scheduler.md "Capacity,
-    // idle, and drain"). A grant that names neither cannot move or release a
-    // replica it reserved.
-    "replica_state",
-    "release_replica",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `attest` is listed here and in READS;
-    // the server serves it as a read query. Give it one row (read, no charge).
-    "attest",
-    "prepare",
-    "activate",
-    "replace",
-    "stop",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `signal` has no server (the server
-    // refuses the typed `Mutation::Signal`); delete it.
-    "signal",
-    "remove",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `gc` has no server on this socket; delete it.
-    "gc",
+/// Whether a verb changes state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerbKind {
+    Read,
+    Mutation,
+}
+
+/// What the gate charges to the token's budget when it admits a verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+    None,
+    MutationBudget,
+}
+
+/// One row of the one verb table: a verb the gate knows, whether it reads or mutates, and what it
+/// charges. A mutation is charged to the budget at admission and a read is free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerbRow {
+    pub name: &'static str,
+    pub kind: VerbKind,
+    pub charge: Charge,
+}
+
+const fn read(name: &'static str) -> VerbRow {
+    VerbRow {
+        name,
+        kind: VerbKind::Read,
+        charge: Charge::None,
+    }
+}
+
+const fn mutation(name: &'static str) -> VerbRow {
+    VerbRow {
+        name,
+        kind: VerbKind::Mutation,
+        charge: Charge::MutationBudget,
+    }
+}
+
+/// The one verb table. Every verb the gate admits has exactly one row, and every verb the version 1
+/// server serves is in it (`every_served_verb_has_exactly_one_row`). A verb absent from it is
+/// refused as `operation-not-granted`, so a name nobody serves is not a grantable verb.
+///
+/// `fork`, `diff` and `du` have one caller: the version 0 seam (`service::v0::serve_gated`, built
+/// only with the `redesign-pending` feature). The version 1 server serves none of them.
+pub const VERBS: &[VerbRow] = &[
+    mutation("fork"),
+    mutation("exec"),
+    mutation("create"),
+    mutation("prepare"),
+    mutation("activate"),
+    mutation("replace"),
+    mutation("stop"),
+    mutation("remove"),
+    // The controller and replica family (`reservations`, 06-scheduler.md "Capacity, idle, and
+    // drain"). A grant that names neither `replica_state` nor `release_replica` cannot move or
+    // release a replica it reserved.
+    mutation("acquire_controller"),
+    mutation("renew_controller"),
+    mutation("reserve_replica"),
+    mutation("replica_state"),
+    mutation("release_replica"),
     // The nesting frames (`nest_wire`, `fastenv-wire-nesting-frames`).
-    "nest_prepare",
-    "nest_activate",
-    "nest_cancel",
-    "nest_stop",
-    "nest_narrow",
-];
-
-/// Operations that read. They use the same scope checks as mutations.
-const READS: &[&str] = &[
-    "capabilities",
-    "status",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `list` and `adopt` have no server on
-    // the version 1 socket; delete both names.
-    "list",
-    "adopt",
-    "events",
-    "logs",
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `diff` and `du` have no server on the
-    // version 1 socket; delete both, or name their caller (version 0 `service::serve_gated`).
-    "diff",
-    "du",
-    "operation",
-    "nest_inventory",
-    "nest_ready",
+    mutation("nest_prepare"),
+    mutation("nest_activate"),
+    mutation("nest_cancel"),
+    mutation("nest_stop"),
+    mutation("nest_narrow"),
+    // The native agent volume frames (`agent_volume_wire`): create, put and remove change state.
+    mutation("agent_volume_create"),
+    mutation("agent_volume_put"),
+    mutation("agent_volume_remove"),
+    read("capabilities"),
+    read("status"),
+    read("events"),
+    read("logs"),
+    read("operation"),
+    read("nest_inventory"),
+    read("nest_ready"),
     // The native agent host frames (`agent_wire`, `ctl-native-agent-host-wire`).
-    "agent_endpoint",
-    "agent_output",
-    "agent_inventory",
-    // The native agent volume frames (`agent_volume_wire`, `ctl-native-agent-volume-wire`).
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: create, put and remove change state;
-    // their rows must say mutation and charge the mutation budget, not read.
-    "agent_volume_create",
-    "agent_volume_put",
-    "agent_volume_remove",
-    "agent_volume_list",
-    "agent_volume_read",
+    read("agent_endpoint"),
+    read("agent_output"),
+    read("agent_inventory"),
+    read("agent_volume_list"),
+    read("agent_volume_read"),
     // CCSD's lifecycle watcher frames (`attest_wire.rs`). They launch, exec and release nothing.
-    "attest",
-    "attest_snapshot",
-    "present_receipt",
+    read("attest"),
+    read("attest_snapshot"),
+    read("present_receipt"),
+    // Version 0 reads (`service::v0::serve_gated`).
+    read("diff"),
+    read("du"),
 ];
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: if `fork`, `diff` and `du` leave the
-// gate table, this list and the fork-ownership branch in `Conn::authorize` go with them.
-/// Version 0 operations that name a fork and carry no scope.
+/// The row of `name`, or `None` when the gate does not know the verb.
+pub fn verb_row(name: &str) -> Option<&'static VerbRow> {
+    VERBS.iter().find(|r| r.name == name)
+}
+
+/// Version 0 operations that name a fork and carry no scope. Their one caller is the version 0 seam
+/// (`service::v0::serve_gated`, built only with the `redesign-pending` feature). They go with it.
 const FORK_OPS: &[&str] = &["fork", "exec", "diff", "du"];
 
 /// Operations whose scope is not a request field at all: they name an
@@ -1296,50 +1335,99 @@ fn scope_of(top: &serde_json::Map<String, Value>) -> Result<Option<(String, Stri
     }
 }
 
-// SCOUT(fastenv-one-verb-reader-for-gate-and-server) ADD: the one verb reader both the gate and
-// `wire_server::Server::answer_admitted` call, e.g. `pub fn verb_of(line: &Value) -> Result<Verb,
-// Refusal>`. It refuses a line that carries both `query` and a `body.op` (refusal on field
-// "request"). `v1_view` below then takes its op from `verb_of` instead of its own match.
+/// The verb a request line names. Read once, here, by the gate and by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verb {
+    op: String,
+    query: Option<String>,
+}
+
+impl Verb {
+    /// The verb's name in the one verb table ([`VERBS`]). A query is named by the read it asks for:
+    /// `snapshot` is the `status` read of the contract.
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    /// The raw query name when the line is a read query, `None` when it is an operation (a
+    /// version 1 `body.op` or a version 0 top-level `op`).
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+}
+
+/// The one function that names the verb of a request line. `wire_server::Server::answer_admitted`
+/// and the gate both call it, so they cannot read two different verbs from one line (FENV-N-1: a
+/// token that granted only `capabilities` ran `attest` when the gate read `body.op` and the server
+/// read `query`).
+///
+/// A line names exactly one of: a top-level `op` (version 0), `body.op` (a version 1 envelope), or
+/// `query` (a version 1 read). A line that names more than one is refused on field `request`, and a
+/// line that names none is refused on field `op`.
+pub fn verb_of(line: &Value) -> Result<Verb, Refusal> {
+    let top = line
+        .as_object()
+        .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
+    let (has_op, has_body, query) = (
+        top.contains_key("op"),
+        top.contains_key("body"),
+        top.get("query"),
+    );
+    if usize::from(has_op) + usize::from(has_body) + usize::from(query.is_some()) > 1 {
+        return Err(refuse("request", TOKEN_INVALID));
+    }
+    if has_op {
+        let op = top.get("op").and_then(Value::as_str);
+        return Ok(Verb {
+            op: op.ok_or_else(|| refuse("op", TOKEN_INVALID))?.to_owned(),
+            query: None,
+        });
+    }
+    if let Some(b) = top.get("body") {
+        let op = b.get("op").and_then(Value::as_str);
+        return Ok(Verb {
+            op: op.ok_or_else(|| refuse("op", TOKEN_INVALID))?.to_owned(),
+            query: None,
+        });
+    }
+    let q = query
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse("op", TOKEN_INVALID))?;
+    // A query is a read.
+    let op = match q {
+        "snapshot" => "status",
+        "operation"
+        | "events"
+        | "logs"
+        | "nest_inventory"
+        | "nest_ready"
+        | "agent_endpoint"
+        | "agent_output"
+        | "agent_inventory"
+        | "attest"
+        | "attest_snapshot"
+        | "present_receipt"
+        | "agent_volume_create"
+        | "agent_volume_put"
+        | "agent_volume_remove"
+        | "agent_volume_list"
+        | "agent_volume_read" => q,
+        _ => return Err(refuse("op", TOKEN_INVALID)),
+    };
+    Ok(Verb {
+        op: op.to_owned(),
+        query: Some(q.to_owned()),
+    })
+}
+
 /// The grant view of a version 1 line: an `Envelope` whose operation is in
 /// `body.op`, or a read query (`query`). Its tier, profile, image, egress,
 /// volumes and per-request ceilings live inside `body.spec`, so they are read
 /// from there and checked exactly as a version 0 request's own fields are.
 /// Nothing here is authority: the token is.
-fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
+fn v1_view(top: &serde_json::Map<String, Value>, verb: Verb) -> Result<View, Refusal> {
     let body = top.get("body").and_then(Value::as_object);
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: this match prefers `body.op` while the
-    // server prefers `query` (FENV-N-1). Replace it with a call to the shared `verb_of`; the
-    // `(Some(b), _)` arm must not silently ignore a `query` that is also present.
-    let op = match (body, top.get("query").and_then(Value::as_str)) {
-        (Some(b), _) => b
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or_else(|| refuse("op", TOKEN_INVALID))?
-            .to_owned(),
-        // A query is a read. `snapshot` is the `status` read of the contract.
-        (None, Some("snapshot")) => "status".to_owned(),
-        (None, Some("operation")) => "operation".to_owned(),
-        // The two stream opens (`fastenv-wire-event-log-streams`). They are
-        // reads and are checked exactly as every other read is.
-        (None, Some("events")) => "events".to_owned(),
-        (None, Some("logs")) => "logs".to_owned(),
-        (None, Some(q @ ("nest_inventory" | "nest_ready"))) => q.to_owned(),
-        (None, Some(q @ ("agent_endpoint" | "agent_output" | "agent_inventory"))) => q.to_owned(),
-        // CCSD's lifecycle watcher frames (`attest_wire.rs`). Each is its own op: a token that
-        // may read `attest` may not present a receipt unless it also holds `present_receipt`.
-        (None, Some(q @ ("attest" | "attest_snapshot" | "present_receipt"))) => q.to_owned(),
-        (
-            None,
-            Some(
-                q @ ("agent_volume_create"
-                | "agent_volume_put"
-                | "agent_volume_remove"
-                | "agent_volume_list"
-                | "agent_volume_read"),
-            ),
-        ) => q.to_owned(),
-        (None, _) => return Err(refuse("op", TOKEN_INVALID)),
-    };
+    let op = verb.op;
     scan_reserved(top)?;
     let spec = body
         .and_then(|b| b.get("spec"))
@@ -1481,9 +1569,6 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
     }
     if v.scope.is_none()
         && resolved.is_none()
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: drop the FORK_OPS exemption from the
-        // scope-required check once fork, diff and du are deleted from the gate table (SCOPE_REQUIRED
-        // then applies to every verb that is not scopeless).
         && !(FORK_OPS.contains(&v.op.as_str()) && !v.v1)
         && !SCOPELESS.contains(&v.op.as_str())
     {
@@ -1493,9 +1578,9 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
 }
 
 /// A copy of a `nest_prepare` line with each `approval.request.binds[].source` replaced by a
-/// placeholder, or `None` when the line is not a `nest_prepare`.
-fn nest_prepare_scrubbed(v: &Value) -> Option<Value> {
-    if v.pointer("/body/op").and_then(Value::as_str) != Some("nest_prepare") {
+/// placeholder, or `None` when the line's verb (named by [`verb_of`]) is not a `nest_prepare`.
+fn nest_prepare_scrubbed(v: &Value, is_nest_prepare: bool) -> Option<Value> {
+    if !is_nest_prepare {
         return None;
     }
     let mut copy = v.clone();
@@ -1519,30 +1604,19 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     // checked against the parent's pinned grants by the runtime and again by the parent's spawner. The
     // key is the one host-path word the scan refuses everywhere else, so it is set aside here and
     // nowhere else. A `source` outside `approval.request.binds`, or on any other operation, is refused.
-    match nest_prepare_scrubbed(v) {
+    let verb = verb_of(v);
+    match nest_prepare_scrubbed(v, verb.as_ref().is_ok_and(|vb| vb.op() == "nest_prepare")) {
         Some(scrubbed) => scan(&scrubbed, 0)?,
         None => scan(v, 0)?,
     }
+    let verb = verb?;
     // A version 1 line carries its operation in `body.op` or in `query`, never
     // at the top level. The version 0 requests below are unchanged.
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: name the verb through the shared
-    // `verb_of` here too, so a line with a top-level `op` plus `query` or `body` is refused, not
-    // read by whichever key this branch happens to check first.
     if !top.contains_key("op") {
-        return v1_view(top);
+        return v1_view(top, verb);
     }
-    let op = top
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| refuse("op", TOKEN_INVALID))?
-        .to_owned();
-    // The two token operations are handled by the gate itself. They name a
-    // principal on purpose, and `delegate` checks its own keys strictly.
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop the delegate_token/revoke_token
-    // exemption from scan_reserved once those verbs are deleted; scan_reserved(top)? then runs for every line.
-    if !matches!(op.as_str(), "delegate_token" | "revoke_token") {
-        scan_reserved(top)?;
-    }
+    let op = verb.op;
+    scan_reserved(top)?;
     let scope = scope_of(top)?;
     let mut images = vec![];
     if let Some(cli) = top.get("cli").and_then(Value::as_str) {
@@ -1670,9 +1744,6 @@ pub struct AdmittedAuthority {
     pub images: BTreeSet<String>,
     /// When the token dies, in the clock's epoch milliseconds.
     pub expires_ms: u64,
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) ADD: `pub verb: Verb`, the verb the gate
-    // admitted (from `verb_of`), so `Server::answer_admitted` dispatches on it and never re-reads
-    // `query` or `body.op` (or carry it on `Admission` beside `request`).
 }
 
 impl AdmittedAuthority {
@@ -1831,14 +1902,7 @@ impl Conn {
         let (claims, host_uid) = self.auth.verify(&wire, peer)?;
         self.auth.note_seen(self.id, &claims);
         let view = view_of(&req)?;
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: `delegate_token` and
-        // `revoke_token` have no caller outside the crate's tests; delete both arms (with
-        // `Conn::delegate`, `Conn::revoke` and the `delegate` grant flag) or name a caller.
-        match view.op.as_str() {
-            "delegate_token" => self.delegate(&claims, &req),
-            "revoke_token" => self.revoke(&claims, &req),
-            _ => self.authorize(claims, host_uid, view, req),
-        }
+        self.authorize(claims, host_uid, view, req)
     }
 
     fn authorize(
@@ -1849,13 +1913,7 @@ impl Conn {
         req: Value,
     ) -> Result<Admit, Refusal> {
         let grant = &claims.grant;
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) EDIT: read kind and charge from the
-        // verb's one row in the verb table; refuse a verb with no row. Carry the admitted verb in
-        // `AdmittedAuthority` so the server dispatches on it.
-        let is_mutation = MUTATIONS.contains(&v.op.as_str());
-        if !is_mutation && !READS.contains(&v.op.as_str()) {
-            return Err(refuse("op", OPERATION_NOT_GRANTED));
-        }
+        let row = verb_row(&v.op).ok_or_else(|| refuse("op", OPERATION_NOT_GRANTED))?;
         if !grant.ops.contains(&v.op) {
             return Err(refuse("op", OPERATION_NOT_GRANTED));
         }
@@ -1864,9 +1922,6 @@ impl Conn {
         // A version 0 fork operation: a name is not authority. The caller must
         // own the fork, and a fork nobody here created belongs to nobody.
         let mut claim = None;
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: if fork, diff and du leave the
-        // gate table, this fork-ownership branch (owners lookup, PendingClaim, Admission.claim and its
-        // commit insert) goes with them.
         if FORK_OPS.contains(&v.op.as_str()) && !v.v1 {
             let name = v
                 .fork
@@ -1927,7 +1982,7 @@ impl Conn {
                 _ => return Err(refuse(k, NOT_GRANTED)),
             }
         }
-        if is_mutation {
+        if row.charge == Charge::MutationBudget {
             // Admission reserves atomically. The charge is not refunded when
             // the operation later fails: the conservative direction.
             self.auth.charge(&claims)?;
@@ -1938,82 +1993,6 @@ impl Conn {
             auth: Arc::clone(&self.auth),
             claim,
         }))
-    }
-
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: delete with the `delegate_token`
-    // arm unless a caller outside tests is named.
-    /// `delegate_token`: issue a child token to another enrolled principal.
-    fn delegate(&self, parent: &Claims, req: &Value) -> Result<Admit, Refusal> {
-        let g = &parent.grant;
-        if !g.delegate {
-            return Err(refuse("op", DELEGATION_NOT_GRANTED));
-        }
-        let obj = req
-            .as_object()
-            .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
-        for k in obj.keys() {
-            if !matches!(k.as_str(), "op" | "principal" | "grant" | "ttl_ms") {
-                return Err(refuse(k, TOKEN_INVALID));
-            }
-        }
-        let child_principal = obj
-            .get("principal")
-            .and_then(Value::as_str)
-            .ok_or_else(|| refuse("principal", TOKEN_INVALID))?;
-        let child_grant: Grant = serde_json::from_value(
-            obj.get("grant")
-                .cloned()
-                .ok_or_else(|| refuse("grant", TOKEN_INVALID))?,
-        )
-        .map_err(|_| refuse("grant", TOKEN_INVALID))?;
-        let ttl = match obj.get("ttl_ms") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| refuse("ttl", TTL_INVALID))?),
-        };
-        let mut ancestors = parent.ancestors.clone();
-        ancestors.push(parent.tid.clone());
-        // The child expires no later than its parent.
-        let issued = self.auth.issue(
-            child_principal,
-            &parent.job,
-            child_grant,
-            ttl,
-            Some(parent.exp_ms),
-            &ancestors,
-            Some(g),
-        )?;
-        Ok(Admit::Reply(json!({
-            "ok": true,
-            "result": {
-                "token": issued.token.expose(),
-                "token_id": issued.token_id,
-                "expires_ms": issued.expires_ms,
-            }
-        })))
-    }
-
-    // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: delete with the `revoke_token`
-    // arm unless a caller outside tests is named (`Authority::revoke` stays: the server uses it).
-    /// `revoke_token`: the holder revokes itself, or a token it issued.
-    fn revoke(&self, caller: &Claims, req: &Value) -> Result<Admit, Refusal> {
-        let target = req
-            .get("token_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| refuse("token_id", TOKEN_INVALID))?;
-        let allowed = target == caller.tid
-            || self
-                .auth
-                .lock()
-                .tokens
-                .get(target)
-                .is_some_and(|t| t.claims.ancestors.contains(&caller.tid));
-        if !allowed {
-            return Err(refuse("token_id", SCOPE_DENIED));
-        }
-        self.auth.revoke(target, "revoked on demand")?;
-        Ok(Admit::Reply(
-            json!({ "ok": true, "result": { "revoked": target } }),
-        ))
     }
 }
 

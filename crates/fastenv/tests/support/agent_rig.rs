@@ -304,8 +304,6 @@ pub fn rig_full(agent: bool, agent_volumes: bool, mounts: &[&str], no_natural_ex
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         mutation_budget: None,
-        // SCOUT(fastenv-one-verb-reader-for-gate-and-server) REMOVE: drop this `delegate` field when Grant.delegate is deleted.
-        delegate: false,
     };
     let issued = server
         .authority()
