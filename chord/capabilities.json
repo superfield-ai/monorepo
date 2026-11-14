@@ -18,12 +18,6 @@
       "privileged": false
     },
     {
-      "token": "surface.promote",
-      "effect": "Operator Console affordance: promote a variant's surface as the shown surface of record for a session.",
-      "requiredAuthority": "A role granted an action carrying surface.promote under the server's PINNED baseline authority. Descriptive only — the promotion effect is performed by studio tooling, never granted by this registry (C17).",
-      "privileged": false
-    },
-    {
       "token": "studio.steer",
       "effect": "Direct the running agent via the studio side-channel — the chat / annotate / steer intents (§10). Interpreted entirely by the studio tooling; the framework only whitelists the token name (C17).",
       "requiredAuthority": "A role granted an action carrying studio.steer under the server's PINNED baseline authority; on a session with a registered token the actor MUST authenticate before it is honored (§8.3).",

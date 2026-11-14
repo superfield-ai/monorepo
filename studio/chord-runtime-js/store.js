@@ -331,18 +331,6 @@ export class Store extends EventTarget {
     return true;
   }
 
-  // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) REMOVE: decision pending: this sends a spec-op with
-  // `promote` and no `spec`, which both servers answer `bad-spec` or `denied` (SUITE-13); delete sendPromote with the
-  // `surface.promote` capability, or define a wire operation for it in chord/frames.md and both servers.
-  // Operator Console promotion. No dedicated wire frame in the MVP protocol;
-  // forwarded best-effort when online, otherwise a no-op (whitelisted capability,
-  // so it never produces a diagnostic).
-  sendPromote(variantId) {
-    if (this.online) this._send({ t: 'spec-op', session: this.session, promote: variantId });
-    else if (typeof console !== 'undefined') console.info('[store] promote (offline no-op):', variantId);
-    return true;
-  }
-
   _warnOffline(op) {
     if (typeof console !== 'undefined') {
       console.warn(`[store] ${op} refused: offline/read-only (C11 — no offline write)`);

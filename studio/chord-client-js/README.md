@@ -17,18 +17,17 @@ The refactor's governing rule: **preserve every framework-neutral algorithm and 
 carry the normative semantics the suite grades. (Relocated to this framework-neutral
 home from the retired `fabric/` client by #74; see `chord/REFACTOR-PLAN.md` D7.)
 
-<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: decision pending: drop `sendPromote` from the store.js row below and `surface.promote` from the CAPABILITIES list after the table (and say 4 capabilities) if the capability is deleted rather than given a wire operation (SUITE-13). -->
 
 | Module | What it provides |
 |---|---|
 | `../chord-runtime-js/validator.js` | `validateSpec` + its 5 diagnostic kinds |
-| `../chord-runtime-js/registry.js` | the 19 component names, 5 capabilities, `NAV_INTENTS('open')`, placeholder/fallback names |
+| `../chord-runtime-js/registry.js` | the 19 component names, 4 capabilities, `NAV_INTENTS('open')`, placeholder/fallback names |
 | `../chord-runtime-js/compat.js` | `RUNTIME_VERSION` + the empty-version carve-out |
-| `../chord-runtime-js/store.js` | the whole `Store` — WS wire, `resolve()`, offline read-only, optimistic `sendNav`, `sendDocOp`/`sendSpecOp`/`sendPromote` |
+| `../chord-runtime-js/store.js` | the whole `Store` — WS wire, `resolve()`, offline read-only, optimistic `sendNav`, `sendDocOp`/`sendSpecOp` |
 
 **Re-hosted verbatim as pure logic in `runtime.js`** (lifted from the retired `fabric/`
 client's `runtime.js`, now Alpine-hosted rather than Lit-coupled): `selfHeal`/`repair`/`fallbackSpec` (the C9
-cascade), the 3 `CAPABILITIES` impls (`entity.save`/`view.navigate`/`surface.promote`),
+cascade), the 2 `CAPABILITIES` impls (`entity.save`/`view.navigate`),
 `dispatch`, the memo (`stableHash|viewport`, limit 32), `viewport`, `pickSurface`, error
 capture, and `publish` (all the `__SF_*` globals).
 

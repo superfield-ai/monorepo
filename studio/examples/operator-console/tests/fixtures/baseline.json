@@ -42,10 +42,9 @@
     }
   },
   "actions": [
-    { "name": "save", "capability": "entity.save" },
-    { "name": "promote", "capability": "surface.promote", "entity": "Variant" }
+    { "name": "save", "capability": "entity.save" }
   ],
   "roles": {
-    "operator": ["save", "promote"]
+    "operator": ["save"]
   }
 }

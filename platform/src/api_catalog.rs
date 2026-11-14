@@ -68,10 +68,8 @@ use crate::worker::Config;
 /// The shape of the catalog document. Bump on a change to it.
 pub const CATALOG_VERSION: &str = "1";
 const MAX_BODY: usize = 16 * 1024;
-// SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: decision pending: drop `surface.promote` from the
-// doc list below if the capability is deleted from chord/capabilities.json.
 /// The Chord capabilities for which Platform has a server-side authority today. `view.navigate` moves a cursor
-/// and writes nothing. The rest (`entity.save`, `surface.promote`, `studio.steer`, `studio.publish`) are named
+/// and writes nothing. The rest ((`entity.save`, `studio.steer`, `studio.publish`)) are named
 /// by the pinned registry, and Platform has no entity store or studio tooling behind them yet, so the catalog
 /// lists them as not offered. A spec that references one fails the check.
 const OFFERED_CAPABILITIES: [&str; 1] = ["view.navigate"];
