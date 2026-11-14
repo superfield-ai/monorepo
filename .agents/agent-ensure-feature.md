@@ -291,8 +291,6 @@ endpoint/model and `OPENCODE_ZEN_API_KEY`. The removed `sf-eval` crate was the T
 runner: pure turn counting from a `gardening_cursor` sequence, project-graph +
 compiling-candidate graders, and `result.json` emission with `turns_to_acceptable`
 
-<!-- SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: the `evals/README.md` link below goes if `evals/` is deleted. -->
-
 - per-rung pass/fail. The GitHub Actions workflow that ran the todo-app
   scenario against Big Pickle is retired (`monorepo-remove-gh-actions`). Run it
   by hand (`evals/README.md`, "Running an eval by hand").

@@ -13,7 +13,6 @@
 #     - *.md                       (repo root, e.g. workproduct-format-*.md)
 #     - .agents/*.md               (agent instructions/warnings)
 #     - docs/**/*.md               (all durable docs, including testing-invariants.md)
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: remove the evals/**/*.md header line below if evals/ is deleted.
 #     - evals/**/*.md              (eval scenarios and seeds, e.g. todo-app README)
 #     - crates/**/docs/**/*.md     (per-crate doc sets, including Sharp and fastenv)
 #     - crates/**/README.md        (crate READMEs)
@@ -48,8 +47,7 @@ require_pinned_prettier
 
 # Quoted globs are passed to Prettier so it resolves them (and so a zero-match
 # glob fails loudly instead of being silently skipped).
-# SCOUT(orphan-code-keep-or-delete-decisions) DOC: decision pending: if evals/ is deleted, drop the 'evals/**/*.md'
-# glob below and its line in the header (a zero-match glob fails this check).
+# The evals/**/*.md glob checks documents, not evals (evals/ is excluded from gates, not deleted).
 prettier --check \
   '*.md' \
   '.agents/*.md' \
