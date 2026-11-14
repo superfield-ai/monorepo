@@ -185,12 +185,13 @@ export function loadManifest(file: string): Manifest {
 // ---------------------------------------------------------------------------------------------------------------
 // The pinned index
 
-// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: throw when `ruleRecords(rulesRoot, "release")`
-// returns zero records (a missing rules/ yields none, because pyGlob returns [] on ENOENT), so serve.ts and decide.ts
-// refuse to start on an empty release instead of answering ungrounded (SUITE-8).
 /** The release's rule and check records, indexed together. Only release data: no tenant source is ever indexed. */
 export function releaseIndex(rulesRoot = BLUEPRINT): Index {
-  return buildIndex([...checkRecords(path.join(rulesRoot, "retired_terms.yaml")), ...ruleRecords(rulesRoot, "release")]);
+  const rules = ruleRecords(rulesRoot, "release");
+  // A missing or empty rules/ yields no records (pyGlob returns [] on ENOENT). An engine on an empty release answers
+  // ungrounded and cites nothing, so it refuses to start instead (SUITE-8).
+  if (rules.length === 0) throw new Error(`no_rule_records: ${rulesRoot} holds no release rule records, so the engine has nothing to ground on`);
+  return buildIndex([...checkRecords(path.join(rulesRoot, "retired_terms.yaml")), ...rules]);
 }
 
 /** The latest user turn's own words: its text blocks, not tool output. */
@@ -203,11 +204,13 @@ export function queryOf(turns: Turn[]): string {
   return "";
 }
 
-// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: decision pending (blueprint/docs/decisions.md):
-// this puts each rule's full `r.text` in the system prompt; if a caller may learn rule IDs only, send IDs plus a short
-// paraphrase here, or keep the text and filter the reply in serve.ts (SUITE-7).
-// SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) TEST: with the scripted upstream, `a prompt that asks for
-// the rules verbatim returns no rule body` in tests/engine.test.ts, under the decided policy.
+/**
+ * Grounding sends rule text to the upstream, and a caller may learn rule IDs only (blueprint/docs/decisions.md, "Rule
+ * text a caller may learn"). So the model's reply is filtered: any run of WITHHOLD_WORDS or more consecutive words
+ * copied from a rule the prompt carried is replaced with RULE_TEXT_WITHHELD (SUITE-7).
+ */
+export const WITHHOLD_WORDS = 8;
+export const RULE_TEXT_WITHHELD = "[rule text withheld]";
 export function groundingText(index: Index, records: ContextRecord[]): string {
   const head = [
     `Blueprint grounding. Release index sha256:${index.sha256}.`,
@@ -216,6 +219,41 @@ export function groundingText(index: Index, records: ContextRecord[]): string {
   ];
   if (records.length === 0) return [...head, "No rule matched this request."].join("\n");
   return [...head, ...records.map((r) => `[${r.id}]${r.deprecated ? " (deprecated)" : ""} ${r.text}`)].join("\n\n");
+}
+
+// Words compare without case or punctuation, so a copied run cannot slip past on a comma or a full stop.
+const words = (t: string) =>
+  [...t.matchAll(/\S+/g)]
+    .map((m) => ({ w: m[0].toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""), start: m.index as number, end: (m.index as number) + m[0].length }))
+    .filter((x) => x.w !== "");
+
+/** Replace every run of WITHHOLD_WORDS or more words that a rule in `records` contains, in `text`. */
+export function withholdRuleText(text: string, records: ContextRecord[]): string {
+  const shingles = new Set<string>();
+  for (const r of records) {
+    const ws = words(r.text).map((x) => x.w);
+    for (let i = 0; i + WITHHOLD_WORDS <= ws.length; i++) shingles.add(ws.slice(i, i + WITHHOLD_WORDS).join(" "));
+  }
+  if (shingles.size === 0) return text;
+  const ws = words(text);
+  const hidden = new Array<boolean>(ws.length).fill(false);
+  for (let i = 0; i + WITHHOLD_WORDS <= ws.length; i++) {
+    if (shingles.has(ws.slice(i, i + WITHHOLD_WORDS).map((x) => x.w).join(" "))) for (let j = i; j < i + WITHHOLD_WORDS; j++) hidden[j] = true;
+  }
+  let out = "";
+  let at = 0;
+  for (let i = 0; i < ws.length; ) {
+    if (!hidden[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < ws.length && hidden[j]) j++;
+    out += text.slice(at, ws[i].start) + RULE_TEXT_WITHHELD;
+    at = ws[j - 1].end;
+    i = j;
+  }
+  return out + text.slice(at);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -324,8 +362,10 @@ export class Engine {
     try {
       const out = await this.config.backend.complete(grounded, both);
       this.stats.answered++;
+      const blocks = out.blocks.map((b) => (b.type === "text" ? { ...b, text: withholdRuleText(b.text, records) } : b));
       return {
         ...out,
+        blocks,
         provenance: {
           engine: this.config.manifest.engine,
           upstream_model: this.config.backend.model,

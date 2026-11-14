@@ -888,11 +888,26 @@ impl Drop for Engine {
 fn start_engine(fake: &FakeProvider, key_file: &Path, port: u16) -> Engine {
     use std::io::BufRead as _;
     let blueprint = Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint");
+    // The engine refuses to start without the pin, so pin the release index it will build.
+    let pin = Command::new("bun")
+        .arg("--no-install")
+        .arg("-e")
+        .arg(format!(
+            "import {{ releaseIndex }} from {:?}; console.log(releaseIndex().sha256)",
+            blueprint.join("engine/core.ts")
+        ))
+        .output()
+        .expect("bun computes the release index digest");
+    assert!(
+        pin.status.success(),
+        "the release index digest: {}",
+        String::from_utf8_lossy(&pin.stderr)
+    );
+    let pin = String::from_utf8(pin.stdout).unwrap().trim().to_string();
     let mut child = Command::new("bun")
         .arg("--no-install")
         .arg(blueprint.join("engine/serve.ts"))
-        // SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) EDIT: set BLUEPRINT_ENGINE_INDEX_SHA256 to
-        // the release index's sha256 on this Command; the engine refuses to start once the pin is required.
+        .env("BLUEPRINT_ENGINE_INDEX_SHA256", &pin)
         .env("BLUEPRINT_ENGINE_API_KEY_FILE", key_file)
         .env("BLUEPRINT_ENGINE_UPSTREAM_URL", &fake.base_url)
         .env("BLUEPRINT_ENGINE_UPSTREAM_MODEL", DAVE_MODEL)

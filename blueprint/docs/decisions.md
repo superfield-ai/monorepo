@@ -36,8 +36,19 @@ The bun tools print the same bytes and exit with the same status as the Python t
 - **The upstream model is configuration.** The engine reaches its pinned model through its own thin OpenAI-compatible client, with no vendor SDK, the same way Platform reaches Dave's rented model (section 3 of the root's `docs/engineering-strategy.md`, "Not yet settled": the first Dave's rented model is decided, and which providers inference routes to is open). The engine names no provider. It calls only a loopback upstream or one in the manifest's `approved_upstreams`, which is empty, because grounding sends rule text and rule text is never disclosed ([client compatibility](client-compatibility.md#running-the-engine)). Its tests use a scripted fake upstream (`tests/fixtures/fake-upstream.ts`), which is not a language model.
 - **Not imported: the vendors' SDKs.** The Anthropic and OpenAI SDKs would add a client the engine does not need. The engine is the server side of both protocols, and both serializers are small enough to read in one file each.
 
-<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) ADD: decision pending: a new section "Rule text a caller may learn, <date>" recording the owner's answer (full text, or rule IDs only) and, if IDs only, that engine/core.ts groundingText carries no full text or engine/serve.ts filters the reply (SUITE-7). -->
+## Rule text a caller may learn, 14 November 2026
 
-<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) ADD: decision pending: a sentence naming the consumer that keeps engine/anthropic.ts (254 lines, the /v1/messages route) or recording its deletion; with no named consumer it is removed. -->
+A caller of the engine learns rule IDs only, never rule text. This follows from the existing rule that Blueprint rule text is never disclosed (`blueprint/LICENSE` line 6, [scope](scope.md) line 5). It is a deduction from that rule, so no new owner decision is recorded.
 
-<!-- SCOUT(blueprint-engine-fails-closed-and-bounds-rule-disclosure) ADD: a sentence that the engine refuses to start with zero rule records or without BLUEPRINT_ENGINE_INDEX_SHA256 (SUITE-8). -->
+- Grounding still sends full rule text to the upstream, because the model needs it to answer. That is allowed only on loopback or an approved upstream, as before.
+- The engine filters the reply. `withholdRuleText` in `engine/core.ts` replaces any run of 8 or more consecutive words, compared without case or punctuation, that a retrieved rule contains with `[rule text withheld]`. `Engine.answer` applies it to every text block, so `/v1/chat/completions`, `/v1/messages`, and streamed replies all pass through it. Rule IDs, and quotes shorter than 8 words, pass.
+- The filter bounds verbatim disclosure only. A model asked to paraphrase a rule is not stopped, so a remote upstream still needs an owner decision under a no-disclosure agreement.
+- Tests: `tests/engine.test.ts` ("a caller learns rule IDs only, never rule text"). Review finding SUITE-7.
+
+## The engine fails closed, 14 November 2026
+
+The engine refuses to start with zero rule records (`no_rule_records`, from `releaseIndex` in `engine/core.ts`) and without `BLUEPRINT_ENGINE_INDEX_SHA256` (`index_not_pinned`, from `engine/serve.ts`). `serve.ts` exits 2 in both cases. `evaluate_rules.ts` exits 2 on a snapshot with no rules, because nothing was evaluated, which Platform reads as `evaluator_failed`. Review finding SUITE-8.
+
+## The Anthropic Messages adapter is kept, 14 November 2026
+
+`engine/anthropic.ts` (the `/v1/messages` route) is kept. Its named consumer is Claude Code, the coding agent the conformance gate runs through `ANTHROPIC_BASE_URL`: `evaluate_baselines.ts` requires the `claude-code` workflows in `evaluation/client-conformance.json` (`agentGate`). If the owner drops Claude Code as a supported client, delete the adapter, the route, its tests, and the `claude-code` evidence together. No other consumer exists today.
