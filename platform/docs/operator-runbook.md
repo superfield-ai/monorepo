@@ -1,0 +1,176 @@
+# Operator runbook
+
+This runbook is for the person who runs Platform on a host. It names deploy, rollback, backup, restore, and secret rotation. Each step has its exact command and the evidence that it worked.
+
+No host is chosen. The host, its DNS name, and its certificate authority are named parameters (see "Parameters"). The runbook fits any host that runs `melt-runtime`. The choice of the production host belongs to `platform-hosted-at-app-superfield-co`.
+
+Every command in a `sh` block exists in this repository today. `scripts/check-operator-runbook.py` resolves each one to a real binary and subcommand, and fails the fast gate when one does not. A step with no command yet says **Not built** and names the plan feature or the gap. The facts behind each step live in [architecture.md](architecture.md) ("Running Platform on a host", "Repository backup and restore") and in `melt/docs/design/deploy.md`. This file holds the procedure only.
+
+## Parameters
+
+Set these once for the host. Nothing below names a real host.
+
+| Parameter           | Meaning                                                                                                   |
+| ------------------- | --------------------------------------------------------------------------------------------------------- |
+| `$HOST_NAME`        | The machine that runs `melt-runtime`. Any host that gives the tier the spec asks for.                     |
+| `$DNS_NAME`         | The public name of the edge. It makes `PLATFORM_PUBLIC_ORIGIN=https://$DNS_NAME`, with no trailing slash. |
+| `$CA_BUNDLE`        | The certificate authority that signed the edge's certificate. Clients trust it through `SF_CA_FILE`.      |
+| `$TLS_CERT` / `$TLS_KEY` | The edge's chain and key, from that authority. They become `PLATFORM_TLS_CERT` and `PLATFORM_TLS_KEY`. |
+| `$SPEC`             | The deploy spec, one YAML file (`melt/docs/design/deploy.md`, "The spec").                                 |
+| `$RUNTIME_ROOT`     | `runtime.root` in the spec. The data volume is `$RUNTIME_ROOT/volumes/platform/data`.                      |
+| `$BACKUP_DIR`       | An empty directory that receives one Platform backup.                                                     |
+| `$BACKUP_KEY`       | The operator's backup key, a P-256 private key in PEM. It is kept outside the backup.                     |
+
+**Not built:** issuing and renewing the certificate. The operator gets `$TLS_CERT` and `$TLS_KEY` from the authority they name. No command in this tree issues or renews one, and no plan feature builds it. It is a gap the supervisor files.
+
+## Deploy
+
+1. Build the image. It prints the layout path and the manifest digest. The spec pins that digest.
+
+```sh
+melt image build --binary <static-binary> --out <layout-dir>
+```
+
+Evidence: the command prints the layout path, the entrypoint, and a `sha256:` digest. The same inputs print the same digest.
+
+2. Prepare the host once, in the order of `melt/docs/design/deploy.md` ("Operator order for a new host"). The password of the database is imported into CCSD and never written to a file.
+
+```sh
+ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator-uid> --tier 1 --provider melt-pg
+ccsd-ctl policy apply <policy-file>
+ccsd-ctl session bind <session-arguments>
+melt init-host --out <dir> --ccsd-socket <path> --owner-uid <operator-uid> --admin-broker <db>=<endpoint>:<socket>
+```
+
+Evidence: `melt init-host` exits 0 and writes `kms/master.keys` under its `--out` directory. No file under it holds a password.
+
+3. Check the spec. The command changes nothing.
+
+```sh
+melt deploy plan $SPEC
+```
+
+Evidence: exit 0, and one line per workload, `<name>: <action> (<why>)`. Exit 2 prints one `refused:` line per refusal and nothing was touched.
+
+4. Roll the release out. The edge gets its certificate from `PLATFORM_TLS_CERT` and `PLATFORM_TLS_KEY`, and its public origin from `PLATFORM_PUBLIC_ORIGIN`, set to the parameters above. The bootstrap token is a spec secret read through `PLATFORM_TOKEN_FILE`.
+
+```sh
+melt deploy $SPEC
+melt deploy status $SPEC
+```
+
+Evidence: exit 0 and the line `release <label> is running`. The `status` line for `platform` reads `healthy` and names the pinned digest as current. `platform/tests/deploy.rs` proves this on a test host.
+
+## Rollback
+
+A release whose health check fails is rolled back by `melt deploy` itself. It restores the last good release and exits 1. Nothing else needs running.
+
+To go back to an earlier release on purpose, deploy the spec of that release. It names the earlier digest.
+
+```sh
+melt deploy $PREVIOUS_SPEC
+melt deploy status $PREVIOUS_SPEC
+```
+
+Evidence: `status` names the earlier digest as current and the broken one as previous, and `healthy`. The repositories on the volume are unchanged (`platform/tests/deploy.rs`, steps 6 and 7).
+
+A rollback restores images and configuration. It never undoes what a new image did to the volume or to the database schema. After a failed migration, restore the snapshot label the run printed (see "Restore"), then deploy the release that matches that schema.
+
+## Backup
+
+Platform has two kinds of state: the database and the data volume. Back up both.
+
+1. The database. The command takes a labeled snapshot, checks that it restores into a scratch database, and applies the retention.
+
+```sh
+melt deploy backup $SPEC
+```
+
+Evidence: exit 0, and a new line with `outcome: taken` in `$RUNTIME_ROOT/deploy/snapshots/backups.jsonl`. Exit 1 means the backup failed and was recorded. Exit 2 means it was refused before anything ran.
+
+2. The data volume: the repositories, source snapshots, and artifacts. The manifest is signed with `$BACKUP_KEY`.
+
+```sh
+PLATFORM_DATA_DIR=$RUNTIME_ROOT/volumes/platform/data PLATFORM_BACKUP_KEY=$BACKUP_KEY superfield-platform backup $BACKUP_DIR
+```
+
+Evidence: the last line reads `backup complete: ...`, and `$BACKUP_DIR` holds `manifest.json` and `manifest.sig`. A directory with no manifest is not a backup. Check the signature without Platform:
+
+```sh
+openssl dgst -sha256 -verify <backup-public-key.pem> -signature $BACKUP_DIR/manifest.sig $BACKUP_DIR/manifest.json
+```
+
+Evidence: it prints `Verified OK`.
+
+**Not built:** a schedule that runs the database backup on its own on a deployed host. `melt deploy backup-worker` exists, but no API server process in this tree binds the schedule sweep (`melt/docs/design/deploy.md`, "Scheduled backup", "Not run, and why"). No plan feature covers it. Run the two commands above from the host's own timer until it is built.
+
+**Not built:** a copy of either backup off the host. `melt/docs/design/deploy.md` ("Limits") says there is none, and no plan feature builds it. Until then a backup on the same host does not survive the loss of the host.
+
+## Restore
+
+1. The database, to a labeled snapshot or backup. List the labels under `$RUNTIME_ROOT/deploy/snapshots/`. The database service must be running and healthy.
+
+```sh
+melt deploy restore $SPEC <label>
+```
+
+Evidence: exit 0, which means the database is back at the snapshot. `deployments.jsonl` gains `outcome: restored` with the label. Exit 1 means the restore failed and the database is the one it found. Exit 2 means it was refused before the database was touched.
+
+2. The data volume, into an empty data directory. Restore refuses a changed manifest, a bad bundle, and any target that already exists. It places nothing on a failure.
+
+```sh
+PLATFORM_DATA_DIR=$RUNTIME_ROOT/volumes/platform/data PLATFORM_BACKUP_KEY=$BACKUP_KEY superfield-platform restore $BACKUP_DIR
+```
+
+Evidence: the last line reads `restore complete: ...`. The restored refs match the manifest. `platform/tests/stage3_acceptance.rs` (`criterion_4_a_restore_from_backup_serves_the_refs_on_the_deployed_edge`) proves it on a second edge.
+
+3. Start the edge on the restored volume.
+
+```sh
+melt deploy $SPEC
+```
+
+Evidence: as in "Deploy", step 4.
+
+If every agent key of an organization is lost, the owner restores access with the organization's recovery key. That is the product's own flow, not a host step:
+
+```sh
+sf agent restore <pairing-url> --key <RECOVERY-KEY-PATH> --tenant <tenant-id>
+```
+
+Evidence: the response names `retired_agents` and `revoked_addresses` (`onboarding.md`, "Recovery after losing every agent key").
+
+## Secret rotation
+
+A secret that rotates changes the service's fingerprint, so `melt deploy` redeploys it (`melt/docs/design/deploy.md`, "Limits").
+
+1. The bootstrap token (`PLATFORM_TOKEN_FILE`). Write the new token to the host file the spec names under `secrets`, mode 0400, then deploy.
+
+```sh
+melt deploy $SPEC
+```
+
+Evidence: the run prints that the `platform` service is replaced because its configuration changed, and `melt deploy status $SPEC` shows it `healthy`. The old token is refused and the new one is accepted.
+
+2. The edge's certificate and key (`PLATFORM_TLS_CERT`, `PLATFORM_TLS_KEY`). Put the renewed files from `$CA_BUNDLE`'s authority in the spec's secret paths, then run the same `melt deploy $SPEC`.
+
+Evidence: a client that trusts `$CA_BUNDLE` through `SF_CA_FILE` connects to `https://$DNS_NAME` and `sf whoami` succeeds.
+
+3. An organization's recovery key. The active key signs its own replacement.
+
+```sh
+sf recovery-key rotate --current-key <PATH> --new-key <PATH>
+sf recovery-key status
+```
+
+Evidence: `status` names the new key as the active one. The old key restores nothing (`onboarding.md`, "Recovery after losing every agent key", item 7).
+
+4. The backup key. Make a new P-256 key. Back up with it from then on. Keep the old key for as long as a backup signed with it must restore, because restore checks the signature with the key it is given.
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out <new-backup-key.pem>
+```
+
+Evidence: the next `superfield-platform backup` signs a manifest that the new public half verifies.
+
+**Not built:** rotating the database password through CCSD. CCSD's plan lists a manual rotation workflow (M4, `ccsd/docs/plan.md`) and automated provider rotation (M6). No command in this tree rotates the password of a role, and no plan feature covers the Platform procedure. It is a gap the supervisor files.

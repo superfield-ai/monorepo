@@ -238,6 +238,11 @@ step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
 
+step "operator runbook commands"
+# Every command platform/docs/operator-runbook.md names resolves to a real binary and subcommand in the tree.
+check python3 scripts/check-operator-runbook.py --selftest
+check python3 scripts/check-operator-runbook.py
+
 step "no run-time downloads"
 # The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget
 # unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
