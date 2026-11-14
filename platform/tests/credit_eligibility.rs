@@ -136,10 +136,6 @@ fn harness() -> Value {
     json!({ "name": "codex", "installation_id": "codex-install-0123456789", "version": "0.44.0" })
 }
 
-// SCOUT(platform-anti-sybil-signals-scout) TEST: decision pending: this test reuses the SAME signals for the second
-// identity, and no test forges fresh keys and a fresh installation_id per identity; propose
-// `a_script_with_fresh_forged_signals_per_identity_takes_an_advance_each` (passes today, documenting the gap) or record
-// that none exists.
 #[test]
 fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signals_does_not() {
     let pg = melt_runtime::testpg::start();
