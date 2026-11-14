@@ -46,12 +46,13 @@
 //! ("The Rust library path"). The rust-analyzer client is
 //! `docs/engineering-plan.md` §6.5.
 
-use crate::cargo_check::run_cargo_check_with_target;
+use crate::cargo_check::{run_cargo_check_with, CheckRunner, SandboxedCheck};
 use crate::error::SharpError;
 use crate::gitlib;
 use crate::rust_analyzer_client::{RenameLocation, RustAnalyzerClient, RustAnalyzerClientOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -99,6 +100,10 @@ pub struct MergeOptions {
     pub rust_analyzer_path: Option<PathBuf>,
     /// Timeout for each rust-analyzer LSP request (ms).  Default: 60 000.
     pub ra_timeout_ms: u64,
+    /// Where the merged tree's `cargo check` runs. The check runs the merged
+    /// crate's `build.rs` and proc macros, so the default is a sandbox
+    /// ([`SandboxedCheck`]) that refuses when none is configured.
+    pub check: Arc<dyn CheckRunner>,
 }
 
 impl Default for MergeOptions {
@@ -107,6 +112,7 @@ impl Default for MergeOptions {
             workspace_root: std::env::current_dir().unwrap_or_default(),
             rust_analyzer_path: None,
             ra_timeout_ms: 60_000,
+            check: Arc::new(SandboxedCheck::from_env()),
         }
     }
 }
@@ -337,7 +343,7 @@ pub async fn semantic_merge_rust(
 
     // The merged files can include the manifest, which replaces the isolated one.
     scratch.isolate()?;
-    let check = run_cargo_check_with_target(&root, Some(&scratch.target)).await?;
+    let check = run_cargo_check_with(opts.check.as_ref(), &root, Some(&scratch.target)).await?;
     drop(scratch);
     if !check.success {
         return Err(SharpError::MergeRefused {
