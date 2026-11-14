@@ -1,0 +1,10 @@
+{
+  "name": "verdict-script-key",
+  "runtimeVersion": "1",
+  "entities": [
+    { "name": "Doc", "fields": [{ "name": "id", "type": "id" }] }
+  ],
+  "surfaces": {
+    "desktop": { "component": "text", "script": "alert(1)", "props": { "text": "hello" } }
+  }
+}

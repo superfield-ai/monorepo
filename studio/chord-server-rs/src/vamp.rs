@@ -20,7 +20,8 @@
 //!   session's diagnostic stream (chord/frames.md §5), not a browser console.
 //! - `journey-cross-actor` — over the server's own frame routing, an author
 //!   publishes the surface with a `spec-op`, a second actor receives it in a
-//!   `state` frame, and a `nav` from the second actor reaches the author.
+//!   `state` frame, and a `nav` from the second actor, which holds no `view.navigate`, is denied
+//!   and does not move the author's cursor.
 //! - `journey-unprivileged-denied` — an actor whose role lacks `entity.save`
 //!   sends a `spec-op`, receives `denied`, and the surface stays unchanged
 //!   (C6).
@@ -38,13 +39,17 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, Receiver};
 
 use crate::path_contain::contained_path;
 use crate::pin::verify_contract_pin;
 use crate::server::{route_text, AppState, BuildOpts, Joined};
+use crate::session::{Outbox, OUTBOUND_QUEUE_CAP};
 use crate::ticket::{mint_join_ticket, unix_now, JoinTicketKey};
-use crate::{capability_registry, component_registry, validate_spec, DiagnosticKind};
+use crate::{
+    capability_registry, compile_schema, component_registry, validate_spec, DiagnosticKind,
+};
+use jsonschema::Validator;
 
 /// Nav intents that are valid action references without a declared action
 /// (the reference registry's `NAV_INTENTS`; the baseline `docList` uses
@@ -61,8 +66,7 @@ pub struct Contract {
     pub schema_json: Value,
     pub capabilities_json: Value,
     known_components: BTreeSet<String>,
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: field `schema_validator: jsonschema::Validator`
-    // (or the chosen crate's type), compiled once in Contract::load and passed as &self.schema_validator in run_checks.
+    schema_validator: Validator,
     known_capabilities: BTreeSet<String>,
 }
 
@@ -73,10 +77,10 @@ impl Contract {
         verify_contract_pin(chord_dir).map_err(|err| format!("chord/ pin check failed: {err}"))?;
         let schema_json = read_json(&chord_dir.join("schema.json"))?;
         let capabilities_json = read_json(&chord_dir.join("capabilities.json"))?;
+        let schema_validator = compile_schema(&schema_json)?;
         Ok(Contract {
+            schema_validator,
             chord_dir: chord_dir.to_path_buf(),
-            // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) ADD: compile `schema_validator` from schema_json
-            // here and return Err when the schema does not compile.
             known_components: component_registry(&schema_json),
             known_capabilities: capability_registry(&capabilities_json),
             schema_json,
@@ -152,10 +156,9 @@ impl VampReport {
 /// Run every publication check on `surface`.
 pub fn run_checks(contract: &Contract, surface: &Surface) -> VampReport {
     let spec = surface.spec;
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: the `schema-valid` check rests on this call; pass the
-    // compiled chord/schema.json validator (from Contract) once validate_spec takes it, so a banned key fails here (SUITE-5).
     let observed = validate_spec(
         spec,
+        &contract.schema_validator,
         &contract.known_components,
         &contract.known_capabilities,
     );
@@ -334,17 +337,16 @@ fn vocabulary_failures(
 struct Actor {
     conn_id: u64,
     name: &'static str,
-    tx: UnboundedSender<String>,
-    rx: UnboundedReceiver<String>,
+    tx: Outbox,
+    rx: Receiver<String>,
     joined: Option<Joined>,
     frames: Vec<Value>,
 }
 
 impl Actor {
     fn new(state: &Arc<AppState>, name: &'static str) -> Self {
-        // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: use the bounded `mpsc::channel(..)` (and the
-        // Sender/Receiver types on Actor and in the `use` line) once route_text takes a bounded sender.
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = channel(OUTBOUND_QUEUE_CAP);
+        let tx = Outbox::new(tx);
         Actor {
             conn_id: state.hub.next_conn_id(),
             name,
@@ -456,19 +458,21 @@ fn run_journeys(contract: &Contract, surface: &Surface) -> JourneyFailures {
         _ => cross_actor.push("the observer never received the surface".to_string()),
     }
 
-    // SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) EDIT: the observer joins with role "vamp-observer",
-    // which no baseline grants `view.navigate`, so once nav is gated this step is denied and run_checks fails the
-    // cross-actor check for every surface (also melt/examples/web-reference/tests/web_reference.rs and
-    // platform/tests/stage5_surface.rs, which call run_checks/Contract); give the observer a role that holds
-    // view.navigate in the baseline, or have the journey assert the denial.
-    // The second actor's nav reaches the author.
+    // The observer holds no role the baseline grants `view.navigate`, so its
+    // `nav` is denied and the cursor does not move for the author (frames.md
+    // §6.4).
+    let cursor_before = author.last_state().map(|s| s["nav"].clone());
+    let mark = observer.frames.len();
     observer.send(
         &state,
         json!({ "t": "nav", "session": session, "headingId": "vamp-probe" }),
     );
     drain_all(&mut [&mut author, &mut observer, &mut intruder]);
-    if author.last_state().map(|s| &s["nav"]["headingId"]) != Some(&json!("vamp-probe")) {
-        cross_actor.push("the observer's nav did not reach the author".to_string());
+    if observer.frames_since(mark, "denied").is_empty() {
+        cross_actor.push("the observer's nav was not denied".to_string());
+    }
+    if author.last_state().map(|s| s["nav"].clone()) != cursor_before {
+        cross_actor.push("the observer's nav moved the author's cursor".to_string());
     }
 
     // An unprivileged actor cannot replace the surface.

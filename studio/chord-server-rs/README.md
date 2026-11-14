@@ -9,7 +9,7 @@ shares **zero code** and **zero import surface** with the JS/TS tree
 Two cross-language proofs live here:
 
 - **Verdict-level (D2, issue #71).** `tests/conformance_verdict.rs` grades
-  the four frozen golden vectors under `chord/conformance/vectors/verdict/`
+  the seven frozen golden vectors under `chord/conformance/vectors/verdict/`
   and asserts this crate's accept/reject verdict + diagnostic-kind SET
   matches each vector's recorded `.expected.json` half exactly. See
   `chord/conformance/VECTOR-FORMAT.md` §5 for the normative contract this
@@ -33,8 +33,7 @@ It checks `chord/` against `chord/runtime-v1.pin.json` by SHA-256 digest.
 `tests/contract_pin.rs` runs it on the checkout and on drifted copies in a temp directory.
 It also checks that `chord-runtime-js` embeds the pinned `schema.json` and `capabilities.json`.
 `tests/conformance_verdict.rs` checks the pin before it grades.
-<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: the verdict set grows to seven vectors (adds script-key, extra-property and bad-prop-type); change "exactly the four frozen vectors" here and "the four frozen golden vectors" in the proofs list above. -->
-It also requires exactly the four frozen vectors.
+It also requires exactly the seven frozen vectors.
 The `chord-server` binary refuses to boot when the pin check fails.
 `scripts/ci-gates.sh ci` at the monorepo root runs every test in this crate.
 
@@ -89,9 +88,9 @@ Prints one JSON boot line (`{"url":...,"port":...}`) to stdout, then serves
   `capability_registry(&Value) -> BTreeSet<String>` — extract the known
   component names / capability tokens from a parsed `chord/schema.json` /
   `chord/capabilities.json`.
-<!-- SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: this signature gains the compiled schema validator argument (src/lib.rs); update it here, and make the schema check described at line 41 say it validates against the full chord/schema.json. -->
-- `validate_spec(&Value, &BTreeSet<String>, &BTreeSet<String>) -> Observation`
-  — the validator entrypoint.
+- `compile_schema(&Value) -> Result<Validator, String>` — compile `chord/schema.json` once.
+- `validate_spec(&Value, &Validator, &BTreeSet<String>, &BTreeSet<String>) -> Observation`
+  — the validator entrypoint. It validates against the whole `chord/schema.json`.
 - `pin::verify_contract_pin(&Path) -> Result<ContractPin, PinError>` — the
   check that `chord/` is exactly the pinned `runtimeVersion` 1.
 - `session::{Hub, Session, Authority, is_allowed, op_capability}` — the

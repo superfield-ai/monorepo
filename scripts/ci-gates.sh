@@ -19,9 +19,8 @@
 # `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, ctl/, and
 # crates/fastenv (and crates/contextctl, ctl's package in the shared directory), plus studio/chord-server-rs, that the change reaches (ci/select-packages.sh;
 # every package for a change it cannot place, and for CI_FULL=1). chord-server-rs grades the pinned Chord
-# SCOUT(chord-rs-schema-gate-frame-limits-and-one-contract) DOC: "four" below becomes seven once the three reject
-# vectors (script key, extra property, bad prop type) land; count any oversize-frame or MUST-item vectors too.
-# contract and its four frozen verdict vectors. It needs no database and has no
+# contract and its seven frozen verdict vectors (the schema-gate rejects included), the nav gate, the inbound
+# frame cap and the bounded outbound queue. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,

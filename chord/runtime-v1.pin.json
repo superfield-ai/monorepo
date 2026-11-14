@@ -3,18 +3,24 @@
   "registryVersion": "1",
   "digest": "sha256",
   "artifacts": {
-    "capabilities.json": "a4db8886db40a615e2e1aa67715793bb2b4a2d3b6f6413816df59bcbb59f9032",
-    "conformance/VECTOR-FORMAT.md": "bd6b6811e74e113499435d0625ea5c67d4a17c217f042d8133f7dfb81804825d",
+    "capabilities.json": "50595ef178ddf258f553197e24341abf0c2be157ddb03511d449101a860cdc71",
+    "conformance/VECTOR-FORMAT.md": "b951918deaccb917c04817292844d168e3935c885c6082129f26705aaf5824a8",
     "conformance/vectors/membership/single-session-membership.json": "e1c306a7545dc332e6d0c355ba86648557bb4e66df5162023fc24f4190270008",
     "conformance/vectors/verdict/accept.expected.json": "acf91deb3d72b64b333eebd9fc8a4703d4484246ebfe4d5b137ac13ccd0f56f1",
     "conformance/vectors/verdict/accept.json": "6bfc2bfa01e36c8a86563c492d91f5bf2f30ee1d9e256202161853ea29f8b2c6",
+    "conformance/vectors/verdict/bad-prop-type.expected.json": "03bd4d87ff3340b00fe3108af07a4e17930d6277f3504f5dffdfdf4c4cb7064f",
+    "conformance/vectors/verdict/bad-prop-type.json": "6a584880e34b91dc4d712ab9aecf45f41172a11c24bad1208a8d56247841262b",
+    "conformance/vectors/verdict/extra-property.expected.json": "03bd4d87ff3340b00fe3108af07a4e17930d6277f3504f5dffdfdf4c4cb7064f",
+    "conformance/vectors/verdict/extra-property.json": "4c3274369ba9d33b0303fec8c22b4210cb1bce688f07428e217ea9f8030e0070",
     "conformance/vectors/verdict/missing-version.expected.json": "03bd4d87ff3340b00fe3108af07a4e17930d6277f3504f5dffdfdf4c4cb7064f",
     "conformance/vectors/verdict/missing-version.json": "3effff82aa01ae40fbb693b03d4ecdbd13239eb75e7b578ecf3ce5bcb3e8ad06",
+    "conformance/vectors/verdict/script-key.expected.json": "03bd4d87ff3340b00fe3108af07a4e17930d6277f3504f5dffdfdf4c4cb7064f",
+    "conformance/vectors/verdict/script-key.json": "601e60b5ebed1d4b6aec98881b0a7237ef27d4a5c420cdfa52e946022fa0aa79",
     "conformance/vectors/verdict/unknown-component.expected.json": "cf45ed8a257263160d204f8e6795fd2b4ab73a865ebc7c59fb42de198e94a518",
     "conformance/vectors/verdict/unknown-component.json": "9116112e2297ee090064744c816aa6bdba9e568271de11caf7b096d0eb1886ee",
     "conformance/vectors/verdict/wrong-version.expected.json": "9fa6d9b825210e228e11cc83d04d6d13f9bd2f3ba641ca2911c6192e35c43ca8",
     "conformance/vectors/verdict/wrong-version.json": "ec680c201f147b866b4c610effb6e6ca5008d3cbd6edb1f48ff6d0d4cffb3318",
-    "frames.md": "ebde6d1afd627d43807a28f461b7b1f0f0c1ed7eb10323ff2d89ab8bee6939c9",
+    "frames.md": "3273b6519d83cb2babff7674d3af7f1f0acb0b52b109871ceb99667040d16de8",
     "schema.json": "ded4d2102bd82bdfe8b590a4104e24a86e74e1c86afa31275110a0fcc4449803"
   }
 }

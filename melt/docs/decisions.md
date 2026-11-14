@@ -1343,6 +1343,8 @@ Limit: the pid chain is the kernel's, but a replica that reparents a process int
 
 Consequence: built and tested over the double and the stub in `crates/melt-cli/src/scheduler_wiring.rs` and `crates/melt-cred/src/socket.rs`. Canonical: `docs/design/deploy.md`, "Replica credentials".
 
+Amended 2026-11-14 by feature `melt-replica-process-binding-from-fastenv-root-pid`: the fastenv provider now supplies the binding from `ServiceView.root_pid` (`ProviderProcessBinding`), so `with_secrets` no longer refuses it and the queue-worker certificate is served only to the replica's process tree. A provider that does not declare `incarnation-root-pid` still gets no binding and the refusal stands.
+
 ## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported
 
 Status: engineering choice for feature `melt-etl-pin-utils-rustsec-2026-0441`, decided from canon with no owner question. Source: upstream findings from a Melt product, batches 6 and 7.

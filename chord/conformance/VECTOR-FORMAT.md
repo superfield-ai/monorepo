@@ -430,7 +430,7 @@ drive it exactly as a real participant would — the runner adds no side channel
    - `{ t:"doc-op", session, docId, patch }` — edit `title`/`body` (string-or-null,
      last-writer-wins).
    - `{ t:"nav", session, docId, headingId }` — move the shared cursor
-     (the one op not authority-gated).
+     (needs `view.navigate`, so a role without it is denied).
 4. **Read the server's authority-authoritative replies:** `{ t:"state", … }`
    full-state broadcasts (this is how A's op appears for B), and
    `{ t:"denied", reason }` / `{ t:"error", reason }`. A conformant server is
