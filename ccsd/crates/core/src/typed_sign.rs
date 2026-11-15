@@ -429,17 +429,17 @@ pub fn parse_transfer(payload: &[u8]) -> Result<Transfer, TypedSignFault> {
     let gas_limit = uint(next()?)?;
     let to = match next()? {
         Item::Str(s) if s.len() == 20 => <[u8; 20]>::try_from(s).unwrap(),
-        Item::Str(s) if s.is_empty() => return Err(TypedSignFault::NotATransfer),
+        Item::Str([]) => return Err(TypedSignFault::NotATransfer),
         _ => return Err(bad),
     };
     let value = uint(next()?)?;
     match next()? {
-        Item::Str(s) if s.is_empty() => {}
+        Item::Str([]) => {}
         Item::Str(_) => return Err(TypedSignFault::NotATransfer),
         _ => return Err(bad),
     }
     match next()? {
-        Item::List(l) if l.is_empty() => {}
+        Item::List([]) => {}
         Item::List(_) => return Err(TypedSignFault::NotATransfer),
         _ => return Err(bad),
     }

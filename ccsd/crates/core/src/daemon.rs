@@ -320,6 +320,7 @@ pub(crate) fn slow_reauth_line<T>(
     ))
 }
 
+#[allow(clippy::too_many_arguments)] // one connection task takes the daemon's shared parts
 async fn serve_connection(
     mut stream: UnixStream,
     config: Arc<Config>,
