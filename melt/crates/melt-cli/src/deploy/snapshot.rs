@@ -38,8 +38,8 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    hex, log_run_with, numeric_user, observe, open_runtime, run_to_end, BrokerEndpoint, Report,
-    SnapshotSpec, Spec, Workload,
+    hex, numeric_user, observe, open_runtime, run_to_end, BrokerEndpoint, Report, SnapshotSpec,
+    Spec, Workload,
 };
 
 /// Where a tool container sees the snapshot's directory. On the native provider the snapshot volume is mounted
@@ -631,7 +631,7 @@ pub(super) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
         &dir,
         label,
         &Tools::Legacy(rt),
-        Some(rt.tier()),
+        Some(rt.tier().as_str()),
     ))
 }
 
@@ -655,7 +655,7 @@ pub(crate) fn restore_native(
         &dir,
         label,
         &Tools::Native(tools),
-        None,
+        Some(crate::deploy::NATIVE_TIER),
     ))
 }
 
@@ -714,15 +714,15 @@ fn checked<'a>(spec: &'a Spec, label: &str) -> Result<(Db<'a>, PathBuf), String>
     Ok((db, dir))
 }
 
-/// Restore the checked snapshot. A legacy restore appends its outcome to `deployments.jsonl` (`tier` is set). The
-/// native provider keeps no such log, so its report is the record.
+/// Restore the checked snapshot. Either provider appends its outcome to `deployments.jsonl`. `tier` is the legacy
+/// tier name or the native provider's.
 fn run_restore(
     spec: &Spec,
     db: &Db,
     dir: &Path,
     label: &str,
     tools: &Tools,
-    tier: Option<melt_runtime::Tier>,
+    tier: Option<&str>,
 ) -> Report {
     let target = db.target(label);
 
@@ -773,7 +773,7 @@ fn run_restore(
     match result {
         Ok(()) => {
             if let Some(tier) = tier {
-                log_run_with(spec, tier, "restored", &services, None, Some(label));
+                crate::deploy::log_line(spec, tier, "restored", &services, None, Some(label));
             }
             lines.push(format!(
                 "database {} is back at snapshot {label}. A rollback of images and configuration is separate: run melt deploy with the release that matches it",
@@ -783,7 +783,7 @@ fn run_restore(
         }
         Err(e) => {
             if let Some(tier) = tier {
-                log_run_with(
+                crate::deploy::log_line(
                     spec,
                     tier,
                     "restore-failed",
@@ -821,6 +821,123 @@ mod tests {
         for bad in ["", ".", "..", "../x", "a/b", ".hidden", "a b"] {
             assert!(!valid_label(bad), "{bad:?}");
         }
+    }
+
+    /// A tool runner that succeeds or fails every step, and says whether the database is healthy.
+    struct Stub {
+        fail: bool,
+        healthy: bool,
+    }
+
+    impl NativeTools for Stub {
+        fn run(&self, _: Vec<String>, _: Vec<(String, String)>, what: &str) -> Result<(), String> {
+            if self.fail {
+                Err(format!("{what}: exited 1"))
+            } else {
+                Ok(())
+            }
+        }
+        fn db_healthy(&self) -> Result<bool, String> {
+            Ok(self.healthy)
+        }
+    }
+
+    /// A brokered spec rooted at a fresh directory holding one snapshot `lbl`, whose dump on disk is `dump` and
+    /// whose record names the sha256 of `PGDMP real`. Returns the spec and the path of its `deployments.jsonl`.
+    fn restorable(name: &str, dump: &[u8]) -> (Spec, PathBuf) {
+        let root = PathBuf::from(
+            std::env::var("CARGO_TARGET_TMPDIR")
+                .unwrap_or_else(|_| format!("{}/tmp", std::env::var("HOME").unwrap())),
+        )
+        .join(format!("melt-restore-line-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+        let spec = Spec::parse(&format!(
+            "release: r7\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: seed, pg_bin: /pg/bin, brokers: {{maintenance: {{endpoint: /run/ccsd/m, socket: 11}}, staging: {{endpoint: /run/ccsd/m, socket: 12}}}}}}\njobs:\n  - name: seed\n    image: db@{digest}\n    after: db\nservices:\n  - name: db\n    image: db@{digest}\n    health: {{kind: pg, port: 6570, user: postgres, database: app, broker: {{endpoint: /run/ccsd/h, socket: 10}}}}\n",
+            root.display()
+        ))
+        .unwrap();
+        let dir = spec.snapshots_dir().join("lbl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("dump"), b"PGDMP real").unwrap();
+        let (bytes, sha) = sha256_file(&dir.join("dump")).unwrap();
+        fs::write(
+            dir.join("snapshot.json"),
+            json!({"service": "db", "database": "app", "dump_bytes": bytes, "dump_sha256": sha})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("dump"), dump).unwrap();
+        let log = spec.state_dir().join("deployments.jsonl");
+        (spec, log)
+    }
+
+    fn lines(log: &Path) -> Vec<Value> {
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_native_restore_appends_restored_with_the_label_and_the_native_tier() {
+        let (spec, log) = restorable("ok", b"PGDMP real");
+        let tools = Stub {
+            fail: false,
+            healthy: true,
+        };
+        let r = restore_native(&spec, "lbl", &tools).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        let l = lines(&log);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["outcome"], "restored");
+        assert_eq!(l[0]["snapshot"], "lbl");
+        assert_eq!(l[0]["release"], "r7");
+        assert_eq!(l[0]["services"], json!(["db"]));
+        assert_eq!(l[0]["tier"], "native");
+        assert_eq!(l[0]["reason"], Value::Null);
+        let _ = fs::remove_dir_all(spec.snapshots_dir().parent().unwrap());
+    }
+
+    #[test]
+    fn a_native_restore_that_fails_appends_restore_failed_with_the_reason_and_label() {
+        let (spec, log) = restorable("fail", b"PGDMP real");
+        let tools = Stub {
+            fail: true,
+            healthy: true,
+        };
+        let r = restore_native(&spec, "lbl", &tools).unwrap();
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        let l = lines(&log);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["outcome"], "restore-failed");
+        assert_eq!(l[0]["snapshot"], "lbl");
+        assert_eq!(l[0]["tier"], "native");
+        let reason = l[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("exited 1"), "{:?}", l[0]);
+        let _ = fs::remove_dir_all(spec.snapshots_dir().parent().unwrap());
+    }
+
+    #[test]
+    fn a_native_restore_refused_before_the_database_is_touched_appends_nothing() {
+        let (spec, log) = restorable("refuse", b"PGDMP damaged");
+        let ok = Stub {
+            fail: false,
+            healthy: true,
+        };
+        let Err(e) = restore_native(&spec, "lbl", &ok) else {
+            panic!("a damaged dump was restored");
+        };
+        assert!(e.contains("damaged"), "{e}");
+        assert!(restore_native(&spec, "nope", &ok).is_err());
+        let down = Stub {
+            fail: false,
+            healthy: false,
+        };
+        assert!(restore_native(&spec, "lbl", &down).is_err());
+        assert!(!log.exists(), "a refusal wrote a line: {:?}", lines(&log));
+        let _ = fs::remove_dir_all(spec.snapshots_dir().parent().unwrap());
     }
 
     /// A spec whose database `db` is reached through the admin role's brokers: the health check's on `app`, and

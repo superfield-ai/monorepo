@@ -18,11 +18,16 @@
 //! someone who can rewrite both a file and the record: for a data volume backup the signed manifest
 //! (`manifest.sig`) catches that at restore.
 //!
-//! Retention at the destination is opt-in: [`prune_destination`] removes the oldest complete copies past the
-//! newest `PLATFORM_BACKUP_OFFHOST_KEEP`, run by the scheduled backup only after a verified copy and only
-//! when no copy in that run failed. A copy is complete when its record exists ([`Destination::list`]). Each
-//! removal deletes the record first, then the files. A directory with no record (a partial copy) and any name
-//! that is not `backup-<digits>` is never counted or removed. A copy made in the same run is never removed.
+//! Retention at the destination is opt-in and covers both kinds of copy. [`prune_destination`] removes the oldest
+//! complete data volume backup copies past the newest `PLATFORM_BACKUP_OFFHOST_KEEP`, and [`prune_snapshots`]
+//! removes the oldest complete database snapshot copies past the newest same number. The setting applies to each
+//! kind separately, so the copies of one kind never evict the other. Each runs only after a verified copy of its
+//! kind and only when no copy in that run failed. A copy is complete when its record exists
+//! ([`Destination::list`]). Each removal deletes the record first, then the files. A directory with no record (a
+//! partial copy) is never counted or removed. A volume backup copy is a label `backup-<digits>`. A snapshot copy
+//! is a label whose record lists `snapshot.json` and `dump` (not a name guess alone), and whose label carries a
+//! UTC time ([`snapshot_order`]). Any other name is never counted or removed. A copy made in the same run is
+//! never removed.
 
 use std::fs;
 use std::io::Read;
@@ -275,6 +280,89 @@ pub fn prune_destination(
     labels.sort_by(|a, b| (b.len(), b).cmp(&(a.len(), a)));
     let mut out = Pruned::default();
     for old in labels.into_iter().skip(keep) {
+        if protect.contains(&old) {
+            continue;
+        }
+        match remove_copy(dest, &old) {
+            Ok(()) => out.removed.push(old),
+            Err(e) => out.failed.push((old, e)),
+        }
+    }
+    Ok(out)
+}
+
+/// The creation time a database snapshot label encodes, as a sort key (larger is newer), or `None` when the label
+/// is not one `melt deploy backup` writes. The rule, kept beside the label rule of `crate::db_backup_sweep`
+/// (`backup_snapshot_labels`): a snapshot is labeled `<release>-backup-<UTC time>`, with `<UTC time>` being
+/// `YYYYMMDDTHHMMSSZ`, and a second snapshot in the same second gets the suffix `-2`, `-3` and so on. The key is
+/// the time, then the suffix number (1 when absent). The last `-backup-` splits the label, so a release name that
+/// contains `-backup-` still parses. `backup-<digits>` (a volume backup) has no `<release>-` and never matches.
+pub fn snapshot_order(label: &str) -> Option<(String, u64)> {
+    let at = label.rfind("-backup-")?;
+    if at == 0 {
+        return None;
+    }
+    let rest = &label[at + "-backup-".len()..];
+    let (stamp, n) = match rest.split_once('-') {
+        None => (rest, 1),
+        Some((s, d)) => {
+            if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (s, d.parse::<u64>().ok()?)
+        }
+    };
+    let b = stamp.as_bytes();
+    let shaped = b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit);
+    shaped.then(|| (stamp.to_string(), n))
+}
+
+/// The record of the complete copy `label`, or `None` when it cannot be read or does not name `label`.
+fn read_record(dest: &dyn Destination, label: &str) -> Option<Record> {
+    let scratch = scratch_dir("record").ok()?;
+    let rec = (|| {
+        let path = scratch.join(RECORD);
+        dest.get(&format!("{label}/{RECORD}"), &path).ok()?;
+        let record: Record = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        (record.label == label).then_some(record)
+    })();
+    let _ = fs::remove_dir_all(&scratch);
+    rec
+}
+
+/// True when the copy `label` is a database snapshot copy: a record that lists `snapshot.json` and `dump`, and a
+/// label that encodes a creation time. The record decides, so a directory with no record, a volume backup copy
+/// and a foreign name are not snapshot copies.
+fn is_snapshot_copy(dest: &dyn Destination, label: &str) -> bool {
+    snapshot_order(label).is_some()
+        && read_record(dest, label).is_some_and(|r| {
+            ["snapshot.json", "dump"]
+                .iter()
+                .all(|f| r.files.iter().any(|x| x.path == *f))
+        })
+}
+
+/// Remove the oldest complete database snapshot copies past the newest `keep`, ordered by the time the label
+/// encodes ([`snapshot_order`]). Only copies recognized by [`is_snapshot_copy`] are counted, so volume backup
+/// copies are neither counted nor removed and `keep` applies to the snapshot copies alone. A label in `protect`
+/// is never removed, `keep` is at least 1, and the record is deleted first. Call this only after a snapshot copy
+/// was verified and no copy in the run failed.
+pub fn prune_snapshots(dest: &dyn Destination, keep: usize, protect: &[String]) -> Result<Pruned> {
+    if keep == 0 {
+        return Err("the off-host keep count must be at least 1".into());
+    }
+    let mut labels: Vec<((String, u64), String)> = dest
+        .list()?
+        .into_iter()
+        .filter_map(|l| snapshot_order(&l).map(|k| (k, l)))
+        .filter(|(_, l)| is_snapshot_copy(dest, l))
+        .collect();
+    labels.sort_by(|a, b| b.cmp(a));
+    let mut out = Pruned::default();
+    for (_, old) in labels.into_iter().skip(keep) {
         if protect.contains(&old) {
             continue;
         }
@@ -889,6 +977,241 @@ mod tests {
         assert!(p.removed.is_empty());
         assert_eq!(p.failed.len(), 2);
         assert!(d.list().unwrap().contains(&label(3)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Database snapshot copy retention.
+
+    fn snap_label(n: u64) -> String {
+        // One snapshot an hour from 2026-11-10 00:00:00Z. `n` below 24 stays inside the day.
+        format!("r1-backup-202611{:02}T{:02}0000Z", 10 + n / 24, n % 24)
+    }
+
+    fn snapshot_copy_source(root: &Path, label: &str, files: &[&str]) -> PathBuf {
+        let b = root.join(label);
+        fs::create_dir_all(&b).unwrap();
+        for f in files {
+            fs::write(b.join(f), format!("{f}-of-{label}")).unwrap();
+        }
+        b
+    }
+
+    fn put_snapshot(dest: &dyn Destination, root: &Path, n: u64) -> String {
+        copy(
+            &snapshot_copy_source(root, &snap_label(n), &["dump", "snapshot.json", "toc.txt"]),
+            dest,
+        )
+        .unwrap()
+    }
+
+    /// Both kinds copied the way the two sweeps do: a copy, then a prune of its own kind with that copy protected.
+    fn copy_both_kinds_with_keep(dest: &dyn Destination, root: &Path, count: u64, keep: usize) {
+        for n in 1..=count {
+            let l = copy(&numbered_backup(root, n), dest).unwrap();
+            let p = prune_destination(dest, keep, &[l]).unwrap();
+            assert!(p.failed.is_empty(), "{:?}", p.failed);
+            let l = put_snapshot(dest, root, n);
+            let p = prune_snapshots(dest, keep, &[l]).unwrap();
+            assert!(p.failed.is_empty(), "{:?}", p.failed);
+        }
+    }
+
+    fn assert_each_kind_keeps_its_newest_n_and_fetches(
+        dest: &dyn Destination,
+        root: &Path,
+        count: u64,
+        keep: u64,
+    ) {
+        let mut listed = dest.list().unwrap();
+        listed.sort();
+        let mut want: Vec<String> = (count - keep + 1..=count)
+            .flat_map(|n| [label(n), snap_label(n)])
+            .collect();
+        want.sort();
+        assert_eq!(
+            listed, want,
+            "one kind evicted the other, or too many stayed"
+        );
+        for n in count - keep + 1..=count {
+            let v = root.join(format!("fetched-v-{n}"));
+            fetch(dest, &label(n), &v).unwrap();
+            assert_eq!(
+                fs::read(v.join("repos/a.bundle")).unwrap(),
+                format!("data{n}").into_bytes()
+            );
+            let s = root.join(format!("fetched-s-{n}"));
+            fetch(dest, &snap_label(n), &s).unwrap();
+            assert_eq!(
+                fs::read(s.join("dump")).unwrap(),
+                format!("dump-of-{}", snap_label(n)).into_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn dir_destination_keeps_the_newest_n_of_each_kind_separately_and_each_fetches() {
+        let root = scratch_dir("snap-ret-dir").unwrap();
+        let off = root.join("offsite");
+        let dest = DirDestination::new(off.clone()).unwrap();
+        // keep 2, 5 of each kind (N+3).
+        copy_both_kinds_with_keep(&dest, &root, 5, 2);
+        assert_each_kind_keeps_its_newest_n_and_fetches(&dest, &root, 5, 2);
+        assert!(
+            !off.join(snap_label(1)).exists(),
+            "a removed copy left a directory"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fixture_remote_keeps_the_newest_n_of_each_kind_separately_and_each_fetches() {
+        let root = scratch_dir("snap-ret-remote").unwrap();
+        let remote = Remote::default();
+        copy_both_kinds_with_keep(&remote, &root, 5, 2);
+        assert_each_kind_keeps_its_newest_n_and_fetches(&remote, &root, 5, 2);
+        assert!(
+            remote.objects.lock().unwrap().keys().all(|k| {
+                [label(4), label(5), snap_label(4), snap_label(5)]
+                    .iter()
+                    .any(|l| k.starts_with(l.as_str()))
+            }),
+            "a removed copy left a file"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_volume_prune_never_touches_a_snapshot_copy() {
+        let root = scratch_dir("snap-vol-only").unwrap();
+        let remote = Remote::default();
+        for n in 1..=4 {
+            put_snapshot(&remote, &root, n);
+        }
+        copy(&numbered_backup(&root, 1), &remote).unwrap();
+        let p = prune_destination(&remote, 1, &[]).unwrap();
+        assert!(p.removed.is_empty(), "{p:?}");
+        assert_eq!(remote.list().unwrap().len(), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_label_rule_orders_by_the_encoded_time_and_refuses_other_names() {
+        let k = |l: &str| snapshot_order(l);
+        assert!(k("r1-backup-20261115T000000Z") < k("r1-backup-20261115T000000Z-2"));
+        assert!(k("r1-backup-20261115T000000Z-2") < k("r1-backup-20261115T000000Z-10"));
+        assert!(k("r1-backup-20261115T235959Z-9") < k("r1-backup-20261116T000000Z"));
+        assert!(k("my-backup-app-backup-20261115T000000Z").is_some());
+        for bad in [
+            "backup-0000000000001",
+            "-backup-20261115T000000Z",
+            "r1-20261115T000000Z",
+            "r1-backup-2026111T000000Z",
+            "r1-backup-20261115T000000",
+            "r1-backup-20261115T000000Z-",
+            "r1-backup-20261115T000000Z-x",
+            "r1-backup-latest",
+            "photos",
+        ] {
+            assert!(k(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_shaped_directory_with_no_record_a_foreign_one_and_a_pre_migration_name_are_untouched(
+    ) {
+        let root = scratch_dir("snap-ret-foreign").unwrap();
+        let off = root.join("offsite");
+        let dest = DirDestination::new(off.clone()).unwrap();
+        // No record: a partial copy, older than every complete copy.
+        let torn = "r1-backup-20260101T000000Z";
+        fs::create_dir_all(off.join(torn)).unwrap();
+        fs::write(off.join(torn).join("dump"), "torn").unwrap();
+        // A foreign directory.
+        fs::create_dir_all(off.join("photos")).unwrap();
+        fs::write(off.join("photos/x.jpg"), "x").unwrap();
+        // A pre-migration snapshot name: a complete copy with snapshot.json and dump, but no `-backup-`.
+        let pre = snapshot_copy_source(&root, "r1-20260101T000000Z", &["dump", "snapshot.json"]);
+        copy(&pre, &dest).unwrap();
+        // A snapshot-shaped name whose record is another kind (no snapshot.json): a volume-like copy.
+        let other = snapshot_copy_source(&root, "r1-backup-20260102T000000Z", &["manifest.json"]);
+        copy(&other, &dest).unwrap();
+        // A snapshot-shaped name whose record is unreadable.
+        fs::create_dir_all(off.join("r1-backup-20260103T000000Z")).unwrap();
+        fs::write(
+            off.join("r1-backup-20260103T000000Z").join(RECORD),
+            "not json",
+        )
+        .unwrap();
+        // A volume backup copy.
+        copy(&numbered_backup(&root, 1), &dest).unwrap();
+        for n in 1..=3 {
+            let l = put_snapshot(&dest, &root, n);
+            // Keep 1: the copy just made is the one that stays.
+            prune_snapshots(&dest, 1, &[l]).unwrap();
+        }
+        let mut listed = dest.list().unwrap();
+        listed.sort();
+        let mut want = vec![
+            "r1-20260101T000000Z".to_string(),
+            "r1-backup-20260102T000000Z".to_string(),
+            "r1-backup-20260103T000000Z".to_string(),
+            label(1),
+            snap_label(3),
+        ];
+        want.sort();
+        assert_eq!(listed, want);
+        assert!(
+            off.join(torn).join("dump").is_file(),
+            "partial copy removed"
+        );
+        assert!(
+            off.join("photos/x.jpg").is_file(),
+            "foreign directory removed"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_keep_one_leaves_the_copy_just_made_even_when_it_is_the_oldest() {
+        let root = scratch_dir("snap-ret-one").unwrap();
+        let remote = Remote::default();
+        put_snapshot(&remote, &root, 9);
+        let old = put_snapshot(&remote, &root, 2);
+        let p = prune_snapshots(&remote, 1, std::slice::from_ref(&old)).unwrap();
+        assert!(p.removed.is_empty(), "{p:?}");
+        let p = prune_snapshots(&remote, 1, &[]).unwrap();
+        assert_eq!(p.removed, vec![snap_label(2)]);
+        assert_eq!(remote.list().unwrap(), vec![snap_label(9)]);
+        assert!(prune_snapshots(&remote, 0, &[]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_removal_failure_is_reported_and_leaves_the_other_copies() {
+        struct NoDelete(Remote);
+        impl Destination for NoDelete {
+            fn put(&self, k: &str, f: &Path) -> Result<()> {
+                self.0.put(k, f)
+            }
+            fn get(&self, k: &str, t: &Path) -> Result<()> {
+                self.0.get(k, t)
+            }
+            fn delete(&self, k: &str) -> Result<()> {
+                Err(format!("cannot delete {k}"))
+            }
+            fn list(&self) -> Result<Vec<String>> {
+                self.0.list()
+            }
+        }
+        let root = scratch_dir("snap-ret-fail").unwrap();
+        let d = NoDelete(Remote::default());
+        for n in 1..=3 {
+            put_snapshot(&d, &root, n);
+        }
+        let p = prune_snapshots(&d, 1, &[]).unwrap();
+        assert!(p.removed.is_empty());
+        assert_eq!(p.failed.len(), 2);
+        assert!(d.list().unwrap().contains(&snap_label(3)));
         fs::remove_dir_all(root).unwrap();
     }
 

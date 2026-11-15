@@ -335,6 +335,72 @@ fn from_backend(e: BackendError) -> JobError {
     }
 }
 
+/// Why the operator socket gave no job token or did not revoke one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantError {
+    /// The operator answered no, with its reason (`refused <field>: <reason>`). Nothing was issued.
+    Refused(String),
+    /// The operator socket was not reached or its reply was unusable.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for GrantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GrantError::Refused(m) | GrantError::Unavailable(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The client of the operator socket's job verbs (`grant-job`, `revoke-job`): one token per job, naming that
+/// job only. The policy (name prefix, lifetime cap) is the operator's record for the principal, not this client's.
+pub struct JobGrantClient {
+    operator_socket: PathBuf,
+    principal: String,
+}
+
+impl JobGrantClient {
+    pub fn new(operator_socket: &std::path::Path, principal: &str) -> Self {
+        JobGrantClient {
+            operator_socket: operator_socket.to_path_buf(),
+            principal: principal.to_owned(),
+        }
+    }
+
+    fn classify(why: String) -> GrantError {
+        if why.starts_with("refused ") {
+            GrantError::Refused(why)
+        } else {
+            GrantError::Unavailable(why)
+        }
+    }
+
+    /// Ask for a token naming exactly `job`, valid for `ttl_secs`, and write it to `token_file` (mode 0600).
+    /// The token goes nowhere else.
+    pub fn grant(
+        &self,
+        job: &str,
+        ttl_secs: u64,
+        token_file: &std::path::Path,
+    ) -> Result<(), GrantError> {
+        let t = fastenv::watcher_token::request_grant_job(
+            &self.operator_socket,
+            &self.principal,
+            job,
+            ttl_secs,
+        )
+        .map_err(Self::classify)?;
+        fastenv::watcher_token::write_token_file(token_file, &t.token)
+            .map_err(|e| GrantError::Unavailable(format!("{}: {e}", token_file.display())))
+    }
+
+    /// Revoke every token of `job`. Revoking a job with none is not an error.
+    pub fn revoke(&self, job: &str) -> Result<usize, GrantError> {
+        fastenv::watcher_token::request_revoke_job(&self.operator_socket, &self.principal, job)
+            .map_err(Self::classify)
+    }
+}
+
 impl NativeJobs {
     pub fn new(backend: Arc<dyn Backend>, deployment: &str, session: &str) -> Result<Self, String> {
         Ok(NativeJobs {

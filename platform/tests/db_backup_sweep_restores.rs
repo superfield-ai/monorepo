@@ -200,6 +200,7 @@ fn start_platform_env(
         .env_remove("PLATFORM_BACKUP_INTERVAL_SECS")
         .env_remove("PLATFORM_DB_SNAPSHOTS_DIR")
         .env_remove("PLATFORM_BACKUP_OFFHOST")
+        .env_remove("PLATFORM_BACKUP_OFFHOST_KEEP")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     for (k, v) in extra {
@@ -667,6 +668,7 @@ fn a_task_fired_by_platforms_sweep_is_backed_up_by_the_worker_process_and_restor
         "a table made after the backup survived the restore"
     );
     assert!(!h.database_exists("melt_restore"));
+    assert_restored_line(&h, label);
 }
 
 /// Defeat run: a worker whose certificate the API server does not enroll takes no backup. The fired tasks stay
@@ -749,6 +751,10 @@ fn defeat_a_backup_damaged_on_disk_is_refused_by_restore_and_the_database_is_unt
     let after_change = h.app_state();
     let (code, out) = h.melt(&["restore", &label]);
     assert_eq!(code, 2, "{out}");
+    assert!(
+        !deployments_log(&h).exists(),
+        "a refused restore appended a deployments.jsonl line"
+    );
     assert_eq!(
         h.app_state(),
         after_change,
@@ -790,6 +796,30 @@ fn take_backup(h: &Host) -> String {
     let labels = h.backup_labels();
     assert_eq!(labels.len(), 1, "{:?}", h.labels());
     labels.into_iter().next().unwrap()
+}
+
+/// The deployments log of the spec's runtime root (`runtime.root` is `<dir>/melt`).
+fn deployments_log(h: &Host) -> PathBuf {
+    h.dir.join("melt/deploy/deployments.jsonl")
+}
+
+/// The last `deployments.jsonl` line is the native restore of `label`: outcome `restored`, the label, the database
+/// service, and a tier that is the native provider's and no legacy one.
+fn assert_restored_line(h: &Host, label: &str) {
+    let text = std::fs::read_to_string(deployments_log(h))
+        .expect("the restore wrote no deployments.jsonl");
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["outcome"], "restored", "{last}");
+    assert_eq!(last["snapshot"], label, "{last}");
+    assert_eq!(last["tier"], "native", "{last}");
+    assert!(
+        last["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "db"),
+        "{last}"
+    );
 }
 
 /// Criteria 1 and 2: the snapshot directory is copied and verified, then, with the local snapshot gone as after a
@@ -851,8 +881,7 @@ fn a_database_snapshot_copied_off_host_and_fetched_back_restores_every_row() {
         out.contains(&format!("is back at snapshot {label}")),
         "{out}"
     );
-    // The native provider's restore passes no tier, so melt writes no `deployments.jsonl` line for it, for a
-    // local snapshot or a fetched one alike. The evidence is the exit code, the report line and the rows.
+    assert_restored_line(&h, &label);
     assert_eq!(h.app_state(), original, "the fetched copy did not restore");
     assert_eq!(
         count(
@@ -977,6 +1006,7 @@ fn lose_fetch_and_restore(h: &Host, offsite: &Path, label: &str, original: &str)
         out.contains(&format!("is back at snapshot {label}")),
         "{out}"
     );
+    assert_restored_line(h, label);
     assert_eq!(h.app_state(), original, "the fetched copy did not restore");
     assert_eq!(
         count(
@@ -1113,4 +1143,73 @@ fn defeat_an_unreachable_destination_keeps_the_snapshot_audits_the_failure_and_a
         (audit_count(&h, "backup.offhost.copied", &label) == 1).then_some(())
     });
     lose_fetch_and_restore(&h, &offsite, &label, &original);
+}
+
+/// Retention of the snapshot copies, on the real path: the real worker takes several snapshots on Platform's
+/// schedule over real Postgres, the server copies each and, with `PLATFORM_BACKUP_OFFHOST_KEEP=1`, removes every
+/// copy but the newest. The removals are in `backups.jsonl` and the audit log with the kind, and the copy that
+/// stays restores every row.
+#[test]
+fn the_sweep_keeps_only_the_newest_snapshot_copy_and_the_kept_copy_restores() {
+    let h = host("sched-copy-keep", false);
+    let original = h.app_state();
+    h.deploy();
+    let offsite = h.dir.join("offsite");
+    let mut env = copy_env(&h, &offsite);
+    env.push(("PLATFORM_BACKUP_OFFHOST_KEEP", "1".to_string()));
+    let (_api, addr) = start_platform_env(&h.data, &h.pg, &h.certs, "every 3s", &env);
+    let mut worker = h.spawn_worker(&addr, &h.certs.worker_cert, &h.certs.worker_key);
+    wait_for("three completed backup tasks", 300, || {
+        (h.tasks().iter().filter(|t| t.0 == "completed").count() >= 3).then_some(())
+    });
+    let status = h.stop_worker(&mut worker);
+    assert!(status.success(), "{status:?}");
+
+    let labels = h.backup_labels();
+    assert!(labels.len() >= 3, "{labels:?}");
+    let newest = labels.last().unwrap().clone();
+    // Only the newest snapshot copy remains at the destination.
+    wait_for(
+        "only the newest snapshot copy at the destination",
+        120,
+        || {
+            let mut at: Vec<String> = std::fs::read_dir(&offsite)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            at.sort();
+            (at == [newest.clone()] && offsite.join(&newest).join("offhost.json").is_file())
+                .then_some(())
+        },
+    );
+    // Every other copy that was verified is a removal in the log line and the audit row, with its kind.
+    let log = h.backup_log();
+    let verified: Vec<String> = log
+        .iter()
+        .filter(|l| l["outcome"] == "offhost_verified")
+        .map(|l| l["label"].as_str().unwrap().to_string())
+        .collect();
+    assert!(verified.len() >= 3, "{log:?}");
+    for l in verified.iter().filter(|l| **l != newest) {
+        assert!(
+            log.iter().any(|x| x["outcome"] == "offhost_pruned"
+                && x["kind"] == "snapshot"
+                && x["result"] == "removed"
+                && x["label"] == json!(l)),
+            "no removal line for {l}: {log:?}"
+        );
+        wait_for("the audit row of the removal", 30, || {
+            (audit_count(&h, "backup.offhost.pruned", l) == 1).then_some(())
+        });
+    }
+    assert!(
+        log.iter()
+            .all(|x| x["outcome"] != "offhost_pruned" || x["label"] != json!(newest)),
+        "the newest copy was removed: {log:?}"
+    );
+    // The local snapshots are never touched by the destination retention.
+    for l in &labels {
+        assert!(h.snaps().join(l).join("snapshot.json").is_file());
+    }
+    lose_fetch_and_restore(&h, &offsite, &newest, &original);
 }
