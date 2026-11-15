@@ -158,7 +158,7 @@ pub fn issue(
     paths: &Paths<'_>,
 ) -> Result<OffsetDateTime> {
     if name.is_empty() || name.contains('/') || name.contains(' ') {
-        return Err(format!("{name:?} is not a DNS name"));
+        return Err(format!("{name:?} is not a DNS name or an address"));
     }
     let key = KeyPair::generate().map_err(|e| e.to_string())?;
     let mut params = CertificateParams::new(vec![name.to_string()]).map_err(|e| e.to_string())?;
@@ -203,8 +203,21 @@ fn read_leaf(chain_pem: &[u8]) -> Result<(OffsetDateTime, Vec<String>)> {
     for ext in cert.extensions() {
         if let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() {
             for n in &san.general_names {
-                if let GeneralName::DNSName(d) = n {
-                    names.push((*d).to_string());
+                match n {
+                    GeneralName::DNSName(d) => names.push((*d).to_string()),
+                    // A host with no DNS name is reached by address, so its certificate names the address.
+                    GeneralName::IPAddress(b) => match b.len() {
+                        4 => {
+                            names.push(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string())
+                        }
+                        16 => {
+                            let mut o = [0u8; 16];
+                            o.copy_from_slice(b);
+                            names.push(std::net::Ipv6Addr::from(o).to_string());
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
         }
@@ -277,7 +290,7 @@ fn number(args: &[String], name: &str, default: i64) -> Result<i64> {
     }
 }
 
-const USAGE: &str = "usage: superfield-platform cert issue|renew --name <dns-name> --authority file:<dir> --cert <file> --key <file> [--ca-bundle <file>] [--valid-days N]\n       superfield-platform cert renew ... [--within-days N] [--force]\n       superfield-platform cert check --cert <file> [--min-days N]\n       superfield-platform cert init-authority --dir <dir> [--name <text>]";
+const USAGE: &str = "usage: superfield-platform cert issue|renew --name <dns-name-or-address> --authority file:<dir> --cert <file> --key <file> [--ca-bundle <file>] [--valid-days N]\n       superfield-platform cert renew ... [--within-days N] [--force]\n       superfield-platform cert check --cert <file> [--min-days N]\n       superfield-platform cert init-authority --dir <dir> [--name <text>]";
 
 pub fn run_cli(args: &[String]) -> Result<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
