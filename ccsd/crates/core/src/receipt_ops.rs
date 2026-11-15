@@ -62,6 +62,9 @@ pub struct ReceiptSetup {
     /// Test-only: core does not compare a receipt's hash with its own record.
     #[cfg(feature = "test-defeat-receipt-trust")]
     pub defeat_skip_hash_match: bool,
+    /// Test-only: retired issuer keys core still honors.
+    #[cfg(feature = "test-defeat-receipt-trust")]
+    pub defeat_keep_pins: Vec<PinnedKey>,
 }
 
 /// What a pull returns.
@@ -132,6 +135,7 @@ impl Receipts {
         {
             cfg.defeat_trust_unsigned_ack = setup.defeat_trust_unsigned_ack;
             cfg.defeat_skip_hash_match = setup.defeat_skip_hash_match;
+            cfg.defeat_keep_pins = setup.defeat_keep_pins.clone();
         }
         let tracker = ReceiptTracker::new(cfg, now).map_err(|_| Refusal::Unavailable)?;
         Ok(Self {
