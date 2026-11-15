@@ -1013,7 +1013,6 @@ struct RealServer {
 }
 
 impl RealServer {
-    #[allow(clippy::zombie_processes)]
     fn start(tag: &str, job_prefix: &str) -> Option<RealServer> {
         Self::start_with(tag, job_prefix, false)
     }
@@ -1024,6 +1023,7 @@ impl RealServer {
         Self::start_with(tag, job_prefix, true)
     }
 
+    #[allow(clippy::zombie_processes)]
     fn start_with(tag: &str, job_prefix: &str, imaged: bool) -> Option<RealServer> {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         fs::create_dir_all(&base).unwrap();
