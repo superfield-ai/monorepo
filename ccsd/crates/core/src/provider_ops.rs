@@ -906,12 +906,12 @@ impl Inner {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-defeat-provider-validator"))]
     fn defeat_validator(&self) -> bool {
         self.cfg.defeat_provider_validator
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-defeat-provider-validator")))]
     fn defeat_validator(&self) -> bool {
         false
     }
