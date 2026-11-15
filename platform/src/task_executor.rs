@@ -27,6 +27,14 @@
 //! - **Cleanup.** A report's `inventory` lists the incarnation as a child until the provider shows it ended, and
 //!   it lists no credential grant because a job runs under mode `none` only (a mode that needs activation is
 //!   refused as unsupported by `native_job`). Platform ends a canceled request only on a clean inventory.
+//! - **The job grant.** Against the real server each job runs under its own token, which names that job only
+//!   (`OperatorGrants`). Before the first request of a job Platform asks the operator socket for a `grant-job`
+//!   token for the exact name it minted (`op-<uuid>`), never a pattern and never a shared token. A refusal fails
+//!   the request by name (`task_grant_refused`) and nothing starts. When the task ends, is cancelled or passes
+//!   its deadline the grant is revoked (`revoke-job`). The token is also kept at
+//!   `<data>/tasks/grants/<operation id>.token` (mode 0600) before the job starts. A restart reuses it,
+//!   because the server refuses a second grant for a name it has issued (`job-already-granted`). A restart
+//!   that finds no file asks again. A name whose token was lost is refused by name and never re-issued.
 //! - **Recovery.** The operation record is written before the provider is called and again after each step. The
 //!   provider request IDs derive from the persisted session and the operation ID, so a restart or a lost reply
 //!   resends the same requests and the provider starts nothing twice. A record that has no incarnation yet
@@ -35,7 +43,7 @@
 //! What was not observed: a real container, the real fastenv server and a real task image. See the architecture
 //! document for the recorded limits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,7 +51,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use melt_runtime::native_job::{
-    JobError, JobExit, JobHost, JobObservation, JobPhase, JobSpec, NativeJobs, SourceMount,
+    GrantError, JobError, JobExit, JobGrantClient, JobHost, JobObservation, JobPhase, JobSpec,
+    NativeJobs, SourceMount,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,6 +68,8 @@ pub const DEADLINE_GRACE_SECS: u64 = 10;
 /// The grace the provider gives a stopping job before it kills it.
 const STOP_GRACE_SECS: u64 = 5;
 const MAX_DEADLINE_SECS: u64 = 3600;
+/// Seconds a job's token outlives its deadline and grace, to read the end of the job.
+const GRANT_SLACK_SECS: u64 = 60;
 
 // ---- The catalog ----
 
@@ -189,8 +200,123 @@ impl Record {
     }
 }
 
+/// How a job reaches the provider: one token for every job (the fixture provider, which authorises nothing), or
+/// one grant per job (the real server).
+enum Hosts {
+    Shared(Arc<dyn JobHost>),
+    Granted(Arc<dyn JobGrants>),
+}
+
+/// One grant per job. `host` asks for the grant naming exactly `job` if none is held and returns the host that
+/// uses only that token. `revoke` ends the grant. Neither ever falls back to another token.
+pub trait JobGrants: Send + Sync {
+    fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError>;
+    fn revoke(&self, job: &str) -> Result<(), String>;
+}
+
+/// The operator-socket grants of the real server (`grant-job`, `revoke-job`).
+pub struct OperatorGrants {
+    client: JobGrantClient,
+    socket: PathBuf,
+    deployment: String,
+    session: String,
+    dir: PathBuf,
+    hosts: Mutex<HashMap<String, Arc<NativeJobs>>>,
+    #[cfg(debug_assertions)]
+    defeats: Vec<melt_runtime::native_job::JobDefeat>,
+}
+
+impl OperatorGrants {
+    /// `socket` is the version 1 socket jobs run on, `operator` the operator socket that grants, `principal` the
+    /// enrolled controller the grants are for, and `dir` where a job's token file is kept (mode 0600).
+    pub fn new(
+        socket: &Path,
+        operator: &Path,
+        principal: &str,
+        deployment: &str,
+        session: &str,
+        dir: &Path,
+    ) -> OperatorGrants {
+        OperatorGrants {
+            client: JobGrantClient::new(operator, principal),
+            socket: socket.to_path_buf(),
+            deployment: deployment.to_owned(),
+            session: session.to_owned(),
+            dir: dir.to_path_buf(),
+            hosts: Mutex::new(HashMap::new()),
+            #[cfg(debug_assertions)]
+            defeats: Vec::new(),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn with_defeats(mut self, d: Vec<melt_runtime::native_job::JobDefeat>) -> OperatorGrants {
+        self.defeats = d;
+        self
+    }
+
+    fn token_file(&self, job: &str) -> PathBuf {
+        self.dir.join(format!("{job}.token"))
+    }
+}
+
+impl JobGrants for OperatorGrants {
+    fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError> {
+        if !safe_id(job) {
+            return Err(JobError::Failed("invalid_operation_id".into()));
+        }
+        let mut hosts = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = hosts.get(job) {
+            return Ok(h.clone());
+        }
+        let file = self.token_file(job);
+        // A token kept for this job is reused: the server never issues a second one for a name.
+        if !file.exists() {
+            fs::create_dir_all(&self.dir)
+                .map_err(|e| JobError::Unavailable(format!("task_store: {e}")))?;
+            self.client
+                .grant(job, ttl_secs, &file)
+                .map_err(|e| match e {
+                    GrantError::Refused(why) => {
+                        JobError::Failed(format!("task_grant_refused: {why}"))
+                    }
+                    GrantError::Unavailable(why) => {
+                        JobError::Unavailable(format!("operator socket: {why}"))
+                    }
+                })?;
+        }
+        let jobs = NativeJobs::connect(&self.socket, &file, &self.deployment, &self.session)
+            .map_err(JobError::Unavailable)?;
+        #[cfg(debug_assertions)]
+        for d in &self.defeats {
+            jobs.set_defeat(*d);
+        }
+        let jobs = Arc::new(jobs);
+        hosts.insert(job.to_owned(), jobs.clone());
+        Ok(jobs)
+    }
+
+    fn revoke(&self, job: &str) -> Result<(), String> {
+        if !safe_id(job) {
+            return Ok(());
+        }
+        let mut hosts = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
+        hosts.remove(job);
+        let file = self.token_file(job);
+        // Only a job that was granted has a file. Revoke it at the operator before the file goes, so a failed
+        // revoke is tried again by the next caller.
+        if file.exists() {
+            self.client
+                .revoke(job)
+                .map_err(|e| format!("task_grant_revoke: {e}"))?;
+            let _ = fs::remove_file(&file);
+        }
+        Ok(())
+    }
+}
+
 pub struct TaskExecutor {
-    host: Arc<dyn JobHost>,
+    hosts: Hosts,
     root: PathBuf,
     catalog: Catalog,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -214,14 +340,45 @@ fn safe_id(id: &str) -> bool {
 
 impl TaskExecutor {
     pub fn new(host: Arc<dyn JobHost>, root: PathBuf, catalog: Catalog) -> TaskExecutor {
+        Self::with_hosts(Hosts::Shared(host), root, catalog)
+    }
+
+    /// An executor whose every job runs under its own grant. It holds no shared token to fall back to.
+    pub fn granted(grants: Arc<dyn JobGrants>, root: PathBuf, catalog: Catalog) -> TaskExecutor {
+        Self::with_hosts(Hosts::Granted(grants), root, catalog)
+    }
+
+    fn with_hosts(hosts: Hosts, root: PathBuf, catalog: Catalog) -> TaskExecutor {
         TaskExecutor {
-            host,
+            hosts,
             root,
             catalog,
             clock: Arc::new(crate::ci_runs::now_secs),
             grace: DEADLINE_GRACE_SECS,
             lock: Mutex::new(()),
             volume_root: None,
+        }
+    }
+
+    /// The host that carries this job's requests. Under grants this asks for the grant first, so no request of the
+    /// job is ever sent before its grant exists. The token lives as long as the job may: its deadline, the grace and a
+    /// minute to read the end.
+    fn host_of(&self, r: &Record) -> Result<Arc<dyn JobHost>, JobError> {
+        match &self.hosts {
+            Hosts::Shared(h) => Ok(h.clone()),
+            Hosts::Granted(g) => g.host(
+                &r.operation_id,
+                r.deadline_secs + self.grace + GRANT_SLACK_SECS,
+            ),
+        }
+    }
+
+    /// End the job's grant. The job is over, so a token that cannot be revoked now still expires at its lifetime.
+    fn end_grant(&self, r: &Record) {
+        if let Hosts::Granted(g) = &self.hosts {
+            if let Err(e) = g.revoke(&r.operation_id) {
+                eprintln!("platform task: {e}");
+            }
         }
     }
 
@@ -439,6 +596,7 @@ impl TaskExecutor {
             }),
             receipt: None,
         };
+        self.end_grant(r);
         r.finished = Some(report.clone());
         self.save(r)?;
         self.release_volumes(r);
@@ -609,7 +767,7 @@ impl TaskExecutor {
             Ok(d) => self.job_spec(r, d),
             Err(e) => return Err(JobError::Failed(e)),
         };
-        let started = self.host.start(&spec)?;
+        let started = self.host_of(r)?.start(&spec)?;
         if r.incarnation.is_none() {
             r.incarnation = Some(started.incarnation);
             r.started_unix = Some(self.now());
@@ -620,7 +778,7 @@ impl TaskExecutor {
 
     fn stop_exact(&self, r: &Record) -> Result<(), JobError> {
         match &r.incarnation {
-            Some(inc) => self.host.stop(&r.operation_id, inc, STOP_GRACE_SECS),
+            Some(inc) => self.host_of(r)?.stop(&r.operation_id, inc, STOP_GRACE_SECS),
             None => Ok(()),
         }
     }
@@ -654,8 +812,8 @@ impl TaskExecutor {
             }
         }
         let obs = self
-            .host
-            .observe(&r.operation_id)
+            .host_of(r)
+            .and_then(|h| h.observe(&r.operation_id))
             .map_err(|e| format!("provider_observation: {e}"))?;
         self.apply(r, obs)
     }
@@ -676,8 +834,8 @@ impl TaskExecutor {
                 self.stop_exact(r)
                     .map_err(|e| format!("provider_stop: {e}"))?;
                 let after = self
-                    .host
-                    .observe(&r.operation_id)
+                    .host_of(r)
+                    .and_then(|h| h.observe(&r.operation_id))
                     .map_err(|e| format!("provider_observation: {e}"))?;
                 if after.alive() {
                     let status = if r.cancel_requested {
@@ -692,7 +850,10 @@ impl TaskExecutor {
             return Ok(self.running(r, "running", Some(self.child(r)), None));
         }
         let logs = match &r.incarnation {
-            Some(inc) => self.host.logs(inc).unwrap_or_default(),
+            Some(inc) => self
+                .host_of(r)
+                .and_then(|h| h.logs(inc))
+                .unwrap_or_default(),
             None => String::new(),
         };
         let none = Some(Vec::new());
@@ -898,6 +1059,7 @@ impl Executor for TaskExecutor {
                 missing,
             }) => {
                 self.remove(&op.operation_id);
+                self.end_grant(&rec);
                 self.release_volumes(&rec);
                 refuse(
                     422,
@@ -1006,8 +1168,14 @@ impl Executor for RoutedTasks {
 }
 
 /// The task executor from the environment, or `None` when `PLATFORM_TASK_CATALOG` is unset. A catalog without
-/// a socket and a token, or any bad setting, is an error: the worker refuses to start rather than leave task
-/// requests to a fallback.
+/// a socket and a way to authorise jobs, or any bad setting, is an error: the worker refuses to start rather than
+/// leave task requests to a fallback.
+///
+/// Two ways to authorise jobs, and never both. `PLATFORM_TASK_FASTENV_OPERATOR_SOCKET` with
+/// `PLATFORM_TASK_FASTENV_PRINCIPAL` is the real server: each job runs under its own grant. A real server's
+/// operator never issues a token that names every job, so no shared token exists to fall back to.
+/// `PLATFORM_TASK_FASTENV_TOKEN_FILE` is one token for every job, for a provider that authorises nothing (the
+/// fixture).
 pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
     let Ok(catalog) = std::env::var("PLATFORM_TASK_CATALOG") else {
         return Ok(None);
@@ -1019,11 +1187,11 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
         std::env::var(name).map_err(|_| format!("{name} is required with PLATFORM_TASK_CATALOG"))
     };
     let socket = need("PLATFORM_TASK_FASTENV_SOCKET")?;
-    let token = need("PLATFORM_TASK_FASTENV_TOKEN_FILE")?;
+    let operator = std::env::var("PLATFORM_TASK_FASTENV_OPERATOR_SOCKET").ok();
+    let token = std::env::var("PLATFORM_TASK_FASTENV_TOKEN_FILE").ok();
     let deployment = std::env::var("PLATFORM_TASK_FASTENV_DEPLOYMENT")
         .unwrap_or_else(|_| "platform-tasks".into());
     let session = session(root)?;
-    let host = NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
     let grace = match std::env::var("PLATFORM_TASK_DEADLINE_GRACE_SECS") {
         Err(_) => DEADLINE_GRACE_SECS,
         Ok(v) => match v.parse::<u64>() {
@@ -1036,17 +1204,54 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
         },
     };
     #[cfg(debug_assertions)]
-    {
+    let defeats = {
         use melt_runtime::native_job::JobDefeat;
         // DEFEAT HOOKS (test build only, `defeat.rs`).
+        let mut d = Vec::new();
         if crate::defeat::on(crate::defeat::Hook::SkipCredentialReceiptCheck) {
-            host.set_defeat(JobDefeat::SkipReceiptCheck);
+            d.push(JobDefeat::SkipReceiptCheck);
         }
         if crate::defeat::on(crate::defeat::Hook::SkipReconnect) {
-            host.set_defeat(JobDefeat::NoReconnect);
+            d.push(JobDefeat::NoReconnect);
+        }
+        d
+    };
+    let mut exec = match (operator, token) {
+        (Some(_), Some(_)) => {
+            return Err("PLATFORM_TASK_FASTENV_OPERATOR_SOCKET and PLATFORM_TASK_FASTENV_TOKEN_FILE are both set: \
+                 jobs run under their own grants or under one shared token, never both"
+                .into())
+        }
+        (None, None) => {
+            return Err("PLATFORM_TASK_FASTENV_OPERATOR_SOCKET is required with PLATFORM_TASK_CATALOG \
+                 (PLATFORM_TASK_FASTENV_TOKEN_FILE is for a provider that authorises nothing)"
+                .into())
+        }
+        (Some(operator), None) => {
+            let principal = need("PLATFORM_TASK_FASTENV_PRINCIPAL")?;
+            let grants = OperatorGrants::new(
+                Path::new(&socket),
+                Path::new(&operator),
+                &principal,
+                &deployment,
+                &session,
+                &root.join("tasks").join("grants"),
+            );
+            #[cfg(debug_assertions)]
+            let grants = grants.with_defeats(defeats);
+            TaskExecutor::granted(Arc::new(grants), root.to_path_buf(), catalog)
+        }
+        (None, Some(token)) => {
+            let host =
+                NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
+            #[cfg(debug_assertions)]
+            for d in defeats {
+                host.set_defeat(d);
+            }
+            TaskExecutor::new(Arc::new(host), root.to_path_buf(), catalog)
         }
     }
-    let mut exec = TaskExecutor::new(Arc::new(host), root.to_path_buf(), catalog).with_grace(grace);
+    .with_grace(grace);
     if let Ok(v) = std::env::var("PLATFORM_TASK_VOLUME_ROOT") {
         let v = PathBuf::from(v);
         if !v.is_absolute() || !v.is_dir() {

@@ -28,6 +28,8 @@ fn catalog() -> Catalog {
                      "command":["/task","exit","3"],"memory_bytes":268435456,"deadline_secs":30}},
             "hang": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","hang"],"memory_bytes":268435456,"deadline_secs":30}},
+            "real": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                     "command":["/task","hang"],"memory_bytes":268435456,"pids":64,"deadline_secs":30}},
             "src":  {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","hang"],"memory_bytes":268435456,"deadline_secs":30,
                      "source_mount":"/workspace"}},
@@ -601,4 +603,700 @@ fn the_staged_source_volume_shares_the_snapshot_files_and_keeps_the_executable_b
         .status()
         .unwrap();
     assert!(out.success(), "the staged run.sh executes");
+}
+
+// ---- the job grant (feature `platform-task-grant-then-run`), fixture tier ----
+
+use std::collections::HashSet;
+use std::sync::Mutex as StdMutex;
+
+use melt_runtime::native_job::{JobCapabilities, JobStart};
+
+type Log = Arc<StdMutex<Vec<String>>>;
+
+/// What the real server does with a job's token, in miniature: it carries one job's name, it is refused for any
+/// other name, and a revoked token is refused. It logs every request in order, so a test reads what came first.
+struct TokenHost {
+    job: String,
+    inner: Arc<NativeJobs>,
+    log: Log,
+    revoked: Arc<StdMutex<HashSet<String>>>,
+}
+
+impl TokenHost {
+    fn gate(&self, id: &str, what: &str) -> Result<(), JobError> {
+        self.log.lock().unwrap().push(format!("{what}:{id}"));
+        let refuse = |reason: &str| JobError::Unsupported {
+            field: "token".into(),
+            reason: reason.into(),
+            missing: None,
+        };
+        if self.revoked.lock().unwrap().contains(&self.job) {
+            return Err(refuse("grant-revoked"));
+        }
+        if id != self.job {
+            return Err(refuse("scope-denied"));
+        }
+        Ok(())
+    }
+}
+
+impl JobHost for TokenHost {
+    fn capabilities(&self) -> Result<JobCapabilities, JobError> {
+        self.inner.capabilities()
+    }
+    fn start(&self, job: &JobSpec) -> Result<JobStart, JobError> {
+        self.gate(&job.id, "start")?;
+        self.inner.start(job)
+    }
+    fn observe(&self, id: &str) -> Result<JobObservation, JobError> {
+        self.gate(id, "observe")?;
+        self.inner.observe(id)
+    }
+    fn logs(&self, incarnation: &str) -> Result<String, JobError> {
+        self.inner.logs(incarnation)
+    }
+    fn stop(&self, id: &str, incarnation: &str, grace_secs: u64) -> Result<(), JobError> {
+        self.gate(id, "stop")?;
+        self.inner.stop(id, incarnation, grace_secs)
+    }
+}
+
+struct FakeGrants {
+    inner: Arc<NativeJobs>,
+    log: Log,
+    refuse: StdMutex<Option<String>>,
+    revoked: Arc<StdMutex<HashSet<String>>>,
+    hosts: StdMutex<HashMap<String, Arc<TokenHost>>>,
+}
+
+impl FakeGrants {
+    fn new(inner: Arc<NativeJobs>, log: Log) -> Arc<FakeGrants> {
+        Arc::new(FakeGrants {
+            inner,
+            log,
+            refuse: StdMutex::new(None),
+            revoked: Arc::default(),
+            hosts: StdMutex::default(),
+        })
+    }
+}
+
+impl JobGrants for FakeGrants {
+    fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError> {
+        let mut hosts = self.hosts.lock().unwrap();
+        if let Some(h) = hosts.get(job) {
+            return Ok(h.clone());
+        }
+        if let Some(why) = self.refuse.lock().unwrap().clone() {
+            self.log.lock().unwrap().push(format!("refused:{job}"));
+            return Err(JobError::Failed(format!(
+                "task_grant_refused: refused job: {why}"
+            )));
+        }
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("grant:{job}:{ttl_secs}"));
+        let h = Arc::new(TokenHost {
+            job: job.to_string(),
+            inner: self.inner.clone(),
+            log: self.log.clone(),
+            revoked: self.revoked.clone(),
+        });
+        hosts.insert(job.to_string(), h.clone());
+        Ok(h)
+    }
+    fn revoke(&self, job: &str) -> Result<(), String> {
+        self.log.lock().unwrap().push(format!("revoke:{job}"));
+        self.revoked.lock().unwrap().insert(job.to_string());
+        Ok(())
+    }
+}
+
+/// The executor of `root` under grants whose log is `log`.
+fn granted(
+    root: &Path,
+    provider: &FixtureProvider,
+    clock: &Arc<AtomicU64>,
+    log: &Log,
+) -> (TaskExecutor, Arc<FakeGrants>) {
+    let jobs = Arc::new(NativeJobs::new(Arc::new(provider.clone()), "tasks", SESSION).unwrap());
+    let grants = FakeGrants::new(jobs, log.clone());
+    let c = clock.clone();
+    let exec = TaskExecutor::granted(grants.clone(), root.to_path_buf(), catalog())
+        .with_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+    (exec, grants)
+}
+
+fn first_index(log: &[String], prefix: &str) -> Option<usize> {
+    log.iter().position(|l| l.starts_with(prefix))
+}
+
+/// The order the criterion names: the grant for a name is logged before any request for that name.
+fn grant_precedes_every_request(log: &[String], job: &str) -> bool {
+    let grant = first_index(log, &format!("grant:{job}:"));
+    let request = log.iter().position(|l| {
+        l.ends_with(&format!(":{job}")) && !l.starts_with("grant") && !l.starts_with("revoke")
+    });
+    match (grant, request) {
+        (Some(g), Some(r)) => g < r,
+        _ => false,
+    }
+}
+
+#[test]
+fn the_grant_for_the_exact_job_comes_before_every_request_and_ends_with_the_task() {
+    let (e, _) = env("grant-order");
+    let log: Log = Arc::default();
+    let (exec, _) = granted(&e.root, &e.provider, &e.clock, &log);
+    assert_eq!(exec.submit(&op(&e, "op-g1", "ok")), Submit::Accepted);
+    let r = match exec.query("op-g1").unwrap() {
+        Lookup::Found(r) => *r,
+        Lookup::Absent => panic!("held"),
+    };
+    assert_eq!(r.status, "succeeded");
+    let l = log.lock().unwrap().clone();
+    // The ttl is the task's deadline, the grace and the slack, so the token ends with the job.
+    assert_eq!(
+        l[0],
+        format!(
+            "grant:op-g1:{}",
+            30 + DEADLINE_GRACE_SECS + GRANT_SLACK_SECS
+        )
+    );
+    assert!(grant_precedes_every_request(&l, "op-g1"), "{l:?}");
+    assert_eq!(
+        l.iter().filter(|x| x.starts_with("grant:")).count(),
+        1,
+        "{l:?}"
+    );
+    // The grant is revoked once the task has ended, after its last request.
+    assert_eq!(l.last().unwrap(), "revoke:op-g1", "{l:?}");
+    // Two tasks hold two grants, each naming its own job.
+    assert_eq!(exec.submit(&op(&e, "op-g2", "ok")), Submit::Accepted);
+    let l = log.lock().unwrap().clone();
+    assert!(grant_precedes_every_request(&l, "op-g2"), "{l:?}");
+}
+
+#[test]
+fn defeat_run_a_shared_token_skips_the_grant_and_the_ordering_test_fails() {
+    let (e, jobs) = env("grant-defeat");
+    // The old wiring: one shared host, no grant call. Its requests are logged the same way.
+    let log: Log = Arc::default();
+    let shared = Arc::new(TokenHost {
+        job: "op-s1".into(),
+        inner: jobs,
+        log: log.clone(),
+        revoked: Arc::default(),
+    });
+    let c = e.clock.clone();
+    let exec = TaskExecutor::new(shared, e.root.clone(), catalog())
+        .with_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+    assert_eq!(exec.submit(&op(&e, "op-s1", "ok")), Submit::Accepted);
+    let l = log.lock().unwrap().clone();
+    assert!(l.iter().any(|x| x == "start:op-s1"), "{l:?}");
+    assert!(
+        !grant_precedes_every_request(&l, "op-s1"),
+        "with no grant call the ordering check must fail: {l:?}"
+    );
+}
+
+#[test]
+fn a_grant_refusal_fails_the_task_by_name_and_nothing_starts() {
+    let (e, _) = env("grant-refused");
+    let log: Log = Arc::default();
+    let (exec, grants) = granted(&e.root, &e.provider, &e.clock, &log);
+    *grants.refuse.lock().unwrap() = Some("job-prefix-mismatch".into());
+    // The refusal is the request's failure, as a definite answer. It is not Unknown, so nothing retries it.
+    assert_eq!(exec.submit(&op(&e, "op-r1", "ok")), Submit::Accepted);
+    let r = match exec.query("op-r1").unwrap() {
+        Lookup::Found(r) => *r,
+        Lookup::Absent => panic!("held"),
+    };
+    assert_eq!(r.status, "failed");
+    let why = r.error.unwrap();
+    assert!(why.contains("task_grant_refused"), "{why}");
+    assert!(why.contains("job-prefix-mismatch"), "{why}");
+    assert!(clean(&report_of(&exec, "op-r1")));
+    assert!(
+        e.provider.effects().is_empty(),
+        "nothing started: {:?}",
+        e.provider.effects()
+    );
+    let l = log.lock().unwrap().clone();
+    assert!(
+        l.iter()
+            .all(|x| x.starts_with("refused:") || x.starts_with("revoke:")),
+        "no request of any kind followed the refusal: {l:?}"
+    );
+}
+
+fn report_of(exec: &TaskExecutor, id: &str) -> Report {
+    match exec.query(id).unwrap() {
+        Lookup::Found(r) => *r,
+        Lookup::Absent => panic!("held"),
+    }
+}
+
+#[test]
+fn a_restart_between_grant_and_submit_asks_for_the_same_name_and_the_job_starts_once() {
+    let (e, _) = env("grant-restart");
+    let log: Log = Arc::default();
+    let (exec, _) = granted(&e.root, &e.provider, &e.clock, &log);
+    e.provider.lose_reply_on("activate");
+    assert!(matches!(
+        exec.submit(&op(&e, "op-c1", "hang")),
+        Submit::Unknown { .. }
+    ));
+    drop(exec);
+    // The worker restarts: a new executor and a new grant holder on the same data directory.
+    let (exec2, _) = granted(&e.root, &e.provider, &e.clock, &log);
+    assert!(exec2.holds("op-c1"));
+    let r = report_of(&exec2, "op-c1");
+    assert_ne!(r.status, "failed", "{r:?}");
+    let l = log.lock().unwrap().clone();
+    let asked: Vec<_> = l.iter().filter(|x| x.starts_with("grant:")).collect();
+    assert_eq!(asked.len(), 2, "the restart asks again: {l:?}");
+    assert!(asked.iter().all(|x| x.starts_with("grant:op-c1:")), "{l:?}");
+    let creates = e
+        .provider
+        .effects()
+        .iter()
+        .filter(|x| x.starts_with("create"))
+        .count();
+    assert_eq!(creates, 1, "{:?}", e.provider.effects());
+}
+
+#[test]
+fn a_task_that_ends_is_canceled_or_passes_its_deadline_has_its_grant_revoked() {
+    // Cancel.
+    let (e, _) = env("revoke-cancel");
+    let log: Log = Arc::default();
+    let (exec, grants) = granted(&e.root, &e.provider, &e.clock, &log);
+    exec.submit(&op(&e, "op-v1", "hang"));
+    assert!(
+        !log.lock().unwrap().iter().any(|x| x.starts_with("revoke:")),
+        "a live task keeps its grant"
+    );
+    exec.cancel("op-v1").unwrap();
+    assert_eq!(report_of(&exec, "op-v1").status, "canceled");
+    assert_eq!(log.lock().unwrap().last().unwrap(), "revoke:op-v1");
+    // The old token is refused afterwards, by name, and so is any request that names another job.
+    let host = grants.hosts.lock().unwrap().get("op-v1").unwrap().clone();
+    let err = host.observe("op-v1").unwrap_err().to_string();
+    assert!(err.contains("grant-revoked"), "{err}");
+    let err = host.observe("op-other").unwrap_err().to_string();
+    assert!(err.contains("grant-revoked"), "{err}");
+
+    // Deadline.
+    let (e, _) = env("revoke-deadline");
+    let log: Log = Arc::default();
+    let (exec, _) = granted(&e.root, &e.provider, &e.clock, &log);
+    exec.submit(&op(&e, "op-v2", "hang"));
+    e.clock
+        .store(1_000 + 30 + DEADLINE_GRACE_SECS + 1, Ordering::SeqCst);
+    let r = report_of(&exec, "op-v2");
+    assert_eq!(r.error.as_deref(), Some("task_deadline_exceeded"));
+    assert_eq!(log.lock().unwrap().last().unwrap(), "revoke:op-v2");
+
+    // A token for one job is refused for another (the server's scope check, in miniature).
+    let (e, _) = env("scope");
+    let log: Log = Arc::default();
+    let (exec, grants) = granted(&e.root, &e.provider, &e.clock, &log);
+    exec.submit(&op(&e, "op-v3", "hang"));
+    let host = grants.hosts.lock().unwrap().get("op-v3").unwrap().clone();
+    let err = host.observe("op-v4").unwrap_err().to_string();
+    assert!(err.contains("scope-denied"), "{err}");
+}
+
+// ---- the job grant against the real `fastenv serve`, development host ----
+
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+
+/// The shipped `fastenv` binary, built once.
+fn fastenv_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = Command::new(cargo)
+            .args([
+                "build",
+                "-q",
+                "-p",
+                "fastenv",
+                "--bin",
+                "fastenv",
+                "--message-format=json",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for fastenv");
+        assert!(out.status.success(), "cargo build -p fastenv failed");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        PathBuf::from(
+            stdout
+                .lines()
+                .filter_map(|l| l.split("\"executable\":\"").nth(1))
+                .filter_map(|r| r.split('"').next())
+                .find(|p| p.ends_with("/fastenv"))
+                .expect("cargo reported no fastenv executable"),
+        )
+    })
+    .clone()
+}
+
+const PRINCIPAL: &str = "platform-worker";
+
+/// A real `fastenv serve --wire-config` with the operator socket and one recorded controller. `None` where this
+/// host delegates no cgroup subtree, which the test then names as not run.
+struct RealServer {
+    child: Child,
+    watchdog: Child,
+    dir: PathBuf,
+    v1: PathBuf,
+    operator: PathBuf,
+    /// The controller's own token: its recorded grant, which names no job.
+    shared: PathBuf,
+}
+
+impl RealServer {
+    #[allow(clippy::zombie_processes)]
+    fn start(tag: &str, job_prefix: &str) -> Option<RealServer> {
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!(
+            "tg-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        }
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let cfg = dir.join("operator.json");
+        fs::write(
+            &cfg,
+            json!({
+                "state_dir": dir.join("op"),
+                "controllers": {PRINCIPAL: {
+                    "ops": ["create","prepare","activate","stop","remove","status","operation","capabilities","events","logs"],
+                    "deployments": ["platform-tasks"],
+                    "images": [digest],
+                    "profiles": ["native-worker"],
+                    "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                                 "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+                    "job_prefix": job_prefix, "job_max_ttl_secs": 3600,
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The domain watchdog enforces a job's deadline. Without it the server refuses a job that has one.
+        let watchdog = Command::new(fastenv_bin())
+            .arg("watchdog")
+            .arg("--wire-config")
+            .arg(&cfg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let v1 = dir.join("v1.sock");
+        let operator = dir.join("op").join("operator").join("operator.sock");
+        let mut child = Command::new(fastenv_bin())
+            .arg("serve")
+            .arg("--wire-config")
+            .arg(&cfg)
+            .arg("--wire-socket")
+            .arg(&v1)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !(operator.exists() && v1.exists()) {
+            if let Some(st) = child.try_wait().unwrap() {
+                let mut err = String::new();
+                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                if err.contains("delegated") {
+                    eprintln!(
+                        "not run: a real fastenv serve needs a delegated cgroup subtree: {err}"
+                    );
+                    let _ = fs::remove_dir_all(&dir);
+                    return None;
+                }
+                panic!("fastenv serve exited {st}: {err}");
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "fastenv serve opened no sockets"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        // This test process is the controller, enrolled by pid through the real verb. Its own token (the
+        // controller's recorded grant, which names no job) is what a shared-token Platform would hold.
+        let shared = dir.join("shared.token");
+        let o = Command::new(fastenv_bin())
+            .arg("enroll-controller")
+            .arg("--wire-config")
+            .arg(&cfg)
+            .args(["--principal", PRINCIPAL])
+            .args(["--pid", &std::process::id().to_string()])
+            .arg("--out")
+            .arg(&shared)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        Some(RealServer {
+            watchdog,
+            child,
+            dir,
+            v1,
+            operator,
+            shared,
+        })
+    }
+
+    fn grants(&self, session: &str, data: &Path) -> OperatorGrants {
+        OperatorGrants::new(
+            &self.v1,
+            &self.operator,
+            PRINCIPAL,
+            "platform-tasks",
+            session,
+            &data.join("tasks").join("grants"),
+        )
+    }
+}
+
+impl Drop for RealServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.watchdog.kill();
+        let _ = self.watchdog.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn real_job(n: u32) -> String {
+    format!("op-{}", uuid::Uuid::from_u128(n as u128))
+}
+
+/// What the real server answers a request for `job` under the token in `token_file`: the refusal text, or `ok`.
+fn answer_under(s: &RealServer, token_file: &Path, job: &str) -> String {
+    match NativeJobs::connect(&s.v1, token_file, "platform-tasks", SESSION) {
+        Err(e) => e,
+        Ok(j) => match j.observe(job) {
+            Ok(_) => "ok".into(),
+            Err(e) => e.to_string(),
+        },
+    }
+}
+
+/// Grants that keep a copy of every token they obtained, so a test can present it after the job ended.
+struct Spy {
+    inner: OperatorGrants,
+    dir: PathBuf,
+    copies: StdMutex<Vec<(String, PathBuf)>>,
+}
+
+impl JobGrants for Spy {
+    fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError> {
+        let h = self.inner.host(job, ttl_secs)?;
+        let copy = self.dir.join(format!("copy-{job}.token"));
+        fs::copy(self.inner.token_file(job), &copy).unwrap();
+        self.copies.lock().unwrap().push((job.to_string(), copy));
+        Ok(h)
+    }
+    fn revoke(&self, job: &str) -> Result<(), String> {
+        self.inner.revoke(job)
+    }
+}
+
+#[test]
+fn real_server_a_task_runs_under_its_own_grant_and_the_grant_is_revoked_at_its_end() {
+    let Some(s) = RealServer::start("own", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-own");
+    let spy = Arc::new(Spy {
+        inner: s.grants(SESSION, &e.root),
+        dir: s.dir.clone(),
+        copies: StdMutex::default(),
+    });
+    let exec = TaskExecutor::granted(spy.clone(), e.root.clone(), catalog());
+    let (a, b) = (real_job(1), real_job(2));
+    assert_eq!(exec.submit(&op(&e, &a, "real")), Submit::Accepted);
+    let r = report_of(&exec, &a);
+    // The own token got past the server's scope and authority checks, to the admission of the job's limits.
+    // That refusal is a gap of the task catalog (it declares no disk bound), recorded in the architecture
+    // document. The task does not run, so this proves the grant and its revocation, not a completed job.
+    let why = r.error.clone().unwrap();
+    assert!(why.contains("limits.disk_bytes"), "{why}");
+    assert!(
+        !why.contains("scope-denied")
+            && !why.contains("operation-not-granted")
+            && !why.contains("task_grant_refused"),
+        "{why}"
+    );
+    // The task ended, so its grant is revoked: the token Platform used is refused afterwards, by name.
+    let copies = spy.copies.lock().unwrap().clone();
+    assert_eq!(copies.len(), 1, "one grant, for the one job");
+    let (job, token) = &copies[0];
+    assert_eq!(job, &a);
+    let after = answer_under(&s, token, &a);
+    assert!(after.contains("grant-revoked"), "{after}");
+    assert!(
+        !spy.inner.token_file(&a).exists(),
+        "the token file is removed"
+    );
+    // A second task holds its own grant: nothing of the first is reused.
+    assert_eq!(exec.submit(&op(&e, &b, "real")), Submit::Accepted);
+    let copies = spy.copies.lock().unwrap().clone();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[1].0, b);
+    assert_ne!(
+        fs::read_to_string(&copies[0].1).unwrap(),
+        fs::read_to_string(&copies[1].1).unwrap()
+    );
+}
+
+#[test]
+fn real_server_a_token_for_one_job_is_refused_for_another_and_revoking_one_leaves_the_other() {
+    let Some(s) = RealServer::start("scope", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-scope");
+    let grants = s.grants(SESSION, &e.root);
+    let (a, b) = (real_job(11), real_job(12));
+    grants.host(&a, 100).unwrap();
+    grants.host(&b, 100).unwrap();
+    let (fa, fb) = (grants.token_file(&a), grants.token_file(&b));
+    assert_eq!(answer_under(&s, &fa, &a), "ok");
+    assert_eq!(answer_under(&s, &fb, &b), "ok");
+    // The defeat the criterion names: one token for the other job's name.
+    let cross = answer_under(&s, &fa, &b);
+    assert!(cross.contains("scope-denied"), "{cross}");
+    let cross = answer_under(&s, &fb, &a);
+    assert!(cross.contains("scope-denied"), "{cross}");
+    // Revoke a. The old token is refused, b's still works, and a second revoke is harmless.
+    let copy = s.dir.join("a.copy");
+    fs::copy(&fa, &copy).unwrap();
+    grants.revoke(&a).unwrap();
+    let gone = answer_under(&s, &copy, &a);
+    assert!(gone.contains("grant-revoked"), "{gone}");
+    assert_eq!(answer_under(&s, &fb, &b), "ok");
+    grants.revoke(&a).unwrap();
+    // A name the server issued a token for is never issued again, even after revocation.
+    let again = s
+        .grants("bbbbbbbb-0000-4000-8000-000000000009", &e.root)
+        .host(&a, 100);
+    let err = again
+        .err()
+        .expect("a second grant for a spent name is refused")
+        .to_string();
+    assert!(
+        err.contains("task_grant_refused") && err.contains("job-already-granted"),
+        "{err}"
+    );
+}
+
+#[test]
+fn real_server_a_restart_reuses_the_held_token_and_asks_the_operator_once() {
+    let Some(s) = RealServer::start("restart", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-restart");
+    let a = real_job(21);
+    // The first worker is granted and then dies before it submits.
+    s.grants(SESSION, &e.root).host(&a, 100).unwrap();
+    // The restarted worker has the same data directory. It does not ask the operator again (the server would
+    // refuse a second grant for the name). It uses the token it kept, and that token still names the job.
+    let restarted = s.grants(SESSION, &e.root);
+    let h = restarted.host(&a, 100).expect("the kept token is reused");
+    assert!(h.observe(&a).is_ok());
+    // A restart that kept no token has no way back to the name: it is refused by name, never re-issued.
+    fs::remove_file(restarted.token_file(&a)).unwrap();
+    let lost = s
+        .grants("bbbbbbbb-0000-4000-8000-00000000000a", &e.root)
+        .host(&a, 100);
+    let err = lost
+        .err()
+        .expect("a lost token is not re-issued")
+        .to_string();
+    assert!(err.contains("job-already-granted"), "{err}");
+}
+
+#[test]
+fn real_server_a_grant_refusal_fails_the_task_by_name_and_nothing_starts() {
+    // The operator's record allows names that start `zz-` only. Platform's `op-` job is refused by the server.
+    let Some(s) = RealServer::start("refuse", "zz-") else {
+        return;
+    };
+    let (e, _) = env("real-refuse");
+    let exec = TaskExecutor::granted(
+        Arc::new(s.grants(SESSION, &e.root)),
+        e.root.clone(),
+        catalog(),
+    );
+    let a = real_job(31);
+    assert_eq!(exec.submit(&op(&e, &a, "real")), Submit::Accepted);
+    let r = report_of(&exec, &a);
+    assert_eq!(r.status, "failed");
+    let why = r.error.unwrap();
+    assert!(
+        why.contains("task_grant_refused") && why.contains("job-prefix-mismatch"),
+        "{why}"
+    );
+    assert!(clean(&report_of(&exec, &a)));
+    let res: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&report_of(&exec, &a).artifacts[0].content_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(res["incarnation"].is_null(), "no incarnation: {res}");
+    assert!(
+        !e.root
+            .join("tasks")
+            .join("grants")
+            .join(format!("{a}.token"))
+            .exists(),
+        "no token was issued"
+    );
+}
+
+#[test]
+fn defeat_run_real_server_a_shared_token_cannot_start_a_task() {
+    let Some(s) = RealServer::start("shared", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-shared");
+    // The old wiring: the controller's own long-lived token for every job, and no grant call.
+    let jobs = NativeJobs::connect(&s.v1, &s.shared, "platform-tasks", SESSION).unwrap();
+    let exec = TaskExecutor::new(Arc::new(jobs), e.root.clone(), catalog());
+    let a = real_job(41);
+    let out = exec.submit(&op(&e, &a, "real"));
+    let why = format!(
+        "{out:?} {:?}",
+        exec.query(&a).ok().map(|l| match l {
+            Lookup::Found(r) => r.error.unwrap_or_default(),
+            Lookup::Absent => String::new(),
+        })
+    );
+    assert!(
+        why.contains("scope-denied") || why.contains("not-granted"),
+        "the server must refuse the job a shared token names: {why}"
+    );
+    assert!(
+        !why.contains("limits.disk_bytes"),
+        "the shared token must not reach admission: {why}"
+    );
 }
