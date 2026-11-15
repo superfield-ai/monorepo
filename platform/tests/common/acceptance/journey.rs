@@ -181,7 +181,7 @@ fn billing_ledger(t: &Target, user: &NewUser) -> Value {
 }
 
 /// The billing decision, from the eligibility endpoint with no device or harness signal. The browser signal
-/// alone scores one point, below the threshold of three, so the decision is pay as you go.
+/// alone scores one point, below the threshold of four, so the decision is pay as you go.
 fn decide(t: &Target, user: &NewUser) -> String {
     let d = t.call(
         "POST",
@@ -191,8 +191,8 @@ fn decide(t: &Target, user: &NewUser) -> String {
     );
     assert_eq!(d.status, 200, "{}", d.text());
     let d = d.json();
-    assert_eq!(d["version"], "sybil-v1");
-    assert_eq!(d["threshold"], 3);
+    assert_eq!(d["version"], "sybil-v2");
+    assert_eq!(d["threshold"], 4);
     assert_eq!(d["eligible"], false);
     assert!(
         d.get("offer").is_none(),
@@ -219,7 +219,7 @@ fn decide(t: &Target, user: &NewUser) -> String {
     );
     let ledger = billing_ledger(t, user);
     assert_eq!(ledger["decision"]["eligible"], false);
-    assert_eq!(ledger["decision"]["version"], "sybil-v1");
+    assert_eq!(ledger["decision"]["version"], "sybil-v2");
     assert_eq!(ledger["advance"]["status"], "none");
     billing_url
 }

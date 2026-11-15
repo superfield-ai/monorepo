@@ -1,19 +1,27 @@
-//! Who may take the up-to-$10 advance (`platform/docs/billing.md`, "Anti-Sybil policy, version 1", PRD P17).
+//! Who may take the up-to-$10 advance (`platform/docs/billing.md`, "Anti-Sybil policy, version 2", PRD P17).
 //!
 //! **The decision.** After claim, an agent asks Platform to score its signals. The decision is versioned
-//! ([`DECISION_VERSION`]) and scores three signals:
+//! ([`DECISION_VERSION`]) and scores four signals:
 //!
 //! - **Browser.** The agent's paired browser proved possession of its installation key (`browser_proofs`).
 //!   Its fingerprint is the SHA-256 of that key, which is the pairing address.
 //! - **Development device.** A device key, separate from the agent key, signs a fresh one-time challenge
 //!   with CCSD's domain prefix. Its fingerprint is the SHA-256 of the key.
 //! - **Agent harness.** A supported harness names its installation. This signal is reported, not proven.
+//! - **Payment instrument** (`sybil-v2`, owner decision 14 November 2026, review finding PLAT-N-7). The agent
+//!   presents a token for a payment instrument. Platform asks the payment provider, through
+//!   [`payments::PaymentProvider::verify_instrument`], whether the token stands for an instrument it verified.
+//!   Its fingerprint is the SHA-256 of the provider's name and the provider's ID for the instrument. This is the
+//!   one signal that costs a real instrument to forge. With no provider that verifies one, no tenant passes, so
+//!   no advance is offered.
 //!
-//! Each signal that passes scores one point. The threshold is three, so all three must pass. A verified
+//! Each signal that passes scores one point. The threshold is four, so all four must pass. A verified
 //! signal binds to the first tenant that presents it (`sybil_signals`). The same signal from another tenant
 //! is `reused` and scores nothing. That refuses a second identity that replays the same device key or harness
-//! installation. It does not stop a script that makes fresh values for every identity: no signal costs anything to
-//! forge (`platform/docs/billing.md`, "Forgery cost and the owner decision").
+//! installation. The three signals of `sybil-v1` cost nothing to forge, so they do not stop a script that makes
+//! fresh values for every identity. The verified payment instrument does: a script with no verified instrument
+//! scores at most three of four and is offered nothing (`platform/docs/billing.md`, "Forgery cost and the owner
+//! decision").
 //!
 //! **The advance.** A tenant whose latest decision passes is offered [`ADVANCE_MINOR`] of [`ADVANCE_CURRENCY`]
 //! with the repayment terms. It takes the advance only by explicit acceptance, which names the terms
@@ -40,9 +48,9 @@ use crate::pairing;
 use crate::payments::{self, PaymentError};
 
 /// The anti-Sybil decision version. A change to any rule below is a new version.
-pub const DECISION_VERSION: &str = "sybil-v1";
-/// Points needed to pass. Each of the three signals scores one point.
-pub const THRESHOLD: u32 = 3;
+pub const DECISION_VERSION: &str = "sybil-v2";
+/// Points needed to pass. Each of the four signals scores one point.
+pub const THRESHOLD: u32 = 4;
 /// The largest advance, in minor units of [`ADVANCE_CURRENCY`].
 pub const ADVANCE_MINOR: u64 = 1000;
 pub const ADVANCE_CURRENCY: &str = "USD";
@@ -92,7 +100,7 @@ pub const CREDIT_DDL: &[&str] = &[
     "create index if not exists eligibility_decisions_tenant on eligibility_decisions (tenant_id, created_at)",
     // One tenant per signal: the first tenant that presents a verified signal holds it.
     "create table if not exists sybil_signals (
-        kind text not null check (kind in ('browser', 'device', 'harness')),
+        kind text not null check (kind in ('browser', 'device', 'harness', 'payment_instrument')),
         fingerprint text not null check (length(fingerprint) between 1 and 128),
         tenant_id text not null,
         decision_id uuid not null,
@@ -108,6 +116,18 @@ pub const CREDIT_DDL: &[&str] = &[
         terms_version text not null,
         accepted_at timestamptz not null default now()
     )",
+    // A database seeded before `sybil-v2` keeps the older check. Replace it only when it lacks the instrument.
+    "do $$
+    begin
+        if exists (select 1 from pg_constraint where conname = 'sybil_signals_kind_check'
+                and pg_get_constraintdef(oid) not like '%payment_instrument%') then
+            alter table sybil_signals drop constraint sybil_signals_kind_check;
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'sybil_signals_kind_check') then
+            alter table sybil_signals add constraint sybil_signals_kind_check
+                check (kind in ('browser', 'device', 'harness', 'payment_instrument'));
+        end if;
+    end $$",
     "create or replace trigger eligibility_decisions_immutable before update or delete on eligibility_decisions
         for each row execute function billing_rows_are_immutable()",
     "create or replace trigger sybil_signals_immutable before update or delete on sybil_signals
@@ -286,6 +306,47 @@ fn device_signal(
     Ok(signal)
 }
 
+/// The payment-instrument signal: the provider verifies the token the agent presents, and the instrument it
+/// stands for is bound to one tenant like any other signal. A token the provider does not verify is `invalid`.
+/// A provider that cannot answer is an error, not a status: no decision is recorded while the answer is unknown.
+fn instrument_signal(
+    provider: &dyn payments::PaymentProvider,
+    proof: Option<&Value>,
+) -> Result<Signal> {
+    let mut signal = Signal {
+        kind: "payment_instrument",
+        status: Status::Missing,
+        fingerprint: None,
+        trust: "provider_verified",
+    };
+    let Some(proof) = proof else {
+        return Ok(signal);
+    };
+    let token = proof
+        .as_object()
+        .and_then(|m| m.get("token"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if token.is_empty() || token.len() > 512 {
+        signal.status = Status::Invalid("token is 1 to 512 characters".into());
+        return Ok(signal);
+    }
+    match provider.verify_instrument(token) {
+        Ok(instrument) => {
+            signal.status = Status::Pass;
+            signal.fingerprint = Some(sha256_b64(
+                format!("{}\n{}", provider.name(), instrument.instrument_id).as_bytes(),
+            ));
+        }
+        Err(PaymentError::Forged) => {
+            signal.status =
+                Status::Invalid("the payment provider did not verify this instrument".into());
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(signal)
+}
+
 fn token_ok(text: &str, min: usize, max: usize, extra: &[u8]) -> bool {
     (min..=max).contains(&text.len())
         && text
@@ -440,11 +501,13 @@ fn bind_and_record(c: &mut Connection, d: &mut Decision, agent: &str) -> Result<
 }
 
 /// Score `agent`'s signals and record the decision. `request` is
-/// `{"device": {challenge_id, public_key, signature}, "harness": {name, installation_id, version}}`;
-/// either part may be left out, and then that signal is missing.
+/// `{"device": {challenge_id, public_key, signature}, "harness": {name, installation_id, version},
+/// "instrument": {token}}`; any part may be left out, and then that signal is missing. The provider is asked
+/// about the instrument first, so a provider outage fails the call before a device challenge is spent.
 pub fn decide(
     c: &mut Connection,
     challenges: &ChallengeStore,
+    provider: &dyn payments::PaymentProvider,
     agent: &str,
     request: &str,
 ) -> Result<Decision> {
@@ -454,11 +517,13 @@ pub fn decide(
             "this account already took its advance".into(),
         ));
     }
-    let map = object(request, &["device", "harness"])?;
+    let map = object(request, &["device", "harness", "instrument"])?;
+    let instrument = instrument_signal(provider, map.get("instrument"))?;
     let signals = vec![
         browser_signal(c, agent)?,
         device_signal(c, challenges, agent, map.get("device"))?,
         harness_signal(map.get("harness")),
+        instrument,
     ];
     let mut d = Decision {
         decision_id: uuid::Uuid::new_v4().to_string(),
@@ -718,20 +783,22 @@ pub fn ledger(c: &mut Connection, tenant: &str) -> Result<Value> {
 
 /// The worker's credit operations, for the API to call. Each body is `origin\nagent_id\nrequest`:
 /// - `credit.device_challenge`: `{"public_key"}` -> 201 JSON challenge.
-/// - `credit.decide`: `{"device", "harness"}` -> 200 JSON decision with an offer or a checkout; 409 when the
-///   tenant already took its advance.
+/// - `credit.decide`: `{"device", "harness", "instrument"}` -> 200 JSON decision with an offer or a checkout;
+///   409 when the tenant already took its advance; 503 when the payment provider cannot say whether the
+///   instrument is verified.
 /// - `credit.accept`: `{"decision_id", "accept", "amount_minor", "terms_version"}` -> 201 JSON ledger, 200 on
 ///   a replay; 403 for a decision that did not pass; 409 for a stale or second acceptance.
 /// - `credit.ledger`: no request -> 200 JSON ledger.
 ///
-/// All answer 503 without a database, and 400 for an agent with no tenant yet.
+/// All answer 503 without a database or a payment provider, and 400 for an agent with no tenant yet.
 pub fn handle(
     op: &str,
     body: &str,
     pool: Option<&Pool>,
     challenges: Option<&ChallengeStore>,
+    payments: Option<&payments::Payments>,
 ) -> (u16, String) {
-    let (Some(pool), Some(challenges)) = (pool, challenges) else {
+    let (Some(pool), Some(challenges), Some(payments)) = (pool, challenges, payments) else {
         return (503, "credit needs the database".into());
     };
     let mut c = match pool.get(Duration::from_secs(5)) {
@@ -753,9 +820,15 @@ pub fn handle(
         "credit.device_challenge" => {
             device_challenge(&mut c, challenges, origin, agent, request).map(|v| (201, v))
         }
-        "credit.decide" => decide(&mut c, challenges, agent, request)
-            .and_then(|d| decision_body(&mut c, origin, &d))
-            .map(|v| (200, v)),
+        "credit.decide" => decide(
+            &mut c,
+            challenges,
+            payments.provider.as_ref(),
+            agent,
+            request,
+        )
+        .and_then(|d| decision_body(&mut c, origin, &d))
+        .map(|v| (200, v)),
         "credit.accept" => accept(&mut c, agent, request).and_then(|a| {
             let status = if matches!(a, Accepted::New(_)) {
                 201
@@ -770,6 +843,11 @@ pub fn handle(
             .map(|v| (200, v)),
         _ => return (400, String::new()),
     };
+    answer(result)
+}
+
+/// The status and body a result answers with. A provider outage is `503`, never a `400` refusal.
+fn answer(result: Result<(u16, Value)>) -> (u16, String) {
     let refused = |status: u16, code: &str, message: String| {
         (
             status,
@@ -786,6 +864,7 @@ pub fn handle(
             "this decision did not pass the anti-Sybil threshold; pay as you go".into(),
         ),
         Err(PaymentError::Mismatch(m)) => refused(409, "conflict", m),
+        Err(PaymentError::Unavailable(m)) => refused(503, "payment_provider_unavailable", m),
         Err(_) => (500, String::new()),
     }
 }
@@ -798,12 +877,15 @@ mod tests {
 
     use super::*;
     use crate::billing::{insert_price_version, Price, PriceVersion, UsageEvent};
-    use crate::payments::{apply_settlement, balance, billable, checkout, Billed, Payments};
+    use crate::payments::{
+        apply_settlement, balance, billable, checkout, Billed, MockProvider, PaymentProvider,
+    };
     use melt_core::Redacted;
     use melt_pg::ConnectOptions;
     use melt_runtime::testpg::{TestPg, USER};
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
+    use std::sync::Arc;
 
     const ORIGIN: &str = "https://app.superfield.test";
 
@@ -930,22 +1012,88 @@ mod tests {
         })
     }
 
+    /// Tells a provider's fixture that a token is a verified instrument.
+    type Verify = Box<dyn Fn(&str, &str)>;
+
+    /// A payment provider and the means to play its side: make a token it verifies as one instrument.
+    struct Pay {
+        provider: Arc<dyn PaymentProvider>,
+        verify: Verify,
+    }
+
+    impl Pay {
+        fn provider(&self) -> &dyn PaymentProvider {
+            self.provider.as_ref()
+        }
+        /// The `instrument` part of a request: a token the provider verifies as `instrument_id`.
+        fn instrument(&self, instrument_id: &str) -> Value {
+            let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+            (self.verify)(&token, instrument_id);
+            json!({ "token": token })
+        }
+        /// An instrument no other call has used.
+        fn fresh(&self) -> Value {
+            self.instrument(&format!("card-{}", uuid::Uuid::new_v4().simple()))
+        }
+    }
+
+    /// The mock, which verifies only the tokens this process tells it to.
+    fn mock_pay() -> Pay {
+        let m = Arc::new(MockProvider::new(
+            melt_auth::token::generate_signing_key().unwrap(),
+        ));
+        Pay {
+            provider: m.clone(),
+            verify: Box::new(move |t, i| m.verify_token(t, i)),
+        }
+    }
+
+    /// The configured HTTP provider against the local fixture. The fixture is returned to play its side.
+    fn fixture_pay() -> (Pay, Arc<crate::payment_http::fixture::Fixture>) {
+        let fx = Arc::new(crate::payment_http::fixture::Fixture::start());
+        let f = fx.clone();
+        (
+            Pay {
+                provider: Arc::new(fx.provider()),
+                verify: Box::new(move |t, i| f.verify_token(t, i)),
+            },
+            fx,
+        )
+    }
+
     fn harness(installation: &str) -> Value {
         json!({ "name": "claude-cli", "installation_id": installation, "version": "2.1.0" })
     }
 
+    /// A full set of signals with a fresh verified instrument.
     fn signals(
         c: &mut Connection,
         store: &ChallengeStore,
+        pay: &Pay,
         who: &Customer,
         device: &(SigningKey, String),
         installation: &str,
     ) -> Decision {
-        let request = json!({
+        signals_with(c, store, pay, who, device, installation, Some(pay.fresh()))
+    }
+
+    fn signals_with(
+        c: &mut Connection,
+        store: &ChallengeStore,
+        pay: &Pay,
+        who: &Customer,
+        device: &(SigningKey, String),
+        installation: &str,
+        instrument: Option<Value>,
+    ) -> Decision {
+        let mut request = json!({
             "device": device_proof(c, store, &who.agent, device),
             "harness": harness(installation),
         });
-        decide(c, store, &who.agent, &request.to_string()).unwrap()
+        if let Some(i) = instrument {
+            request["instrument"] = i;
+        }
+        decide(c, store, pay.provider(), &who.agent, &request.to_string()).unwrap()
     }
 
     fn status(d: &Decision, kind: &str) -> Status {
@@ -981,36 +1129,39 @@ mod tests {
 
     #[test]
     fn an_eligible_customer_accepts_and_draws_down_the_advance() {
-        let p = Payments::mock().unwrap();
-        advance_journey("eligible", p.provider.as_ref(), &|sid| {
-            p.mock.confirm(sid).unwrap()
-        });
+        // The mock settles by its own confirmation step, which needs the concrete mock.
+        let m = Arc::new(MockProvider::new(
+            melt_auth::token::generate_signing_key().unwrap(),
+        ));
+        let m2 = m.clone();
+        let pay = Pay {
+            provider: m.clone(),
+            verify: Box::new(move |t, i| m2.verify_token(t, i)),
+        };
+        advance_journey("eligible", &pay, &|sid| m.confirm(sid).unwrap());
     }
 
     /// The same journey with the configured HTTP provider against the local fixture: the session is opened
     /// over HTTP and the fixture signs the settlement notice. The settled payment closes the advance.
     #[test]
     fn the_advance_closes_when_the_fixture_provider_settles_the_payment() {
-        let fx = crate::payment_http::fixture::Fixture::start();
-        let provider = fx.provider();
-        advance_journey("eligible_http", &provider, &|sid| {
+        let (pay, fx) = fixture_pay();
+        advance_journey("eligible_http", &pay, &|sid| {
             fx.notice(sid, 1501, "USD", crate::payments::unix_now())
         });
     }
 
-    fn advance_journey(
-        db: &str,
-        provider: &dyn payments::PaymentProvider,
-        settled: &dyn Fn(&str) -> String,
-    ) {
+    fn advance_journey(db: &str, pay: &Pay, settled: &dyn Fn(&str) -> String) {
+        let provider = pay.provider();
         let pg = melt_runtime::testpg::start();
         let (mut c, store) = seeded(&pg, db);
         let who = claimed(&mut c, true);
-        let d = signals(&mut c, &store, &who, &key(), "install-aaaaaaaaaaaa");
+        let d = signals(&mut c, &store, pay, &who, &key(), "install-aaaaaaaaaaaa");
         assert_eq!(
             (d.version, d.score, d.threshold, d.eligible),
-            (DECISION_VERSION, 3, 3, true)
+            (DECISION_VERSION, 4, 4, true)
         );
+        assert_eq!(status(&d, "payment_instrument"), Status::Pass);
         assert_eq!(
             d.signals[0].fingerprint.as_deref(),
             Some(who.address.as_str())
@@ -1135,7 +1286,7 @@ mod tests {
         ));
         let again = json!({ "harness": harness("install-aaaaaaaaaaaa") }).to_string();
         assert!(matches!(
-            decide(&mut c, &store, &who.agent, &again),
+            decide(&mut c, &store, provider, &who.agent, &again),
             Err(PaymentError::Mismatch(_))
         ));
 
@@ -1152,11 +1303,20 @@ mod tests {
     fn an_ineligible_customer_is_sent_to_checkout_before_the_first_billable_event() {
         let pg = melt_runtime::testpg::start();
         let (mut c, store) = seeded(&pg, "ineligible");
+        let pay = mock_pay();
         // The browser never proved its key, and no harness is named.
         let who = claimed(&mut c, false);
         let request = json!({ "device": device_proof(&mut c, &store, &who.agent, &key()) });
-        let d = decide(&mut c, &store, &who.agent, &request.to_string()).unwrap();
+        let d = decide(
+            &mut c,
+            &store,
+            pay.provider(),
+            &who.agent,
+            &request.to_string(),
+        )
+        .unwrap();
         assert_eq!((d.score, d.eligible), (1, false));
+        assert_eq!(status(&d, "payment_instrument"), Status::Missing);
         assert_eq!(status(&d, "browser"), Status::Missing);
         assert_eq!(status(&d, "device"), Status::Pass);
         assert_eq!(status(&d, "harness"), Status::Missing);
@@ -1195,56 +1355,270 @@ mod tests {
             "device": proof,
             "harness": { "name": "unknown-cli", "installation_id": "install-bbbbbbbbbbbb", "version": "1" },
         });
-        let d = decide(&mut c, &store, &who.agent, &request.to_string()).unwrap();
+        let d = decide(
+            &mut c,
+            &store,
+            pay.provider(),
+            &who.agent,
+            &request.to_string(),
+        )
+        .unwrap();
         assert_eq!(d.score, 0);
         assert!(matches!(status(&d, "device"), Status::Invalid(_)));
         assert!(matches!(status(&d, "harness"), Status::Invalid(_)));
     }
 
     /// Scout finding PLAT-N-7 (`platform/docs/billing.md`, "Forgery cost and the owner decision"). A script that
-    /// mints a fresh browser key, agent key, device key and installation ID per identity passes every signal for
-    /// every identity. This test passes today and documents the gap. It must start to fail when a signal the server
-    /// can verify lands, and it is then changed to expect the refusal.
+    /// mints a fresh browser key, agent key, device key and installation ID per identity passes the three signals
+    /// that cost nothing to forge, for every identity. It has no payment instrument the provider verified, so it
+    /// scores three of four and is offered nothing, however many identities it makes. Before `sybil-v2` this test
+    /// expected every forged identity to be eligible.
     #[test]
     fn a_script_with_fresh_forged_signals_per_identity_is_eligible_every_time() {
         let pg = melt_runtime::testpg::start();
         let (mut c, store) = seeded(&pg, "sybil_forged");
-        let mut decisions = Vec::new();
+        let pay = mock_pay();
+        let mut forged = Vec::new();
         for n in 0..3 {
             let who = claimed(&mut c, true);
             let installation = format!("forged-install-{n:04}-{}", uuid::Uuid::new_v4().simple());
-            decisions.push(signals(&mut c, &store, &who, &key(), &installation));
+            let d = signals_with(&mut c, &store, &pay, &who, &key(), &installation, None);
+            forged.push((who, d));
         }
-        for d in &decisions {
-            assert_eq!(d.score, 3);
-            assert!(d.eligible, "every forged identity is offered the advance");
+        for (who, d) in &forged {
+            assert_eq!(d.version, "sybil-v2");
+            assert_eq!((d.score, d.threshold, d.eligible), (3, 4, false));
+            assert_eq!(status(d, "payment_instrument"), Status::Missing);
+            let body = decision_body(&mut c, ORIGIN, d).unwrap();
+            assert!(body.get("offer").is_none(), "no advance is offered: {body}");
+            assert_eq!(body["checkout"]["mode"], "pay_as_you_go");
+            assert!(matches!(
+                accept(&mut c, &who.agent, &acceptance(d, 1000)),
+                Err(PaymentError::Forbidden)
+            ));
+            assert_eq!(headroom(&mut c, &who.tenant, "USD").unwrap(), 0);
         }
-        // Defeat run: a script that replays one device key and installation is refused, so the eligibility
-        // above comes from the fresh values and from nothing else.
-        let device = key();
+        // A forged or unknown instrument token is no better than none: the provider does not verify it.
+        let who = claimed(&mut c, true);
+        let bogus = signals_with(
+            &mut c,
+            &store,
+            &pay,
+            &who,
+            &key(),
+            "forged-bogus-token-0000",
+            Some(json!({ "token": "tok-made-up-by-the-script" })),
+        );
+        assert!(matches!(
+            status(&bogus, "payment_instrument"),
+            Status::Invalid(_)
+        ));
+        assert!(!bogus.eligible);
+
+        // Defeat run: give the same script a verified instrument and the offer appears, so the refusal above
+        // comes from the instrument alone. Nothing else about the script changed.
+        for (who, _) in &forged {
+            let installation = format!("forged-install-again-{}", uuid::Uuid::new_v4().simple());
+            let d = signals(&mut c, &store, &pay, who, &key(), &installation);
+            assert_eq!((d.score, d.eligible), (4, true));
+            let body = decision_body(&mut c, ORIGIN, &d).unwrap();
+            assert_eq!(body["offer"]["amount_minor"], 1000);
+        }
+    }
+
+    /// One instrument is bound to one tenant, like any signal in `sybil_signals`. A script that mints a
+    /// fresh browser, device and harness per identity but reuses its one instrument is offered an advance once.
+    #[test]
+    fn one_verified_instrument_is_bound_to_one_tenant() {
+        let pg = melt_runtime::testpg::start();
+        let (mut c, store) = seeded(&pg, "sybil_instrument");
+        let pay = mock_pay();
+        let card = pay.instrument("card-shared");
+        // The same card behind another token is the same instrument.
+        let same_card = pay.instrument("card-shared");
         let first = claimed(&mut c, true);
-        assert!(signals(&mut c, &store, &first, &device, "forged-replayed-0000").eligible);
+        let d1 = signals_with(
+            &mut c,
+            &store,
+            &pay,
+            &first,
+            &key(),
+            "inst-one-aaaaaaaaaaaa",
+            Some(card.clone()),
+        );
+        assert!(d1.eligible);
+        let held: String = c
+            .query("select kind || ':' || tenant_id from sybil_signals where kind = 'payment_instrument'", &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap();
+        assert_eq!(held, format!("payment_instrument:{}", first.tenant));
+
         let second = claimed(&mut c, true);
-        assert!(!signals(&mut c, &store, &second, &device, "forged-replayed-0000").eligible);
+        let d2 = signals_with(
+            &mut c,
+            &store,
+            &pay,
+            &second,
+            &key(),
+            "inst-two-bbbbbbbbbbbb",
+            Some(same_card),
+        );
+        assert_eq!(status(&d2, "payment_instrument"), Status::Reused);
+        assert_eq!((d2.score, d2.eligible), (3, false));
+        assert!(decision_body(&mut c, ORIGIN, &d2)
+            .unwrap()
+            .get("offer")
+            .is_none());
+        // Another card gives the second identity its own point.
+        let third = claimed(&mut c, true);
+        let d3 = signals(
+            &mut c,
+            &store,
+            &pay,
+            &third,
+            &key(),
+            "inst-three-cccccccccc",
+        );
+        assert!(d3.eligible);
+        // A provider with the same instrument ID is another instrument: the binding names the provider.
+        let (other, _fx) = fixture_pay();
+        let fourth = claimed(&mut c, true);
+        let d4 = signals_with(
+            &mut c,
+            &store,
+            &other,
+            &fourth,
+            &key(),
+            "inst-four-dddddddddd",
+            Some(other.instrument("card-shared")),
+        );
+        assert_eq!(status(&d4, "payment_instrument"), Status::Pass);
+        // Defeat run: the binding is the only thing that refused the second identity. Drop it and the same
+        // replay passes.
+        c.batch_execute(
+            "alter table sybil_signals disable trigger sybil_signals_immutable;
+             delete from sybil_signals where kind = 'payment_instrument';
+             alter table sybil_signals enable trigger sybil_signals_immutable",
+        )
+        .unwrap();
+        let fifth = claimed(&mut c, true);
+        let replay = pay.instrument("card-shared");
+        let d5 = signals_with(
+            &mut c,
+            &store,
+            &pay,
+            &fifth,
+            &key(),
+            "inst-five-eeeeeeeeeee",
+            Some(replay),
+        );
+        assert_eq!(status(&d5, "payment_instrument"), Status::Pass);
+    }
+
+    /// A database seeded before `sybil-v2` keeps the older kind check. Seeding again replaces it, so the new kind
+    /// can be bound there too.
+    #[test]
+    fn seeding_again_widens_an_older_signal_kind_check() {
+        let pg = melt_runtime::testpg::start();
+        let (mut c, _store) = seeded(&pg, "seed_widen");
+        c.batch_execute(
+            "alter table sybil_signals drop constraint sybil_signals_kind_check;
+             alter table sybil_signals add constraint sybil_signals_kind_check
+                 check (kind in ('browser', 'device', 'harness'))",
+        )
+        .unwrap();
+        let insert = "insert into sybil_signals (kind, fingerprint, tenant_id, decision_id)
+                      values ('payment_instrument', 'fp', 't', gen_random_uuid())";
+        assert!(
+            c.batch_execute(insert).is_err(),
+            "the old check refuses the new kind"
+        );
+        crate::seed::apply(&mut c).unwrap();
+        c.batch_execute(insert).unwrap();
+        // The kinds that existed stay the only others.
+        assert!(c
+            .batch_execute(
+                "insert into sybil_signals (kind, fingerprint, tenant_id, decision_id)
+                 values ('card', 'fp', 't', gen_random_uuid())"
+            )
+            .is_err());
+    }
+
+    /// A provider outage while checking the instrument is not a refusal of the customer: nothing is
+    /// recorded, the answer is `503`, and the same request succeeds once the provider is back.
+    #[test]
+    fn a_provider_outage_checking_the_instrument_is_a_503_and_records_no_decision() {
+        let pg = melt_runtime::testpg::start();
+        let (mut c, store) = seeded(&pg, "instrument_outage");
+        let (pay, fx) = fixture_pay();
+        let who = claimed(&mut c, true);
+        let device = key();
+        let instrument = pay.fresh();
+        let request = |c: &mut Connection| {
+            json!({
+                "device": device_proof(c, &store, &who.agent, &device),
+                "harness": harness("outage-install-aaaaaaaa"),
+                "instrument": instrument,
+            })
+            .to_string()
+        };
+        fx.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let req = request(&mut c);
+        let err = decide(&mut c, &store, pay.provider(), &who.agent, &req).unwrap_err();
+        assert!(matches!(err, PaymentError::Unavailable(_)), "{err:?}");
+        let (status, body) = answer(Err(err));
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("payment_provider_unavailable"));
+        // The refusals of a customer stay 4xx.
+        assert_eq!(answer(Err(PaymentError::Invalid("x".into()))).0, 400);
+        assert_eq!(answer(Err(PaymentError::Forbidden)).0, 403);
+        let rows: String = c
+            .query("select count(*)::text from eligibility_decisions", &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap();
+        assert_eq!(rows, "0");
+        // The device challenge was not spent: the provider is asked first, so the same proof still verifies.
+        fx.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        let d = decide(&mut c, &store, pay.provider(), &who.agent, &req).unwrap();
+        assert!(d.eligible, "{:?}", d.signals);
     }
 
     #[test]
     fn a_second_identity_from_the_same_signals_is_refused_credit() {
         let pg = melt_runtime::testpg::start();
         let (mut c, store) = seeded(&pg, "sybil");
+        let pay = mock_pay();
         let device = key();
         let first = claimed(&mut c, true);
-        let d1 = signals(&mut c, &store, &first, &device, "install-cccccccccccc");
+        let d1 = signals(
+            &mut c,
+            &store,
+            &pay,
+            &first,
+            &device,
+            "install-cccccccccccc",
+        );
         assert!(d1.eligible);
 
         // The same actor makes a second identity: a new browser and a new agent key, on the same device
         // and harness. The device and the harness are held by the first tenant.
         let second = claimed(&mut c, true);
-        let d2 = signals(&mut c, &store, &second, &device, "install-cccccccccccc");
+        let d2 = signals(
+            &mut c,
+            &store,
+            &pay,
+            &second,
+            &device,
+            "install-cccccccccccc",
+        );
         assert_eq!(status(&d2, "browser"), Status::Pass);
         assert_eq!(status(&d2, "device"), Status::Reused);
         assert_eq!(status(&d2, "harness"), Status::Reused);
-        assert_eq!((d2.score, d2.eligible), (1, false));
+        assert_eq!((d2.score, d2.eligible), (2, false));
         let body = decision_body(&mut c, ORIGIN, &d2).unwrap();
         assert!(body.get("offer").is_none() && body.get("checkout").is_some());
         assert!(matches!(
@@ -1256,7 +1630,7 @@ mod tests {
 
         // One reused signal is enough to refuse: a fresh device on the same harness.
         let third = claimed(&mut c, true);
-        let d3 = signals(&mut c, &store, &third, &key(), "install-cccccccccccc");
+        let d3 = signals(&mut c, &store, &pay, &third, &key(), "install-cccccccccccc");
         assert_eq!(status(&d3, "device"), Status::Pass);
         assert_eq!(status(&d3, "harness"), Status::Reused);
         assert!(!d3.eligible);
@@ -1283,7 +1657,14 @@ mod tests {
         let request = json!({ "device": {
             "challenge_id": doc["challenge_id"], "public_key": agent_key, "signature": b64(&[0u8; 64]),
         }});
-        let d4 = decide(&mut c, &store, &fourth.agent, &request.to_string()).unwrap();
+        let d4 = decide(
+            &mut c,
+            &store,
+            pay.provider(),
+            &fourth.agent,
+            &request.to_string(),
+        )
+        .unwrap();
         assert_eq!(
             status(&d4, "device"),
             Status::Invalid("the device key must not be an agent key".into())
@@ -1301,11 +1682,25 @@ mod tests {
         let request = json!({ "device": {
             "challenge_id": doc["challenge_id"], "public_key": device.1, "signature": b64(&[0u8; 64]),
         }});
-        let d5 = decide(&mut c, &store, &fourth.agent, &request.to_string()).unwrap();
+        let d5 = decide(
+            &mut c,
+            &store,
+            pay.provider(),
+            &fourth.agent,
+            &request.to_string(),
+        )
+        .unwrap();
         assert!(matches!(status(&d5, "device"), Status::Invalid(_)));
 
         // The first identity still takes its advance: the signals stay its own.
-        let d1 = signals(&mut c, &store, &first, &device, "install-cccccccccccc");
+        let d1 = signals(
+            &mut c,
+            &store,
+            &pay,
+            &first,
+            &device,
+            "install-cccccccccccc",
+        );
         assert!(d1.eligible);
         assert!(matches!(
             accept(&mut c, &first.agent, &acceptance(&d1, 700)).unwrap(),
@@ -1319,10 +1714,11 @@ mod tests {
     fn only_the_latest_open_decision_can_be_accepted() {
         let pg = melt_runtime::testpg::start();
         let (mut c, store) = seeded(&pg, "latest");
+        let pay = mock_pay();
         let who = claimed(&mut c, true);
         let device = key();
-        let old = signals(&mut c, &store, &who, &device, "install-dddddddddddd");
-        let new = signals(&mut c, &store, &who, &device, "install-dddddddddddd");
+        let old = signals(&mut c, &store, &pay, &who, &device, "install-dddddddddddd");
+        let new = signals(&mut c, &store, &pay, &who, &device, "install-dddddddddddd");
         assert!(old.eligible && new.eligible);
         assert!(matches!(
             accept(&mut c, &who.agent, &acceptance(&old, 1000)),
@@ -1343,7 +1739,7 @@ mod tests {
             accept(&mut c, &who.agent, &acceptance(&new, 1000)),
             Err(PaymentError::Mismatch(_))
         ));
-        let fresh = signals(&mut c, &store, &who, &device, "install-dddddddddddd");
+        let fresh = signals(&mut c, &store, &pay, &who, &device, "install-dddddddddddd");
         assert!(matches!(
             accept(&mut c, &who.agent, &acceptance(&fresh, 1000)).unwrap(),
             Accepted::New(_)

@@ -275,10 +275,14 @@ async fn credit_op(config: &Config, mut call: Call) {
     };
     let op = call.head.op.clone();
     let body = String::from_utf8_lossy(&body).into_owned();
-    let (ledger, challenges) = (config.billing.clone(), config.challenges.clone());
+    let (ledger, challenges, payments) = (
+        config.billing.clone(),
+        config.challenges.clone(),
+        config.payments.clone(),
+    );
     let (status, reply) = tokio::task::spawn_blocking(move || {
         let pool = ledger.as_ref().map(|l| &l.pool);
-        crate::credit::handle(&op, &body, pool, challenges.as_deref())
+        crate::credit::handle(&op, &body, pool, challenges.as_deref(), payments.as_deref())
     })
     .await
     .unwrap_or((500, String::new()));

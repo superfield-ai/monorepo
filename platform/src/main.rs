@@ -30,6 +30,7 @@ mod keys;
 mod listen;
 mod live_traffic;
 mod moves;
+mod offhost_copy;
 mod pairing;
 mod payment_http;
 mod payments;
@@ -111,6 +112,10 @@ async fn main() -> BoxResult<()> {
             let args: Vec<String> = std::env::args().skip(2).collect();
             // `backup::run_cli` reads the backup key from `PLATFORM_BACKUP_KEY`, never from the data directory.
             backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
+        }
+        Some(cmd @ ("backup-copy" | "backup-fetch")) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            offhost_copy::run_cli(cmd, &args).map_err(Into::into)
         }
         Some("blueprint-release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -475,6 +480,12 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DAVE_TIMEOUT_SECS",
         // Dave's ordered provider list, which replaces the four settings above (`dave.rs`).
         "PLATFORM_DAVE_PROVIDERS_FILE",
+        // The payment provider the worker opens sessions with and verifies notices and instruments through
+        // (`payment_http.rs`). Without these the worker would use the mock whatever the API was given.
+        "PLATFORM_PAYMENT_PROVIDER_URL",
+        "PLATFORM_PAYMENT_PROVIDER_NAME",
+        "PLATFORM_PAYMENT_NOTICE_KEY",
+        "PLATFORM_PAYMENT_PROVIDER_TIMEOUT_SECS",
         // The conversation retention window and how often the worker deletes expired messages
         // (`conversation_retention.rs`).
         conversation_retention::WINDOW_ENV,

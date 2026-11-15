@@ -517,7 +517,7 @@ fn add_advance(db: &mut Connection, tenant: &str, agent: &str, amount_minor: u64
     let decision_id = uuid::Uuid::new_v4().to_string();
     db.query(
         "insert into eligibility_decisions (decision_id, tenant_id, agent_id, version, score, threshold, eligible, signals)
-         values ($1::uuid, $2, $3, 'sybil-v1', 3, 3, true, '{}')",
+         values ($1::uuid, $2, $3, 'sybil-v2', 4, 4, true, '{}')",
         &[Some(&decision_id), Some(tenant), Some(agent)],
     )
     .unwrap();
