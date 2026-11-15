@@ -12,11 +12,20 @@
 //! * `defeat_a_verifier_that_never_scans_raises_nothing`: with
 //!   `--test-skip-scan` the same run raises nothing, so the first test fails
 //!   against it.
-//! * `a_restarted_verifier_does_not_keep_frozen_heights`: states the documented
-//!   limit: the frozen heights are in memory.
+//! * `a_restarted_verifier_alarms_for_records_retained_while_it_was_down`
+//!   (feature `ccsd-m5-verifier-alarm-persisted-heights`): the frozen heights
+//!   are in the verifier's 0700 state directory. The verifier is stopped, the
+//!   old stream advances, the verifier restarts, and stderr and the alarm file
+//!   carry the alarm once. A second restart raises nothing more.
+//! * `defeat_a_verifier_that_resets_its_heights_loses_the_late_alarm`: with
+//!   `--test-reset-heights` the same run raises nothing, so the test above
+//!   fails against it.
+//! * `a_damaged_or_missing_heights_file_refuses_receipts_and_names_the_file`.
+//!
+//! One UID is expected: the two processes are not two accounts.
 //!
 //! Not proven: two UIDs, two hosts, a pager or operator channel past stderr
-//! and the file, a persisted frozen height.
+//! and the file, a heights file rolled back to an older valid copy.
 
 mod common;
 use common::*;
@@ -77,6 +86,8 @@ impl Rig {
         let vdir = root.join("v");
         private(&vdir);
         std::fs::write(vdir.join("seed"), hex(&[5; 32])).unwrap();
+        std::fs::write(vdir.join("key"), hex(&[0; 65])).unwrap();
+        private(&vdir.join("state"));
         Rig {
             sink: RemoteSink::new(&sock),
             _sink_proc: sink_proc,
@@ -86,6 +97,10 @@ impl Rig {
     }
 
     fn start_verifier(&mut self, skip: bool) {
+        self.start_with(skip, &[]);
+    }
+
+    fn start_with(&mut self, skip: bool, extra: &[&str]) {
         self.verifier = None;
         let v = self.dir.join("v");
         let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"));
@@ -104,7 +119,10 @@ impl Rig {
             v.join("alarms").to_str().unwrap(),
             "--scan-interval-ms",
             "100",
+            "--state-dir",
+            v.join("state").to_str().unwrap(),
         ]);
+        c.args(extra);
         if skip {
             c.arg("--test-skip-scan").arg("1");
         }
@@ -138,7 +156,7 @@ fn advance_old(rig: &mut Rig, skip: bool) -> Chain {
         rig.sink.append(old.stream, s, &old.object(s)).unwrap();
     }
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
-    rig.start_verifier(skip);
+    rig.start_with(skip, &["--init-frozen-heights", "1"]);
     pause();
     assert!(rig.alarms().is_empty(), "alarm before any advance");
     old.push();
@@ -192,23 +210,95 @@ fn defeat_a_verifier_that_never_scans_raises_nothing() {
     assert!(!rig.stderr().contains("ALARM"));
 }
 
+/// Old stream of two records, new stream of one. The first verifier freezes
+/// the old stream at 2, then is stopped. The old stream gets records 3 and 4
+/// while no verifier runs. The second verifier starts with `extra`.
+fn restart_after_gap(rig: &mut Rig, extra: &[&str]) -> Chain {
+    let mut old = Chain::new(1, 2);
+    let new = Chain::new(2, 1);
+    for s in 1..=2 {
+        rig.sink.append(old.stream, s, &old.object(s)).unwrap();
+    }
+    rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
+    rig.start_with(false, &["--init-frozen-heights", "1"]);
+    pause();
+    rig.verifier = None;
+    for s in 3..=4 {
+        old.push();
+        rig.sink.append(old.stream, s, &old.object(s)).unwrap();
+    }
+    rig.start_with(false, extra);
+    old
+}
+
 #[test]
-fn a_restarted_verifier_does_not_keep_frozen_heights() {
+fn a_restarted_verifier_alarms_for_records_retained_while_it_was_down() {
     let mut rig = Rig::new("restart");
-    let mut old = advance_old(&mut rig, false);
-    assert!(wait_alarms(&rig, 1, 20));
-    // Restart: the old stream, at height 3, is frozen anew at 3.
-    std::fs::remove_file(rig.dir.join("v/alarms")).unwrap();
+    let old = restart_after_gap(&mut rig, &[]);
+    assert!(wait_alarms(&rig, 1, 20), "the late record raised no alarm");
+    pause();
+    let want = format!(
+        "ALARM OldIncarnationAdvanced store={} incarnation=1 epoch=1 sequence=4",
+        hex(&old.stream.store_id)
+    );
+    assert_eq!(rig.alarms(), vec![want.clone()], "once per height");
+    assert_eq!(rig.stderr().matches(&want).count(), 1);
+    let mode = std::fs::metadata(rig.dir.join("v/state/frozen-heights"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // Another restart does not raise the same height again.
     rig.start_verifier(false);
     pause();
+    assert_eq!(rig.alarms(), vec![want], "a restart repeated an alarm");
+}
+
+#[test]
+fn defeat_a_verifier_that_resets_its_heights_loses_the_late_alarm() {
+    let mut rig = Rig::new("reset");
+    restart_after_gap(&mut rig, &["--test-reset-heights", "1"]);
     assert!(
-        rig.alarms().is_empty(),
-        "documented limit: heights are not kept"
+        !wait_alarms(&rig, 1, 4),
+        "a verifier that reset its heights alarmed"
     );
-    old.push();
-    rig.sink.append(old.stream, 4, &old.object(4)).unwrap();
-    assert!(
-        wait_alarms(&rig, 1, 20),
-        "a new height after restart alarms"
-    );
+}
+
+#[test]
+fn a_damaged_or_missing_heights_file_refuses_receipts_and_names_the_file() {
+    let mut rig = Rig::new("damaged");
+    let old = Chain::new(1, 2);
+    let new = Chain::new(2, 1);
+    for s in 1..=2 {
+        rig.sink.append(old.stream, s, &old.object(s)).unwrap();
+    }
+    rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
+    rig.start_with(false, &["--init-frozen-heights", "1"]);
+    pause();
+    let remote = ccsd_audit::verifier_server::RemoteVerifier::new(&rig.dir.join("v.sock"));
+    let ask = || remote.request(new.stream, 1, [0; 32]).unwrap_err();
+    let file = rig.dir.join("v/state/frozen-heights");
+    let named = file.to_str().unwrap().to_string();
+    // Control: with an intact file the refusal is about the claimed hash.
+    assert!(!ask().contains("FrozenHeights"), "{}", ask());
+    let good = std::fs::read(&file).unwrap();
+    assert!(!good.is_empty());
+    // Damaged: a height is changed and the checksum no longer matches.
+    let text = String::from_utf8(good.clone()).unwrap();
+    std::fs::write(&file, text.replacen(" 2\n", " 9\n", 1)).unwrap();
+    let e = ask();
+    assert!(e.contains("FrozenHeights") && e.contains(&named), "{e}");
+    // Truncated.
+    std::fs::write(&file, b"").unwrap();
+    let e = ask();
+    assert!(e.contains("FrozenHeights") && e.contains(&named), "{e}");
+    // Missing.
+    std::fs::remove_file(&file).unwrap();
+    let e = ask();
+    assert!(e.contains("FrozenHeights") && e.contains(&named), "{e}");
+    // The file is not silently recreated.
+    assert!(!file.exists());
+    // Restored: the refusal is about the hash again.
+    std::fs::write(&file, good).unwrap();
+    assert!(!ask().contains("FrozenHeights"));
 }

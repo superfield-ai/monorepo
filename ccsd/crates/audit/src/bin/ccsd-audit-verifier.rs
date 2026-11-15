@@ -16,14 +16,19 @@
 //! With `--serve` and `--alarm-file F` (in the verifier's own directory) it also
 //! runs `Verifier::scan` every `--scan-interval-ms` (default 1000) and writes
 //! each `OldIncarnationAdvanced` alarm to stderr and to F (0600), once per new
-//! height (ADR 0010, ADR 0023). The frozen heights are in memory only: a
-//! restarted verifier freezes each old stream at the height it first sees, so
-//! records an old incarnation retained while no verifier ran raise no alarm.
-//! The test-only `--test-skip-scan` runs the timer and never scans.
+//! height (ADR 0010, ADR 0023). `--state-dir D` (a 0700 directory of the
+//! verifier's own, required with `--alarm-file`) holds the frozen heights in
+//! `frozen-heights`, so a restarted verifier alarms for records an old
+//! incarnation retained while it was down. `--init-frozen-heights 1` creates
+//! the empty file on a first start. A missing or damaged file makes the
+//! verifier refuse every receipt and name the file.
+//! The test-only `--test-skip-scan` runs the timer and never scans, and
+//! `--test-reset-heights` empties the persisted heights at start.
 
 use std::path::PathBuf;
 
 use ccsd_audit::alarm_watch::AlarmWatch;
+use ccsd_audit::frozen_store::FrozenStore;
 use ccsd_audit::sink::{unhex, RemoteSink, StreamId};
 use ccsd_audit::verifier::Verifier;
 use ccsd_audit::verifier_server::{KeySource, VerifierServer};
@@ -50,12 +55,27 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         },
         None => KeySource::File(PathBuf::from(get("--audit-key-file"))),
     };
-    let v = Verifier::new(
+    let mut v = Verifier::new(
         Box::new(RemoteSink::new(&PathBuf::from(get("--sink")))),
         [0; 65],
         [0; 32],
         issuer,
     );
+    // The heights file is opened here and read again before every receipt.
+    // A bad directory stops the process. A bad file refuses receipts.
+    let state = m.get("--alarm-file").map(|_| {
+        let dir = PathBuf::from(get("--state-dir"));
+        let init = m.contains_key("--init-frozen-heights");
+        let store = FrozenStore::open(&dir, init).unwrap_or_else(|e| panic!("{e}"));
+        #[cfg(feature = "test-reset-heights")]
+        if m.contains_key("--test-reset-heights") {
+            store.test_reset().unwrap_or_else(|e| panic!("{e}"));
+        }
+        dir
+    });
+    if let Some(dir) = &state {
+        v = v.with_frozen_store(FrozenStore::open(dir, false).expect("state dir"));
+    }
     if let Some(file) = m.get("--alarm-file") {
         let every = std::time::Duration::from_millis(
             m.get("--scan-interval-ms")
@@ -63,13 +83,16 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         );
         let sink = PathBuf::from(get("--sink"));
         let file = PathBuf::from(file);
+        let dir = state.clone().expect("state dir");
         let seed = arr::<32>(seed_text.trim());
         let key_id = arr(&get("--key-id"));
         let skip = cfg!(feature = "test-skip-scan") && m.contains_key("--test-skip-scan");
         // The verifier is built in the thread: its sink handle is not Send.
         std::thread::spawn(move || {
             let issuer = ReceiptIssuer::from_seed(&seed, key_id).expect("seed");
-            let v = Verifier::new(Box::new(RemoteSink::new(&sink)), [0; 65], [0; 32], issuer);
+            let store = FrozenStore::open(&dir, false).expect("state dir");
+            let v = Verifier::new(Box::new(RemoteSink::new(&sink)), [0; 65], [0; 32], issuer)
+                .with_frozen_store(store);
             let mut watch = AlarmWatch::new(v, &file).expect("alarm file");
             loop {
                 watch.tick(skip);
