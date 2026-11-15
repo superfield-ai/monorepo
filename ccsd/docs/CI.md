@@ -1,6 +1,6 @@
 # CCSD validation and release policy
 
-**Status:** required future checks, written 28 September 2026, status line updated 28 October 2026. Executable tests exist for the socket protocol, key operations, the runtime library and the proxy transport (`ccsd/crates/core/tests/`, `ccsd/crates/core/src/*_tests.rs`, `ccsd/crates/protocol/src/request/tests.rs`). They run in the repository's forgectl CI through `flowd` (`scripts/ci-gates.sh`); no GitHub Actions workflow runs, see `docs/engineering-strategy.md` section 4. The checks below beyond those tests remain a policy and implementation checklist, not a report of passing CI.
+**Status:** required future checks, written 28 September 2026, status line updated 28 October 2026. Executable tests exist for the socket protocol, key operations, the runtime library and the proxy transport (`ccsd/crates/core/tests/`, `ccsd/crates/core/src/*_tests.rs`, `ccsd/crates/protocol/src/request/tests.rs`). They run in the repository's forgectl CI through `flowd` (`scripts/ci-gates.sh`); no GitHub Actions workflow runs, see `docs/engineering-strategy.md` section 4. The M5 release evidence lane (mode `ccsd-evidence`) is below. The checks below beyond those tests remain a policy and implementation checklist, not a report of passing CI.
 
 ## Documentation changes
 
@@ -41,4 +41,30 @@ Release signing identity/custody, build workflow files, chosen toolchain/depende
 
 ## M5 release evidence lane
 
-The M5 suite `ccsd/scripts/m5-suite.sh` and the two-build check `ci/ccsd-repro-check.sh` are hand-run advisory evidence at the tier local two-process. No CI job runs either one. The M5 process tests also run one by one in the ordinary `ccsd-core` and `ccsd-audit` test selection, and none is in `ci/not-run-in-ci.tsv`. A pass is not a hardened release claim. The record is [m5-evidence-record.md](m5-evidence-record.md). A CI lane for both is the plan feature `ccsd-m5-ci-release-evidence-job`.
+**Name:** `ccsd-evidence`, a mode of `scripts/ci-gates.sh`. **Tier:** advisory, at the evidence tier local two-process (ccsd/docs/m5-evidence-record.md). Feature `ccsd-m5-ci-release-evidence-job`.
+
+```sh
+bash scripts/ci-gates.sh ccsd-evidence      # from the repository root, in the CI image, as a non-root user
+CCSD_EVIDENCE_DIR=/path/to/dir bash scripts/ci-gates.sh ccsd-evidence
+```
+
+What it runs, after the `fast` file checks every mode runs:
+
+1. `ci/ccsd-repro-check.sh`: two release builds of the ccsd binaries in two directories, a digest comparison, a signed manifest and its verification.
+2. `ccsd/scripts/m5-suite.sh`: the 29 M5 process-test steps.
+
+Both always run, so one failure never hides the other. The lane exits non-zero if either failed.
+
+**How it is declared.** The repository has no scheduler (owner decision of 25 October 2026: no nightly or scheduled run, `docs/engineering-strategy.md` section 4, "No backstop"), and the forgectl loop is paused. So the lane is an opt-in mode, like `wham`. It is in no forgectl profile and in no merge gate. A person starts it before a hardened release or after a change to a ccsd security path. It is not a pre-merge check.
+
+**Records.** The lane writes them under `CCSD_EVIDENCE_DIR`. The default is `ccsd-evidence` under `CARGO_TARGET_DIR`, else a new temporary directory that the run keeps. The files are `repro-record.txt` (commit, date, PASS or FAIL, seconds), `repro.log`, `m5/record.txt` (one line per step and the final `RESULT` line, which names the tier and what is not proven) and one log per step in `m5/`. The run log prints both records. Publish the directory as the run's artifact: the lane has no upload step of its own, because the CI lane has no egress and the plan holds no artifact store. A host that runs it by hand keeps or copies the directory.
+
+**Cost.** About 13 minutes on a warm build directory on the reference host: the two-build check about 1.5 to 5 minutes (two release builds, which do not share the build directory), the M5 suite 388 to 457 seconds on two runs, and the `fast` file checks about 5 minutes. A cold build is longer. The suite needs no root and one UID.
+
+**What a pass means.** Both records say PASS: every M5 process test ran and passed, and two builds of the same tracked tree gave identical binary digests that the verifier accepted. It does not mean hardened release. The tier is local two-process: one host, one UID, software seal, fixtures. Real two-host, hardware, object-lock, SPIFFE and human review evidence are not covered.
+
+**What a fail means.** A red `repro-record.txt` means a ccsd binary is not reproducible, or the verifier refused the set: do not cut a release. A red suite step names the failing test in `m5/record.txt`. Neither blocks a merge, because the lane is advisory. File a plan feature for the cause. `RETRY=1` labels a pass on rerun FLAKY and still fails the suite.
+
+**Defeat runs.** An `assert!(false)` in one M5 test turns the lane red (the record is in m5-evidence-record.md). The lane's first run on main was also red, with a real defect: `ccsd/scripts/repro-build.sh` listed every `[[bin]]`, including the test-only `ccsd-idgw-fixture` that needs a cargo feature, so the check had never passed since that fixture was added. The script now skips bins with `required-features`.
+
+The M5 process tests also run one by one in the ordinary `ccsd-core` and `ccsd-audit` test selection, and none is in `ci/not-run-in-ci.tsv`.

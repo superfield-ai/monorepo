@@ -9,6 +9,7 @@
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace and the fastenv redesign-pending feature (developer host)
 #   scripts/ci-gates.sh wham   fast, plus clippy and tests for Wham's packages and melt/examples/wham-demo, the one mode that builds them (opt in)
+#   scripts/ci-gates.sh ccsd-evidence  fast, plus the CCSD M5 release evidence lane: ci/ccsd-repro-check.sh and ccsd/scripts/m5-suite.sh (opt in, advisory, about 15 minutes)
 #
 # Each step prints its name. The script stops at the first failure and exits
 # non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
@@ -105,8 +106,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | docs | ctl | blueprint | platform | ci | full | wham) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|platform|ci|full|wham]" >&2
+case "$mode" in fast | docs | ctl | blueprint | platform | ci | full | wham | ccsd-evidence) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|platform|ci|full|wham|ccsd-evidence]" >&2
   exit 2
   ;;
 esac
@@ -744,6 +745,42 @@ if [ "$mode" = "wham" ]; then
   # bound the Chromium processes. The first test builds wham/examples/web/pkg (ensure_wasm_bundle).
   # tests/shapes.rs needs a WebGL2 context (SwiftShader) this host lacks: it never ran in `ci`, so it is not run here; ask for it by name.
   cargo test -p wham-cdp --test cdp -- --test-threads=2
+fi
+
+if [ "$mode" = "ccsd-evidence" ]; then
+  # The CCSD M5 release evidence lane (`ccsd-m5-ci-release-evidence-job`, ccsd/docs/CI.md "M5 release evidence lane").
+  # Opt in and advisory: no forgectl profile and no merge gate runs it, and no schedule exists (owner decision of
+  # 25 October 2026, "No backstop"). A person or a release run starts it. It runs both scripts even when the first
+  # fails, writes their records under CCSD_EVIDENCE_DIR (default: ccsd-evidence under CARGO_TARGET_DIR, else a new
+  # temporary directory the run keeps), prints them into the run log, and exits non-zero if either failed.
+  ev=${CCSD_EVIDENCE_DIR:-${CARGO_TARGET_DIR:+$CARGO_TARGET_DIR/ccsd-evidence}}
+  [ -n "$ev" ] || ev=$(mktemp -d "${TMPDIR:-/tmp}/ccsd-evidence.XXXXXX")
+  mkdir -p "$ev"
+  ev_fail=0
+
+  step "ccsd two-build reproducibility check"
+  repro_start=$(date +%s)
+  if bash ci/ccsd-repro-check.sh >"$ev/repro.log" 2>&1; then repro_result=PASS; else repro_result=FAIL; ev_fail=1; fi
+  {
+    echo "CCSD two-build reproducibility record"
+    echo "tier: local build, two directories, one host"
+    echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "commit: $(git rev-parse HEAD)"
+    echo "RESULT: $repro_result, $(($(date +%s) - repro_start))s"
+  } >"$ev/repro-record.txt"
+  cat "$ev/repro-record.txt"
+  [ "$repro_result" = PASS ] || tail -n 40 "$ev/repro.log"
+
+  step "ccsd m5 suite"
+  m5_status=0
+  bash ccsd/scripts/m5-suite.sh "$ev/m5" || m5_status=$?
+  [ "$m5_status" -eq 0 ] || ev_fail=1
+
+  printf '\nccsd evidence records are in %s (repro-record.txt, repro.log, m5/record.txt, m5/*.log)\n' "$ev"
+  if [ "$ev_fail" -ne 0 ]; then
+    echo "ccsd-evidence: FAIL (advisory evidence, not a merge gate)" >&2
+    exit 1
+  fi
 fi
 
 if [ "$mode" = "full" ]; then

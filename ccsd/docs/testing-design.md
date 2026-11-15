@@ -464,7 +464,7 @@ Live paid-provider/hardware jobs require the protected lane and explicit sandbox
 
 Scan staged artifacts before upload, enforce an allowlist of report files, and exclude raw secret-bearing output. Always run teardown; an external janitor handles runner loss using run-tagged resources and bounded authority. Cleanup failure and unknown upstream outcome remain visible even if all functional assertions passed. Evidence must identify what was independently observed, what was simulated, and what remained untested.
 
-The M5 completion suite is one hand-run command, `ccsd/scripts/m5-suite.sh`, with its record in [m5-evidence-record.md](m5-evidence-record.md). It names its tier as local two-process (advisory, one UID, software seal, fixtures) and lists what is not proven: a real two-host network, a real hardware seal, a real object-lock sink, a real SPIFFE or CI issuer and a user namespace on this host.
+The M5 completion suite is one command, `ccsd/scripts/m5-suite.sh`, hand-run or run by the opt-in advisory lane `scripts/ci-gates.sh ccsd-evidence` ([CI.md](CI.md)), with its record in [m5-evidence-record.md](m5-evidence-record.md). It names its tier as local two-process (advisory, one UID, software seal, fixtures) and lists what is not proven: a real two-host network, a real hardware seal, a real object-lock sink, a real SPIFFE or CI issuer and a user namespace on this host.
 
 ## 13. Draft decisions and remaining specifications
 

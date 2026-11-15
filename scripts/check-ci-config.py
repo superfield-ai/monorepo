@@ -155,7 +155,7 @@ def check(root):
             "option b): no privileged CI, no nested containers")
 
     # ── The gate answers for the profile ─────────────────────────────────────
-    if not re.search(r"case \"\$mode\" in fast \| docs \| ctl \| blueprint \| platform \| ci \| full \| wham\)", gates):
+    if not re.search(r"case \"\$mode\" in fast \| docs \| ctl \| blueprint \| platform \| ci \| full \| wham \| ccsd-evidence\)", gates):
         err("scripts/ci-gates.sh does not accept the 'ctl' mode the profile runs")
     if 'if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then' not in gates:
         err("scripts/ci-gates.sh does not run its test lane for the 'ctl' mode")
@@ -314,7 +314,7 @@ def selftest():
         )
         regress(
             "the gate stopped accepting the ctl mode", "scripts/ci-gates.sh",
-            lambda t: t.replace("fast | docs | ctl | blueprint | platform | ci | full | wham)", "fast | docs | ctl | blueprint | ci | full | wham)"),
+            lambda t: t.replace("fast | docs | ctl | blueprint | platform | ci | full | wham | ccsd-evidence)", "fast | docs | ctl | blueprint | ci | full | wham | ccsd-evidence)"),
         )
         regress(
             "the gate stopped gating a run-time skip", "scripts/ci-gates.sh",
