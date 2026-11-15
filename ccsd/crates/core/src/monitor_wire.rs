@@ -22,7 +22,8 @@ use ccsd_protocol::Message;
 use crate::log_source::GapKind;
 use crate::monitor_core::{cursor_of_wire, cursor_to_wire, gap_kind, incident_of_wire};
 use crate::runtime::{
-    DenialAck, GapRecord, IncidentView, ProviderStatus, Refusal, RotationItem, Runtime,
+    DenialAck, GapRecord, IncidentView, MonitorFault, ProviderStatus, Refusal, RotationItem,
+    Runtime,
 };
 
 /// Test-only: switches off one rule to show what it prevents. No shipped path
@@ -151,7 +152,11 @@ pub fn serve_with(
         }
         Message::MonitorRecordGap { gap } => {
             // A kind this build does not know cannot be recorded as a loss.
-            let kind: GapKind = gap_kind(gap.kind).ok_or(Refusal::Unauthorized)?;
+            // Only a monitor is told so: any other UID is `Unauthorized`.
+            let Some(kind): Option<GapKind> = gap_kind(gap.kind) else {
+                rt.require_monitor(uid)?;
+                return Err(Refusal::Monitor(MonitorFault::UnknownGapKind));
+            };
             rt.record_gap(
                 uid,
                 &GapRecord {

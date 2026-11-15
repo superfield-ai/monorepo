@@ -57,6 +57,9 @@ pub enum MonitorFault {
     StaleGeneration,
     /// The incident store is full. Nothing is dropped to make room.
     TooManyIncidents,
+    /// A gap record over the wire names a loss kind this build does not know.
+    /// Nothing is recorded. Code 62.
+    UnknownGapKind,
 }
 
 fn mf(f: MonitorFault) -> Refusal {
@@ -427,6 +430,13 @@ impl Runtime {
 
     /// Records a loss in a raw source. Nothing may advance past unseen data
     /// before this record is durable.
+    /// Refuses a UID that is not a configured monitor, storing nothing. The
+    /// wire layer asks it before it names a malformed request, so a caller
+    /// that is no monitor learns only `Unauthorized`.
+    pub fn require_monitor(&self, monitor_uid: u32) -> Result<(), Refusal> {
+        self.guard()?.monitor_only(monitor_uid)
+    }
+
     pub fn record_gap(&self, monitor_uid: u32, gap: &GapRecord) -> Result<(), Refusal> {
         let mut g = self.guard()?;
         g.monitor_only(monitor_uid)?;
