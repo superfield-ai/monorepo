@@ -518,6 +518,7 @@ fn a_backup_from_before_the_move_does_not_restore_over_the_moved_shard() {
             manifest_hash: info.manifest_hash,
         },
         prior_latch: PriorLatch::Unavailable,
+        prior_seal_instance: None,
     };
     assert_eq!(
         fault(Runtime::restore(r.cfg(), &backup, req).map(|_| ())),

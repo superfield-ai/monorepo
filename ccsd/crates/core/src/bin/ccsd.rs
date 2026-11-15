@@ -238,6 +238,8 @@ struct StoreArgs {
     fencing: Option<ccsd_core::runtime::FencingSetup>,
     #[cfg(feature = "test-defeat-fence-gate")]
     defeat_fence_gate: bool,
+    #[cfg(feature = "test-defeat-seal-erase-quorum")]
+    defeat_seal_erase_quorum: bool,
     /// Workloads whose broker this daemon starts and supervises.
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
@@ -443,6 +445,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut fencing_file: Option<PathBuf> = None;
     #[cfg(feature = "test-defeat-fence-gate")]
     let mut defeat_fence_gate = false;
+    #[cfg(feature = "test-defeat-seal-erase-quorum")]
+    let mut defeat_seal_erase_quorum = false;
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
@@ -632,6 +636,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-defeat-fence-gate" => {
                 defeat_fence_gate = true;
                 store_flags.push("--test-defeat-fence-gate");
+            }
+            #[cfg(feature = "test-defeat-seal-erase-quorum")]
+            "--test-defeat-seal-erase-quorum" => {
+                defeat_seal_erase_quorum = true;
+                store_flags.push("--test-defeat-seal-erase-quorum");
             }
             "--pg-workload" => {
                 let w = workload_from(&value()?)?;
@@ -894,6 +903,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 },
                 #[cfg(feature = "test-defeat-fence-gate")]
                 defeat_fence_gate,
+                #[cfg(feature = "test-defeat-seal-erase-quorum")]
+                defeat_seal_erase_quorum,
                 workloads,
                 broker_bin,
                 proxy_workloads,
@@ -1036,6 +1047,10 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     #[cfg(feature = "test-defeat-fence-gate")]
     {
         cfg.defeat_fence_gate = s.defeat_fence_gate;
+    }
+    #[cfg(feature = "test-defeat-seal-erase-quorum")]
+    {
+        cfg.defeat_seal_erase_quorum = s.defeat_seal_erase_quorum;
     }
     // A configured source is mandatory, and its UID is a monitor UID core
     // authorizes. No other path registers one from the binary.

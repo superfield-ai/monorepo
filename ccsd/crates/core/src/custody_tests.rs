@@ -888,6 +888,7 @@ fn drill_request(src: &Source) -> RestoreRequest {
             manifest_hash: src.info.manifest_hash,
         },
         prior_latch: PriorLatch::Path(src.e.path("denial.latch")),
+        prior_seal_instance: None,
     }
 }
 

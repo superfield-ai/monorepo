@@ -114,6 +114,13 @@ pub enum VaultFault {
     SealRetirePending,
     /// There is no retired seal material to erase.
     NothingToRetire,
+    /// A migration or rotation of a vault that the operator seal service
+    /// already seals is refused by name (ADR 0029): moving back to a software
+    /// KEK and rotating the service's own KEK are not built.
+    OperatorSealMigration,
+    /// A restore under `--seal-service` needs the old store's service
+    /// instance to open the backup (ADR 0029).
+    PriorSealRequired,
 }
 
 impl From<SealError> for VaultFault {

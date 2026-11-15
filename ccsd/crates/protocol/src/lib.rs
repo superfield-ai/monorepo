@@ -98,6 +98,8 @@
 //! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
 //! | 176, 177, 178 | `FenceStatusRequest`, `FenceStatus`, `FenceSubmit` (writer fencing, ADR 0027; 170 to 175 are audit shipping) | administrator → daemon, daemon → administrator |
+//! | 180, 181 | `SealRun` (migrate, rotate the KEK or erase the retired seal; ADR 0029), `SealResult` | administrator → daemon, daemon → administrator |
+//! | 182, 183 | `SealQuorumRequest`, `SealQuorumReply` (the request the approvers sign; ADR 0029) | administrator → daemon, daemon → administrator |
 //! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
@@ -462,6 +464,12 @@ pub mod message_type {
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
     pub const FENCE_SUBMIT: u64 = 178;
+    // 180 to 183: seal migration, KEK rotation and the retired-seal erase
+    // (`seal_wire`). 179 and 184 to 189 stay free.
+    pub const SEAL_RUN: u64 = 180;
+    pub const SEAL_RESULT: u64 = 181;
+    pub const SEAL_QUORUM_REQUEST: u64 = 182;
+    pub const SEAL_QUORUM_REPLY: u64 = 183;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -1018,6 +1026,24 @@ pub enum Message {
         kind: u8,
         evidence: Vec<u8>,
     },
+    /// An administrator runs a seal migration, a KEK rotation or the erase of
+    /// the retired seal (ADR 0029); answered by `SealResult` or
+    /// `RuntimeRefused`.
+    SealRun {
+        run: seal_wire::SealRunWire,
+    },
+    SealResult {
+        result: seal_wire::SealResultWire,
+    },
+    /// An administrator asks for the request the approvers sign (team mode);
+    /// answered by `SealQuorumReply`.
+    SealQuorumRequest {
+        request: seal_wire::SealQuorumRequestWire,
+    },
+    SealQuorumReply {
+        request: Vec<u8>,
+        payload: Vec<u8>,
+    },
     RotationOrders {
         orders: Vec<rotation_wire::RotationOrderWire>,
     },
@@ -1256,6 +1282,10 @@ impl Message {
             Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
             Self::FenceStatus { .. } => message_type::FENCE_STATUS,
             Self::FenceSubmit { .. } => message_type::FENCE_SUBMIT,
+            Self::SealRun { .. } => message_type::SEAL_RUN,
+            Self::SealResult { .. } => message_type::SEAL_RESULT,
+            Self::SealQuorumRequest { .. } => message_type::SEAL_QUORUM_REQUEST,
+            Self::SealQuorumReply { .. } => message_type::SEAL_QUORUM_REPLY,
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
@@ -1957,6 +1987,12 @@ impl Frame {
             Message::RotationSchedules { schedules } => rotation_wire::schedules_value(schedules),
             Message::FenceStatus { status } => fence_wire::status_value(status),
             Message::FenceSubmit { kind, evidence } => fence_wire::submit_value(*kind, evidence),
+            Message::SealRun { run } => seal_wire::run_value(run),
+            Message::SealResult { result } => seal_wire::result_value(result),
+            Message::SealQuorumRequest { request } => seal_wire::quorum_request_value(request),
+            Message::SealQuorumReply { request, payload } => {
+                seal_wire::quorum_reply_value(request, payload)
+            }
             Message::RotationJob { job } => rotation_wire::job_body(job),
             Message::RotationOrders { orders } => rotation_wire::orders_value(orders),
             Message::RotationReport {
@@ -2867,6 +2903,19 @@ impl Frame {
                 let (kind, evidence) = fence_wire::submit_of(body)?;
                 Message::FenceSubmit { kind, evidence }
             }
+            message_type::SEAL_RUN => Message::SealRun {
+                run: seal_wire::run_of(body)?,
+            },
+            message_type::SEAL_RESULT => Message::SealResult {
+                result: seal_wire::result_of(body)?,
+            },
+            message_type::SEAL_QUORUM_REQUEST => Message::SealQuorumRequest {
+                request: seal_wire::quorum_request_of(body)?,
+            },
+            message_type::SEAL_QUORUM_REPLY => {
+                let (request, payload) = seal_wire::quorum_reply_of(body)?;
+                Message::SealQuorumReply { request, payload }
+            }
             message_type::ROTATION_SCHEDULES => Message::RotationSchedules {
                 schedules: rotation_wire::schedules_of(body)?,
             },
@@ -3442,6 +3491,67 @@ mod tests {
             let mut reader = &bytes[..];
             assert_eq!(read_frame(&mut reader).unwrap(), frame);
             assert!(reader.is_empty());
+        }
+    }
+
+    #[test]
+    fn seal_messages_round_trip_at_their_numbers() {
+        use seal_wire::*;
+        let all = [
+            (
+                180,
+                Message::SealRun {
+                    run: SealRunWire {
+                        op: SEAL_OP_MIGRATE,
+                        target: SEAL_TARGET_OPERATOR,
+                        socket: "seal.sock".into(),
+                        bundle: vec![1, 2],
+                    },
+                },
+            ),
+            (
+                181,
+                Message::SealResult {
+                    result: SealResultWire {
+                        op: SEAL_OP_MIGRATE,
+                        entries_rewrapped: 2,
+                        from_profile: "a".into(),
+                        to_profile: "b".into(),
+                        from_epoch: 1,
+                        to_epoch: 2,
+                        vault_counter: 3,
+                        manifest_hash: [4; 32],
+                    },
+                },
+            ),
+            (
+                182,
+                Message::SealQuorumRequest {
+                    request: SealQuorumRequestWire {
+                        op: SEAL_OP_ERASE_RETIRED,
+                        target: 0,
+                        socket: String::new(),
+                        validity_secs: 60,
+                    },
+                },
+            ),
+            (
+                183,
+                Message::SealQuorumReply {
+                    request: vec![7],
+                    payload: vec![8],
+                },
+            ),
+        ];
+        for (n, message) in all {
+            assert_eq!(message.message_type(), n);
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            let bytes = frame.encode();
+            let mut reader = &bytes[..];
+            assert_eq!(read_frame(&mut reader).unwrap(), frame);
         }
     }
 
@@ -4536,4 +4646,5 @@ pub mod fence_wire;
 pub mod log_monitor;
 pub mod monitor_wire;
 pub mod rotation_wire;
+pub mod seal_wire;
 pub mod team_wire;

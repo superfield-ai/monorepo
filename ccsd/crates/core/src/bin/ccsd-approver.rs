@@ -182,6 +182,13 @@ fn view(
             }
             Err(e) => s.push_str(&format!("roster: refused {e:?}\n")),
         },
+        ccsd_core::approval::ApprovalAction::SealMigrate
+        | ccsd_core::approval::ApprovalAction::SealRetire => {
+            match ccsd_core::runtime::describe_seal_payload(payload) {
+                Ok(text) => s.push_str(&text),
+                Err(e) => s.push_str(&format!("seal step: refused {e:?}\n")),
+            }
+        }
         _ => {}
     }
     Ok(s)
@@ -224,6 +231,11 @@ fn payload_signable(
             } else {
                 fault(Err(ccsd_core::approval::ApprovalFault::BadPayload))
             }
+        }
+        // A seal step (ADR 0029): the payload must be core's schema, and the
+        // approver reads the step it signs in `show` first.
+        A::SealMigrate | A::SealRetire => {
+            fault(ccsd_core::runtime::describe_seal_payload(payload).map(|_| ()))
         }
         _ => fault(Err(ccsd_core::approval::ApprovalFault::UnsupportedAction)),
     }
