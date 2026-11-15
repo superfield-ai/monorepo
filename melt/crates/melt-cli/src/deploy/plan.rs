@@ -35,11 +35,37 @@ pub(crate) enum Reach {
 
 /// `melt deploy plan <spec>`. Exit code 0 when the spec would deploy, 2 with every refusal when it would not.
 pub fn plan(spec: &Spec) -> Result<Report, String> {
-    if spec.provider.is_some() {
-        return crate::native_deploy::plan(spec, Reach::ReadOnly);
+    let report = if spec.provider.is_some() {
+        crate::native_deploy::plan(spec, Reach::ReadOnly)?
+    } else {
+        let tier =
+            Runtime::probe_tier().map_err(|e| format!("cannot choose a launcher tier: {e}"))?;
+        legacy(spec, tier, Reach::ReadOnly)?
+    };
+    Ok(with_pg_rotation(spec, report))
+}
+
+/// A declared rotation broker is started by the deploy, so a plan must not refuse it for not listening yet. It names
+/// each declaration's actions first. Nothing is provisioned or started.
+fn with_pg_rotation(spec: &Spec, mut report: Report) -> Report {
+    if spec.pg_rotation.is_empty() {
+        return report;
     }
-    let tier = Runtime::probe_tier().map_err(|e| format!("cannot choose a launcher tier: {e}"))?;
-    legacy(spec, tier, Reach::ReadOnly)
+    let declared: Vec<String> = super::pg_rotation::declared_sockets(spec)
+        .iter()
+        .map(|p| format!("no CCSD Postgres broker listens at {}", p.display()))
+        .collect();
+    report
+        .lines
+        .retain(|l| !declared.iter().any(|d| l.contains(d.as_str())));
+    if report.code == 2 && !report.lines.iter().any(|l| l.starts_with("refused:")) {
+        report.lines.retain(|l| l != "nothing was changed");
+        report.code = 0;
+    }
+    let mut lines = super::pg_rotation::plan_lines(spec);
+    lines.append(&mut report.lines);
+    report.lines = lines;
+    report
 }
 
 /// The refusal report: one `refused:` line each, then the promise that nothing changed.

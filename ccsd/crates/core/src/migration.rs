@@ -46,7 +46,7 @@ use crate::journal::{
     MIGRATION_ABORTED, MIGRATION_ACTIVATED, MIGRATION_BEGUN, MIGRATION_ERASED, MIGRATION_EXPORTED,
     MIGRATION_RECEIVED, VAULT_RESTORE,
 };
-use crate::seal::KEK_FILE;
+use crate::seal::{SoftwareSeal, KEK_FILE};
 use crate::vault::{self, MigrationHeader, VAULT_FILE, VAULT_NEW_FILE};
 
 /// The transport MAC key of one migration, kept in the store's directory
@@ -131,6 +131,13 @@ pub(super) fn finish_erase(cfg: &Config) {
     #[cfg(test)]
     if cfg.migration_crash == Some("erase_after_vault") {
         return;
+    }
+    // Under the operator seal service the KEK is not here: revoke this
+    // instance at the service, so the vault can never be unwrapped again.
+    if cfg.seal_service.is_some() {
+        if let Some(seal) = super::custody::open_seal_for_erase(cfg) {
+            let _ = seal.revoke();
+        }
     }
     let kek = cfg.kek_dir.join(KEK_FILE);
     if let Ok(meta) = fs::metadata(&kek) {
@@ -635,6 +642,11 @@ impl Runtime {
         if occupied.iter().any(|p| p.exists()) {
             return Err(vf(VaultFault::TargetNotEmpty));
         }
+        // The destination keeps its own software KEK. The operator seal
+        // service is not wired to a migration import yet (ADR 0022).
+        if cfg.seal_service.is_some() {
+            return Err(vf(VaultFault::Unsupported));
+        }
         let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
         if bundle.len() < 12 + TAG_LEN || &bundle[..8] != BUNDLE_MAGIC {
             return Err(vf(VaultFault::Corrupt));
@@ -690,7 +702,7 @@ impl Runtime {
             )?;
             g.migration = MigState::Incoming(header.id);
             g.crash_at("receive_after_received")?;
-            g.seal = Some(seal);
+            g.seal = Some(Box::new(seal));
             g.commit_vault(
                 vault,
                 VAULT_RESTORE,

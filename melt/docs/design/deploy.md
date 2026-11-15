@@ -1,6 +1,6 @@
 # Deploy: `melt deploy`
 
-Status: built by `melt-manifests-deploy`. Database passwords through CCSD built by `melt-deploy-db-password-via-lease` ("Database passwords"), one broker per role by `melt-deploy-multiple-database-brokers`. Step ordering (`after`) built by `melt-deploy-job-ordering`. The snapshot before a migration and `melt deploy restore` built by `melt-deploy-snapshot-before-migration` ("Snapshot before a migration"). Code: `crates/melt-cli/src/deploy.rs` and `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
+Status: built by `melt-manifests-deploy`. Database passwords through CCSD built by `melt-deploy-db-password-via-lease` ("Database passwords"), one broker per role by `melt-deploy-multiple-database-brokers`. Step ordering (`after`) built by `melt-deploy-job-ordering`. The database password rotation set up by the deploy built by `melt-deploy-starts-pg-broker-in-rotation-mode` ("Rotating a database password"). The snapshot before a migration and `melt deploy restore` built by `melt-deploy-snapshot-before-migration` ("Snapshot before a migration"). Code: `crates/melt-cli/src/deploy.rs` and `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
 
 `melt deploy` runs one release on one host. It starts each workload as a digest-pinned OCI image on `melt-runtime` (`docs/design/runtime.md`). It needs no Kubernetes and no Docker daemon. The owner decided on 9 October 2026 that Melt targets neither (`docs/decisions.md`).
 
@@ -294,6 +294,42 @@ The operator's CCSD policy has two rules for each opted-in role. One allows `Aut
 | A long-running service through a broker past 60 seconds; core, broker and workload as separate UIDs; the opt-in on a protected grant runner or on a scaled service | Not built | See "What the operator still does by hand" and the opt-in above |
 
 Tier observed: advisory, the developer host. In `tests/deploy_db_broker.rs` the test process stands in for what nothing does yet: it binds the CCSD session and runs the broker in its own process, and it is administrator, broker and workload principal at once.
+
+## Rotating a database password
+
+Feature `melt-deploy-starts-pg-broker-in-rotation-mode`. Code: `crates/melt-cli/src/deploy/pg_rotation.rs`, and `operator_session_bind` in `crates/melt-cred/src/ccsd.rs`. Test: `crates/melt-cli/tests/deploy_pg_rotation.rs`. Decision: ccsd ADR 0014 (a group role and a blue and green pair of login roles, because a Postgres role has one password). Procedure for an operator: `platform/docs/operator-runbook.md`, "Secret rotation", step 5.
+
+A spec that declares a ccsd-managed database credential adds a `pg_rotation:` list. Each entry belongs to one `database` entry of a workload: `role`, `database`, and `broker: {endpoint, socket}` must equal that entry's, which keeps `ccsd-broker` credentials. `role` is the logical name the workload puts in its startup. It is not a Postgres role.
+
+```yaml
+pg_rotation:
+  - role: app_rw
+    database: superfield_app
+    broker: { endpoint: /var/lib/ccsd/app/pg/server, socket: 5432 } # the workload's own endpoint
+    admin: { role: postgres, endpoint: /var/lib/ccsd/app/pg/admin, socket: 5432 } # the admin role's CCSD broker on the database
+    ccsd_socket: /run/ccsd/core.sock
+    upstream: '127.0.0.1:5432' # the Postgres server the broker logs in to
+    # Optional, with their defaults: path /melt/db/<role>, admin_path /melt/db/<role>-rotation-admin, provider melt-pg,
+    # scope connect, owner_uid the deployer's, group <role>_grp, blue <role>_blue, green <role>_green,
+    # rotation_admin <role>_rotadm, member_of [], grant_tables (none), broker_bin (ccsd-pg-broker beside melt, then PATH)
+```
+
+`melt deploy` does this for each entry, before any workload check, so the broker it starts is the one the workload's own listener check finds:
+
+1. Provisions, once. It reaches Postgres as the admin role through the admin broker, as `melt init-host` does, and looks for the four roles. With none, it generates the active login's password and the rotation administrator's, imports `<login>:<password>` at `path` and the administrator's at `admin_path` as Tier 1 vault entries for `owner_uid`, and runs one batch: the administrator (`LOGIN CREATEROLE`, never a superuser), the group (`NOLOGIN`, `member_of` its parents), the blue login with the password and the group, the green login `NOLOGIN` in the group, `grant` of the three to the administrator `with admin option`, the tag `ccsd v1 active` on blue, `CONNECT` on the database for the group, and the table and sequence grants `grant_tables` names. Postgres gets each password as a SCRAM-SHA-256 verifier. With all four, it changes nothing: a rotation moves the passwords, and a deploy never resets one. With some of them, it is refused by the name of the missing roles, because it cannot know which password the survivors hold. CCSD is written first, so a failure after it leaves an unused vault version, and the next run imports another.
+2. Starts the broker. A listening socket at the endpoint means a broker runs, so none starts. A socket nothing answers on is removed. Otherwise it binds a session as a CCSD administrator (`OperatorSessionBind`, what `ccsd-ctl session bind` sends) for `owner_uid` on `path`, and starts `ccsd-pg-broker` as the deployer's own UID, in its own process group, with the rotation flags, its stderr in `<root>/pg-rotation/<role>.log` and its pid in `<root>/pg-rotation/<role>.pid` (mode 0600 in a 0700 directory). It waits for `listening on`. A broker that exits or does not listen in 30 seconds fails the deploy with its log. `melt deploy stop` ends it, after checking that the pid's command line is the broker's.
+
+No password is in an argument, an environment variable, a file or a log line. The broker's environment is empty. A spec with no `pg_rotation:` is untouched: nothing here runs and no state directory is made. `melt deploy plan` prints one line for each entry and does not call a declared endpoint's missing listener a refusal. It provisions and starts nothing. Both providers run it.
+
+The operator still starts `ccsd` with the deployer as `--admin`, `--pg-broker UID=PROVIDER` and `--rotation-provider PROVIDER`, applies the policy (a `rotate` rule on `path`, an `authorize` rule for the paths), imports the Postgres administrator's password and starts that administrator's broker. The rotation is `ccsd-ctl rotation`, or a schedule the CCSD daemon ticks (`--rotation-schedule`, `--rotation-adapter`, `--rotation-tick-ms`). `melt deploy` writes no schedule.
+
+| Request | Outcome | Evidence |
+| --- | --- | --- |
+| One deploy provisions the administrator, the group and the pair, stores both passwords in CCSD, and starts the broker in rotation mode; the app serves as the blue login; a rotation through `ccsd-ctl` retires blue and the app serves as green; the old password is refused; a second deploy provisions nothing and resets no password; no file, argv or environment holds a password, with a positive control | Built, advisory: unprivileged tier, one UID, plaintext loopback upstream, the 60 second session | `deploy_provisions_the_pair_starts_the_rotation_broker_and_the_app_serves_before_and_after_a_rotation` (`tests/deploy_pg_rotation.rs`), against real Postgres and the real `ccsd`, `ccsd-pg-broker` and `ccsd-ctl` |
+| A spec without the declaration is unchanged | Built | `a_deploy_without_the_declaration_provisions_nothing_and_starts_no_broker`, `a_spec_without_the_declaration_has_none_and_ensure_touches_nothing` |
+| Parse and refusals by name: an entry that fits no workload entry, an unknown field, a repeated role, a missing admin broker, a part of the role set | Built | `a_declaration_that_fits_no_workload_entry_or_is_malformed_is_refused_by_name`, `a_missing_admin_broker_is_refused_by_name_before_anything_is_provisioned` (`pg_rotation.rs`) |
+| Defeat run: the role pair missing leaves the rotation failed at stage with no candidate and the old login still issued; a deploy refuses the broken set by the missing role's name | Built, advisory | `defeat_run_a_missing_role_pair_leaves_the_rotation_failed_and_the_old_login_serving` |
+| A broker serving past its 60 second session; a broker UID that is not the deployer's; a schedule written by `melt deploy`; the CCSD broker refusal named by role in `rotation show` | Not built | CCSD's `rotation show` prints no reason for a failed stage |
 
 ## One run
 

@@ -40,6 +40,10 @@
 //!   (ADR 0005, step 1), and prints the ID. It refuses when a store exists.
 //!   Opening and creating are never implied, so a wrong path never becomes a
 //!   fresh store with no denials (ADR 0010).
+//! * `--seal-service SOCKET` keeps the KEK in the separate `ccsd-seal-service`
+//!   process (ADR 0022, profile `operator-seal-local`, not hardened). Core then
+//!   holds no KEK and never falls back to a local key. Restore and migration
+//!   import are refused under it.
 //! * `--kek-dir DIR` holds the software-sealed development KEK (ADR 0005).
 //!   The default is `DIR/kek`. `VaultInit` creates the KEK there.
 //! * `--admin UID` may apply policy, initialize the vault and store secrets.
@@ -191,7 +195,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
-[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
+[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] [--seal-service SOCKET] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
@@ -214,6 +218,8 @@ struct StoreArgs {
     dir: PathBuf,
     mode: StoreMode,
     kek_dir: Option<PathBuf>,
+    /// The operator seal service's socket (ADR 0022).
+    seal_service: Option<PathBuf>,
     admins: BTreeSet<u32>,
     responders: BTreeSet<u32>,
     /// UIDs of the optional MCP interface (ADR 0016).
@@ -423,6 +429,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut store_id = None;
     let mut create_store = false;
     let mut kek_dir = None;
+    let mut seal_service = None;
     let mut admins = BTreeSet::new();
     let mut responders = BTreeSet::new();
     let mut mcp_peers = BTreeSet::new();
@@ -500,6 +507,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 kek_dir = Some(PathBuf::from(v));
                 store_flags.push("--kek-dir");
+            }
+            "--seal-service" => {
+                if seal_service.is_some() {
+                    return Err("--seal-service is given twice".into());
+                }
+                let v = value()?;
+                if v.is_empty() {
+                    return Err("--seal-service needs a socket path".into());
+                }
+                seal_service = Some(PathBuf::from(v));
+                store_flags.push("--seal-service");
             }
             "--admin" => {
                 admins.insert(uid("--admin", &value()?)?);
@@ -850,6 +868,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 dir,
                 mode,
                 kek_dir,
+                seal_service,
                 admins,
                 responders,
                 mcp_peers,
@@ -942,6 +961,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     if let Some(k) = s.kek_dir {
         cfg.kek_dir = k;
     }
+    cfg.seal_service = s.seal_service;
     cfg.admins = s.admins;
     cfg.responders = s.responders;
     cfg.mcp_peers = s.mcp_peers;

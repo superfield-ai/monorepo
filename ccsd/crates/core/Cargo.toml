@@ -40,6 +40,12 @@ path = "src/bin/ccsd-provider-broker.rs"
 name = "ccsd-mcp"
 path = "src/bin/ccsd-mcp.rs"
 
+# The operator seal service (ADR 0022): holds the KEK in its own directory and
+# wraps data keys for core over a Unix socket. Local profile, not hardened.
+[[bin]]
+name = "ccsd-seal-service"
+path = "src/bin/ccsd-seal-service.rs"
+
 [[bin]]
 name = "ccsd-ctl"
 path = "src/bin/ccsd-ctl.rs"
@@ -195,12 +201,17 @@ test-defeat-pg-issue = []
 # Test-only. Adds `ssh_issue::Defeat`, the defeat runs of `tests/ssh_adapter.rs`.
 # No binary and no default build has it.
 test-defeat-ssh-issue = []
+# Test-only. Adds the `ccsd-seal-service` flag `--test-defeat-binding-check`
+# and `SealService::defeat_binding_check`: the registry check is skipped, for the
+# defeat runs of the operator seal tests. No default build has it.
+test-defeat-seal-service-binding = []
+
 # Test-only. Adds `receipt::ReceiptConfig::defeat_trust_unsigned_ack`, the defeat
 # run of `receipt_tests.rs`. No binary and no default build has it.
 test-defeat-receipt-trust = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a

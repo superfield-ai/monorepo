@@ -332,6 +332,43 @@ impl CcsdClient {
         }
     }
 
+    /// Prepare and bind a broker session for the workload UID `owner_uid` as an administrator (wire type 65, what
+    /// `ccsd-ctl session bind` sends). CCSD refuses a caller that is not an `--admin` UID, and checks `Authorize` on
+    /// `path` for `owner_uid` under its policy. Returns the session id. `melt deploy` starts a rotation-mode broker
+    /// with it (feature `melt-deploy-starts-pg-broker-in-rotation-mode`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn operator_session_bind(
+        &mut self,
+        owner_uid: u32,
+        service_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        digest: [u8; 32],
+        path: &str,
+        tier: u8,
+        local_lifetime_secs: u64,
+        scopes: &[String],
+        destination: &str,
+    ) -> Result<[u8; 16], CcsdError> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| CcsdError::Io(io::Error::other("no randomness for a nonce")))?;
+        match self.call(Message::OperatorSessionBind {
+            owner_uid,
+            service_id,
+            incarnation_id,
+            nonce,
+            digest,
+            path: path.to_string(),
+            tier,
+            local_lifetime_secs,
+            scopes: scopes.to_vec(),
+            destination: destination.to_string(),
+        })? {
+            Message::SessionPrepared { session_id } => Ok(session_id),
+            _ => Err(protocol("OperatorSessionBind did not get SessionPrepared")),
+        }
+    }
+
     /// Bind `session` to the prepared incarnation through CCSD's enrolled lifecycle watcher and set each
     /// `(variable, static secret path)` in that incarnation's environment at its activation (wire type 72, the
     /// lower-security opt-in of ccsd ADR 0012). CCSD presents the receipt and the variables to fastenv itself and
