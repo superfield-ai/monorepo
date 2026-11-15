@@ -587,3 +587,99 @@ fn the_epochs_and_the_history_of_earlier_epochs_come_from_the_journal() {
     );
     assert_eq!(rt.audit_epochs(APP).unwrap_err(), Refusal::Unauthorized);
 }
+
+// ---- a live audit key rotation (ADR 0036) -----------------------------------
+
+#[test]
+fn the_audit_key_rotates_while_core_runs_and_the_chain_verifies_across_it() {
+    let e = env();
+    let rt = e.rt();
+    for n in 1..=2u8 {
+        let _ = rt.prepare_session(APP, ids(n), req());
+    }
+    let before = pull(&rt);
+    let old_key = rt.audit_epochs(SHIPPER).unwrap()[0].audit_key;
+    // Only an administrator rotates.
+    assert_eq!(rt.rotate_audit_key(APP).unwrap_err(), Refusal::Unauthorized);
+    assert_eq!(
+        rt.rotate_audit_key(SHIPPER).unwrap_err(),
+        Refusal::Unauthorized
+    );
+    // The two refusals are audited too.
+    let held = rt.audit_epochs(SHIPPER).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].records, before.head + 2);
+
+    let eps = rt.rotate_audit_key(ADMIN).unwrap();
+    assert_eq!(eps.len(), 2, "no new epoch");
+    assert_eq!((eps[0].epoch, eps[1].epoch), (1, 2));
+    assert_ne!(eps[1].audit_key, old_key, "the key did not change");
+    assert_eq!(eps[0].audit_key, old_key);
+    // The old epoch ends with the rotation record, signed by the old key. The
+    // new epoch's genesis binds its head.
+    assert_eq!(eps[0].records, held[0].records + 1);
+    assert_eq!(eps[1].prev_head, eps[0].head_hash);
+    // The shipper reads the new epoch's number and records.
+    let _ = rt.prepare_session(APP, ids(3), req());
+    let b = pull(&rt);
+    assert_eq!(b.epoch, 2);
+    assert!(!b.records.is_empty());
+    let key = crate::audit::verifying_key(&eps[1].audit_key).unwrap();
+    assert!(b.records.iter().all(|r| r.verify(&key)));
+    let old = crate::audit::verifying_key(&old_key).unwrap();
+    assert!(b.records.iter().all(|r| !r.verify(&old)));
+    // The old epoch's records stay verifiable under the old key.
+    let h = rt.audit_history(SHIPPER, 1, 0, 256).unwrap();
+    assert!(h.records.iter().all(|r| r.verify(&old)));
+    assert!(e
+        .records()
+        .contains(&(AuditAction::AuditKeyRotate as u8, 0)));
+    // The whole journal verifies, and so does a restart on it (epoch three).
+    assert!(crate::runtime::verify_audit_trail(&e.dir.path().join("journal.log")).is_ok());
+    drop(rt);
+    let (rt, _) = Runtime::open(e.cfg(Trust::Receipts, Profile::Development)).unwrap();
+    let eps = rt.audit_epochs(SHIPPER).unwrap();
+    assert_eq!(eps.len(), 3);
+    assert_eq!(eps[2].prev_head, eps[1].head_hash);
+    assert!(crate::runtime::verify_audit_trail(&e.dir.path().join("journal.log")).is_ok());
+}
+
+#[test]
+fn a_rotation_gives_the_new_epoch_its_own_tracker_and_a_stale_receipt_is_refused() {
+    let e = env();
+    let rt = e.rt();
+    let _ = rt.prepare_session(APP, ids(1), req());
+    let stale = pull(&rt);
+    rt.rotate_audit_key(ADMIN).unwrap();
+    let _ = rt.prepare_session(APP, ids(2), req());
+    // A receipt for epoch one's head does not advance epoch two.
+    let s = e.receipt(&stale, stale.head);
+    assert!(submit(&rt, &s).is_err());
+    assert_eq!(rt.audit_status(ADMIN).unwrap().acknowledged, 0);
+    let b = pull(&rt);
+    assert_eq!(submit(&rt, &e.receipt(&b, b.head)), Ok(b.head));
+    // Rotation is not gated: it works with the deadline passed.
+    e.advance(120);
+    assert!(rt.prepare_session(APP, ids(3), req()).is_err());
+    assert_eq!(rt.rotate_audit_key(ADMIN).unwrap().len(), 3);
+}
+
+#[test]
+fn defeat_run_a_rotation_that_publishes_no_key_leaves_the_new_records_unverifiable() {
+    let e = env();
+    let mut cfg = e.cfg(Trust::Receipts, Profile::Development);
+    cfg.defeat_skip_epoch_publication = true;
+    let rt = Runtime::bootstrap(cfg).unwrap();
+    rt.apply_policy(ADMIN, &std_policy().encode()).unwrap();
+    let _ = rt.prepare_session(APP, ids(1), req());
+    let eps = rt.rotate_audit_key(ADMIN).unwrap();
+    // The real test above requires two epochs. With the key unpublished there
+    // is one, and the new epoch's records verify under no listed key.
+    assert_eq!(eps.len(), 1, "the defeat switch still published the epoch");
+    let _ = rt.prepare_session(APP, ids(2), req());
+    let b = pull(&rt);
+    assert_eq!(b.epoch, 2);
+    let key = crate::audit::verifying_key(&eps[0].audit_key).unwrap();
+    assert!(b.records.iter().all(|r| !r.verify(&key)));
+    assert!(crate::runtime::verify_audit_trail(&e.dir.path().join("journal.log")).is_err());
+}

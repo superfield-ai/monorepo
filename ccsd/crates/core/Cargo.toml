@@ -175,6 +175,12 @@ test-fixture-rotation-adapter = []
 test-defeat-schedule-window = []
 # Test-only: migrate_receive skips the enrollment token expiry check (ADR 0019).
 test-defeat-enrollment-expiry = []
+# Test-only. Adds `runtime::Config::defeat_skip_epoch_publication`: a live audit key
+# rotation does not journal the new epoch's key (the defeat run of ADR 0036).
+test-defeat-audit-rotation = []
+# Test-only. Adds `KeyStore::defeat_keep_deleted_keys`: a delete keeps the key (the
+# defeat run of ADR 0036). No binary and no default build has it.
+test-defeat-keep-workload-key = []
 # Test-only. Adds `runtime::Config::defeat_rotation_policy` and the `ccsd` flag
 # `--test-defeat-rotation-policy`: `rotation_start` skips the administrator and
 # `Rotate` policy check, for the defeat run of `tests/rotation_process.rs`.
@@ -217,16 +223,6 @@ test-defeat-ssh-issue = []
 # and `SealService::defeat_binding_check`: the registry check is skipped, for the
 # defeat runs of the operator seal tests. No default build has it.
 test-defeat-seal-service-binding = []
-# Test-only. Adds the `ccsd-seal-service` flag `--test-defeat-rotation-wait` and
-# `SealService::defeat_rotation_wait`: the promote of the service's own KEK does
-# not wait for every unrevoked instance to rewrap, for the defeat run of
-# `tests/seal_service_kek_rotation_process.rs` (ADR 0037). No default build has it.
-test-defeat-seal-service-rotation-wait = []
-# Test-only. Adds `operator_seal::kill_point`: when the environment variable
-# `CCSD_TEST_KILL_AT` names a step of the service's KEK rotation or of core's
-# rewrap, the process SIGKILLs itself there, for the exact-step crash matrix of
-# `tests/seal_service_kek_rotation_process.rs` (ADR 0037). No default build has it.
-test-kill-at-step = []
 
 # Test-only. Adds `receipt::ReceiptConfig::defeat_trust_unsigned_ack`, the defeat
 # run of `receipt_tests.rs`. No binary and no default build has it.
@@ -259,7 +255,7 @@ test-fixture-identity-gateway = []
 test-defeat-gateway-binding = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency

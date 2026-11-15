@@ -1417,6 +1417,7 @@ async fn serve_connection(
             | Message::ShipperAck { .. }
             | Message::AuditStatusRequest
             | Message::AuditEpochsRequest
+            | Message::AuditKeyRotate
             | Message::AuditHistoryPull { .. }) => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(

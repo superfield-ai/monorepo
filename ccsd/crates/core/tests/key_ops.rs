@@ -279,3 +279,40 @@ fn keys_and_signatures_follow_the_es256_profile() {
         assert!(verifying.verify(&signed, &signature).is_ok());
     }
 }
+
+// ---- a workload key does not survive a restart (ADR 0036) -------------------
+
+#[test]
+fn no_key_survives_a_restart_and_a_retired_key_is_refused_by_name() {
+    let uid = own_uid();
+    let first = KeyStore::default();
+    let (kept, _) = first.create(uid).unwrap();
+    let (retired, _) = first.create(uid).unwrap();
+    first.delete(uid, &retired).unwrap();
+    assert_eq!(first.delete(uid, &retired), Err(KeyError::Unknown));
+    assert!(first.sign(uid, &kept, b"m").is_ok());
+    // A restart is a new store: it holds no key, the kept one included.
+    let after = KeyStore::default();
+    assert_eq!(after.inspect(uid, &kept), Err(KeyError::Unknown));
+    assert_eq!(after.sign(uid, &kept, b"m"), Err(KeyError::Unknown));
+    assert_eq!(after.inspect(uid, &retired), Err(KeyError::Unknown));
+    // The workload makes a new key, and it is a different key.
+    let (again, public) = after.create(uid).unwrap();
+    assert_ne!(again, kept);
+    assert!(after.sign(uid, &again, b"m").is_ok());
+    assert_eq!(after.inspect(uid, &again), Ok(public));
+}
+
+#[test]
+fn defeat_run_a_store_that_keeps_a_deleted_key_wrongly_still_signs() {
+    let uid = own_uid();
+    let store = KeyStore::default();
+    store.defeat_keep_deleted_keys();
+    let (id, _) = store.create(uid).unwrap();
+    store.delete(uid, &id).unwrap();
+    // The real store refuses here with `Unknown`. With the switch it signs.
+    assert!(
+        store.sign(uid, &id, b"m").is_ok(),
+        "the defeat switch did not keep the retired key"
+    );
+}

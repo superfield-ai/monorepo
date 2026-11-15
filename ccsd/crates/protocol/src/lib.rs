@@ -105,6 +105,7 @@
 //! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
 //! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
 //! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 219 are taken) | shipper or verifier → daemon, daemon → reader |
+//! | 213 | `AuditKeyRotate` (an administrator starts a new audit epoch under a new key while core runs, answered by `AuditEpochs`; ADR 0036) | administrator → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -475,6 +476,8 @@ pub mod message_type {
     pub const AUDIT_EPOCHS_REQUEST: u64 = 210;
     pub const AUDIT_EPOCHS: u64 = 211;
     pub const AUDIT_HISTORY_PULL: u64 = 212;
+    // 213: the administrator rotates the audit signing key while core runs (ADR 0036).
+    pub const AUDIT_KEY_ROTATE: u64 = 213;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
@@ -1056,6 +1059,9 @@ pub enum Message {
     /// The shipper or the verifier asks for the stream epochs of this
     /// incarnation; answered by `AuditEpochs` (ADR 0032).
     AuditEpochsRequest,
+    /// An administrator starts a new audit stream epoch under a new key while
+    /// core runs; answered by `AuditEpochs` (ADR 0036).
+    AuditKeyRotate,
     AuditEpochs {
         epochs: Vec<audit_wire::AuditEpochWire>,
     },
@@ -1337,6 +1343,7 @@ impl Message {
             Self::AuditStatusRequest => message_type::AUDIT_STATUS_REQUEST,
             Self::AuditStatus { .. } => message_type::AUDIT_STATUS,
             Self::AuditEpochsRequest => message_type::AUDIT_EPOCHS_REQUEST,
+            Self::AuditKeyRotate => message_type::AUDIT_KEY_ROTATE,
             Self::AuditEpochs { .. } => message_type::AUDIT_EPOCHS,
             Self::AuditHistoryPull { .. } => message_type::AUDIT_HISTORY_PULL,
             Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
@@ -2099,6 +2106,7 @@ impl Frame {
             | Message::RotationSchedulesRequest
             | Message::AuditStatusRequest
             | Message::AuditEpochsRequest
+            | Message::AuditKeyRotate
             | Message::FenceStatusRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
@@ -2993,6 +3001,10 @@ impl Frame {
             },
             message_type::AUDIT_EPOCHS_REQUEST => match body {
                 Value::Bytes(b) if b.is_empty() => Message::AuditEpochsRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::AUDIT_KEY_ROTATE => match body {
+                Value::Bytes(b) if b.is_empty() => Message::AuditKeyRotate,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
             },
             message_type::AUDIT_EPOCHS => Message::AuditEpochs {

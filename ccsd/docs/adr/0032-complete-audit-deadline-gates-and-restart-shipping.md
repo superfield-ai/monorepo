@@ -4,7 +4,7 @@
 **Date:** 2026-11-15
 **Scope:** [ADR 0011](0011-audit-receipts.md), [ADR 0021](0021-receipt-verification-in-core.md), [ADR 0023](0023-offhost-audit-sink-and-verifier.md), [ADR 0024](0024-audit-shipper-wire-and-daemon.md), [architecture §5](../architecture.md#5-audit-and-availability), feature `ccsd-m5-audit-deadline-gates-complete-and-restart-shipping`.
 **Reviewers / acceptance evidence:** `crates/core/src/audit_gate_tests.rs`, `crates/core/src/receipt_ops_tests.rs`, `crates/audit/tests/ship_process.rs`, `crates/audit/tests/epochs.rs`. Advisory, local development host. Tier: local multi-process.
-**Supersedes / superseded by:** Replaces two limits of ADR 0024: "gate coverage is partial" and "records of earlier epochs are not shipped, the verifier is given the new key by file". Nothing else in ADR 0024 changes.
+**Supersedes / superseded by:** [ADR 0036](0036-key-rotation-gaps.md) adds a live rotation of the audit key (a second way to open an epoch, the same `Started` record). Replaces two limits of ADR 0024: "gate coverage is partial" and "records of earlier epochs are not shipped, the verifier is given the new key by file". Nothing else in ADR 0024 changes.
 
 ## Decision
 

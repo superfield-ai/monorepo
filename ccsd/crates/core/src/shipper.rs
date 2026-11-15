@@ -78,6 +78,21 @@ pub fn serve(rt: &Runtime, uid: u32, message: Message) -> Result<Message, Refusa
                 })
                 .collect(),
         }),
+        Message::AuditKeyRotate => Ok(Message::AuditEpochs {
+            epochs: rt
+                .rotate_audit_key(uid)?
+                .into_iter()
+                .map(|e| AuditEpochWire {
+                    store_id: e.store_id,
+                    incarnation: e.incarnation,
+                    epoch: e.epoch,
+                    audit_key: e.audit_key,
+                    prev_head: e.prev_head,
+                    records: e.records,
+                    head_hash: e.head_hash,
+                })
+                .collect(),
+        }),
         Message::AuditHistoryPull { epoch, after, max } => {
             let b = rt.audit_history(uid, epoch, after, max as usize)?;
             Ok(Message::AuditBatch {
