@@ -50,6 +50,8 @@ impl Env {
             verifiers: BTreeSet::new(),
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_trust_unsigned_ack: false,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_skip_hash_match: false,
         });
         c
     }
