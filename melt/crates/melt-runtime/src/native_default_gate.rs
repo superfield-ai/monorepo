@@ -777,6 +777,7 @@ mod tests {
     fn caps(incarnation_env: bool) -> Capabilities {
         Capabilities {
             incarnation_root_pid: false,
+            launch_env: false,
             provider: "test".into(),
             backend_version: 1,
             protocol_versions: vec![fastenv::backend::PROTOCOL_VERSION],

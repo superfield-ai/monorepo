@@ -313,6 +313,7 @@ pub struct PayloadOut<'a> {
     cancel: &'a Cancel,
     retry: PayloadRetry,
     telemetry: TaskTelemetry,
+    initial: Option<&'a crate::initial::InitialPayload>,
 }
 
 impl<'a> PayloadOut<'a> {
@@ -331,7 +332,24 @@ impl<'a> PayloadOut<'a> {
             cancel,
             retry,
             telemetry: TaskTelemetry::new(trace),
+            initial: None,
         }
+    }
+
+    /// The same view for a task the launch pre-claimed, with its initial payload.
+    pub fn with_initial(
+        mut self,
+        initial: Option<&'a crate::initial::InitialPayload>,
+    ) -> PayloadOut<'a> {
+        self.initial = initial;
+        self
+    }
+
+    /// The payload the launch named for this task, when this task is the launch's initial task: its name, the
+    /// length and SHA-256 the API server declared, and the bytes when they rode inline
+    /// ([`crate::InitialPayload::inline`]). `None` for every task that came through a claim.
+    pub fn initial_payload(&self) -> Option<&crate::initial::InitialPayload> {
+        self.initial
     }
 
     /// The same view with `telemetry` as the task's batch. The worker sets the one it exports.
@@ -399,6 +417,33 @@ impl<'a> PayloadOut<'a> {
 }
 
 impl PayloadOut<'_> {
+    /// Write the launch's initial payload into `out`, whichever way it arrived: inline bytes are written as they
+    /// are, a payload over [`crate::INITIAL_PAYLOAD_INLINE_MAX`] is streamed with `worker.payload_read` under this
+    /// task's claim. Either way the SHA-256 the API server declared is checked. `None` when this task has no
+    /// initial payload. On any error what `out` holds is not the payload.
+    pub fn read_initial_payload<W: Write>(
+        &self,
+        out: &mut W,
+    ) -> Option<Result<PayloadRead, ApiError>> {
+        let initial = self.initial?;
+        Some(match initial.inline() {
+            Some(bytes) => out
+                .write_all(bytes)
+                .map(|()| PayloadRead {
+                    length: initial.length,
+                    sha256: initial.sha256.clone(),
+                })
+                .map_err(|e| ApiError::Rejected(format!("initial payload write: {e}"))),
+            None => self.read_payload(
+                &PayloadMeta {
+                    name: initial.name.clone(),
+                },
+                Some(&initial.sha256),
+                out,
+            ),
+        })
+    }
+
     /// Stream this task's stored payload `meta.name` from the API server into `out`, in chunks: it is never held
     /// whole. The length and SHA-256 the server declares are checked against the bytes, and against
     /// `expected_sha256` when given. On any error what `out` holds is not the payload. A cancel stops the read.
@@ -650,6 +695,9 @@ pub struct Worker<A: Api + 'static, H: Handler + 'static> {
     handler: Arc<H>,
     payload_retry: PayloadRetry,
     defeat_handler_trace: bool,
+    initial: Option<crate::initial::InitialTask>,
+    /// Defeat runs only: drop the launch's initial task, so the worker claims instead of running it.
+    defeat_drop_initial: bool,
 }
 
 impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
@@ -660,7 +708,28 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
             handler,
             payload_retry: PayloadRetry::default(),
             defeat_handler_trace: false,
+            initial: None,
+            defeat_drop_initial: false,
         }
+    }
+
+    /// Run `initial` first, with no `worker.claim` call: the task a launch pre-claimed for this replica
+    /// ([`crate::InitialTask::from_config`], `MELT_INITIAL_TASK`). It takes one slot, is proven and reported under
+    /// its own claim token like any claimed task, and every later task comes through the normal claim path in this
+    /// process. Without it the worker registers and claims as it always has.
+    pub fn with_initial_task(
+        mut self,
+        initial: Option<crate::initial::InitialTask>,
+    ) -> Worker<A, H> {
+        self.initial = initial;
+        self
+    }
+
+    /// Defeat runs only: ignore the initial task, which then waits out its lease, instead of running it. The
+    /// zero-claim test fails because the worker has to claim.
+    pub fn defeat_drop_initial_task_for_test(mut self) -> Worker<A, H> {
+        self.defeat_drop_initial = true;
+        self
     }
 
     /// Defeat runs only: hand the handler the enqueuer's context instead of the task span, as a handler had before
@@ -771,6 +840,12 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
             }));
         }
         let should_stop = || stop.is_triggered() || halted.load(Ordering::SeqCst);
+        // The launch's pre-claimed task runs first, once, with no claim round trip. A defeat run drops it.
+        let mut initial = if self.defeat_drop_initial {
+            None
+        } else {
+            self.initial.clone()
+        };
         while !should_stop() {
             let Some(permit) = permits.acquire(&should_stop) else {
                 break;
@@ -778,17 +853,20 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
             if should_stop() {
                 break;
             }
-            let claimed = match &identity {
-                Some(identity) => {
+            let first = initial.take();
+            let claimed = match (&first, &identity) {
+                (Some(i), _) => Ok(Some(i.task.clone())),
+                (None, Some(identity)) => {
                     self.api
                         .claim_registered(&self.cfg.agent_type, identity, self.cfg.claim_secs)
                 }
-                None => self.api.claim(
+                (None, None) => self.api.claim(
                     &self.cfg.agent_type,
                     &self.cfg.worker_id,
                     self.cfg.claim_secs,
                 ),
             };
+            let first_payload = first.map(|i| i.payload);
             match claimed {
                 Ok(Some(task)) => {
                     let held = Held::default();
@@ -805,11 +883,21 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         self.payload_retry,
                     );
                     let defeat = self.defeat_handler_trace;
+                    let first_payload = first_payload;
                     std::thread::spawn(move || {
                         // Dropped last: the claim stays in the activity report until the permit is back.
                         let _permit = permit;
                         let _tracked = Tracked(active, task.id.clone());
-                        let result = process(&*api, &*handler, &cfg, retry, &task, &held, defeat);
+                        let result = process_with(
+                            &*api,
+                            &*handler,
+                            &cfg,
+                            retry,
+                            &task,
+                            &held,
+                            defeat,
+                            first_payload.as_ref(),
+                        );
                         let mut r = report.lock().unwrap_or_else(|p| p.into_inner());
                         if held.cancel.is_requested() {
                             r.cancelled += 1;
@@ -1166,6 +1254,7 @@ pub const TASK_SPAN_NAME: &str = "worker.task";
 /// enqueuer's span when the task carries a well-formed traceparent, and a new trace otherwise. The handler's own
 /// spans and logs go in the same batch, after the task span. `defeat` hands the handler the enqueuer's context
 /// instead of the task span (defeat runs only).
+#[cfg(test)]
 fn process<A: Api, H: Handler>(
     api: &A,
     handler: &H,
@@ -1174,6 +1263,22 @@ fn process<A: Api, H: Handler>(
     task: &Task,
     held: &Held,
     defeat: bool,
+) -> Processed {
+    process_with(api, handler, cfg, retry, task, held, defeat, None)
+}
+
+/// [`process`] for a task that carries the launch's initial payload. Its first heartbeat is sent at once, so the
+/// short lease the launch took is extended before the worker's own claim length is the only bound.
+#[allow(clippy::too_many_arguments)]
+fn process_with<A: Api, H: Handler>(
+    api: &A,
+    handler: &H,
+    cfg: &WorkerConfig,
+    retry: PayloadRetry,
+    task: &Task,
+    held: &Held,
+    defeat: bool,
+    initial: Option<&crate::initial::InitialPayload>,
 ) -> Processed {
     let parent = task.trace_parent();
     let span = parent
@@ -1188,7 +1293,7 @@ fn process<A: Api, H: Handler>(
     let start = unix_nanos();
     let result = {
         let _scope = TraceScope::enter(span.clone());
-        run_task(api, handler, cfg, retry, task, held, &telemetry)
+        run_task(api, handler, cfg, retry, task, held, &telemetry, initial)
     };
     let end = unix_nanos().max(start);
     // A park is not an error: the task span ends well and names the outcome.
@@ -1245,6 +1350,7 @@ fn run_task<A: Api, H: Handler>(
     task: &Task,
     held: &Held,
     telemetry: &TaskTelemetry,
+    initial: Option<&crate::initial::InitialPayload>,
 ) -> Processed {
     let cancel = &held.cancel;
     if api.start(&task.id, &task.token).is_err() {
@@ -1255,7 +1361,12 @@ fn run_task<A: Api, H: Handler>(
     let beat_every = Duration::from_millis((u64::from(cfg.claim_secs) * 1000 / 3).max(50));
     let outcome = std::thread::scope(|s| {
         s.spawn(|| {
-            let mut next_beat = Instant::now() + beat_every;
+            // A pre-claimed task holds the lease the launch took, so its first heartbeat is immediate.
+            let mut next_beat = if initial.is_some() {
+                Instant::now()
+            } else {
+                Instant::now() + beat_every
+            };
             while !finished.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
                 if Instant::now() >= next_beat {
@@ -1273,7 +1384,9 @@ fn run_task<A: Api, H: Handler>(
                 }
             }
         });
-        let out = PayloadOut::new(api, task, cancel, retry).with_telemetry(telemetry.clone());
+        let out = PayloadOut::new(api, task, cancel, retry)
+            .with_telemetry(telemetry.clone())
+            .with_initial(initial);
         let r = catch_unwind(AssertUnwindSafe(|| {
             handler.handle_with_output(task, cancel, &out)
         }));

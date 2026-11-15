@@ -586,3 +586,207 @@ fn an_env_or_file_entry_that_cannot_be_delivered_as_asked_is_refused_by_field() 
     }
     assert!(r.recording.as_ref().unwrap().got.lock().unwrap().is_empty());
 }
+
+// ---- the launch environment (`melt-initial-task-payload-at-launch`) -----------
+
+/// Every file under `dir`, read whole, so a test can search the journal's bytes.
+fn every_byte_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.push((p, b));
+            }
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+const SECRET: &str = "launch-secret-0f3a9c1d7b5e4a2c8d6f";
+
+fn launch_body(value: &str) -> Value {
+    json!({"op": "prepare_launch", "launch_env": {"MELT_INITIAL_TASK": value}})
+}
+
+/// A prepare with the option off is the encoding it always had: the unit variant, no `launch_env`, and no
+/// capability field when the provider has none.
+#[test]
+fn a_prepare_without_a_launch_environment_has_the_encoding_it_always_had() {
+    assert_eq!(
+        serde_json::to_string(&Mutation::Prepare).unwrap(),
+        r#"{"op":"prepare"}"#
+    );
+    assert_eq!(Mutation::Prepare.op(), "prepare");
+    let r = rig("bytes-off", false, wire_server::Defeat::None);
+    let caps = serde_json::to_value(r.server.capabilities()).unwrap();
+    assert!(
+        caps.get("launch_env").is_none(),
+        "a provider that does not deliver advertises nothing: {caps}"
+    );
+    assert!(!r.server.capabilities().launch_env);
+    let on = rig("bytes-on", true, wire_server::Defeat::None);
+    assert!(on.server.capabilities().launch_env);
+    // Same verb as `prepare`: a grant of `prepare` covers it and the journal records a `prepare`.
+    assert_eq!(
+        Mutation::PrepareLaunch {
+            launch_env: BTreeMap::new()
+        }
+        .op(),
+        "prepare"
+    );
+}
+
+/// The launch environment reaches the job's delivery under its name. The spec digest of the generation is the
+/// one a plain prepare has, and neither the value nor its base name is written anywhere in the journal's
+/// files (only a digest of the request body is).
+#[test]
+fn the_launch_environment_reaches_the_job_and_is_absent_from_the_spec_digest_and_the_journal() {
+    let r = rig("launch-env", true, wire_server::Defeat::None);
+    let mut s = spec();
+    s.env.insert("APP_MODE".into(), "prod".into());
+    s.incarnation_env = Some("MELT_INCARNATION_ID".into());
+    let digest_before = fastenv::journal::spec_digest(&s);
+    assert_eq!(r.create("svc", 1, &s)["ok"], json!(true));
+    let prepared = r.call("svc", 2, Some(1), launch_body(SECRET));
+    assert_eq!(prepared["ok"], json!(true), "{prepared}");
+    let inc = prepared["result"]["result"]["incarnation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let got = r.recording.as_ref().unwrap().got.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    let d = &got[0];
+    assert!(
+        d.env
+            .contains(&("MELT_INITIAL_TASK".to_owned(), SECRET.to_owned())),
+        "{d:?}"
+    );
+    assert!(d.env.contains(&("APP_MODE".into(), "prod".into())), "{d:?}");
+    assert!(
+        d.env.contains(&("MELT_INCARNATION_ID".into(), inc)),
+        "{d:?}"
+    );
+    // The digest of the spec is the same with and without a launch environment.
+    assert_eq!(fastenv::journal::spec_digest(&s), digest_before);
+    let plain = rig("launch-env-plain", true, wire_server::Defeat::None);
+    assert_eq!(plain.create("svc", 1, &s)["ok"], json!(true));
+    assert_eq!(
+        plain.call("svc", 2, Some(1), json!({"op": "prepare"}))["ok"],
+        json!(true)
+    );
+    let recorded = |rig: &Rig| {
+        rig.server
+            .journal()
+            .spec_digest_of(
+                PRINCIPAL,
+                &Scope {
+                    deployment_id: DeploymentId::parse("shop").unwrap(),
+                    service_id: ServiceId::parse("svc").unwrap(),
+                },
+                Generation::new(1).unwrap(),
+            )
+            .unwrap()
+    };
+    assert_eq!(recorded(&r), recorded(&plain));
+    // No journal file holds the value, its name, or the value's encodings.
+    let state = r._root.path().join("state");
+    let files = every_byte_under(&state);
+    assert!(!files.is_empty(), "the journal wrote nothing to {state:?}");
+    for (path, bytes) in &files {
+        for needle in [SECRET.as_bytes(), b"MELT_INITIAL_TASK".as_slice()] {
+            assert!(
+                !contains(bytes, needle),
+                "{path:?} holds {:?}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+}
+
+/// A provider without the capability refuses a `launch_env` by name, before any side effect: no incarnation
+/// is allocated and the launcher is never called.
+#[test]
+fn a_prepare_carrying_launch_env_against_a_provider_without_the_capability_is_refused_by_name() {
+    let r = rig("launch-refuse", false, wire_server::Defeat::None);
+    assert_eq!(r.create("svc", 1, &spec())["ok"], json!(true));
+    let before = every_byte_under(&r._root.path().join("state")).len();
+    let refused = r.call("svc", 2, Some(1), launch_body(SECRET));
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert_eq!(refused["error"]["kind"], json!("refused"), "{refused}");
+    let f = &refused["error"]["refusal"];
+    assert_eq!(f["field"], json!("launch_env"), "{refused}");
+    assert_eq!(f["missing_capability"], json!("launch-env"), "{refused}");
+    let allocated = r.server.journal().all_incarnations();
+    assert!(
+        allocated.is_empty(),
+        "a refused prepare allocated {allocated:?}"
+    );
+    assert!(!r.server.capabilities().launch_env);
+    assert_eq!(
+        every_byte_under(&r._root.path().join("state")).len(),
+        before,
+        "a refused prepare wrote a journal file"
+    );
+}
+
+/// A shape no job can be handed is refused by field before any side effect, and a name the spec already
+/// sets is never overridden.
+#[test]
+fn a_launch_environment_that_cannot_be_delivered_as_asked_is_refused_by_field() {
+    let r = rig("launch-shape", true, wire_server::Defeat::None);
+    assert_eq!(r.create("svc", 1, &spec())["ok"], json!(true));
+    let too_long = "x".repeat(fastenv::backend::LAUNCH_ENV_VALUE_MAX + 1);
+    let bodies = [
+        json!({"op": "prepare_launch", "launch_env": {}}),
+        json!({"op": "prepare_launch", "launch_env": {"lower": "x"}}),
+        json!({"op": "prepare_launch", "launch_env": {"A": "x\u{0}y"}}),
+        launch_body(&too_long),
+    ];
+    for (i, body) in bodies.into_iter().enumerate() {
+        let r = r.call("svc", 20 + i as u64, Some(1), body);
+        assert_eq!(r["ok"], json!(false), "case {i}: {r}");
+        assert_eq!(
+            r["error"]["refusal"]["field"],
+            json!("launch_env"),
+            "case {i}"
+        );
+    }
+    assert!(r.recording.as_ref().unwrap().got.lock().unwrap().is_empty());
+    // A name the spec already sets is refused, and the job is not started.
+    let mut s = spec();
+    s.env
+        .insert("MELT_INITIAL_TASK".into(), "from the spec".into());
+    assert_eq!(r.create("clash", 2, &s)["ok"], json!(true));
+    let clash = r.call("clash", 3, Some(1), launch_body(SECRET));
+    assert_eq!(clash["ok"], json!(false), "{clash}");
+    assert_eq!(clash["error"]["refusal"]["field"], json!("launch_env"));
+    assert!(r.recording.as_ref().unwrap().got.lock().unwrap().is_empty());
+}
+
+/// Defeat run: with delivery dropped (`AcceptAndDropDelivery`) the same prepare succeeds and the launcher is
+/// handed no launch environment, which is what the delivery test above exists to catch.
+#[test]
+fn defeat_run_a_server_that_drops_delivery_hands_the_job_no_launch_environment() {
+    let r = rig(
+        "launch-defeat",
+        true,
+        wire_server::Defeat::AcceptAndDropDelivery,
+    );
+    assert_eq!(r.create("svc", 1, &spec())["ok"], json!(true));
+    let prepared = r.call("svc", 2, Some(1), launch_body(SECRET));
+    assert_eq!(prepared["ok"], json!(true), "{prepared}");
+    let got = r.recording.as_ref().unwrap().got.lock().unwrap().clone();
+    assert!(
+        got.iter()
+            .all(|d| !d.env.iter().any(|(k, _)| k == "MELT_INITIAL_TASK")),
+        "defeat run: the launch environment still reached the launcher: {got:?}"
+    );
+}

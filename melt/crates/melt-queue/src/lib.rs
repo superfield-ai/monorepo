@@ -361,6 +361,42 @@ pub struct Enqueued {
     pub created: bool,
 }
 
+/// One `task_queue` row of a claim's `returning` list (or the same columns of a read) as a [`Claimed`].
+fn claimed_from_row(row: &[Option<String>]) -> Result<Claimed, QueueError> {
+    let col = |i: usize| {
+        row[i]
+            .clone()
+            .ok_or_else(|| QueueError::Invalid("null column".into()))
+    };
+    Ok(Claimed {
+        id: col(0)?,
+        job_type: col(1)?,
+        payload: serde_json::from_str(&col(2)?)
+            .map_err(|_| QueueError::Invalid("stored payload is not JSON".into()))?,
+        attempt: col(3)?
+            .parse()
+            .map_err(|_| QueueError::Invalid("bad attempts".into()))?,
+        max_attempts: col(4)?
+            .parse()
+            .map_err(|_| QueueError::Invalid("bad max attempts".into()))?,
+        token: col(5)?,
+        idempotency_key: col(6)?,
+        created_by: row[7].clone(),
+        // Checked again on the way out: a value written around this crate is dropped, never handed on.
+        traceparent: row[8].as_deref().and_then(valid_traceparent),
+    })
+}
+
+/// The task [`Queue::peek_runnable`] saw: its id, the byte size of its row payload (never the payload) and whether
+/// the replica holds it already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peeked {
+    pub id: String,
+    pub payload_bytes: usize,
+    /// The replica already holds this task as a live pre-claim (a retried launch).
+    pub held: bool,
+}
+
 /// A task a worker holds. `token` proves the claim and changes on every claim.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claimed {
@@ -810,28 +846,115 @@ impl Queue {
         let Some(row) = r.rows.first() else {
             return Ok(None);
         };
-        let col = |i: usize| {
-            row[i]
-                .clone()
-                .ok_or_else(|| QueueError::Invalid("null column".into()))
+        claimed_from_row(row).map(Some)
+    }
+
+    /// What a launch for the replica `worker_id` would hand it, by id, without claiming anything: the pre-claim the
+    /// replica already holds (`held`), else the oldest task of `agent_type` a claim would take now. A launch reads it
+    /// to resolve the task's payload before it claims, so a refused payload leaves the task pending and untouched.
+    /// One read.
+    pub fn peek_runnable(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+    ) -> Result<Option<Peeked>, QueueError> {
+        if !valid_agent_type(agent_type) {
+            return Err(QueueError::Invalid("bad agent type".into()));
+        }
+        let r = self.pool.get(self.wait)?.query(
+            "(select id::text, octet_length(payload::text)::text, 'held' from task_queue
+              where status = 'claimed' and agent_type = $1 and claimed_by = $2 and claim_expires_at > now()
+              order by claimed_at limit 1)
+             union all
+             (select id::text, octet_length(payload::text)::text, 'new' from task_queue
+              where status = 'pending' and agent_type = $1 and run_after <= now()
+              order by priority asc, created_at asc limit 1)",
+            &[Some(agent_type), Some(worker_id)],
+        )?;
+        let pick = r
+            .rows
+            .iter()
+            .find(|row| row[2].as_deref() == Some("held"))
+            .or_else(|| r.rows.first());
+        let Some(row) = pick else {
+            return Ok(None);
         };
-        Ok(Some(Claimed {
-            id: col(0)?,
-            job_type: col(1)?,
-            payload: serde_json::from_str(&col(2)?)
-                .map_err(|_| QueueError::Invalid("stored payload is not JSON".into()))?,
-            attempt: col(3)?
-                .parse()
-                .map_err(|_| QueueError::Invalid("bad attempts".into()))?,
-            max_attempts: col(4)?
-                .parse()
-                .map_err(|_| QueueError::Invalid("bad max attempts".into()))?,
-            token: col(5)?,
-            idempotency_key: col(6)?,
-            created_by: row[7].clone(),
-            // Checked again on the way out: a value written around this crate is dropped, never handed on.
-            traceparent: row[8].as_deref().and_then(valid_traceparent),
+        Ok(Some(Peeked {
+            id: row[0]
+                .clone()
+                .ok_or_else(|| QueueError::Invalid("null column".into()))?,
+            payload_bytes: row[1]
+                .as_deref()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| QueueError::Invalid("bad payload size".into()))?,
+            held: row[2].as_deref() == Some("held"),
         }))
+    }
+
+    /// Claim the one named pending task for `worker_id` before that replica registers: the guarded update of
+    /// [`Queue::claim_as`] (status, owner, lease, a fresh token, one more attempt), keyed by the task id, in one
+    /// statement. Used by a launch (`melt-initial-task-payload-at-launch`) so the worker starts with its first task
+    /// in hand. `Ok(None)` when the task is no longer pending, such as one another worker took in between, and when
+    /// `worker_id` is registered already (it claims with its incarnation, [`Queue::claim_as`]). No column is added and
+    /// no payload byte is stored (TQ-P-002).
+    pub fn preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        task_id: &str,
+        claim_secs: u32,
+    ) -> Result<Option<Claimed>, QueueError> {
+        if !valid_agent_type(agent_type) {
+            return Err(QueueError::Invalid("bad agent type".into()));
+        }
+        require_uuid(task_id)?;
+        if worker_id.is_empty() || worker_id.len() > 128 || !(5..=3600).contains(&claim_secs) {
+            return Err(QueueError::Invalid(
+                "worker id must be 1 to 128 characters and the pre-claim 5 to 3600 seconds".into(),
+            ));
+        }
+        let secs = claim_secs.to_string();
+        let r = self.pool.get(self.wait)?.query(
+            "update task_queue set status = 'claimed', claimed_by = $2, claimed_at = now(),
+                    claim_expires_at = now() + make_interval(secs => $3::int),
+                    claim_token = gen_random_uuid(), attempts = attempts + 1, updated_at = now()
+             where id = (
+                 select id from task_queue
+                 where id = $4::uuid and status = 'pending' and agent_type = $1 and run_after <= now()
+                   and not exists (select 1 from worker_registry where worker_id = $2)
+                 for update skip locked)
+               and status = 'pending'
+             returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text, idempotency_key, created_by, traceparent",
+            &[Some(agent_type), Some(worker_id), Some(&secs), Some(task_id)],
+        )?;
+        let Some(row) = r.rows.first() else {
+            return Ok(None);
+        };
+        claimed_from_row(row).map(Some)
+    }
+
+    /// The live pre-claim `worker_id` holds: its one task still `claimed` (not started) with an unexpired lease.
+    /// A launch that is retried reads it again instead of pre-claiming a second task, so one replica holds at
+    /// most one pre-claim and the bundle it carries is the same on every retry.
+    pub fn held_preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+    ) -> Result<Option<Claimed>, QueueError> {
+        if !valid_agent_type(agent_type) {
+            return Err(QueueError::Invalid("bad agent type".into()));
+        }
+        let r = self.pool.get(self.wait)?.query(
+            "select id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text, idempotency_key, created_by, traceparent
+             from task_queue
+             where claimed_by = $2 and agent_type = $1 and status = 'claimed' and claim_expires_at > now()
+             order by claimed_at limit 1",
+            &[Some(agent_type), Some(worker_id)],
+        )?;
+        let Some(row) = r.rows.first() else {
+            return Ok(None);
+        };
+        claimed_from_row(row).map(Some)
     }
 
     /// Move a live claim from `from` to `to`. Fails if the token is wrong, the claim expired, or the task is not in `from`.
