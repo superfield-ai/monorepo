@@ -132,6 +132,13 @@ impl Device {
     }
 }
 
+/// An instrument token the fixture provider verifies as `card`.
+fn instrument(provider: &common::provider::Provider, card: &str) -> Value {
+    let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+    provider.verify_token(&token, card);
+    json!({ "token": token })
+}
+
 fn harness() -> Value {
     json!({ "name": "codex", "installation_id": "codex-install-0123456789", "version": "0.44.0" })
 }
@@ -157,11 +164,12 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
         .success());
     let _ = std::fs::remove_file(&prices);
     let data = std::env::temp_dir().join(format!("platform-credit-data-{}", uuid::Uuid::new_v4()));
-    let (child, port) = common::spawn_ready(
-        platform(&pg)
-            .env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", &data),
-    );
+    let provider = common::provider::Provider::start();
+    let mut api = platform(&pg);
+    api.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", &data);
+    provider.configure(&mut api);
+    let (child, port) = common::spawn_ready(&mut api);
     let _api = Api(child);
     let origin = format!("http://127.0.0.1:{port}");
     let ccsd = Ccsd::start();
@@ -188,13 +196,18 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
         &decide_url,
         "POST",
         Some(&token),
-        Some(&json!({ "device": device.proof(&origin, &token), "harness": harness() })),
+        Some(&json!({
+            "device": device.proof(&origin, &token),
+            "harness": harness(),
+            "instrument": instrument(&provider, "card-e2e-one"),
+        })),
     );
     assert_eq!(r.status, 200, "{}", r.body);
     let d = r.json();
     assert_eq!(
         (&d["version"], &d["score"], &d["threshold"], &d["eligible"]),
-        (&json!("sybil-v1"), &json!(2), &json!(3), &json!(false))
+        (&json!("sybil-v2"), &json!(3), &json!(4), &json!(false)),
+        "{d}"
     );
     assert_eq!(d["signals"]["browser"]["status"], "missing");
     assert!(d.get("offer").is_none());
@@ -213,7 +226,8 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
     );
     assert_eq!(refused.status, 403, "{}", refused.body);
 
-    // The paired browser proves possession. All three signals now pass, and the offer names its terms.
+    // The paired browser proves possession, but no instrument is presented: three of four is no offer, so
+    // the three signals that cost nothing to forge are not enough.
     browser
         .prove(&origin)
         .unwrap_or_else(|r| panic!("{} {}", r.status, r.body));
@@ -225,8 +239,42 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
     );
     assert_eq!(r.status, 200, "{}", r.body);
     let d = r.json();
-    assert_eq!((&d["score"], &d["eligible"]), (&json!(3), &json!(true)));
-    for kind in ["browser", "device", "harness"] {
+    assert_eq!((&d["score"], &d["eligible"]), (&json!(3), &json!(false)));
+    assert_eq!(d["signals"]["payment_instrument"]["status"], "missing");
+    assert!(d.get("offer").is_none());
+    // A token the provider never verified is refused as invalid.
+    let r = agent_call(
+        &decide_url,
+        "POST",
+        Some(&token),
+        Some(&json!({
+            "device": device.proof(&origin, &token),
+            "harness": harness(),
+            "instrument": { "token": "tok-made-up" },
+        })),
+    );
+    let d = r.json();
+    assert_eq!(
+        d["signals"]["payment_instrument"]["status"], "invalid",
+        "{d}"
+    );
+    assert_eq!(d["eligible"], false);
+
+    // With an instrument the provider verified, all four signals pass and the offer names its terms.
+    let r = agent_call(
+        &decide_url,
+        "POST",
+        Some(&token),
+        Some(&json!({
+            "device": device.proof(&origin, &token),
+            "harness": harness(),
+            "instrument": instrument(&provider, "card-e2e-one"),
+        })),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let d = r.json();
+    assert_eq!((&d["score"], &d["eligible"]), (&json!(4), &json!(true)));
+    for kind in ["browser", "device", "harness", "payment_instrument"] {
         assert_eq!(d["signals"][kind]["status"], "pass", "{kind}: {d}");
     }
     assert_eq!(d["signals"]["harness"]["trust"], "reported");
@@ -296,7 +344,7 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
             &json!(0)
         )
     );
-    assert_eq!(l["decision"]["version"], "sybil-v1");
+    assert_eq!(l["decision"]["version"], "sybil-v2");
 
     // The same actor makes a second identity: a new browser, a new CCSD agent key, the same device and
     // harness. It is refused credit and routed to pay-as-you-go checkout.
@@ -308,11 +356,16 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
         &decide_url,
         "POST",
         Some(&token_2),
-        Some(&json!({ "device": device.proof(&origin, &token_2), "harness": harness() })),
+        Some(&json!({
+            "device": device.proof(&origin, &token_2),
+            "harness": harness(),
+            "instrument": instrument(&provider, "card-e2e-one"),
+        })),
     );
     assert_eq!(r.status, 200, "{}", r.body);
     let d2 = r.json();
     assert_eq!(d2["signals"]["browser"]["status"], "pass");
+    assert_eq!(d2["signals"]["payment_instrument"]["status"], "reused");
     assert_eq!(d2["signals"]["device"]["status"], "reused");
     assert_eq!(d2["signals"]["harness"]["status"], "reused");
     assert_eq!(d2["eligible"], false);
