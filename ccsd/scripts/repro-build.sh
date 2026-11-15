@@ -26,7 +26,8 @@ build() { # build NAME: copy the tracked tree to $work/NAME/src and build there
   mkdir -p "$src"
   (cd "$root" && git ls-files -z | tar --null -T - -cf -) | tar -xf - -C "$src"
   local flags="--remap-path-prefix=$src=/build --remap-path-prefix=$cargo_home=/cargo"
-  [ "${CCSD_REPRO_TEST_EMBED:-}" = path ] && flags="" # defeat: the source path stays in the binary
+  # defeat: the build directory is written into every binary (an rpath, as a leaked path would be)
+  if [ "${CCSD_REPRO_TEST_EMBED:-}" = path ]; then flags="$flags -C link-arg=-Wl,-rpath,$src/lib"; fi
   (cd "$src" && env -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER \
     RUSTFLAGS="$flags -C debuginfo=0 -C strip=symbols" SOURCE_DATE_EPOCH="$epoch" \
     CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$work/$1/target" \

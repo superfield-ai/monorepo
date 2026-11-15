@@ -35,7 +35,7 @@ Enrolled approvers are assumed independent, their clients display the bytes actu
 | SSRF / upstream impersonation | Proxy destination/address constraints, TLS validation, redirect policy, isolated egress | Trusted roots/upstreams can be compromised; unrestricted protocols cannot be assumed safe |
 | Request smuggling / parser disagreement | One validated request object drives authorization and reconstruction; ambiguity is rejected ([ADR 0009](adr/0009-proxy-request-contract.md), AR-04) | Adapters that declare streaming or body-selected operations extend the contract and must be reviewed |
 | Insider abuse | Independent approver enrollment and exact operation display | Collusion, coerced approvals, and approved exports |
-| Supply-chain compromise | Verified artifacts, provenance, SBOM, pinned dependencies, reproducibility gate | Compromised release trust roots/build dependencies; runtime verification does not defeat root |
+| Supply-chain compromise | Verified artifacts, provenance, SBOM, pinned dependencies, reproducibility gate | Compromised release trust roots/build dependencies; runtime verification does not defeat root. Built locally by [ADR 0028](adr/0028-reproducible-artifacts-and-signed-manifest.md); no real trust root or CI job yet |
 
 ## Local process isolation
 
