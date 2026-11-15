@@ -63,6 +63,7 @@ struct Env {
     mandatory: bool,
     defeat_destination: bool,
     defeat_session: bool,
+    defeat_audit: bool,
 }
 
 fn env() -> Env {
@@ -72,6 +73,7 @@ fn env() -> Env {
         mandatory: false,
         defeat_destination: false,
         defeat_session: false,
+        defeat_audit: false,
     }
 }
 
@@ -90,6 +92,7 @@ impl Env {
         c.clock = Arc::new(move || time.load(Ordering::SeqCst));
         c.defeat_proxy_destination = self.defeat_destination;
         c.defeat_proxy_session = self.defeat_session;
+        c.defeat_proxy_audit = self.defeat_audit;
         c
     }
 
@@ -1441,4 +1444,114 @@ fn defeat_run_without_session_checks_unbound_and_denied_handles_authorize() {
         go(&rt, &e, denied).is_ok(),
         "unsafe variant accepts a denied handle"
     );
+}
+
+// ---- audit persistence failure (M2 completion, E-08 "incomplete audit") -------
+
+fn audit_fault(rt: &Runtime) -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::clone(&rt.inner.lock().unwrap().journal.fail_appends)
+}
+
+/// Runs one authorization with the journal unable to write.
+fn authorize_under_audit_fault(e: &Env) -> (Result<ProxyAuthorization, Refusal>, usize) {
+    let rt = stocked(e);
+    let id = bound(e, &rt, APP, 1);
+    let v = parse(&get("/v1")).unwrap();
+    audit_fault(&rt).store(true, Ordering::SeqCst);
+    let r = rt.authorize_proxy_request(
+        BROKER,
+        id,
+        ProxyRequest {
+            path: "/app/key",
+            scopes: set(&["read"]),
+            request: &v,
+        },
+        live(e, 1),
+    );
+    (r, proxy_events(e).len())
+}
+
+#[test]
+fn an_audit_write_failure_stops_new_proxy_requests_and_sends_nothing() {
+    let e = env();
+    let rt = stocked(&e);
+    let id = bound(&e, &rt, APP, 1);
+    let secret = rt
+        .release_to_broker(
+            BROKER,
+            id,
+            BrokerRequest {
+                path: "/app/key".into(),
+                destination: Some(AUTH.into()),
+                scopes: set(&["read"]),
+            },
+            live(&e, 1),
+        )
+        .unwrap();
+    let broker = StaticKeyBroker::new(&rt, BROKER, secret, e.clock());
+    let v = parse(&get("/v1")).unwrap();
+    let before = proxy_events(&e).len();
+    audit_fault(&rt).store(true, Ordering::SeqCst);
+
+    let mut fake = Fake::new(&e);
+    let go = |fake: &mut Fake| {
+        broker.execute(
+            id,
+            set(&["read"]),
+            &v,
+            &mut || live(&e, 1),
+            &dns(),
+            fake,
+            &mut |_| {},
+        )
+    };
+    assert_eq!(
+        go(&mut fake).unwrap_err(),
+        ExecFault::Refused(Refusal::Unavailable)
+    );
+    assert_eq!(fake.count(), 0, "nothing was sent while the audit was down");
+    assert_eq!(proxy_events(&e).len(), before, "no intent was recorded");
+
+    // The fault clears: the same request is served, so the fault was the cause.
+    audit_fault(&rt).store(false, Ordering::SeqCst);
+    assert!(go(&mut fake).is_ok());
+    assert_eq!(fake.count(), 1);
+}
+
+#[test]
+fn an_audit_write_failure_ends_an_open_stream_at_its_next_reauthorization() {
+    let e = env();
+    let rt = stocked(&e);
+    let id = bound(&e, &rt, APP, 1);
+    let v = parse(&get("/v1")).unwrap();
+    let a = rt
+        .authorize_proxy_request(
+            BROKER,
+            id,
+            ProxyRequest {
+                path: "/app/key",
+                scopes: set(&["read"]),
+                request: &v,
+            },
+            live(&e, 1),
+        )
+        .unwrap();
+    audit_fault(&rt).store(true, Ordering::SeqCst);
+    assert_eq!(
+        rt.reauthorize_proxy_stream(BROKER, id, a.request_hash, live(&e, 1)),
+        Err(Refusal::Unavailable)
+    );
+}
+
+#[test]
+fn defeat_run_without_the_audit_requirement_a_request_is_authorized_unrecorded() {
+    let e = env();
+    let (r, events) = authorize_under_audit_fault(&e);
+    assert_eq!(r, Err(Refusal::Unavailable));
+    assert_eq!(events, 0);
+    let mut e = env();
+    e.defeat_audit = true;
+    let (r, events) = authorize_under_audit_fault(&e);
+    assert!(r.is_ok(), "the unsafe variant authorizes with no audit");
+    assert_eq!(events, 0, "and no use-intent exists");
 }
