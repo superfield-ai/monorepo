@@ -1640,7 +1640,7 @@ fn grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volum
     };
     assert_eq!(mounts.check_shape(), Ok(()));
     let script = "echo w > /vol-rw/f; \
-                  (echo r > /vol-ro/f) 2>/dev/null; echo ro=$? > /vol-rw/ro; \
+                  (echo r > /vol-ro/f) 2>/dev/null && echo ro=0 > /vol-rw/ro || echo ro=1 > /vol-rw/ro; \
                   (echo t > /tree-file) 2>/dev/null; echo tree-write=$? > /vol-rw/tree; \
                   (mkdir /tree-dir) 2>/dev/null; echo tree-mkdir=$? >> /vol-rw/tree; \
                   ls / > /vol-rw/root";
@@ -1687,9 +1687,13 @@ fn grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volum
             && !tree_report.contains("=0"),
         "the pinned root accepted a write: {tree_report}"
     );
-    assert!(std::fs::read_to_string(rw.join("ro"))
-        .unwrap()
-        .contains("ro=1"));
+    // The script records a boolean, so the check does not depend on which
+    // status /bin/sh gives a failed redirection (dash 2, bash 1).
+    let ro_report = std::fs::read_to_string(rw.join("ro")).unwrap();
+    assert!(
+        ro_report.contains("ro=1"),
+        "the read-only bind accepted a write: {ro_report}"
+    );
     let root_listing = std::fs::read_to_string(rw.join("root")).unwrap();
     assert!(
         root_listing.contains("vol-rw") && root_listing.contains("usr"),
