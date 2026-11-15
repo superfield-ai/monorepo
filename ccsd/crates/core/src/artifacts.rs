@@ -1,0 +1,326 @@
+//! Release artifact manifest, SBOM and verifier (feature
+//! `ccsd-m5-reproducible-artifacts`, ADR 0028).
+//!
+//! A release directory is flat: the ccsd binaries, the SBOM and two files this
+//! module writes. `MANIFEST` lists `sha256 HEX NAME` for every other file,
+//! sorted by name, and names the signer. `MANIFEST.sig` holds the Ed25519
+//! signature over the exact `MANIFEST` bytes, as hex. Ed25519 is `ring`, the
+//! same library as the receipt verifier (ADR 0021). The SBOM is CycloneDX 1.5
+//! JSON written from `Cargo.lock` here: no SBOM tool is in the CI image, and
+//! the format is small ("Buy versus build", ADR 0028).
+//!
+//! `verify` refuses by name, in this order: a wrong signer, a manifest or
+//! signature that was changed, a file the manifest lists that is missing, a
+//! file whose digest differs, a file the manifest does not list, and a
+//! manifest that does not list the SBOM or a ccsd binary. Not proven here:
+//! trust in the public key. The caller supplies it. Release trust roots, TUF
+//! and update distribution are deferred (`ccsd/docs/plan.md`).
+
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const MANIFEST: &str = "MANIFEST";
+pub const SIGNATURE: &str = "MANIFEST.sig";
+pub const SBOM: &str = "ccsd.cdx.json";
+const HEADER: &str = "ccsd-release-manifest v1";
+
+/// The binaries of `ccsd-core`; a test keeps this equal to its `[[bin]]` list.
+pub const BINARIES: &[&str] = &[
+    "ccsd",
+    "ccsd-pg-broker",
+    "ccsd-monitor",
+    "ccsd-proxy",
+    "ccsd-provider-broker",
+    "ccsd-mcp",
+    "ccsd-seal-service",
+    "ccsd-ctl",
+    "ccsd-approver",
+];
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
+        .collect()
+}
+
+/// A new release key: PKCS#8 as hex. Returns the key text and the public key.
+pub fn generate_key() -> Result<(String, [u8; 32]), String> {
+    let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "no CSPRNG for a release key".to_string())?;
+    let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref()).map_err(|e| e.to_string())?;
+    let mut public = [0u8; 32];
+    public.copy_from_slice(pair.public_key().as_ref());
+    Ok((hex(doc.as_ref()), public))
+}
+
+fn load_key(text: &str) -> Result<Ed25519KeyPair, String> {
+    let der = unhex(text.trim()).ok_or("the release key is not hex")?;
+    Ed25519KeyPair::from_pkcs8(&der).map_err(|_| "the release key is not an Ed25519 key".into())
+}
+
+/// The regular files of a flat directory, name to bytes' digest.
+fn digests(dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "a file name is not UTF-8".to_string())?;
+        if name == MANIFEST || name == SIGNATURE {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("{name} is not a regular file"));
+        }
+        out.insert(name, digest_file(&entry.path())?);
+    }
+    Ok(out)
+}
+
+fn digest_file(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
+
+/// Writes `MANIFEST` and `MANIFEST.sig` for every other file in `dir`.
+pub fn sign(dir: &Path, key_text: &str) -> Result<usize, String> {
+    let pair = load_key(key_text)?;
+    let files = digests(dir)?;
+    for need in std::iter::once(&SBOM).chain(BINARIES) {
+        if !files.contains_key(*need) {
+            return Err(format!(
+                "cannot sign: {need} is missing from {}",
+                dir.display()
+            ));
+        }
+    }
+    let mut text = format!("{HEADER}\nsigner {}\n", hex(pair.public_key().as_ref()));
+    for (name, d) in &files {
+        text.push_str(&format!("sha256 {d} {name}\n"));
+    }
+    let sig = pair.sign(text.as_bytes());
+    std::fs::write(dir.join(MANIFEST), &text).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(SIGNATURE), format!("{}\n", hex(sig.as_ref())))
+        .map_err(|e| e.to_string())?;
+    Ok(files.len())
+}
+
+/// Checks `dir` against `MANIFEST` and `MANIFEST.sig` under the trusted
+/// `public_key_hex`. On success returns the number of files verified.
+pub fn verify(dir: &Path, public_key_hex: &str) -> Result<usize, String> {
+    let trusted = unhex(public_key_hex.trim())
+        .filter(|k| k.len() == 32)
+        .ok_or("the public key is not 32 bytes of hex")?;
+    let text =
+        std::fs::read_to_string(dir.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let sig_text =
+        std::fs::read_to_string(dir.join(SIGNATURE)).map_err(|e| format!("{SIGNATURE}: {e}"))?;
+    let mut lines = text.lines();
+    if lines.next() != Some(HEADER) {
+        return Err(format!("{MANIFEST} is modified: wrong header"));
+    }
+    let signer = lines
+        .next()
+        .and_then(|l| l.strip_prefix("signer "))
+        .and_then(unhex)
+        .ok_or_else(|| format!("{MANIFEST} is modified: no signer line"))?;
+    if signer != trusted {
+        return Err(format!(
+            "wrong signer: {MANIFEST} is signed by {}, not the trusted {}",
+            hex(&signer),
+            hex(&trusted)
+        ));
+    }
+    let sig = unhex(sig_text.trim()).unwrap_or_default();
+    UnparsedPublicKey::new(&ED25519, &trusted)
+        .verify(text.as_bytes(), &sig)
+        .map_err(|_| {
+            format!("{MANIFEST} or {SIGNATURE} is modified: the signature does not verify")
+        })?;
+    let mut listed = BTreeMap::new();
+    for l in lines {
+        let mut p = l.splitn(3, ' ');
+        match (p.next(), p.next(), p.next()) {
+            (Some("sha256"), Some(d), Some(n)) if !n.contains('/') => {
+                listed.insert(n.to_string(), d.to_string());
+            }
+            _ => return Err(format!("{MANIFEST} is modified: bad line {l:?}")),
+        }
+    }
+    let actual = digests(dir)?;
+    for (name, want) in &listed {
+        match actual.get(name) {
+            None => return Err(format!("missing file {name}")),
+            Some(got) if got != want => {
+                return Err(format!(
+                    "modified file {name}: sha256 {got}, manifest has {want}"
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(extra) = actual.keys().find(|n| !listed.contains_key(*n)) {
+        return Err(format!("unlisted file {extra}: not in {MANIFEST}"));
+    }
+    for need in std::iter::once(&SBOM).chain(BINARIES) {
+        if !listed.contains_key(*need) {
+            return Err(format!("{MANIFEST} does not list {need}"));
+        }
+    }
+    Ok(listed.len())
+}
+
+/// A CycloneDX 1.5 SBOM from the text of `Cargo.lock`. `only` limits it to
+/// the `name version` pairs of a dependency closure (`cargo tree` output).
+/// Nothing in it varies by time, host or directory.
+pub fn sbom(lock: &str, only: Option<&str>) -> Result<String, String> {
+    let keep: Option<std::collections::BTreeSet<(String, String)>> = only.map(|t| {
+        t.lines()
+            .filter_map(|l| {
+                let mut p = l.split_whitespace();
+                Some((
+                    p.next()?.to_string(),
+                    p.next()?.trim_start_matches('v').to_string(),
+                ))
+            })
+            .collect()
+    });
+    let mut comps: Vec<serde_json::Value> = Vec::new();
+    for block in lock.split("[[package]]").skip(1) {
+        let field = |k: &str| {
+            block.lines().find_map(|l| {
+                l.strip_prefix(k)
+                    .and_then(|r| r.strip_prefix(" = \""))
+                    .and_then(|r| r.strip_suffix('"'))
+            })
+        };
+        let (Some(name), Some(version)) = (field("name"), field("version")) else {
+            return Err("Cargo.lock has a package with no name or version".into());
+        };
+        if let Some(k) = &keep {
+            if !k.contains(&(name.to_string(), version.to_string())) {
+                continue;
+            }
+        }
+        let mut c = serde_json::json!({
+            "type": "library",
+            "name": name,
+            "version": version,
+            "purl": format!("pkg:cargo/{name}@{version}"),
+        });
+        if let Some(sum) = field("checksum") {
+            c["hashes"] = serde_json::json!([{"alg": "SHA-256", "content": sum}]);
+        }
+        comps.push(c);
+    }
+    if comps.is_empty() {
+        return Err("the SBOM would list no component".into());
+    }
+    let doc = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {"component": {"type": "application", "name": "ccsd", "version": env!("CARGO_PKG_VERSION")}},
+        "components": comps,
+    });
+    serde_json::to_string_pretty(&doc)
+        .map(|s| s + "\n")
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(dir: &Path) {
+        for b in BINARIES {
+            std::fs::write(dir.join(b), format!("binary {b}")).unwrap();
+        }
+        std::fs::write(dir.join(SBOM), "{}").unwrap();
+    }
+
+    #[test]
+    fn the_binary_list_is_the_cargo_bin_list() {
+        let toml = include_str!("../Cargo.toml");
+        let mut bins: Vec<&str> = toml
+            .split("[[bin]]")
+            .skip(1)
+            .filter_map(|b| b.lines().find_map(|l| l.strip_prefix("name = \"")))
+            .filter_map(|l| l.strip_suffix('"'))
+            .collect();
+        let mut want = BINARIES.to_vec();
+        bins.sort();
+        want.sort();
+        assert_eq!(bins, want);
+    }
+
+    #[test]
+    fn a_genuine_set_verifies_and_each_defect_is_refused_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        release(d.path());
+        let (key, public) = generate_key().unwrap();
+        let (_, other) = generate_key().unwrap();
+        sign(d.path(), &key).unwrap();
+        let p = hex(&public);
+        assert_eq!(verify(d.path(), &p), Ok(BINARIES.len() + 1));
+        assert!(verify(d.path(), &hex(&other))
+            .unwrap_err()
+            .contains("wrong signer"));
+        let at = |n: &str| d.path().join(n);
+        let flip = |n: &str| {
+            let mut b = std::fs::read(at(n)).unwrap();
+            b[0] ^= 1;
+            std::fs::write(at(n), b).unwrap();
+        };
+        flip("ccsd-proxy");
+        let e = verify(d.path(), &p).unwrap_err();
+        assert!(e.contains("modified file ccsd-proxy"), "{e}");
+        flip("ccsd-proxy");
+        let m = std::fs::read_to_string(at(MANIFEST)).unwrap();
+        std::fs::write(at(MANIFEST), m.replace("sha256 ", "sha256 0")).unwrap();
+        assert!(verify(d.path(), &p)
+            .unwrap_err()
+            .contains("MANIFEST or MANIFEST.sig is modified"));
+        std::fs::write(at(MANIFEST), &m).unwrap();
+        std::fs::remove_file(at("ccsd-mcp")).unwrap();
+        assert_eq!(verify(d.path(), &p), Err("missing file ccsd-mcp".into()));
+        std::fs::write(at("ccsd-mcp"), "binary ccsd-mcp").unwrap();
+        std::fs::write(at("extra"), "x").unwrap();
+        assert!(verify(d.path(), &p)
+            .unwrap_err()
+            .contains("unlisted file extra"));
+    }
+
+    #[test]
+    fn signing_refuses_a_set_without_the_sbom() {
+        let d = tempfile::tempdir().unwrap();
+        release(d.path());
+        std::fs::remove_file(d.path().join(SBOM)).unwrap();
+        let (key, _) = generate_key().unwrap();
+        assert!(sign(d.path(), &key).unwrap_err().contains(SBOM));
+    }
+
+    #[test]
+    fn the_sbom_is_deterministic_and_limited_to_the_closure() {
+        let lock = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nchecksum = \"ab\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\n";
+        let all = sbom(lock, None).unwrap();
+        assert_eq!(all, sbom(lock, None).unwrap());
+        assert!(all.contains("pkg:cargo/a@1.0.0") && all.contains("pkg:cargo/b@2.0.0"));
+        let one = sbom(lock, Some("a v1.0.0\n")).unwrap();
+        assert!(one.contains("pkg:cargo/a@1.0.0") && !one.contains("pkg:cargo/b@"));
+        assert!(sbom(lock, Some("zzz v9\n")).is_err());
+    }
+}
