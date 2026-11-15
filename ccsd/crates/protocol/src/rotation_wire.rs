@@ -289,9 +289,7 @@ mod tests {
             },
             Message::RotationAbort { job_id: [3; 16] },
             Message::RotationJobsRequest { job: None },
-            Message::RotationJobsRequest {
-                job: Some([4; 16]),
-            },
+            Message::RotationJobsRequest { job: Some([4; 16]) },
             Message::RotationJobs { jobs: vec![job()] },
             Message::RotationJob { job: job() },
             Message::RotationOrdersRequest,

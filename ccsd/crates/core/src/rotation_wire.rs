@@ -124,9 +124,11 @@ pub fn serve(rt: &Runtime, uid: u32, m: p::Message) -> Result<p::Message, Refusa
         M::RotationJobsRequest { job: None } => rt.rotation_jobs(uid).map(|v| M::RotationJobs {
             jobs: v.iter().map(job_to_wire).collect(),
         }),
-        M::RotationJobsRequest { job: Some(id) } => rt.rotation_job(uid, id).map(|v| M::RotationJobs {
-            jobs: vec![job_to_wire(&v)],
-        }),
+        M::RotationJobsRequest { job: Some(id) } => {
+            rt.rotation_job(uid, id).map(|v| M::RotationJobs {
+                jobs: vec![job_to_wire(&v)],
+            })
+        }
         M::RotationOrdersRequest => rt.rotation_orders(uid).map(|o| M::RotationOrders {
             orders: o
                 .iter()

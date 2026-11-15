@@ -25,8 +25,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use crate::provider::{
-    handle_digest, CanaryOutcome, MintIntent, ProviderAdapter, ProviderCapabilities,
-    ProviderError, ProviderGrant, RetireTarget, RevokeOutcome, RotationCall, StageOutcome,
+    handle_digest, CanaryOutcome, MintIntent, ProviderAdapter, ProviderCapabilities, ProviderError,
+    ProviderGrant, RetireTarget, RevokeOutcome, RotationCall, StageOutcome,
 };
 
 fn hex(b: &[u8]) -> String {
@@ -88,7 +88,11 @@ impl ProviderAdapter for FixtureRotationAdapter {
     }
 
     fn stage_rotation(&self, o: &RotationCall) -> StageOutcome {
-        match self.ask(&format!("STAGE {} {}", hex(&o.job_id), hex(&o.operation_id))) {
+        match self.ask(&format!(
+            "STAGE {} {}",
+            hex(&o.job_id),
+            hex(&o.operation_id)
+        )) {
             Reply::Line(l) => match l.split_once(' ') {
                 Some(("STAGED", h)) => match unhex(h) {
                     Some(handle) if !handle.is_empty() => StageOutcome::Staged {

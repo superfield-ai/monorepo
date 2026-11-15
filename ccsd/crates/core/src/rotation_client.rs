@@ -67,7 +67,10 @@ impl ProviderClient {
     }
 
     /// One job, or every job when `job` is none.
-    pub fn rotation_jobs(&self, job: Option<[u8; 16]>) -> Result<Vec<w::RotationJobWire>, WireError> {
+    pub fn rotation_jobs(
+        &self,
+        job: Option<[u8; 16]>,
+    ) -> Result<Vec<w::RotationJobWire>, WireError> {
         match self.call(Message::RotationJobsRequest { job })? {
             Message::RotationJobs { jobs } => Ok(jobs),
             _ => Err(WireError::Unexpected),

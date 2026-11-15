@@ -385,11 +385,7 @@ impl World {
             &sock,
             &ccsd_args(
                 store.path(),
-                &[
-                    "--create-store".into(),
-                    "--admin".into(),
-                    me().to_string(),
-                ],
+                &["--create-store".into(), "--admin".into(), me().to_string()],
             ),
         );
         let line = first.log();
@@ -401,7 +397,10 @@ impl World {
         let s = sock.to_str().unwrap();
         let pf = store.path().join("policy.json");
         std::fs::write(&pf, policy_json(&store_id, o.policy)).unwrap();
-        let applied = ctl_cmd(&["--socket", s, "policy", "apply", pf.to_str().unwrap()], b"");
+        let applied = ctl_cmd(
+            &["--socket", s, "policy", "apply", pf.to_str().unwrap()],
+            b"",
+        );
         assert!(applied.status.success(), "{:?}", text(&applied));
         let imported = ctl_cmd(
             &[
@@ -469,7 +468,11 @@ impl World {
             broker,
             provider,
             store_id,
-            import_err: if o.tier == 2 { import_err } else { String::new() },
+            import_err: if o.tier == 2 {
+                import_err
+            } else {
+                String::new()
+            },
             seen_text: Mutex::new(Vec::new()),
         }
     }
@@ -509,7 +512,12 @@ impl World {
     }
 
     /// Polls `rotation show` until `done` holds, or panics with the last view.
-    fn wait(&self, job: &str, what: &str, done: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+    fn wait(
+        &self,
+        job: &str,
+        what: &str,
+        done: impl Fn(&BTreeMap<String, String>) -> bool,
+    ) -> BTreeMap<String, String> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let f = self.show(job);
@@ -556,7 +564,9 @@ impl World {
         .unwrap();
         // A restart begins a new incarnation, so the chain is checked inside one.
         for w in all.windows(2) {
-            if (w[0].0.incarnation, w[0].0.stream_epoch) == (w[1].0.incarnation, w[1].0.stream_epoch) {
+            if (w[0].0.incarnation, w[0].0.stream_epoch)
+                == (w[1].0.incarnation, w[1].0.stream_epoch)
+            {
                 assert_eq!(w[1].0.prev_hash, w[0].1, "the audit chain is broken");
                 assert_eq!(w[1].0.sequence, w[0].0.sequence + 1);
             }
@@ -603,7 +613,12 @@ impl World {
     }
 }
 
-fn holders_of(dirs: &[&Path], texts: &[String], pids: &[(&str, u32)], needle: &[u8]) -> Vec<String> {
+fn holders_of(
+    dirs: &[&Path],
+    texts: &[String],
+    pids: &[(&str, u32)],
+    needle: &[u8],
+) -> Vec<String> {
     let has = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle);
     let mut out = Vec::new();
     let mut stack: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
@@ -664,7 +679,9 @@ fn a_secret_rotates_through_every_step_with_the_real_binaries() {
     // Stage: core journals the intent, the broker polls it, calls the provider
     // and reports the digest of the handle.
     assert_eq!(w.advance(&job, "stage")["in_flight"], "stage");
-    let f = w.wait(&job, "staged", |f| f["state"] == "staged" && f["in_flight"] == "none");
+    let f = w.wait(&job, "staged", |f| {
+        f["state"] == "staged" && f["in_flight"] == "none"
+    });
     assert_ne!(f["candidate"], "none");
     assert!(f["candidate"].ends_with("..."), "{f:?}");
     assert_eq!(f["activated"], "false");
@@ -737,7 +754,9 @@ fn a_failed_canary_leaves_the_old_version_active_and_the_candidate_is_retired() 
     let w = World::new(o);
     let (job, _) = w.start_job();
     w.advance(&job, "stage");
-    w.wait(&job, "staged", |f| f["state"] == "staged" && f["in_flight"] == "none");
+    w.wait(&job, "staged", |f| {
+        f["state"] == "staged" && f["in_flight"] == "none"
+    });
     w.advance(&job, "canary");
     // The job fails, the old version stays active, and the broker retires the
     // candidate when core orders the cleanup.
@@ -750,7 +769,8 @@ fn a_failed_canary_leaves_the_old_version_active_and_the_candidate_is_retired() 
     assert_eq!(f["provider_status"], "confirmed");
     let seen = w.provider.seen();
     assert!(
-        seen.iter().any(|l| l.starts_with("RETIRE") && l.contains(" cand ")),
+        seen.iter()
+            .any(|l| l.starts_with("RETIRE") && l.contains(" cand ")),
         "{seen:?}"
     );
     assert!(!seen.iter().any(|l| l.contains(" old ")), "{seen:?}");
@@ -817,10 +837,16 @@ fn an_authorize_only_policy_has_no_rotate_rule() {
     let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
     let (out, err) = text(&r);
     assert_eq!(r.status.code(), Some(1), "{out}{err}");
-    assert!(err.contains("Policy(") && err.contains("nothing changed"), "{err}");
+    assert!(
+        err.contains("Policy(") && err.contains("nothing changed"),
+        "{err}"
+    );
     assert!(w.journal_steps().is_empty());
     let audit = w.audit_rotation();
-    assert!(audit.iter().any(|r| r.outcome != OUTCOME_ALLOWED), "{audit:?}");
+    assert!(
+        audit.iter().any(|r| r.outcome != OUTCOME_ALLOWED),
+        "{audit:?}"
+    );
     assert!(audit.iter().all(|r| r.outcome != OUTCOME_ALLOWED));
 }
 
@@ -835,7 +861,11 @@ fn a_second_job_for_one_path_is_refused() {
     assert!(text(&r).1.contains("ConcurrentRotation"), "{:?}", text(&r));
     // One job, unchanged.
     let listed = text(&w.ctl(&["rotation", "show"])).0;
-    assert_eq!(listed.matches("\njob ").count() + usize::from(listed.starts_with("job ")), 1, "{listed}");
+    assert_eq!(
+        listed.matches("\njob ").count() + usize::from(listed.starts_with("job ")),
+        1,
+        "{listed}"
+    );
     assert_eq!(w.show(&job)["state"], "requested");
     assert_eq!(w.journal_steps().len(), 1);
 }
@@ -856,7 +886,10 @@ fn a_report_or_a_poll_from_a_uid_that_is_not_the_broker_changes_nothing() {
         Message::RuntimeRefused { reason, .. } => reason,
         other => panic!("expected a refusal, got {other:?}"),
     };
-    assert_eq!(refused(w.call(Message::RotationOrdersRequest)), "Unauthorized");
+    assert_eq!(
+        refused(w.call(Message::RotationOrdersRequest)),
+        "Unauthorized"
+    );
     assert_eq!(
         refused(w.call(Message::RotationReport {
             job_id: id,
@@ -882,7 +915,11 @@ fn a_provider_that_is_not_on_the_rotation_flag_is_unsupported() {
     let w = World::new(o);
     let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
     assert_eq!(r.status.code(), Some(1));
-    assert!(text(&r).1.contains("Rotation(Unsupported)"), "{:?}", text(&r));
+    assert!(
+        text(&r).1.contains("Rotation(Unsupported)"),
+        "{:?}",
+        text(&r)
+    );
     assert!(w.journal_steps().is_empty());
 }
 
@@ -907,15 +944,30 @@ fn the_daemon_refuses_an_unknown_rotation_provider_at_start() {
             .output()
             .unwrap()
     };
-    let o = run(&["--pg-broker", &format!("{}={PROV}", me()), "--rotation-provider", "nobody"]);
+    let o = run(&[
+        "--pg-broker",
+        &format!("{}={PROV}", me()),
+        "--rotation-provider",
+        "nobody",
+    ]);
     assert_eq!(o.status.code(), Some(2), "{:?}", text(&o));
     let err = text(&o).1;
-    assert!(err.contains("--rotation-provider") && err.contains("nobody"), "{err}");
+    assert!(
+        err.contains("--rotation-provider") && err.contains("nobody"),
+        "{err}"
+    );
     // No store was created by the refused start.
     assert!(!store.path().join("s").exists());
     // Without a store the flag has nothing to fill.
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
-        .args(["--socket", "/nonexistent/x.sock", "--allow-uid", &me().to_string(), "--rotation-provider", PROV])
+        .args([
+            "--socket",
+            "/nonexistent/x.sock",
+            "--allow-uid",
+            &me().to_string(),
+            "--rotation-provider",
+            PROV,
+        ])
         .env_clear()
         .output()
         .unwrap();
@@ -955,12 +1007,19 @@ fn an_administrator_aborts_a_job_before_activation() {
     // Aborting again, or advancing, is refused by name and changes nothing.
     let again = w.ctl(&["rotation", "abort", &job]);
     assert_eq!(again.status.code(), Some(1));
-    assert!(text(&again).1.contains("NotAbortable"), "{:?}", text(&again));
+    assert!(
+        text(&again).1.contains("NotAbortable"),
+        "{:?}",
+        text(&again)
+    );
     let adv = w.ctl(&["rotation", "advance", &job, "stage"]);
     assert_eq!(adv.status.code(), Some(1));
     assert_eq!(w.journal_steps().len(), 2);
     // A new job for the path may start now that the first is terminal.
-    assert!(w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]).status.success());
+    assert!(w
+        .ctl(&["rotation", "start", PATH, "--deadline-secs", "600"])
+        .status
+        .success());
 }
 
 #[test]
@@ -970,7 +1029,12 @@ fn the_ctl_refuses_a_bad_command_line_before_it_asks_core() {
         vec!["rotation", "start", PATH],
         vec!["rotation", "start", PATH, "--deadline-secs", "soon"],
         vec!["rotation", "advance", "00", "stage"],
-        vec!["rotation", "advance", "00000000000000000000000000000000", "rotate"],
+        vec![
+            "rotation",
+            "advance",
+            "00000000000000000000000000000000",
+            "rotate",
+        ],
         vec!["rotation", "abort"],
         vec!["rotation", "show", "xyz"],
         vec!["rotation", "frobnicate"],
@@ -1003,14 +1067,23 @@ fn the_broker_binary_refuses_to_start_as_another_uid() {
 
 /// A stage whose connection is cut, or a canary the provider never answers.
 /// The job must end `outcome_unknown`, never `failed`.
-fn ambiguous_outcome(_defeat: bool, behave: Behave, flags: &'static [&'static str], to_canary: bool) -> Result<(), String> {
+fn ambiguous_outcome(
+    _defeat: bool,
+    behave: Behave,
+    flags: &'static [&'static str],
+    to_canary: bool,
+) -> Result<(), String> {
     let mut o = Opts::default();
     o.behave = behave;
     o.broker = Some(flags);
     let w = World::new(o);
     let (job, _) = w.start_job();
     w.advance(&job, "stage");
-    let settled = |f: &BTreeMap<String, String>| f["in_flight"] == "none" && f["state"] != "requested" || f["state"] == "failed" || f["state"] == "outcome_unknown";
+    let settled = |f: &BTreeMap<String, String>| {
+        f["in_flight"] == "none" && f["state"] != "requested"
+            || f["state"] == "failed"
+            || f["state"] == "outcome_unknown"
+    };
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut f;
     if to_canary {
@@ -1037,7 +1110,9 @@ fn ambiguous_outcome(_defeat: bool, behave: Behave, flags: &'static [&'static st
         std::thread::sleep(Duration::from_millis(50));
     }
     if f["state"] != "outcome_unknown" {
-        return Err(format!("a lost connection did not end the job outcome_unknown: {f:?}"));
+        return Err(format!(
+            "a lost connection did not end the job outcome_unknown: {f:?}"
+        ));
     }
     if f["activated"] != "false" || f["rotated"] != "false" {
         return Err(format!("an unknown outcome activated or rotated: {f:?}"));
@@ -1083,7 +1158,8 @@ fn a_provider_timeout_reports_ambiguous_and_the_job_is_outcome_unknown() {
 fn defeat_run_a_broker_that_reports_a_lost_connection_as_failed_ends_the_job() {
     // The broker reports the cut as Failed: the job ends `failed`, so the
     // ambiguous-outcome tests above would fail.
-    let e = ambiguous_outcome(true, CUT_STAGE, &["--test-defeat-ambiguous-report"], false).unwrap_err();
+    let e =
+        ambiguous_outcome(true, CUT_STAGE, &["--test-defeat-ambiguous-report"], false).unwrap_err();
     assert!(e.contains("did not end the job outcome_unknown"), "{e}");
     assert!(e.contains("failed"), "{e}");
 }
@@ -1102,7 +1178,12 @@ fn defeat_run_the_secret_scan_finds_a_planted_value() {
     assert!(found.contains(&planted.display().to_string()), "{found:?}");
     assert!(found.iter().any(|f| f.starts_with("text ")), "{found:?}");
     // And in the argv of a live process.
-    let mut child = Command::new("sh").arg("-c").arg("sleep 30").arg(SECRET).spawn().unwrap();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30")
+        .arg(SECRET)
+        .spawn()
+        .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let hit = holders_of(&[], &[], &[("sleep", child.id())], SECRET.as_bytes());
     let _ = child.kill();

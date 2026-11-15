@@ -746,8 +746,7 @@ fn rotation(
                     other => return Err(usage(format!("unexpected argument {other:?}"))),
                 }
             }
-            let deadline =
-                deadline.ok_or_else(|| usage("--deadline-secs is required".into()))?;
+            let deadline = deadline.ok_or_else(|| usage("--deadline-secs is required".into()))?;
             let job = client
                 .rotation_start(&path, lease, deadline)
                 .map_err(|e| core("start", e))?;
@@ -755,11 +754,10 @@ fn rotation(
         }
         "advance" => {
             let id = job_arg(&mut it)?;
-            let word = it
-                .next()
-                .ok_or_else(|| usage("a step is required: stage, canary, activate or retire".into()))?;
-            let step = step_code(&word)
-                .ok_or_else(|| usage(format!("unknown step {word:?}")))?;
+            let word = it.next().ok_or_else(|| {
+                usage("a step is required: stage, canary, activate or retire".into())
+            })?;
+            let step = step_code(&word).ok_or_else(|| usage(format!("unknown step {word:?}")))?;
             no_more(&mut it)?;
             let job = client
                 .rotation_advance(id, step)
