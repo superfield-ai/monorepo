@@ -16,6 +16,12 @@ path = "src/bin/ccsd-pg-broker.rs"
 
 # The operator's command: applies a policy file and binds a broker session
 # for a named workload, over core's socket, as the operator's own UID.
+# The execution proxy as its own process under the broker UID (ADR 0008,
+# ADR 0009). The credential reaches it from core over core's socket.
+[[bin]]
+name = "ccsd-proxy"
+path = "src/bin/ccsd-proxy.rs"
+
 [[bin]]
 name = "ccsd-ctl"
 path = "src/bin/ccsd-ctl.rs"

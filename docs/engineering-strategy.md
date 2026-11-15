@@ -747,7 +747,7 @@ Owner: `blueprint`, `melt`, `studio`, `wham`.
 
 3. Pin `runtimeVersion` 1 of the Chord contract now inside the monorepo, and consume `chord-server-rs` as the validator pattern for Melt's UI crate. Run Vamp checks. Render with plain HTML and Alpine.js (section 5, "Go-to-market demos run on plain HTML with Alpine.js"). Wham is wontfix research.
 
-Exit not met, 11 November 2026. Stage 5 states no exit of its own, so the appendix's M4, M7 and M8 gates stand for it. They were met only at fixture tier or on a test host. No deployed Platform runs Blueprint audits (`platform/docs/architecture.md`), and no deployed workload was observed. The M8 surface work merged at fixture tier (`platform-surface-publication`, `platform-authorized-api-catalog`). Open: `platform-blueprint-audit-on-hosted-platform` and `platform-app-hosting-on-hosted-platform`.
+Exit not met, 11 November 2026. Stage 5 states no exit of its own, so the appendix's M4, M7 and M8 gates stand for it. They were met only at fixture tier or on a test host. M4 is met at the host-neutral tier, 15 November 2026: `platform/tests/hosted_blueprint_audit.rs` runs the known fixture through a Platform deployed by `melt deploy` on the host target, with the release pinned by manifest hash and bun in the image, and the audit bills once (`platform/docs/architecture.md`, "Blueprint audits"). It is not proven at the real production address. No deployed app workload was observed. The M8 surface work merged at fixture tier (`platform-surface-publication`, `platform-authorized-api-catalog`). Open: `platform-app-hosting-on-hosted-platform`.
 
 ### Stage 6: expert model, M9
 
