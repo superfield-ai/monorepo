@@ -2,14 +2,16 @@
 //! `ccsd-checkpoint-store --sink SOCKET --head-dir DIR --seed-file F --socket PATH`.
 //! It reads and writes the audit sink through its socket only, holds its own
 //! Ed25519 checkpoint seed from F (0600) and the live head in DIR (0700), and
-//! serves core's publish and newest requests on a 0600 socket. It prints
+//! serves core's publish and newest requests on a 0600 socket.
+//! Authentication: `[--hardened] --core-uid N [--operator-uid N]
+//! [--publisher-key HEX64] [--store-id HEX32] [--max-counter-jump N]`. A
+//! publish is answered only from the core UID (kernel credentials), and with a
+//! pinned key only when signed by it. `--hardened` needs both. It prints
 //! `ready` and its public key as `key HEX64`.
 
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
-use ccsd_audit::checkpoint_service::CheckpointService;
+use ccsd_audit::checkpoint_service::{CheckpointService, PublisherAuth, DEFAULT_MAX_JUMP};
 use ccsd_audit::sink::{hex, unhex, RemoteSink};
 use ccsd_core::checkpoint::CheckpointSigner;
 
@@ -17,6 +19,10 @@ fn main() {
     let mut m = std::collections::HashMap::new();
     let mut a = std::env::args().skip(1);
     while let Some(f) = a.next() {
+        if f == "--hardened" {
+            m.insert(f, String::new());
+            continue;
+        }
         m.insert(f, a.next().unwrap_or_default());
     }
     let get = |k: &str| {
@@ -46,10 +52,52 @@ fn main() {
     if m.contains_key("--test-defeat-head-check") {
         svc.skip_head_check = true;
     }
+    let hardened = m.contains_key("--hardened");
+    let uid_flag = |k: &str| -> Option<u32> {
+        m.get(k).map(|v| {
+            v.parse().unwrap_or_else(|_| {
+                eprintln!("{k} must be a number");
+                std::process::exit(2)
+            })
+        })
+    };
+    let hexn = |k: &str, n: usize| -> Option<Vec<u8>> {
+        m.get(k).map(|v| {
+            unhex(v).filter(|b| b.len() == n).unwrap_or_else(|| {
+                eprintln!("{k} must be {} hex digits", n * 2);
+                std::process::exit(2)
+            })
+        })
+    };
+    let publisher_key: Option<[u8; 32]> =
+        hexn("--publisher-key", 32).map(|b| b.try_into().unwrap());
+    let store_id: Option<[u8; 16]> = hexn("--store-id", 16).map(|b| b.try_into().unwrap());
+    match uid_flag("--core-uid") {
+        Some(core_uid) => {
+            svc = svc.with_auth(PublisherAuth {
+                core_uid,
+                operator_uid: uid_flag("--operator-uid"),
+                publisher_key,
+                store_id,
+                max_jump: m
+                    .get("--max-counter-jump")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(DEFAULT_MAX_JUMP),
+            });
+        }
+        None if hardened || publisher_key.is_some() => {
+            eprintln!("--hardened and --publisher-key need --core-uid");
+            std::process::exit(2);
+        }
+        None => {}
+    }
+    // Hardened: a publisher must be authenticated by UID and by signature.
+    if hardened && publisher_key.is_none() {
+        eprintln!("--hardened needs --core-uid and --publisher-key");
+        std::process::exit(2);
+    }
     let socket = get("--socket");
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).expect("bind");
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let listener = ccsd_peercred::bind_private(std::path::Path::new(&socket)).expect("bind");
     println!("ready");
     let _ = svc.serve(&listener);
 }

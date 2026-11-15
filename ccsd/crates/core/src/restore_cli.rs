@@ -12,6 +12,7 @@
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32
 //!     [--kek-dir DIR] [--prior-latch FILE]
 //!     --checkpoint-socket SOCKET --checkpoint-key HEX64
+//!     [--checkpoint-publisher-seed-file FILE]
 //!     [--checkpoint-hardened] [--development-reset]
 //! ```
 //!
@@ -31,7 +32,7 @@ use crate::runtime::{Config, FencingEvidence, Freshness, PriorLatch, RestoreRequ
 
 pub const USAGE: &str = "restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] \
 [--prior-latch FILE] --checkpoint-socket SOCKET --checkpoint-key HEX64 \
-[--checkpoint-hardened] [--development-reset]";
+[--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset]";
 
 /// Why the command failed: a usage error (exit 2) or a refused restore (exit 1).
 pub enum Failure {
@@ -66,6 +67,7 @@ fn parse(args: &[String]) -> Result<(BTreeMap<String, String>, BTreeSet<String>)
             | "--kek-dir"
             | "--prior-latch"
             | "--checkpoint-socket"
+            | "--checkpoint-publisher-seed-file"
             | "--checkpoint-key" => {
                 let v = it
                     .next()
@@ -106,8 +108,24 @@ pub fn run(args: &[String]) -> Result<String, Failure> {
     if let Some(k) = v.get("--kek-dir") {
         cfg.kek_dir = PathBuf::from(k);
     }
+    let mut remote = RemoteCheckpointStore::new(&socket);
+    let hardened = b.contains("--checkpoint-hardened");
+    match v.get("--checkpoint-publisher-seed-file") {
+        // The restore's own commit publishes, so it signs like the daemon.
+        Some(f) => {
+            let signer = crate::checkpoint::load_publisher_signer(std::path::Path::new(f))
+                .map_err(Failure::Refused)?;
+            remote = remote.with_publisher(Arc::new(signer));
+        }
+        None if hardened => {
+            return Err(Failure::Usage(
+                "--checkpoint-hardened needs --checkpoint-publisher-seed-file".into(),
+            ))
+        }
+        None => {}
+    }
     cfg.checkpoint = Some(CheckpointSetup {
-        store: Arc::new(RemoteCheckpointStore::new(&socket)),
+        store: Arc::new(remote),
         verifier_key: key,
         hardened: b.contains("--checkpoint-hardened"),
     });

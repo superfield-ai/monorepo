@@ -193,6 +193,56 @@ pub fn peer_credentials<Fd: AsFd>(_socket: Fd) -> io::Result<PeerCredentials> {
     ))
 }
 
+/// Binds a Unix listener at `path` with no window in which the socket is
+/// reachable by another account. The socket is bound inside a fresh 0700
+/// directory next to `path`, set 0600, then renamed to `path`. A stale file at
+/// `path` is removed first. No process-wide umask is touched, so it is safe
+/// beside other threads.
+pub fn bind_private(path: &std::path::Path) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let dir = parent.join(format!(".b{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let inner = dir.join("s");
+    let result = (|| {
+        let listener = std::os::unix::net::UnixListener::bind(&inner)?;
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o600))?;
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&inner, path)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_private_bind_is_0600_reachable_and_leaves_no_directory() {
+        let d = std::env::temp_dir().join(format!("pc-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("x.sock");
+        let l = bind_private(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _c = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let (_s, _) = l.accept().unwrap();
+        let names: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "only the socket remains: {names:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod xucred_tests {
     use super::*;
