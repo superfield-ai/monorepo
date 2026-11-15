@@ -55,7 +55,6 @@ pub mod file_source;
 pub mod http_adapter;
 pub mod install;
 pub mod install_cli;
-pub mod restore_cli;
 pub mod journal;
 pub mod keys;
 pub mod latch;
@@ -85,6 +84,7 @@ pub mod proxy_receiver;
 pub mod proxy_source;
 pub mod proxy_workload;
 pub mod receipt;
+pub mod restore_cli;
 pub mod rotation_client;
 #[cfg(feature = "test-fixture-rotation-adapter")]
 pub mod rotation_fixture;
