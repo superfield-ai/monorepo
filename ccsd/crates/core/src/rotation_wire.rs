@@ -122,7 +122,10 @@ pub fn serve(rt: &Runtime, uid: u32, m: p::Message) -> Result<p::Message, Refusa
             path,
             lease,
             deadline_secs,
-        } => rt.rotation_start(uid, &path, lease, deadline_secs).map(one),
+            overlap_secs,
+        } => rt
+            .rotation_start(uid, &path, lease, deadline_secs, overlap_secs)
+            .map(one),
         M::RotationAdvance { job_id, step } => {
             let step = step_from_wire(step)?;
             match rt.rotation_advance(uid, job_id, step)? {

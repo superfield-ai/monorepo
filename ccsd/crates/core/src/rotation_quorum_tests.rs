@@ -153,7 +153,7 @@ fn bundle_for(rt: &Runtime, t: &Team, step: QuorumStep, job: [u8; 16], by: &[&st
 
 fn quorum_start(rt: &Runtime, t: &Team) -> [u8; 16] {
     let b = bundle_for(rt, t, QuorumStep::Start, [0; 16], &["alice", "bob"]);
-    rt.rotation_start_approved(ADMIN, &b, None, 3600)
+    rt.rotation_start_approved(ADMIN, &b, None, 3600, 604_800)
         .unwrap()
         .job_id
 }
@@ -270,14 +270,15 @@ fn quorum_checks(defeat_single: bool, defeat_replay: bool) -> Result<(), String>
     // A single administrator starts nothing.
     want(
         "single admin start",
-        rt.rotation_start(ADMIN, T2, None, 3600).map(|_| ()),
+        rt.rotation_start(ADMIN, T2, None, 3600, 604_800)
+            .map(|_| ()),
         Refusal::QuorumRequired,
     )?;
     // One share short.
     let one = bundle_for(&rt, &t, QuorumStep::Start, [0; 16], &["alice"]);
     want(
         "one share",
-        rt.rotation_start_approved(ADMIN, &one, None, 3600)
+        rt.rotation_start_approved(ADMIN, &one, None, 3600, 604_800)
             .map(|_| ()),
         fault(ApprovalFault::BelowQuorum),
     )?;
@@ -406,7 +407,7 @@ fn tier_1_rotation_is_unchanged_with_the_ceremony_configured() {
     let rt = stocked_t2(&mut e, &t, q, 2);
     let fake = Fake::new();
     let job = rt
-        .rotation_start(ADMIN, "/app/t1", None, 3600)
+        .rotation_start(ADMIN, "/app/t1", None, 3600, 604_800)
         .unwrap()
         .job_id;
     for s in [
@@ -491,7 +492,7 @@ fn a_restart_mid_job_keeps_the_consumed_bundle_and_the_approver_label() {
     let p = ask(&rt, QuorumStep::Start, [0; 16]);
     let start = sign(&p.request, &p.payload, &who(&t, &["alice", "carol"]));
     let job = rt
-        .rotation_start_approved(ADMIN, &start, None, 3600)
+        .rotation_start_approved(ADMIN, &start, None, 3600, 604_800)
         .unwrap()
         .job_id;
     drop(rt);
@@ -499,7 +500,7 @@ fn a_restart_mid_job_keeps_the_consumed_bundle_and_the_approver_label() {
     // job's approver tier is rebuilt, so the candidate is labelled.
     let rt = e.reopen();
     assert_eq!(
-        rt.rotation_start_approved(ADMIN, &start, None, 3600)
+        rt.rotation_start_approved(ADMIN, &start, None, 3600, 604_800)
             .unwrap_err(),
         fault(ApprovalFault::Replayed)
     );

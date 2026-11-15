@@ -510,6 +510,7 @@ impl Runtime {
         bundle: &[u8],
         lease: Option<[u8; 16]>,
         deadline_secs: u64,
+        overlap_secs: u64,
     ) -> Result<RotationJobView, Refusal> {
         let mut g = self.guard()?;
         let (_, p) = match g.quorum_consume(uid, bundle, QuorumStep::Start) {
@@ -519,7 +520,15 @@ impl Runtime {
                 return g.refuse(uid, AuditAction::TeamApproval, op, e);
             }
         };
-        g.start_locked(uid, &p.path, lease, deadline_secs, p.job_id, true)
+        g.start_locked(
+            uid,
+            &p.path,
+            lease,
+            deadline_secs,
+            overlap_secs,
+            p.job_id,
+            true,
+        )
     }
 
     /// Runs the activation or the retirement a verified quorum bundle names.
