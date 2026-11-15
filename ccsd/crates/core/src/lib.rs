@@ -90,6 +90,7 @@ pub mod runtime;
 pub mod seal;
 pub mod seal_client;
 pub mod seal_wire;
+pub mod shipper;
 pub mod ssh_cert;
 pub mod ssh_issue;
 pub mod ssh_session;

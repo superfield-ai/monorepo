@@ -1,6 +1,6 @@
 # ADR 0021: Receipt verification in core
 
-**Status:** Proposed. The library is built and unit tested. No wire, no runtime gate, no issuer process.
+**Status:** Proposed. The library is built and unit tested. The runtime gates and the wire are in [ADR 0024](0024-audit-shipper-wire-and-daemon.md).
 **Date:** 2026-11-15
 **Scope:** [ADR 0011](0011-audit-receipts.md), [architecture §5](../architecture.md#5-audit-and-availability), adversarial finding AR-07, feature `ccsd-m5-receipt-verification-in-core`.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/src/receipt_tests.rs`, advisory, local development host.

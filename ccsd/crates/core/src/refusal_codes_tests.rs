@@ -246,6 +246,8 @@ fn every_refusal() -> Vec<Refusal> {
         Refusal::ClockRollback,
         Refusal::Vault(VaultFault::NotInitialized),
         Refusal::DevelopmentOnly,
+        Refusal::AuditDeadline,
+        Refusal::Receipt(crate::receipt::Rejection::BadSignature),
         Refusal::SourcePaused,
         Refusal::SourceFrozen,
         Refusal::Provider(ProviderFault::BadRequest),
@@ -300,6 +302,8 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::Approval(_)
             | Refusal::Fence(_)
             | Refusal::DevelopmentOnly
+            | Refusal::AuditDeadline
+            | Refusal::Receipt(_)
             | Refusal::Unavailable => {}
         }
     }
@@ -441,9 +445,14 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 29] = [
+    let pins: [(Refusal, u16); 31] = [
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
+        (Refusal::AuditDeadline, 22),
+        (
+            Refusal::Receipt(crate::receipt::Rejection::HashMismatch),
+            23,
+        ),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
         (Refusal::Proxy(ProxyFault::TooManyOpen), 34),
         (Refusal::Approval(ApprovalFault::Malformed), 35),

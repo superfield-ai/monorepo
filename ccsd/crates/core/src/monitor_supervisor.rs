@@ -418,7 +418,7 @@ fn spawn_monitor(inner: &Inner, slot: &Slot) -> std::io::Result<Child> {
 }
 
 /// SIGTERM to our own child, a grace period, then SIGKILL.
-fn terminate(child: &mut Child) {
+pub(crate) fn terminate(child: &mut Child) {
     // SAFETY: kill on the pid of our own child, which we have not reaped.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let deadline = Instant::now() + STOP_GRACE;
