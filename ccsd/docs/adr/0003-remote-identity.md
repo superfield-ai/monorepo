@@ -1,6 +1,6 @@
 # ADR 0003: Remote identity and single-core ownership
 
-**Status:** Proposed — optional hardened remote profile, integration validation pending.
+**Status:** Proposed — optional hardened remote profile. The identity gateway is NOT selected (15 November 2026, see "Selection"). Built: the disabled-by-default gate (`ccsd --remote-identity FILE`, `identity_gateway.rs`) and the admission failure cases of "Validation", proven against a fixture SVID source in `tests/identity_gateway_process.rs`. Not built: a gateway process, mTLS, the SPIFFE Workload API client, X.509-SVID validation, and core's accept loop admitting an envelope. Evidence tier: advisory, "local two-process", one UID (a second user was available through `sudo -n` and was not used). Not proven: a real two-host network, separate machines, a real gateway.
 **Date:** 2026-09-28
 **Scope:** [PRD P1/P8](../prd.md), review finding 3.
 
@@ -17,6 +17,10 @@ Remote clients authenticate to a dedicated trusted identity gateway using SPIFFE
 Use the Workload API streaming X.509 identity and bundle updates, rather than polling on a fixed hourly assumption. Configure/pin the local Workload API endpoint and permitted trust domains through signed policy. Atomically replace identity and bundles on valid updates. Stop new remote requests on expired identity, unavailable required trust bundles, or invalid updates; transient disconnection may use still-valid cached material until expiry. Revalidate connection authority on each request and close/drain connections when identity expires or trust is removed. Authorization matches the exact SPIFFE ID after certificate and trust-domain validation.
 
 Candidate Rust integration is `spiffe` with `rustls`/`tokio-rustls`; exact versions and verifier integration are an implementation spike, not selected dependencies already present. Apply X.509-SVID validation, not generic web PKI validation alone. Federation and custom trust domains must be explicitly configured; no trust-on-first-use from remote peers.
+
+## Selection
+
+Not selected, by default, 15 November 2026 (planner scope decision for `ccsd-m5-identity-gateway-failure-tests`). Milestone 5 lists a remote identity gateway "if selected". No owner selection is recorded, and the production SPIFFE infrastructure is an optional adapter that never gates (`docs/engineering-strategy.md` section 4, "Optional external items"). So remote identity is disabled unless a gateway and a trust policy are both configured, and `ccsd` prints which is missing at start. A complete configuration still admits nothing, because no gateway process is shipped. The owner may select a gateway later. That would add the gateway process and wire admission into core. The fixture's admission order is the contract that work must keep: connection binding, then the gateway trust list, then the SVID source (a cached answer only until expiry), then trust domain, bundle, expiry and exact policy match. The trust list is read again on each request, so removing a gateway identity stops its next request, which the fencing machine needs ([ADR 0027](0027-fencing-wired-into-daemon-and-restore.md) removes the gateway identity as item 1 evidence).
 
 ## Consequences and alternatives
 
