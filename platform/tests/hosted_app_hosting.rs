@@ -18,7 +18,7 @@
 //!    of both incarnations.
 //! 4. A broken release (`apphost-v2-broken`, one app's health route answers 503) is rolled back by its health
 //!    check. The previous release is back in place, the other app and the edge were not touched, and the tenant
-//!    reads the broken release's spans too.
+//!    reads the rolled-back release's new process.
 //! 5. Defeat run, inside the same test: each tenant tries to read the other's telemetry by project, by trace id, by
 //!    log and by metric, and every attempt is refused (404, audited as `telemetry.query_denied`). A bootstrap
 //!    token cannot read telemetry at all. The tests that prove a tenant reads its own spans in steps 2 to 4 show the
@@ -421,10 +421,10 @@ fn customer_apps_on_the_host_target_survive_a_restart_roll_back_and_export_telem
     assert!(log.lines().last().unwrap().contains("rolled-back"), "{log}");
     let (s, _) = t.curl(&t.ca, "GET", "/health", "", "").unwrap();
     assert_eq!(s, 200);
-    // Acme's app serves again, and its tenant reads every incarnation: release 1 twice, the broken release, and the
-    // rolled-back release's new process.
-    let spans = wait_spans(&api, &acme, "the broken release and the rollback", |i| {
-        i.iter().any(|(v, _)| v == "2") && i.iter().filter(|(v, _)| v == "1").count() >= 3
+    // Acme's app serves again, and its tenant reads a third release-1 incarnation: the rolled-back process. The
+    // broken release may be stopped before its first export, so no span of it is required.
+    let spans = wait_spans(&api, &acme, "the rolled-back release's new process", |i| {
+        i.iter().filter(|(v, _)| v == "1").count() >= 3
     });
     assert!(spans
         .iter()
