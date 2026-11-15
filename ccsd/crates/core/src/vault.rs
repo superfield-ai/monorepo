@@ -180,6 +180,22 @@ pub struct SecretInfo {
     pub created: u64,
 }
 
+/// The team state a restore carries into the next incarnation (ADR 0001,
+/// ADR 0005). It rides inside the sealed manifest, so a backup of a team store
+/// cannot be restored without it and the manifest tag covers it. An absent
+/// anchor encodes as the six-field body that existed before, byte for byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamAnchor {
+    /// The canonical roster.
+    pub roster: Vec<u8>,
+    /// The canonical governing policy, present only while that policy is a
+    /// team policy.
+    pub policy: Option<Vec<u8>>,
+}
+
+/// Longest roster or policy the anchor holds.
+const MAX_ANCHOR_PART: usize = 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub store_id: [u8; 16],
@@ -188,6 +204,9 @@ pub struct Vault {
     pub counter: u64,
     pub kek_epoch: u64,
     entries: Vec<Entry>,
+    /// The team roster and policy the store held at the last team change or
+    /// vault creation. `None` for a store that never had a roster.
+    pub team: Option<TeamAnchor>,
 }
 
 pub(crate) fn valid_provider(s: &str) -> bool {
@@ -293,6 +312,7 @@ impl Vault {
             counter: 0,
             kek_epoch,
             entries: Vec::new(),
+            team: None,
         }
     }
 
@@ -496,14 +516,21 @@ impl Vault {
     /// Serializes and seals the manifest. Returns the file bytes and the
     /// manifest hash the journal records.
     pub fn encode(&self, seal: &dyn SealBackend) -> Result<(Vec<u8>, [u8; 32]), VaultFault> {
-        let body = codec::encode(&codec::array(vec![
+        let mut fields = vec![
             codec::uint(FORMAT),
             codec::bytes(&self.store_id),
             codec::uint(self.incarnation),
             codec::uint(self.counter),
             codec::uint(self.kek_epoch),
             codec::array(self.entries.iter().map(Entry::encode).collect()),
-        ]));
+        ];
+        if let Some(t) = &self.team {
+            fields.push(codec::array(vec![
+                codec::bytes(&t.roster),
+                codec::bytes(t.policy.as_deref().unwrap_or(&[])),
+            ]));
+        }
+        let body = codec::encode(&codec::array(fields));
         let hash = manifest_hash(&body);
         let tag = seal.seal(&hash, &self.binding(seal, MANIFEST_KEY_ID))?;
         let mut out = Vec::with_capacity(body.len() + tag.len() + 16);
@@ -546,6 +573,21 @@ impl Vault {
         let counter = f.u64()?;
         let kek_epoch = f.u64()?;
         let mut list = f.array(MAX_ENTRIES)?;
+        let team = if f.peek().is_some() {
+            let mut a = f.array(2)?;
+            let roster = a.blob(MAX_ANCHOR_PART)?.to_vec();
+            let policy = a.blob(MAX_ANCHOR_PART)?;
+            a.finish()?;
+            if roster.is_empty() {
+                return Err(VaultFault::Corrupt);
+            }
+            Some(TeamAnchor {
+                roster,
+                policy: (!policy.is_empty()).then(|| policy.to_vec()),
+            })
+        } else {
+            None
+        };
         f.finish()?;
         let mut vault = Vault {
             store_id,
@@ -553,6 +595,7 @@ impl Vault {
             counter,
             kek_epoch,
             entries: Vec::new(),
+            team,
         };
         // The tag binds store, incarnation and epoch, taken from the body: a
         // body edited to name another life of the store fails here.
@@ -743,6 +786,43 @@ mod tests {
     fn open(v: &Vault, s: &SoftwareSeal, path: &str) -> Result<Vec<u8>, VaultFault> {
         let e = v.latest_active(path).unwrap();
         v.open_entry(s, e).map(|z| z.to_vec())
+    }
+
+    #[test]
+    fn the_team_anchor_rides_in_the_sealed_manifest_and_changes_its_hash() {
+        let (_d, s) = seal();
+        let plain = two(&s);
+        let (plain_bytes, plain_hash) = plain.encode(&s).unwrap();
+        let mut team = plain.clone();
+        team.team = Some(TeamAnchor {
+            roster: vec![1, 2, 3],
+            policy: Some(vec![4, 5]),
+        });
+        let (bytes, hash) = team.encode(&s).unwrap();
+        assert_ne!(hash, plain_hash);
+        let (back, h2) = Vault::decode(&bytes, &s).unwrap();
+        assert_eq!(back, team);
+        assert_eq!(h2, hash);
+        // No policy is a distinct, round-tripping anchor.
+        team.team = Some(TeamAnchor {
+            roster: vec![1],
+            policy: None,
+        });
+        let (b3, _) = team.encode(&s).unwrap();
+        assert_eq!(Vault::decode(&b3, &s).unwrap().0, team);
+        // A vault with no anchor still decodes with none.
+        assert_eq!(Vault::decode(&plain_bytes, &s).unwrap().0.team, None);
+        // Stripping the anchor from the file breaks the sealed tag: an edit
+        // cannot turn a team backup into a plain one.
+        let mut stripped = team.clone();
+        stripped.team = None;
+        let (sb, _) = stripped.encode(&s).unwrap();
+        let body_len = u32::from_le_bytes(b3[8..12].try_into().unwrap()) as usize;
+        let sbody_len = u32::from_le_bytes(sb[8..12].try_into().unwrap()) as usize;
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&sb[..12 + sbody_len]);
+        forged.extend_from_slice(&b3[12 + body_len..]);
+        assert!(Vault::decode(&forged, &s).is_err());
     }
 
     #[test]

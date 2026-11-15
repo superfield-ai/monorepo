@@ -29,10 +29,17 @@
 //! * Once a team policy governs, [`Runtime::apply_policy`] refuses every
 //!   change with `QuorumRequired`: the bundle is the only path.
 //!
+//! * A restore keeps team mode. The roster and a governing team policy ride in
+//!   the sealed vault manifest ([`crate::vault::TeamAnchor`]). A roster or
+//!   team policy change commits a vault with the new anchor before its
+//!   `TeamApproval` record, and `init_vault` stamps the current roster. A
+//!   restore journals the carried state (`TeamCarried`) in the new
+//!   incarnation, so replay rebuilds it and `apply_policy` stays
+//!   `QuorumRequired`.
+//!
 //! Not proven: any hardware approver, approvers on separate devices (every key
-//! in the tests is a file one process reads on one host UID), and a restore
-//! that carries the roster (a restore starts a new incarnation with no policy
-//! and no roster, so a team bootstraps again).
+//! in the tests is a file one process reads on one host UID), and a KEK holder
+//! who re-seals a vault without its anchor (the software seal's limit).
 
 use std::time::{Duration, Instant};
 
@@ -42,7 +49,7 @@ use crate::approval::{
     VerifyOptions, MAX_APPROVAL_PAYLOAD, MAX_VALIDITY_SECS,
 };
 use crate::audit::OUTCOME_ALLOWED_SOFTWARE_APPROVERS;
-use crate::vault::Entry;
+use crate::vault::{Entry, TeamAnchor};
 
 /// Most pending requests the runtime keeps.
 pub const MAX_PENDING_APPROVALS: usize = 256;
@@ -55,6 +62,13 @@ pub(super) struct TeamState {
     consumed: HashMap<[u8; 16], [u8; 32]>,
     /// Memory only: a restart drops it.
     pending: HashMap<[u8; 16], Pending>,
+}
+
+impl TeamState {
+    /// Installs the roster a restore carried in.
+    pub(super) fn set_carried(&mut self, roster: Roster) {
+        self.roster = Some(roster);
+    }
 }
 
 struct Pending {
@@ -120,6 +134,30 @@ fn export_state_hash(e: &Entry) -> [u8; 32] {
 impl Replay {
     /// Rebuilds the roster and the consumed set from a journaled approval.
     pub(super) fn apply_team(&mut self, event: &Event) -> Result<(), JournalError> {
+        if let Event::TeamCarried { roster, policy, .. } = event {
+            // Only the first team record of a restored incarnation may carry
+            // state in, and never over a roster or a policy already held.
+            let r = Roster::decode(roster).map_err(|_| corrupt("carried roster invalid"))?;
+            if self.team.roster.is_some()
+                || self.policy.is_some()
+                || !self.team.consumed.is_empty()
+                || Some(r.store_id) != self.store_id
+            {
+                return Err(corrupt("team state carried over existing state"));
+            }
+            if !policy.is_empty() {
+                let p = Policy::decode(policy).map_err(|_| corrupt("carried policy invalid"))?;
+                if Some(p.store_id) != self.store_id
+                    || p.mode != Mode::Team
+                    || p.roster_epoch != r.epoch
+                {
+                    return Err(corrupt("carried policy does not fit its roster"));
+                }
+                self.policy = Some(p);
+            }
+            self.team.roster = Some(r);
+            return Ok(());
+        }
         let Event::TeamApproval {
             kind,
             operation_id,
@@ -175,6 +213,28 @@ impl Replay {
 }
 
 impl Inner {
+    /// The team state a vault carries: the roster and, while a team policy
+    /// governs, that policy. `None` when the store has no roster.
+    pub(super) fn team_anchor(&self) -> Option<TeamAnchor> {
+        self.team_anchor_with(None, None)
+    }
+
+    /// As [`Self::team_anchor`], for the state after a pending change.
+    fn team_anchor_with(
+        &self,
+        roster: Option<&Roster>,
+        policy: Option<&Policy>,
+    ) -> Option<TeamAnchor> {
+        let roster = roster.or(self.team.roster.as_ref())?;
+        let policy = policy
+            .or(self.policy.as_ref())
+            .filter(|p| p.mode == Mode::Team);
+        Some(TeamAnchor {
+            roster: roster.encode(),
+            policy: policy.map(Policy::encode),
+        })
+    }
+
     /// The current version and state hash of what `action` targets, or `None`
     /// when the target does not exist.
     fn team_base(&self, action: ApprovalAction, target: &str) -> Option<(u64, [u8; 32])> {
@@ -441,6 +501,27 @@ impl Inner {
             OUTCOME_ALLOWED_SOFTWARE_APPROVERS,
         )
         .with_detail(request_hash);
+        // A change to the roster or the team policy is stamped into the vault
+        // FIRST, so a backup taken after it can only restore into team mode.
+        // A crash between the two records leaves the vault one step ahead of
+        // the journal, which restores stricter or equal, never looser.
+        if new_policy.is_some() || new_roster.is_some() {
+            if let (Some(cur), true) = (&self.vault, self.seal.is_some()) {
+                let mut next = cur.clone();
+                next.counter += 1;
+                next.team = self.team_anchor_with(new_roster.as_ref(), new_policy.as_ref());
+                let meta_outcome = OUTCOME_ALLOWED_SOFTWARE_APPROVERS;
+                self.commit_vault_detail(
+                    next,
+                    journal::VAULT_TEAM,
+                    AuditAction::TeamApproval,
+                    uid,
+                    meta_outcome,
+                    now,
+                    request_hash,
+                )?;
+            }
+        }
         // One record consumes the operation and applies it.
         self.commit(
             Event::TeamApproval {
