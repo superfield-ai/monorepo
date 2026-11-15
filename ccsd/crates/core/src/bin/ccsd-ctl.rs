@@ -28,6 +28,14 @@
 //! ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
 //! ccsd-ctl receipt-key create FILE
+//! ccsd-ctl release-key create FILE
+//! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+//! ccsd-ctl artifacts sign --dir DIR --key KEYFILE
+//! ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
+//!
+//! The last four are the release commands (ADR 0028, `ccsd::artifacts`). They
+//! open no socket. `verify-artifacts` exits non-zero and names the wrong signer,
+//! the modified or missing file, or the changed manifest.
 //! ```
 //!
 //! Every command that changes core talks to core's own socket and acts with
@@ -195,6 +203,10 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
+  ccsd-ctl release-key create FILE
+  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+  ccsd-ctl artifacts sign --dir DIR --key KEYFILE
+  ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
@@ -1093,6 +1105,72 @@ fn team(
     Ok(())
 }
 
+/// The release commands. They open no socket and read no daemon state.
+fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
+    use ccsd_core::artifacts as art;
+    let u = |m: &str| Failure::Usage(m.to_string());
+    let c = |e: String| Failure::Core(e);
+    let mut flags = std::collections::BTreeMap::new();
+    let mut words = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a.starts_with("--") {
+            let v = it
+                .next()
+                .ok_or_else(|| Failure::Usage(format!("{a} needs a value")))?;
+            flags.insert(a, v);
+        } else {
+            words.push(a);
+        }
+    }
+    let flag = |k: &str| {
+        flags
+            .get(k)
+            .cloned()
+            .ok_or_else(|| Failure::Usage(format!("{k} is required")))
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["release-key", "create", file] => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let (text, public) = art::generate_key().map_err(c)?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(file)
+                .map_err(|e| Failure::Usage(format!("release-key create {file}: {e}")))?;
+            f.write_all(text.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| Failure::Core(format!("release-key create {file}: {e}")))?;
+            println!("public_key {}", hex(&public));
+            Ok(())
+        }
+        ["artifacts", "sbom"] => {
+            let lock = std::fs::read_to_string(flag("--lock")?).map_err(|e| c(e.to_string()))?;
+            let only = match flags.get("--packages") {
+                Some(f) => Some(std::fs::read_to_string(f).map_err(|e| c(e.to_string()))?),
+                None => None,
+            };
+            let out = art::sbom(&lock, only.as_deref()).map_err(c)?;
+            std::fs::write(flag("--out")?, out).map_err(|e| c(e.to_string()))
+        }
+        ["artifacts", "sign"] => {
+            let key = std::fs::read_to_string(flag("--key")?).map_err(|e| c(e.to_string()))?;
+            let n = art::sign(Path::new(&flag("--dir")?), &key).map_err(c)?;
+            println!("signed {n} files");
+            Ok(())
+        }
+        ["verify-artifacts"] => {
+            let n = art::verify(Path::new(&flag("--dir")?), &flag("--public-key")?)
+                .map_err(|e| Failure::Core(format!("verify-artifacts: refused: {e}")))?;
+            println!("verified {n} files");
+            Ok(())
+        }
+        _ => Err(u("unknown release command")),
+    }
+}
+
 fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut it = args.into_iter().peekable();
     let mut socket: Option<PathBuf> = None;
@@ -1114,6 +1192,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Ok(PathBuf::from(f))
     };
+    if matches!(
+        it.peek().map(String::as_str),
+        Some("verify-artifacts" | "release-key" | "artifacts")
+    ) {
+        return artifacts_command(it.collect());
+    }
     let (group, verb) = (it.next(), it.next());
     match (group.as_deref(), verb.as_deref()) {
         (Some("policy"), Some("check")) => {
