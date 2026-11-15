@@ -2,7 +2,7 @@
 
 This runbook is for the person who runs Platform on a host. It names deploy, rollback, backup, restore, and secret rotation. Each step has its exact command and the evidence that it worked.
 
-No host is chosen. The host, its DNS name, and its certificate authority are named parameters (see "Parameters"). The runbook fits any host that runs `melt-runtime`. The choice of the production host belongs to `platform-hosted-at-app-superfield-co`.
+No production host is chosen, and by owner decision of 15 November 2026 it is an optional, swappable choice. The host, its DNS name, and its certificate authority are named parameters (see "Parameters"). The runbook fits any host that runs `melt-runtime`. `platform/tests/hosted_host_target.rs` runs these steps on a host target that is not the runner's default loopback address.
 
 Every command in a `sh` block exists in this repository today. `scripts/check-operator-runbook.py` resolves each one to a real binary and subcommand, and fails the fast gate when one does not. A step with no command yet says **Not built** and names the plan feature or the gap. The facts behind each step live in [architecture.md](architecture.md) ("Running Platform on a host", "Repository backup and restore") and in `melt/docs/design/deploy.md`. This file holds the procedure only.
 
@@ -174,3 +174,27 @@ openssl ecparam -name prime256v1 -genkey -noout -out <new-backup-key.pem>
 Evidence: the next `superfield-platform backup` signs a manifest that the new public half verifies.
 
 **Not built:** rotating the database password through CCSD. CCSD's plan lists a manual rotation workflow (M4, `ccsd/docs/plan.md`) and automated provider rotation (M6). No command in this tree rotates the password of a role, and no plan feature covers the Platform procedure. It is a gap the supervisor files.
+
+## Probe the edge from outside
+
+Run these from a machine that is not the host, with the name and the authority of the parameters above. They are the evidence that the deploy serves. Each needs the edge's name to resolve to the host, by DNS or by `--resolve`.
+
+```sh
+openssl s_client -connect $DNS_NAME:443 -servername $DNS_NAME -CAfile $CA_BUNDLE -verify_return_error
+git -c http.sslCAInfo=$CA_BUNDLE clone https://$DNS_NAME/git/<owner>/<repo>.git
+```
+
+Evidence: the TLS handshake verifies against `$CA_BUNDLE`, `GET /health` over `https://$DNS_NAME` answers 200, and the clone completes. With the edge stopped, the same probe fails with a connection error that names the address. `platform/tests/hosted_host_target.rs` records both results with the host target named (a `HOST-TARGET-RECORD` line).
+
+## Values that change when the production host is chosen
+
+Nothing else changes. The same `melt deploy $SPEC` runs unchanged.
+
+| Value                                            | Where it is set                                              |
+| ------------------------------------------------ | ------------------------------------------------------------ |
+| `$HOST_NAME`, the address of the host            | The machine `melt deploy` runs on, and the `PLATFORM_BIND` address if the edge is not to bind every address. |
+| `$DNS_NAME`                                      | The DNS record, and `PLATFORM_PUBLIC_ORIGIN` in the spec.    |
+| `$CA_BUNDLE`, `$TLS_CERT`, `$TLS_KEY`            | The authority's files, the spec's `tls-cert` and `tls-key` secrets, and each client's `SF_CA_FILE`. |
+| `$BACKUP_DIR` and the host timer                 | The host's own paths and scheduler.                          |
+
+When the owner chooses the host, record it with its date in `architecture.md`, "Running Platform on a host".
