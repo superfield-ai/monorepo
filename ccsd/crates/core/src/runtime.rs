@@ -111,6 +111,7 @@ pub use custody::{
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
+pub use migration::{BeginReceipt, MigrationStanding, ReceiveReport, TargetSession};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
     MAX_INCIDENTS,
