@@ -1,0 +1,846 @@
+//! `melt deploy` sets up a Postgres password rotation (feature `melt-deploy-starts-pg-broker-in-rotation-mode`,
+//! `docs/design/deploy.md`, "Rotating a database password", ccsd ADR 0014).
+//!
+//! REAL: Postgres from `melt_runtime::testpg`, the shipped `ccsd`, `ccsd-pg-broker` and `ccsd-ctl` binaries as
+//! processes, `melt deploy` as a process, and a job on melt-runtime's unprivileged tier whose probe (`tests/fixtures/
+//! db_probe.rs`) connects through the broker with no password and asks Postgres who it is. The spec declares
+//! `pg_rotation:`. Nothing else starts the rotation-mode broker or makes the role pair: `melt deploy` does, as the
+//! runbook's step 5 ceremony did by hand. The rotation is `ccsd-ctl rotation`.
+//!
+//! NOT PROVEN (evidence tier: advisory): one host UID is CCSD administrator, broker, workload, deployer and test. One
+//! Postgres version, a plaintext loopback upstream. The broker's CCSD session lasts 60 seconds and nothing renews it
+//! without CCSD's fastenv watcher, so a broker this deploy starts serves for that long (ccsd ADR 0013, "Not
+//! implemented"). The scheduled rotation on the daemon's timer is not run here.
+//!
+//! Defeat run: a deploy whose role pair is missing leaves the rotation failed at stage, with the old login still
+//! issued, and the broker's refusal is by name.
+
+#[path = "../../melt-runtime/tests/support/mod.rs"]
+mod support;
+mod support_ccsd;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use melt_core::Redacted;
+use melt_pg::{ConnectOptions, Connection};
+use melt_runtime::testpg::{TestPg, USER};
+use melt_runtime::{testreap, Digest, TIER_CAP};
+use support::*;
+use support_ccsd::{files_holding, me, Dir};
+
+const PATH: &str = "/melt/db/app_rw";
+const ADMIN_PATH: &str = "/melt/db/postgres";
+/// The rotation administrator's vault path: the default `<path>-rotation-admin`.
+const ADMIN_ROTATION_PATH: &str = "/melt/db/app_rw-rotation-admin";
+const PROV: &str = "melt-pg";
+const SCOPE: &str = "connect";
+/// The number in each endpoint's socket name. No TCP port is opened.
+const SOCKET: u16 = 6571;
+const ROLE: &str = "app_rw";
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex16(s: &str) -> [u8; 16] {
+    assert_eq!(s.len(), 32, "{s:?}");
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+// ---- the binaries ------------------------------------------------------------
+
+/// A binary of `ccsd-core`, built once per test process with cargo.
+fn ccsd_bin(name: &'static str) -> PathBuf {
+    static BINS: OnceLock<Mutex<BTreeMap<&'static str, PathBuf>>> = OnceLock::new();
+    let mut map = BINS.get_or_init(Default::default).lock().unwrap();
+    map.entry(name)
+        .or_insert_with(|| {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let out = Command::new(cargo)
+                .args(["build", "-q", "-p", "ccsd-core", "--bin", name])
+                .arg("--message-format=json")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .stderr(Stdio::inherit())
+                .output()
+                .expect("run cargo build for a ccsd binary");
+            assert!(
+                out.status.success(),
+                "cargo build -p ccsd-core --bin {name} failed"
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let suffix = format!("/{name}");
+            PathBuf::from(
+                stdout
+                    .lines()
+                    .filter_map(|l| l.split("\"executable\":\"").nth(1))
+                    .filter_map(|r| r.split('"').next())
+                    .find(|p| p.ends_with(&suffix))
+                    .unwrap_or_else(|| panic!("cargo reported no {name} executable")),
+            )
+        })
+        .clone()
+}
+
+// ---- processes ---------------------------------------------------------------
+
+/// A child with piped stderr, kept as text. Killed and reaped on drop.
+struct Proc {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Proc {
+    fn spawn(mut cmd: Command, ready: &str) -> Proc {
+        let mut child = cmd
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let sink = Arc::clone(&stderr);
+        let ready = ready.to_string();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                sink.lock().unwrap().push_str(&line);
+                if line.contains(&ready) {
+                    let _ = tx.send(());
+                }
+                line.clear();
+            }
+        });
+        if rx.recv_timeout(Duration::from_secs(60)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("did not start: {}", stderr.lock().unwrap());
+        }
+        Proc { child, stderr }
+    }
+
+    fn log(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    fn stop(&mut self) {
+        // SAFETY: kill on the pid of our own child.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "a child did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn ctl_cmd(args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(ccsd_bin("ccsd-ctl"))
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run ccsd-ctl");
+    let mut input = child.stdin.take().unwrap();
+    let _ = input.write_all(stdin);
+    drop(input);
+    child.wait_with_output().unwrap()
+}
+
+fn text(o: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+/// `name value` lines of one job, the first job of the output.
+fn fields(out: &str) -> BTreeMap<String, String> {
+    out.lines()
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(' '))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+// ---- the probe ---------------------------------------------------------------
+
+/// The probe as one static binary, compiled once per test binary.
+fn probe_binary() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/db_probe.rs");
+        let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("pg-rot-probe-{}", std::process::id()));
+        fs::create_dir_all(&out_dir).unwrap();
+        let out = out_dir.join("probe");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(&rustc)
+            .args([
+                "--edition",
+                "2021",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "panic=abort",
+            ])
+            .args(["-C", "target-feature=+crt-static", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .status()
+            .unwrap_or_else(|e| panic!("cannot run {rustc} to build the probe: {e}"));
+        assert!(status.success(), "building the static probe failed");
+        out
+    })
+}
+
+fn probe_image() -> Image {
+    let bin = fs::read(probe_binary()).unwrap();
+    let mut image = Image::new(vec![vec![
+        Entry::Dir("bin"),
+        file("bin/probe", &bin, 0o755),
+        Entry::Dir("out"),
+    ]]);
+    image.entrypoint = vec!["/bin/probe".into()];
+    image.env = vec!["PATH=/bin".into()];
+    image
+}
+
+// ---- the host ----------------------------------------------------------------
+
+fn runs_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy-pgrot")
+}
+
+fn stop_run(dir: &Path) {
+    let file = dir.join("src/deploy.yaml");
+    if file.exists() {
+        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .args(["deploy", "stop"])
+            .arg(&file)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env(TIER_CAP, "unprivileged")
+            .output();
+    }
+}
+
+struct Run {
+    code: i32,
+    text: String,
+}
+
+struct Names {
+    group: String,
+    blue: String,
+    green: String,
+    admin: String,
+    db: String,
+}
+
+/// One host: a real Postgres with an empty application database, CCSD holding the Postgres administrator's password
+/// with that administrator's broker running, and a deploy directory. No role pair, no rotation entry, no application
+/// broker: `melt deploy` makes those.
+struct Host {
+    /// First, so the deploy's broker is stopped while CCSD and Postgres still answer.
+    dir: PathBuf,
+    n: Names,
+    _pg: &'static TestPg,
+    sock_dir: Dir,
+    store: Dir,
+    /// The application broker's endpoint, and the administrator broker's.
+    app_ep: Dir,
+    adm_ep: Dir,
+    _ccsd: Proc,
+    _adm_broker: Option<Proc>,
+}
+
+fn pg() -> &'static TestPg {
+    static PG: OnceLock<TestPg> = OnceLock::new();
+    PG.get_or_init(melt_runtime::testpg::start)
+}
+
+fn su(sql: &str) -> String {
+    pg().psql(sql).expect("superuser sql")
+}
+
+/// A direct login to the real server, never through a broker. `Err` is a refusal.
+fn direct(db: &str, user: &str, password: &str) -> Result<String, String> {
+    let mut c = Connection::connect(&ConnectOptions {
+        host: pg().host.into(),
+        port: pg().port,
+        user: user.into(),
+        password: Redacted::new(password.to_string()),
+        database: db.into(),
+        timeout: Some(Duration::from_secs(60)),
+        statement_timeout: None,
+    })
+    .map_err(|e| e.to_string())?;
+    let rows = c
+        .query("select current_user", &[])
+        .map_err(|e| e.to_string())?;
+    Ok(rows.rows[0][0].clone().unwrap_or_default())
+}
+
+fn policy_json(id: &[u8; 16], destination: &str) -> String {
+    format!(
+        r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"rot","kind":"allow","actions":["rotate"],"uids":[{u}],"paths":["{PATH}"],"tiers":[1]}},{{"id":"db","kind":"allow","actions":["authorize"],"uids":[{u}],"paths":["/melt/**"],"tiers":[1],"max_local_lifetime_secs":60,"scopes":["{SCOPE}"],"destinations":["{destination}"],"delivery_modes":["ccsd-proxy"]}}]}}"#,
+        hex(id),
+        u = me()
+    )
+}
+
+fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
+    let mut cmd = Command::new(ccsd_bin("ccsd"));
+    cmd.arg("--socket").arg(sock).args(args);
+    Proc::spawn(cmd, "listening on")
+}
+
+fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
+    let mut a = vec![
+        "--allow-uid".to_string(),
+        me().to_string(),
+        "--store".to_string(),
+        store.join("s").display().to_string(),
+    ];
+    a.extend(extra.iter().cloned());
+    a
+}
+
+impl Host {
+    fn new(tag: &str) -> Host {
+        let runs = runs_dir();
+        fs::create_dir_all(&runs).unwrap();
+        testreap::sweep(&runs, stop_run);
+        testreap::guard(&runs);
+        let dir = runs.join(format!("{}-{tag}", std::process::id()));
+        testreap::remove_tree(&dir);
+        for d in ["cache", "layout", "src"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let t = format!("{}_{id}", std::process::id());
+        let n = Names {
+            group: format!("g_{t}"),
+            blue: format!("b_{t}"),
+            green: format!("n_{t}"),
+            admin: format!("a_{t}"),
+            db: format!("pdb_{t}"),
+        };
+        su(&format!("create database {}", n.db));
+
+        let (sock_dir, store, app_ep, adm_ep) = (
+            Dir::new("sock"),
+            Dir::new("store"),
+            Dir::new("app"),
+            Dir::new("adm"),
+        );
+        let upstream = format!("{}:{}", pg().host, pg().port);
+        let sock = sock_dir.0.join("core.sock");
+        let mut first = start_ccsd(
+            &sock,
+            &ccsd_args(
+                &store.0,
+                &["--create-store".into(), "--admin".into(), me().to_string()],
+            ),
+        );
+        let line = first.log();
+        let created = line
+            .lines()
+            .find(|l| l.contains("created store"))
+            .unwrap_or_else(|| panic!("no created store line: {line}"));
+        let store_id = unhex16(created.rsplit(' ').next().unwrap());
+        let s = sock.to_str().unwrap();
+        let pf = store.0.join("policy.json");
+        fs::write(&pf, policy_json(&store_id, &upstream)).unwrap();
+        let applied = ctl_cmd(
+            &["--socket", s, "policy", "apply", pf.to_str().unwrap()],
+            b"",
+        );
+        assert!(applied.status.success(), "{:?}", text(&applied));
+        fs::remove_file(&pf).unwrap();
+        // The Postgres administrator's password goes in on standard input, never as an argument.
+        let imported = ctl_cmd(
+            &[
+                "--socket",
+                s,
+                "vault",
+                "import",
+                "--path",
+                ADMIN_PATH,
+                "--owner-uid",
+                &me().to_string(),
+                "--tier",
+                "1",
+                "--provider",
+                PROV,
+            ],
+            format!("{}\n", pg().password).as_bytes(),
+        );
+        assert!(imported.status.success(), "{:?}", text(&imported));
+        first.stop();
+
+        let extra = vec![
+            "--store-id".to_string(),
+            hex(&store_id),
+            "--admin".to_string(),
+            me().to_string(),
+            "--pg-broker".to_string(),
+            format!("{}={PROV}", me()),
+            "--rotation-provider".to_string(),
+            PROV.to_string(),
+        ];
+        let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
+        let mut h = Host {
+            dir,
+            n,
+            _pg: pg(),
+            sock_dir,
+            store,
+            app_ep,
+            adm_ep,
+            _ccsd: ccsd,
+            _adm_broker: None,
+        };
+        h._adm_broker = Some(h.start_admin_broker());
+        h
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.sock_dir.0.join("core.sock")
+    }
+
+    fn ctl(&self, args: &[&str]) -> Output {
+        let sock = self.socket();
+        let mut full = vec!["--socket", sock.to_str().unwrap()];
+        full.extend_from_slice(args);
+        ctl_cmd(&full, b"")
+    }
+
+    /// Binds a session for this UID on `path`: `(session, incarnation)`.
+    fn bind(&self, path: &str, workload: &str) -> ([u8; 16], [u8; 16]) {
+        let digest = format!("sha256:{}", hex(&[7u8; 32]));
+        let dest = format!("{}:{}", pg().host, pg().port);
+        let o = self.ctl(&[
+            "session",
+            "bind",
+            "--workload",
+            workload,
+            "--uid",
+            &me().to_string(),
+            "--path",
+            path,
+            "--destination",
+            &dest,
+            "--digest",
+            &digest,
+            "--scope",
+            SCOPE,
+            "--lifetime-secs",
+            "60",
+        ]);
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "session bind: {out}{err}");
+        let words: Vec<&str> = out.split_whitespace().collect();
+        let [_, s, _, i] = words.as_slice() else {
+            panic!("unexpected bind output {out:?}")
+        };
+        (unhex16(s), unhex16(i))
+    }
+
+    /// The Postgres administrator's own broker on the application database: the one thing the operator runs before
+    /// `melt deploy`, as for `melt init-host`.
+    fn start_admin_broker(&self) -> Proc {
+        let (session, incarnation) = self.bind(ADMIN_PATH, "pg-admin");
+        let mut cmd = Command::new(ccsd_bin("ccsd-pg-broker"));
+        cmd.arg("--core-socket")
+            .arg(self.socket())
+            .args(["--broker-uid", &me().to_string()])
+            .args(["--session-id", &hex(&session)])
+            .args(["--incarnation-id", &hex(&incarnation)])
+            .arg("--socket-dir")
+            .arg(&self.adm_ep.0)
+            .args(["--socket-number", &SOCKET.to_string()])
+            .args(["--upstream", &format!("{}:{}", pg().host, pg().port)])
+            .args(["--path", ADMIN_PATH, "--database", &self.n.db])
+            .args(["--role", USER, "--scope", SCOPE]);
+        Proc::spawn(cmd, "listening on")
+    }
+
+    /// The probe job, a hello service at `version`, and the `pg_rotation:` entry. `declare` false is a spec with no
+    /// declaration at all.
+    fn spec(&self, release: &str, version: &str, declare: bool) -> String {
+        let layout = self.dir.join("layout");
+        let probe: Digest = write_image(&layout, &probe_image()).digest;
+        let hello: Digest = write_image(&layout, &hello_image(version)).digest;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut spec = format!(
+            "release: {release}\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt-deploy-test\njobs:\n  - name: probe\n    image: probe@{probe}\n    layout: {layout}\n    volumes: {{out: /out}}\n    timeout_secs: 60\n    env: {{PROBE_ANY_USER: '1'}}\n    database: {{role: {ROLE}, name: {db}, endpoint: {ep}, socket: {SOCKET}}}\nservices:\n  - name: web\n    image: hello@{hello}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n",
+            root = self.root().display(),
+            layout = layout.display(),
+            db = self.n.db,
+            ep = self.app_ep.0.display(),
+        );
+        if declare {
+            spec.push_str(&format!(
+                "pg_rotation:\n  - role: {ROLE}\n    database: {db}\n    broker: {{endpoint: {ep}, socket: {SOCKET}}}\n    admin: {{role: {USER}, endpoint: {adm}, socket: {SOCKET}}}\n    ccsd_socket: {sock}\n    upstream: '{host}:{port}'\n    path: {PATH}\n    admin_path: {admin_path}\n    group: {g}\n    blue: {b}\n    green: {n}\n    rotation_admin: {a}\n    broker_bin: {bin}\n",
+                db = self.n.db,
+                ep = self.app_ep.0.display(),
+                adm = self.adm_ep.0.display(),
+                sock = self.socket().display(),
+                host = pg().host,
+                port = pg().port,
+                admin_path = ADMIN_ROTATION_PATH,
+                g = self.n.group,
+                b = self.n.blue,
+                n = self.n.green,
+                a = self.n.admin,
+                bin = ccsd_bin("ccsd-pg-broker").display(),
+            ));
+        }
+        spec
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join("runtime")
+    }
+
+    fn deploy(&self, spec: &str) -> Run {
+        let file = self.dir.join("src/deploy.yaml");
+        fs::write(&file, spec).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .arg("deploy")
+            .arg(&file)
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env(TIER_CAP, "unprivileged")
+            .output()
+            .unwrap();
+        Run {
+            code: out.status.code().unwrap(),
+            text: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+    }
+
+    fn probe_result(&self) -> String {
+        String::from_utf8_lossy(
+            &fs::read(self.root().join("volumes/probe/out/result")).unwrap_or_default(),
+        )
+        .into_owned()
+    }
+
+    fn can_login(&self, role: &str) -> String {
+        su(&format!(
+            "select rolcanlogin::text from pg_roles where rolname = '{role}'"
+        ))
+    }
+
+    fn roles_present(&self) -> String {
+        su(&format!(
+            "select count(*) from pg_roles where rolname in ('{}', '{}', '{}', '{}')",
+            self.n.group, self.n.blue, self.n.green, self.n.admin
+        ))
+    }
+
+    // ---- the runbook's rotation commands ----
+
+    fn start_job(&self) -> String {
+        let o = self.ctl(&[
+            "rotation",
+            "start",
+            PATH,
+            "--deadline-secs",
+            "600",
+            "--overlap-secs",
+            "3600",
+        ]);
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "rotation start: {out}{err}");
+        fields(&out)["job"].clone()
+    }
+
+    fn advance(&self, job: &str, step: &str) -> BTreeMap<String, String> {
+        let o = self.ctl(&["rotation", "advance", job, step]);
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "rotation advance {step}: {out}{err}");
+        fields(&out)
+    }
+
+    fn wait(
+        &self,
+        job: &str,
+        what: &str,
+        done: impl Fn(&BTreeMap<String, String>) -> bool,
+    ) -> BTreeMap<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let o = self.ctl(&["rotation", "show", job]);
+            let (out, err) = text(&o);
+            assert!(o.status.success(), "rotation show: {out}{err}");
+            let f = fields(&out);
+            if done(&f) {
+                return f;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {f:?}\nbroker log: {}",
+                fs::read_to_string(self.root().join("pg-rotation/app_rw.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// What core issues for [`PATH`] now, as `(login, password)`, by the same call the broker makes.
+    fn issued(&self) -> (String, String) {
+        use std::os::unix::net::UnixStream;
+        let (session, incarnation) = self.bind(PATH, "issued");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut s = UnixStream::connect(self.socket()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        ccsd_protocol::write_frame(
+            &mut s,
+            &ccsd_protocol::Frame {
+                request_id: [9; 16],
+                message: ccsd_protocol::Message::ReleaseToBroker {
+                    session_id: session,
+                    path: PATH.into(),
+                    scopes: vec![SCOPE.into()],
+                    destination: Some(format!("{}:{}", pg().host, pg().port)),
+                    incarnation_id: incarnation,
+                    observed_at: now,
+                },
+            },
+        )
+        .unwrap();
+        match ccsd_protocol::read_frame(&mut s).unwrap().message {
+            ccsd_protocol::Message::BrokerRelease { secret, .. } => {
+                let t = String::from_utf8(secret).unwrap();
+                let (l, p) = t.split_once(':').expect("login:password");
+                (l.to_string(), p.to_string())
+            }
+            other => panic!("release refused: {other:?}"),
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Stops the broker `melt deploy` started, by its pid file, while CCSD still runs.
+        stop_run(&self.dir);
+        if let Err(e) = testreap::reap(&format!("{}/", self.dir.display())) {
+            eprintln!("{e}");
+        }
+        testreap::remove_tree(&self.dir);
+    }
+}
+
+// ---- the tests ---------------------------------------------------------------
+
+/// Criteria 1 and 2: one `melt deploy` of a spec that declares `pg_rotation:` makes the role pair and starts the
+/// broker in rotation mode, the app serves through it, one rotation through `ccsd-ctl` changes the login, and the app
+/// serves again. A second deploy provisions nothing and resets no password.
+#[test]
+fn deploy_provisions_the_pair_starts_the_rotation_broker_and_the_app_serves_before_and_after_a_rotation(
+) {
+    let h = Host::new("ok");
+    assert_eq!(h.roles_present(), "0", "the host starts with no role pair");
+    assert!(!h.app_ep.0.join(format!(".s.PGSQL.{SOCKET}")).exists());
+
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(
+        run.text.contains("pg_rotation app_rw: provisioned"),
+        "{}",
+        run.text
+    );
+    assert!(
+        run.text.contains("started ccsd-pg-broker in rotation mode"),
+        "{}",
+        run.text
+    );
+    // The pair, its group and the administrator exist, and exactly the blue login is active.
+    assert_eq!(h.roles_present(), "4");
+    assert_eq!(h.can_login(&h.n.blue), "true");
+    assert_eq!(h.can_login(&h.n.green), "false");
+    assert_eq!(
+        su(&format!(
+            "select shobj_description(oid, 'pg_authid') from pg_roles where rolname = '{}'",
+            h.n.blue
+        )),
+        "ccsd v1 active"
+    );
+    assert_eq!(
+        su(&format!(
+            "select count(*) from pg_roles where rolname = '{}' and rolsuper",
+            h.n.admin
+        )),
+        "0",
+        "the rotation administrator is never a superuser"
+    );
+    // Before: the workload reached Postgres through the broker with no password, as the blue login.
+    assert_eq!(h.probe_result(), format!("user={}", h.n.blue));
+    let (login, old_pw) = h.issued();
+    assert_eq!(login, h.n.blue);
+    assert_eq!(direct(&h.n.db, &login, &old_pw), Ok(h.n.blue.clone()));
+
+    // A second deploy finds the roles and the broker. It resets no password and starts nothing.
+    let again = h.deploy(&h.spec("r1b", "v1b", true));
+    assert_eq!(again.code, 0, "{}", again.text);
+    assert!(
+        again.text.contains("so nothing was provisioned"),
+        "{}",
+        again.text
+    );
+    assert!(
+        again.text.contains("a broker already listens"),
+        "{}",
+        again.text
+    );
+    assert_eq!(direct(&h.n.db, &login, &old_pw), Ok(h.n.blue.clone()));
+
+    // One rotation, the runbook's commands.
+    let job = h.start_job();
+    h.advance(&job, "stage");
+    h.wait(&job, "staged", |f| {
+        f["state"] == "staged" && f["in_flight"] == "none"
+    });
+    h.advance(&job, "canary");
+    h.wait(&job, "canary_passed", |f| f["state"] == "canary_passed");
+    assert_eq!(h.advance(&job, "activate")["state"], "active");
+    h.advance(&job, "retire");
+    let f = h.wait(&job, "complete", |f| f["state"] == "complete");
+    assert_eq!(f["provider_status"], "confirmed");
+    assert_eq!(f["cleanup_unconfirmed"], "false");
+
+    // After: the old password is refused, blue cannot log in, and the workload serves as the green login.
+    let old = direct(&h.n.db, &h.n.blue, &old_pw);
+    assert!(old.is_err(), "the old password still logs in: {old:?}");
+    assert_eq!(h.can_login(&h.n.blue), "false");
+    assert_eq!(h.can_login(&h.n.green), "true");
+    let (login, new_pw) = h.issued();
+    assert_eq!(login, h.n.green);
+    assert_ne!(new_pw, old_pw);
+    let run = h.deploy(&h.spec("r2", "v2", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.probe_result(), format!("user={}", h.n.green));
+
+    // No file under the deploy, CCSD's store, the endpoints or the sockets holds a password: not the old, the new or
+    // the administrator's. The broker's argv and environment hold none either.
+    let admin_pw = pg().password.clone();
+    let mut dirs: Vec<&Path> = vec![&h.dir, &h.store.0, &h.app_ep.0, &h.adm_ep.0];
+    dirs.push(&h.sock_dir.0);
+    for (what, pw) in [("old", &old_pw), ("new", &new_pw), ("admin", &admin_pw)] {
+        let mut found: Vec<PathBuf> = Vec::new();
+        for d in &dirs {
+            found.extend(files_holding(d, pw.as_bytes()));
+        }
+        // CCSD's store holds the vault's sealed entries, never a password in the clear.
+        assert!(found.is_empty(), "the {what} password is in {found:?}");
+    }
+    let pid: i32 = fs::read_to_string(h.root().join("pg-rotation/app_rw.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    for part in ["cmdline", "environ"] {
+        let bytes = fs::read(format!("/proc/{pid}/{part}")).unwrap_or_default();
+        for pw in [&old_pw, &new_pw, &admin_pw] {
+            assert!(
+                !bytes.windows(pw.len()).any(|w| w == pw.as_bytes()),
+                "the broker's {part} holds a password"
+            );
+        }
+    }
+    // Positive control: the scan finds a planted value.
+    let planted = "planted-control-value-0042";
+    fs::write(h.app_ep.0.join("planted"), planted).unwrap();
+    assert_eq!(files_holding(&h.app_ep.0, planted.as_bytes()).len(), 1);
+}
+
+/// Criterion 3: a spec without `pg_rotation:` is unchanged. It makes no role, starts no broker of its own and leaves
+/// no state directory, and the workload fails on the missing broker as before.
+#[test]
+fn a_deploy_without_the_declaration_provisions_nothing_and_starts_no_broker() {
+    let h = Host::new("none");
+    let run = h.deploy(&h.spec("r1", "v1", false));
+    assert_ne!(run.code, 0, "{}", run.text);
+    assert!(
+        run.text.contains("no CCSD Postgres broker listens at"),
+        "{}",
+        run.text
+    );
+    assert!(!run.text.contains("pg_rotation"), "{}", run.text);
+    assert_eq!(h.roles_present(), "0");
+    assert!(!h.root().join("pg-rotation").exists());
+    assert!(!h.app_ep.0.join(format!(".s.PGSQL.{SOCKET}")).exists());
+}
+
+/// Defeat run: a deploy that skips the role pair (here, the green login is gone) leaves the rotation failed at stage
+/// with no candidate. The old login is still the one core issues and it still logs in, so the app serves. A deploy
+/// then refuses the broken set by the name of the missing role.
+#[test]
+fn defeat_run_a_missing_role_pair_leaves_the_rotation_failed_and_the_old_login_serving() {
+    let h = Host::new("defeat");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    let (login, old_pw) = h.issued();
+    assert_eq!(login, h.n.blue);
+    // The pair is skipped: the candidate's slot does not exist.
+    su(&format!("drop role {}", h.n.green));
+    let job = h.start_job();
+    h.advance(&job, "stage");
+    let f = h.wait(&job, "failed", |f| f["state"] == "failed");
+    assert_eq!(f["activated"], "false");
+    assert_eq!(f["candidate"], "none");
+    assert_eq!(f["provider_status"], "none");
+    let (login, pw) = h.issued();
+    assert_eq!(login, h.n.blue, "the old login is still issued");
+    assert_eq!(pw, old_pw);
+    assert_eq!(direct(&h.n.db, &login, &pw), Ok(h.n.blue.clone()));
+    // The deploy refuses the broken set by the name of the role that is missing, and changes nothing.
+    let again = h.deploy(&h.spec("r2", "v2", true));
+    assert_ne!(again.code, 0, "{}", again.text);
+    assert!(
+        again
+            .text
+            .contains(&format!("part is missing ({})", h.n.green)),
+        "{}",
+        again.text
+    );
+    assert_eq!(h.roles_present(), "3");
+}
