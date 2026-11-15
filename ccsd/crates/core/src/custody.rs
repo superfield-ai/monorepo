@@ -318,7 +318,10 @@ impl Runtime {
         }
         let seal = SoftwareSeal::create(&g.cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
         let kek_path = seal.path().to_path_buf();
-        let v = Vault::empty(g.cfg.store_id, g.incarnation, seal.epoch());
+        let mut v = Vault::empty(g.cfg.store_id, g.incarnation, seal.epoch());
+        // A store that already has a roster keeps it in the vault from the
+        // first commit, so a restore of any backup comes up in team mode.
+        v.team = g.team_anchor();
         g.seal = Some(seal);
         let r = g.commit_vault(
             v,
@@ -721,6 +724,36 @@ impl Runtime {
             }
             PriorLatch::Unavailable => None,
         };
+        // The team state the prior incarnation held rides in the sealed
+        // manifest. A roster or a team policy that does not decode, or that
+        // names another store, fails the restore before anything activates.
+        let carried_team = match &old.team {
+            None => None,
+            Some(t) => {
+                let roster = crate::approval::Roster::decode(&t.roster)
+                    .map_err(|_| vf(VaultFault::Corrupt))?;
+                let policy = match &t.policy {
+                    None => None,
+                    Some(b) => Some(Policy::decode(b).map_err(|_| vf(VaultFault::Corrupt))?),
+                };
+                if roster.store_id != cfg.store_id
+                    || policy.as_ref().is_some_and(|p| {
+                        p.store_id != cfg.store_id
+                            || p.mode != Mode::Team
+                            || p.roster_epoch != roster.epoch
+                    })
+                {
+                    return Err(vf(VaultFault::Corrupt));
+                }
+                Some((roster, policy, t.clone()))
+            }
+        };
+        #[cfg(test)]
+        let carried_team = if cfg.defeat_restore_team_carry {
+            None
+        } else {
+            carried_team
+        };
         // activated
         let rt = Runtime::bootstrap_with(cfg.clone(), new_inc)?;
         let (carried, torn) = {
@@ -791,6 +824,29 @@ impl Runtime {
                 },
                 Some(meta),
             )?;
+            if let Some((roster, policy, anchor)) = carried_team {
+                // Team mode survives the restore: the roster and the team
+                // policy come back, so `apply_policy` stays `QuorumRequired`
+                // and only a quorum bundle changes either (ADR 0001).
+                let meta = Meta::new(
+                    req.uid,
+                    AuditAction::VaultRestore,
+                    [0; 16],
+                    policy.as_ref().map_or(0, |p| p.policy_epoch),
+                    outcome,
+                );
+                g.commit(
+                    Event::TeamCarried {
+                        time: now,
+                        prior_incarnation: old.incarnation,
+                        roster: anchor.roster,
+                        policy: anchor.policy.unwrap_or_default(),
+                    },
+                    Some(meta),
+                )?;
+                g.team.set_carried(roster);
+                g.policy = policy;
+            }
             g.seal = Some(seal);
             g.commit_vault(
                 rewrapped.clone(),
