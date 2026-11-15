@@ -59,6 +59,9 @@ use crate::provider::{
 
 /// Most jobs the runtime keeps.
 pub const MAX_ROTATION_JOBS: usize = 4096;
+/// Retire attempts one job may make. A sixth is refused: an operator erases a
+/// stuck `Retiring` version by hand (ADR 0007).
+pub const MAX_RETIRE_ATTEMPTS: u8 = 5;
 /// Seconds a broker has to settle one provider effect.
 pub const ROTATION_STEP_DEADLINE_SECS: u64 = 30;
 /// Longest a job may run from start to its last step.
@@ -93,6 +96,13 @@ pub enum RotationFault {
     NoCandidate,
     /// The vault holds no candidate for this job, so core will not activate.
     CandidateMissing,
+    /// A lease or token of the old version is still outstanding, so the job
+    /// is not complete. It stays `retiring` (`rotation_retire.rs`).
+    LeasesOutstanding,
+    /// The retire was asked [`MAX_RETIRE_ATTEMPTS`] times already.
+    RetryExhausted,
+    /// A retire of an `outcome_unknown` job: a human reconciles it first.
+    RetryForbidden,
     /// The approval bundle is for another rotation step than the one asked.
     WrongStep,
     /// A quorum rotation was asked for a secret that is not Tier 2.
@@ -237,12 +247,35 @@ pub struct RotationJobView {
     pub provider_status: u8,
     /// A candidate exists and its retirement is not confirmed.
     pub cleanup_unconfirmed: bool,
+    /// What the retirement of the old version came to at the provider, on its
+    /// own. Separate from `state` (the local job) and from `old_retiring`
+    /// (the local key): a retire that failed or is unsupported never reads as
+    /// retired, and a provider `Confirmed` with leases outstanding reads
+    /// `BlockedByLeases`.
+    pub retire_status: RetireStatus,
+    /// Retire effects ordered so far, at most [`MAX_RETIRE_ATTEMPTS`].
+    pub retire_attempts: u8,
     pub in_flight: Option<RotationStep>,
     pub failed_from: Option<RotationState>,
     pub actor_uid: u32,
     pub policy_epoch: u64,
     pub started: u64,
     pub deadline: u64,
+}
+
+/// The provider's side of the old version's retirement, as the job reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireStatus {
+    /// No retire has settled.
+    NotAttempted,
+    /// The provider confirmed and the job is `complete`.
+    Retired,
+    /// The provider confirmed, and a lease of the old version is still
+    /// outstanding, so the job is not complete.
+    BlockedByLeases,
+    Pending,
+    Failed,
+    Unsupported,
 }
 
 /// The journaled content of one step, shared by live calls and replay.
@@ -330,6 +363,11 @@ pub(super) struct Job {
     /// The effect and operation id whose outcome nobody knows. Set when an
     /// effect settles `outcome_unknown`, cleared when an inspect settles it.
     unknown: Option<(RotationStep, [u8; 16])>,
+    /// When the candidate became the issued version. Leases minted up to then
+    /// drew on the old version.
+    activated_at: u64,
+    /// Retire effects ordered, counted from the journaled intents.
+    retire_attempts: u8,
 }
 
 const BAD: &str = "illegal rotation transition";
@@ -391,6 +429,9 @@ impl Job {
             if !ok {
                 return Err(BAD);
             }
+            if effect == RotationStep::Retire {
+                self.retire_attempts = self.retire_attempts.saturating_add(1);
+            }
             self.pending = Some((effect, r.operation_id, r.deadline));
             self.state = to;
             self.deadline = r.deadline;
@@ -414,11 +455,12 @@ impl Job {
                             | RotationState::Failed
                             | RotationState::OutcomeUnknown
                     ),
+                    // A retire that failed or is unsupported stays `retiring`:
+                    // the old version is not retired and nothing ends the job.
                     RotationStep::Retire => matches!(
                         to,
                         RotationState::Complete
                             | RotationState::Retiring
-                            | RotationState::Failed
                             | RotationState::OutcomeUnknown
                     ),
                     RotationStep::Inspect => match self.unknown.map(|u| u.0) {
@@ -463,6 +505,7 @@ impl Job {
                 let ok = match (from, to) {
                     (RotationState::CanaryPassed, RotationState::Active) => {
                         self.activated = true;
+                        self.activated_at = r.time;
                         true
                     }
                     // A human abort, or a restart's settled unknown.
@@ -489,6 +532,20 @@ impl Job {
         self.deadline = r.deadline;
         self.policy_epoch = r.policy_epoch;
         Ok(())
+    }
+
+    fn retire_status(&self) -> RetireStatus {
+        if !self.activated {
+            return RetireStatus::NotAttempted;
+        }
+        match self.provider_status {
+            REVOKE_CONFIRMED if self.state == RotationState::Complete => RetireStatus::Retired,
+            REVOKE_CONFIRMED => RetireStatus::BlockedByLeases,
+            REVOKE_PENDING => RetireStatus::Pending,
+            REVOKE_FAILED => RetireStatus::Failed,
+            REVOKE_UNSUPPORTED => RetireStatus::Unsupported,
+            _ => RetireStatus::NotAttempted,
+        }
     }
 
     fn abortable_state(&self, f: RotationState) -> bool {
@@ -528,6 +585,8 @@ impl Job {
                     RotationState::Failed | RotationState::OutcomeUnknown
                 )
                 && self.provider_status != REVOKE_CONFIRMED,
+            retire_status: self.retire_status(),
+            retire_attempts: self.retire_attempts,
             in_flight: self.pending.map(|p| p.0),
             failed_from: self.failed_from,
             actor_uid: self.actor,
@@ -658,6 +717,8 @@ fn new_job(r: &StepRec) -> Job {
         failed_from: None,
         activated: false,
         unknown: None,
+        activated_at: 0,
+        retire_attempts: 0,
     }
 }
 
@@ -915,8 +976,16 @@ impl Inner {
             // Reconcile is its own call: an advance never inspects.
             RotationStep::Inspect => false,
         };
+        if step == RotationStep::Retire && job.state == RotationState::OutcomeUnknown {
+            // Never an automatic retry of an effect nobody knows the outcome
+            // of: reconcile asks the provider first.
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::RetryForbidden));
+        }
         if !ok {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::BadState));
+        }
+        if step == RotationStep::Retire && job.retire_attempts >= MAX_RETIRE_ATTEMPTS {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::RetryExhausted));
         }
         if now > job.deadline && step != RotationStep::Retire {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::Late));
@@ -1061,7 +1130,7 @@ impl Runtime {
             report
         };
         let mut provider_status = 0;
-        let to = if late {
+        let mut to = if late {
             RotationState::OutcomeUnknown
         } else {
             match (effect, report) {
@@ -1071,6 +1140,15 @@ impl Runtime {
                     to
                 }
                 (_, RotationReport::Ambiguous) => RotationState::OutcomeUnknown,
+                // The old version is not retired: the job stays `retiring`.
+                (RotationStep::Retire, RotationReport::Unsupported) => {
+                    provider_status = REVOKE_UNSUPPORTED;
+                    RotationState::Retiring
+                }
+                (RotationStep::Retire, RotationReport::Failed) => {
+                    provider_status = REVOKE_FAILED;
+                    RotationState::Retiring
+                }
                 (_, RotationReport::Unsupported | RotationReport::Failed) => RotationState::Failed,
                 (RotationStep::Stage, RotationReport::Staged { candidate }) => {
                     // No handle digest: the candidate could never be matched
@@ -1088,7 +1166,9 @@ impl Runtime {
                     match o {
                         RevokeOutcome::Confirmed => RotationState::Complete,
                         RevokeOutcome::Pending => RotationState::Retiring,
-                        RevokeOutcome::Unsupported | RevokeOutcome::Failed => RotationState::Failed,
+                        RevokeOutcome::Unsupported | RevokeOutcome::Failed => {
+                            RotationState::Retiring
+                        }
                     }
                 }
                 _ => {
@@ -1101,6 +1181,12 @@ impl Runtime {
                 }
             }
         };
+        // The provider retired the old root, and a lease or token drawn on it
+        // may still be live: the job is not complete until none is.
+        let blocked = to == RotationState::Complete && g.old_version_leases_outstanding(&job, now);
+        if blocked {
+            to = RotationState::Retiring;
+        }
         let candidate = match report {
             RotationReport::Staged { candidate } => candidate,
             // Only a stage's found candidate has a digest to record.
@@ -1147,6 +1233,9 @@ impl Runtime {
         let next = g.commit_rotation_with(broker_uid, rec, Some(job), secret.as_ref())?;
         if late {
             return Err(rf(RotationFault::Late));
+        }
+        if blocked {
+            return Err(rf(RotationFault::LeasesOutstanding));
         }
         Ok(next.view(job_id))
     }
@@ -1348,7 +1437,11 @@ pub use quorum_step::{QuorumStep, RotationApprovalSpec};
 
 #[path = "rotation_reconcile.rs"]
 mod reconcile_step;
+
+#[path = "rotation_retire.rs"]
+mod retire_step;
 pub use reconcile_step::{inspect_report, reconcile_with_adapter, InspectAnswer};
+pub use retire_step::OutstandingLease;
 
 /// The state an inspect's report proves, and the provider status to record.
 /// Core never retries an effect: every answer but a definite one leaves the

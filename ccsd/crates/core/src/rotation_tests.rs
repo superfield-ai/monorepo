@@ -181,6 +181,9 @@ mod reconcile;
 #[path = "rotation_quorum_tests.rs"]
 mod quorum;
 
+#[path = "rotation_retire_tests.rs"]
+mod retire;
+
 // ---- the fixture provider ----------------------------------------------------
 
 struct Fake {
@@ -512,9 +515,15 @@ fn an_effect_in_flight_at_a_crash_is_an_unknown_outcome_nothing_retries() {
         RotationStep::Activate,
         RotationStep::Retire,
     ] {
+        // A retire is refused by its own name, the others as a bad state.
+        let want = if s == RotationStep::Retire {
+            RotationFault::RetryForbidden
+        } else {
+            RotationFault::BadState
+        };
         assert_eq!(
             rt.rotation_advance(ADMIN, job, s),
-            Err(Refusal::Rotation(RotationFault::BadState)),
+            Err(Refusal::Rotation(want)),
             "{s:?}"
         );
     }
@@ -634,10 +643,15 @@ fn retirement_that_is_pending_or_fails_is_never_reported_complete() {
     );
     *fake.retire_old.lock().unwrap() = RevokeOutcome::Failed;
     let v = step(&rt, &fake, job, RotationStep::Retire).unwrap();
-    assert_eq!(v.state, RotationState::Failed);
-    assert_eq!(v.failed_from, Some(RotationState::Retiring));
+    assert_eq!(
+        v.state,
+        RotationState::Retiring,
+        "a failed retire ends nothing"
+    );
+    assert_eq!(v.failed_from, None);
     assert!(!v.rotated && v.activated, "the new version is live");
     assert_eq!(v.provider_status, crate::journal::REVOKE_FAILED);
+    assert_eq!(v.retire_status, RetireStatus::Failed);
 }
 
 // ---- concurrency, authority, support -------------------------------------------
