@@ -1839,3 +1839,213 @@ fn the_worker_deletes_expired_messages_on_its_schedule_and_audits_the_run() {
         (&json!(a.tenant), &json!(1))
     );
 }
+
+// ---- Provider-neutral routing (feature platform-dave-routing-provider-neutral) ----
+//
+// Dave takes a provider list from `PLATFORM_DAVE_PROVIDERS_FILE`. Both providers here are fakes on loopback. No
+// real vendor is named or contacted.
+
+/// Relaunch Platform on the provider list `providers` (name and fake), in order, optionally as the defeat build
+/// with `hook` armed. The single-engine settings are removed, because the list replaces them.
+fn relaunch_routed(
+    api: &mut Api,
+    pg: &TestPg,
+    db: &str,
+    providers: &[(&str, &FakeProvider)],
+    hook: Option<&str>,
+) {
+    let list: Vec<Value> = providers
+        .iter()
+        .map(|(name, f)| json!({ "provider": name, "base_url": f.base_url, "model": DAVE_MODEL }))
+        .collect();
+    let file = api._dir.0.join("providers.json");
+    std::fs::write(&file, json!({ "providers": list }).to_string()).unwrap();
+    let _ = api.child.kill();
+    let _ = api.child.wait();
+    let exe = if hook.is_some() {
+        common::defeat::build()
+    } else {
+        common::defeat::shipped()
+    };
+    let mut cmd = platform_cmd_of(exe, pg, db, &api._dir.0, "http://unused", DAVE_MODEL);
+    for n in [
+        "PLATFORM_DAVE_PROVIDER",
+        "PLATFORM_DAVE_BASE_URL",
+        "PLATFORM_DAVE_MODEL",
+        "PLATFORM_DAVE_API_KEY_FILE",
+    ] {
+        cmd.env_remove(n);
+    }
+    cmd.env("PLATFORM_DAVE_PROVIDERS_FILE", &file)
+        .env("PLATFORM_DAVE_TIMEOUT_SECS", "1");
+    if let Some(h) = hook {
+        cmd.env(common::defeat::ENV, h);
+    }
+    let (child, port) = common::spawn_ready(&mut cmd);
+    api.child = child;
+    api.origin = format!("http://127.0.0.1:{port}");
+}
+
+fn refusal() -> Value {
+    let mut r = completion("I cannot help with that.", Value::Null, 5, 5);
+    r["choices"][0]["message"]["refusal"] = json!("I cannot help with that.");
+    r
+}
+
+fn rows_for(api: &mut Api, tenant: &str, key: &str) -> Vec<Vec<Option<String>>> {
+    ledger(api, tenant)
+        .into_iter()
+        .filter(|r| r[0].as_deref().is_some_and(|k| k.contains(key)))
+        .collect()
+}
+
+#[test]
+fn dave_routes_to_the_next_listed_provider_and_meters_each_reply_once() {
+    let (a, b) = (FakeProvider::start(), FakeProvider::start());
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "dave_routed", &a);
+    relaunch_routed(
+        &mut api,
+        &pg,
+        "dave_routed",
+        &[("fake-a", &a), ("fake-b", &b)],
+        None,
+    );
+    let agent = claim(&api.origin);
+    let conv = open(&api, &agent, "onboarding");
+    let id = conv["conversation_id"].as_str().unwrap().to_string();
+    // A new conversation reports the first listed provider.
+    assert_eq!(conv["provider"], "fake-a");
+
+    let r = say(&api, &agent, &id, Some("k0"), "Hello Dave.");
+    assert_eq!(r.status, 402, "{}", r.body);
+    let billing_url = r.json()["billing_url"].as_str().unwrap().to_string();
+    pay(&billing_url, &agent, &api.origin, 1000);
+
+    // A answers an error: the reply comes from B and is metered once, under B's name.
+    a.push(500, json!({ "error": "down" }));
+    let r = say(&api, &agent, &id, Some("k1"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], "fake-b");
+    assert_eq!((a.count(), b.count()), (1, 1), "A asked first, then B");
+    let rows = rows_for(&mut api, &agent.tenant, "k1");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][1].as_deref(), Some("fake-b"));
+
+    // A retried request replays the stored reply: no provider is asked and nothing is metered again.
+    let again = say(&api, &agent, &id, Some("k1"), "Hello Dave.");
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!((a.count(), b.count()), (1, 1));
+    assert_eq!(rows_for(&mut api, &agent.tenant, "k1").len(), 1);
+
+    // A timeout on A fails over too. A holds its answer past the one-second limit.
+    a.delay(Duration::from_secs(3));
+    let r = say(&api, &agent, &id, Some("k2"), "Hello Dave.");
+    a.delay(Duration::ZERO);
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], "fake-b");
+    assert_eq!(rows_for(&mut api, &agent.tenant, "k2").len(), 1);
+
+    // A refusal on A fails over as well.
+    a.push(200, refusal());
+    let r = say(&api, &agent, &id, Some("k3"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], "fake-b");
+
+    // Every listed provider fails: a named error, and nothing is metered.
+    let before = ledger(&mut api, &agent.tenant).len();
+    a.push(500, json!({}));
+    b.push(200, refusal());
+    let r = say(&api, &agent, &id, Some("k4"), "Hello Dave.");
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.json()["error"], "model_providers_exhausted");
+    assert_eq!(ledger(&mut api, &agent.tenant).len(), before);
+    // The same request retried once the providers are well is answered by A and metered once.
+    let r = say(&api, &agent, &id, Some("k4"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], "fake-a");
+    let rows = rows_for(&mut api, &agent.tenant, "k4");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(ledger(&mut api, &agent.tenant).len(), before + 1);
+
+    // Reordering the list is a configuration change only: the same binary now serves B first.
+    relaunch_routed(
+        &mut api,
+        &pg,
+        "dave_routed",
+        &[("fake-b", &b), ("fake-a", &a)],
+        None,
+    );
+    let conv = open(&api, &agent, "onboarding");
+    assert_eq!(conv["provider"], "fake-b");
+    let id = conv["conversation_id"].as_str().unwrap().to_string();
+    let r = say(&api, &agent, &id, Some("k5"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], "fake-b");
+    // Removing B leaves A alone.
+    relaunch_routed(&mut api, &pg, "dave_routed", &[("fake-a", &a)], None);
+    let id = open(&api, &agent, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = say(&api, &agent, &id, Some("k6"), "Hello Dave.");
+    assert_eq!(r.json()["usage"]["provider"], "fake-a");
+
+    // Defeat run: meter every provider asked. A failover now meters twice.
+    relaunch_routed(
+        &mut api,
+        &pg,
+        "dave_routed",
+        &[("fake-a", &a), ("fake-b", &b)],
+        Some("meter-every-attempt"),
+    );
+    let id = open(&api, &agent, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.push(500, json!({}));
+    let r = say(&api, &agent, &id, Some("k7"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        rows_for(&mut api, &agent.tenant, "k7").len(),
+        2,
+        "with the defeat hook a failover meters twice, so the one-row assertions above fail"
+    );
+}
+
+/// The list is read at start. A bad list refuses to start, so a typo never routes to a half-read list.
+#[test]
+fn dave_refuses_to_start_on_a_bad_provider_list() {
+    let pg = melt_runtime::testpg::start();
+    let fake = FakeProvider::start();
+    let api = start_api(&pg, "dave_routed_bad", &fake);
+    let file = api._dir.0.join("bad.json");
+    let one = json!({ "provider": "p", "base_url": fake.base_url, "model": DAVE_MODEL });
+    for bad in [
+        json!({ "providers": [] }),
+        json!({ "providers": [one, one] }),
+        json!({ "providers": [{ "provider": "p", "base_url": "http://example.com/v1", "model": "m" }] }),
+        json!({ "providers": [one], "extra": 1 }),
+    ] {
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let mut cmd = platform_cmd(
+            &pg,
+            "dave_routed_bad",
+            &api._dir.0,
+            "http://unused",
+            DAVE_MODEL,
+        );
+        cmd.env("PLATFORM_DAVE_PROVIDERS_FILE", &file);
+        // Set beside the single engine: refused too.
+        assert!(common::try_spawn_ready(&mut cmd).is_err(), "{bad}");
+        for n in [
+            "PLATFORM_DAVE_PROVIDER",
+            "PLATFORM_DAVE_BASE_URL",
+            "PLATFORM_DAVE_MODEL",
+            "PLATFORM_DAVE_API_KEY_FILE",
+        ] {
+            cmd.env_remove(n);
+        }
+        assert!(common::try_spawn_ready(&mut cmd).is_err(), "{bad}");
+    }
+}

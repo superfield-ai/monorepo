@@ -445,6 +445,8 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DAVE_MODEL",
         "PLATFORM_DAVE_API_KEY_FILE",
         "PLATFORM_DAVE_TIMEOUT_SECS",
+        // Dave's ordered provider list, which replaces the four settings above (`dave.rs`).
+        "PLATFORM_DAVE_PROVIDERS_FILE",
         // The conversation retention window and how often the worker deletes expired messages
         // (`conversation_retention.rs`).
         conversation_retention::WINDOW_ENV,
