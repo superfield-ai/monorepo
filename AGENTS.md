@@ -23,6 +23,7 @@ forgectl show --ready                # what is ready (`forgectl show` is the who
 forgectl show-feature <id>           # criteria, test plan, handoff
 git worktree add ~/tmp/superfield-worktrees/monorepo/<name> -b feature/<id> main
 (cd blueprint && bun install --frozen-lockfile)   # once per fresh worktree, or the fast gate fails on a missing package
+(cd melt/examples/web-reference/web && bun install --frozen-lockfile)   # once per fresh worktree for hand runs outside the CI image, or the web bundle build in the stage5_surface and web_reference tests fails on '@alpinejs/csp'
 bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 ```
 
