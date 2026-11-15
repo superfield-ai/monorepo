@@ -227,7 +227,7 @@ struct StoreArgs {
     kek_dir: Option<PathBuf>,
     /// The operator seal service's socket (ADR 0022).
     seal_service: Option<PathBuf>,
-    /// Who core accepts behind the seal socket (ADR 0037).
+    /// Who core accepts behind the seal socket (ADR 0038).
     seal_peer: ccsd_core::operator_seal::SealPeer,
     admins: BTreeSet<u32>,
     responders: BTreeSet<u32>,
@@ -445,7 +445,7 @@ fn hardened_install_check(args: &Args) -> Result<(), String> {
     ccsd_core::install::enforce(&spec, &facts)
 }
 
-/// Who core accepts behind `--seal-service` (ADR 0037). The hardened profile
+/// Who core accepts behind `--seal-service` (ADR 0038). The hardened profile
 /// takes the UID from `--service-uid` and requires the pinned service key.
 /// Elsewhere the UID is `--seal-service-uid` or this process's own, and the
 /// key is optional.

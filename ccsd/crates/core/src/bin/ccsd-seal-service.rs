@@ -56,7 +56,7 @@ fn run() -> Result<(), String> {
         std::os::unix::net::UnixListener::bind(&socket).map_err(|e| format!("bind: {e}"))?
     };
     // 0600 by default. With --socket-gid the group may connect (mode 0660) so a
-    // core under another UID in that group can reach the service (ADR 0037).
+    // core under another UID in that group can reach the service (ADR 0038).
     ccsd_core::operator_seal::set_socket_access(&socket, gid).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     // The public key is not a secret. Core pins it as --seal-service-key.

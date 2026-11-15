@@ -211,7 +211,7 @@ pub struct Config {
     /// local key.
     pub seal_service: Option<PathBuf>,
     /// Who core accepts behind `seal_service`: the service UID and the pinned
-    /// service key (ADR 0037). The hardened profile requires both.
+    /// service key (ADR 0038). The hardened profile requires both.
     pub seal_peer: crate::operator_seal::SealPeer,
     /// Writer fencing (ADR 0025, ADR 0027). With it, a restore starts the new
     /// store fenced and the store serves nothing until fencing evidence
@@ -709,7 +709,7 @@ pub(crate) mod code_map {
     /// was free (typed signing owns 110 to 122).
     pub const FENCE_BASE: u16 = 130;
     pub const FENCE_COUNT: u16 = crate::runtime::FenceFault::COUNT;
-    /// The seal service behind the socket is not the configured one (ADR 0037).
+    /// The seal service behind the socket is not the configured one (ADR 0038).
     /// The fixed range 24 to 29 was free.
     pub const SEAL_SERVICE_NOT_AUTHENTICATED: u16 = 24;
     pub const UNAVAILABLE: u16 = 99;

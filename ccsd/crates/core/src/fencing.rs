@@ -443,7 +443,7 @@ pub trait Item1Backend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalItem1 {
     pub seal_socket: PathBuf,
-    /// Who answers at `seal_socket` (ADR 0037).
+    /// Who answers at `seal_socket` (ADR 0038).
     pub seal_peer: crate::operator_seal::SealPeer,
     pub provider_dir: PathBuf,
     pub gateway_dir: PathBuf,

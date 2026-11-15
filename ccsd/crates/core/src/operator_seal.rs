@@ -58,7 +58,7 @@ const OP_SEAL: u8 = 5;
 const OP_UNSEAL: u8 = 6;
 const OP_PING: u8 = 7;
 const OP_REGISTER_RESTORE: u8 = 8;
-/// The service proves its pinned key over a fresh nonce (ADR 0037).
+/// The service proves its pinned key over a fresh nonce (ADR 0038).
 const OP_HELLO: u8 = 14;
 const SERVICE_KEY_FILE: &str = "service.key";
 const HELLO_CONTEXT: &[u8] = b"ccsd-seal-hello-v1\0";
@@ -130,7 +130,7 @@ pub struct SealService {
     inner: SoftwareSeal,
     dir: PathBuf,
     registry: Mutex<HashMap<[u8; 16], Registration>>,
-    /// The Ed25519 key that proves this service to core (ADR 0037).
+    /// The Ed25519 key that proves this service to core (ADR 0038).
     identity: ring::signature::Ed25519KeyPair,
     /// Test-only: skip the registry check, to show what it prevents.
     #[cfg(feature = "test-defeat-seal-service-binding")]
@@ -159,7 +159,7 @@ impl SealService {
         })
     }
 
-    /// The public key core pins as `--seal-service-key` (ADR 0037).
+    /// The public key core pins as `--seal-service-key` (ADR 0038).
     pub fn public_key(&self) -> [u8; 32] {
         use ring::signature::KeyPair;
         let mut k = [0u8; 32];
@@ -547,7 +547,7 @@ fn is_hello(request: &[u8]) -> bool {
         == Some(OP_HELLO)
 }
 
-/// Opens the socket to a group (ADR 0037): owner and group may connect, the
+/// Opens the socket to a group (ADR 0038): owner and group may connect, the
 /// peer UID check still decides who is answered. `None` keeps it 0600.
 pub fn set_socket_access(socket: &Path, gid: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -640,7 +640,7 @@ pub struct UnixTransport {
     pub defeat_peer_check: bool,
 }
 
-/// Who core accepts behind the seal socket (ADR 0037): the kernel UID of the
+/// Who core accepts behind the seal socket (ADR 0038): the kernel UID of the
 /// process that bound it, and, when pinned, the service's Ed25519 public key.
 /// The hardened profile requires both.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -705,7 +705,7 @@ impl Transport for UnixTransport {
             .and_then(|_| s.set_write_timeout(Some(IO_TIMEOUT)))
             .map_err(|_| SealError::Unavailable)?;
         // The kernel recorded the peer's UID when it called listen(). Nothing
-        // is sent to a socket held by another UID (ADR 0037).
+        // is sent to a socket held by another UID (ADR 0038).
         #[cfg(feature = "test-defeat-seal-peer-check")]
         if self.defeat_peer_check {
             write_frame(&mut s, request).map_err(|_| SealError::Unavailable)?;
@@ -763,7 +763,7 @@ impl OperatorSeal {
     }
 
     /// Connects over a Unix socket held by `service_uid`. A socket whose kernel
-    /// peer UID differs is refused before any request is sent (ADR 0037).
+    /// peer UID differs is refused before any request is sent (ADR 0038).
     pub fn connect_unix(
         socket: &Path,
         instance: [u8; 16],

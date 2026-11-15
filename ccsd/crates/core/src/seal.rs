@@ -103,7 +103,7 @@ pub enum SealError {
     DuplicateEnrollment,
     /// The process behind the seal socket is not the configured service: its
     /// kernel peer UID differs from the expected service UID, or it could not
-    /// prove the pinned service key (ADR 0037). Nothing was sent to it.
+    /// prove the pinned service key (ADR 0038). Nothing was sent to it.
     ServiceNotAuthenticated,
 }
 

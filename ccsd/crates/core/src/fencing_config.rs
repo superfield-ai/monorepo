@@ -53,7 +53,7 @@ struct File {
     quorum: QuorumFile,
     max_credential_lifetime_secs: u64,
     seal_socket: PathBuf,
-    /// The UID of the seal service (ADR 0037). Needed by the hardened profile.
+    /// The UID of the seal service (ADR 0038). Needed by the hardened profile.
     #[serde(default)]
     seal_service_uid: Option<u32>,
     /// The seal service's Ed25519 public key, 64 hex digits. Needed by the
