@@ -15,6 +15,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub mod evidence;
 pub mod fake_provider;
 pub mod journey;
 pub mod onboarding;
