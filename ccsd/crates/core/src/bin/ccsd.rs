@@ -207,7 +207,7 @@ const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID 
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
 [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] \
 [--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-hardened]] \
-[--mcp-peer UID ...]] [--typed-sign FILE]";
+[--mcp-peer UID ...]] [--typed-sign FILE] [--remote-identity FILE]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -386,6 +386,9 @@ struct Args {
     profile: Profile,
     /// The `--typed-sign` file (ADR 0018). Typed signing is off without it.
     typed_sign: Option<String>,
+    /// `--remote-identity`: the ADR 0003 gate config. Remote identity is
+    /// disabled without a complete one, and the start says so.
+    remote_identity: Option<String>,
     /// `--service-uid`: the service user the hardened install check expects.
     service_uid: Option<u32>,
 }
@@ -524,6 +527,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut monitor_bin = None;
     let mut monitor_restart = RESTART_BACKOFF_MIN;
     let mut typed_sign = None;
+    let mut remote_identity = None;
     let mut audit = AuditShipArgs::default();
     let mut profile = Profile::default();
     let mut service_uid = None;
@@ -599,6 +603,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--typed-sign" => {
                 typed_sign = Some(value()?);
+            }
+            "--remote-identity" => {
+                remote_identity = Some(value()?);
             }
             "--mcp-peer" => {
                 mcp_peers.insert(uid("--mcp-peer", &value()?)?);
@@ -1027,6 +1034,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         store,
         profile,
         typed_sign,
+        remote_identity,
         service_uid,
     })
 }
@@ -1251,6 +1259,14 @@ fn main() -> ExitCode {
     if let Some(b) = host.banner() {
         eprintln!("ccsd: {b}");
     }
+    let remote = args
+        .remote_identity
+        .as_deref()
+        .map(|p| ccsd_core::identity_gateway::GatewayConfig::load(std::path::Path::new(p)));
+    eprintln!(
+        "ccsd: {}",
+        ccsd_core::identity_gateway::status_line(remote.as_ref())
+    );
     // Every supervised broker must be startable before the store is touched.
     let mut program = None;
     if let Some(s) = args.store.as_ref().filter(|s| !s.workloads.is_empty()) {
