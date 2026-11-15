@@ -159,6 +159,11 @@ pub struct RestoreRequest {
     pub evidence: FencingEvidence,
     pub freshness: Freshness,
     pub prior_latch: PriorLatch,
+    /// Under `--seal-service`: the service instance of the old store, which
+    /// opens the backup (ADR 0029). With writer fencing configured it
+    /// defaults to the fencing setup's old instance. Ignored for a software
+    /// seal.
+    pub prior_seal_instance: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -759,7 +764,9 @@ impl Runtime {
     /// (evidence), verified (KEK opens the backup, store matches, freshness),
     /// activated (new journal, latch and vault, old denials carried).
     ///
-    /// The KEK must already be in `cfg.kek_dir`. The runtime is returned in
+    /// The KEK must already be in `cfg.kek_dir`. Under `cfg.seal_service` there
+    /// is no KEK: the old store's service instance opens the backup and the new
+    /// store gets its own instance (ADR 0029). The runtime is returned in
     /// `ReconcileRequired`: a responder must confirm before any authority is
     /// issued. Sessions, leases and approvals of the old incarnation do not
     /// exist in the new store, and the old incarnation's wrapped keys do not
@@ -800,14 +807,28 @@ impl Runtime {
             _ => {}
         }
         // verified
-        // A restore rewraps every key under the next incarnation. The operator
-        // seal service does not rebind for a restore yet (ADR 0022).
-        if cfg.seal_service.is_some() {
-            return Err(vf(VaultFault::Unsupported));
-        }
-        let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+        // The seal that opens the backup: the software KEK in `kek_dir`, or
+        // under `--seal-service` the old store's service instance (ADR 0029).
+        let (seal, prior_instance): (DynSeal, Option<[u8; 16]>) = match &cfg.seal_service {
+            None => (
+                Box::new(SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?),
+                None,
+            ),
+            Some(sock) => {
+                let prior = req
+                    .prior_seal_instance
+                    .or_else(|| cfg.fencing.as_ref().map(|f| f.old_instance))
+                    .ok_or(vf(VaultFault::PriorSealRequired))?;
+                if cfg.dir.join(operator_seal::INSTANCE_FILE).exists() {
+                    return Err(vf(VaultFault::TargetNotEmpty));
+                }
+                let s =
+                    OperatorSeal::connect_unix(sock, prior).map_err(|e| vf(VaultFault::Seal(e)))?;
+                (Box::new(s), Some(prior))
+            }
+        };
         let bytes = vault::read_file(backup).map_err(vf)?;
-        let (old, old_hash) = Vault::decode(&bytes, &seal).map_err(vf)?;
+        let (old, old_hash) = Vault::decode(&bytes, seal.as_ref()).map_err(vf)?;
         if old.store_id != cfg.store_id {
             return Err(vf(VaultFault::WrongStore));
         }
@@ -830,7 +851,6 @@ impl Runtime {
             .incarnation
             .checked_add(1)
             .ok_or(vf(VaultFault::Corrupt))?;
-        let rewrapped = old.rewrapped_for(&seal, new_inc).map_err(vf)?;
         let entries = old
             .list()
             .iter()
@@ -873,6 +893,35 @@ impl Runtime {
             None
         } else {
             carried_team
+        };
+        // Rewrap every key under the new incarnation. Under the operator seal
+        // the new store gets its own service instance, registered for the new
+        // incarnation, and the old instance is left alone: it keeps opening
+        // the backup until the fencing evidence revokes it, and a failed
+        // restore can be retried from the same backup.
+        let (seal, rewrapped): (DynSeal, Vault) = match (&cfg.seal_service, prior_instance) {
+            (Some(sock), Some(prior)) => {
+                let new_instance = match &cfg.fencing {
+                    Some(f) => f.new_instance,
+                    None => random16()?,
+                };
+                if new_instance == prior {
+                    return Err(vf(VaultFault::PriorSealRequired));
+                }
+                let new = operator_seal::store_instance(&cfg.dir, new_instance)
+                    .and_then(|_| OperatorSeal::connect_unix(sock, new_instance))
+                    .and_then(|s| s.register(cfg.store_id, new_inc).map(|_| s))
+                    .map_err(|e| vf(VaultFault::Seal(e)))?;
+                let next = old.resealed_for(seal.as_ref(), &new, new_inc).map_err(vf)?;
+                if next.verify_opens(&new).map_err(vf)? != old.sealed_entries() {
+                    return Err(vf(VaultFault::Tampered));
+                }
+                (Box::new(new), next)
+            }
+            _ => {
+                let next = old.rewrapped_for(seal.as_ref(), new_inc).map_err(vf)?;
+                (seal, next)
+            }
         };
         // The recovery is requested and B confirms it serves nothing before the
         // new store exists. Evidence is submitted to it after the restore.
@@ -1017,7 +1066,7 @@ impl Runtime {
 
 #[path = "seal_migration.rs"]
 mod seal_migration;
-pub use seal_migration::{SealMigrationReport, SealTarget};
+pub use seal_migration::{describe_seal_payload, SealMigrationReport, SealTarget};
 
 #[cfg(test)]
 #[path = "custody_tests.rs"]

@@ -25,6 +25,8 @@
 //! ccsd-ctl --socket PATH fence status
 //! ccsd-ctl --socket PATH fence item1|expiry-wait|activate
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
+//! ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
+//! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
 //! ccsd-ctl receipt-key create FILE
 //! ccsd-ctl release-key create FILE
 //! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
@@ -130,6 +132,17 @@
 //!   is the quorum exception: core refuses it in the hardened profile. A
 //!   refusal prints core's reason, then the fence status so the missing parts
 //!   show. Core takes every fence call only from an `--admin` UID.
+//! * `seal migrate SEAL_SOCKET|rotate-kek|erase-retired` runs the seal library
+//!   paths of ADR 0026 over the socket (ADR 0029, wire types 180 to 183,
+//!   `ccsd_core::seal_client`). `migrate` moves a software-sealed vault to the
+//!   operator seal service at SEAL_SOCKET, `rotate-kek` gives the software
+//!   seal a new KEK, and `erase-retired` erases the old key material after
+//!   core's restore drill. After `migrate` the daemon must restart with
+//!   `--seal-service`. In team mode a plain call is refused `QuorumRequired`:
+//!   `seal request ... --out-dir DIR` writes the request and payload the
+//!   approvers sign with `ccsd-approver`, and `--bundle FILE` runs the step
+//!   the joined bundle names. Erase of the retired seal needs a bundle in team
+//!   mode too. Core takes every seal call only from an `--admin` UID.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -216,6 +229,8 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH fence status
   ccsd-ctl --socket PATH fence item1|expiry-wait|activate
   ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
+  ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
+  ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -1261,6 +1276,18 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         (Some("fence"), Some(verb)) => {
             let socket = need_socket(socket)?;
             fence(&socket, verb, it)
+        }
+        (Some("seal"), Some(verb)) => {
+            let socket = need_socket(socket)?;
+            let args = std::iter::once(verb.to_string()).chain(it).collect();
+            match ccsd_core::seal_client::command(&socket, args) {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(())
+                }
+                Err(ccsd_core::seal_client::CommandError::Usage(e)) => Err(Failure::Usage(e)),
+                Err(ccsd_core::seal_client::CommandError::Core(e)) => Err(Failure::Core(e)),
+            }
         }
         (Some("team"), Some(verb)) => {
             let socket = need_socket(socket)?;

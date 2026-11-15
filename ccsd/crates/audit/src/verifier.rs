@@ -109,6 +109,13 @@ impl Verifier {
         }
     }
 
+    /// Pins another audit public key. A restarted core signs a new stream
+    /// epoch with a new key, and nothing here carries the old one over
+    /// (ADR 0023: key continuity across epochs is not built).
+    pub fn set_audit_key(&mut self, key: [u8; 65]) {
+        self.audit_key = key;
+    }
+
     /// Reads `stream` back from sequence 1 to `upto` and returns the hash of
     /// the last record. Resumes from what an earlier call already checked.
     fn confirm(&mut self, stream: StreamId, upto: u64) -> Result<[u8; 32], Refusal> {

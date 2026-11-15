@@ -318,7 +318,17 @@ fn migration_from_the_operator_seal_is_refused() {
     rt.seal_migrate(ADMIN, &t).unwrap();
     assert_eq!(
         rt.seal_migrate(ADMIN, &SealTarget::RotateKek),
-        Err(Refusal::Vault(VaultFault::Unsupported))
+        Err(Refusal::Vault(VaultFault::OperatorSealMigration))
+    );
+    // A migration to the operator seal again is refused by the same name.
+    assert_eq!(
+        rt.seal_migrate(
+            ADMIN,
+            &SealTarget::Operator {
+                socket: svc.socket.clone()
+            }
+        ),
+        Err(Refusal::Vault(VaultFault::OperatorSealMigration))
     );
     // Erase the old software KEK after the drill: the operator seal serves.
     rt.erase_retired_seal(ADMIN).unwrap();
@@ -658,4 +668,151 @@ fn a_non_admin_call_is_refused() {
         rt.seal_migrate(APP, &SealTarget::RotateKek),
         Err(Refusal::Unauthorized)
     );
+}
+
+// ---- the erase of the retired seal needs a quorum in team mode -----------------
+
+fn retire_bundle(rt: &Runtime, t: &Team, by: &[&str]) -> Vec<u8> {
+    let p = rt.seal_retire_request(ADMIN, 300).unwrap();
+    sign(&p.request, &p.payload, by, t)
+}
+
+/// A team-mode store that rotated its KEK by quorum, so a retired KEK waits.
+fn rotated_team_store(e: &Env, t: &Team) -> Runtime {
+    let rt = e.stocked();
+    enroll(&rt, t);
+    let b = bundle(&rt, t, &SealTarget::RotateKek, &["alice", "bob"]);
+    rt.seal_migrate_approved(ADMIN, &b, &SealTarget::RotateKek)
+        .unwrap();
+    assert!(SoftwareSeal::has_retired(&e.store("kek")));
+    rt
+}
+
+#[test]
+fn team_mode_refuses_a_plain_erase_of_the_retired_seal_and_a_quorum_erases_it() {
+    let e = env();
+    let t = team();
+    let rt = e.stocked();
+    enroll(&rt, &t);
+    // A migration bundle made before the rotation, kept for later.
+    let mig = bundle(&rt, &t, &SealTarget::RotateKek, &["alice", "bob"]);
+    let b = bundle(&rt, &t, &SealTarget::RotateKek, &["alice", "bob"]);
+    rt.seal_migrate_approved(ADMIN, &b, &SealTarget::RotateKek)
+        .unwrap();
+    assert!(SoftwareSeal::has_retired(&e.store("kek")));
+    // A plain administrator call is refused and the retired KEK stays.
+    assert_eq!(rt.erase_retired_seal(ADMIN), Err(Refusal::QuorumRequired));
+    assert!(SoftwareSeal::has_retired(&e.store("kek")));
+    // Below the quorum.
+    let one = retire_bundle(&rt, &t, &["alice"]);
+    assert_eq!(
+        rt.erase_retired_seal_approved(ADMIN, &one),
+        Err(Refusal::Approval(ApprovalFault::BelowQuorum))
+    );
+    assert!(SoftwareSeal::has_retired(&e.store("kek")));
+    // A migration bundle does not erase.
+    assert!(rt.erase_retired_seal_approved(ADMIN, &mig).is_err());
+    assert!(SoftwareSeal::has_retired(&e.store("kek")));
+    // Two of three approve: it erases, once.
+    let good = retire_bundle(&rt, &t, &["bob", "carol"]);
+    rt.erase_retired_seal_approved(ADMIN, &good).unwrap();
+    assert!(!SoftwareSeal::has_retired(&e.store("kek")));
+    assert_eq!(readable(&rt), expected());
+    assert_eq!(
+        rt.erase_retired_seal_approved(ADMIN, &good),
+        Err(Refusal::Approval(ApprovalFault::Replayed))
+    );
+    // Nothing is left to retire: no request is made for it.
+    assert_eq!(
+        rt.seal_retire_request(ADMIN, 300).err(),
+        Some(Refusal::Vault(VaultFault::NothingToRetire))
+    );
+    drop(rt);
+    // The approval is in the journal: a restart replays it without a fault.
+    let (rt, _) = Runtime::open(e.cfg()).unwrap();
+    assert_eq!(readable(&rt), expected());
+}
+
+#[test]
+fn defeat_a_plain_erase_in_team_mode_runs_without_the_quorum() {
+    // The defeat switch removes the quorum rule: the call the test above
+    // refuses then erases the retired KEK, so that refusal is the rule.
+    let e = env();
+    let t = team();
+    let rt = rotated_team_store(&e, &t);
+    rt.guard().unwrap().cfg.defeat_seal_erase_quorum = true;
+    assert_eq!(rt.erase_retired_seal(ADMIN), Ok(()));
+    assert!(!SoftwareSeal::has_retired(&e.store("kek")));
+}
+
+// ---- a restore under the operator seal -------------------------------------------
+
+#[test]
+fn a_backup_under_the_operator_seal_restores_onto_a_new_store_bound_to_a_service() {
+    let e = env();
+    let svc = service(&e);
+    let rt = e.stocked();
+    rt.seal_migrate(
+        ADMIN,
+        &SealTarget::Operator {
+            socket: svc.socket.clone(),
+        },
+    )
+    .unwrap();
+    rt.erase_retired_seal(ADMIN).unwrap();
+    let backup = e.dir.path().join("backup.vault");
+    let info = rt.backup_vault(ADMIN, &backup).unwrap();
+    let prior = operator_seal::load_instance(&e.store(""), false).unwrap();
+    drop(rt);
+    let b_dir = e.dir.path().join("b");
+    std::fs::create_dir(&b_dir).unwrap();
+    std::fs::set_permissions(&b_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bcfg = Config::new(&b_dir, STORE);
+    bcfg.admins = BTreeSet::from([ADMIN]);
+    bcfg.responders = BTreeSet::from([RESPONDER]);
+    bcfg.seal_service = Some(svc.socket.clone());
+    let req = |instance| RestoreRequest {
+        uid: ADMIN,
+        evidence: FencingEvidence::DevelopmentUnfenced,
+        freshness: Freshness::Checkpoint {
+            counter: info.counter,
+            manifest_hash: info.manifest_hash,
+        },
+        prior_latch: PriorLatch::Unavailable,
+        prior_seal_instance: instance,
+    };
+    // The service instance of the old store is required, and a wrong one
+    // opens nothing. Neither leaves a vault or an instance file behind.
+    let none = Runtime::restore(bcfg.clone(), &backup, req(None)).err();
+    assert_eq!(none, Some(Refusal::Vault(VaultFault::PriorSealRequired)));
+    assert!(Runtime::restore(bcfg.clone(), &backup, req(Some([0x55; 16]))).is_err());
+    assert!(!b_dir.join(VAULT_FILE).exists());
+    assert!(!b_dir.join(operator_seal::INSTANCE_FILE).exists());
+    // The restore: a new incarnation, a new service instance, every entry kept.
+    let (rt, report) = Runtime::restore(bcfg.clone(), &backup, req(Some(prior))).unwrap();
+    assert_eq!(report.new_incarnation, 2);
+    assert_eq!(readable(&rt), expected());
+    let new = operator_seal::load_instance(&b_dir, false).unwrap();
+    assert_ne!(new, prior);
+    assert!(!SoftwareSeal::exists(&b_dir.join("kek")));
+    no_plaintext(e.dir.path());
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    drop(rt);
+    // The restored store starts under the service, and only under it.
+    let (rt, _) = Runtime::open(bcfg).unwrap();
+    assert_eq!(readable(&rt), expected());
+    drop(rt);
+    let mut soft = Config::new(&b_dir, STORE);
+    soft.admins = BTreeSet::from([ADMIN]);
+    assert!(Runtime::open(soft).is_err());
+    // The old instance is still bound to the old incarnation: the backup
+    // restores again from it, so a failed restore can be retried.
+    let c_dir = e.dir.path().join("c");
+    std::fs::create_dir(&c_dir).unwrap();
+    std::fs::set_permissions(&c_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ccfg = Config::new(&c_dir, STORE);
+    ccfg.admins = BTreeSet::from([ADMIN]);
+    ccfg.seal_service = Some(svc.socket.clone());
+    let (rt, _) = Runtime::restore(ccfg, &backup, req(Some(prior))).unwrap();
+    assert_eq!(readable(&rt), expected());
 }

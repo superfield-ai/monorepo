@@ -132,6 +132,49 @@ pub fn check_linux_only(host: Host, present: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
+
+/// Refuses a store directory this process does not own alone.
+pub fn check_store_dir(dir: &Path, create: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("--store: cannot create {}: {e}", dir.display()))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "--store: {} does not exist (use --create-store for a new store)",
+            dir.display()
+        )),
+        Err(e) => Err(format!("--store: cannot read {}: {e}", dir.display())),
+        Ok(m) => {
+            if !m.is_dir() {
+                return Err(format!("--store: {} is not a directory", dir.display()));
+            }
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            if m.uid() != me {
+                return Err(format!(
+                    "--store: {} is owned by UID {}, not this process's UID {me}",
+                    dir.display(),
+                    m.uid()
+                ));
+            }
+            if m.mode() & 0o077 != 0 {
+                return Err(format!(
+                    "--store: {} has mode {:o}; it must have no group or other access (0700)",
+                    dir.display(),
+                    m.mode() & 0o7777
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

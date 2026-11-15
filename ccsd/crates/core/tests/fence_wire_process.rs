@@ -414,6 +414,7 @@ fn restored_host(w: &World, tag: u8, mode: FencingMode, lifetime: u64, defeat: b
                 manifest_hash: info.manifest_hash,
             },
             prior_latch: PriorLatch::Path(a_dir.join("denial.latch")),
+            prior_seal_instance: None,
         },
     )
     .unwrap();

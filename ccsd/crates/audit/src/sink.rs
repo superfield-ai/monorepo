@@ -47,7 +47,7 @@ impl StreamId {
         })
     }
 
-    fn to_wire(self) -> [u8; 32] {
+    pub(crate) fn to_wire(self) -> [u8; 32] {
         let mut b = [0u8; 32];
         b[..16].copy_from_slice(&self.store_id);
         b[16..24].copy_from_slice(&self.incarnation.to_le_bytes());
@@ -55,7 +55,7 @@ impl StreamId {
         b
     }
 
-    fn from_wire(b: &[u8]) -> Option<Self> {
+    pub(crate) fn from_wire(b: &[u8]) -> Option<Self> {
         if b.len() != 32 {
             return None;
         }

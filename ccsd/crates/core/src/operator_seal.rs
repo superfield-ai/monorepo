@@ -677,6 +677,21 @@ pub fn load_instance(dir: &Path, create: bool) -> Result<[u8; 16], SealError> {
     }
 }
 
+/// Writes core's instance identity `id` into `dir`. Refuses a file that is
+/// already there. A restore under the operator seal uses it so the new store
+/// holds the instance the fencing setup names (ADR 0029).
+pub fn store_instance(dir: &Path, id: [u8; 16]) -> Result<(), SealError> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(INSTANCE_FILE))
+        .map_err(|_| SealError::Unavailable)?;
+    f.write_all(&id)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| SealError::Unavailable)
+}
+
 #[cfg(test)]
 #[path = "operator_seal_tests.rs"]
 mod tests;

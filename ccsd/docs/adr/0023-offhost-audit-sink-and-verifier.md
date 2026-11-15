@@ -1,6 +1,6 @@
 # ADR 0023: Off-host audit sink and independent verifier
 
-**Status:** Proposed. Built as a library and two processes, proven on a local two-process deployment (one UID). No real immutable store, no wire into core, no runtime gate.
+**Status:** Proposed. Built as a library and two processes, proven on a local two-process deployment (one UID). No real immutable store, the wire into core and the runtime gates are in [ADR 0024](0024-audit-shipper-wire-and-daemon.md).
 **Date:** 2026-11-15
 **Scope:** [ADR 0011](0011-audit-receipts.md), [ADR 0010](0010-denial-durability-and-fencing.md), [ADR 0021](0021-receipt-verification-in-core.md), [architecture §5](../architecture.md#5-audit-and-availability), adversarial finding AR-07, feature `ccsd-m5-offhost-sink-and-verifier`.
 **Reviewers / acceptance evidence:** `ccsd/crates/audit/tests/verifier.rs` and `tests/two_process.rs`, advisory, local development host. Tier: local two-process.

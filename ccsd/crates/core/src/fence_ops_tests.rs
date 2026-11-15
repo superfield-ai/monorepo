@@ -161,6 +161,7 @@ fn restored(fencing: Option<FencingSetup>) -> (Env, Runtime) {
                 manifest_hash: info.manifest_hash,
             },
             prior_latch: PriorLatch::Path(src.dir.path().join("denial.latch")),
+            prior_seal_instance: None,
         },
     )
     .unwrap();
@@ -324,6 +325,7 @@ fn a_restore_with_fencing_refuses_the_development_exception() {
                 manifest_hash: info.manifest_hash,
             },
             prior_latch: PriorLatch::Unavailable,
+            prior_seal_instance: None,
         },
     );
     assert!(matches!(

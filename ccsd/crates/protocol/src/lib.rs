@@ -98,7 +98,12 @@
 //! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
 //! | 176, 177, 178 | `FenceStatusRequest`, `FenceStatus`, `FenceSubmit` (writer fencing, ADR 0027; 170 to 175 are audit shipping) | administrator → daemon, daemon → administrator |
+//! | 180, 181 | `SealRun` (migrate, rotate the KEK or erase the retired seal; ADR 0029), `SealResult` | administrator → daemon, daemon → administrator |
+//! | 182, 183 | `SealQuorumRequest`, `SealQuorumReply` (the request the approvers sign; ADR 0029) | administrator → daemon, daemon → administrator |
 //! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
+//! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
+//! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
+//! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -458,10 +463,23 @@ pub mod message_type {
     // 160 and 161: the scheduled-rotation view (`rotation_wire`).
     pub const ROTATION_SCHEDULES_REQUEST: u64 = 160;
     pub const ROTATION_SCHEDULES: u64 = 161;
+    // 170 to 175: audit shipping (`audit_wire`, ADR 0024).
+    pub const AUDIT_PULL: u64 = 170;
+    pub const AUDIT_BATCH: u64 = 171;
+    pub const RECEIPT_SUBMIT: u64 = 172;
+    pub const SHIPPER_ACK: u64 = 173;
+    pub const AUDIT_STATUS_REQUEST: u64 = 174;
+    pub const AUDIT_STATUS: u64 = 175;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
     pub const FENCE_SUBMIT: u64 = 178;
+    // 180 to 183: seal migration, KEK rotation and the retired-seal erase
+    // (`seal_wire`). 179 and 184 to 189 stay free.
+    pub const SEAL_RUN: u64 = 180;
+    pub const SEAL_RESULT: u64 = 181;
+    pub const SEAL_QUORUM_REQUEST: u64 = 182;
+    pub const SEAL_QUORUM_REPLY: u64 = 183;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -1007,6 +1025,29 @@ pub enum Message {
     RotationSchedules {
         schedules: Vec<rotation_wire::RotationScheduleWire>,
     },
+    /// The audit shipper asks for signed audit records above `after`, at most
+    /// `max`; answered by `AuditBatch` (ADR 0024).
+    AuditPull {
+        after: u64,
+        max: u32,
+    },
+    AuditBatch {
+        batch: audit_wire::AuditBatchWire,
+    },
+    /// The shipper hands core a signed retention receipt; answered by
+    /// `ControlOk` or `RuntimeRefused`.
+    ReceiptSubmit {
+        receipt: Vec<u8>,
+        signature: [u8; 64],
+    },
+    /// The shipper's own acknowledgement. Only the development trust accepts it.
+    ShipperAck {
+        sequence: u64,
+    },
+    AuditStatusRequest,
+    AuditStatus {
+        status: audit_wire::AuditStatusWire,
+    },
     /// An administrator asks for the writer fence; answered by `FenceStatus`.
     FenceStatusRequest,
     FenceStatus {
@@ -1017,6 +1058,24 @@ pub enum Message {
     FenceSubmit {
         kind: u8,
         evidence: Vec<u8>,
+    },
+    /// An administrator runs a seal migration, a KEK rotation or the erase of
+    /// the retired seal (ADR 0029); answered by `SealResult` or
+    /// `RuntimeRefused`.
+    SealRun {
+        run: seal_wire::SealRunWire,
+    },
+    SealResult {
+        result: seal_wire::SealResultWire,
+    },
+    /// An administrator asks for the request the approvers sign (team mode);
+    /// answered by `SealQuorumReply`.
+    SealQuorumRequest {
+        request: seal_wire::SealQuorumRequestWire,
+    },
+    SealQuorumReply {
+        request: Vec<u8>,
+        payload: Vec<u8>,
     },
     RotationOrders {
         orders: Vec<rotation_wire::RotationOrderWire>,
@@ -1253,9 +1312,19 @@ impl Message {
             Self::RotationOrdersRequest => message_type::ROTATION_ORDERS_REQUEST,
             Self::RotationSchedulesRequest => message_type::ROTATION_SCHEDULES_REQUEST,
             Self::RotationSchedules { .. } => message_type::ROTATION_SCHEDULES,
+            Self::AuditPull { .. } => message_type::AUDIT_PULL,
+            Self::AuditBatch { .. } => message_type::AUDIT_BATCH,
+            Self::ReceiptSubmit { .. } => message_type::RECEIPT_SUBMIT,
+            Self::ShipperAck { .. } => message_type::SHIPPER_ACK,
+            Self::AuditStatusRequest => message_type::AUDIT_STATUS_REQUEST,
+            Self::AuditStatus { .. } => message_type::AUDIT_STATUS,
             Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
             Self::FenceStatus { .. } => message_type::FENCE_STATUS,
             Self::FenceSubmit { .. } => message_type::FENCE_SUBMIT,
+            Self::SealRun { .. } => message_type::SEAL_RUN,
+            Self::SealResult { .. } => message_type::SEAL_RESULT,
+            Self::SealQuorumRequest { .. } => message_type::SEAL_QUORUM_REQUEST,
+            Self::SealQuorumReply { .. } => message_type::SEAL_QUORUM_REPLY,
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
@@ -1955,8 +2024,23 @@ impl Frame {
             }
             Message::RotationJobs { jobs } => rotation_wire::jobs_value(jobs),
             Message::RotationSchedules { schedules } => rotation_wire::schedules_value(schedules),
+            Message::AuditPull { after, max } => audit_wire::pull_value(*after, *max),
+            Message::AuditBatch { batch } => audit_wire::batch_value(batch),
+            Message::ReceiptSubmit { receipt, signature } => {
+                audit_wire::receipt_value(receipt, signature)
+            }
+            Message::ShipperAck { sequence } => {
+                Value::Array(vec![Value::Integer((*sequence).into())])
+            }
+            Message::AuditStatus { status } => audit_wire::status_value(status),
             Message::FenceStatus { status } => fence_wire::status_value(status),
             Message::FenceSubmit { kind, evidence } => fence_wire::submit_value(*kind, evidence),
+            Message::SealRun { run } => seal_wire::run_value(run),
+            Message::SealResult { result } => seal_wire::result_value(result),
+            Message::SealQuorumRequest { request } => seal_wire::quorum_request_value(request),
+            Message::SealQuorumReply { request, payload } => {
+                seal_wire::quorum_reply_value(request, payload)
+            }
             Message::RotationJob { job } => rotation_wire::job_body(job),
             Message::RotationOrders { orders } => rotation_wire::orders_value(orders),
             Message::RotationReport {
@@ -1988,6 +2072,7 @@ impl Frame {
             Message::TeamRosterRequest | Message::TeamPendingRequest => Value::Bytes(Vec::new()),
             Message::RotationOrdersRequest
             | Message::RotationSchedulesRequest
+            | Message::AuditStatusRequest
             | Message::FenceStatusRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
@@ -2856,6 +2941,30 @@ impl Frame {
                 Value::Bytes(b) if b.is_empty() => Message::RotationSchedulesRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
             },
+            message_type::AUDIT_PULL => {
+                let (after, max) = audit_wire::pull_of(body)?;
+                Message::AuditPull { after, max }
+            }
+            message_type::AUDIT_BATCH => Message::AuditBatch {
+                batch: audit_wire::batch_of(body)?,
+            },
+            message_type::RECEIPT_SUBMIT => {
+                let (receipt, signature) = audit_wire::receipt_of(body)?;
+                Message::ReceiptSubmit { receipt, signature }
+            }
+            message_type::SHIPPER_ACK => {
+                let [s] = array_n(body)?;
+                Message::ShipperAck {
+                    sequence: as_u64(&s).ok_or(DecodeError::Shape("item is not a uint"))?,
+                }
+            }
+            message_type::AUDIT_STATUS_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::AuditStatusRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::AUDIT_STATUS => Message::AuditStatus {
+                status: audit_wire::status_of(body)?,
+            },
             message_type::FENCE_STATUS_REQUEST => match body {
                 Value::Bytes(b) if b.is_empty() => Message::FenceStatusRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
@@ -2866,6 +2975,19 @@ impl Frame {
             message_type::FENCE_SUBMIT => {
                 let (kind, evidence) = fence_wire::submit_of(body)?;
                 Message::FenceSubmit { kind, evidence }
+            }
+            message_type::SEAL_RUN => Message::SealRun {
+                run: seal_wire::run_of(body)?,
+            },
+            message_type::SEAL_RESULT => Message::SealResult {
+                result: seal_wire::result_of(body)?,
+            },
+            message_type::SEAL_QUORUM_REQUEST => Message::SealQuorumRequest {
+                request: seal_wire::quorum_request_of(body)?,
+            },
+            message_type::SEAL_QUORUM_REPLY => {
+                let (request, payload) = seal_wire::quorum_reply_of(body)?;
+                Message::SealQuorumReply { request, payload }
             }
             message_type::ROTATION_SCHEDULES => Message::RotationSchedules {
                 schedules: rotation_wire::schedules_of(body)?,
@@ -3442,6 +3564,67 @@ mod tests {
             let mut reader = &bytes[..];
             assert_eq!(read_frame(&mut reader).unwrap(), frame);
             assert!(reader.is_empty());
+        }
+    }
+
+    #[test]
+    fn seal_messages_round_trip_at_their_numbers() {
+        use seal_wire::*;
+        let all = [
+            (
+                180,
+                Message::SealRun {
+                    run: SealRunWire {
+                        op: SEAL_OP_MIGRATE,
+                        target: SEAL_TARGET_OPERATOR,
+                        socket: "seal.sock".into(),
+                        bundle: vec![1, 2],
+                    },
+                },
+            ),
+            (
+                181,
+                Message::SealResult {
+                    result: SealResultWire {
+                        op: SEAL_OP_MIGRATE,
+                        entries_rewrapped: 2,
+                        from_profile: "a".into(),
+                        to_profile: "b".into(),
+                        from_epoch: 1,
+                        to_epoch: 2,
+                        vault_counter: 3,
+                        manifest_hash: [4; 32],
+                    },
+                },
+            ),
+            (
+                182,
+                Message::SealQuorumRequest {
+                    request: SealQuorumRequestWire {
+                        op: SEAL_OP_ERASE_RETIRED,
+                        target: 0,
+                        socket: String::new(),
+                        validity_secs: 60,
+                    },
+                },
+            ),
+            (
+                183,
+                Message::SealQuorumReply {
+                    request: vec![7],
+                    payload: vec![8],
+                },
+            ),
+        ];
+        for (n, message) in all {
+            assert_eq!(message.message_type(), n);
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            let bytes = frame.encode();
+            let mut reader = &bytes[..];
+            assert_eq!(read_frame(&mut reader).unwrap(), frame);
         }
     }
 
@@ -4531,9 +4714,11 @@ mod tests {
 }
 
 // Proposal modules are inert; no production registration.
+pub mod audit_wire;
 pub mod binding;
 pub mod fence_wire;
 pub mod log_monitor;
 pub mod monitor_wire;
 pub mod rotation_wire;
+pub mod seal_wire;
 pub mod team_wire;
