@@ -189,11 +189,14 @@ pub struct RestoreReport {
 /// Opens the configured seal: the operator seal service when `seal_service` is
 /// set, otherwise the software KEK. A service that cannot be reached is an
 /// error. Nothing falls back to a local key.
-pub(super) fn open_seal(cfg: &Config) -> Result<DynSeal, SealError> {
+/// Under the service, `epoch` is the KEK epoch the committed
+/// vault file names: when it is the service's staged KEK the seal is pinned to
+/// it, so a vault rewrapped before the service promoted opens (ADR 0037).
+pub(super) fn open_seal_at(cfg: &Config, epoch: Option<u64>) -> Result<DynSeal, SealError> {
     match &cfg.seal_service {
         Some(sock) => {
             let instance = operator_seal::load_instance(&cfg.dir, false)?;
-            match OperatorSeal::connect_unix(sock, instance) {
+            match OperatorSeal::connect_unix_at(sock, instance, epoch) {
                 Ok(s) => Ok(Box::new(s)),
                 #[cfg(any(test, feature = "test-defeat-seal-fallback"))]
                 Err(_) if cfg.defeat_seal_fallback => {
@@ -254,8 +257,9 @@ pub(super) fn load_vault(
     if cfg.seal_service.is_none() && SoftwareSeal::has_next(&cfg.kek_dir) {
         resolve_staged_kek(cfg, &path, hash)?;
     }
-    let seal = open_seal(cfg).map_err(|e| vf(VaultFault::Seal(e)))?;
     let bytes = vault::read_file(&path).map_err(vf)?;
+    let seal =
+        open_seal_at(cfg, Vault::file_kek_epoch(&bytes)).map_err(|e| vf(VaultFault::Seal(e)))?;
     let (v, h) = Vault::decode(&bytes, &seal).map_err(vf)?;
     if v.store_id != cfg.store_id {
         return Err(vf(VaultFault::WrongStore));
@@ -271,7 +275,27 @@ pub(super) fn load_vault(
             return Err(vf(VaultFault::Tampered));
         }
     }
+    repeat_rotation_mark(cfg, v.kek_epoch)?;
     Ok((Some(seal), Some(v)))
+}
+
+/// A vault committed under the service's staged KEK and a core killed before
+/// its mark: the mark is repeated, so the service's promote waits for this
+/// instance and no longer (ADR 0037). Nothing to do for any other epoch.
+fn repeat_rotation_mark(cfg: &Config, epoch: u64) -> Result<(), Refusal> {
+    let Some(sock) = &cfg.seal_service else {
+        return Ok(());
+    };
+    let marked = operator_seal::load_instance(&cfg.dir, false)
+        .and_then(|id| OperatorSeal::connect_unix_at(sock, id, Some(epoch)))
+        .and_then(|s| {
+            if s.on_staged() {
+                s.mark_rewrapped()
+            } else {
+                Ok(())
+            }
+        });
+    marked.map_err(|e| vf(VaultFault::Seal(e)))
 }
 
 /// A KEK rotation staged `software.kek.next`. It becomes the KEK only if the
@@ -352,7 +376,7 @@ impl Inner {
         let newp = self.cfg.dir.join(VAULT_NEW_FILE);
         let path = self.cfg.dir.join(VAULT_FILE);
         vault::write_new(&newp, &bytes).map_err(vf)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-kill-at-step"))]
         seal_migration::crash("before_activation")?;
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
@@ -369,7 +393,7 @@ impl Inner {
             let _ = fs::remove_file(&newp);
             return Err(e);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-kill-at-step"))]
         if let Err(e) = seal_migration::crash("after_activation") {
             // A crash here leaves the journal ahead of the file.
             self.vault_poisoned = true;

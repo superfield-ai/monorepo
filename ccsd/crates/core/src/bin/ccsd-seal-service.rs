@@ -20,6 +20,8 @@ fn run() -> Result<(), String> {
     let mut uid = unsafe { libc::getuid() };
     #[cfg(feature = "test-defeat-seal-service-binding")]
     let mut defeat = false;
+    #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+    let mut defeat_wait = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || {
@@ -33,18 +35,30 @@ fn run() -> Result<(), String> {
             "--allow-uid" => uid = value()?.parse().map_err(|_| "--allow-uid needs a UID")?,
             #[cfg(feature = "test-defeat-seal-service-binding")]
             "--test-defeat-binding-check" => defeat = true,
+            #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+            "--test-defeat-rotation-wait" => defeat_wait = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
     let (Some(dir), Some(socket)) = (dir, socket) else {
         return Err("usage: ccsd-seal-service --dir DIR --socket PATH [--allow-uid UID]".into());
     };
-    #[cfg_attr(not(feature = "test-defeat-seal-service-binding"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(
+            feature = "test-defeat-seal-service-binding",
+            feature = "test-defeat-seal-service-rotation-wait"
+        )),
+        allow(unused_mut)
+    )]
     let mut svc =
         SealService::open_or_create(&dir).map_err(|e| format!("cannot open {dir:?}: {e:?}"))?;
     #[cfg(feature = "test-defeat-seal-service-binding")]
     {
         svc.defeat_binding_check = defeat;
+    }
+    #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+    {
+        svc.defeat_rotation_wait = defeat_wait;
     }
     let listener = {
         let _ = std::fs::remove_file(&socket);
