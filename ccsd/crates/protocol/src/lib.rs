@@ -3051,9 +3051,9 @@ mod tests {
         let err = Frame::decode_payload(&p).unwrap_err();
         assert_eq!(err, DecodeError::UnsupportedVersion(2));
         assert_eq!(err.code(), ErrorCode::UnsupportedVersion);
-        let p = payload(&frame_value(1, 99, Value::Bytes(vec![])));
+        let p = payload(&frame_value(1, 100, Value::Bytes(vec![])));
         let err = Frame::decode_payload(&p).unwrap_err();
-        assert_eq!(err, DecodeError::UnknownMessageType(99));
+        assert_eq!(err, DecodeError::UnknownMessageType(100));
         assert_eq!(err.code(), ErrorCode::UnknownMessageType);
     }
 
