@@ -40,7 +40,7 @@ Evidence: `authority created in <dir>`. `ca.key` is mode 0600.
 superfield-platform cert issue --name $DNS_NAME --authority file:$CA_DIR --cert $TLS_CERT --key $TLS_KEY --ca-bundle $CA_BUNDLE
 ```
 
-Evidence: the last line reads `issued <name>: not_after: <date>`. Check the expiry without Platform:
+A host reached by address alone passes that address as `--name` (an IP address becomes an address entry of the certificate, and `platform/tests/stage3_acceptance.rs` does this). Evidence: the last line reads `issued <name>: not_after: <date>`. Check the expiry without Platform:
 
 ```sh
 openssl x509 -noout -enddate -in $TLS_CERT
@@ -165,7 +165,7 @@ Evidence: exit 0, which means the database is back at the snapshot. `deployments
 PLATFORM_DATA_DIR=$RUNTIME_ROOT/volumes/platform/data PLATFORM_BACKUP_KEY=$BACKUP_KEY superfield-platform restore $BACKUP_DIR
 ```
 
-Evidence: the last line reads `restore complete: ...`. The restored refs match the manifest. `platform/tests/stage3_acceptance.rs` (`criterion_4_a_restore_from_backup_serves_the_refs_on_the_deployed_edge`) proves it on a second edge.
+Evidence: the last line reads `restore complete: ...`. The restored refs match the manifest. `platform/tests/stage3_acceptance.rs` (`criterion_3_a_restore_from_backup_serves_the_refs_on_the_host_target`) proves it on a second edge of the host target.
 
 3. Start the edge on the restored volume.
 
