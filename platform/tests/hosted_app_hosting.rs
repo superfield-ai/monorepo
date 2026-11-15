@@ -48,7 +48,6 @@ use common::acceptance::{tenants, Target};
 use common::ccsd::Ccsd;
 use deployed::*;
 use host_target::*;
-use melt_pg::Connection;
 use melt_runtime::Digest;
 use serde_json::{json, Value};
 use support::*;
@@ -284,30 +283,13 @@ fn customer_apps_on_the_host_target_survive_a_restart_roll_back_and_export_telem
     let ccsd = Ccsd::start();
     let sf = PathBuf::from(env!("CARGO_BIN_EXE_sf"));
     let acme = enroll_tenant(&h, &api, &ccsd, &sf, "acme", &"a1".repeat(16));
-    // The seed made the `episodes` store and granted it to `platform_app`, the role the application's login is a
-    // member of (`seed.rs`). `melt init-host` made `app_rw` and did not make it a member, so until the operator does,
-    // the collector cannot write: it answers 503 and stores nothing. The operator's step comes after.
+    // The seed made the `episodes` store and made `app_rw`, the login `melt init-host` created, a member of
+    // `platform_app` (`seed.rs`). The collector stores the first span with no step by the operator.
     let probe = json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [{
         "traceId": "c3".repeat(16), "spanId": "d4".repeat(8), "name": "operator.probe", "kind": 1,
         "startTimeUnixNano": "1700000000000000000", "endTimeUnixNano": "1700000000000001000",
     }]}]}]});
     let ingest = token_text(&acme.ingest);
-    let r = api.call(
-        "POST",
-        "/v1/telemetry/v1/traces",
-        Some(&ingest),
-        Some(&probe),
-    );
-    assert_eq!(r.status, 503, "{}", r.text());
-    assert!(
-        r.text().contains("permission denied for schema episodes"),
-        "{}",
-        r.text()
-    );
-    let mut admin = Connection::connect(&h.db_options(APP_DB)).unwrap();
-    admin
-        .batch_execute(&format!("grant platform_app to {APP_ROLE}"))
-        .unwrap();
     let r = api.call(
         "POST",
         "/v1/telemetry/v1/traces",

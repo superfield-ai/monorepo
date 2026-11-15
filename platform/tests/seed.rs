@@ -485,6 +485,59 @@ fn the_app_role_cannot_change_the_audit_log_it_writes() {
     assert_eq!(audit_authority_faults(&mut app), Vec::<String>::new());
 }
 
+/// `melt init-host` made `app_rw` before the seed runs. The seed, run by an admin that is not a superuser, makes it a
+/// member of `platform_app`, so the telemetry collector can use the `episodes` store with no manual grant. A seed on
+/// a host with no `app_rw` still succeeds and grants nothing.
+#[test]
+fn the_seed_makes_the_init_host_login_a_member_of_platform_app() {
+    let pg = melt_runtime::testpg::start();
+    login(&pg, "seed_admin", "createrole");
+    pg.psql("create database no_login owner seed_admin")
+        .unwrap();
+    for _ in 0..2 {
+        let out = platform(&pg, "no_login", Some("seed"))
+            .env("MELT_DB_USER", "seed_admin")
+            .output()
+            .expect("seed runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let none = conn(&pg, "no_login")
+        .query("select 1 from pg_roles where rolname = 'app_rw'", &[])
+        .unwrap()
+        .rows;
+    assert!(none.is_empty(), "the test needs a cluster with no app_rw");
+
+    login(&pg, "app_rw", "");
+    pg.psql("create database with_login owner seed_admin")
+        .unwrap();
+    for _ in 0..2 {
+        let out = platform(&pg, "with_login", Some("seed"))
+            .env("MELT_DB_USER", "seed_admin")
+            .output()
+            .expect("seed runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let member = conn(&pg, "with_login")
+        .query(
+            "select pg_has_role('app_rw', 'platform_app', 'member')::text",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(member[0][0].as_deref(), Some("true"));
+    let mut app = connect_as(&pg, "app_rw", "with_login");
+    app.query("select count(*) from episodes.spans", &[])
+        .expect("app_rw reads the telemetry store");
+}
+
 #[test]
 fn defeat_run_giving_ownership_back_to_the_app_role_fails_the_check() {
     let pg = melt_runtime::testpg::start();
