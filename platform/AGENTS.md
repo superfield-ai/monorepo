@@ -6,7 +6,7 @@ This file holds instructions only. Platform's facts, decisions, and rules live i
 
 1. The root [AGENTS.md](../AGENTS.md). It gives the workctl and forgectl loop commands.
 2. [docs/engineering-strategy.md](../docs/engineering-strategy.md).
-3. Platform's canonical documents in [docs/](docs): `prd.md`, `onboarding.md`, `billing.md`, `architecture.md`, and `ui-scheme.md`.
+3. Platform's canonical documents in [docs/](docs): `prd.md`, `onboarding.md`, `billing.md`, `architecture.md`, `operator-runbook.md`, and `ui-scheme.md`.
 
 ## While you work
 
