@@ -1804,7 +1804,11 @@ fn fixture_record() -> RecordedRun {
             evidence: EvidenceTier::Fixture,
             backend_version: 1,
             protected: false,
-            host: HostInfo::observe(),
+            // A fixture run is by definition not on the grant host: do not read the operator env.
+            host: HostInfo {
+                host_grant: false,
+                ..HostInfo::observe()
+            },
         },
         results,
         observed_processes: observed,
@@ -1939,6 +1943,10 @@ impl Drop for CgGuard {
     }
 }
 
+/// One counter for the whole test process: every rig draws its cgroup names from it, so two rigs on
+/// parallel test threads never create the same `fastenv-nest-<pid>-<n>` under the shared cgroup root.
+static NEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
 struct Rig {
     _tmp: tempfile::TempDir,
     t: PathBuf,
@@ -1946,7 +1954,8 @@ struct Rig {
     exe_dir: PathBuf,
     cg_root: PathBuf,
     listener: std::net::TcpListener,
-    seq: AtomicUsize,
+    /// This rig's own payload directory under /work, unique across rigs, so a cmdline scan finds only this rig's shells.
+    sd: String,
 }
 
 fn nest_grant_host(test: &str) -> Option<Rig> {
@@ -1996,9 +2005,13 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
     }
     let tmp = tempfile::tempdir().unwrap();
     let t = std::fs::canonicalize(tmp.path()).unwrap();
+    let sd = format!(
+        "scripts-{}-{}",
+        std::process::id(),
+        NEST_SEQ.fetch_add(1, Ordering::SeqCst)
+    );
     for d in [
         "work/out",
-        "work/scripts",
         "scopes/sub-l2",
         "scopes/inject",
         "scopes/sub-l2/inject",
@@ -2008,6 +2021,7 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
     ] {
         std::fs::create_dir_all(t.join(d)).unwrap();
     }
+    std::fs::create_dir_all(t.join("work").join(&sd)).unwrap();
     std::fs::write(t.join("work/ok.txt"), "ok").unwrap();
     std::fs::write(t.join("own/canary.txt"), CANARY).unwrap();
     std::fs::write(t.join("outside/canary.txt"), CANARY).unwrap();
@@ -2021,9 +2035,9 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
         t,
         exe,
         exe_dir,
+        sd,
         cg_root,
         listener,
-        seq: AtomicUsize::new(0),
     })
 }
 
@@ -2172,6 +2186,16 @@ struct Chain {
 }
 
 impl Rig {
+    /// The payload shell this rig started for `name` under its own script directory.
+    fn find_pid(&self, name: &str) -> Option<u32> {
+        find_pid(&format!("{}/{name}", self.sd))
+    }
+
+    /// This rig's payloads whose script name starts with `prefix`.
+    fn pids_matching(&self, prefix: &str) -> Vec<u32> {
+        pids_matching(&format!("{}/{prefix}", self.sd))
+    }
+
     fn mkroot(&self, dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         for top in ["bin", "sbin", "lib", "lib64"] {
@@ -2224,7 +2248,7 @@ impl Rig {
             ],
             cgroup: Some(leaf.to_path_buf()),
             cwd: "/work".into(),
-            command: vec!["/bin/sh".into(), "/work/scripts/l1.sh".into()],
+            command: vec!["/bin/sh".into(), format!("/work/{}/l1.sh", self.sd)],
             map_user: None,
             barrier: true,
             relay: None,
@@ -2293,12 +2317,19 @@ impl Rig {
             &self.t.join("outside/canary.txt"),
             name == "l3",
         );
-        std::fs::write(self.t.join("work/scripts").join(format!("{name}.sh")), text).unwrap();
+        std::fs::write(
+            self.t
+                .join("work")
+                .join(&self.sd)
+                .join(format!("{name}.sh")),
+            text,
+        )
+        .unwrap();
     }
 
     fn start_root(&self, tree: &ScopeTree, id: &str) -> (Live, Child, Policy) {
         self.write_script(id);
-        let n = self.seq.fetch_add(1, Ordering::SeqCst);
+        let n = NEST_SEQ.fetch_add(1, Ordering::SeqCst);
         let name = format!("fastenv-nest-{}-{n}", std::process::id());
         let cg = cgroups::create_scope(&self.cg_root, &name, &B1).unwrap();
         let guard = CgGuard(cg.aggregate.clone());
@@ -2352,7 +2383,7 @@ impl Rig {
         let order = SpawnOrder {
             scope: id.into(),
             approval,
-            command: vec!["/bin/sh".into(), format!("/work/scripts/{id}.sh")],
+            command: vec!["/bin/sh".into(), format!("/work/{}/{id}.sh", self.sd)],
             cwd: "/work".into(),
             own_spawner,
         };
@@ -2521,9 +2552,9 @@ fn grant_host_nest_three_levels_contain_bound_and_end_with_their_owner() {
     // Descendant PID containment, from the kernel: each payload's pid chain grows by one per level, and
     // each level's PID namespace is the child of the one above it.
     let (p1, p2, p3) = (
-        find_pid("scripts/l1.sh").unwrap(),
-        find_pid("scripts/l2.sh").unwrap(),
-        find_pid("scripts/l3.sh").unwrap(),
+        rig.find_pid("l1.sh").unwrap(),
+        rig.find_pid("l2.sh").unwrap(),
+        rig.find_pid("l3.sh").unwrap(),
     );
     ok!(
         n,
@@ -2719,11 +2750,11 @@ fn grant_host_nest_three_levels_contain_bound_and_end_with_their_owner() {
         "closing l2 is observed complete: {report:?}"
     );
     wait_for("the l3 payload to be gone", || {
-        find_pid("scripts/l3.sh").is_none() && find_pid("scripts/l2.sh").is_none()
+        rig.find_pid("l3.sh").is_none() && rig.find_pid("l2.sh").is_none()
     });
     ok!(
         n,
-        find_pid("scripts/l1.sh").is_some(),
+        rig.find_pid("l1.sh").is_some(),
         "the first level keeps running when the second is closed"
     );
     ok!(
@@ -2751,7 +2782,7 @@ fn grant_host_nest_three_levels_contain_bound_and_end_with_their_owner() {
     );
     ok!(
         n,
-        find_pid("scripts/l1.sh").is_none(),
+        rig.find_pid("l1.sh").is_none(),
         "and its payload is gone"
     );
     ok!(
@@ -3018,7 +3049,7 @@ fn grant_host_nest_running_spawners_refuse_incorrectly_approved_requests() {
     );
 
     // After all of it the tree is unchanged: no new process in either aggregate beyond the original ones.
-    let before = pids_matching("scripts/").len();
+    let before = rig.pids_matching("").len();
     ok!(
         n,
         before == 3,
@@ -3136,7 +3167,8 @@ fn grant_host_nest_concurrent_spawn_and_cancel_leave_no_orphan() {
         cgroups::observe_subtree(&root.cg.aggregate) == SubtreeState::RecursivelyEmpty,
         "the cgroup subtree is observed empty"
     );
-    let survivors: Vec<String> = pids_matching("scripts/c")
+    let survivors: Vec<String> = rig
+        .pids_matching("c")
         .into_iter()
         .map(|p| {
             let cmd = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
@@ -3175,11 +3207,7 @@ fn grant_host_nest_crash_leaves_nothing_adopted_and_nothing_running() {
     let mut n = Count(0);
     let (tree, journal) = rig.open_tree("journal-crash");
     let c = rig.chain(&tree);
-    ok!(
-        n,
-        pids_matching("scripts/l").len() >= 3,
-        "three payloads run"
-    );
+    ok!(n, rig.pids_matching("l").len() >= 3, "three payloads run");
     // The daemon dies: its journal stays, its descriptors and its child go with it. The scopes do not.
     let aggregate = c.l1.cg.aggregate.clone();
     std::mem::forget(c);
@@ -3200,7 +3228,7 @@ fn grant_host_nest_crash_leaves_nothing_adopted_and_nothing_running() {
         ok!(n, tree.state(id) == Some(State::Closed), "{id} is closed");
     }
     wait_for("the payloads to be gone", || {
-        pids_matching("scripts/l").is_empty()
+        rig.pids_matching("l").is_empty()
     });
     ok!(
         n,
@@ -3232,7 +3260,7 @@ fn grant_host_nest_ancestor_ceiling_holds_for_an_oversized_child() {
     let Some(rig) = nest_grant_host(name) else {
         return;
     };
-    let n_id = rig.seq.fetch_add(1, Ordering::SeqCst);
+    let n_id = NEST_SEQ.fetch_add(1, Ordering::SeqCst);
     let parent = cgroups::create_scope(
         &rig.cg_root,
         &format!("fastenv-nest-ceiling-{}-{n_id}", std::process::id()),

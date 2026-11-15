@@ -36,6 +36,12 @@ fn catalog_with(d: &str) -> Catalog {
                      "command":["/task","hang"],"memory_bytes":268435456,"pids":64,"deadline_secs":30}},
             "real_ok": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/bin/sh","-c","exit 0"],"memory_bytes":268435456,"pids":64,"deadline_secs":30}},
+            "real_print": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                     "command":["/bin/sh","-c","echo OUT-task-marker; echo ERR-task-marker >&2; exit 0"],
+                     "memory_bytes":268435456,"pids":64,"deadline_secs":30}},
+            "real_flood": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                     "command":["/bin/sh","-c","i=0; while [ $i -lt 4000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo END-flood-marker; exit 0"],
+                     "memory_bytes":268435456,"pids":64,"deadline_secs":60}},
             "src":  {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","hang"],"memory_bytes":268435456,"deadline_secs":30,
                      "source_mount":"/workspace"}},
@@ -995,6 +1001,49 @@ fn fastenv_bin() -> PathBuf {
 
 const PRINCIPAL: &str = "platform-worker";
 
+/// The capture spool bound the helper configures. A task that prints more than this gets a counted gap line.
+const CAPTURE_BOUND: u64 = 16 * 1024;
+
+/// The decoded `task.log` artifact of a report.
+fn task_log(r: &Report) -> String {
+    let a = r
+        .artifacts
+        .iter()
+        .find(|a| a.name == "task.log")
+        .unwrap_or_else(|| panic!("no task.log: {r:?}"));
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&a.content_base64)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Run one catalog operation to its end on a real imaged server and answer its report.
+fn run_real(
+    s: &RealServer,
+    tag: &str,
+    n: u32,
+    operation: &str,
+) -> (Env, TaskExecutor, String, Report) {
+    let (e, _) = env(tag);
+    let grants = Arc::new(s.grants(SESSION, &e.root));
+    let exec = TaskExecutor::granted(
+        grants,
+        e.root.clone(),
+        catalog_with(s.served.strip_prefix("sha256:").unwrap()),
+    );
+    let id = real_job(n);
+    assert_eq!(exec.submit(&op(&e, &id, operation)), Submit::Accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let mut r = report_of(&exec, &id);
+    while r.status == "running" && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+        r = report_of(&exec, &id);
+    }
+    (e, exec, id, r)
+}
+
 /// A real `fastenv serve --wire-config` with the operator socket and one recorded controller. `None` where this
 /// host delegates no cgroup subtree, which the test then names as not run.
 struct RealServer {
@@ -1014,17 +1063,27 @@ struct RealServer {
 
 impl RealServer {
     fn start(tag: &str, job_prefix: &str) -> Option<RealServer> {
-        Self::start_with(tag, job_prefix, false)
+        Self::start_with(tag, job_prefix, false, Some(CAPTURE_BOUND))
     }
 
     /// A real server with the installed launcher and an `images` block over a local authorized registry that
     /// serves one pinned layer (`/bin/sh` and its shared objects, built from this host's files) under `r/t`.
     fn start_imaged(tag: &str, job_prefix: &str) -> Option<RealServer> {
-        Self::start_with(tag, job_prefix, true)
+        Self::start_with(tag, job_prefix, true, Some(CAPTURE_BOUND))
+    }
+
+    /// As `start_imaged`, with the operator config's `capture` section left out (the defeat run).
+    fn start_imaged_without_capture(tag: &str, job_prefix: &str) -> Option<RealServer> {
+        Self::start_with(tag, job_prefix, true, None)
     }
 
     #[allow(clippy::zombie_processes)]
-    fn start_with(tag: &str, job_prefix: &str, imaged: bool) -> Option<RealServer> {
+    fn start_with(
+        tag: &str,
+        job_prefix: &str,
+        imaged: bool,
+        capture: Option<u64>,
+    ) -> Option<RealServer> {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         fs::create_dir_all(&base).unwrap();
         let dir = base.join(format!(
@@ -1074,6 +1133,10 @@ impl RealServer {
         });
         if imaged {
             config["images"] = images;
+        }
+        // The capture section: without it the daemon drains and discards a job's output and serves no `logs`.
+        if let Some(bound) = capture {
+            config["capture"] = json!({"max_raw_bytes": bound});
         }
         fs::write(&cfg, config.to_string()).unwrap();
         // The domain watchdog enforces a job's deadline. Without it the server refuses a job that has one.
@@ -1515,4 +1578,98 @@ fn defeat_run_real_server_a_spec_with_an_unbounded_limit_is_refused_by_name() {
         .unwrap()
         .start(&real_spec(&b, Some(DEFAULT_TASK_DISK_BYTES)));
     assert!(started.is_ok(), "{started:?}");
+}
+
+// ---- a task's program output in task.log, on the real server (feature `platform-task-program-output-in-task-log`) ----
+
+#[test]
+fn real_server_a_tasks_stdout_and_stderr_are_in_its_task_log_and_only_its_own_token_reads_them() {
+    let Some(s) = RealServer::start_imaged("print", "op-") else {
+        return;
+    };
+    let (_e, exec, _id, r) = run_real(&s, "real-print", 21, "real_print");
+    assert_eq!(r.status, "succeeded", "{r:?}");
+    assert!(clean(&r), "{r:?}");
+    let log = task_log(&r);
+    assert!(
+        log.contains("OUT-task-marker"),
+        "stdout is in task.log: {log:?}"
+    );
+    assert!(
+        log.contains("ERR-task-marker"),
+        "stderr is in task.log: {log:?}"
+    );
+    // Another request id (another project's, which this executor never held) is absent, not a copy of this log.
+    assert!(matches!(exec.query(&real_job(22)).unwrap(), Lookup::Absent));
+    // Another job's token is refused by the logs stream for this job's incarnation.
+    let res: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&r.artifacts[0].content_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    let inc = res["incarnation"]
+        .as_str()
+        .expect("an incarnation")
+        .to_string();
+    let (e2, _) = env("real-print-other");
+    let other = s
+        .grants(SESSION, &e2.root)
+        .host(&real_job(23), 100)
+        .unwrap();
+    let err = other
+        .logs(&inc)
+        .expect_err("another job's token reads no log");
+    assert!(err.to_string().contains("scope-denied"), "{err}");
+}
+
+#[test]
+fn real_server_output_past_the_capture_bound_is_a_counted_gap_in_task_log_and_the_task_completes() {
+    let Some(s) = RealServer::start_imaged("flood", "op-") else {
+        return;
+    };
+    let (_e, _x, _id, r) = run_real(&s, "real-flood", 31, "real_flood");
+    assert_eq!(r.status, "succeeded", "{r:?}");
+    let log = task_log(&r);
+    assert!(
+        log.len() < 200_000,
+        "the log stays bounded: {} bytes",
+        log.len()
+    );
+    // Each gap line counts the bytes it dropped, as the fastenv capture test sums them.
+    let gaps: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("[fastenv: gap") && l.contains("bytes not captured"))
+        .collect();
+    assert!(
+        !gaps.is_empty(),
+        "no counted gap line in {} bytes",
+        log.len()
+    );
+    let n: u64 = gaps
+        .iter()
+        .map(|g| {
+            g.rsplit(", ")
+                .next()
+                .and_then(|t| t.split(' ').next())
+                .and_then(|t| t.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("no byte count in {g:?}"))
+        })
+        .sum();
+    assert!(n > 100_000, "the gaps count the dropped bytes: {gaps:?}");
+}
+
+#[test]
+fn defeat_run_real_server_a_config_with_no_capture_section_puts_no_program_output_in_task_log() {
+    let Some(s) = RealServer::start_imaged_without_capture("nocap", "op-") else {
+        return;
+    };
+    let (_e, _x, _id, r) = run_real(&s, "real-nocap", 41, "real_print");
+    // The task still runs to its end, but its output is drained and discarded, so the marker test would fail.
+    assert_eq!(r.status, "succeeded", "{r:?}");
+    let log = task_log(&r);
+    assert!(
+        !log.contains("OUT-task-marker") && !log.contains("ERR-task-marker"),
+        "{log:?}"
+    );
 }
