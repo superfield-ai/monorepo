@@ -42,7 +42,11 @@ fn arr<const N: usize>(s: &str) -> [u8; N] {
 
 fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
     let get = |k: &str| m.get(k).cloned().unwrap_or_else(|| panic!("missing {k}"));
-    let seed_text = std::fs::read_to_string(get("--seed-file")).expect("seed");
+    let seed_text = ccsd_core::artifacts::read_secret_file(std::path::Path::new(&get("--seed-file")))
+        .unwrap_or_else(|e| {
+            eprintln!("seed file refused: {e}");
+            std::process::exit(2)
+        });
     let issuer = ReceiptIssuer::from_seed(&arr::<32>(seed_text.trim()), arr(&get("--key-id")))
         .expect("seed");
     // The audit keys come from core's socket, whose peer must run as

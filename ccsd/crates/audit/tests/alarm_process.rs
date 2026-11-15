@@ -86,6 +86,8 @@ impl Rig {
         let vdir = root.join("v");
         private(&vdir);
         std::fs::write(vdir.join("seed"), hex(&[5; 32])).unwrap();
+        std::fs::set_permissions(vdir.join("seed"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
         std::fs::write(vdir.join("key"), hex(&[0; 65])).unwrap();
         private(&vdir.join("state"));
         Rig {
