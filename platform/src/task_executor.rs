@@ -77,6 +77,9 @@ use crate::requests::SnapshotManifest;
 /// The seconds after the deadline that the job may live before this module stops it itself. The provider
 /// enforces the deadline first. This is the backstop that leaves no child behind a provider that did not.
 pub const DEADLINE_GRACE_SECS: u64 = 10;
+
+/// How many seconds before the recorded deadline a kill exit (137 or 143) still counts as the deadline.
+const DEADLINE_KILL_SLACK_SECS: u64 = 10;
 /// The grace the provider gives a stopping job before it kills it.
 const STOP_GRACE_SECS: u64 = 5;
 const MAX_DEADLINE_SECS: u64 = 3600;
@@ -1370,6 +1373,22 @@ impl TaskExecutor {
                 }
                 match exit {
                     JobExit::Code(0) => self.finish(r, "succeeded", None, Some(exit), logs, none),
+                    // The real server reports a job its watchdog killed as `128 + signal` (143 for SIGTERM, 137
+                    // for SIGKILL), not as a signal. Its timer starts at activation, before `started_unix` is
+                    // read, so the kill may come a little before this module's deadline: the slack covers it.
+                    JobExit::Code(c @ (137 | 143))
+                        if r.deadline_stopped
+                            || self.now() + DEADLINE_KILL_SLACK_SECS >= r.deadline_unix() =>
+                    {
+                        self.finish(
+                            r,
+                            "failed",
+                            Some("task_deadline_exceeded".into()),
+                            Some(JobExit::Code(c)),
+                            logs,
+                            none,
+                        )
+                    }
                     JobExit::Code(c) => self.finish(
                         r,
                         "failed",
