@@ -23,6 +23,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::proxy_events::{Counted, EventGuard, EventSink, EventTally};
 use zeroize::Zeroizing;
 
 /// Default maximum buffer size for request head and body.
@@ -165,6 +167,7 @@ pub struct ProxyServer {
     config: Arc<ProxyConfig>,
     ca: Arc<PerRunCa>,
     running: Arc<AtomicBool>,
+    events: Option<Arc<EventSink>>,
 }
 
 impl ProxyServer {
@@ -175,7 +178,14 @@ impl ProxyServer {
             config: Arc::new(config),
             ca: Arc::new(ca),
             running: Arc::new(AtomicBool::new(true)),
+            events: None,
         })
+    }
+
+    /// Reports one `ProxyEvent` per request to the monitor (`proxy_emit`).
+    pub fn with_events(mut self, sink: EventSink) -> Self {
+        self.events = Some(Arc::new(sink));
+        self
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -190,7 +200,8 @@ impl ProxyServer {
             };
             let config = Arc::clone(&self.config);
             let ca = Arc::clone(&self.ca);
-            tokio::spawn(handle_connection(stream, peer_addr, config, ca));
+            let events = self.events.clone();
+            tokio::spawn(handle_connection(stream, peer_addr, config, ca, events));
         }
         Ok(())
     }
@@ -201,13 +212,16 @@ async fn handle_connection(
     _peer_addr: SocketAddr,
     config: Arc<ProxyConfig>,
     ca: Arc<PerRunCa>,
+    events: Option<Arc<EventSink>>,
 ) {
+    let (_event, tally) = EventGuard::new(events, config.session_id);
     let deadline = Instant::now() + config.read_deadline;
     let (mut buf, head_len) =
         match read_head(&mut client_stream, Vec::new(), &config, deadline).await {
             Ok(v) => v,
             Err(failure) => {
                 if let Some(resp) = failure.response() {
+                    tally.written(resp);
                     let _ = client_stream.write_all(resp).await;
                 }
                 return;
@@ -218,23 +232,27 @@ async fn handle_connection(
     if buf.starts_with(b"CONNECT ") {
         if buf.len() != head_len {
             // Nothing may follow the CONNECT head before the 200 is sent.
-            let _ = client_stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nbytes after the CONNECT head\r\n")
-                .await;
+            let resp: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nbytes after the CONNECT head\r\n";
+            tally.written(resp);
+            let _ = client_stream.write_all(resp).await;
             return;
         }
-        handle_connect_tunnel(client_stream, &buf, config, ca).await;
+        handle_connect_tunnel(client_stream, &buf, config, ca, tally).await;
     } else {
         // Direct HTTP/1.1 forward proxy request
         if let Err(failure) =
             read_body(&mut client_stream, &mut buf, head_len, &config, deadline).await
         {
             if let Some(resp) = failure.response() {
+                tally.written(resp);
                 let _ = client_stream.write_all(resp).await;
             }
             return;
         }
-        handle_direct_http(client_stream, &buf, config).await;
+        tally.request_bytes(buf.len());
+        tally.raw_request_for_defeat_run(&buf);
+        let client_stream = Counted::new(client_stream, tally.clone());
+        handle_direct_http(client_stream, &buf, config, tally).await;
     }
 }
 
@@ -510,10 +528,12 @@ async fn handle_connect_tunnel(
     initial_data: &[u8],
     config: Arc<ProxyConfig>,
     ca: Arc<PerRunCa>,
+    tally: EventTally,
 ) {
     let header_str = match std::str::from_utf8(initial_data) {
         Ok(s) => s,
         Err(_) => {
+            tally.written(b"HTTP/1.1 400 Bad Request\r\n\r\n");
             let _ = client_stream
                 .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 .await;
@@ -526,6 +546,7 @@ async fn handle_connect_tunnel(
     };
     let parts: Vec<&str> = first_line.split_whitespace().collect();
     if parts.len() < 2 || parts[0] != "CONNECT" {
+        tally.written(b"HTTP/1.1 400 Bad Request\r\n\r\n");
         let _ = client_stream
             .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             .await;
@@ -534,8 +555,14 @@ async fn handle_connect_tunnel(
     let target = parts[1].to_string();
     let host = target.split(':').next().unwrap_or(&target).to_string();
 
+    // Only an operator-allowed target is ever kept for the event.
+    if config.allowed_destinations.contains(&target) {
+        tally.allowed_destination(&target);
+    }
+
     // Check destination against allowed policy
     if !config.defeat_destination && !config.allowed_destinations.contains(&target) {
+        tally.written(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nDestination not permitted by policy\r\n");
         let _ = client_stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nDestination not permitted by policy\r\n")
             .await;
@@ -566,7 +593,7 @@ async fn handle_connect_tunnel(
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let mut tls_client = match acceptor.accept(client_stream).await {
-        Ok(s) => s,
+        Ok(s) => Counted::new(s, tally.clone()),
         Err(_) => return,
     };
 
@@ -592,6 +619,8 @@ async fn handle_connect_tunnel(
         return;
     }
     let raw_request = &req_buf[..];
+    tally.request_bytes(raw_request.len());
+    tally.raw_request_for_defeat_run(raw_request);
 
     let conn = Connection {
         tunnel_target: Some(target.clone()),
@@ -685,9 +714,10 @@ async fn handle_connect_tunnel(
 }
 
 async fn handle_direct_http(
-    mut client_stream: TcpStream,
+    mut client_stream: Counted<TcpStream>,
     initial_data: &[u8],
     config: Arc<ProxyConfig>,
+    tally: EventTally,
 ) {
     let conn = Connection {
         tunnel_target: None,
@@ -711,6 +741,10 @@ async fn handle_direct_http(
     };
 
     let target = format!("{}:{}", vreq.host(), vreq.port());
+    // Only an operator-allowed target is ever kept for the event.
+    if config.allowed_destinations.contains(&target) {
+        tally.allowed_destination(&target);
+    }
     if !config.defeat_destination && !config.allowed_destinations.contains(&target) {
         let _ = client_stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nDestination not permitted by policy\r\n")

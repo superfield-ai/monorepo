@@ -494,3 +494,26 @@ fn defeat_run_a_queue_that_drops_silently_loses_bytes_and_says_nothing() {
     );
     assert!(d.health(1_000).is_healthy());
 }
+
+#[test]
+fn a_transport_loss_is_a_zero_byte_gap_the_receipt_must_name() {
+    let stream = ProxyStream::new(1 << 16);
+    let mut s = open(&stream);
+    stream.push_event(&ev(1)).unwrap();
+    stream.record_transport_loss(3);
+    stream.record_transport_loss(0);
+    stream.push_event(&ev(5)).unwrap();
+    let b = s.read_batch(MAX_BATCH_BYTES).unwrap();
+    assert_eq!(b.gaps.len(), 1, "zero events record nothing");
+    assert_eq!(b.gaps[0].kind, GapKind::Overflow);
+    assert_eq!(b.gaps[0].bytes_lost, 0);
+    let c = s.coverage();
+    assert_eq!(c.dropped_events, 3);
+    assert!(!c.complete);
+    // The cursor cannot pass the gap until the receipt names it.
+    let mut unnamed = receipt_for(&b);
+    unnamed.gaps_acknowledged.clear();
+    assert_eq!(s.ack(&unnamed), Err(SourceFault::GapNotAcknowledged));
+    s.ack(&receipt_for(&b)).unwrap();
+    assert!(!s.coverage().complete, "complete never comes back");
+}
