@@ -1,6 +1,6 @@
 //! Unit tests of the task executor. Evidence class: ADVISORY. The executor runs the real `NativeJobs` over
 //! `melt_runtime::native_job_fixture::FixtureProvider`, a stateful provider fixture. No container, no fastenv
-//! server and no real task image ran. The customer-journey test (`platform/tests/task_requests.rs`) runs the
+//! server and no real task image ran (the `real_server_*` rows run a real `fastenv serve`). The customer-journey test (`platform/tests/task_requests.rs`) runs the
 //! same pieces behind the Platform binary and its public API.
 
 use std::path::PathBuf;
@@ -18,7 +18,11 @@ const SNAP: &str = "cccccccc-1111-4111-8111-000000000003";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn catalog() -> Catalog {
-    let d = "ab".repeat(32);
+    catalog_with(&"ab".repeat(32))
+}
+
+/// The catalog with every task naming the image digest `d` (64 hex characters).
+fn catalog_with(d: &str) -> Catalog {
     Catalog::parse(&format!(
         r#"{{"operations": {{
             "ok":   {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
@@ -1061,11 +1065,26 @@ struct RealServer {
     operator: PathBuf,
     /// The controller's own token: its recorded grant, which names no job.
     shared: PathBuf,
+    /// The authorized registry stand-in, when this server was started with a task image.
+    registry: Option<melt_runtime::testregistry::RegistryStandIn>,
+    /// The digest the registry serves, and one it does not (both are in the controller's allowed images).
+    served: String,
+    unserved: String,
 }
 
 impl RealServer {
-    #[allow(clippy::zombie_processes)]
     fn start(tag: &str, job_prefix: &str) -> Option<RealServer> {
+        Self::start_with(tag, job_prefix, false)
+    }
+
+    /// A real server with the installed launcher and an `images` block over a local authorized registry that
+    /// serves one pinned layer (`/bin/sh` and its shared objects, built from this host's files) under `r/t`.
+    fn start_imaged(tag: &str, job_prefix: &str) -> Option<RealServer> {
+        Self::start_with(tag, job_prefix, true)
+    }
+
+    #[allow(clippy::zombie_processes)]
+    fn start_with(tag: &str, job_prefix: &str, imaged: bool) -> Option<RealServer> {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         fs::create_dir_all(&base).unwrap();
         let dir = base.join(format!(
@@ -1077,28 +1096,49 @@ impl RealServer {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         }
-        let digest = format!("sha256:{}", "ab".repeat(32));
+        let unserved = format!("sha256:{}", "ab".repeat(32));
+        let mut served = unserved.clone();
+        let mut registry = None;
+        let mut images = json!(null);
+        if imaged {
+            // A short directory: a socket address holds 107 bytes.
+            let rd = base.join(format!(
+                "rg-{}-{}",
+                std::process::id(),
+                &uuid::Uuid::new_v4().to_string()[..6]
+            ));
+            fs::create_dir_all(&rd).unwrap();
+            let mut reg = melt_runtime::testregistry::RegistryStandIn::start(&rd).unwrap();
+            reg.remove_on_drop(rd.clone());
+            let layer = melt_runtime::testregistry::job_root_layer(&["/bin/sh"]).unwrap();
+            served = reg.serve("r/t", &layer).unwrap();
+            images = json!({
+                "cache_dir": dir.join("cache"), "registry_socket": reg.socket(), "policy_revision": 1,
+                "principals": {PRINCIPAL: ["r/t"]},
+                "max_bytes": 1u64 << 30, "max_files": 100_000, "max_secs": 120,
+            });
+            registry = Some(reg);
+        }
         let cfg = dir.join("operator.json");
-        fs::write(
-            &cfg,
-            json!({
-                "state_dir": dir.join("op"),
-                "volumes": {"dir": dir.join("volumes")},
-                "controllers": {PRINCIPAL: {
-                    "ops": ["create","prepare","activate","stop","remove","status","operation","capabilities","events","logs"],
-                    "deployments": ["platform-tasks"],
-                    "images": [digest],
-                    "profiles": ["native-worker"],
-                    "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
-                                 "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
-                    "job_prefix": job_prefix, "job_max_ttl_secs": 3600,
-                    "volume_prefixes": ["src-", "out-"],
-                    "volume_max_bytes": 4u64 << 30, "volume_max_inodes": 1_000_000,
-                }},
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let mut config = json!({
+            "state_dir": dir.join("op"),
+            "volumes": {"dir": dir.join("volumes")},
+            "controllers": {PRINCIPAL: {
+                "ops": ["create","prepare","activate","stop","remove","status","operation","capabilities","events","logs"],
+                "deployments": ["platform-tasks"],
+                "images": [served, unserved],
+                "profiles": ["native-worker"],
+                "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                             "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+                "job_prefix": job_prefix, "job_max_ttl_secs": 3600,
+                "volume_prefixes": ["src-", "out-"],
+                "volume_max_bytes": 4u64 << 30, "volume_max_inodes": 1_000_000,
+            }},
+        });
+        if imaged {
+            config["images"] = images;
+        }
+        fs::write(&cfg, config.to_string()).unwrap();
         // The domain watchdog enforces a job's deadline. Without it the server refuses a job that has one.
         let watchdog = Command::new(fastenv_bin())
             .arg("watchdog")
@@ -1164,6 +1204,9 @@ impl RealServer {
             v1,
             operator,
             shared,
+            registry,
+            served,
+            unserved,
         })
     }
 
@@ -1235,7 +1278,7 @@ impl JobGrants for Spy {
 
 #[test]
 fn real_server_a_task_runs_under_its_own_grant_and_the_grant_is_revoked_at_its_end() {
-    let Some(s) = RealServer::start("own", "op-") else {
+    let Some(s) = RealServer::start_imaged("own", "op-") else {
         return;
     };
     let (e, _) = env("real-own");
@@ -1244,15 +1287,18 @@ fn real_server_a_task_runs_under_its_own_grant_and_the_grant_is_revoked_at_its_e
         dir: s.dir.clone(),
         copies: StdMutex::default(),
     });
-    let exec = TaskExecutor::granted(spy.clone(), e.root.clone(), catalog());
+    // Every task names the digest the authorized registry serves (the one-layer image holding /bin/sh).
+    let exec = TaskExecutor::granted(
+        spy.clone(),
+        e.root.clone(),
+        catalog_with(s.served.strip_prefix("sha256:").unwrap()),
+    );
     let (a, b) = (real_job(1), real_job(2));
     assert_eq!(exec.submit(&op(&e, &a, "real_ok")), Submit::Accepted);
     let r = report_of(&exec, &a);
-    // The catalog job passes the real server's admission of its limits (it declares memory, cpus, pids and
-    // disk) and starts under its own token. This RealServer has no image registry and no launcher
-    // (`images` is not configured), so the job has no root filesystem and its command is not found: the
-    // server reports exit 127. That is the honest end state here. A task that completes needs a task image
-    // served by an authorized registry (feature `platform-task-image-on-real-fastenv`).
+    // The catalog job passes the real server's admission of its limits and of its image: the digest is served
+    // by the authorized registry stand-in, the installed launcher mounts the pinned tree as the job's root,
+    // and `/bin/sh -c "exit 0"` runs in it and completes.
     let why = r.error.clone().unwrap_or_default();
     assert!(
         !why.contains("unbounded-limit") && !why.contains("limits.disk_bytes"),
@@ -1264,8 +1310,30 @@ fn real_server_a_task_runs_under_its_own_grant_and_the_grant_is_revoked_at_its_e
             && !why.contains("task_grant_refused"),
         "{why}"
     );
-    assert_eq!(r.status, "failed", "{r:?}");
-    assert_eq!(why, "task_exit_nonzero: 127", "{r:?}");
+    assert_eq!(r.status, "succeeded", "{r:?}");
+    assert_eq!(r.error, None, "{r:?}");
+    assert!(clean(&r), "{r:?}");
+    let names: Vec<_> = r.artifacts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["task-result.json", "task.log"], "{r:?}");
+    let res: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&r.artifacts[0].content_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res["exit"]["code"], 0, "{res}");
+    assert_eq!(
+        res["image_digest"], s.served,
+        "the result names the pinned digest: {res}"
+    );
+    // The registry was asked for exactly that digest, and described it to the server.
+    let asked = s.registry.as_ref().unwrap().answered();
+    assert!(
+        asked
+            .iter()
+            .any(|a| a.digest == s.served && a.outcome == "described"),
+        "{asked:?}"
+    );
     // The task ended, so its grant is revoked: the token Platform used is refused afterwards, by name.
     let copies = spy.copies.lock().unwrap().clone();
     assert_eq!(copies.len(), 1, "one grant, for the one job");
@@ -1442,6 +1510,52 @@ fn real_spec(id: &str, disk: Option<u64>) -> JobSpec {
         source_mount: None,
         output_mount: None,
         broker_mount: None,
+    }
+}
+
+#[test]
+fn defeat_run_real_server_a_digest_the_registry_does_not_serve_is_refused_by_name_and_starts_nothing(
+) {
+    let Some(s) = RealServer::start_imaged("noimg", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-noimg");
+    let spy = Arc::new(Spy {
+        inner: s.grants(SESSION, &e.root),
+        dir: s.dir.clone(),
+        copies: StdMutex::default(),
+    });
+    // The digest is one the controller may use (it is in its allowed images) but the registry does not serve.
+    let exec = TaskExecutor::granted(
+        spy.clone(),
+        e.root.clone(),
+        catalog_with(s.unserved.strip_prefix("sha256:").unwrap()),
+    );
+    let a = real_job(61);
+    // The server's image admission refuses the digest by name, before any code runs: the submit is refused
+    // and no task result with an exit exists.
+    match exec.submit(&op(&e, &a, "real_ok")) {
+        Submit::Refused { detail, .. } => assert!(
+            detail.contains("image: not-found") && detail.contains("image-admission"),
+            "{detail}"
+        ),
+        other => panic!("an unserved digest must be refused by name: {other:?}"),
+    }
+    let asked = s.registry.as_ref().unwrap().answered();
+    assert!(
+        asked
+            .iter()
+            .any(|x| x.digest == s.unserved && x.outcome != "described"),
+        "the registry refused the digest: {asked:?}"
+    );
+    assert!(
+        !asked.iter().any(|x| x.outcome == "described"),
+        "the registry described nothing: {asked:?}"
+    );
+    // Whatever grant the attempt took is revoked.
+    for (job, token) in spy.copies.lock().unwrap().clone() {
+        let after = answer_under(&s, &token, &job);
+        assert!(after.contains("grant-revoked"), "{after}");
     }
 }
 
