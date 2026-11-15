@@ -90,7 +90,11 @@ pub enum Action {
     /// effect ordered, a step settled, or aborted, or the refusal. `session_id`
     /// holds the job id and `detail` binds the job, both versions, the new
     /// state and the deadline. Never a secret or a handle.
-    RotationStep = 28,
+    RotationStep = 29,
+    /// A GitHub App JWT signing input signed with the App key core holds
+    /// (ADR 0002), or the refusal. `detail` is the SHA-256 of the signing
+    /// input, which holds no secret: it is the unsigned JWT header and claims.
+    AppJwtSign = 28,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

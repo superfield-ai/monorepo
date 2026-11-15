@@ -65,6 +65,8 @@ use crate::policy::{self, Denial, Mode, Policy, PolicyError};
 use crate::seal::SoftwareSeal;
 use crate::vault::{Vault, VaultFault};
 
+#[path = "app_jwt.rs"]
+mod app_jwt;
 #[path = "custody.rs"]
 mod custody;
 #[path = "db_ops.rs"]
@@ -87,6 +89,10 @@ mod rotation_ops;
 mod scram_verifier;
 #[path = "static_secret.rs"]
 mod static_secret;
+pub use app_jwt::{
+    check_lifetime, encode_app_key, parse_signing_input, AppJwtClaims, AppJwtFault,
+    APP_JWT_MAX_LIFETIME_SECS, APP_KEY_PROVIDER_PREFIX,
+};
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
@@ -195,6 +201,12 @@ pub struct Config {
     /// the old-version-stays-active rule.
     #[cfg(test)]
     pub(crate) defeat_rotation_canary: bool,
+    /// Test-only: skip the App JWT checks of [`Runtime::sign_app_jwt`] (shape,
+    /// `iss` and lifetime), so core signs any bytes a broker sends. The defeat
+    /// run of `tests/app_jwt_signer_process.rs` sets it (feature
+    /// `test-defeat-app-jwt-check`, this crate's own dev-dependency).
+    #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
+    pub defeat_app_jwt_check: bool,
     /// Test-only: skip every restart safeguard, to show what they prevent.
     #[cfg(test)]
     pub(crate) defeat_recovery: bool,
@@ -286,6 +298,8 @@ impl Config {
             clock: system_clock(),
             #[cfg(any(test, feature = "test-defeat-provider-validator"))]
             defeat_provider_validator: false,
+            #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
+            defeat_app_jwt_check: false,
             #[cfg(test)]
             defeat_rotation_journal: false,
             #[cfg(test)]
@@ -396,6 +410,8 @@ pub enum Refusal {
     Provider(ProviderFault),
     /// A rotation call was refused. See [`RotationFault`].
     Rotation(RotationFault),
+    /// An App JWT signature was refused. See [`AppJwtFault`].
+    AppJwt(AppJwtFault),
     /// A development-only weak path (ADR 0008: environment delivery or a
     /// socket release of a static secret's plaintext) asked for under a
     /// policy whose mode is not `Development`: a production profile never
@@ -426,6 +442,9 @@ pub(crate) mod code_map {
     /// `RotationFault` as `ROTATION_BASE + index`.
     pub const ROTATION_BASE: u16 = 80;
     pub const ROTATION_COUNT: u16 = 12;
+    /// `AppJwtFault` as `APP_JWT_BASE + index`.
+    pub const APP_JWT_BASE: u16 = 64;
+    pub const APP_JWT_COUNT: u16 = 6;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
@@ -435,7 +454,8 @@ pub(crate) mod code_map {
         assert!(SOURCE_PAUSED < SOURCE_FROZEN);
         assert!(SOURCE_FROZEN < MONITOR_BASE);
         assert!(MONITOR_BASE + MONITOR_COUNT <= PROVIDER);
-        assert!(PROVIDER < ROTATION_BASE);
+        assert!(PROVIDER < APP_JWT_BASE);
+        assert!(APP_JWT_BASE + APP_JWT_COUNT <= ROTATION_BASE);
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
         // The fixed codes 1 to 21 stay below the proxy range.
@@ -473,6 +493,7 @@ impl Refusal {
             Self::Monitor(f) => code_map::MONITOR_BASE + (*f as u16),
             Self::Provider(_) => code_map::PROVIDER,
             Self::Rotation(f) => code_map::ROTATION_BASE + (*f as u16),
+            Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
             Self::Unavailable => code_map::UNAVAILABLE,
         }
     }
@@ -1831,6 +1852,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::SourcePaused => 69,
             Refusal::SourceFrozen => 80,
             Refusal::Monitor(f) => 81 + *f as u16,
+            Refusal::AppJwt(f) => 90 + *f as u16,
             Refusal::Proxy(f) => 70 + *f as u16,
             _ => 0,
         }

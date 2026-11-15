@@ -18,12 +18,13 @@
 //!   one reserved is rejected. It is never truncated or relabeled.
 //!
 //! What is not implemented: any real provider wire adapter (the GitHub App
-//! installation token path of ADR 0002 needs HTTP, TLS and an RS256 App JWT
-//! signed by core) and `inspect` reconciliation of an ambiguous mint. The
-//! optional `stage_rotation`, `canary` and `retire` operations (ADR 0007) have
-//! a default body that reports `Unsupported`: an adapter that does not
-//! implement them cannot rotate, and core refuses its rotation by name. No
-//! real adapter implements them yet.
+//! installation token path of ADR 0002 is built in `provider_github.rs`, with
+//! its App JWT signed by core in `app_jwt.rs`, and proven against a fixture
+//! only) and `inspect` reconciliation of an ambiguous mint. The optional
+//! `stage_rotation`, `canary` and `retire` operations (ADR 0007) have a
+//! default body that reports `Unsupported`: an adapter that does not implement
+//! them cannot rotate, and core refuses its rotation by name. No real adapter
+//! implements them yet.
 
 use std::collections::BTreeSet;
 
