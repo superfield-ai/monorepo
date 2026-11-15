@@ -12,8 +12,12 @@ use std::collections::BTreeSet;
 
 use ccsd_protocol as p;
 
-use crate::provider::{MintIntent, MintReport, MintResult, RevokeOutcome, ScopeAssurance};
-use crate::runtime::{LeaseState, LeaseStatus, MintVerdict, RevokeOrder, RevokeState};
+use crate::provider::{
+    InspectReport, MintIntent, MintReport, MintResult, RevokeOutcome, ScopeAssurance,
+};
+use crate::runtime::{
+    InspectVerdict, LeaseState, LeaseStatus, MintVerdict, RevokeOrder, RevokeState,
+};
 use crate::runtime::{ProviderFault, Refusal};
 
 fn bad() -> Refusal {
@@ -100,6 +104,38 @@ pub fn verdict_to_wire(v: &MintVerdict) -> p::Message {
             revoke_required: false,
             exposure_until: *exposure_until,
         },
+    }
+}
+
+pub fn inspect_from_wire(
+    outcome: u8,
+    handle_digest: [u8; 32],
+    provider_expires_at: u64,
+) -> Result<InspectReport, Refusal> {
+    match outcome {
+        p::PROVIDER_INSPECT_ISSUED => Ok(InspectReport::Issued {
+            handle_digest,
+            provider_expires_at,
+        }),
+        p::PROVIDER_INSPECT_NOT_ISSUED => Ok(InspectReport::NotIssued),
+        p::PROVIDER_INSPECT_UNKNOWN => Ok(InspectReport::Unknown),
+        _ => Err(bad()),
+    }
+}
+
+pub fn inspect_verdict_to_wire(v: &InspectVerdict) -> p::Message {
+    let (kind, exposure_until) = match v {
+        InspectVerdict::Revoke { exposure_until } => {
+            (p::PROVIDER_INSPECT_VERDICT_REVOKE, *exposure_until)
+        }
+        InspectVerdict::Closed => (p::PROVIDER_INSPECT_VERDICT_CLOSED, 0),
+        InspectVerdict::Unknown { exposure_until } => {
+            (p::PROVIDER_INSPECT_VERDICT_UNKNOWN, *exposure_until)
+        }
+    };
+    p::Message::ProviderInspectVerdict {
+        kind,
+        exposure_until,
     }
 }
 

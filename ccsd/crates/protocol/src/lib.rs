@@ -69,6 +69,7 @@
 //! | 96      | `MonitorRecordGap` (answered by `ControlOk`) | monitor → daemon |
 //! | 97      | `MonitorAckCursor` (answered by `ControlOk`) | monitor → daemon |
 //! | 98, 99  | `AppJwtSign`, `AppJwtSignature` | provider broker → daemon, daemon → provider broker |
+//! | 100, 101 | `ProviderInspectReport`, `ProviderInspectVerdict` | provider broker → daemon, daemon → provider broker |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -378,6 +379,8 @@ pub mod message_type {
     pub const MONITOR_ACK_CURSOR: u64 = 97;
     pub const APP_JWT_SIGN: u64 = 98;
     pub const APP_JWT_SIGNATURE: u64 = 99;
+    pub const PROVIDER_INSPECT_REPORT: u64 = 100;
+    pub const PROVIDER_INSPECT_VERDICT: u64 = 101;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -925,6 +928,22 @@ pub enum Message {
     AppJwtSignature {
         signature: Vec<u8>,
     },
+    /// A provider broker reports what `inspect` found for an operation whose
+    /// mint was ambiguous (ADR 0002); answered by `ProviderInspectVerdict`.
+    /// `handle_digest` and `provider_expires_at` are zero unless the outcome
+    /// is `PROVIDER_INSPECT_ISSUED`. Never a handle or a secret.
+    ProviderInspectReport {
+        operation_id: [u8; 16],
+        outcome: u8,
+        handle_digest: [u8; 32],
+        provider_expires_at: u64,
+    },
+    /// Core's decision on an inspect report (`PROVIDER_INSPECT_*`).
+    /// `exposure_until` is the latest the credential could stay valid.
+    ProviderInspectVerdict {
+        kind: u8,
+        exposure_until: u64,
+    },
     /// A CCSD activation receipt (runtime chapter 7, step 5): CCSD bound a
     /// session to this exact prepared incarnation. The runtime verifies and
     /// consumes it before it releases the workload's barrier. Never a request
@@ -1017,6 +1036,8 @@ impl Message {
             Self::MonitorAckCursor { .. } => message_type::MONITOR_ACK_CURSOR,
             Self::AppJwtSign { .. } => message_type::APP_JWT_SIGN,
             Self::AppJwtSignature { .. } => message_type::APP_JWT_SIGNATURE,
+            Self::ProviderInspectReport { .. } => message_type::PROVIDER_INSPECT_REPORT,
+            Self::ProviderInspectVerdict { .. } => message_type::PROVIDER_INSPECT_VERDICT,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1145,6 +1166,15 @@ pub const PROVIDER_OUTCOME_AMBIGUOUS: u8 = 2;
 /// `ProviderMintComplete.scope_assurance`.
 pub const PROVIDER_ASSURANCE_VERIFIED: u8 = 0;
 pub const PROVIDER_ASSURANCE_UNVERIFIED: u8 = 1;
+/// `ProviderInspectReport.outcome`.
+pub const PROVIDER_INSPECT_ISSUED: u8 = 0;
+pub const PROVIDER_INSPECT_NOT_ISSUED: u8 = 1;
+pub const PROVIDER_INSPECT_UNKNOWN: u8 = 2;
+/// `ProviderInspectVerdict.kind`: a credential was found and must be revoked,
+/// the exposure is closed, or it stays unknown until its deadline.
+pub const PROVIDER_INSPECT_VERDICT_REVOKE: u8 = 0;
+pub const PROVIDER_INSPECT_VERDICT_CLOSED: u8 = 1;
+pub const PROVIDER_INSPECT_VERDICT_UNKNOWN: u8 = 2;
 /// `ProviderMintVerdict.kind`.
 pub const PROVIDER_VERDICT_ACCEPTED: u8 = 0;
 pub const PROVIDER_VERDICT_REJECTED: u8 = 1;
@@ -1687,6 +1717,24 @@ impl Frame {
             Message::AppJwtSignature { signature } => {
                 Value::Array(vec![Value::Bytes(signature.clone())])
             }
+            Message::ProviderInspectReport {
+                operation_id,
+                outcome,
+                handle_digest,
+                provider_expires_at,
+            } => Value::Array(vec![
+                Value::Bytes(operation_id.to_vec()),
+                Value::Integer((*outcome as u64).into()),
+                Value::Bytes(handle_digest.to_vec()),
+                Value::Integer((*provider_expires_at).into()),
+            ]),
+            Message::ProviderInspectVerdict {
+                kind,
+                exposure_until,
+            } => Value::Array(vec![
+                Value::Integer((*kind as u64).into()),
+                Value::Integer((*exposure_until).into()),
+            ]),
             Message::ProviderRevokeOrders { orders } => Value::Array(
                 orders
                     .iter()
@@ -2478,6 +2526,24 @@ impl Frame {
                 }
                 Message::AppJwtSignature { signature }
             }
+            message_type::PROVIDER_INSPECT_REPORT => {
+                let [op_v, out_v, dig_v, exp_v] = array_n(body)?;
+                Message::ProviderInspectReport {
+                    operation_id: fixed(op_v)?,
+                    outcome: u8_val(&out_v)?,
+                    handle_digest: fixed(dig_v)?,
+                    provider_expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expiry is not a uint"))?,
+                }
+            }
+            message_type::PROVIDER_INSPECT_VERDICT => {
+                let [kind_v, exp_v] = array_n(body)?;
+                Message::ProviderInspectVerdict {
+                    kind: u8_val(&kind_v)?,
+                    exposure_until: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("exposure is not a uint"))?,
+                }
+            }
             message_type::PROVIDER_REVOKE_ORDERS => {
                 let Value::Array(items) = body else {
                     return Err(DecodeError::Shape("orders is not an array"));
@@ -3051,9 +3117,9 @@ mod tests {
         let err = Frame::decode_payload(&p).unwrap_err();
         assert_eq!(err, DecodeError::UnsupportedVersion(2));
         assert_eq!(err.code(), ErrorCode::UnsupportedVersion);
-        let p = payload(&frame_value(1, 100, Value::Bytes(vec![])));
+        let p = payload(&frame_value(1, 102, Value::Bytes(vec![])));
         let err = Frame::decode_payload(&p).unwrap_err();
-        assert_eq!(err, DecodeError::UnknownMessageType(100));
+        assert_eq!(err, DecodeError::UnknownMessageType(102));
         assert_eq!(err.code(), ErrorCode::UnknownMessageType);
     }
 
@@ -3424,6 +3490,37 @@ mod tests {
         ));
         assert!(matches!(
             Frame::decode_payload(&bad),
+            Err(DecodeError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn the_provider_inspect_messages_are_100_and_101_and_round_trip() {
+        let report = Message::ProviderInspectReport {
+            operation_id: [1; 16],
+            outcome: PROVIDER_INSPECT_ISSUED,
+            handle_digest: [9; 32],
+            provider_expires_at: 4600,
+        };
+        let verdict = Message::ProviderInspectVerdict {
+            kind: PROVIDER_INSPECT_VERDICT_REVOKE,
+            exposure_until: 4600,
+        };
+        for (message, ty) in [(report, 100), (verdict, 101)] {
+            assert_eq!(message.message_type(), ty);
+            let frame = Frame {
+                request_id: [1; 16],
+                message: message.clone(),
+            };
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        let short = payload(&frame_value(
+            1,
+            message_type::PROVIDER_INSPECT_REPORT,
+            Value::Array(vec![Value::Bytes(vec![1; 16])]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&short),
             Err(DecodeError::Shape(_))
         ));
     }
