@@ -796,7 +796,11 @@ fn assert_restored_line(h: &Host, label: &str) {
     assert_eq!(last["snapshot"], label, "{last}");
     assert_eq!(last["tier"], "native", "{last}");
     assert!(
-        last["services"].as_array().unwrap().iter().any(|s| s == "db"),
+        last["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "db"),
         "{last}"
     );
 }
