@@ -74,6 +74,8 @@ mod custody;
 mod db_ops;
 #[path = "env_release.rs"]
 mod env_release;
+#[path = "mcp_ops.rs"]
+mod mcp_ops;
 #[path = "monitor_ops.rs"]
 mod monitor_ops;
 #[path = "operator_ops.rs"]
@@ -170,6 +172,9 @@ pub struct Config {
     pub store_id: [u8; 16],
     /// UIDs preauthorized to deny and to confirm reconciliation (ADR 0010).
     pub responders: BTreeSet<u32>,
+    /// UIDs of the optional MCP interface (ADR 0016). Core answers such a UID
+    /// the three read and request messages only, and audits each call.
+    pub mcp_peers: BTreeSet<u32>,
     /// UIDs allowed to apply a development policy (ADR 0004).
     pub admins: BTreeSet<u32>,
     /// Broker UIDs and the one provider identity each may receive secrets of
@@ -281,6 +286,9 @@ pub struct Config {
     /// `test-defeat-app-jwt-check`, this crate's own dev-dependency).
     #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
     pub defeat_app_jwt_check: bool,
+    /// Test-only: admit every message from an MCP interface UID, unaudited.
+    #[cfg(test)]
+    pub(crate) defeat_mcp_gate: bool,
     /// Test-only: skip every restart safeguard, to show what they prevent.
     #[cfg(test)]
     pub(crate) defeat_recovery: bool,
@@ -360,6 +368,7 @@ impl Config {
             dir: dir.to_path_buf(),
             store_id,
             responders: BTreeSet::new(),
+            mcp_peers: BTreeSet::new(),
             admins: BTreeSet::new(),
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
@@ -404,6 +413,8 @@ impl Config {
             defeat_rotation_vault_flip: false,
             #[cfg(feature = "test-defeat-rotation-log")]
             defeat_rotation_log: false,
+            #[cfg(test)]
+            defeat_mcp_gate: false,
             #[cfg(test)]
             defeat_recovery: false,
             #[cfg(test)]
@@ -812,6 +823,8 @@ pub struct Runtime {
     keep_alive: KeepAliveGate,
     /// The journal's durability, waited on without the state lock.
     durable: Arc<Durability>,
+    /// The MCP interface UIDs (ADR 0016), read without the state lock.
+    mcp_peers: BTreeSet<u32>,
 }
 
 /// The calls that keep access already granted alive (a reauthorization of an
@@ -1140,6 +1153,7 @@ impl Runtime {
             )
             .map_err(journal_refusal)?;
         Ok(Runtime {
+            mcp_peers: cfg.mcp_peers.clone(),
             keep_alive: KeepAliveGate::new(&cfg),
             durable: journal.durability(),
             inner: Mutex::new(Inner {
@@ -1304,6 +1318,7 @@ impl Runtime {
         };
         Ok((
             Runtime {
+                mcp_peers: inner.cfg.mcp_peers.clone(),
                 keep_alive: KeepAliveGate::new(&inner.cfg),
                 durable: inner.journal.durability(),
                 inner: Mutex::new(inner),

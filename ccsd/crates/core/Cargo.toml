@@ -34,6 +34,12 @@ path = "src/bin/ccsd-proxy.rs"
 name = "ccsd-provider-broker"
 path = "src/bin/ccsd-provider-broker.rs"
 
+# The optional MCP interface (ADR 0016): off unless `--enable-mcp`, its own UID,
+# three typed tools over core's socket, every call audited by core.
+[[bin]]
+name = "ccsd-mcp"
+path = "src/bin/ccsd-mcp.rs"
+
 [[bin]]
 name = "ccsd-ctl"
 path = "src/bin/ccsd-ctl.rs"
@@ -144,6 +150,9 @@ test-fixture-rotation-adapter = []
 # Test-only. Adds `runtime::Config::defeat_rotation_policy` and the `ccsd` flag
 # `--test-defeat-rotation-policy`: `rotation_start` skips the administrator and
 # `Rotate` policy check, for the defeat run of `tests/rotation_process.rs`.
+# Test-only. Makes `platform::check_profile` accept the hardened profile on macOS,
+# for the defeat run of its unit test. No binary and no default build has it.
+test-defeat-macos-refusal = []
 test-defeat-rotation-policy = []
 # Test-only. Adds `runtime::Config::defeat_rotation_vault_flip` and the `ccsd`
 # flag `--test-defeat-rotation-vault-flip`: activation skips the vault flip,
@@ -170,9 +179,12 @@ test-defeat-pg-rotation = []
 # Test-only. Adds `pg_issue::Defeat`, the defeat runs of `tests/pg_issue_adapter.rs`.
 # No binary and no default build has it.
 test-defeat-pg-issue = []
+# Test-only. Adds `ssh_issue::Defeat`, the defeat runs of `tests/ssh_adapter.rs`.
+# No binary and no default build has it.
+test-defeat-ssh-issue = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a

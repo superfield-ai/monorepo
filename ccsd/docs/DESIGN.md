@@ -52,7 +52,7 @@ Executable hashing must read the pinned executable object through a readable des
 | Restricted `/proc` and PID/mount namespaces | Required for process fallback | No direct parity |
 | Memory locking, zeroization, no dumps | Required and checked | Platform-specific validation required |
 
-This is a capability/design matrix, not an implementation checklist marked complete. macOS hardened support is not in the initial release scope.
+This is a capability/design matrix, not an implementation checklist marked complete. macOS hardened support is not in the initial release scope. The macOS convenience mode (plan M6) is the daemon's development profile with `LOCAL_PEERCRED` peer identity and the software seal. It prints that it is development convenience, and `--profile hardened` and the flags that need Linux isolation are refused by name there (`architecture.md`, "macOS convenience mode").
 
 ## Approvals and recovery
 
