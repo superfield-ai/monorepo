@@ -145,11 +145,11 @@ fn issuance_follows_the_vault_flip_and_the_old_key_goes_only_after_a_confirmed_r
     assert!(v.old_retiring && !v.rotated);
     assert_eq!(states(&rt)[0], (1, EntryState::Retiring));
     assert_eq!(issued(&e, &rt).unwrap(), NEW);
-    // So does one that is unsupported or failed (the job is `failed`, the old
-    // key stays and is reported as retiring).
+    // So does one that is unsupported or failed (the job stays `retiring`, the
+    // old key stays and is reported as retiring).
     *fake.retire_old.lock().unwrap() = RevokeOutcome::Failed;
     let v = step(&rt, &fake, job, RotationStep::Retire).unwrap();
-    assert_eq!(v.state, RotationState::Failed);
+    assert_eq!(v.state, RotationState::Retiring);
     assert!(v.old_retiring && v.activated);
     assert_eq!(states(&rt)[0], (1, EntryState::Retiring));
     // The operator's way out of a retirement that never confirms.

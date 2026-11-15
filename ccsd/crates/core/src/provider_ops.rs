@@ -194,6 +194,10 @@ pub(super) struct Lease {
     pub(super) provider_expires_at: u64,
     pub(super) granted: BTreeSet<String>,
     pub(super) revoke: RevokeState,
+    /// The secret path the mint drew on, and when the intent was journaled.
+    /// A rotation uses them to find the leases of the version it retires.
+    pub(super) path: String,
+    pub(super) minted_at: u64,
 }
 
 pub(super) fn join_scopes(s: &BTreeSet<String>) -> String {
@@ -232,6 +236,8 @@ impl Replay {
                 scopes,
                 requested_secs,
                 deadline,
+                path,
+                time,
                 ..
             } => {
                 let owner = self
@@ -251,6 +257,8 @@ impl Replay {
                     provider_expires_at: 0,
                     granted: split_scopes(scopes),
                     revoke: RevokeState::None,
+                    path: path.clone(),
+                    minted_at: *time,
                 };
                 if self.leases.insert(*operation_id, lease).is_some() {
                     return Err(corrupt("duplicate mint operation"));
@@ -326,7 +334,7 @@ impl Replay {
 }
 
 impl Inner {
-    fn caps_for(&self, broker_uid: u32) -> Option<(String, ProviderCapabilities)> {
+    pub(super) fn caps_for(&self, broker_uid: u32) -> Option<(String, ProviderCapabilities)> {
         let provider = self.cfg.brokers.get(&broker_uid)?.clone();
         let caps = self.cfg.providers.get(&provider)?.clone();
         Some((provider, caps))
@@ -385,6 +393,21 @@ impl Inner {
             },
             non_revocable_copy: caps.is_some_and(|c| c.revocation == RevocationMode::Unsupported),
         }
+    }
+
+    /// The latest provider expiry among the session's credentials that exist
+    /// or may exist, or none. For a mint nobody knows the outcome of, the
+    /// latest it could remain valid.
+    pub(super) fn session_provider_expiry(&self, session: &[u8; 16]) -> Option<u64> {
+        self.leases
+            .values()
+            .filter(|l| l.session_id == *session)
+            .filter(|l| {
+                matches!(l.state, LeaseState::Accepted | LeaseState::Rejected)
+                    || (l.state == LeaseState::Unknown && l.provider_expires_at != 0)
+            })
+            .map(|l| l.provider_expires_at)
+            .max()
     }
 
     /// Provider status of a session, worst case first. No lease: `Unsupported`.
@@ -596,6 +619,8 @@ impl Runtime {
                 provider_expires_at: 0,
                 granted: req.scopes.clone(),
                 revoke: RevokeState::None,
+                path: req.path.clone(),
+                minted_at: now,
             },
         );
         Ok(MintIntent {

@@ -59,6 +59,10 @@ struct Env {
     sources: bool,
     /// Whether the policy carries a `Rotate` rule at all.
     rotate_rule: bool,
+    /// The Tier 2 quorum key of `rotation_quorum_tests.rs`.
+    quorum_key: Option<crate::vault::QuorumKey>,
+    defeat_t2_single: bool,
+    defeat_t2_replay: bool,
 }
 
 fn env() -> Env {
@@ -70,6 +74,9 @@ fn env() -> Env {
         defeat_flip: false,
         sources: true,
         rotate_rule: true,
+        quorum_key: None,
+        defeat_t2_single: false,
+        defeat_t2_replay: false,
     }
 }
 
@@ -102,6 +109,9 @@ impl Env {
         c.defeat_rotation_journal = self.defeat_journal;
         c.defeat_rotation_canary = self.defeat_canary;
         c.defeat_rotation_vault_flip = self.defeat_flip;
+        c.tier2_quorum_key = self.quorum_key;
+        c.defeat_tier2_single_admin = self.defeat_t2_single;
+        c.defeat_tier2_replay = self.defeat_t2_replay;
         c
     }
 
@@ -167,6 +177,12 @@ mod vault_flip;
 
 #[path = "rotation_reconcile_tests.rs"]
 mod reconcile;
+
+#[path = "rotation_quorum_tests.rs"]
+mod quorum;
+
+#[path = "rotation_retire_tests.rs"]
+mod retire;
 
 // ---- the fixture provider ----------------------------------------------------
 
@@ -499,9 +515,15 @@ fn an_effect_in_flight_at_a_crash_is_an_unknown_outcome_nothing_retries() {
         RotationStep::Activate,
         RotationStep::Retire,
     ] {
+        // A retire is refused by its own name, the others as a bad state.
+        let want = if s == RotationStep::Retire {
+            RotationFault::RetryForbidden
+        } else {
+            RotationFault::BadState
+        };
         assert_eq!(
             rt.rotation_advance(ADMIN, job, s),
-            Err(Refusal::Rotation(RotationFault::BadState)),
+            Err(Refusal::Rotation(want)),
             "{s:?}"
         );
     }
@@ -621,10 +643,15 @@ fn retirement_that_is_pending_or_fails_is_never_reported_complete() {
     );
     *fake.retire_old.lock().unwrap() = RevokeOutcome::Failed;
     let v = step(&rt, &fake, job, RotationStep::Retire).unwrap();
-    assert_eq!(v.state, RotationState::Failed);
-    assert_eq!(v.failed_from, Some(RotationState::Retiring));
+    assert_eq!(
+        v.state,
+        RotationState::Retiring,
+        "a failed retire ends nothing"
+    );
+    assert_eq!(v.failed_from, None);
     assert!(!v.rotated && v.activated, "the new version is live");
     assert_eq!(v.provider_status, crate::journal::REVOKE_FAILED);
+    assert_eq!(v.retire_status, RetireStatus::Failed);
 }
 
 // ---- concurrency, authority, support -------------------------------------------
