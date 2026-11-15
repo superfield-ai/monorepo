@@ -21,8 +21,10 @@
 //!
 //! Shard migration to a store with its own KEK is in `migration.rs` (ADR 0019).
 //!
-//! Not implemented: Tier 2 shared custody, hardened or operator seal backends,
-//! KEK rotation, off-host checkpoints, quorum authorization,
+//! Seal migration and KEK rotation are in `seal_migration.rs` (ADR 0026).
+//!
+//! Not implemented: Tier 2 shared custody, hardened seal backends,
+//! off-host checkpoints, quorum authorization,
 //! the fencing evidence kinds other than the explicit development exception,
 //! and any wire message for these operations.
 
@@ -213,24 +215,29 @@ pub(super) fn load_vault(
         let _ = fs::remove_file(&newp);
         return Ok((None, None));
     };
-    let seal = open_seal(cfg).map_err(|e| vf(VaultFault::Seal(e)))?;
     #[cfg(test)]
     let defeat = cfg.defeat_vault_checks;
     #[cfg(not(test))]
     let defeat = false;
     if newp.exists() {
         // The journal committed a change whose install did not finish only if
-        // the leftover is exactly the committed file.
+        // the leftover is exactly the committed file. The check reads the
+        // body hash, so it needs no seal: a seal migration's committed file
+        // is sealed by a backend this configuration may not name.
         let rolled = vault::read_file(&newp)
             .ok()
-            .and_then(|b| Vault::decode(&b, &seal).ok())
-            .is_some_and(|(v, h)| v.counter == counter && h == hash);
+            .and_then(|b| Vault::file_hash(&b))
+            .is_some_and(|h| h == hash);
         if rolled {
             vault::install(&newp, &path).map_err(vf)?;
         } else {
             let _ = fs::remove_file(&newp);
         }
     }
+    if cfg.seal_service.is_none() && SoftwareSeal::has_next(&cfg.kek_dir) {
+        resolve_staged_kek(cfg, &path, hash)?;
+    }
+    let seal = open_seal(cfg).map_err(|e| vf(VaultFault::Seal(e)))?;
     let bytes = vault::read_file(&path).map_err(vf)?;
     let (v, h) = Vault::decode(&bytes, &seal).map_err(vf)?;
     if v.store_id != cfg.store_id {
@@ -248,6 +255,24 @@ pub(super) fn load_vault(
         }
     }
     Ok((Some(seal), Some(v)))
+}
+
+/// A KEK rotation staged `software.kek.next`. It becomes the KEK only if the
+/// journal's committed vault is the one rewrapped under it (the file's hash is
+/// the journaled hash and its epoch is the staged epoch). Otherwise the
+/// rotation never activated and the staged key is erased (ADR 0026).
+fn resolve_staged_kek(cfg: &Config, vault_path: &Path, hash: [u8; 32]) -> Result<(), Refusal> {
+    let next = SoftwareSeal::open_next(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+    let committed_epoch = vault::read_file(vault_path)
+        .ok()
+        .filter(|b| Vault::file_hash(b) == Some(hash))
+        .and_then(|b| Vault::file_kek_epoch(&b));
+    if committed_epoch == Some(next.epoch()) {
+        SoftwareSeal::promote_next(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))
+    } else {
+        SoftwareSeal::discard_next(&cfg.kek_dir);
+        Ok(())
+    }
 }
 
 impl Inner {
@@ -304,6 +329,8 @@ impl Inner {
         let newp = self.cfg.dir.join(VAULT_NEW_FILE);
         let path = self.cfg.dir.join(VAULT_FILE);
         vault::write_new(&newp, &bytes).map_err(vf)?;
+        #[cfg(test)]
+        seal_migration::crash("before_activation")?;
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(uid, action, [0; 16], epoch, outcome).with_detail(detail);
         let committed = self.commit(
@@ -317,6 +344,12 @@ impl Inner {
         );
         if let Err(e) = committed {
             let _ = fs::remove_file(&newp);
+            return Err(e);
+        }
+        #[cfg(test)]
+        if let Err(e) = seal_migration::crash("after_activation") {
+            // A crash here leaves the journal ahead of the file.
+            self.vault_poisoned = true;
             return Err(e);
         }
         if vault::install(&newp, &path).is_err() {
@@ -981,6 +1014,10 @@ impl Runtime {
         ))
     }
 }
+
+#[path = "seal_migration.rs"]
+mod seal_migration;
+pub use seal_migration::{SealMigrationReport, SealTarget};
 
 #[cfg(test)]
 #[path = "custody_tests.rs"]

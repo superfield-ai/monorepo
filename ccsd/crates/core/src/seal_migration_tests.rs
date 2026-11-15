@@ -1,0 +1,661 @@
+//! Seal migration and KEK rotation tests (ADR 0026, ADR 0005).
+//!
+//! Honest scope: tier "local two-process" at most. Here the operator seal
+//! service is a thread in this test process with its own 0700 directory and
+//! key, one UID. The two-process run is `tests/seal_migration_process.rs`. A
+//! crash is a failpoint that fails a step after the effect it names reached
+//! the disk, then the runtime is dropped and a new one opens the same files.
+//! It is not a process kill or a power cut. Every secret is a synthetic
+//! marker. No real hardware seal and no second host.
+
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::approval::{
+    ApprovalAction, ApprovalFault, ApprovalRequest, Approver, ApproverTier, Bundle, Roster,
+    RosterEntry, SoftwareApprover,
+};
+use crate::operator_seal::{spawn, SealService, ServiceHandle};
+use crate::policy::tests::{policy, rule};
+use crate::policy::{Constraints, DeliveryMode, RuleKind};
+use crate::runtime::TeamRequestSpec;
+
+const STORE: [u8; 16] = [9; 16];
+const APP: u32 = 1000;
+const ADMIN: u32 = 2;
+const RESPONDER: u32 = 1;
+const MARK1: &[u8] = b"SYNTHETIC-KEK-ROTATION-ROOT-one-71c2";
+const MARK2: &[u8] = b"SYNTHETIC-KEK-ROTATION-ROOT-two-0d9e";
+const MARK3: &[u8] = b"SYNTHETIC-KEK-ROTATION-DB-pass-5b47";
+const PATHS: [&str; 3] = ["/app/one", "/app/two", "/app/db"];
+
+struct Env {
+    dir: tempfile::TempDir,
+    time: Arc<AtomicU64>,
+}
+
+fn env() -> Env {
+    // Short and private: the operator socket path must fit in 107 bytes.
+    let base = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("skm-")
+        .tempdir_in(&base)
+        .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    Env {
+        dir,
+        time: Arc::new(AtomicU64::new(1_000)),
+    }
+}
+
+impl Env {
+    fn cfg(&self) -> Config {
+        let time = Arc::clone(&self.time);
+        let mut c = Config::new(&self.dir.path().join("store"), STORE);
+        c.admins = BTreeSet::from([ADMIN]);
+        c.responders = BTreeSet::from([RESPONDER]);
+        c.brokers = [(3000, "prov-a".to_string())].into_iter().collect();
+        c.clock = Arc::new(move || time.load(Ordering::SeqCst));
+        c
+    }
+
+    fn operator_cfg(&self, socket: &std::path::Path) -> Config {
+        let mut c = self.cfg();
+        c.seal_service = Some(socket.to_path_buf());
+        c
+    }
+
+    /// A store with a vault of three secrets, one of them with two versions.
+    fn stocked(&self) -> Runtime {
+        std::fs::create_dir_all(self.dir.path().join("store")).unwrap();
+        std::fs::set_permissions(
+            self.dir.path().join("store"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let rt = Runtime::bootstrap(self.cfg()).unwrap();
+        rt.apply_policy(ADMIN, &std_policy().encode()).unwrap();
+        rt.init_vault(ADMIN).unwrap();
+        let v = |b: &[u8]| Zeroizing::new(b.to_vec());
+        rt.import_secret(ADMIN, APP, PATHS[0], 1, "prov-a", v(MARK1))
+            .unwrap();
+        rt.import_secret(ADMIN, APP, PATHS[1], 1, "prov-a", v(MARK2))
+            .unwrap();
+        rt.import_secret(ADMIN, APP, PATHS[2], 1, "prov-a", v(MARK3))
+            .unwrap();
+        rt
+    }
+
+    fn store(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join("store").join(name)
+    }
+}
+
+fn std_policy() -> Policy {
+    let mut p = policy(vec![rule(
+        "app",
+        RuleKind::Allow,
+        "/app/**",
+        Constraints {
+            max_local_lifetime_secs: Some(60),
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+            ..Default::default()
+        },
+    )]);
+    p.policy_epoch = 1;
+    p
+}
+
+/// The local operator seal service: its own 0700 directory and its own key.
+struct Service {
+    _handle: ServiceHandle,
+    socket: std::path::PathBuf,
+}
+
+fn service(e: &Env) -> Service {
+    let svc_dir = e.dir.path().join("svc");
+    let socket = e.dir.path().join("s.sock");
+    let svc = SealService::open_or_create(&svc_dir).unwrap();
+    let uid = unsafe { libc::getuid() };
+    Service {
+        _handle: spawn(Arc::new(svc), &socket, uid).unwrap(),
+        socket,
+    }
+}
+
+/// Every active secret, opened by the live runtime's seal.
+fn readable(rt: &Runtime) -> Vec<Vec<u8>> {
+    let g = rt.guard().unwrap();
+    let (v, s) = (g.vault.as_ref().unwrap(), g.seal.as_ref().unwrap());
+    PATHS
+        .iter()
+        .map(|p| {
+            v.open_entry(s, v.latest_active(p).unwrap())
+                .unwrap()
+                .to_vec()
+        })
+        .collect()
+}
+
+fn expected() -> Vec<Vec<u8>> {
+    vec![MARK1.to_vec(), MARK2.to_vec(), MARK3.to_vec()]
+}
+
+/// Whether a runtime started with `cfg` serves every entry.
+fn serves(cfg: Config) -> bool {
+    match Runtime::open(cfg) {
+        Ok((rt, _)) => readable(&rt) == expected(),
+        Err(_) => false,
+    }
+}
+
+fn counter(rt: &Runtime) -> u64 {
+    rt.guard().unwrap().vault.as_ref().unwrap().counter
+}
+
+fn kek_epoch(rt: &Runtime) -> u64 {
+    rt.guard().unwrap().vault.as_ref().unwrap().kek_epoch
+}
+
+fn disk_vault(e: &Env, seal: &dyn SealBackend) -> Result<Vault, VaultFault> {
+    let b = vault::read_file(&e.store(VAULT_FILE)).unwrap();
+    Vault::decode(&b, seal).map(|x| x.0)
+}
+
+/// No file under `dir` holds a marker.
+fn no_plaintext(dir: &std::path::Path) {
+    for ent in std::fs::read_dir(dir).unwrap() {
+        let p = ent.unwrap().path();
+        if p.is_dir() {
+            no_plaintext(&p);
+        } else if let Ok(b) = std::fs::read(&p) {
+            for m in [MARK1, MARK2, MARK3] {
+                assert!(!b.windows(m.len()).any(|w| w == m), "{p:?}");
+            }
+        }
+    }
+}
+
+// ---- a KEK rotation -----------------------------------------------------------
+
+#[test]
+fn a_kek_rotation_keeps_every_entry_readable_and_the_old_kek_opens_nothing() {
+    let e = env();
+    let rt = e.stocked();
+    let old_file = std::fs::read(e.store(VAULT_FILE)).unwrap();
+    let before = counter(&rt);
+    let rep = rt.seal_migrate(ADMIN, &SealTarget::RotateKek).unwrap();
+    assert_eq!(
+        (rep.entries_rewrapped, rep.from_epoch, rep.to_epoch),
+        (3, 1, 2)
+    );
+    assert_eq!(rep.vault_counter, before + 1);
+    assert_eq!(readable(&rt), expected());
+    assert_eq!(kek_epoch(&rt), 2);
+    // The old KEK is kept for the recovery window and opens nothing new.
+    let retired = SoftwareSeal::open_retired(&e.store("kek")).unwrap();
+    assert_eq!(retired.epoch(), 1);
+    let live = rt.guard().unwrap().vault.clone().unwrap();
+    assert!(!live.opens_with(&retired));
+    assert!(Vault::decode(&std::fs::read(e.store(VAULT_FILE)).unwrap(), &retired).is_err());
+    // The new KEK is the file KEK now and the old vault file no longer opens
+    // under it.
+    let now = SoftwareSeal::open(&e.store("kek")).unwrap();
+    assert_eq!(now.epoch(), 2);
+    assert!(Vault::decode(&old_file, &now).is_err());
+    assert!(!SoftwareSeal::has_next(&e.store("kek")));
+    no_plaintext(e.dir.path());
+    drop(rt);
+    assert!(serves(e.cfg()));
+}
+
+#[test]
+fn a_second_rotation_waits_for_the_erase_and_the_erase_needs_the_drill() {
+    let e = env();
+    let rt = e.stocked();
+    assert_eq!(
+        rt.erase_retired_seal(ADMIN),
+        Err(Refusal::Vault(VaultFault::NothingToRetire))
+    );
+    rt.seal_migrate(ADMIN, &SealTarget::RotateKek).unwrap();
+    assert_eq!(
+        rt.seal_migrate(ADMIN, &SealTarget::RotateKek),
+        Err(Refusal::Vault(VaultFault::SealRetirePending))
+    );
+    assert_eq!(rt.erase_retired_seal(ADMIN + 1), Err(Refusal::Unauthorized));
+    assert!(SoftwareSeal::has_retired(&e.store("kek")));
+    rt.erase_retired_seal(ADMIN).unwrap();
+    assert!(!SoftwareSeal::has_retired(&e.store("kek")));
+    rt.seal_migrate(ADMIN, &SealTarget::RotateKek).unwrap();
+    assert_eq!(kek_epoch(&rt), 3);
+    assert_eq!(readable(&rt), expected());
+    drop(rt);
+    assert!(serves(e.cfg()));
+}
+
+#[test]
+fn the_erase_is_refused_when_the_old_material_still_opens_the_vault() {
+    // A drill that finds the old key still opens the vault must not erase.
+    let e = env();
+    let rt = e.stocked();
+    rt.seal_migrate(ADMIN, &SealTarget::RotateKek).unwrap();
+    // Plant the live KEK as the "retired" one: it opens everything.
+    let live = e.store("kek/software.kek");
+    let retired = e.store("kek/software.kek.retired");
+    std::fs::copy(&live, &retired).unwrap();
+    assert_eq!(
+        rt.erase_retired_seal(ADMIN),
+        Err(Refusal::Vault(VaultFault::Tampered))
+    );
+    assert!(retired.exists());
+}
+
+// ---- a migration to the operator seal ------------------------------------------
+
+#[test]
+fn a_migration_to_the_operator_seal_keeps_every_entry_readable() {
+    let e = env();
+    let svc = service(&e);
+    let rt = e.stocked();
+    let old_file = std::fs::read(e.store(VAULT_FILE)).unwrap();
+    let rep = rt
+        .seal_migrate(
+            ADMIN,
+            &SealTarget::Operator {
+                socket: svc.socket.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(rep.entries_rewrapped, 3);
+    assert_eq!(rep.from_profile, "software-sealed-development");
+    assert_eq!(rep.to_profile, crate::operator_seal::PROFILE);
+    assert_eq!(readable(&rt), expected());
+    // The old software KEK stays for the window and opens nothing new.
+    let old_kek = SoftwareSeal::open(&e.store("kek")).unwrap();
+    let live = rt.guard().unwrap().vault.clone().unwrap();
+    assert!(!live.opens_with(&old_kek));
+    assert!(disk_vault(&e, &old_kek).is_err());
+    no_plaintext(e.dir.path());
+    drop(rt);
+    // The operator configuration opens it. The software one refuses and
+    // leaves the files alone.
+    assert!(serves(e.operator_cfg(&svc.socket)));
+    assert!(Runtime::open(e.cfg()).is_err());
+    assert!(serves(e.operator_cfg(&svc.socket)));
+    // The pre-migration file opens under no operator seal.
+    let op = OperatorSeal::connect_unix(
+        &svc.socket,
+        operator_seal::load_instance(&e.store(""), false).unwrap(),
+    )
+    .unwrap();
+    assert!(Vault::decode(&old_file, &op).is_err());
+}
+
+#[test]
+fn the_operator_service_down_refuses_and_changes_nothing() {
+    let e = env();
+    let rt = e.stocked();
+    let before = std::fs::read(e.store(VAULT_FILE)).unwrap();
+    let dead = e.dir.path().join("none.sock");
+    assert!(rt
+        .seal_migrate(ADMIN, &SealTarget::Operator { socket: dead })
+        .is_err());
+    assert_eq!(std::fs::read(e.store(VAULT_FILE)).unwrap(), before);
+    assert_eq!(readable(&rt), expected());
+}
+
+#[test]
+fn migration_from_the_operator_seal_is_refused() {
+    let e = env();
+    let svc = service(&e);
+    let rt = e.stocked();
+    let t = SealTarget::Operator {
+        socket: svc.socket.clone(),
+    };
+    rt.seal_migrate(ADMIN, &t).unwrap();
+    assert_eq!(
+        rt.seal_migrate(ADMIN, &SealTarget::RotateKek),
+        Err(Refusal::Vault(VaultFault::Unsupported))
+    );
+    // Erase the old software KEK after the drill: the operator seal serves.
+    rt.erase_retired_seal(ADMIN).unwrap();
+    assert!(!SoftwareSeal::exists(&e.store("kek")));
+    drop(rt);
+    assert!(serves(e.operator_cfg(&svc.socket)));
+}
+
+// ---- a crash at each step ------------------------------------------------------
+
+const POINTS: [&str; 5] = [
+    "new_key",
+    "rewrap_half",
+    "before_activation",
+    "after_activation",
+    "after_install",
+];
+
+fn crash_at(point: &'static str, f: impl FnOnce() -> Result<SealMigrationReport, Refusal>) {
+    seal_migration::CRASH.with(|c| c.set(Some(point)));
+    let r = f();
+    seal_migration::CRASH.with(|c| c.set(None));
+    assert_eq!(r, Err(Refusal::Unavailable), "{point}");
+}
+
+/// Before the activation record the old vault is the valid one.
+fn activated(point: &str) -> bool {
+    matches!(point, "after_activation" | "after_install")
+}
+
+#[test]
+fn a_crash_at_each_step_of_a_kek_rotation_leaves_one_valid_vault() {
+    for point in POINTS {
+        let e = env();
+        let rt = e.stocked();
+        let before = counter(&rt);
+        crash_at(point, || rt.seal_migrate(ADMIN, &SealTarget::RotateKek));
+        drop(rt);
+        // Restart: exactly the old vault or exactly the new one, all entries.
+        let (rt, _) = Runtime::open(e.cfg()).unwrap_or_else(|x| panic!("{point}: {x:?}"));
+        assert_eq!(readable(&rt), expected(), "{point}");
+        let (want_counter, want_epoch) = if activated(point) {
+            (before + 1, 2)
+        } else {
+            (before, 1)
+        };
+        assert_eq!(
+            (counter(&rt), kek_epoch(&rt)),
+            (want_counter, want_epoch),
+            "{point}"
+        );
+        // The files agree: no leftover file, and the KEK on disk is the
+        // vault's epoch. A staged key that never activated is erased.
+        assert!(!e.store(VAULT_NEW_FILE).exists(), "{point}");
+        assert!(!SoftwareSeal::has_next(&e.store("kek")), "{point}");
+        assert_eq!(
+            SoftwareSeal::open(&e.store("kek")).unwrap().epoch(),
+            want_epoch
+        );
+        assert_eq!(SoftwareSeal::has_retired(&e.store("kek")), activated(point));
+        // The old KEK opens none of an activated vault.
+        if activated(point) {
+            let retired = SoftwareSeal::open_retired(&e.store("kek")).unwrap();
+            let live = rt.guard().unwrap().vault.clone().unwrap();
+            assert!(!live.opens_with(&retired), "{point}");
+        }
+        no_plaintext(e.dir.path());
+        drop(rt);
+        // A second restart still serves, and the rotation can be redone.
+        assert!(serves(e.cfg()), "{point}");
+        if !activated(point) {
+            let (rt, _) = Runtime::open(e.cfg()).unwrap();
+            rt.confirm_reconcile(RESPONDER).unwrap();
+            rt.seal_migrate(ADMIN, &SealTarget::RotateKek).unwrap();
+            assert_eq!(readable(&rt), expected(), "{point}");
+        }
+    }
+}
+
+/// How many of the two configurations start and serve every entry.
+fn valid_configs(old: &Config, new: &Config) -> usize {
+    usize::from(serves(old.clone())) + usize::from(serves(new.clone()))
+}
+
+#[test]
+fn a_crash_at_each_step_of_an_operator_migration_leaves_one_valid_vault() {
+    for point in POINTS {
+        let e = env();
+        let svc = service(&e);
+        let rt = e.stocked();
+        let before = counter(&rt);
+        let target = SealTarget::Operator {
+            socket: svc.socket.clone(),
+        };
+        crash_at(point, || rt.seal_migrate(ADMIN, &target));
+        drop(rt);
+        let (old, new) = (e.cfg(), e.operator_cfg(&svc.socket));
+        // Never neither, never both.
+        assert_eq!(valid_configs(&old, &new), 1, "{point}");
+        // The valid one is the old before the record and the new after it.
+        assert_eq!(serves(new.clone()), activated(point), "{point}");
+        assert_eq!(serves(old.clone()), !activated(point), "{point}");
+        // The refused configuration did not damage anything: both again.
+        assert_eq!(valid_configs(&old, &new), 1, "{point}");
+        let cfg = if activated(point) { new } else { old };
+        let (rt, _) = Runtime::open(cfg).unwrap();
+        assert_eq!(
+            counter(&rt),
+            if activated(point) { before + 1 } else { before },
+            "{point}"
+        );
+        assert!(!e.store(VAULT_NEW_FILE).exists(), "{point}");
+        no_plaintext(e.dir.path());
+    }
+}
+
+#[test]
+fn defeat_without_the_activation_record_a_crash_leaves_no_valid_vault() {
+    // Defeat run: the new file is installed with no journal record. The same
+    // check that counts one valid vault above must count none, so a missing
+    // atomic record is caught by it.
+    let e = env();
+    let svc = service(&e);
+    let rt = e.stocked();
+    seal_migration::DEFEAT_ACTIVATION_RECORD.with(|c| c.set(true));
+    let r = rt.seal_migrate(
+        ADMIN,
+        &SealTarget::Operator {
+            socket: svc.socket.clone(),
+        },
+    );
+    seal_migration::DEFEAT_ACTIVATION_RECORD.with(|c| c.set(false));
+    assert_eq!(r, Err(Refusal::Unavailable));
+    drop(rt);
+    assert_eq!(valid_configs(&e.cfg(), &e.operator_cfg(&svc.socket)), 0);
+}
+
+#[test]
+fn defeat_without_the_activation_record_a_kek_rotation_loses_the_vault() {
+    let e = env();
+    let rt = e.stocked();
+    seal_migration::DEFEAT_ACTIVATION_RECORD.with(|c| c.set(true));
+    let r = rt.seal_migrate(ADMIN, &SealTarget::RotateKek);
+    seal_migration::DEFEAT_ACTIVATION_RECORD.with(|c| c.set(false));
+    assert_eq!(r, Err(Refusal::Unavailable));
+    drop(rt);
+    // The new file is installed, the journal does not know it and the staged
+    // KEK is erased as uncommitted: the vault is unreadable.
+    assert!(!serves(e.cfg()));
+}
+
+#[test]
+fn a_planted_file_that_is_not_the_committed_one_is_not_rolled_forward() {
+    let e = env();
+    let rt = e.stocked();
+    let good = std::fs::read(e.store(VAULT_FILE)).unwrap();
+    drop(rt);
+    let mut bad = good.clone();
+    let n = bad.len() / 2;
+    bad[n] ^= 1;
+    std::fs::write(e.store(VAULT_NEW_FILE), &bad).unwrap();
+    assert!(serves(e.cfg()));
+    assert!(!e.store(VAULT_NEW_FILE).exists());
+    assert_eq!(std::fs::read(e.store(VAULT_FILE)).unwrap(), good);
+}
+
+// ---- team mode ------------------------------------------------------------------
+
+struct Team {
+    approvers: Vec<SoftwareApprover>,
+}
+
+fn team() -> Team {
+    Team {
+        approvers: ["alice", "bob", "carol"]
+            .iter()
+            .map(|n| SoftwareApprover::generate(n).unwrap())
+            .collect(),
+    }
+}
+
+fn sign(request: &[u8], payload: &[u8], by: &[&str], t: &Team) -> Vec<u8> {
+    let req = ApprovalRequest::decode(request).unwrap();
+    Bundle {
+        request: request.to_vec(),
+        payload: payload.to_vec(),
+        sigs: by
+            .iter()
+            .map(|n| {
+                t.approvers
+                    .iter()
+                    .find(|a| a.approver_id() == *n)
+                    .unwrap()
+                    .approve(&req)
+                    .unwrap()
+            })
+            .collect(),
+    }
+    .encode()
+}
+
+fn enroll(rt: &Runtime, t: &Team) {
+    let mut entries: Vec<RosterEntry> = t
+        .approvers
+        .iter()
+        .map(|a| RosterEntry {
+            id: a.approver_id().to_string(),
+            public_key: a.public_key(),
+            tier: ApproverTier::Software,
+            revoked: false,
+        })
+        .collect();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    let payload = Roster {
+        store_id: STORE,
+        epoch: 1,
+        threshold: 2,
+        entries,
+    }
+    .encode();
+    let req = rt
+        .approval_request(
+            ADMIN,
+            &TeamRequestSpec {
+                action: ApprovalAction::RosterChange,
+                target: String::new(),
+                payload: payload.clone(),
+                recipient_key_hash: None,
+                validity_secs: 300,
+            },
+        )
+        .unwrap();
+    rt.approval_execute(ADMIN, &sign(&req, &payload, &["alice", "bob", "carol"], t))
+        .unwrap();
+}
+
+fn ask(rt: &Runtime, target: &SealTarget) -> PendingRequest {
+    rt.seal_migration_request(ADMIN, target, 300).unwrap()
+}
+
+fn bundle(rt: &Runtime, t: &Team, target: &SealTarget, by: &[&str]) -> Vec<u8> {
+    let p = ask(rt, target);
+    sign(&p.request, &p.payload, by, t)
+}
+
+#[test]
+fn team_mode_refuses_a_plain_admin_call_and_a_quorum_migrates() {
+    let e = env();
+    let t = team();
+    let rt = e.stocked();
+    enroll(&rt, &t);
+    let before = counter(&rt);
+    // A plain administrator call is refused and changes nothing.
+    assert_eq!(
+        rt.seal_migrate(ADMIN, &SealTarget::RotateKek),
+        Err(Refusal::QuorumRequired)
+    );
+    assert_eq!((counter(&rt), kek_epoch(&rt)), (before, 1));
+    assert!(!SoftwareSeal::has_next(&e.store("kek")));
+    let target = SealTarget::RotateKek;
+    // Below the quorum.
+    let one = bundle(&rt, &t, &target, &["alice"]);
+    assert_eq!(
+        rt.seal_migrate_approved(ADMIN, &one, &target),
+        Err(Refusal::Approval(ApprovalFault::BelowQuorum))
+    );
+    assert_eq!(kek_epoch(&rt), 1);
+    // A bundle made for another target does not run this one.
+    let other = SealTarget::Operator {
+        socket: e.dir.path().join("x.sock"),
+    };
+    let wrong = bundle(&rt, &t, &other, &["alice", "bob"]);
+    assert_eq!(
+        rt.seal_migrate_approved(ADMIN, &wrong, &target),
+        Err(Refusal::Approval(ApprovalFault::BadPayload))
+    );
+    // Two of three approve: it runs, once.
+    let good = bundle(&rt, &t, &target, &["bob", "carol"]);
+    let rep = rt.seal_migrate_approved(ADMIN, &good, &target).unwrap();
+    assert_eq!((rep.from_epoch, rep.to_epoch), (1, 2));
+    assert_eq!(readable(&rt), expected());
+    assert_eq!(
+        rt.seal_migrate_approved(ADMIN, &good, &target),
+        Err(Refusal::Approval(ApprovalFault::Replayed))
+    );
+    drop(rt);
+    // Team mode and the migration both survive a restart.
+    let (rt, _) = Runtime::open(e.cfg()).unwrap();
+    assert_eq!(readable(&rt), expected());
+    assert_eq!(kek_epoch(&rt), 2);
+    assert_eq!(
+        rt.seal_migrate(ADMIN, &SealTarget::RotateKek),
+        Err(Refusal::QuorumRequired)
+    );
+}
+
+#[test]
+fn a_bundle_goes_stale_when_the_vault_changes_after_the_request() {
+    let e = env();
+    let t = team();
+    let rt = e.stocked();
+    enroll(&rt, &t);
+    let target = SealTarget::RotateKek;
+    let b = bundle(&rt, &t, &target, &["alice", "bob"]);
+    rt.import_secret(
+        ADMIN,
+        APP,
+        "/app/late",
+        1,
+        "prov-a",
+        Zeroizing::new(b"late".to_vec()),
+    )
+    .unwrap();
+    assert!(matches!(
+        rt.seal_migrate_approved(ADMIN, &b, &target),
+        Err(Refusal::Approval(
+            ApprovalFault::BadPayload | ApprovalFault::StalePrecondition
+        ))
+    ));
+    assert_eq!(kek_epoch(&rt), 1);
+}
+
+#[test]
+fn the_defeat_of_the_quorum_check_is_a_plain_call_that_would_pass() {
+    // Without team mode the same plain call succeeds: the refusal above is the
+    // quorum rule, not a failure of the migration itself.
+    let e = env();
+    let rt = e.stocked();
+    assert!(rt.seal_migrate(ADMIN, &SealTarget::RotateKek).is_ok());
+}
+
+#[test]
+fn a_non_admin_call_is_refused() {
+    let e = env();
+    let rt = e.stocked();
+    assert_eq!(
+        rt.seal_migrate(APP, &SealTarget::RotateKek),
+        Err(Refusal::Unauthorized)
+    );
+}
