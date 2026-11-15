@@ -3,9 +3,8 @@
 //! Honest scope: the approver keys are SOFTWARE keys in files under this
 //! test's temp directory. The approver binary, the test and the runtime run
 //! as one host UID, so no separate-device ceremony is shown. The runtime is
-//! in this process (library), not a `ccsd` daemon: the wire for team
-//! operations is not built (`ccsd/docs/architecture.md`, "Team
-//! authorization"). What is shown: the real command writes keys, builds a
+//! in this process (library), not a `ccsd` daemon: the wire is proven
+//! by `team_process.rs`. What is shown: the real command writes keys, builds a
 //! roster, signs after verifying the payload, joins a bundle, and core
 //! accepts exactly what the command produced and refuses what it should.
 
@@ -111,7 +110,6 @@ fn spec(action: ccsd_core::approval::ApprovalAction, payload: Vec<u8>) -> TeamRe
         target: String::new(),
         payload,
         recipient_key_hash: None,
-        requester_id: "ops-console".into(),
         validity_secs: 300,
     }
 }

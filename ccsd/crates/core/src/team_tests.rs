@@ -31,7 +31,6 @@ const STORE: [u8; 16] = [9; 16];
 const ADMIN: u32 = 2;
 const RESPONDER: u32 = 1;
 const OUTSIDER: u32 = 77;
-const REQUESTER: &str = "ops-console";
 
 struct Env {
     dir: tempfile::TempDir,
@@ -162,7 +161,6 @@ fn spec(action: ApprovalAction, payload: Vec<u8>) -> TeamRequestSpec {
         target: String::new(),
         payload,
         recipient_key_hash: None,
-        requester_id: REQUESTER.to_string(),
         validity_secs: 300,
     }
 }
@@ -605,12 +603,28 @@ fn a_bundle_is_refused_for_mixed_hashes_altered_payload_and_bad_signers() {
 #[test]
 fn the_requester_cannot_sign_its_own_request() {
     let e = env();
-    let rt = e.fresh();
-    let t = approvers(&["alice", "bob", "carol"]);
-    bootstrap(&rt, &t, 2);
-    let mut s = spec(ApprovalAction::PolicyApply, team_policy(2, 1, "x").encode());
-    s.requester_id = "alice".into();
+    let mut c = e.cfg();
+    c.admins.insert(ADMIN + 1);
+    let rt = Runtime::bootstrap(c).unwrap();
+    rt.apply_policy(ADMIN, &dev_policy(1).encode()).unwrap();
+    let t = approvers(&[&requester_of(ADMIN), "bob", "carol"]);
+    // Another administrator enrols the roster, since this one is an approver.
+    let refs: Vec<&SoftwareApprover> = t.iter().collect();
+    let r = spec(
+        ApprovalAction::RosterChange,
+        roster_of(1, 2, &refs, &[]).encode(),
+    );
+    let req = rt.approval_request(ADMIN + 1, &r).unwrap();
+    rt.approval_execute(ADMIN + 1, &bundle(&req, &r.payload, &refs))
+        .unwrap();
+    // The requester is the peer's kernel identity, not a caller string:
+    // an approver enrolled as that identity cannot approve the request.
+    let s = spec(ApprovalAction::PolicyApply, team_policy(2, 1, "x").encode());
     let req = rt.approval_request(ADMIN, &s).unwrap();
+    assert_eq!(
+        ApprovalRequest::decode(&req).unwrap().requester_id,
+        requester_of(ADMIN)
+    );
     assert_eq!(
         rt.approval_execute(ADMIN, &bundle(&req, &s.payload, &[&t[0], &t[1]]))
             .unwrap_err(),
@@ -1487,3 +1501,64 @@ fn a_key_file_another_account_can_read_is_refused() {
 
 #[path = "team_pending_tests.rs"]
 mod pending;
+
+// ---- the wire's reads and the derived requester ------------------------------
+
+#[test]
+fn each_administrator_is_its_own_requester_and_may_not_approve_as_another() {
+    let e = env();
+    let mut c = e.cfg();
+    let other_admin = ADMIN + 1;
+    c.admins.insert(other_admin);
+    let rt = Runtime::bootstrap(c).unwrap();
+    rt.apply_policy(ADMIN, &dev_policy(1).encode()).unwrap();
+    let t = approvers(&[&requester_of(ADMIN), "bob", "carol"]);
+    let refs: Vec<&SoftwareApprover> = t.iter().collect();
+    let r = spec(
+        ApprovalAction::RosterChange,
+        roster_of(1, 2, &refs, &[]).encode(),
+    );
+    let req = rt.approval_request(other_admin, &r).unwrap();
+    rt.approval_execute(other_admin, &bundle(&req, &r.payload, &refs))
+        .unwrap();
+    let s = spec(ApprovalAction::PolicyApply, team_policy(2, 1, "x").encode());
+    let by_other = rt.approval_request(other_admin, &s).unwrap();
+    let by_admin = rt.approval_request(ADMIN, &s).unwrap();
+    assert_eq!(
+        ApprovalRequest::decode(&by_other).unwrap().requester_id,
+        requester_of(other_admin)
+    );
+    assert_eq!(
+        ApprovalRequest::decode(&by_admin).unwrap().requester_id,
+        requester_of(ADMIN)
+    );
+    // The approver enrolled as the first admin may sign the other admin's
+    // request, and not its own: the rule follows the kernel identity.
+    assert!(rt
+        .approval_execute(other_admin, &bundle(&by_other, &s.payload, &[&t[0], &t[1]]))
+        .is_ok());
+}
+
+#[test]
+fn pending_requests_and_the_roster_are_listed_to_an_administrator_only() {
+    let e = env();
+    let rt = e.fresh();
+    let t = approvers(&["alice", "bob", "carol"]);
+    bootstrap(&rt, &t, 2);
+    assert_eq!(rt.approval_pending(ADMIN).unwrap(), Vec::new());
+    let s = spec(ApprovalAction::PolicyApply, team_policy(2, 1, "x").encode());
+    let req = rt.approval_request(ADMIN, &s).unwrap();
+    let listed = rt.approval_pending(ADMIN).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].request, req);
+    assert_eq!(listed[0].payload, s.payload);
+    assert_eq!(
+        rt.approval_pending(OUTSIDER).unwrap_err(),
+        Refusal::Unauthorized
+    );
+    assert_eq!(rt.roster_for(OUTSIDER).unwrap_err(), Refusal::Unauthorized);
+    assert!(rt.roster_for(ADMIN).unwrap().is_some());
+    // An expired request is no longer listed.
+    e.advance(301);
+    assert_eq!(rt.approval_pending(ADMIN).unwrap(), Vec::new());
+}
