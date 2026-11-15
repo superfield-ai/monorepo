@@ -21,8 +21,10 @@
 //!
 //! Shard migration to a store with its own KEK is in `migration.rs` (ADR 0019).
 //!
-//! Not implemented: Tier 2 shared custody, hardened or operator seal backends,
-//! KEK rotation, off-host checkpoints, quorum authorization,
+//! Seal migration and KEK rotation are in `seal_migration.rs` (ADR 0026).
+//!
+//! Not implemented: Tier 2 shared custody, hardened seal backends,
+//! off-host checkpoints, quorum authorization,
 //! the fencing evidence kinds other than the explicit development exception,
 //! and any wire message for these operations.
 
