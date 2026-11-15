@@ -434,8 +434,12 @@ impl JobGrantClient {
     /// Delete a registered volume, its data and its reservation (`unregister-volume`). A volume still attached is
     /// refused `attached` and nothing is removed.
     pub fn unregister_volume(&self, id: &str) -> Result<(), GrantError> {
-        fastenv::watcher_token::request_unregister_volume(&self.operator_socket, &self.principal, id)
-            .map_err(Self::classify)
+        fastenv::watcher_token::request_unregister_volume(
+            &self.operator_socket,
+            &self.principal,
+            id,
+        )
+        .map_err(Self::classify)
     }
 
     /// Revoke every token of `job`. Revoking a job with none is not an error.
