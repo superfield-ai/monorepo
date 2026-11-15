@@ -1206,12 +1206,12 @@ neither killed nor blocked. Anything the launcher itself writes to stdout or std
 What ran, on this host with the installed launcher (`FASTENV_HOST_GRANT=1`, real `fastenv serve`, a pinned
 one-layer `/bin/sh` image from the registry stand-in), in `tests/ns_job_output_capture.rs`:
 
-| Test | What it shows |
-| ---- | ------------- |
+| Test                                                                           | What it shows                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `a_jobs_stdout_and_stderr_are_read_through_logs_by_its_own_token_and_no_other` | A stdout and a stderr marker are read through `logs`, `logs` is advertised, the stream ends `closed`, another job's token is `scope-denied`, another principal's token and a bad token are refused |
-| `output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally` | About 400 KB against a 16 KiB bound: the public stream stays bounded, gap lines count more than 100000 dropped bytes, and the job exits with code 0 |
-| `defeat_run_a_launcher_with_no_capture_pipe_serves_no_output` | With the pipe removed (debug-only `FASTENV_DEFEAT_NS_NO_CAPTURE_PIPE=1`) no marker is served. The marker test run under the same variable fails |
-| `defeat_run_a_config_with_no_capture_section_serves_no_logs` | No `capture` section: `logs` is `false` in the hello, a `logs` open is refused, and the job still runs to exit 0 |
+| `output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally`      | About 400 KB against a 16 KiB bound: the public stream stays bounded, gap lines count more than 100000 dropped bytes, and the job exits with code 0                                                |
+| `defeat_run_a_launcher_with_no_capture_pipe_serves_no_output`                  | With the pipe removed (debug-only `FASTENV_DEFEAT_NS_NO_CAPTURE_PIPE=1`) no marker is served. The marker test run under the same variable fails                                                    |
+| `defeat_run_a_config_with_no_capture_section_serves_no_logs`                   | No `capture` section: `logs` is `false` in the hello, a `logs` open is refused, and the job still runs to exit 0                                                                                   |
 
 Not proven: redaction of a planted secret on the real launcher (`wire_streams.rs` proves it on a fixture
 launcher), a monitor reading the protected raw spool (CCSD's), several processes in one job writing at once, a
