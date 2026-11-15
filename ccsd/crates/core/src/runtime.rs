@@ -76,6 +76,8 @@ mod db_ops;
 mod env_release;
 #[path = "mcp_ops.rs"]
 mod mcp_ops;
+#[path = "migration.rs"]
+mod migration;
 #[path = "monitor_ops.rs"]
 mod monitor_ops;
 #[path = "operator_ops.rs"]
@@ -242,6 +244,19 @@ pub struct Config {
     /// run of the restore tests sets it.
     #[cfg(test)]
     pub(crate) defeat_restore_team_carry: bool,
+    /// Test-only (ADR 0019): a fenced or incoming shard still serves, so the
+    /// old and the new incarnation can both serve. The second defeat run of
+    /// the migration tests sets it.
+    #[cfg(test)]
+    pub(crate) defeat_migration_fence: bool,
+    /// Test-only (ADR 0019): the source erases at export, before the target
+    /// verifies. The first defeat run of the migration tests sets it.
+    #[cfg(test)]
+    pub(crate) defeat_migration_erase_first: bool,
+    /// Test-only: a migration step named here fails after the effect it names
+    /// has reached the disk, standing in for a crash at that point.
+    #[cfg(test)]
+    pub(crate) migration_crash: Option<&'static str>,
     /// Test-only: a pending approval request is kept in memory only, as it
     /// was before `ccsd-m3-pending-approvals-journaled`. The defeat run of
     /// the pending-request tests sets it.
@@ -397,6 +412,12 @@ impl Config {
             defeat_approval_stale_check: false,
             #[cfg(test)]
             defeat_restore_team_carry: false,
+            #[cfg(test)]
+            defeat_migration_fence: false,
+            #[cfg(test)]
+            defeat_migration_erase_first: false,
+            #[cfg(test)]
+            migration_crash: None,
             #[cfg(test)]
             defeat_pending_journal: false,
             #[cfg(test)]
@@ -816,6 +837,8 @@ struct Inner {
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
     /// The team roster and consumed approvals (ADR 0001).
     team: team_ops::TeamState,
+    /// The shard migration this store is part of (ADR 0019), from the journal.
+    migration: migration::MigState,
 }
 
 pub struct Runtime {
@@ -918,6 +941,8 @@ struct Replay {
     frozen_sources: BTreeSet<String>,
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
     team: team_ops::TeamState,
+    /// The shard migration this store is part of (ADR 0019), from the journal.
+    migration: migration::MigState,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -948,6 +973,7 @@ impl Replay {
             frozen_sources: BTreeSet::new(),
             rotations: BTreeMap::new(),
             team: team_ops::TeamState::default(),
+            migration: migration::MigState::None,
         }
     }
 
@@ -987,6 +1013,7 @@ impl Replay {
                 self.apply_monitor(event)?
             }
             Event::RotationStep { .. } => self.apply_rotation(event)?,
+            Event::MigrationStep { .. } => self.apply_migration(event)?,
             Event::TeamApproval { .. }
             | Event::TeamCarried { .. }
             | Event::TeamRequested { .. } => self.apply_team(event)?,
@@ -1186,6 +1213,7 @@ impl Runtime {
                 frozen_sources: BTreeSet::new(),
                 rotations: BTreeMap::new(),
                 team: team_ops::TeamState::default(),
+                migration: migration::MigState::None,
             }),
         })
     }
@@ -1239,7 +1267,14 @@ impl Runtime {
 
         // Verify the vault against the journal before anything is journaled: a
         // store whose vault was rolled back or replaced does not start.
-        let (seal, vault) = custody::load_vault(&cfg, replay.vault, incarnation)?;
+        // An erased shard has no vault to verify (ADR 0019): it finishes the
+        // erase a crash interrupted and refuses every call.
+        let (seal, vault) = if let migration::MigState::Erased(..) = replay.migration {
+            migration::finish_erase(&cfg);
+            (None, None)
+        } else {
+            custody::load_vault(&cfg, replay.vault, incarnation)?
+        };
 
         let now = (cfg.clock)().max(replay.high_water);
         let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
@@ -1293,6 +1328,7 @@ impl Runtime {
             frozen_sources: replay.frozen_sources,
             rotations: replay.rotations,
             team: replay.team,
+            migration: replay.migration,
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -2029,6 +2065,7 @@ impl Inner {
     }
 
     fn require_normal(&self) -> Result<(), Refusal> {
+        self.migration.require_serving(&self.cfg)?;
         if self.state == State::Normal {
             Ok(())
         } else {

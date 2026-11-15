@@ -104,6 +104,15 @@ pub enum Action {
     /// refused. `detail` is the SHA-256 of a fixed domain and the wire message
     /// type, so it names the kind of call and holds no argument.
     McpCall = 31,
+    /// One step of a shard migration (ADR 0019). Audit actions 40 to 45; the
+    /// numbers below 40 belong to other features. `detail` is the migration's
+    /// vault manifest hash. Never a key or a secret.
+    MigrationBegin = 40,
+    MigrationExport = 41,
+    MigrationErase = 42,
+    MigrationAbort = 43,
+    MigrationReceive = 44,
+    MigrationActivate = 45,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
