@@ -62,6 +62,7 @@ pub mod proxy_emit;
 pub mod proxy_events;
 pub mod proxy_receiver;
 pub mod proxy_source;
+pub mod proxy_workload;
 pub mod runtime;
 pub mod seal;
 pub mod vault;
