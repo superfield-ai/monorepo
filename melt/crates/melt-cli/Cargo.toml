@@ -60,6 +60,7 @@ serde-saphyr = "1.3.0"
 # `x509-parser` to read the CA certificate it signs under.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 getrandom = "0.4.3"
+libc = "0.2"
 
 
 [dev-dependencies]
@@ -79,3 +80,5 @@ melt-test = { version = "0.1.0", path = "../melt-test", features = ["ccsd-broker
 ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
 # `native_deploy/env_opt_in_tests.rs` serves the real CCSD daemon in the test process, which runs on tokio. Tests only.
 tokio = { workspace = true }
+# `tests/deploy_pg_rotation.rs` reads what core issues for the rotated entry over the wire, as the broker does. Tests only.
+ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
