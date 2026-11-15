@@ -616,7 +616,7 @@ pub struct Report {
 const K_REQUESTED: u8 = 1;
 const K_FENCED: u8 = 2;
 const K_ITEM1: u8 = 3; // payload: part index
-const K_ITEM2: u8 = 4; // payload: kind, digest, wait_until
+const K_ITEM2: u8 = 4; // payload: kind only (review finding L4)
 const K_VERIFIED: u8 = 5;
 const K_ACTIVATED: u8 = 6; // payload: unfenced flag
 const K_EXCEPTION: u8 = 7; // payload: end condition text

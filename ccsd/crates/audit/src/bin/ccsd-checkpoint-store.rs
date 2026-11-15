@@ -33,11 +33,12 @@ fn main() {
             std::process::exit(2)
         })
     };
-    let seed_text = ccsd_core::artifacts::read_secret_file(std::path::Path::new(&get("--seed-file")))
-        .unwrap_or_else(|e| {
-            eprintln!("seed file refused: {e}");
-            std::process::exit(2)
-        });
+    let seed_text =
+        ccsd_core::artifacts::read_secret_file(std::path::Path::new(&get("--seed-file")))
+            .unwrap_or_else(|e| {
+                eprintln!("seed file refused: {e}");
+                std::process::exit(2)
+            });
     let seed: [u8; 32] = unhex(seed_text.trim())
         .and_then(|b| b.try_into().ok())
         .expect("seed must be 64 hex digits");
