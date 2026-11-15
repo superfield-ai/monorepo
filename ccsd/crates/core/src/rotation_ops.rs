@@ -1,0 +1,1074 @@
+//! Manual rotation job (ADR 0007), the library half of the M4 workflow.
+//!
+//! One durable job per secret path: `requested -> staged -> canary_passed ->
+//! active -> retiring -> complete`, plus `failed` and `outcome_unknown`.
+//!
+//! * Core owns the state, never the secret. A provider effect (stage, canary,
+//!   retire) runs in the broker. Core journals the intent first
+//!   ([`Runtime::rotation_advance`]), the broker calls its
+//!   [`ProviderAdapter`], and the broker reports a secret-free
+//!   [`RotationReport`] that core checks against the intent
+//!   ([`Runtime::rotation_report`]). Core holds a digest of the candidate's
+//!   handle, never the handle.
+//! * Every transition is one fsynced journal record with its signed audit
+//!   record: operation id, old and new version, policy epoch, actor, deadline
+//!   and the provider status. The audit `detail` binds the job, both versions,
+//!   the new state and the deadline.
+//! * Only an administrator, under a typed policy rule that allows action
+//!   `Rotate` for that UID and that exact path, starts, advances or aborts a
+//!   job. Tier 2 is refused (it needs a quorum, ADR 0007). A provider the
+//!   operator did not list in `Config::rotation_providers` is refused at
+//!   start. A second job for a path that has a job in flight is refused.
+//! * A crash between an effect's intent and its settlement leaves the job in
+//!   `outcome_unknown` after restart. Nothing retries it: a human aborts it
+//!   (`failed`), and the candidate may still exist at the provider. A report
+//!   that arrives after its deadline is also recorded as `outcome_unknown`.
+//! * A failed canary leaves the old version active (`activated` stays false)
+//!   and the job `failed`. The broker then retires the candidate, and the
+//!   result is recorded with [`Runtime::rotation_record_cleanup`].
+//!
+//! Not implemented: any wire message for these calls, an `inspect`
+//! reconciliation of an unknown outcome, redirecting issuance to the new
+//! version in the vault (the new secret's bytes never reach core here, so the
+//! job state is the only record that the new version is active), the overlap
+//! cap and derivative accounting of ADR 0007, Tier 2 quorum, and any real
+//! provider adapter.
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::journal::{REVOKE_CONFIRMED, REVOKE_FAILED, REVOKE_PENDING, REVOKE_UNSUPPORTED};
+use crate::policy::DeliveryMode;
+use crate::provider::{
+    CanaryOutcome, ProviderAdapter, RetireTarget, RevokeOutcome, RotationCall, StageOutcome,
+};
+
+/// Most jobs the runtime keeps.
+pub const MAX_ROTATION_JOBS: usize = 4096;
+/// Seconds a broker has to settle one provider effect.
+pub const ROTATION_STEP_DEADLINE_SECS: u64 = 30;
+/// Longest a job may run from start to its last step.
+pub const MAX_ROTATION_JOB_SECS: u64 = 30 * 86_400;
+
+/// Why a rotation call was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationFault {
+    /// The secret's provider has no rotation adapter configured.
+    Unsupported,
+    /// Another job for this secret is in flight.
+    ConcurrentRotation,
+    UnknownJob,
+    /// The lease is not on the rotation queue.
+    UnknownLease,
+    /// The job's state does not allow this step.
+    BadState,
+    /// A provider effect of this job is still in flight.
+    StepPending,
+    /// The report does not answer the effect that is in flight.
+    UnexpectedReport,
+    /// Tier 2 needs a quorum and its unseal ceremony (ADR 0007).
+    TierNotSupported,
+    /// A job deadline of zero or beyond [`MAX_ROTATION_JOB_SECS`].
+    BadDeadline,
+    TooManyJobs,
+    /// The report came after the deadline. The job is `outcome_unknown`.
+    Late,
+    /// An activated job is never aborted: the new version is live.
+    NotAbortable,
+}
+
+/// The ADR 0007 job states. The numbers are the journal's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RotationState {
+    Requested = 1,
+    Staged = 2,
+    CanaryPassed = 3,
+    Active = 4,
+    Retiring = 5,
+    Complete = 6,
+    Failed = 7,
+    OutcomeUnknown = 8,
+}
+
+impl RotationState {
+    fn from_code(c: u8) -> Option<RotationState> {
+        Some(match c {
+            1 => RotationState::Requested,
+            2 => RotationState::Staged,
+            3 => RotationState::CanaryPassed,
+            4 => RotationState::Active,
+            5 => RotationState::Retiring,
+            6 => RotationState::Complete,
+            7 => RotationState::Failed,
+            8 => RotationState::OutcomeUnknown,
+            _ => return None,
+        })
+    }
+
+    fn terminal(self) -> bool {
+        matches!(self, RotationState::Complete | RotationState::Failed)
+    }
+}
+
+/// A step a human asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RotationStep {
+    /// Provider effect: create the candidate.
+    Stage = 1,
+    /// Provider effect: check the candidate.
+    Canary = 2,
+    /// Core only: direct new issuance to the candidate.
+    Activate = 3,
+    /// Provider effect: retire the old version.
+    Retire = 4,
+}
+
+impl RotationStep {
+    fn from_code(c: u8) -> Option<RotationStep> {
+        Some(match c {
+            1 => RotationStep::Stage,
+            2 => RotationStep::Canary,
+            4 => RotationStep::Retire,
+            _ => return None,
+        })
+    }
+}
+
+/// What the broker reports for the effect in flight. Holds no secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationReport {
+    Staged {
+        candidate: [u8; 32],
+    },
+    CanaryPassed,
+    CanaryFailed,
+    Retired(RevokeOutcome),
+    /// The adapter does not implement the operation.
+    Unsupported,
+    /// Definitely not done.
+    Failed,
+    /// A timeout or a cut connection.
+    Ambiguous,
+}
+
+/// What [`Runtime::rotation_advance`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotationAdvance {
+    /// The broker must carry this out and report.
+    Order(RotationCall),
+    /// Core activated the candidate. No provider call.
+    Activated,
+}
+
+/// Read-only view of one job. No secret and no handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationJobView {
+    pub job_id: [u8; 16],
+    pub path: String,
+    pub identity: String,
+    /// The incident lease that put the secret on the rotation queue.
+    pub lease: Option<[u8; 16]>,
+    pub state: RotationState,
+    pub old_version: u64,
+    pub new_version: u64,
+    /// True once the candidate became the version issued from. A job that
+    /// failed before then leaves the old version active.
+    pub activated: bool,
+    /// True only when the whole workflow finished at the provider.
+    pub rotated: bool,
+    pub candidate: [u8; 32],
+    /// The provider status of the last retirement, as a `REVOKE_*` code.
+    pub provider_status: u8,
+    /// A candidate exists and its retirement is not confirmed.
+    pub cleanup_unconfirmed: bool,
+    pub in_flight: Option<RotationStep>,
+    pub failed_from: Option<RotationState>,
+    pub actor_uid: u32,
+    pub policy_epoch: u64,
+    pub started: u64,
+    pub deadline: u64,
+}
+
+/// The journaled content of one step, shared by live calls and replay.
+#[derive(Debug, Clone)]
+pub(super) struct StepRec {
+    pub(super) time: u64,
+    pub(super) job_id: [u8; 16],
+    pub(super) operation_id: [u8; 16],
+    pub(super) identity: String,
+    pub(super) path: String,
+    pub(super) actor_uid: u32,
+    pub(super) intent: u8,
+    pub(super) state: u8,
+    pub(super) old_version: u64,
+    pub(super) new_version: u64,
+    pub(super) policy_epoch: u64,
+    pub(super) deadline: u64,
+    pub(super) provider_status: u8,
+    pub(super) lease: [u8; 16],
+    pub(super) candidate: [u8; 32],
+}
+
+impl StepRec {
+    fn event(&self) -> Event {
+        Event::RotationStep {
+            time: self.time,
+            job_id: self.job_id,
+            operation_id: self.operation_id,
+            identity: self.identity.clone(),
+            path: self.path.clone(),
+            actor_uid: self.actor_uid,
+            intent: self.intent,
+            state: self.state,
+            old_version: self.old_version,
+            new_version: self.new_version,
+            policy_epoch: self.policy_epoch,
+            deadline: self.deadline,
+            provider_status: self.provider_status,
+            lease: self.lease,
+            candidate: self.candidate,
+        }
+    }
+
+    /// Binds the job, the operation, both versions, the new state and the
+    /// deadline into the signed audit record.
+    fn detail(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ccsd/rotation-step/v1\0");
+        h.update(self.job_id);
+        h.update(self.operation_id);
+        h.update([self.intent, self.state]);
+        h.update(self.old_version.to_be_bytes());
+        h.update(self.new_version.to_be_bytes());
+        h.update(self.deadline.to_be_bytes());
+        h.finalize().into()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Job {
+    identity: String,
+    path: String,
+    lease: Option<[u8; 16]>,
+    actor: u32,
+    started: u64,
+    state: RotationState,
+    old_version: u64,
+    new_version: u64,
+    policy_epoch: u64,
+    deadline: u64,
+    candidate: [u8; 32],
+    provider_status: u8,
+    /// An effect whose intent is journaled and whose outcome is not.
+    pending: Option<(RotationStep, [u8; 16], u64)>,
+    failed_from: Option<RotationState>,
+    activated: bool,
+}
+
+const BAD: &str = "illegal rotation transition";
+
+impl Job {
+    fn live(&self) -> bool {
+        !self.state.terminal()
+    }
+
+    fn abortable(&self) -> bool {
+        matches!(
+            self.state,
+            RotationState::Requested
+                | RotationState::Staged
+                | RotationState::CanaryPassed
+                | RotationState::OutcomeUnknown
+        )
+    }
+
+    /// Applies one journaled step. The one transition table: live calls
+    /// validate with it before they write, replay refuses a journal that
+    /// breaks it.
+    fn apply(&mut self, r: &StepRec) -> Result<(), &'static str> {
+        let to = RotationState::from_code(r.state).ok_or(BAD)?;
+        let from = self.state;
+        if r.intent != 0 {
+            let effect = RotationStep::from_code(r.intent).ok_or(BAD)?;
+            if self.pending.is_some() {
+                return Err(BAD);
+            }
+            let ok = match effect {
+                RotationStep::Stage => from == RotationState::Requested && to == from,
+                RotationStep::Canary => from == RotationState::Staged && to == from,
+                RotationStep::Retire => {
+                    matches!(from, RotationState::Active | RotationState::Retiring)
+                        && to == RotationState::Retiring
+                }
+                RotationStep::Activate => false,
+            };
+            if !ok {
+                return Err(BAD);
+            }
+            self.pending = Some((effect, r.operation_id, r.deadline));
+            self.state = to;
+            self.deadline = r.deadline;
+            return Ok(());
+        }
+        match self.pending {
+            Some((effect, op, _)) => {
+                if op != r.operation_id {
+                    return Err(BAD);
+                }
+                let ok = match effect {
+                    RotationStep::Stage => matches!(
+                        to,
+                        RotationState::Staged
+                            | RotationState::Failed
+                            | RotationState::OutcomeUnknown
+                    ),
+                    RotationStep::Canary => matches!(
+                        to,
+                        RotationState::CanaryPassed
+                            | RotationState::Failed
+                            | RotationState::OutcomeUnknown
+                    ),
+                    RotationStep::Retire => matches!(
+                        to,
+                        RotationState::Complete
+                            | RotationState::Retiring
+                            | RotationState::Failed
+                            | RotationState::OutcomeUnknown
+                    ),
+                    RotationStep::Activate => false,
+                };
+                if !ok || (to == RotationState::Staged && r.candidate == [0; 32]) {
+                    return Err(BAD);
+                }
+                self.pending = None;
+            }
+            None => {
+                let ok = match (from, to) {
+                    (RotationState::CanaryPassed, RotationState::Active) => {
+                        self.activated = true;
+                        true
+                    }
+                    // A human abort, or a restart's settled unknown.
+                    (f, RotationState::Failed) if self.abortable_state(f) => true,
+                    // The recorded retirement of a failed job's candidate.
+                    (RotationState::Failed, RotationState::Failed) => true,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(BAD);
+                }
+            }
+        }
+        if to == RotationState::Failed && from != RotationState::Failed {
+            self.failed_from = Some(from);
+        }
+        if to == RotationState::Staged {
+            self.candidate = r.candidate;
+        }
+        if r.provider_status != 0 {
+            self.provider_status = r.provider_status;
+        }
+        self.state = to;
+        self.deadline = r.deadline;
+        self.policy_epoch = r.policy_epoch;
+        Ok(())
+    }
+
+    fn abortable_state(&self, f: RotationState) -> bool {
+        matches!(
+            f,
+            RotationState::Requested
+                | RotationState::Staged
+                | RotationState::CanaryPassed
+                | RotationState::OutcomeUnknown
+        )
+    }
+
+    fn view(&self, id: [u8; 16]) -> RotationJobView {
+        RotationJobView {
+            job_id: id,
+            path: self.path.clone(),
+            identity: self.identity.clone(),
+            lease: self.lease,
+            state: self.state,
+            old_version: self.old_version,
+            new_version: self.new_version,
+            activated: self.activated,
+            rotated: self.state == RotationState::Complete,
+            candidate: self.candidate,
+            provider_status: self.provider_status,
+            cleanup_unconfirmed: !self.activated
+                && self.candidate != [0; 32]
+                && matches!(
+                    self.state,
+                    RotationState::Failed | RotationState::OutcomeUnknown
+                )
+                && self.provider_status != REVOKE_CONFIRMED,
+            in_flight: self.pending.map(|p| p.0),
+            failed_from: self.failed_from,
+            actor_uid: self.actor,
+            policy_epoch: self.policy_epoch,
+            started: self.started,
+            deadline: self.deadline,
+        }
+    }
+}
+
+fn rf(f: RotationFault) -> Refusal {
+    Refusal::Rotation(f)
+}
+
+fn status_code(o: RevokeOutcome) -> u8 {
+    match o {
+        RevokeOutcome::Confirmed => REVOKE_CONFIRMED,
+        RevokeOutcome::Pending => REVOKE_PENDING,
+        RevokeOutcome::Unsupported => REVOKE_UNSUPPORTED,
+        RevokeOutcome::Failed => REVOKE_FAILED,
+    }
+}
+
+impl Replay {
+    pub(super) fn apply_rotation(&mut self, event: &Event) -> Result<(), JournalError> {
+        let Event::RotationStep {
+            time,
+            job_id,
+            operation_id,
+            identity,
+            path,
+            actor_uid,
+            intent,
+            state,
+            old_version,
+            new_version,
+            policy_epoch,
+            deadline,
+            provider_status,
+            lease,
+            candidate,
+        } = event
+        else {
+            return Ok(());
+        };
+        let rec = StepRec {
+            time: *time,
+            job_id: *job_id,
+            operation_id: *operation_id,
+            identity: identity.clone(),
+            path: path.clone(),
+            actor_uid: *actor_uid,
+            intent: *intent,
+            state: *state,
+            old_version: *old_version,
+            new_version: *new_version,
+            policy_epoch: *policy_epoch,
+            deadline: *deadline,
+            provider_status: *provider_status,
+            lease: *lease,
+            candidate: *candidate,
+        };
+        match self.rotations.get_mut(job_id) {
+            Some(job) => job.apply(&rec).map_err(corrupt)?,
+            None => {
+                if *intent != 0 || *state != RotationState::Requested as u8 {
+                    return Err(corrupt("rotation step for unknown job"));
+                }
+                if self.rotations.len() >= MAX_ROTATION_JOBS {
+                    return Err(corrupt("too many rotation jobs"));
+                }
+                if self.rotations.values().any(|j| j.path == *path && j.live()) {
+                    return Err(corrupt("two rotation jobs in flight for one secret"));
+                }
+                self.rotations.insert(*job_id, new_job(&rec));
+            }
+        }
+        Ok(())
+    }
+
+    /// An effect whose intent has no settling record at the end of the
+    /// journal is an outcome nobody knows. Nothing retries it.
+    pub(super) fn settle_rotations(&mut self) {
+        for j in self.rotations.values_mut() {
+            if j.pending.take().is_some() {
+                j.state = RotationState::OutcomeUnknown;
+            }
+        }
+    }
+}
+
+fn new_job(r: &StepRec) -> Job {
+    Job {
+        identity: r.identity.clone(),
+        path: r.path.clone(),
+        lease: (r.lease != [0; 16]).then_some(r.lease),
+        actor: r.actor_uid,
+        started: r.time,
+        state: RotationState::Requested,
+        old_version: r.old_version,
+        new_version: r.new_version,
+        policy_epoch: r.policy_epoch,
+        deadline: r.deadline,
+        candidate: [0; 32],
+        provider_status: 0,
+        pending: None,
+        failed_from: None,
+        activated: false,
+    }
+}
+
+impl Inner {
+    #[cfg(test)]
+    fn defeat_rotation_journal(&self) -> bool {
+        self.cfg.defeat_rotation_journal
+    }
+
+    #[cfg(not(test))]
+    fn defeat_rotation_journal(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn defeat_rotation_canary(&self) -> bool {
+        self.cfg.defeat_rotation_canary
+    }
+
+    /// An administrator, undenied, whom typed policy lets rotate `path`.
+    /// Returns the policy epoch. The refusal is audited.
+    fn authorize_rotation(
+        &mut self,
+        uid: u32,
+        job: [u8; 16],
+        path: &str,
+        tier: u8,
+    ) -> Result<u64, Refusal> {
+        let action = AuditAction::RotationStep;
+        if !self.cfg.admins.contains(&uid) {
+            return self.refuse(uid, action, job, Refusal::Unauthorized);
+        }
+        if self.is_denied(&Scope::Principal(uid)) || self.is_denied(&Scope::Store) {
+            return self.refuse(uid, action, job, Refusal::Denied);
+        }
+        if tier >= 2 {
+            return self.refuse(uid, action, job, rf(RotationFault::TierNotSupported));
+        }
+        let Some(policy) = self.policy.as_ref() else {
+            return self.refuse(uid, action, job, Refusal::NoPolicy);
+        };
+        let request = policy::Request {
+            action: policy::Action::Rotate,
+            uid,
+            path: path.to_string(),
+            tier,
+            assurance: 0,
+            local_lifetime_secs: 1,
+            upstream_lifetime_secs: None,
+            scopes: Default::default(),
+            destination: None,
+            delivery_mode: DeliveryMode::CcsdProxy,
+        };
+        let epoch = policy.policy_epoch;
+        if let Err(d) = policy.evaluate(&request) {
+            return self.refuse(uid, action, job, Refusal::Policy(d));
+        }
+        Ok(epoch)
+    }
+
+    /// Validates `rec` against `job`, journals it with its audit record, and
+    /// only then changes the job in memory.
+    fn commit_rotation(
+        &mut self,
+        uid: u32,
+        rec: StepRec,
+        job: Option<Job>,
+    ) -> Result<Job, Refusal> {
+        let next = match job {
+            Some(mut j) => {
+                j.apply(&rec).map_err(|_| rf(RotationFault::BadState))?;
+                j
+            }
+            None => new_job(&rec),
+        };
+        if !self.defeat_rotation_journal() {
+            let meta = Meta::new(
+                uid,
+                AuditAction::RotationStep,
+                rec.job_id,
+                rec.policy_epoch,
+                OUTCOME_ALLOWED,
+            )
+            .with_detail(rec.detail());
+            self.commit(rec.event(), Some(meta))?;
+        }
+        self.rotations.insert(rec.job_id, next.clone());
+        Ok(next)
+    }
+}
+
+impl Runtime {
+    /// Starts the rotation job of the secret at `path`. `lease` names the
+    /// incident lease the job answers, which must be on the rotation queue.
+    /// `deadline_secs` bounds the whole job.
+    pub fn rotation_start(
+        &self,
+        actor_uid: u32,
+        path: &str,
+        lease: Option<[u8; 16]>,
+        deadline_secs: u64,
+    ) -> Result<RotationJobView, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        g.vault_ready()?;
+        let now = g.now()?;
+        let job_id = random16()?;
+        let found = g
+            .vault
+            .as_ref()
+            .expect("checked")
+            .latest_active(path)
+            .map(|e| (e.tier, e.version, e.provider.clone()));
+        let Some((tier, version, identity)) = found else {
+            let r = Refusal::Vault(VaultFault::NoSuchSecret);
+            // Not an administrator: do not say whether the secret exists.
+            if !g.cfg.admins.contains(&actor_uid) {
+                return g.refuse(
+                    actor_uid,
+                    AuditAction::RotationStep,
+                    job_id,
+                    Refusal::Unauthorized,
+                );
+            }
+            return g.refuse(actor_uid, AuditAction::RotationStep, job_id, r);
+        };
+        let epoch = g.authorize_rotation(actor_uid, job_id, path, tier)?;
+        let action = AuditAction::RotationStep;
+        if !g.cfg.rotation_providers.contains(&identity) {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::Unsupported));
+        }
+        if deadline_secs == 0 || deadline_secs > MAX_ROTATION_JOB_SECS {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::BadDeadline));
+        }
+        if let Some(l) = lease {
+            if !g.incidents.values().any(|i| i.lease == Some(l)) {
+                return g.refuse(actor_uid, action, job_id, rf(RotationFault::UnknownLease));
+            }
+        }
+        if g.rotations.values().any(|j| j.path == path && j.live()) {
+            return g.refuse(
+                actor_uid,
+                action,
+                job_id,
+                rf(RotationFault::ConcurrentRotation),
+            );
+        }
+        if g.rotations.len() >= MAX_ROTATION_JOBS {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::TooManyJobs));
+        }
+        let rec = StepRec {
+            time: now,
+            job_id,
+            operation_id: [0; 16],
+            identity,
+            path: path.to_string(),
+            actor_uid,
+            intent: 0,
+            state: RotationState::Requested as u8,
+            old_version: version,
+            new_version: version + 1,
+            policy_epoch: epoch,
+            deadline: now.saturating_add(deadline_secs),
+            provider_status: 0,
+            lease: lease.unwrap_or([0; 16]),
+            candidate: [0; 32],
+        };
+        let job = g.commit_rotation(actor_uid, rec, None)?;
+        Ok(job.view(job_id))
+    }
+
+    /// A human asks for the next step. A provider effect returns the order the
+    /// broker carries out, and its intent is durable before this returns.
+    pub fn rotation_advance(
+        &self,
+        actor_uid: u32,
+        job_id: [u8; 16],
+        step: RotationStep,
+    ) -> Result<RotationAdvance, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let now = g.now()?;
+        let action = AuditAction::RotationStep;
+        let Some(job) = g.rotations.get(&job_id).cloned() else {
+            if !g.cfg.admins.contains(&actor_uid) {
+                return g.refuse(actor_uid, action, job_id, Refusal::Unauthorized);
+            }
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::UnknownJob));
+        };
+        let tier = g
+            .vault
+            .as_ref()
+            .and_then(|v| v.latest_active(&job.path).map(|e| e.tier))
+            .unwrap_or(1);
+        let epoch = g.authorize_rotation(actor_uid, job_id, &job.path, tier)?;
+        if job.pending.is_some() {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::StepPending));
+        }
+        let ok = match step {
+            RotationStep::Stage => job.state == RotationState::Requested,
+            RotationStep::Canary => job.state == RotationState::Staged,
+            RotationStep::Activate => job.state == RotationState::CanaryPassed,
+            RotationStep::Retire => {
+                matches!(job.state, RotationState::Active | RotationState::Retiring)
+            }
+        };
+        if !ok {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::BadState));
+        }
+        if now > job.deadline && step != RotationStep::Retire {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::Late));
+        }
+        let mut rec = StepRec {
+            time: now,
+            job_id,
+            operation_id: random16()?,
+            identity: job.identity.clone(),
+            path: job.path.clone(),
+            actor_uid,
+            intent: step as u8,
+            state: job.state as u8,
+            old_version: job.old_version,
+            new_version: job.new_version,
+            policy_epoch: epoch,
+            deadline: now + ROTATION_STEP_DEADLINE_SECS,
+            provider_status: 0,
+            lease: job.lease.unwrap_or([0; 16]),
+            candidate: job.candidate,
+        };
+        if step == RotationStep::Activate {
+            rec.intent = 0;
+            rec.operation_id = [0; 16];
+            rec.state = RotationState::Active as u8;
+            rec.deadline = job.deadline;
+            g.commit_rotation(actor_uid, rec, Some(job))?;
+            return Ok(RotationAdvance::Activated);
+        }
+        if step == RotationStep::Retire {
+            rec.state = RotationState::Retiring as u8;
+        }
+        let call = RotationCall {
+            job_id,
+            operation_id: rec.operation_id,
+            identity: job.identity.clone(),
+            path: job.path.clone(),
+            old_version: job.old_version,
+            new_version: job.new_version,
+            candidate: job.candidate,
+            target: RetireTarget::Old,
+            deadline: rec.deadline,
+        };
+        g.commit_rotation(actor_uid, rec, Some(job))?;
+        Ok(RotationAdvance::Order(call))
+    }
+
+    /// The broker's secret-free account of the effect in flight. Only the
+    /// broker configured for the job's provider may report. A report after
+    /// the effect's deadline is recorded as `outcome_unknown` and refused.
+    pub fn rotation_report(
+        &self,
+        broker_uid: u32,
+        job_id: [u8; 16],
+        report: RotationReport,
+    ) -> Result<RotationJobView, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let now = g.now()?;
+        let action = AuditAction::RotationStep;
+        let Some(job) = g.rotations.get(&job_id).cloned() else {
+            return g.refuse(broker_uid, action, job_id, Refusal::Unauthorized);
+        };
+        if g.cfg.brokers.get(&broker_uid) != Some(&job.identity) {
+            return g.refuse(broker_uid, action, job_id, Refusal::Unauthorized);
+        }
+        let Some((effect, op, step_deadline)) = job.pending else {
+            return g.refuse(
+                broker_uid,
+                action,
+                job_id,
+                rf(RotationFault::UnexpectedReport),
+            );
+        };
+        let matches_effect = matches!(
+            (effect, report),
+            (
+                _,
+                RotationReport::Unsupported | RotationReport::Failed | RotationReport::Ambiguous
+            ) | (RotationStep::Stage, RotationReport::Staged { .. })
+                | (
+                    RotationStep::Canary,
+                    RotationReport::CanaryPassed | RotationReport::CanaryFailed
+                )
+                | (RotationStep::Retire, RotationReport::Retired(_))
+        );
+        if !matches_effect {
+            return g.refuse(
+                broker_uid,
+                action,
+                job_id,
+                rf(RotationFault::UnexpectedReport),
+            );
+        }
+        let late = now > step_deadline;
+        #[cfg(test)]
+        let report = if g.defeat_rotation_canary() && report == RotationReport::CanaryFailed {
+            RotationReport::CanaryPassed
+        } else {
+            report
+        };
+        let mut provider_status = 0;
+        let to = if late {
+            RotationState::OutcomeUnknown
+        } else {
+            match (effect, report) {
+                (_, RotationReport::Ambiguous) => RotationState::OutcomeUnknown,
+                (_, RotationReport::Unsupported | RotationReport::Failed) => RotationState::Failed,
+                (RotationStep::Stage, RotationReport::Staged { candidate }) => {
+                    // No handle digest: the candidate could never be matched
+                    // or retired. Fail closed.
+                    if candidate == [0; 32] {
+                        RotationState::OutcomeUnknown
+                    } else {
+                        RotationState::Staged
+                    }
+                }
+                (RotationStep::Canary, RotationReport::CanaryPassed) => RotationState::CanaryPassed,
+                (RotationStep::Canary, RotationReport::CanaryFailed) => RotationState::Failed,
+                (RotationStep::Retire, RotationReport::Retired(o)) => {
+                    provider_status = status_code(o);
+                    match o {
+                        RevokeOutcome::Confirmed => RotationState::Complete,
+                        RevokeOutcome::Pending => RotationState::Retiring,
+                        RevokeOutcome::Unsupported | RevokeOutcome::Failed => RotationState::Failed,
+                    }
+                }
+                _ => {
+                    return g.refuse(
+                        broker_uid,
+                        action,
+                        job_id,
+                        rf(RotationFault::UnexpectedReport),
+                    )
+                }
+            }
+        };
+        let candidate = match report {
+            RotationReport::Staged { candidate } => candidate,
+            _ => job.candidate,
+        };
+        let rec = StepRec {
+            time: now,
+            job_id,
+            operation_id: op,
+            identity: job.identity.clone(),
+            path: job.path.clone(),
+            actor_uid: broker_uid,
+            intent: 0,
+            state: to as u8,
+            old_version: job.old_version,
+            new_version: job.new_version,
+            policy_epoch: g
+                .policy
+                .as_ref()
+                .map_or(job.policy_epoch, |p| p.policy_epoch),
+            deadline: job.deadline,
+            provider_status,
+            lease: job.lease.unwrap_or([0; 16]),
+            candidate,
+        };
+        let next = g.commit_rotation(broker_uid, rec, Some(job))?;
+        if late {
+            return Err(rf(RotationFault::Late));
+        }
+        Ok(next.view(job_id))
+    }
+
+    /// The broker's account of retiring a failed job's candidate. It never
+    /// changes the state: the job stays `failed`.
+    pub fn rotation_record_cleanup(
+        &self,
+        broker_uid: u32,
+        job_id: [u8; 16],
+        outcome: RevokeOutcome,
+    ) -> Result<RotationJobView, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let now = g.now()?;
+        let action = AuditAction::RotationStep;
+        let Some(job) = g.rotations.get(&job_id).cloned() else {
+            return g.refuse(broker_uid, action, job_id, Refusal::Unauthorized);
+        };
+        if g.cfg.brokers.get(&broker_uid) != Some(&job.identity) {
+            return g.refuse(broker_uid, action, job_id, Refusal::Unauthorized);
+        }
+        if job.state != RotationState::Failed || job.candidate == [0; 32] || job.activated {
+            return g.refuse(broker_uid, action, job_id, rf(RotationFault::BadState));
+        }
+        let rec = StepRec {
+            time: now,
+            job_id,
+            operation_id: [0; 16],
+            identity: job.identity.clone(),
+            path: job.path.clone(),
+            actor_uid: broker_uid,
+            intent: 0,
+            state: RotationState::Failed as u8,
+            old_version: job.old_version,
+            new_version: job.new_version,
+            policy_epoch: job.policy_epoch,
+            deadline: job.deadline,
+            provider_status: status_code(outcome),
+            lease: job.lease.unwrap_or([0; 16]),
+            candidate: job.candidate,
+        };
+        let next = g.commit_rotation(broker_uid, rec, Some(job))?;
+        Ok(next.view(job_id))
+    }
+
+    /// A human aborts a job that has not activated the candidate. The
+    /// candidate, if one exists, is not retired by this call: the view says
+    /// `cleanup_unconfirmed` until the broker records its retirement.
+    pub fn rotation_abort(
+        &self,
+        actor_uid: u32,
+        job_id: [u8; 16],
+    ) -> Result<RotationJobView, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let now = g.now()?;
+        let action = AuditAction::RotationStep;
+        let Some(job) = g.rotations.get(&job_id).cloned() else {
+            if !g.cfg.admins.contains(&actor_uid) {
+                return g.refuse(actor_uid, action, job_id, Refusal::Unauthorized);
+            }
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::UnknownJob));
+        };
+        let tier = g
+            .vault
+            .as_ref()
+            .and_then(|v| v.latest_active(&job.path).map(|e| e.tier))
+            .unwrap_or(1);
+        let epoch = g.authorize_rotation(actor_uid, job_id, &job.path, tier)?;
+        if job.activated || job.state.terminal() {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::NotAbortable));
+        }
+        if let Some((_, _, step_deadline)) = job.pending {
+            if now <= step_deadline {
+                return g.refuse(actor_uid, action, job_id, rf(RotationFault::StepPending));
+            }
+        }
+        if !job.abortable() && job.pending.is_none() {
+            return g.refuse(actor_uid, action, job_id, rf(RotationFault::NotAbortable));
+        }
+        let op = job.pending.map_or([0; 16], |p| p.1);
+        let rec = StepRec {
+            time: now,
+            job_id,
+            operation_id: op,
+            identity: job.identity.clone(),
+            path: job.path.clone(),
+            actor_uid,
+            intent: 0,
+            state: RotationState::Failed as u8,
+            old_version: job.old_version,
+            new_version: job.new_version,
+            policy_epoch: epoch,
+            deadline: job.deadline,
+            provider_status: 0,
+            lease: job.lease.unwrap_or([0; 16]),
+            candidate: job.candidate,
+        };
+        let next = g.commit_rotation(actor_uid, rec, Some(job))?;
+        Ok(next.view(job_id))
+    }
+
+    /// Every job, for an administrator, a responder or a monitor.
+    pub fn rotation_jobs(&self, uid: u32) -> Result<Vec<RotationJobView>, Refusal> {
+        let g = self.guard()?;
+        if !g.may_see_fingerprints(uid) && !g.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        let mut out: Vec<RotationJobView> = g.rotations.iter().map(|(id, j)| j.view(*id)).collect();
+        out.sort_by_key(|v| (v.started, v.job_id));
+        Ok(out)
+    }
+
+    pub fn rotation_job(&self, uid: u32, job_id: [u8; 16]) -> Result<RotationJobView, Refusal> {
+        let g = self.guard()?;
+        if !g.may_see_fingerprints(uid) && !g.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        g.rotations
+            .get(&job_id)
+            .map(|j| j.view(job_id))
+            .ok_or(rf(RotationFault::UnknownJob))
+    }
+
+    /// The job that answers `lease`, the newest if there were several.
+    pub(super) fn job_for_lease(g: &Inner, lease: &[u8; 16]) -> Option<[u8; 16]> {
+        g.rotations
+            .iter()
+            .filter(|(_, j)| j.lease.as_ref() == Some(lease))
+            .max_by_key(|(id, j)| (j.started, **id))
+            .map(|(id, _)| *id)
+    }
+}
+
+/// Broker-side stand-in that runs one step against `adapter`: core orders it,
+/// the adapter acts, the broker reports. Core never calls an adapter. After a
+/// failed canary it retires the candidate and records the result.
+pub fn rotate_step_with_adapter(
+    rt: &Runtime,
+    adapter: &dyn ProviderAdapter,
+    actor_uid: u32,
+    broker_uid: u32,
+    job_id: [u8; 16],
+    step: RotationStep,
+) -> Result<RotationJobView, Refusal> {
+    let call = match rt.rotation_advance(actor_uid, job_id, step)? {
+        RotationAdvance::Activated => return rt.rotation_job(actor_uid, job_id),
+        RotationAdvance::Order(c) => c,
+    };
+    let report = match step {
+        RotationStep::Stage => match adapter.stage_rotation(&call) {
+            StageOutcome::Staged { candidate } => RotationReport::Staged { candidate },
+            StageOutcome::Unsupported => RotationReport::Unsupported,
+            StageOutcome::Failed => RotationReport::Failed,
+            StageOutcome::Ambiguous => RotationReport::Ambiguous,
+        },
+        RotationStep::Canary => match adapter.canary(&call) {
+            CanaryOutcome::Passed => RotationReport::CanaryPassed,
+            CanaryOutcome::Failed => RotationReport::CanaryFailed,
+            CanaryOutcome::Unsupported => RotationReport::Unsupported,
+            CanaryOutcome::Ambiguous => RotationReport::Ambiguous,
+        },
+        RotationStep::Retire => RotationReport::Retired(adapter.retire(&call)),
+        RotationStep::Activate => unreachable!("activation has no provider call"),
+    };
+    let view = rt.rotation_report(broker_uid, job_id, report)?;
+    if step == RotationStep::Canary
+        && matches!(
+            report,
+            RotationReport::CanaryFailed | RotationReport::Failed
+        )
+        && view.state == RotationState::Failed
+    {
+        let mut c = call;
+        c.target = RetireTarget::Candidate;
+        c.candidate = view.candidate;
+        let o = adapter.retire(&c);
+        return rt.rotation_record_cleanup(broker_uid, job_id, o);
+    }
+    Ok(view)
+}
+
+#[cfg(test)]
+#[path = "rotation_tests.rs"]
+mod tests;

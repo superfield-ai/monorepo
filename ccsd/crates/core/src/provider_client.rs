@@ -282,6 +282,40 @@ impl ProviderClient {
 
 /// Renders one lease the way an operator reads it: the provider's own expiry
 /// beside the local one, and a named warning when a copy outlives revocation.
+/// The App JWT signer of a provider broker: it asks core to sign over core's
+/// socket (wire types 98 and 99, ADR 0002), so the broker process never holds
+/// the App private key. It sends only the signing input and gets only a
+/// signature. A refusal, a closed socket and a reply of any other kind all
+/// give `None`, so the adapter issues nothing.
+pub struct CoreAppSigner {
+    client: ProviderClient,
+    path: String,
+}
+
+impl CoreAppSigner {
+    /// `path` is the vault path of the App key entry core holds.
+    pub fn new(socket: impl Into<PathBuf>, timeout: Duration, path: impl Into<String>) -> Self {
+        let mut client = ProviderClient::new(socket);
+        client.timeout = timeout;
+        Self {
+            client,
+            path: path.into(),
+        }
+    }
+}
+
+impl crate::provider_github::AppJwtSigner for CoreAppSigner {
+    fn sign_rs256(&self, signing_input: &[u8]) -> Option<Vec<u8>> {
+        match self.client.call(Message::AppJwtSign {
+            path: self.path.clone(),
+            signing_input: signing_input.to_vec(),
+        }) {
+            Ok(Message::AppJwtSignature { signature }) => Some(signature),
+            _ => None,
+        }
+    }
+}
+
 pub fn display_lease(l: &p::ProviderLeaseWire) -> String {
     let state = match l.state {
         p::PROVIDER_LEASE_MINTING => "minting",

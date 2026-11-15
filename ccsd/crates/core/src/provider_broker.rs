@@ -13,10 +13,11 @@
 //!
 //! Honest scope. Built and proven against the FIXTURE GitHub App server only
 //! (`tests/provider_broker_process.rs`). No real GitHub host, App, key or
-//! installation was used. The real RS256 signer is a separate feature
-//! (`ccsd-m2-github-app-rs256-signer`). The default build has no signer, so
-//! the shipped binary refuses to start. How the token reaches the workload or
-//! the proxy is not built here.
+//! installation was used. The App JWT is signed by core
+//! (`provider_client::CoreAppSigner`, `app_jwt.rs`) with a TEST RSA key in
+//! `tests/provider_broker_process.rs`. Without `--app-key-path` the default
+//! build has no signer, so the shipped binary refuses to start. How the token
+//! reaches the workload or the proxy is not built here.
 //!
 //! No secret is in an argument, environment variable, file or log line. The
 //! token is held in a zeroizing buffer and is never formatted.

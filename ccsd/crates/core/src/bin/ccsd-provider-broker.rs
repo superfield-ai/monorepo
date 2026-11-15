@@ -7,6 +7,7 @@
 //!     --app-id N --installation-id N
 //!     --api-addr IP:PORT --api-tls-ca PEM_FILE --api-tls-name NAME
 //!     --scope PERMISSION:LEVEL ... --allowed-scope PERMISSION:LEVEL ...
+//!     --app-key-path VAULT_PATH
 //!     [--destination NAME] [--upstream-lifetime-secs N]
 //!     [--poll-ms MS] [--core-timeout-ms MS]
 //! ```
@@ -15,14 +16,15 @@
 //! identity (`runtime::Config::brokers`). It refuses to start as root or as
 //! any other UID. Core's own check of the socket's kernel peer UID is the
 //! security boundary. No secret is in an argument, the environment, a file or
-//! a log line. The App JWT signature comes from the signer seam
-//! ([`ccsd_core::provider_github::AppJwtSigner`]).
+//! a log line. The App JWT signature comes from core over core's socket
+//! (`ccsd_core::provider_client::CoreAppSigner`, wire types 98 and 99): core
+//! holds the App private key at `--app-key-path` and signs only a well-formed
+//! App JWT for this broker UID, so this process never holds the key.
 //!
-//! Honest scope. Built and proven against a fixture GitHub App server only.
-//! The default build has no signer: the real RS256 signer is the separate
-//! feature `ccsd-m2-github-app-rs256-signer`, so this binary refuses to start
-//! until that lands. The feature `test-fixture-app-signer` (tests only) links
-//! a fixture signer.
+//! Honest scope. Built and proven against a fixture GitHub App server and a
+//! test RSA key only. Without `--app-key-path` the binary refuses to start.
+//! The feature `test-fixture-app-signer` (tests only) links a fixture signer
+//! that is used only when `--app-key-path` is absent.
 //!
 //! Exit status: 0 after a signal, 2 for a refused start, 3 when core rejected
 //! the mint (the token was revoked), 4 when nothing was issued, 5 when the
@@ -36,12 +38,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ccsd_core::provider_broker::{run, BrokerConfig};
+use ccsd_core::provider_client::CoreAppSigner;
 
 const USAGE: &str = "usage: ccsd-provider-broker --core-socket PATH --broker-uid UID \
 --session-id HEX32 --incarnation-id HEX32 --path VAULT_PATH --app-id N --installation-id N \
 --api-addr IP:PORT --api-tls-ca PEM_FILE --api-tls-name NAME \
 --scope PERMISSION:LEVEL ... --allowed-scope PERMISSION:LEVEL ... \
-[--destination NAME] [--upstream-lifetime-secs N] [--poll-ms MS] [--core-timeout-ms MS]";
+--app-key-path VAULT_PATH [--destination NAME] [--upstream-lifetime-secs N] [--poll-ms MS] [--core-timeout-ms MS]";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -94,10 +97,13 @@ fn roots_from(path: &str) -> Result<rustls::RootCertStore, String> {
     Ok(roots)
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(u32, BrokerConfig), String> {
+fn parse_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<(u32, BrokerConfig, Option<String>), String> {
     let (mut core_socket, mut broker_uid, mut session_id, mut incarnation_id) =
         (None, None, None, None);
     let (mut path, mut app_id, mut installation_id) = (None, None, None);
+    let mut app_key_path = None;
     let (mut api_addr, mut tls_ca, mut tls_name, mut destination) = (None, None, None, None);
     let (mut scopes, mut allowed) = (BTreeSet::new(), BTreeSet::new());
     let mut lifetime = 3600;
@@ -114,6 +120,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(u32, BrokerConf
             "--session-id" => session_id = Some(hex16("--session-id", &value()?)?),
             "--incarnation-id" => incarnation_id = Some(hex16("--incarnation-id", &value()?)?),
             "--path" => path = Some(value()?),
+            "--app-key-path" => app_key_path = Some(value()?),
             "--app-id" => app_id = Some(number("--app-id", &value()?)?),
             "--installation-id" => installation_id = Some(number("--installation-id", &value()?)?),
             "--api-addr" => {
@@ -165,6 +172,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(u32, BrokerConf
             allowed_scopes: allowed,
             poll,
         },
+        app_key_path,
     ))
 }
 
@@ -173,35 +181,33 @@ fn check_identity(broker_uid: u32) -> Result<(), String> {
     ccsd_core::broker_identity::check_own_identity(broker_uid).map_err(|e| e.to_string())
 }
 
-#[cfg(feature = "test-fixture-app-signer")]
-fn run_with_signer(cfg: BrokerConfig) -> ExitCode {
-    use ccsd_core::provider_broker::fixture_signer::FixtureSigner;
+/// Runs with core's signer when `--app-key-path` is given. Without it, only a
+/// test build (feature `test-fixture-app-signer`) has a signer, a fixture.
+fn run_with_signer(cfg: BrokerConfig, app_key_path: Option<String>) -> ExitCode {
     let log = |line: &str| eprintln!("ccsd-provider-broker: {line}");
-    ExitCode::from(run(cfg, FixtureSigner, &log, &STOP).code())
+    if let Some(path) = app_key_path {
+        let signer = CoreAppSigner::new(&cfg.core_socket, cfg.core_timeout, path);
+        return ExitCode::from(run(cfg, signer, &log, &STOP).code());
+    }
+    run_without_key_path(cfg, &log)
+}
+
+#[cfg(feature = "test-fixture-app-signer")]
+fn run_without_key_path(cfg: BrokerConfig, log: &dyn Fn(&str)) -> ExitCode {
+    use ccsd_core::provider_broker::fixture_signer::FixtureSigner;
+    ExitCode::from(run(cfg, FixtureSigner, log, &STOP).code())
 }
 
 #[cfg(not(feature = "test-fixture-app-signer"))]
-fn run_with_signer(cfg: BrokerConfig) -> ExitCode {
-    let _ = (&cfg, run::<NoSigner>);
+fn run_without_key_path(_cfg: BrokerConfig, _log: &dyn Fn(&str)) -> ExitCode {
     if let Err(e) = ccsd_core::broker_identity::signer_check(false) {
         eprintln!("ccsd-provider-broker: {e}");
     }
     ExitCode::from(2)
 }
 
-/// Never constructed: the default build has no signer to give the seam.
-#[cfg(not(feature = "test-fixture-app-signer"))]
-struct NoSigner;
-
-#[cfg(not(feature = "test-fixture-app-signer"))]
-impl ccsd_core::provider_github::AppJwtSigner for NoSigner {
-    fn sign_rs256(&self, _: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-}
-
 fn main() -> ExitCode {
-    let (broker_uid, cfg) = match parse_args(std::env::args().skip(1)) {
+    let (broker_uid, cfg, app_key_path) = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("ccsd-provider-broker: {e}\n{USAGE}");
@@ -219,5 +225,5 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGTERM, handler);
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
-    run_with_signer(cfg)
+    run_with_signer(cfg, app_key_path)
 }

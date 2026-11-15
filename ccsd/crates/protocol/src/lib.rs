@@ -68,6 +68,7 @@
 //! | 94, 95  | `MonitorRecordIncidents`, `MonitorIncidentsRecorded` | monitor → daemon, daemon → monitor |
 //! | 96      | `MonitorRecordGap` (answered by `ControlOk`) | monitor → daemon |
 //! | 97      | `MonitorAckCursor` (answered by `ControlOk`) | monitor → daemon |
+//! | 98, 99  | `AppJwtSign`, `AppJwtSignature` | provider broker → daemon, daemon → provider broker |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -183,6 +184,16 @@
 //! each variable under typed policy, presents the type 71 release to fastenv
 //! itself and answers `ControlOk`. The value never goes back to the caller.
 //! A refusal is `RuntimeRefused` naming the fault, and nothing is presented.
+//!
+//! The App JWT signing messages, added 15 November 2026 (feature
+//! `ccsd-m2-github-app-rs256-signer`, ADR 0002, "App JWT signer"), take the next
+//! free type numbers, 98 and 99, in version 1. `AppJwtSign` body is `[path,
+//! signing_input]`: a provider broker asks core to sign a GitHub App JWT signing
+//! input (at most [`MAX_APP_JWT_INPUT`] bytes) with the App key held at `path`.
+//! Core decides from the peer's kernel UID, never from a field of the request,
+//! and signs only a well-formed App JWT. `AppJwtSignature` body is
+//! `[signature]`, an RSASSA-PKCS1-v1_5 SHA-256 signature. The key never leaves
+//! core. A refusal is `RuntimeRefused` whose reason names the fault.
 //!
 //! The administrator's hash release, added 7 November 2026 (feature
 //! `melt-auth-admin-bootstrap-releases-only-a-hash`, decided from canon: ADR
@@ -365,6 +376,8 @@ pub mod message_type {
     pub const MONITOR_INCIDENTS_RECORDED: u64 = 95;
     pub const MONITOR_RECORD_GAP: u64 = 96;
     pub const MONITOR_ACK_CURSOR: u64 = 97;
+    pub const APP_JWT_SIGN: u64 = 98;
+    pub const APP_JWT_SIGNATURE: u64 = 99;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -896,6 +909,22 @@ pub enum Message {
         cursor: monitor_wire::MonitorCursorWire,
         incidents: Vec<monitor_wire::MonitorIncidentWire>,
     },
+    /// A provider broker asks core to sign one GitHub App JWT signing input
+    /// with the App key core holds for the broker's provider identity (ADR
+    /// 0002); answered by `AppJwtSignature`. The broker is the connection's
+    /// kernel peer UID, not a field of this body. Core signs only a
+    /// well-formed App JWT signing input and never returns the key.
+    AppJwtSign {
+        /// The vault path of the App key entry.
+        path: String,
+        /// `base64url(header) "." base64url(payload)`, ASCII.
+        signing_input: Vec<u8>,
+    },
+    /// The RSASSA-PKCS1-v1_5 SHA-256 signature over the signing input, one
+    /// RSA modulus long. It is a public value once the JWT is sent.
+    AppJwtSignature {
+        signature: Vec<u8>,
+    },
     /// A CCSD activation receipt (runtime chapter 7, step 5): CCSD bound a
     /// session to this exact prepared incarnation. The runtime verifies and
     /// consumes it before it releases the workload's barrier. Never a request
@@ -986,6 +1015,8 @@ impl Message {
             Self::MonitorIncidentsRecorded { .. } => message_type::MONITOR_INCIDENTS_RECORDED,
             Self::MonitorRecordGap { .. } => message_type::MONITOR_RECORD_GAP,
             Self::MonitorAckCursor { .. } => message_type::MONITOR_ACK_CURSOR,
+            Self::AppJwtSign { .. } => message_type::APP_JWT_SIGN,
+            Self::AppJwtSignature { .. } => message_type::APP_JWT_SIGNATURE,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1097,6 +1128,12 @@ fn pairs_of(value: Value) -> Result<Vec<[Value; 2]>, DecodeError> {
     };
     items.into_iter().map(pair).collect()
 }
+
+/// Longest App JWT signing input one `AppJwtSign` carries. A header and the
+/// three claims are about 120 bytes encoded, so this leaves room and no more.
+pub const MAX_APP_JWT_INPUT: usize = 1024;
+/// Longest signature one `AppJwtSignature` carries: an RSA modulus of 8192 bits.
+pub const MAX_APP_JWT_SIGNATURE: usize = 1024;
 
 /// Most provider leases or revocation orders one reply carries.
 pub const MAX_PROVIDER_LEASES: usize = 256;
@@ -1639,6 +1676,16 @@ impl Frame {
             Message::MonitorRecordGap { gap } => monitor_wire::gap_value(gap),
             Message::MonitorAckCursor { cursor, incidents } => {
                 monitor_wire::ack_value(cursor, incidents)
+            }
+            Message::AppJwtSign {
+                path,
+                signing_input,
+            } => Value::Array(vec![
+                Value::Text(path.clone()),
+                Value::Bytes(signing_input.clone()),
+            ]),
+            Message::AppJwtSignature { signature } => {
+                Value::Array(vec![Value::Bytes(signature.clone())])
             }
             Message::ProviderRevokeOrders { orders } => Value::Array(
                 orders
@@ -2412,6 +2459,25 @@ impl Frame {
                 let (cursor, incidents) = monitor_wire::ack_of(body)?;
                 Message::MonitorAckCursor { cursor, incidents }
             }
+            message_type::APP_JWT_SIGN => {
+                let [path_v, input_v] = array_n(body)?;
+                let signing_input = bytes_val(input_v)?;
+                if signing_input.len() > MAX_APP_JWT_INPUT {
+                    return Err(DecodeError::Shape("signing input is too long"));
+                }
+                Message::AppJwtSign {
+                    path: text_val(path_v)?,
+                    signing_input,
+                }
+            }
+            message_type::APP_JWT_SIGNATURE => {
+                let [sig_v] = array_n(body)?;
+                let signature = bytes_val(sig_v)?;
+                if signature.len() > MAX_APP_JWT_SIGNATURE {
+                    return Err(DecodeError::Shape("signature is too long"));
+                }
+                Message::AppJwtSignature { signature }
+            }
             message_type::PROVIDER_REVOKE_ORDERS => {
                 let Value::Array(items) = body else {
                     return Err(DecodeError::Shape("orders is not an array"));
@@ -2985,9 +3051,9 @@ mod tests {
         let err = Frame::decode_payload(&p).unwrap_err();
         assert_eq!(err, DecodeError::UnsupportedVersion(2));
         assert_eq!(err.code(), ErrorCode::UnsupportedVersion);
-        let p = payload(&frame_value(1, 99, Value::Bytes(vec![])));
+        let p = payload(&frame_value(1, 100, Value::Bytes(vec![])));
         let err = Frame::decode_payload(&p).unwrap_err();
-        assert_eq!(err, DecodeError::UnknownMessageType(99));
+        assert_eq!(err, DecodeError::UnknownMessageType(100));
         assert_eq!(err.code(), ErrorCode::UnknownMessageType);
     }
 
@@ -3355,6 +3421,57 @@ mod tests {
             1,
             message_type::PROVIDER_LEASES_REQUEST,
             Value::Array(vec![]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&bad),
+            Err(DecodeError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn the_app_jwt_messages_are_98_and_99_round_trip_and_are_bounded() {
+        let sign = Message::AppJwtSign {
+            path: "/app/github/key".into(),
+            signing_input: b"eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOjF9".to_vec(),
+        };
+        let sig = Message::AppJwtSignature {
+            signature: vec![7; 256],
+        };
+        for (message, ty) in [(sign, 98), (sig, 99)] {
+            assert_eq!(message.message_type(), ty);
+            let frame = Frame {
+                request_id: [1; 16],
+                message: message.clone(),
+            };
+            let back = Frame::decode_payload(&frame.encode_payload()).unwrap();
+            assert_eq!(back.message, message);
+        }
+        let too_long = Frame {
+            request_id: [1; 16],
+            message: Message::AppJwtSign {
+                path: "/a".into(),
+                signing_input: vec![b'a'; MAX_APP_JWT_INPUT + 1],
+            },
+        };
+        assert!(matches!(
+            Frame::decode_payload(&too_long.encode_payload()),
+            Err(DecodeError::Shape(_))
+        ));
+        let long_sig = Frame {
+            request_id: [1; 16],
+            message: Message::AppJwtSignature {
+                signature: vec![0; MAX_APP_JWT_SIGNATURE + 1],
+            },
+        };
+        assert!(matches!(
+            Frame::decode_payload(&long_sig.encode_payload()),
+            Err(DecodeError::Shape(_))
+        ));
+        // A body of the wrong shape is malformed.
+        let bad = payload(&frame_value(
+            1,
+            message_type::APP_JWT_SIGN,
+            Value::Array(vec![Value::Text("/a".into())]),
         ));
         assert!(matches!(
             Frame::decode_payload(&bad),

@@ -13,8 +13,10 @@
 //!   to one address with a configured root store. No real GitHub host, App key
 //!   or installation was used.
 //! * The App JWT signer is a trait ([`AppJwtSigner`]). The real RS256 signer is
-//!   core's typed operation (ADR 0002 says core signs the App JWT) and is not
-//!   built, so no signer here holds a real private key.
+//!   core's typed operation (ADR 0002 says core signs the App JWT):
+//!   `Runtime::sign_app_jwt` in `app_jwt.rs`, reached over core's socket by
+//!   `provider_client::CoreAppSigner`. No signer here holds a private key. It
+//!   is proven with a test RSA key against the fixture server, not a real App.
 //! * GitHub fixes an installation token's lifetime at one hour. The adapter
 //!   reports the expiry GitHub returns and never shortens it. A policy that
 //!   does not explicitly allow the provider window refuses the issuance in
@@ -71,7 +73,8 @@ pub trait HttpTransport {
 }
 
 /// Signs the App JWT's signing input with RS256. The real signer is core's
-/// typed operation. The adapter never holds an App private key itself.
+/// typed operation (`provider_client::CoreAppSigner`). The adapter never holds
+/// an App private key itself.
 pub trait AppJwtSigner {
     fn sign_rs256(&self, signing_input: &[u8]) -> Option<Vec<u8>>;
 }

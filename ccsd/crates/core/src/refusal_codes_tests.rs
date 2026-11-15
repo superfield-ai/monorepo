@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use crate::binding::BindFault;
 use crate::policy::{Denial, PolicyError};
 use crate::runtime::code_map;
-use crate::runtime::{MonitorFault, ProviderFault, ProxyFault, Refusal, State};
+use crate::runtime::{
+    AppJwtFault, MonitorFault, ProviderFault, ProxyFault, Refusal, RotationFault, State,
+};
 use crate::vault::VaultFault;
 
 fn proxy_faults() -> Vec<ProxyFault> {
@@ -45,6 +47,50 @@ fn monitor_faults() -> Vec<MonitorFault> {
         match f {
             UnknownSource | NotDurable | CursorRegressed | StaleGeneration | TooManyIncidents
             | UnknownGapKind => {}
+        }
+    }
+    all
+}
+
+fn app_jwt_faults() -> Vec<AppJwtFault> {
+    use AppJwtFault::*;
+    let all = vec![
+        NotAppJwt,
+        WrongApp,
+        BadLifetime,
+        NoKey,
+        NoMintInProgress,
+        BadKey,
+    ];
+    for f in &all {
+        match f {
+            NotAppJwt | WrongApp | BadLifetime | NoKey | NoMintInProgress | BadKey => {}
+        }
+    }
+    all
+}
+
+fn rotation_faults() -> Vec<RotationFault> {
+    use RotationFault::*;
+    let all = vec![
+        Unsupported,
+        ConcurrentRotation,
+        UnknownJob,
+        UnknownLease,
+        BadState,
+        StepPending,
+        UnexpectedReport,
+        TierNotSupported,
+        BadDeadline,
+        TooManyJobs,
+        Late,
+        NotAbortable,
+    ];
+    for f in &all {
+        match f {
+            Unsupported | ConcurrentRotation | UnknownJob | UnknownLease | BadState
+            | StepPending | UnexpectedReport | TierNotSupported | BadDeadline | TooManyJobs
+            | Late | NotAbortable => {}
         }
     }
     all
@@ -112,6 +158,8 @@ fn every_refusal() -> Vec<Refusal> {
     ];
     v.extend(proxy_faults().into_iter().map(Refusal::Proxy));
     v.extend(monitor_faults().into_iter().map(Refusal::Monitor));
+    v.extend(app_jwt_faults().into_iter().map(Refusal::AppJwt));
+    v.extend(rotation_faults().into_iter().map(Refusal::Rotation));
     // Exhaustive: a new variant is a compile error here until it is listed.
     for r in &v {
         match r {
@@ -140,6 +188,8 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::SourceFrozen
             | Refusal::Monitor(_)
             | Refusal::Provider(_)
+            | Refusal::AppJwt(_)
+            | Refusal::Rotation(_)
             | Refusal::DevelopmentOnly
             | Refusal::Unavailable => {}
         }
@@ -208,12 +258,37 @@ fn the_family_counts_match_the_fault_enums() {
         code_map::MONITOR_COUNT,
         "MonitorFault grew: raise MONITOR_COUNT and check the ranges"
     );
+    assert_eq!(
+        AppJwtFault::BadKey as u16 + 1,
+        code_map::APP_JWT_COUNT,
+        "AppJwtFault grew: raise APP_JWT_COUNT and check the ranges"
+    );
+    assert_eq!(app_jwt_faults().len() as u16, code_map::APP_JWT_COUNT);
+    assert_eq!(
+        RotationFault::NotAbortable as u16 + 1,
+        code_map::ROTATION_COUNT,
+        "RotationFault grew: raise ROTATION_COUNT and check the ranges"
+    );
+    assert_eq!(rotation_faults().len() as u16, code_map::ROTATION_COUNT);
     assert_eq!(proxy_faults().len() as u16, code_map::PROXY_COUNT);
     assert_eq!(monitor_faults().len() as u16, code_map::MONITOR_COUNT);
     // Each fault's code is inside its family's range.
+    for f in rotation_faults() {
+        let c = Refusal::Rotation(f).code();
+        assert!(
+            (code_map::ROTATION_BASE..code_map::ROTATION_BASE + code_map::ROTATION_COUNT)
+                .contains(&c)
+        );
+    }
     for f in proxy_faults() {
         let c = Refusal::Proxy(f).code();
         assert!((code_map::PROXY_BASE..code_map::PROXY_BASE + code_map::PROXY_COUNT).contains(&c));
+    }
+    for f in app_jwt_faults() {
+        let c = Refusal::AppJwt(f).code();
+        assert!(
+            (code_map::APP_JWT_BASE..code_map::APP_JWT_BASE + code_map::APP_JWT_COUNT).contains(&c)
+        );
     }
     for f in monitor_faults() {
         let c = Refusal::Monitor(f).code();
@@ -227,7 +302,7 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 12] = [
+    let pins: [(Refusal, u16); 16] = [
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
@@ -239,6 +314,10 @@ fn the_published_codes_are_pinned() {
         (Refusal::Monitor(MonitorFault::TooManyIncidents), 61),
         (Refusal::Monitor(MonitorFault::UnknownGapKind), 62),
         (Refusal::Provider(ProviderFault::Unsupported), 63),
+        (Refusal::AppJwt(AppJwtFault::NotAppJwt), 64),
+        (Refusal::AppJwt(AppJwtFault::BadKey), 69),
+        (Refusal::Rotation(RotationFault::Unsupported), 80),
+        (Refusal::Rotation(RotationFault::NotAbortable), 91),
         (Refusal::Unavailable, 99),
     ];
     for (r, c) in pins {
