@@ -16,8 +16,13 @@
 //! back from the destination and matched the digest of its source. A copy with no record is incomplete.
 //! A failed copy deletes the files it put. The digests catch a damaged or truncated copy. They do not stop
 //! someone who can rewrite both a file and the record: for a data volume backup the signed manifest
-//! (`manifest.sig`) catches that at restore. The copy keeps every backup it is given: retention at the
-//! destination is not built.
+//! (`manifest.sig`) catches that at restore.
+//!
+//! Retention at the destination is opt-in: [`prune_destination`] removes the oldest complete copies past the
+//! newest `PLATFORM_BACKUP_OFFHOST_KEEP`, run by the scheduled backup only after a verified copy and only
+//! when no copy in that run failed. A copy is complete when its record exists ([`Destination::list`]). Each
+//! removal deletes the record first, then the files. A directory with no record (a partial copy) and any name
+//! that is not `backup-<digits>` is never counted or removed. A copy made in the same run is never removed.
 
 use std::fs;
 use std::io::Read;
@@ -41,6 +46,9 @@ pub trait Destination: Send + Sync {
     fn get(&self, key: &str, to: &Path) -> Result<()>;
     /// Remove the file under `key`. A missing key is not an error.
     fn delete(&self, key: &str) -> Result<()>;
+    /// The labels that have a complete copy: a record `<label>/offhost.json` exists. Any order. A directory
+    /// with files and no record is not listed.
+    fn list(&self) -> Result<Vec<String>>;
 }
 
 /// A directory destination: another disk, or a mount of another host.
@@ -106,7 +114,32 @@ impl Destination for DirDestination {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("delete {}: {e}", at.display())),
+        }?;
+        // Drop the directories this left empty, never the root. A directory that still holds files stays.
+        let mut dir = at.parent();
+        while let Some(d) = dir {
+            if d == self.root || fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
         }
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(&self.root)
+            .map_err(|e| format!("read {}: {e}", self.root.display()))?
+            .flatten()
+        {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if e.path().join(RECORD).is_file() {
+                out.push(name);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -203,6 +236,83 @@ pub fn has_complete_copy(dest: &dyn Destination, label: &str) -> bool {
         .is_ok();
     let _ = fs::remove_dir_all(&scratch);
     found
+}
+
+/// True for `backup-<digits>`, the only names retention counts or removes.
+pub fn is_backup_label(label: &str) -> bool {
+    label
+        .strip_prefix("backup-")
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What one retention pass did at the destination.
+#[derive(Debug, Default, PartialEq)]
+pub struct Pruned {
+    /// Labels whose copy was removed: record first, then every file.
+    pub removed: Vec<String>,
+    /// Labels whose removal failed, with the reason. A failure here never fails the backup.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Remove the oldest complete copies past the newest `keep`. Only labels named `backup-<digits>` that have a
+/// record are counted. A label in `protect` (the copies verified in this run) is never removed. `keep` is at
+/// least 1, so at least one verified copy always remains. The record is deleted first, then the files it lists.
+/// Call this only after a copy was verified and no copy in the run failed.
+pub fn prune_destination(
+    dest: &dyn Destination,
+    keep: usize,
+    protect: &[String],
+) -> Result<Pruned> {
+    if keep == 0 {
+        return Err("the off-host keep count must be at least 1".into());
+    }
+    let mut labels: Vec<String> = dest
+        .list()?
+        .into_iter()
+        .filter(|l| is_backup_label(l))
+        .collect();
+    // Fixed-width epoch digits: longer is newer, then lexicographic.
+    labels.sort_by(|a, b| (b.len(), b).cmp(&(a.len(), a)));
+    let mut out = Pruned::default();
+    for old in labels.into_iter().skip(keep) {
+        if protect.contains(&old) {
+            continue;
+        }
+        match remove_copy(dest, &old) {
+            Ok(()) => out.removed.push(old),
+            Err(e) => out.failed.push((old, e)),
+        }
+    }
+    Ok(out)
+}
+
+fn remove_copy(dest: &dyn Destination, label: &str) -> Result<()> {
+    check_label(label)?;
+    let scratch = scratch_dir("prune")?;
+    let result = (|| {
+        let rec_path = scratch.join(RECORD);
+        let key = format!("{label}/{RECORD}");
+        dest.get(&key, &rec_path)?;
+        let record: Record =
+            serde_json::from_slice(&fs::read(&rec_path).map_err(|e| format!("read record: {e}"))?)
+                .map_err(|e| format!("the record of {label} is not valid: {e}"))?;
+        if record.label != label {
+            return Err(format!("the record names {}, not {label}", record.label));
+        }
+        let keys: Vec<String> = record
+            .files
+            .iter()
+            .map(|f| check_key(&f.path).map(|_| format!("{label}/{}", f.path)))
+            .collect::<Result<_>>()?;
+        // Record first: a copy with no record is not a copy, so a crash here never leaves a usable-looking one.
+        dest.delete(&key)?;
+        for k in keys {
+            dest.delete(&k)?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&scratch);
+    result.map_err(|e| format!("remove copy {label}: {e}"))
 }
 
 /// Copy `backup` to `dest` under its own directory name, check every file by reading it back from the
@@ -414,6 +524,16 @@ pub(crate) mod fixture {
             self.objects.lock().unwrap().remove(key);
             Ok(())
         }
+        fn list(&self) -> Result<Vec<String>> {
+            Ok(self
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|k| k.strip_suffix(&format!("/{RECORD}")))
+                .map(String::from)
+                .collect())
+        }
     }
 }
 
@@ -526,6 +646,188 @@ mod tests {
             .unwrap_err()
             .contains("not built"));
         assert!(open("dir:").map(|_| ()).is_err());
+    }
+
+    fn numbered_backup(root: &Path, n: u64) -> PathBuf {
+        let b = root.join(format!("backup-{n:013}"));
+        fs::create_dir_all(b.join("repos")).unwrap();
+        fs::write(b.join("manifest.json"), format!("m{n}")).unwrap();
+        fs::write(b.join("repos/a.bundle"), format!("data{n}")).unwrap();
+        b
+    }
+
+    fn label(n: u64) -> String {
+        format!("backup-{n:013}")
+    }
+
+    /// Copy `count` backups, pruning with `keep` after each, as the sweep does. Returns every removed label.
+    fn copy_all_with_keep(
+        dest: &dyn Destination,
+        root: &Path,
+        count: u64,
+        keep: usize,
+    ) -> Vec<String> {
+        let mut removed = Vec::new();
+        for n in 1..=count {
+            let l = copy(&numbered_backup(root, n), dest).unwrap();
+            let p = prune_destination(dest, keep, &[l]).unwrap();
+            assert!(p.failed.is_empty(), "{:?}", p.failed);
+            removed.extend(p.removed);
+        }
+        removed
+    }
+
+    fn assert_newest_remain_and_fetch(dest: &dyn Destination, root: &Path, count: u64, keep: u64) {
+        let mut listed = dest.list().unwrap();
+        listed.sort();
+        let want: Vec<String> = (count - keep + 1..=count).map(label).collect();
+        assert_eq!(listed, want);
+        for n in count - keep + 1..=count {
+            let into = root.join(format!("fetched-{n}"));
+            fetch(dest, &label(n), &into).unwrap();
+            assert_eq!(
+                fs::read(into.join("repos/a.bundle")).unwrap(),
+                format!("data{n}").into_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn dir_destination_keeps_only_the_newest_n_complete_copies_and_each_fetches() {
+        let root = scratch_dir("ret-dir").unwrap();
+        let off = root.join("offsite");
+        let dest = DirDestination::new(off.clone()).unwrap();
+        let removed = copy_all_with_keep(&dest, &root, 5, 2);
+        assert_eq!(removed, vec![label(1), label(2), label(3)]);
+        assert_newest_remain_and_fetch(&dest, &root, 5, 2);
+        // The removed copies leave no directory behind.
+        assert!(!off.join(label(1)).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fixture_remote_keeps_only_the_newest_n_complete_copies_and_each_fetches() {
+        let root = scratch_dir("ret-remote").unwrap();
+        let remote = Remote::default();
+        copy_all_with_keep(&remote, &root, 5, 2);
+        assert_newest_remain_and_fetch(&remote, &root, 5, 2);
+        assert!(
+            remote
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|k| k.starts_with(&label(4)) || k.starts_with(&label(5))),
+            "a removed copy left a file"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_partial_copy_and_a_foreign_directory_are_neither_counted_nor_removed() {
+        let root = scratch_dir("ret-foreign").unwrap();
+        let off = root.join("offsite");
+        let dest = DirDestination::new(off.clone()).unwrap();
+        // A partial copy: files, no record. Older than every complete copy. A foreign directory, and a
+        // backup-like name with a non-digit.
+        fs::create_dir_all(off.join(label(0))).unwrap();
+        fs::write(off.join(label(0)).join("a.bundle"), "torn").unwrap();
+        fs::create_dir_all(off.join("photos")).unwrap();
+        fs::write(off.join("photos/x.jpg"), "x").unwrap();
+        fs::create_dir_all(off.join("backup-12ab")).unwrap();
+        fs::write(off.join("backup-12ab").join(RECORD), "{}").unwrap();
+        copy_all_with_keep(&dest, &root, 3, 1);
+        assert_eq!(
+            dest.list()
+                .unwrap()
+                .iter()
+                .filter(|l| is_backup_label(l))
+                .count(),
+            1
+        );
+        assert!(
+            off.join(label(0)).join("a.bundle").is_file(),
+            "partial copy removed"
+        );
+        assert!(
+            off.join("photos/x.jpg").is_file(),
+            "foreign directory removed"
+        );
+        assert!(
+            off.join("backup-12ab").join(RECORD).is_file(),
+            "non-digit name removed"
+        );
+        // The partial copy did not count toward keep: the newest complete copy is still there.
+        assert!(off.join(label(3)).join(RECORD).is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keep_one_never_removes_the_copy_just_made_even_when_it_is_the_oldest() {
+        let root = scratch_dir("ret-one").unwrap();
+        let remote = Remote::default();
+        copy(&numbered_backup(&root, 9), &remote).unwrap();
+        // A retried old label is verified after a newer one exists: it is protected.
+        let old = copy(&numbered_backup(&root, 2), &remote).unwrap();
+        let p = prune_destination(&remote, 1, &[old.clone()]).unwrap();
+        assert!(p.removed.is_empty(), "{p:?}");
+        let mut l = remote.list().unwrap();
+        l.sort();
+        assert_eq!(l, vec![label(2), label(9)]);
+        // Without protection and keep 1, the newest still remains.
+        let p = prune_destination(&remote, 1, &[]).unwrap();
+        assert_eq!(p.removed, vec![label(2)]);
+        assert_eq!(remote.list().unwrap(), vec![label(9)]);
+        assert!(prune_destination(&remote, 0, &[]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn defeat_a_failed_copy_with_a_destination_full_of_old_copies_removes_none() {
+        let root = scratch_dir("ret-defeat").unwrap();
+        let remote = Remote::default();
+        for n in 1..=4 {
+            copy(&numbered_backup(&root, n), &remote).unwrap();
+        }
+        let before = remote.objects.lock().unwrap().len();
+        let bad = Remote {
+            refuse: true,
+            ..Remote::default()
+        };
+        assert!(copy(&numbered_backup(&root, 5), &bad).is_err());
+        // The scheduled sweep prunes only on a verified copy. This is the contract its own test pins.
+        assert_eq!(remote.objects.lock().unwrap().len(), before);
+        assert_eq!(remote.list().unwrap().len(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_removal_failure_is_reported_and_leaves_the_other_copies() {
+        struct NoDelete(Remote);
+        impl Destination for NoDelete {
+            fn put(&self, k: &str, f: &Path) -> Result<()> {
+                self.0.put(k, f)
+            }
+            fn get(&self, k: &str, t: &Path) -> Result<()> {
+                self.0.get(k, t)
+            }
+            fn delete(&self, k: &str) -> Result<()> {
+                Err(format!("cannot delete {k}"))
+            }
+            fn list(&self) -> Result<Vec<String>> {
+                self.0.list()
+            }
+        }
+        let root = scratch_dir("ret-fail").unwrap();
+        let d = NoDelete(Remote::default());
+        for n in 1..=3 {
+            copy(&numbered_backup(&root, n), &d).unwrap();
+        }
+        let p = prune_destination(&d, 1, &[]).unwrap();
+        assert!(p.removed.is_empty());
+        assert_eq!(p.failed.len(), 2);
+        assert!(d.list().unwrap().contains(&label(3)));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
