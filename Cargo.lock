@@ -847,6 +847,12 @@ dependencies = [
 [[package]]
 name = "ccsd-audit"
 version = "0.1.0"
+dependencies = [
+ "ccsd-audit",
+ "ccsd-core",
+ "libc",
+ "sha2 0.11.0",
+]
 
 [[package]]
 name = "ccsd-core"
