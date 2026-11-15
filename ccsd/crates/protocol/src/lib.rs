@@ -93,6 +93,7 @@
 //! | 113, 114 | `TeamRequest` (no requester field), `TeamRequestReply` | administrator → daemon, daemon → administrator |
 //! | 115, 116 | `TeamExecute` (a signed bundle), `TeamOutcome` | administrator → daemon, daemon → administrator |
 //! | 117, 118 | `TeamRosterRequest`, `TeamRoster` | administrator or approver → daemon, daemon → reader |
+//! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
@@ -319,6 +320,11 @@ pub const SIGNATURE_LEN: usize = 64;
 /// generic signing oracle. A verifier checks the signature over this prefix
 /// followed by the message.
 pub const SIGN_DOMAIN: &[u8] = b"ccsd-proof-of-possession-v1\0";
+/// Prefix of every typed-transaction signature (ADR 0018). It differs from
+/// [`SIGN_DOMAIN`], so a proof-of-possession signature is never a transaction
+/// signature and the reverse. A verifier checks the signature over this
+/// prefix, the format byte, then the exact payload bytes.
+pub const TYPED_SIGN_DOMAIN: &[u8] = b"ccsd-typed-sign-v1\0";
 
 /// Identifies a key held by the daemon.
 pub type KeyId = [u8; KEY_ID_LEN];
@@ -425,6 +431,7 @@ pub mod message_type {
     pub const TEAM_ROSTER: u64 = 118;
     pub const TEAM_PENDING_REQUEST: u64 = 119;
     pub const TEAM_PENDING: u64 = 120;
+    pub const KEY_SIGN_TYPED: u64 = 121;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -1015,6 +1022,17 @@ pub enum Message {
     },
     /// Asks for the pending requests; answered by `TeamPending`.
     TeamPendingRequest,
+    /// Asks the daemon to sign the exact `payload` bytes of a typed
+    /// transaction under the typed signing policy (ADR 0018); answered by
+    /// `Signature`. `approved_digest` is the SHA-256 of the bytes the
+    /// approver saw. `nonce` is the request's nonce for the key.
+    KeySignTyped {
+        key_id: KeyId,
+        format: u8,
+        nonce: u64,
+        approved_digest: [u8; 32],
+        payload: Vec<u8>,
+    },
     TeamPending {
         items: Vec<team_wire::TeamPendingWire>,
     },
@@ -1191,6 +1209,7 @@ impl Message {
             Self::TeamRosterRequest => message_type::TEAM_ROSTER_REQUEST,
             Self::TeamRoster { .. } => message_type::TEAM_ROSTER,
             Self::TeamPendingRequest => message_type::TEAM_PENDING_REQUEST,
+            Self::KeySignTyped { .. } => message_type::KEY_SIGN_TYPED,
             Self::TeamPending { .. } => message_type::TEAM_PENDING,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
@@ -1465,6 +1484,19 @@ impl Frame {
             Message::KeySign { key_id, message } => Value::Array(vec![
                 Value::Bytes(key_id.to_vec()),
                 Value::Bytes(message.clone()),
+            ]),
+            Message::KeySignTyped {
+                key_id,
+                format,
+                nonce,
+                approved_digest,
+                payload,
+            } => Value::Array(vec![
+                Value::Bytes(key_id.to_vec()),
+                Value::Integer((*format as u64).into()),
+                Value::Integer((*nonce).into()),
+                Value::Bytes(approved_digest.to_vec()),
+                Value::Bytes(payload.clone()),
             ]),
             Message::KeyDelete(key_id) => Value::Bytes(key_id.to_vec()),
             Message::Signature(sig) => Value::Bytes(sig.to_vec()),
@@ -2213,6 +2245,23 @@ impl Frame {
                 Message::KeySign {
                     key_id: fixed(key_id)?,
                     message,
+                }
+            }
+            message_type::KEY_SIGN_TYPED => {
+                let [key_id, format, nonce, digest, payload] = array_n(body)?;
+                let (Some(format), Some(nonce)) = (as_u64(&format), as_u64(&nonce)) else {
+                    return Err(DecodeError::Shape("format or nonce is not an integer"));
+                };
+                let Value::Bytes(payload) = payload else {
+                    return Err(DecodeError::Shape("payload is not a byte string"));
+                };
+                Message::KeySignTyped {
+                    key_id: fixed(key_id)?,
+                    format: u8::try_from(format)
+                        .map_err(|_| DecodeError::Shape("format does not fit a byte"))?,
+                    nonce,
+                    approved_digest: fixed(digest)?,
+                    payload,
                 }
             }
             message_type::SIGNATURE => Message::Signature(fixed(body)?),
@@ -3244,6 +3293,13 @@ mod tests {
             Message::KeySign {
                 key_id: [4; KEY_ID_LEN],
                 message: b"challenge".to_vec(),
+            },
+            Message::KeySignTyped {
+                key_id: [4; KEY_ID_LEN],
+                format: 1,
+                nonce: u64::MAX,
+                approved_digest: [9; 32],
+                payload: vec![2, 1, 2, 3],
             },
             Message::Signature([5; SIGNATURE_LEN]),
             Message::KeyDelete([6; KEY_ID_LEN]),
