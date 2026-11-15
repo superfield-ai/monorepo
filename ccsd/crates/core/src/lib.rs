@@ -40,6 +40,7 @@ pub mod broker;
 pub mod broker_identity;
 pub mod broker_supervisor;
 pub mod capture_source;
+pub mod checkpoint;
 pub mod codec;
 pub mod daemon;
 pub mod fastenv_source;

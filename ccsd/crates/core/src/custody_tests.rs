@@ -1170,3 +1170,6 @@ fn a_failed_vault_install_after_the_journal_commit_keeps_the_kek() {
     // The journal names this KEK: it must survive for the roll-forward.
     assert!(SoftwareSeal::exists(&e.cfg().kek_dir));
 }
+
+#[path = "checkpoint_tests.rs"]
+mod checkpoint;

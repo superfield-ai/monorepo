@@ -12,6 +12,10 @@ test-defeat-verifier-readback = []
 # retains nothing and acknowledges the head, the lying shipper of
 # `tests/ship_process.rs`. No default build has it.
 test-lying-shipper = []
+# Test-only. Adds `CheckpointService::skip_head_check`, the defeat run of
+# `tests/checkpoint.rs`: the live head is not compared, so a sink put back to
+# an older state is believed. No binary and no default build has it.
+test-defeat-checkpoint-head = []
 
 [dependencies]
 # The audit record, the receipt and the receipt issuer are core's own types, so
@@ -23,4 +27,5 @@ sha2 = "0.11.0"
 libc = "0.2"
 
 [dev-dependencies]
-ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper"] }
+ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper", "test-defeat-checkpoint-head"] }
+zeroize = "1.9.0"
