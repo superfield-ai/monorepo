@@ -369,6 +369,31 @@ impl CcsdClient {
         }
     }
 
+    /// Renew a session this UID owns (wire type 44). `incarnation_id`, `service_id` and `digest` are the ones the
+    /// session was bound with, and `observed_at` is the caller's clock in Unix seconds. CCSD refuses a renewal that
+    /// comes less than 20 seconds after the last one (refusal 8, or 9 when the window would not grow), and refuses a
+    /// session it does not know, such as one bound before a core restart (refusal 12). Returns the new expiry.
+    /// `melt deploy`'s broker supervisor sends it (feature `melt-deploy-pg-broker-session-renewal`).
+    pub fn session_renew(
+        &mut self,
+        session: [u8; 16],
+        incarnation_id: [u8; 16],
+        service_id: [u8; 16],
+        digest: [u8; 32],
+        observed_at: u64,
+    ) -> Result<u64, CcsdError> {
+        match self.call(Message::SessionRenew {
+            session_id: session,
+            incarnation_id,
+            service_id,
+            digest,
+            observed_at,
+        })? {
+            Message::SessionRenewed { expires_at, .. } => Ok(expires_at),
+            _ => Err(protocol("SessionRenew did not get SessionRenewed")),
+        }
+    }
+
     /// Bind `session` to the prepared incarnation through CCSD's enrolled lifecycle watcher and set each
     /// `(variable, static secret path)` in that incarnation's environment at its activation (wire type 72, the
     /// lower-security opt-in of ccsd ADR 0012). CCSD presents the receipt and the variables to fastenv itself and

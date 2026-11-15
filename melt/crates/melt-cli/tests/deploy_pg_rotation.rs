@@ -7,10 +7,13 @@
 //! `pg_rotation:`. Nothing else starts the rotation-mode broker or makes the role pair: `melt deploy` does, as the
 //! runbook's step 5 ceremony did by hand. The rotation is `ccsd-ctl rotation`.
 //!
+//! The session supervisor (feature `melt-deploy-pg-broker-session-renewal`): the broker's CCSD session lasts 60
+//! seconds, and the supervisor `melt deploy` starts renews it and rebinds it after a core restart. The tests wait past
+//! the bound, restart core, stop core for longer than the bound, and, as the defeat run, kill the supervisor.
+//!
 //! NOT PROVEN (evidence tier: advisory): one host UID is CCSD administrator, broker, workload, deployer and test. One
-//! Postgres version, a plaintext loopback upstream. The broker's CCSD session lasts 60 seconds and nothing renews it
-//! without CCSD's fastenv watcher, so a broker this deploy starts serves for that long (ccsd ADR 0013, "Not
-//! implemented"). The scheduled rotation on the daemon's timer is not run here.
+//! Postgres version, a plaintext loopback upstream. The scheduled rotation on the daemon's timer is not run here. A
+//! supervisor does not survive a reboot.
 //!
 //! Defeat run: a deploy whose role pair is missing leaves the rotation failed at stage, with the old login still
 //! issued, and the broker's refusal is by name.
@@ -276,7 +279,8 @@ struct Host {
     /// The application broker's endpoint, and the administrator broker's.
     app_ep: Dir,
     adm_ep: Dir,
-    _ccsd: Proc,
+    ccsd: Option<Proc>,
+    ccsd_extra: Vec<String>,
     _adm_broker: Option<Proc>,
 }
 
@@ -416,6 +420,7 @@ impl Host {
             PROV.to_string(),
         ];
         let ccsd = start_ccsd(&sock, &ccsd_args(&store.0, &extra));
+        let ccsd_extra = extra;
         let mut h = Host {
             dir,
             n,
@@ -424,7 +429,8 @@ impl Host {
             store,
             app_ep,
             adm_ep,
-            _ccsd: ccsd,
+            ccsd: Some(ccsd),
+            ccsd_extra,
             _adm_broker: None,
         };
         h._adm_broker = Some(h.start_admin_broker());
@@ -433,6 +439,116 @@ impl Host {
 
     fn socket(&self) -> PathBuf {
         self.sock_dir.0.join("core.sock")
+    }
+
+    /// Stops core, as a crash or an upgrade would. Its sessions are gone when it comes back.
+    fn stop_ccsd(&mut self) {
+        self.ccsd.take().expect("core runs").stop();
+    }
+
+    /// Kills core with SIGKILL, an unclean stop. Core's restart rule then invalidates every session (ccsd ADR 0010),
+    /// where a clean stop keeps them.
+    fn crash_ccsd(&mut self) {
+        let mut p = self.ccsd.take().expect("core runs");
+        let _ = p.child.kill();
+        let _ = p.child.wait();
+        // An unclean store starts in reconcile-required unless a responder is configured to confirm it.
+        self.ccsd_extra
+            .extend(["--responder".to_string(), me().to_string()]);
+    }
+
+    /// Starts core again on the same store and socket.
+    fn start_ccsd_again(&mut self) {
+        let _ = fs::remove_file(self.socket());
+        let args = ccsd_args(&self.store.0, &self.ccsd_extra);
+        self.ccsd = Some(start_ccsd(&self.socket(), &args));
+        if self.ccsd_extra.iter().any(|a| a == "--responder") {
+            // The responder confirms the unclean store, so core grants again.
+            let mut s = std::os::unix::net::UnixStream::connect(self.socket()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            ccsd_protocol::write_frame(
+                &mut s,
+                &ccsd_protocol::Frame {
+                    request_id: [8; 16],
+                    message: ccsd_protocol::Message::ConfirmReconcile,
+                },
+            )
+            .unwrap();
+            let reply = ccsd_protocol::read_frame(&mut s).unwrap().message;
+            assert!(
+                matches!(reply, ccsd_protocol::Message::ControlOk),
+                "confirm reconcile: {reply:?}"
+            );
+        }
+    }
+
+    /// What a workload does: a login through the application broker's socket with no password. `Ok` is the login
+    /// Postgres says it is.
+    fn through_broker(&self) -> Result<String, String> {
+        let mut c = Connection::connect(&ConnectOptions {
+            host: self.app_ep.0.display().to_string(),
+            port: SOCKET,
+            user: ROLE.into(),
+            password: Redacted::new(String::new()),
+            database: self.n.db.clone(),
+            timeout: Some(Duration::from_secs(20)),
+            statement_timeout: None,
+        })
+        .map_err(|e| e.to_string())?;
+        let rows = c
+            .query("select current_user", &[])
+            .map_err(|e| e.to_string())?;
+        Ok(rows.rows[0][0].clone().unwrap_or_default())
+    }
+
+    /// `melt deploy status` for the last deployed spec.
+    fn status(&self) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .args(["deploy", "status"])
+            .arg(self.dir.join("src/deploy.yaml"))
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env(TIER_CAP, "unprivileged")
+            .output()
+            .unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// Polls `melt deploy status` until a pg_rotation line satisfies `want`, or panics with the last status.
+    fn status_until(&self, what: &str, secs: u64, want: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let st = self.status();
+            if st
+                .lines()
+                .filter(|l| l.starts_with("pg_rotation"))
+                .any(&want)
+            {
+                return st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; status:\n{st}\nsupervisor log: {}",
+                self.supervisor_log()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn supervisor_log(&self) -> String {
+        fs::read_to_string(self.root().join("pg-rotation/app_rw.supervisor.log"))
+            .unwrap_or_default()
+    }
+
+    fn supervisor_pid(&self) -> i32 {
+        fs::read_to_string(self.root().join("pg-rotation/app_rw.supervisor.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
     }
 
     fn ctl(&self, args: &[&str]) -> Output {
@@ -843,4 +959,134 @@ fn defeat_run_a_missing_role_pair_leaves_the_rotation_failed_and_the_old_login_s
         again.text
     );
     assert_eq!(h.roles_present(), "3");
+}
+
+// ---- the session supervisor (feature `melt-deploy-pg-broker-session-renewal`) ------------------------------------
+
+/// Criterion 1: a broker `melt deploy` started serves past the 60 second session bound, and a restart of core
+/// rebinds it with no manual step. The workload is a passwordless login through the broker's socket.
+#[test]
+fn the_broker_serves_past_the_session_bound_and_a_core_restart_rebinds_it() {
+    let mut h = Host::new("renew");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(
+        run.text.contains("started the session supervisor"),
+        "{}",
+        run.text
+    );
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    h.status_until("a serving broker", 20, |l| l.contains("broker serving"));
+
+    // Past the bound: 60 seconds plus a margin. Without renewal core refuses the session by then.
+    std::thread::sleep(Duration::from_secs(75));
+    assert_eq!(
+        h.through_broker(),
+        Ok(h.n.blue.clone()),
+        "the broker stopped serving after the bound: {}",
+        h.supervisor_log()
+    );
+    let st = h.status();
+    assert!(st.contains("broker serving"), "{st}");
+
+    // Core crashes and restarts: every session is invalidated. The supervisor binds a new one and restarts the
+    // broker.
+    let old_pid: i32 = fs::read_to_string(h.root().join("pg-rotation/app_rw.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    h.crash_ccsd();
+    h.start_ccsd_again();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let served = loop {
+        match h.through_broker() {
+            Ok(u) => break u,
+            Err(e) => assert!(
+                Instant::now() < deadline,
+                "the broker never served again after a core restart: {e}\nstatus:\n{}\nsupervisor log: {}",
+                h.status(),
+                h.supervisor_log()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(served, h.n.blue);
+    let new_pid: i32 = fs::read_to_string(h.root().join("pg-rotation/app_rw.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(old_pid, new_pid, "a rebound broker is a new process");
+    h.status_until("a serving broker after the restart", 20, |l| {
+        l.contains("broker serving")
+    });
+    // And it keeps serving past the new session's bound.
+    std::thread::sleep(Duration::from_secs(70));
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+}
+
+/// Criterion 2: when the session cannot be renewed or rebound, the broker stops serving and `melt deploy status`
+/// names the failure. Here core is down for longer than the bound. When core comes back, it serves again.
+#[test]
+fn a_session_that_cannot_be_renewed_stops_the_broker_and_the_status_names_it() {
+    let mut h = Host::new("fail");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    h.stop_ccsd();
+    let st = h.status_until("a named failure", 120, |l| {
+        l.contains("FAILED")
+            && l.contains("broker is stopped")
+            && l.contains("cannot reach the CCSD")
+    });
+    assert!(st.contains("app_rw"), "{st}");
+    assert!(
+        h.through_broker().is_err(),
+        "a broker whose session cannot be renewed still serves"
+    );
+    assert!(
+        !h.app_ep.0.join(format!(".s.PGSQL.{SOCKET}")).exists()
+            || std::os::unix::net::UnixStream::connect(
+                h.app_ep.0.join(format!(".s.PGSQL.{SOCKET}"))
+            )
+            .is_err(),
+        "the broker still listens"
+    );
+    h.start_ccsd_again();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.through_broker().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "no recovery after core returned:\n{}\n{}",
+            h.status(),
+            h.supervisor_log()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    h.status_until("a serving broker", 20, |l| l.contains("broker serving"));
+}
+
+/// Defeat run: with the renewal gone (the supervisor killed) the workload's login fails after the bound, and status
+/// names the missing supervisor. This shows the other tests pass because of the supervisor and nothing else.
+#[test]
+fn defeat_run_without_the_supervisor_the_workload_login_fails_after_the_bound() {
+    let h = Host::new("defeat_sup");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    let pid = h.supervisor_pid();
+    // SAFETY: kill on the pid of the supervisor this test's deploy started.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    std::thread::sleep(Duration::from_secs(75));
+    let after = h.through_broker();
+    assert!(
+        after.is_err(),
+        "the broker served past the bound with no renewal: {after:?}"
+    );
+    let st = h.status();
+    assert!(
+        st.contains("FAILED: the session supervisor is not running"),
+        "{st}"
+    );
 }
