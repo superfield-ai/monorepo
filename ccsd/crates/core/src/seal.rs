@@ -42,6 +42,11 @@ pub const MAX_PLAINTEXT: usize = 1 << 20;
 const AAD_DOMAIN: &[u8] = b"ccsd-seal-blob-v1\0";
 const KEK_MAGIC: &[u8; 8] = b"CCSDKEK1";
 pub(crate) const KEK_FILE: &str = "software.kek";
+/// A staged next-epoch KEK: created by a KEK rotation, promoted only once the
+/// journal commits the vault rewrapped under it (ADR 0026).
+pub(crate) const KEK_NEXT_FILE: &str = "software.kek.next";
+/// The superseded KEK, kept for the recovery window until a restore drill.
+pub(crate) const KEK_RETIRED_FILE: &str = "software.kek.retired";
 
 /// What a blob is bound to. Every field is authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +212,19 @@ impl std::fmt::Debug for SoftwareSeal {
     }
 }
 
+/// Zero-fills, syncs and removes a key file. Best effort on a copy-on-write
+/// disk: the overwrite is not a guarantee against forensic recovery.
+fn erase_file(path: &Path) {
+    if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+        let zeros = [0u8; 8 + 8 + KEY_LEN];
+        let _ = f.write_all(&zeros).and_then(|_| f.sync_all());
+    }
+    let _ = fs::remove_file(path);
+    if let Some(d) = path.parent() {
+        let _ = File::open(d).and_then(|d| d.sync_all());
+    }
+}
+
 fn private_dir(dir: &Path) -> Result<(), SealError> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -226,11 +244,14 @@ fn private_dir(dir: &Path) -> Result<(), SealError> {
 impl SoftwareSeal {
     /// Creates a new KEK in `dir` (mode 0700) with epoch 1. Fails if one exists.
     pub fn create(dir: &Path) -> Result<SoftwareSeal, SealError> {
+        SoftwareSeal::create_named(dir, KEK_FILE, 1)
+    }
+
+    fn create_named(dir: &Path, name: &str, epoch: u64) -> Result<SoftwareSeal, SealError> {
         private_dir(dir)?;
-        let path = dir.join(KEK_FILE);
+        let path = dir.join(name);
         let mut kek = Zeroizing::new([0u8; KEY_LEN]);
         getrandom::fill(&mut kek[..]).map_err(|_| SealError::Unavailable)?;
-        let epoch = 1u64;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -256,7 +277,11 @@ impl SoftwareSeal {
     /// Opens the KEK in `dir`. Refuses a KEK file or directory that any other
     /// user can read, a wrong size, or a wrong magic.
     pub fn open(dir: &Path) -> Result<SoftwareSeal, SealError> {
-        let path = dir.join(KEK_FILE);
+        SoftwareSeal::open_named(dir, KEK_FILE)
+    }
+
+    fn open_named(dir: &Path, name: &str) -> Result<SoftwareSeal, SealError> {
+        let path = dir.join(name);
         let dmode = fs::metadata(dir)
             .map_err(|_| SealError::Unavailable)?
             .permissions()
@@ -290,6 +315,70 @@ impl SoftwareSeal {
     /// Whether a KEK file exists in `dir`.
     pub fn exists(dir: &Path) -> bool {
         dir.join(KEK_FILE).exists()
+    }
+
+    /// Stages the next KEK of a rotation: random, epoch one above this one, in
+    /// its own file. It seals nothing until [`SoftwareSeal::promote_next`].
+    pub(crate) fn create_next(&self) -> Result<SoftwareSeal, SealError> {
+        let dir = self.path.parent().ok_or(SealError::Unavailable)?;
+        let epoch = self.epoch.checked_add(1).ok_or(SealError::Unavailable)?;
+        SoftwareSeal::create_named(dir, KEK_NEXT_FILE, epoch)
+    }
+
+    pub(crate) fn open_next(dir: &Path) -> Result<SoftwareSeal, SealError> {
+        SoftwareSeal::open_named(dir, KEK_NEXT_FILE)
+    }
+
+    pub(crate) fn open_retired(dir: &Path) -> Result<SoftwareSeal, SealError> {
+        SoftwareSeal::open_named(dir, KEK_RETIRED_FILE)
+    }
+
+    pub(crate) fn has_next(dir: &Path) -> bool {
+        dir.join(KEK_NEXT_FILE).exists()
+    }
+
+    pub(crate) fn has_retired(dir: &Path) -> bool {
+        dir.join(KEK_RETIRED_FILE).exists()
+    }
+
+    /// Makes the staged KEK the KEK and keeps the old one as the retired KEK.
+    /// Each step is one rename, so a crash between them is finished by calling
+    /// this again. A no-op when nothing is staged.
+    pub(crate) fn promote_next(dir: &Path) -> Result<(), SealError> {
+        let (kek, next, retired) = (
+            dir.join(KEK_FILE),
+            dir.join(KEK_NEXT_FILE),
+            dir.join(KEK_RETIRED_FILE),
+        );
+        if !next.exists() {
+            return Ok(());
+        }
+        if kek.exists() {
+            if retired.exists() {
+                return Err(SealError::Unavailable);
+            }
+            fs::rename(&kek, &retired).map_err(|_| SealError::Unavailable)?;
+        }
+        fs::rename(&next, &kek).map_err(|_| SealError::Unavailable)?;
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| SealError::Unavailable)
+    }
+
+    /// Removes a staged KEK that no committed vault uses.
+    pub(crate) fn discard_next(dir: &Path) {
+        erase_file(&dir.join(KEK_NEXT_FILE));
+    }
+
+    /// Overwrites and removes the retired KEK. Missing is fine.
+    pub(crate) fn erase_retired(dir: &Path) {
+        erase_file(&dir.join(KEK_RETIRED_FILE));
+    }
+
+    /// Overwrites and removes the KEK file itself (a migration to another
+    /// backend leaves it as the retired material).
+    pub(crate) fn erase_current(dir: &Path) {
+        erase_file(&dir.join(KEK_FILE));
     }
 
     pub fn path(&self) -> &Path {

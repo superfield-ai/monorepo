@@ -399,6 +399,9 @@ pub const VAULT_ROTATION_ACTIVATE: u8 = 6;
 pub const VAULT_ROTATION_ERASE: u8 = 7;
 /// A team roster or team policy change re-stamped the vault's team anchor.
 pub const VAULT_TEAM: u8 = 8;
+/// A seal migration or KEK rotation rewrapped every key under a new backend or
+/// KEK in one commit (ADR 0026). This is a vault commit kind, not a record type.
+pub const VAULT_SEAL_MIGRATE: u8 = 9;
 
 impl Event {
     pub fn time(&self) -> u64 {

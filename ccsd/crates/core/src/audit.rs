@@ -141,6 +141,11 @@ pub enum Action {
     UnfencedActivation = 62,
     /// Something carrying the old incarnation was refused after activation.
     OldIncarnationRejected = 63,
+    /// A seal migration or KEK rotation committed, or its refusal (ADR 0026).
+    /// `detail` is the new vault manifest hash. Audit actions 70 and 71.
+    SealMigrate = 70,
+    /// The retired seal material was erased after a restore drill (ADR 0026).
+    SealRetire = 71,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
