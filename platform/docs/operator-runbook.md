@@ -153,7 +153,7 @@ Evidence: `backups.jsonl` gains a line with `"outcome":"taken"`, and the directo
 
 Evidence: `platform/tests/db_backup_sweep.rs` runs the real Platform binary over real Postgres. It proves the schedule row, two fired tasks that carry the operator, one audit row per fired task, one schedule row after a restart, a claim of a fired task by the worker's agent type, the startup refusals, and the defeat run (no schedule setting, so no row, task or audit row appears). The backup a worker takes from such a task and its `melt deploy restore` are proven by melt-cli's `deploy::backup` tests, not through Platform's worker API.
 
-**Not built:** the run of `melt deploy backup-worker` against Platform's worker API server, so no test shows a database backup taken that way restores (feature `platform-db-backup-sweep-restores-end-to-end`). Until then the restore of a Platform-scheduled database backup is proven only through melt-cli's tests. `melt deploy backup $SPEC` from a host timer still works.
+**Not built:** the run of `melt deploy backup-worker` against Platform's worker API server, so no test shows a database backup taken that way restores (plan feature `platform-db-backup-sweep-restores-end-to-end`). Until then the restore of a Platform-scheduled database backup is proven only through melt-cli's tests. `melt deploy backup $SPEC` from a host timer still works.
 
 **Not proven:** a run on a real host under a real timer or service manager, and the sweep against a volume of production size.
 
