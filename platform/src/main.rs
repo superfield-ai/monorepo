@@ -30,6 +30,7 @@ mod keys;
 mod listen;
 mod live_traffic;
 mod moves;
+mod offhost_copy;
 mod pairing;
 mod payment_http;
 mod payments;
@@ -111,6 +112,10 @@ async fn main() -> BoxResult<()> {
             let args: Vec<String> = std::env::args().skip(2).collect();
             // `backup::run_cli` reads the backup key from `PLATFORM_BACKUP_KEY`, never from the data directory.
             backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
+        }
+        Some(cmd @ ("backup-copy" | "backup-fetch")) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            offhost_copy::run_cli(cmd, &args).map_err(Into::into)
         }
         Some("blueprint-release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
