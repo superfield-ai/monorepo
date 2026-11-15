@@ -96,7 +96,7 @@ use std::time::Duration;
 use crate::binding::{ActivationReceipt, BindFault, BindingIntent};
 use crate::keys::{KeyError, KeyStore};
 use crate::runtime::{Refusal, Runtime};
-use crate::typed_sign::{TypedRequest, TypedSigner};
+use crate::typed_sign::{TypedRequest, TypedSignature, TypedSigner};
 use ccsd_peercred::{peer_credentials, PeerCredentials};
 use ccsd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -398,6 +398,10 @@ async fn serve_connection(
                 .create(peer.uid)
                 .map(|(key_id, public_key)| Message::KeyInfo { key_id, public_key })
                 .map_err(DaemonOutcomeError::Key),
+            Message::KeyCreateSecp256k1 => keys
+                .create_secp256k1(peer.uid)
+                .map(|(key_id, public_key)| Message::KeyInfo { key_id, public_key })
+                .map_err(DaemonOutcomeError::Key),
             Message::KeyInspect(key_id) => keys
                 .inspect(peer.uid, &key_id)
                 .map(|public_key| Message::KeyInfo { key_id, public_key })
@@ -440,7 +444,10 @@ async fn serve_connection(
                 })
                 .await;
                 match done {
-                    Ok(Ok(sig)) => Ok(Message::Signature(sig)),
+                    Ok(Ok(TypedSignature::P256(sig))) => Ok(Message::Signature(sig)),
+                    Ok(Ok(TypedSignature::Recoverable(sig))) => {
+                        Ok(Message::SignatureRecoverable(sig))
+                    }
                     Ok(Err(fault)) => {
                         log(format_args!(
                             "refused typed signing from {}: {fault:?}",
@@ -1637,6 +1644,7 @@ async fn serve_connection(
             | Message::ActivationReceiptEnv(_)
             | Message::KeyInfo { .. }
             | Message::Signature(_)
+            | Message::SignatureRecoverable(_)
             | Message::PolicyApplied { .. }
             | Message::ControlOk
             | Message::VaultVersion { .. }
@@ -1689,6 +1697,7 @@ async fn serve_connection(
                     KeyError::NotOwner => ErrorCode::Unauthorized,
                     KeyError::Unavailable => ErrorCode::Unavailable,
                     KeyError::QuotaExceeded => ErrorCode::Unavailable,
+                    KeyError::WrongKind => ErrorCode::Unauthorized,
                 };
                 log(format_args!(
                     "refused key request from {}: {e:?}",

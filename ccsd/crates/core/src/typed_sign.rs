@@ -33,8 +33,11 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-use ccsd_protocol::{KeyId, KEY_ID_LEN, SIGNATURE_LEN, TYPED_SIGN_DOMAIN};
+use ccsd_protocol::{
+    KeyId, KEY_ID_LEN, RECOVERABLE_SIGNATURE_LEN, SIGNATURE_LEN, TYPED_SIGN_DOMAIN,
+};
 use sha2::{Digest, Sha256};
+use sha3::Keccak256;
 
 use crate::keys::{KeyError, KeyStore};
 
@@ -108,6 +111,15 @@ pub struct TypedPolicy {
     pub max_value: u64,
     /// Most signatures one key makes in its life. Zero allows none.
     pub budget_per_key: u64,
+}
+
+/// The signature of one typed transaction. A P-256 key signs the domain-tagged
+/// bytes (the fixture tier). A secp256k1 key signs the chain's own digest,
+/// `keccak256(payload)`, and answers `r || s || v` (ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedSignature {
+    P256([u8; SIGNATURE_LEN]),
+    Recoverable([u8; RECOVERABLE_SIGNATURE_LEN]),
 }
 
 /// A request to sign one transaction.
@@ -249,7 +261,7 @@ impl TypedSigner {
         keys: &KeyStore,
         uid: u32,
         req: &TypedRequest<'_>,
-    ) -> Result<[u8; SIGNATURE_LEN], TypedSignFault> {
+    ) -> Result<TypedSignature, TypedSignFault> {
         if req.format != FORMAT_EVM_TRANSFER_1559 {
             return Err(TypedSignFault::UnknownFormat);
         }
@@ -269,16 +281,27 @@ impl TypedSigner {
             return Err(TypedSignFault::NonceMismatch);
         }
         // Ownership first: a peer cannot burn another peer's nonces.
-        keys.inspect(uid, &req.key_id)
+        let secp256k1 = keys
+            .is_secp256k1(uid, &req.key_id)
             .map_err(TypedSignFault::Key)?;
         self.ledger
             .lock()
             .unwrap()
             .reserve(&req.key_id, req.nonce, self.policy.budget_per_key)?;
+        if secp256k1 {
+            // The chain recovers the signer from keccak256 of these exact
+            // bytes, so no private domain tag can go in front of them.
+            let hash: [u8; 32] = Keccak256::digest(req.payload).into();
+            return keys
+                .sign_recoverable(uid, &req.key_id, &hash)
+                .map(TypedSignature::Recoverable)
+                .map_err(TypedSignFault::Key);
+        }
         let mut message = Vec::with_capacity(1 + req.payload.len());
         message.push(req.format);
         message.extend_from_slice(req.payload);
         keys.sign_with_domain(uid, &req.key_id, TYPED_SIGN_DOMAIN, &message)
+            .map(TypedSignature::P256)
             .map_err(TypedSignFault::Key)
     }
 

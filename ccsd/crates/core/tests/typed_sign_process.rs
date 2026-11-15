@@ -169,3 +169,59 @@ fn typed_signing_over_the_socket_and_across_a_daemon_restart() {
     ));
     assert_eq!(std::fs::read(&ledger).unwrap().len(), 64);
 }
+
+#[test]
+fn a_secp256k1_key_signs_over_the_socket_and_recovers_to_its_address() {
+    use k256::ecdsa::{RecoveryId, Signature as KSig, VerifyingKey as KVerifying};
+    use sha3::Keccak256;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let policy = dir.path().join("policy.json");
+    let ledger = dir.path().join("nonces");
+    std::fs::write(
+        &policy,
+        format!(
+            r#"{{"ledger":{:?},"chain_ids":[31337],"destinations":["{}"],
+"max_fee_per_gas":1000,"max_value":100,"budget_per_key":2}}"#,
+            ledger.display().to_string(),
+            "ab".repeat(20)
+        ),
+    )
+    .unwrap();
+    let d = Daemon::start(dir.path(), uid, &policy);
+    let Message::KeyInfo { key_id, public_key } = d.call(Message::KeyCreateSecp256k1) else {
+        panic!("no key");
+    };
+    let address = &Keccak256::digest(&public_key[1..])[12..].to_vec();
+
+    let p0 = tx(0, 5);
+    let Message::SignatureRecoverable(sig) = d.call(typed(key_id, 1, 0, &p0, &p0)) else {
+        panic!("expected a recoverable signature");
+    };
+    let recover = |payload: &[u8]| {
+        let hash = Keccak256::digest(payload);
+        let s = KSig::from_slice(&sig[..64]).unwrap();
+        let vk =
+            KVerifying::recover_from_prehash(&hash, &s, RecoveryId::from_byte(sig[64]).unwrap())
+                .ok()?;
+        Some(Keccak256::digest(&vk.to_sec1_point(false).as_bytes()[1..])[12..].to_vec())
+    };
+    assert_eq!(recover(&p0).as_ref(), Some(address));
+    assert_ne!(recover(&tx(0, 6)).as_ref(), Some(address));
+
+    // Proof of possession is refused for this key, altered bytes and a replay too.
+    assert!(matches!(
+        d.call(Message::KeySign {
+            key_id,
+            message: b"x".to_vec()
+        }),
+        Message::Error(_)
+    ));
+    assert_eq!(
+        refused_code(&d.call(typed(key_id, 1, 1, &tx(1, 6), &tx(1, 5)))),
+        111
+    );
+    assert_eq!(refused_code(&d.call(typed(key_id, 1, 0, &p0, &p0))), 119);
+    assert_eq!(std::fs::read(&ledger).unwrap().len(), 32);
+}
