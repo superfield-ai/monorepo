@@ -223,6 +223,16 @@ test-defeat-ssh-issue = []
 # and `SealService::defeat_binding_check`: the registry check is skipped, for the
 # defeat runs of the operator seal tests. No default build has it.
 test-defeat-seal-service-binding = []
+# Test-only. Adds the `ccsd-seal-service` flag `--test-defeat-rotation-wait` and
+# `SealService::defeat_rotation_wait`: the promote of the service's own KEK does
+# not wait for every unrevoked instance to rewrap, for the defeat run of
+# `tests/seal_service_kek_rotation_process.rs` (ADR 0037). No default build has it.
+test-defeat-seal-service-rotation-wait = []
+# Test-only. Adds `operator_seal::kill_point`: when `CCSD_TEST_KILL_AT` names a
+# step of the service's KEK rotation or of core's rewrap, the process SIGKILLs
+# itself there, for the exact-step crash matrix of
+# `tests/seal_service_kek_rotation_process.rs` (ADR 0037). No default build has it.
+test-kill-at-step = []
 
 # Test-only. Adds `receipt::ReceiptConfig::defeat_trust_unsigned_ack`, the defeat
 # run of `receipt_tests.rs`. No binary and no default build has it.
