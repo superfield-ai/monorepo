@@ -4,7 +4,8 @@
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
-//!       [--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE]
+//!       [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...]
+//!       [--proxy-bin PATH] [--fastenv FILE]
 //!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]
 //! ```
 //!
@@ -48,6 +49,21 @@
 //!   service starts the broker, and it needs `--fastenv`.
 //! * `--pg-broker-bin PATH` is the broker program. The default is
 //!   `ccsd-pg-broker` next to this executable.
+//! * `--proxy-workload FILE` configures one workload whose `ccsd-proxy` this
+//!   daemon starts and supervises, one per bound session, as `--pg-workload`
+//!   does for the broker (ADR 0009; `ccsd_core::broker_supervisor`,
+//!   `ccsd_core::proxy_workload`). FILE is a JSON document with the proxy's
+//!   flags: `workload`, `workload_uid`, `broker_uid`, optional `broker_gid`,
+//!   `listen` (IP:PORT, a fixed port), `ca_out`, `upstream_ca`, `path`,
+//!   `adapter`, `auth_header`, optional `auth_prefix`, `methods`,
+//!   `allowed_destinations`, optional `scopes`, `max_body`, `read_deadline_ms`,
+//!   `monitor_socket` and `fastenv_service`. It has no field for a credential:
+//!   the proxy gets it from core over `ReleaseToBroker`. Its `broker_uid` must
+//!   be a `--pg-broker UID=PROVIDER` UID, the daemon's one list of brokers by
+//!   provider identity. A broker UID the daemon cannot start a process as is
+//!   refused at start, naming the UID.
+//! * `--proxy-bin PATH` is the proxy program. The default is `ccsd-proxy` next
+//!   to this executable.
 //! * `--monitor FILE` registers one mandatory monitored source and has this
 //!   daemon start and supervise its `ccsd-monitor` process under the monitor
 //!   UID (ADR 0006; `ccsd_core::monitor_supervisor`). FILE is a JSON document:
@@ -97,13 +113,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ccsd_core::binding::BindingIntent;
-use ccsd_core::broker_supervisor::{launch_path, valid_workload_name, Supervisor, WorkloadBroker};
+use ccsd_core::broker_supervisor::{
+    launch_path, valid_workload_name, Programs, Supervisor, Target, WorkloadBroker,
+};
 use ccsd_core::daemon::{BoundSession, Config, Daemon, DEFAULT_FRAME_DEADLINE};
 use ccsd_core::fastenv_watch;
 use ccsd_core::monitor_supervisor::{
     launch_path as monitor_launch_path, spec_from_file, MonitorSpec, MonitorSupervisor,
     RESTART_BACKOFF_MIN,
 };
+use ccsd_core::proxy_workload::{proxy_workload_from_file, ProxyWorkload};
 use ccsd_core::runtime::{
     system_clock, Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
 };
@@ -113,8 +132,8 @@ use tokio::signal::unix::{signal, SignalKind};
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
 [--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
-[--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE] \
-[--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]";
+[--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] \
+[--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -140,6 +159,10 @@ struct StoreArgs {
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
     broker_bin: Option<PathBuf>,
+    /// Workloads whose proxy this daemon starts and supervises.
+    proxy_workloads: Vec<ProxyWorkload>,
+    /// The proxy program, when not the default.
+    proxy_bin: Option<PathBuf>,
     /// The fastenv enrollment file.
     fastenv: Option<PathBuf>,
     /// Mandatory sources this daemon runs a monitor for.
@@ -294,6 +317,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut pg_brokers = BTreeMap::new();
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
+    let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
+    let mut proxy_bin = None;
     let mut fastenv = None;
     let mut monitors: Vec<MonitorSpec> = Vec::new();
     let mut monitor_bin = None;
@@ -414,6 +439,34 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 broker_bin = Some(PathBuf::from(v));
                 store_flags.push("--pg-broker-bin");
             }
+            "--proxy-workload" => {
+                let w = proxy_workload_from_file(&value()?)?;
+                if proxy_workloads.iter().any(|o| o.workload == w.workload) {
+                    return Err(format!(
+                        "--proxy-workload: workload {:?} is given twice",
+                        w.workload
+                    ));
+                }
+                if proxy_workloads.iter().any(|o| o.listen == w.listen) {
+                    return Err(format!(
+                        "--proxy-workload: workload {:?} reuses another workload's listen address",
+                        w.workload
+                    ));
+                }
+                proxy_workloads.push(w);
+                store_flags.push("--proxy-workload");
+            }
+            "--proxy-bin" => {
+                if proxy_bin.is_some() {
+                    return Err("--proxy-bin is given twice".into());
+                }
+                let v = value()?;
+                if v.is_empty() {
+                    return Err("--proxy-bin needs a path".into());
+                }
+                proxy_bin = Some(PathBuf::from(v));
+                store_flags.push("--proxy-bin");
+            }
             "--fastenv" => {
                 if fastenv.is_some() {
                     return Err("--fastenv is given twice".into());
@@ -497,6 +550,18 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     w.workload, w.broker_uid
                 ));
             }
+            if let Some(w) = proxy_workloads
+                .iter()
+                .find(|w| !pg_brokers.contains_key(&w.broker_uid))
+            {
+                return Err(format!(
+                    "--proxy-workload {:?}: broker_uid {} is not a --pg-broker UID",
+                    w.workload, w.broker_uid
+                ));
+            }
+            if proxy_workloads.is_empty() && proxy_bin.is_some() {
+                return Err("--proxy-bin needs a --proxy-workload".into());
+            }
             if let Some(m) = monitors.iter().find(|m| !allowed_uids.contains(&m.uid)) {
                 return Err(format!(
                     "--monitor {:?}: uid {} is not an --allow-uid",
@@ -507,6 +572,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 return Err("--monitor-bin needs a --monitor".into());
             }
             if fastenv.is_none() {
+                if let Some(w) = proxy_workloads.iter().find(|w| w.fastenv_service.is_some()) {
+                    return Err(format!(
+                        "--proxy-workload {:?}: fastenv_service needs --fastenv",
+                        w.workload
+                    ));
+                }
                 if let Some(w) = workloads.iter().find(|w| w.fastenv_service.is_some()) {
                     return Err(format!(
                         "--pg-workload {:?}: fastenv_service needs --fastenv",
@@ -523,6 +594,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 pg_brokers,
                 workloads,
                 broker_bin,
+                proxy_workloads,
+                proxy_bin,
                 fastenv,
                 monitors,
                 monitor_bin,
@@ -701,6 +774,20 @@ fn default_broker_bin() -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// `ccsd-proxy` next to this executable.
+fn default_proxy_bin() -> Result<PathBuf, String> {
+    let me = std::env::current_exe()
+        .map_err(|e| format!("--proxy-bin: cannot find this executable: {e}"))?;
+    let p = me.with_file_name("ccsd-proxy");
+    if !p.is_file() {
+        return Err(format!(
+            "--proxy-bin: no proxy program at {}; name one",
+            p.display()
+        ));
+    }
+    Ok(p)
+}
+
 /// `ccsd-monitor` next to this executable.
 fn default_monitor_bin() -> Result<PathBuf, String> {
     let me = std::env::current_exe()
@@ -758,6 +845,28 @@ fn main() -> ExitCode {
         }
         match s.broker_bin.clone().map_or_else(default_broker_bin, Ok) {
             Ok(p) => program = Some(p),
+            Err(e) => {
+                eprintln!("ccsd: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    // Every supervised proxy must be startable under its broker UID before the
+    // store is touched: never as root, never as another UID.
+    let mut proxy_plan: Option<(Vec<ProxyWorkload>, PathBuf)> = None;
+    if let Some(s) = args
+        .store
+        .as_ref()
+        .filter(|s| !s.proxy_workloads.is_empty())
+    {
+        for w in &s.proxy_workloads {
+            if let Err(why) = launch_path(w.broker_uid, w.broker_gid) {
+                eprintln!("ccsd: --proxy-workload {:?}: {why}", w.workload);
+                return ExitCode::from(2);
+            }
+        }
+        match s.proxy_bin.clone().map_or_else(default_proxy_bin, Ok) {
+            Ok(p) => proxy_plan = Some((s.proxy_workloads.clone(), p)),
             Err(e) => {
                 eprintln!("ccsd: {e}");
                 return ExitCode::from(2);
@@ -869,22 +978,28 @@ fn main() -> ExitCode {
         }
         None => daemon,
     };
-    let supervisor = if workloads.is_empty() {
+    let supervisor = if workloads.is_empty() && proxy_plan.is_none() {
         None
     } else {
-        let program = program.unwrap_or_default();
+        let pg_broker = program.unwrap_or_default();
+        let (proxies, proxy) = proxy_plan.unwrap_or_default();
         let core_socket = std::path::absolute(&socket_path).unwrap_or(socket_path.clone());
-        match Supervisor::start(
+        let targets = workloads
+            .into_iter()
+            .map(Target::Pg)
+            .chain(proxies.into_iter().map(Target::Proxy))
+            .collect();
+        match Supervisor::start_targets(
             core_socket,
-            program,
-            workloads,
+            Programs { pg_broker, proxy },
+            targets,
             Arc::new(|l: &str| eprintln!("ccsd: {l}")),
         ) {
             Ok(s) => Some(Arc::new(s)),
             Err((name, why)) => {
                 // Checked before the store opened, so only a changed
                 // capability set reaches this. The store is left unclean.
-                eprintln!("ccsd: --pg-workload {name:?}: {why}");
+                eprintln!("ccsd: --pg-workload or --proxy-workload {name:?}: {why}");
                 let _ = std::fs::remove_file(&socket_path);
                 return ExitCode::from(2);
             }
