@@ -133,6 +133,11 @@ pub enum VaultFault {
     /// The vault committed but its checkpoint was not published. A backup is
     /// refused until it is (ADR 0031).
     CheckpointUnpublished,
+    /// A crypto-erase did not finish: the operator seal service did not
+    /// confirm the revoke, or a secret file could not be removed (ADR 0019).
+    /// The store stays in the erased state and no erase receipt is issued.
+    /// `migrate_erase_receipt` retries.
+    EraseIncomplete,
 }
 
 impl From<SealError> for VaultFault {
