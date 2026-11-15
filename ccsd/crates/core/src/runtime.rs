@@ -650,9 +650,9 @@ pub(crate) mod code_map {
     /// free.
     pub const APPROVAL_BASE: u16 = 35;
     pub const APPROVAL_COUNT: u16 = crate::approval::ApprovalFault::COUNT;
-    /// `FenceFault` as `FENCE_BASE + index` (ADR 0027). The range 120 to 139
-    /// was free.
-    pub const FENCE_BASE: u16 = 120;
+    /// `FenceFault` as `FENCE_BASE + index` (ADR 0027). The range 130 to 139
+    /// was free (typed signing owns 110 to 122).
+    pub const FENCE_BASE: u16 = 130;
     pub const FENCE_COUNT: u16 = crate::runtime::FenceFault::COUNT;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
@@ -670,7 +670,8 @@ pub(crate) mod code_map {
         assert!(OVERLAP_SHORT < ROTATION_BASE);
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
-        assert!(WATCHER_BASE + 8 <= FENCE_BASE);
+        assert!(WATCHER_BASE + 8 <= crate::typed_sign::TYPED_SIGN_CODE_BASE);
+        assert!(crate::typed_sign::TYPED_SIGN_CODE_BASE + 13 <= FENCE_BASE);
         assert!(FENCE_BASE + FENCE_COUNT <= SCHEDULE_BASE);
         assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= 200);
         // The fixed codes 1 to 21 stay below the proxy range.

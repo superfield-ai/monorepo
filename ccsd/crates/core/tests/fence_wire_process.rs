@@ -49,8 +49,8 @@ use zeroize::Zeroizing;
 const PW: &[u8] = b"SYNTHETIC-DB-PASSWORD-fence-wire-5c1d";
 const ROLE: &str = "/db/app/role";
 /// `Refusal::Fence(Fenced)` and `Refusal::Fence(OldIncarnation)` on the wire.
-const CODE_FENCED: u16 = 120;
-const CODE_OLD: u16 = 121;
+const CODE_FENCED: u16 = 130;
+const CODE_OLD: u16 = 131;
 
 fn me() -> u32 {
     // SAFETY: getuid cannot fail.
