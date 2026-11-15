@@ -183,6 +183,10 @@ pub struct Config {
     /// Test-only: skip the policy destination check of proxy authorization.
     #[cfg(test)]
     pub(crate) defeat_proxy_destination: bool,
+    /// Test-only: let a proxy authorization succeed when its use-intent could
+    /// not be written to the journal.
+    #[cfg(test)]
+    pub(crate) defeat_proxy_audit: bool,
     /// Test-only: skip the session denial, expiry, binding and liveness checks
     /// of proxy authorization.
     #[cfg(test)]
@@ -266,6 +270,8 @@ impl Config {
             defeat_vault_checks: false,
             #[cfg(test)]
             defeat_proxy_destination: false,
+            #[cfg(test)]
+            defeat_proxy_audit: false,
             #[cfg(test)]
             defeat_proxy_session: false,
             #[cfg(test)]

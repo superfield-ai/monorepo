@@ -90,6 +90,10 @@ name = "merge_refusal_clean"
 required-features = ["non-selection-verbs"]
 
 [[test]]
+name = "merge_runs_no_build_script"
+required-features = ["non-selection-verbs"]
+
+[[test]]
 name = "projection_id"
 required-features = ["non-selection-verbs"]
 
