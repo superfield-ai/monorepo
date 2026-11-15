@@ -31,6 +31,8 @@ pub const RESOURCE_TYPE: &str = "platform_backup";
 pub const ACTION: &str = "backup.scheduled";
 /// The action of a run that failed. Both are `allowed` rows: the system did the act, and the detail says how it ended.
 pub const ACTION_FAILED: &str = "backup.scheduled.failed";
+/// The action of a run whose backup was taken but whose off-host copy failed (`PLATFORM_BACKUP_OFFHOST`).
+pub const ACTION_OFFHOST_FAILED: &str = "backup.offhost.failed";
 const ACTOR: &str = "system:scheduled-backup";
 const PREFIX: &str = "backup-";
 const TMP: &str = ".tmp-";
@@ -42,6 +44,8 @@ pub struct Config {
     pub dir: PathBuf,
     pub keep: usize,
     key: SigningKey,
+    /// Where each new backup is copied and verified (`crate::offhost_copy`). `None`: no off-host copy.
+    pub offhost: Option<Box<dyn crate::offhost_copy::Destination>>,
 }
 
 impl Config {
@@ -80,11 +84,19 @@ impl Config {
             })?;
         let key = crate::release::read_signing_key(&key_path)?;
         fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let offhost = match std::env::var(crate::offhost_copy::DEST_ENV) {
+            Err(_) => None,
+            Ok(spec) => Some(
+                crate::offhost_copy::open(&spec)
+                    .map_err(|e| format!("{}: {e}", crate::offhost_copy::DEST_ENV))?,
+            ),
+        };
         Ok(Some(Config {
             interval,
             dir,
             keep,
             key,
+            offhost,
         }))
     }
 }
@@ -99,11 +111,28 @@ fn now_ms() -> u128 {
 pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<String, String> {
     let at = now_ms();
     let label = format!("{PREFIX}{at:013}");
-    let result = take(root, cfg, &label);
+    let mut result = take(root, cfg, &label);
+    // The copy runs on the backup just placed. A failed copy leaves the backup kept, is recorded in the line and
+    // the audit row, and makes the run return an error, so the server logs it as a failed run.
+    let mut offhost = None;
+    if let (Ok(_), Some(dest)) = (&result, cfg.offhost.as_deref()) {
+        let copied = crate::offhost_copy::copy(&cfg.dir.join(&label), dest);
+        offhost = Some(match &copied {
+            Ok(_) => json!({ "outcome": "verified" }),
+            Err(e) => json!({ "outcome": "failed", "error": e }),
+        });
+        if let Err(e) = copied {
+            result = Err(format!("backup {label} was taken but not copied off-host: {e}"));
+        }
+    }
     let (outcome, detail) = match &result {
         Ok((summary, removed)) => (
             "taken",
-            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "summary": summary, "removed": removed }),
+            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "summary": summary, "removed": removed, "offhost": offhost }),
+        ),
+        Err(e) if offhost.is_some() => (
+            "offhost_failed",
+            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "offhost": offhost, "error": e }),
         ),
         Err(e) => (
             "failed",
@@ -115,10 +144,10 @@ pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<S
     }
     if let Some(log) = audit {
         let entry = AuditEntry {
-            action: if outcome == "taken" {
-                ACTION
-            } else {
-                ACTION_FAILED
+            action: match outcome {
+                "taken" => ACTION,
+                "offhost_failed" => ACTION_OFFHOST_FAILED,
+                _ => ACTION_FAILED,
             }
             .to_string(),
             actor_kind: ActorKind::System,
@@ -197,4 +226,74 @@ pub fn spawn(root: PathBuf, cfg: Config, audit: Option<Arc<AuditLog>>) {
             eprintln!("scheduled backup failed: {e}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::offhost_copy::fixture::Remote;
+
+    fn cfg(dir: PathBuf, offhost: Option<Box<dyn crate::offhost_copy::Destination>>) -> Config {
+        Config {
+            interval: Duration::from_secs(1),
+            dir,
+            keep: 7,
+            key: melt_auth::token::generate_signing_key().unwrap(),
+            offhost,
+        }
+    }
+
+    fn root_and_dir(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "platform-sweep-offhost-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let root = base.join("data");
+        fs::create_dir_all(root.join("repos")).unwrap();
+        let dir = base.join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        (base, root, dir)
+    }
+
+    fn last_line(dir: &Path) -> serde_json::Value {
+        let text = fs::read_to_string(dir.join(LOG)).unwrap();
+        serde_json::from_str(text.lines().last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_swept_backup_is_copied_off_host_and_verified() {
+        let (base, root, dir) = root_and_dir("ok");
+        let off = base.join("offsite");
+        let c = cfg(
+            dir.clone(),
+            Some(Box::new(
+                crate::offhost_copy::DirDestination::new(off.clone()).unwrap(),
+            )),
+        );
+        let label = run_once(&root, &c, None).unwrap();
+        assert_eq!(last_line(&dir)["offhost"]["outcome"], "verified");
+        assert!(off.join(&label).join(crate::offhost_copy::RECORD).is_file());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn defeat_a_failed_off_host_copy_is_an_error_a_record_and_keeps_the_backup() {
+        let (base, root, dir) = root_and_dir("fail");
+        let c = cfg(
+            dir.clone(),
+            Some(Box::new(Remote {
+                refuse: true,
+                ..Remote::default()
+            })),
+        );
+        let e = run_once(&root, &c, None).unwrap_err();
+        assert!(e.contains("not copied off-host"), "{e}");
+        let line = last_line(&dir);
+        assert_eq!(line["offhost"]["outcome"], "failed");
+        assert!(line["error"].as_str().unwrap().contains("remote unreachable"));
+        let label = line["label"].as_str().unwrap();
+        assert!(dir.join(label).join(crate::backup::MANIFEST).is_file());
+        fs::remove_dir_all(base).unwrap();
+    }
 }
