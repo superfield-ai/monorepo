@@ -841,6 +841,22 @@ impl Runtime {
         g.record_revoke_event(broker_uid, sid, operation_id, code, state)
     }
 
+    /// The provider leases `actor_uid` may see: its own as the session's
+    /// principal, the ones its broker holds, and every lease for a responder
+    /// or an administrator. Ordered by operation id.
+    pub fn provider_leases_for(&self, actor_uid: u32) -> Result<Vec<LeaseStatus>, Refusal> {
+        let g = self.guard()?;
+        let all = g.cfg.responders.contains(&actor_uid) || g.cfg.admins.contains(&actor_uid);
+        let mut out: Vec<LeaseStatus> = g
+            .leases
+            .iter()
+            .filter(|(_, l)| all || l.owner_uid == actor_uid || l.broker_uid == actor_uid)
+            .map(|(op, l)| g.lease_status(op, l))
+            .collect();
+        out.sort_by_key(|s| s.operation_id);
+        Ok(out)
+    }
+
     /// Every provider lease, ordered by operation id.
     pub fn provider_leases(&self) -> Result<Vec<LeaseStatus>, Refusal> {
         let g = self.guard()?;

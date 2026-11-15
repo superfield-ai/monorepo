@@ -49,6 +49,10 @@ Not implemented, and not claimed: the GitHub App wire adapter (HTTP, TLS and an 
 
 The defeat run `defeat_run_without_the_response_validator_unsafe_issuance_goes_through` removes the validator and shows a broader scope and a longer expiry accepted. `a_lying_provider_is_detected_and_its_credential_revoked` shows the same lies rejected.
 
+## Provider wire, 14 November 2026 (`ccsd-m2-deliverables-without-real-provider-evidence`)
+
+The owner delegated the wire shape. It is the smallest shape the library already implies, and it is provider-neutral. Message types 76 to 85 (`ccsd-protocol`) carry `begin_mint` (76, answered by the intent in 77), `complete_mint` (78, answered by the verdict in 79), `pending_revocations` (80, answered by 81), `record_revoke` (82), `request_revoke` (83) and the lease list (84, answered by 85). The broker is the connection's kernel peer UID and is never a field. No message has a field for a credential, a provider handle or a provider-specific body: a broker reports the digest of its handle, the granted scopes, the provider's expiry and its scope assurance. A GitHub App, an AWS STS role and a fixture therefore use the same messages, and the only provider-specific code is a `ProviderAdapter` in the broker process (`provider_client.rs` is the broker's client). Unknown outcome, assurance or revocation codes are refused, never defaulted. A lease list holds at most 256 entries and a longer one is malformed. A caller sees only the leases of its own sessions, the leases its broker holds, or every lease when it is a responder or an administrator. `ccsd-ctl provider leases` prints the provider's own expiry beside the local one and `non_revocable_copy=true` where a copy outlives revocation. The mapping is in `provider_wire.rs`. Tests: `provider_wire_tests.rs` (real daemon on a socket, fixture provider) and the protocol round trip. No real provider was used.
+
 ## Primary references
 
 - [GitHub installation token generation and expiry](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)

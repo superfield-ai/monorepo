@@ -9,6 +9,8 @@
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
 //! ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID
 //!     --tier N --provider NAME [--replace]
+//! ccsd-ctl --socket PATH provider leases
+//! ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
 //! ccsd-ctl receipt-key create FILE
 //! ```
 //!
@@ -49,6 +51,10 @@
 //!   refused by name and nothing changes (wire type 70). It prints the path,
 //!   the version, the owner, the tier and the provider. Code:
 //!   `ccsd_core::operator_import`.
+//! * `provider leases` prints the caller's provider leases, the provider's own
+//!   expiry beside the local one, and `non_revocable_copy=true` where a copy
+//!   outlives revocation (wire types 84 and 85). `provider revoke ID` orders an
+//!   individual revocation (type 83). Neither prints a credential or a handle.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -114,6 +120,8 @@ const USAGE: &str = "usage:
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
   ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
       (the value is read once from standard input or a terminal prompt, never an argument)
+  ccsd-ctl --socket PATH provider leases
+  ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -718,6 +726,35 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let socket = need_socket(socket)?;
             let a = parse_import_args(it).map_err(Failure::Usage)?;
             vault_import(&socket, a)
+        }
+        (Some("provider"), Some("leases")) => {
+            let socket = need_socket(socket)?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            let client = ccsd_core::provider_client::ProviderClient::new(&socket);
+            let leases = client
+                .leases()
+                .map_err(|e| Failure::Core(format!("provider leases: {e:?}")))?;
+            for l in &leases {
+                println!("{}", ccsd_core::provider_client::display_lease(l));
+            }
+            Ok(())
+        }
+        (Some("provider"), Some("revoke")) => {
+            let socket = need_socket(socket)?;
+            let id = it
+                .next()
+                .ok_or_else(|| Failure::Usage("an OPERATION_ID is required".into()))?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            let op = hex16("operation id", &id).map_err(Failure::Usage)?;
+            ccsd_core::provider_client::ProviderClient::new(&socket)
+                .request_revoke(op)
+                .map_err(|e| Failure::Core(format!("provider revoke: {e:?}")))?;
+            println!("revocation ordered");
+            Ok(())
         }
         (Some("session"), Some("bind")) => {
             let socket = need_socket(socket)?;

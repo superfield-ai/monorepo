@@ -1054,6 +1054,141 @@ async fn serve_connection(
                 rt.end_proxy_request(peer.uid, session_id, request_hash);
                 Ok(Message::ControlOk)
             }
+            Message::ProviderMint {
+                session_id,
+                path,
+                scopes,
+                destination,
+                upstream_lifetime_secs,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                // The broker is the kernel's answer for this connection.
+                let broker_uid = peer.uid;
+                off_worker(rt, move |rt| {
+                    let req = crate::runtime::MintRequest {
+                        path,
+                        scopes: scopes.into_iter().collect(),
+                        destination: (!destination.is_empty()).then_some(destination),
+                        upstream_lifetime_secs,
+                    };
+                    rt.begin_mint(broker_uid, session_id, req, live)
+                })
+                .await
+                .map(|i| crate::provider_wire::intent_to_wire(&i))
+                .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ProviderMintComplete {
+                operation_id,
+                outcome,
+                granted_scopes,
+                provider_expires_at,
+                handle_digest,
+                scope_assurance,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let broker_uid = peer.uid;
+                off_worker(rt, move |rt| {
+                    let result = crate::provider_wire::result_from_wire(
+                        outcome,
+                        granted_scopes,
+                        provider_expires_at,
+                        handle_digest,
+                        scope_assurance,
+                    )?;
+                    rt.complete_mint(broker_uid, operation_id, result)
+                })
+                .await
+                .map(|v| crate::provider_wire::verdict_to_wire(&v))
+                .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ProviderRevokeOrdersRequest => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.pending_revocations(peer.uid)
+                    .map(|o| crate::provider_wire::orders_to_wire(&o))
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ProviderRevokeReport {
+                operation_id,
+                outcome,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                crate::provider_wire::revoke_from_wire(outcome)
+                    .and_then(|o| rt.record_revoke(peer.uid, operation_id, o))
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ProviderRevokeRequest { operation_id } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.request_revoke(peer.uid, operation_id)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ProviderLeasesRequest => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.provider_leases_for(peer.uid)
+                    .map(|l| crate::provider_wire::leases_to_wire(&l))
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::ReleaseToBroker {
                 session_id,
                 path,
@@ -1322,6 +1457,10 @@ async fn serve_connection(
             | Message::ScramVerifierReleased { .. }
             | Message::PasswordHashReleased { .. }
             | Message::DbConnectionAuthorized { .. }
+            | Message::ProviderMintIntent { .. }
+            | Message::ProviderMintVerdict { .. }
+            | Message::ProviderRevokeOrders { .. }
+            | Message::ProviderLeases { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {
                 log(format_args!(

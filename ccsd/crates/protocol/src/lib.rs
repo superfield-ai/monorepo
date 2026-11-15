@@ -55,6 +55,12 @@
 //! | 58      | `SecretStore` (answered by `VaultVersion`) | client → daemon |
 //! | 59, 60  | `SecretRelease`, `SecretReleased` | client → daemon, daemon → client |
 //! | 61, 62  | `AuthorizeDbConnection`, `DbConnectionAuthorized` | broker → daemon, daemon → broker |
+//! | 76, 77  | `ProviderMint`, `ProviderMintIntent` | provider broker → daemon, daemon → broker |
+//! | 78, 79  | `ProviderMintComplete`, `ProviderMintVerdict` | provider broker → daemon, daemon → broker |
+//! | 80, 81  | `ProviderRevokeOrdersRequest`, `ProviderRevokeOrders` | provider broker → daemon, daemon → broker |
+//! | 82      | `ProviderRevokeReport` (answered by `ControlOk`) | provider broker → daemon |
+//! | 83      | `ProviderRevokeRequest` (answered by `ControlOk`) | principal, broker or responder → daemon |
+//! | 84, 85  | `ProviderLeasesRequest`, `ProviderLeases` | client → daemon, daemon → client |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -330,6 +336,16 @@ pub mod message_type {
     pub const PASSWORD_HASH_RELEASE: u64 = 73;
     pub const PASSWORD_HASH_RELEASED: u64 = 74;
     pub const WATCHER_SESSION_BIND_SCRAM_VERIFIER: u64 = 75;
+    pub const PROVIDER_MINT: u64 = 76;
+    pub const PROVIDER_MINT_INTENT: u64 = 77;
+    pub const PROVIDER_MINT_COMPLETE: u64 = 78;
+    pub const PROVIDER_MINT_VERDICT: u64 = 79;
+    pub const PROVIDER_REVOKE_ORDERS_REQUEST: u64 = 80;
+    pub const PROVIDER_REVOKE_ORDERS: u64 = 81;
+    pub const PROVIDER_REVOKE_REPORT: u64 = 82;
+    pub const PROVIDER_REVOKE_REQUEST: u64 = 83;
+    pub const PROVIDER_LEASES_REQUEST: u64 = 84;
+    pub const PROVIDER_LEASES: u64 = 85;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -724,6 +740,64 @@ pub enum Message {
         session_id: [u8; 16],
         connection_hash: [u8; 32],
     },
+    /// A provider broker asks core to reserve one mint (ADR 0002); answered by
+    /// `ProviderMintIntent`. The broker is the connection's kernel peer UID.
+    ProviderMint {
+        session_id: [u8; 16],
+        path: String,
+        scopes: Vec<String>,
+        /// The upstream `host:port`, or empty for none.
+        destination: String,
+        upstream_lifetime_secs: u64,
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    /// What core reserved: the broker mints exactly this and no more.
+    ProviderMintIntent {
+        operation_id: [u8; 16],
+        session_id: [u8; 16],
+        identity: String,
+        path: String,
+        scopes: Vec<String>,
+        requested_upstream_secs: u64,
+        issued_at: u64,
+        deadline: u64,
+    },
+    /// The broker's secret-free account of a mint (`PROVIDER_OUTCOME_*`,
+    /// `PROVIDER_ASSURANCE_*`); answered by `ProviderMintVerdict`. It carries a
+    /// digest of the provider handle and never the credential.
+    ProviderMintComplete {
+        operation_id: [u8; 16],
+        outcome: u8,
+        granted_scopes: Vec<String>,
+        provider_expires_at: u64,
+        handle_digest: [u8; 32],
+        scope_assurance: u8,
+    },
+    /// Core's verdict on a completed mint (`PROVIDER_VERDICT_*`). `violation`
+    /// is 0 unless rejected. `exposure_until` is 0 unless the outcome is unknown.
+    ProviderMintVerdict {
+        kind: u8,
+        local_expires_at: u64,
+        provider_expires_at: u64,
+        violation: u8,
+        revoke_required: bool,
+        exposure_until: u64,
+    },
+    /// A broker asks which revocations it must carry out; answered by `ProviderRevokeOrders`.
+    ProviderRevokeOrdersRequest,
+    /// Revocations ordered for the asking broker. Digests only, never a handle.
+    ProviderRevokeOrders { orders: Vec<ProviderOrderWire> },
+    /// A broker reports one revocation attempt (`PROVIDER_REVOKE_*`); answered by `ControlOk`.
+    ProviderRevokeReport { operation_id: [u8; 16], outcome: u8 },
+    /// The session's principal, the lease's broker or a responder asks for an
+    /// individual revocation; answered by `ControlOk`.
+    ProviderRevokeRequest { operation_id: [u8; 16] },
+    /// Asks for the caller's provider leases; answered by `ProviderLeases`.
+    ProviderLeasesRequest,
+    /// The caller's provider leases, at most `MAX_PROVIDER_LEASES`, with the
+    /// provider's own expiry beside the local one.
+    ProviderLeases { leases: Vec<ProviderLeaseWire> },
     /// A CCSD activation receipt (runtime chapter 7, step 5): CCSD bound a
     /// session to this exact prepared incarnation. The runtime verifies and
     /// consumes it before it releases the workload's barrier. Never a request
@@ -789,6 +863,16 @@ impl Message {
             Self::PasswordHashReleased { .. } => message_type::PASSWORD_HASH_RELEASED,
             Self::AuthorizeDbConnection { .. } => message_type::AUTHORIZE_DB_CONNECTION,
             Self::DbConnectionAuthorized { .. } => message_type::DB_CONNECTION_AUTHORIZED,
+            Self::ProviderMint { .. } => message_type::PROVIDER_MINT,
+            Self::ProviderMintIntent { .. } => message_type::PROVIDER_MINT_INTENT,
+            Self::ProviderMintComplete { .. } => message_type::PROVIDER_MINT_COMPLETE,
+            Self::ProviderMintVerdict { .. } => message_type::PROVIDER_MINT_VERDICT,
+            Self::ProviderRevokeOrdersRequest => message_type::PROVIDER_REVOKE_ORDERS_REQUEST,
+            Self::ProviderRevokeOrders { .. } => message_type::PROVIDER_REVOKE_ORDERS,
+            Self::ProviderRevokeReport { .. } => message_type::PROVIDER_REVOKE_REPORT,
+            Self::ProviderRevokeRequest { .. } => message_type::PROVIDER_REVOKE_REQUEST,
+            Self::ProviderLeasesRequest => message_type::PROVIDER_LEASES_REQUEST,
+            Self::ProviderLeases { .. } => message_type::PROVIDER_LEASES,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -899,6 +983,62 @@ fn pairs_of(value: Value) -> Result<Vec<[Value; 2]>, DecodeError> {
         return Err(DecodeError::Shape("entries is not an array"));
     };
     items.into_iter().map(pair).collect()
+}
+
+/// Most provider leases or revocation orders one reply carries.
+pub const MAX_PROVIDER_LEASES: usize = 256;
+
+/// `ProviderMintComplete.outcome`.
+pub const PROVIDER_OUTCOME_MINTED: u8 = 0;
+pub const PROVIDER_OUTCOME_NOT_ISSUED: u8 = 1;
+pub const PROVIDER_OUTCOME_AMBIGUOUS: u8 = 2;
+/// `ProviderMintComplete.scope_assurance`.
+pub const PROVIDER_ASSURANCE_VERIFIED: u8 = 0;
+pub const PROVIDER_ASSURANCE_UNVERIFIED: u8 = 1;
+/// `ProviderMintVerdict.kind`.
+pub const PROVIDER_VERDICT_ACCEPTED: u8 = 0;
+pub const PROVIDER_VERDICT_REJECTED: u8 = 1;
+pub const PROVIDER_VERDICT_NOT_ISSUED: u8 = 2;
+pub const PROVIDER_VERDICT_UNKNOWN: u8 = 3;
+/// `ProviderRevokeReport.outcome` and `ProviderLeaseWire.revoke` (0 is none or ordered by state).
+pub const PROVIDER_REVOKE_CONFIRMED: u8 = 0;
+pub const PROVIDER_REVOKE_PENDING: u8 = 1;
+pub const PROVIDER_REVOKE_UNSUPPORTED: u8 = 2;
+pub const PROVIDER_REVOKE_FAILED: u8 = 3;
+/// `ProviderLeaseWire.state`.
+pub const PROVIDER_LEASE_MINTING: u8 = 0;
+pub const PROVIDER_LEASE_ACCEPTED: u8 = 1;
+pub const PROVIDER_LEASE_REJECTED: u8 = 2;
+pub const PROVIDER_LEASE_NOT_ISSUED: u8 = 3;
+pub const PROVIDER_LEASE_UNKNOWN: u8 = 4;
+/// `ProviderLeaseWire.revoke`.
+pub const PROVIDER_LEASE_REVOKE_NONE: u8 = 0;
+pub const PROVIDER_LEASE_REVOKE_ORDERED: u8 = 1;
+pub const PROVIDER_LEASE_REVOKE_CONFIRMED: u8 = 2;
+pub const PROVIDER_LEASE_REVOKE_PENDING: u8 = 3;
+pub const PROVIDER_LEASE_REVOKE_UNSUPPORTED: u8 = 4;
+pub const PROVIDER_LEASE_REVOKE_FAILED: u8 = 5;
+
+/// One revocation a broker must carry out. A digest, never a handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderOrderWire {
+    pub operation_id: [u8; 16],
+    pub handle_digest: [u8; 32],
+}
+
+/// One provider lease as the wire shows it. `provider_expires_at` is 0 when no
+/// credential is known. No handle and no secret are ever in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderLeaseWire {
+    pub operation_id: [u8; 16],
+    pub session_id: [u8; 16],
+    pub state: u8,
+    pub violation: u8,
+    pub revoke: u8,
+    pub local_expires_at: u64,
+    pub provider_expires_at: u64,
+    pub granted_scopes: Vec<String>,
+    pub non_revocable_copy: bool,
 }
 
 /// One protocol frame.
@@ -1301,6 +1441,114 @@ impl Frame {
                 Value::Integer((*version).into()),
                 Value::Bytes(phc.expose().to_vec()),
             ]),
+            Message::ProviderMint {
+                session_id,
+                path,
+                scopes,
+                destination,
+                upstream_lifetime_secs,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(path.clone()),
+                text_array(scopes),
+                Value::Text(destination.clone()),
+                Value::Integer((*upstream_lifetime_secs).into()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::ProviderMintIntent {
+                operation_id,
+                session_id,
+                identity,
+                path,
+                scopes,
+                requested_upstream_secs,
+                issued_at,
+                deadline,
+            } => Value::Array(vec![
+                Value::Bytes(operation_id.to_vec()),
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(identity.clone()),
+                Value::Text(path.clone()),
+                text_array(scopes),
+                Value::Integer((*requested_upstream_secs).into()),
+                Value::Integer((*issued_at).into()),
+                Value::Integer((*deadline).into()),
+            ]),
+            Message::ProviderMintComplete {
+                operation_id,
+                outcome,
+                granted_scopes,
+                provider_expires_at,
+                handle_digest,
+                scope_assurance,
+            } => Value::Array(vec![
+                Value::Bytes(operation_id.to_vec()),
+                Value::Integer((*outcome as u64).into()),
+                text_array(granted_scopes),
+                Value::Integer((*provider_expires_at).into()),
+                Value::Bytes(handle_digest.to_vec()),
+                Value::Integer((*scope_assurance as u64).into()),
+            ]),
+            Message::ProviderMintVerdict {
+                kind,
+                local_expires_at,
+                provider_expires_at,
+                violation,
+                revoke_required,
+                exposure_until,
+            } => Value::Array(vec![
+                Value::Integer((*kind as u64).into()),
+                Value::Integer((*local_expires_at).into()),
+                Value::Integer((*provider_expires_at).into()),
+                Value::Integer((*violation as u64).into()),
+                Value::Bool(*revoke_required),
+                Value::Integer((*exposure_until).into()),
+            ]),
+            Message::ProviderRevokeOrdersRequest | Message::ProviderLeasesRequest => {
+                Value::Bytes(Vec::new())
+            }
+            Message::ProviderRevokeOrders { orders } => Value::Array(
+                orders
+                    .iter()
+                    .map(|o| {
+                        Value::Array(vec![
+                            Value::Bytes(o.operation_id.to_vec()),
+                            Value::Bytes(o.handle_digest.to_vec()),
+                        ])
+                    })
+                    .collect(),
+            ),
+            Message::ProviderRevokeReport {
+                operation_id,
+                outcome,
+            } => Value::Array(vec![
+                Value::Bytes(operation_id.to_vec()),
+                Value::Integer((*outcome as u64).into()),
+            ]),
+            Message::ProviderRevokeRequest { operation_id } => {
+                Value::Array(vec![Value::Bytes(operation_id.to_vec())])
+            }
+            Message::ProviderLeases { leases } => Value::Array(
+                leases
+                    .iter()
+                    .map(|l| {
+                        Value::Array(vec![
+                            Value::Bytes(l.operation_id.to_vec()),
+                            Value::Bytes(l.session_id.to_vec()),
+                            Value::Integer((l.state as u64).into()),
+                            Value::Integer((l.violation as u64).into()),
+                            Value::Integer((l.revoke as u64).into()),
+                            Value::Integer(l.local_expires_at.into()),
+                            Value::Integer(l.provider_expires_at.into()),
+                            text_array(&l.granted_scopes),
+                            Value::Bool(l.non_revocable_copy),
+                        ])
+                    })
+                    .collect(),
+            ),
             Message::AuthorizeDbConnection {
                 session_id,
                 path,
@@ -1928,6 +2176,129 @@ impl Frame {
                     phc: SecretBytes::new(bytes_val(phc_v)?),
                 }
             }
+            message_type::PROVIDER_MINT => {
+                let [sid_v, path_v, sc_v, dest_v, life_v, inc_v, obs_v] = array_n(body)?;
+                Message::ProviderMint {
+                    session_id: fixed(sid_v)?,
+                    path: text_val(path_v)?,
+                    scopes: text_vec(sc_v)?,
+                    destination: text_val(dest_v)?,
+                    upstream_lifetime_secs: as_u64(&life_v)
+                        .ok_or(DecodeError::Shape("lifetime is not a uint"))?,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::PROVIDER_MINT_INTENT => {
+                let [op_v, sid_v, id_v, path_v, sc_v, req_v, iss_v, dl_v] = array_n(body)?;
+                let uint = |v: &Value| as_u64(v).ok_or(DecodeError::Shape("item is not a uint"));
+                Message::ProviderMintIntent {
+                    operation_id: fixed(op_v)?,
+                    session_id: fixed(sid_v)?,
+                    identity: text_val(id_v)?,
+                    path: text_val(path_v)?,
+                    scopes: text_vec(sc_v)?,
+                    requested_upstream_secs: uint(&req_v)?,
+                    issued_at: uint(&iss_v)?,
+                    deadline: uint(&dl_v)?,
+                }
+            }
+            message_type::PROVIDER_MINT_COMPLETE => {
+                let [op_v, out_v, sc_v, exp_v, dig_v, ass_v] = array_n(body)?;
+                Message::ProviderMintComplete {
+                    operation_id: fixed(op_v)?,
+                    outcome: u8_val(&out_v)?,
+                    granted_scopes: text_vec(sc_v)?,
+                    provider_expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expiry is not a uint"))?,
+                    handle_digest: fixed(dig_v)?,
+                    scope_assurance: u8_val(&ass_v)?,
+                }
+            }
+            message_type::PROVIDER_MINT_VERDICT => {
+                let [kind_v, loc_v, prov_v, vio_v, rev_v, exp_v] = array_n(body)?;
+                let Value::Bool(revoke_required) = rev_v else {
+                    return Err(DecodeError::Shape("revoke_required is not a bool"));
+                };
+                let uint = |v: &Value| as_u64(v).ok_or(DecodeError::Shape("item is not a uint"));
+                Message::ProviderMintVerdict {
+                    kind: u8_val(&kind_v)?,
+                    local_expires_at: uint(&loc_v)?,
+                    provider_expires_at: uint(&prov_v)?,
+                    violation: u8_val(&vio_v)?,
+                    revoke_required,
+                    exposure_until: uint(&exp_v)?,
+                }
+            }
+            message_type::PROVIDER_REVOKE_ORDERS_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::ProviderRevokeOrdersRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::PROVIDER_LEASES_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::ProviderLeasesRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::PROVIDER_REVOKE_ORDERS => {
+                let Value::Array(items) = body else {
+                    return Err(DecodeError::Shape("orders is not an array"));
+                };
+                if items.len() > MAX_PROVIDER_LEASES {
+                    return Err(DecodeError::Shape("too many orders"));
+                }
+                let mut orders = Vec::with_capacity(items.len());
+                for item in items {
+                    let [op_v, dig_v] = pair(item)?;
+                    orders.push(ProviderOrderWire {
+                        operation_id: fixed(op_v)?,
+                        handle_digest: fixed(dig_v)?,
+                    });
+                }
+                Message::ProviderRevokeOrders { orders }
+            }
+            message_type::PROVIDER_REVOKE_REPORT => {
+                let [op_v, out_v] = pair(body)?;
+                Message::ProviderRevokeReport {
+                    operation_id: fixed(op_v)?,
+                    outcome: u8_val(&out_v)?,
+                }
+            }
+            message_type::PROVIDER_REVOKE_REQUEST => {
+                let [op_v] = array_n(body)?;
+                Message::ProviderRevokeRequest {
+                    operation_id: fixed(op_v)?,
+                }
+            }
+            message_type::PROVIDER_LEASES => {
+                let Value::Array(items) = body else {
+                    return Err(DecodeError::Shape("leases is not an array"));
+                };
+                if items.len() > MAX_PROVIDER_LEASES {
+                    return Err(DecodeError::Shape("too many leases"));
+                }
+                let mut leases = Vec::with_capacity(items.len());
+                for item in items {
+                    let [op_v, sid_v, st_v, vio_v, rev_v, loc_v, prov_v, sc_v, nr_v] =
+                        array_n(item)?;
+                    let Value::Bool(non_revocable_copy) = nr_v else {
+                        return Err(DecodeError::Shape("non_revocable_copy is not a bool"));
+                    };
+                    leases.push(ProviderLeaseWire {
+                        operation_id: fixed(op_v)?,
+                        session_id: fixed(sid_v)?,
+                        state: u8_val(&st_v)?,
+                        violation: u8_val(&vio_v)?,
+                        revoke: u8_val(&rev_v)?,
+                        local_expires_at: as_u64(&loc_v)
+                            .ok_or(DecodeError::Shape("expiry is not a uint"))?,
+                        provider_expires_at: as_u64(&prov_v)
+                            .ok_or(DecodeError::Shape("expiry is not a uint"))?,
+                        granted_scopes: text_vec(sc_v)?,
+                        non_revocable_copy,
+                    });
+                }
+                Message::ProviderLeases { leases }
+            }
             message_type::AUTHORIZE_DB_CONNECTION => {
                 let [sid_v, path_v, dest_v, db_v, role_v, sc_v, uid_v, cid_v, inc_v, obs_v] =
                     array_n(body)?;
@@ -2068,6 +2439,17 @@ impl Frame {
             message,
         })
     }
+}
+
+fn text_array(items: &[String]) -> Value {
+    Value::Array(items.iter().cloned().map(Value::Text).collect())
+}
+
+fn text_vec(value: Value) -> Result<Vec<String>, DecodeError> {
+    let Value::Array(items) = value else {
+        return Err(DecodeError::Shape("scopes is not an array"));
+    };
+    items.into_iter().map(text_val).collect()
 }
 
 fn array_n<const N: usize>(value: Value) -> Result<[Value; N], DecodeError> {
@@ -2703,6 +3085,106 @@ mod tests {
         ));
         assert!(matches!(
             Frame::decode_payload(&bad_secret),
+            Err(DecodeError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn provider_messages_round_trip_keep_their_numbers_and_hold_no_secret_field() {
+        let lease = ProviderLeaseWire {
+            operation_id: [1; 16],
+            session_id: [2; 16],
+            state: PROVIDER_LEASE_ACCEPTED,
+            violation: 0,
+            revoke: PROVIDER_LEASE_REVOKE_NONE,
+            local_expires_at: 100,
+            provider_expires_at: 400,
+            granted_scopes: vec!["contents:read".into()],
+            non_revocable_copy: true,
+        };
+        let messages = vec![
+            Message::ProviderMint {
+                session_id: [2; 16],
+                path: "/app/key".into(),
+                scopes: vec!["contents:read".into()],
+                destination: String::new(),
+                upstream_lifetime_secs: 300,
+                incarnation_id: [3; 16],
+                observed_at: 10,
+            },
+            Message::ProviderMintIntent {
+                operation_id: [1; 16],
+                session_id: [2; 16],
+                identity: "prov-a".into(),
+                path: "/app/key".into(),
+                scopes: vec!["contents:read".into()],
+                requested_upstream_secs: 300,
+                issued_at: 10,
+                deadline: 20,
+            },
+            Message::ProviderMintComplete {
+                operation_id: [1; 16],
+                outcome: PROVIDER_OUTCOME_MINTED,
+                granted_scopes: vec!["contents:read".into()],
+                provider_expires_at: 310,
+                handle_digest: [5; 32],
+                scope_assurance: PROVIDER_ASSURANCE_VERIFIED,
+            },
+            Message::ProviderMintVerdict {
+                kind: PROVIDER_VERDICT_REJECTED,
+                local_expires_at: 0,
+                provider_expires_at: 0,
+                violation: 3,
+                revoke_required: true,
+                exposure_until: 0,
+            },
+            Message::ProviderRevokeOrdersRequest,
+            Message::ProviderRevokeOrders {
+                orders: vec![ProviderOrderWire {
+                    operation_id: [1; 16],
+                    handle_digest: [5; 32],
+                }],
+            },
+            Message::ProviderRevokeReport {
+                operation_id: [1; 16],
+                outcome: PROVIDER_REVOKE_PENDING,
+            },
+            Message::ProviderRevokeRequest {
+                operation_id: [1; 16],
+            },
+            Message::ProviderLeasesRequest,
+            Message::ProviderLeases {
+                leases: vec![lease.clone()],
+            },
+        ];
+        for (message, ty) in messages.into_iter().zip(76..=85) {
+            assert_eq!(message.message_type(), ty);
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        // More leases than one reply may carry are malformed, not truncated.
+        let many = Message::ProviderLeases {
+            leases: vec![lease; MAX_PROVIDER_LEASES + 1],
+        };
+        let frame = Frame {
+            request_id: rid(),
+            message: many,
+        };
+        assert!(matches!(
+            Frame::decode_payload(&frame.encode_payload()),
+            Err(DecodeError::Shape(_))
+        ));
+        // A request with a body is malformed.
+        let bad = payload(&frame_value(
+            1,
+            message_type::PROVIDER_LEASES_REQUEST,
+            Value::Array(vec![]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&bad),
             Err(DecodeError::Shape(_))
         ));
     }
