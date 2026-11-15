@@ -210,6 +210,9 @@ pub struct Config {
     /// activates it. A store directory that holds a fence log refuses to open
     /// without it.
     pub fencing: Option<FencingSetup>,
+    /// The external checkpoint store (ADR 0031). With it every vault commit
+    /// publishes a signed checkpoint and a restore reads freshness from it.
+    pub checkpoint: Option<crate::checkpoint::CheckpointSetup>,
     /// Configured bounds per provider identity (ADR 0002). Core does not talk
     /// to a provider, so an identity with no entry cannot be minted for.
     pub providers: BTreeMap<String, crate::provider::ProviderCapabilities>,
@@ -442,6 +445,7 @@ impl Config {
             kek_dir: dir.join("kek"),
             seal_service: None,
             fencing: None,
+            checkpoint: None,
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
             pg_providers: BTreeSet::new(),
@@ -913,6 +917,8 @@ struct Inner {
     /// A vault write or authentication failed. All vault calls refuse until a
     /// restart verifies the files again.
     vault_poisoned: bool,
+    /// The last vault commit has no published checkpoint (ADR 0031).
+    checkpoint_lag: bool,
     /// Newest healthy report time per mandatory source. In memory only: after
     /// a restart every source is unhealthy until it reports again.
     source_health: HashMap<String, u64>,
@@ -1309,6 +1315,7 @@ impl Runtime {
             vault: None,
             leases: HashMap::new(),
             vault_poisoned: false,
+            checkpoint_lag: false,
             source_health: HashMap::new(),
             proxy_uses: HashMap::new(),
             incidents: BTreeMap::new(),
@@ -1406,6 +1413,7 @@ impl Runtime {
                 None,
             )
             .map_err(journal_refusal)?;
+        let has_checkpoint = cfg.checkpoint.is_some();
         let head = genesis_hash(&cfg.store_id, incarnation, epoch, &replay.audit_head);
         let receipts = cfg
             .receipts
@@ -1439,6 +1447,7 @@ impl Runtime {
             vault,
             leases: replay.leases,
             vault_poisoned: false,
+            checkpoint_lag: has_checkpoint,
             source_health: HashMap::new(),
             proxy_uses: HashMap::new(),
             incidents: replay.incidents,
