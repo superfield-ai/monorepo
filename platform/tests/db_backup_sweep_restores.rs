@@ -102,7 +102,10 @@ fn certs(dir: &Path) -> Certs {
         ];
         let k = KeyPair::generate().unwrap();
         let c = p.signed_by(&k, &issuer).unwrap();
-        let (cert, key) = (dir.join(format!("{stem}.pem")), dir.join(format!("{stem}.key")));
+        let (cert, key) = (
+            dir.join(format!("{stem}.pem")),
+            dir.join(format!("{stem}.key")),
+        );
         std::fs::write(&cert, c.pem()).unwrap();
         std::fs::write(&key, k.serialize_pem()).unwrap();
         (cert, key, c.pem(), k.serialize_pem())
@@ -497,10 +500,7 @@ impl Host {
         cmd.arg("deploy");
         // `melt deploy <spec>` and `melt deploy <sub> <spec> [label]`.
         match args.split_first() {
-            Some((sub, rest)) => cmd
-                .arg(sub)
-                .arg(self.dir.join("spec.yaml"))
-                .args(rest),
+            Some((sub, rest)) => cmd.arg(sub).arg(self.dir.join("spec.yaml")).args(rest),
             None => cmd.arg(self.dir.join("spec.yaml")),
         };
         cmd.env("XDG_CACHE_HOME", self.dir.join("cache"));
@@ -613,7 +613,10 @@ fn a_task_fired_by_platforms_sweep_is_backed_up_by_the_worker_process_and_restor
     let labels = h.backup_labels();
     assert!(!labels.is_empty(), "{:?}", h.labels());
     let log = h.backup_log();
-    assert!(!log.is_empty() && log.iter().all(|l| l["outcome"] == "taken"), "{log:?}");
+    assert!(
+        !log.is_empty() && log.iter().all(|l| l["outcome"] == "taken"),
+        "{log:?}"
+    );
     let label = &labels[0];
     let record: Value = serde_json::from_str(
         &std::fs::read_to_string(h.snaps().join(label).join("snapshot.json")).unwrap(),
@@ -633,7 +636,11 @@ fn a_task_fired_by_platforms_sweep_is_backed_up_by_the_worker_process_and_restor
     // The restore evidence passes: exit 0, the restore is reported, and every row is back as it was.
     let (code, out) = h.melt(&["restore", label]);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(h.app_state(), original, "the restore did not return the data");
+    assert_eq!(
+        h.app_state(),
+        original,
+        "the restore did not return the data"
+    );
     assert_eq!(
         count(
             &h.pg,
@@ -726,5 +733,9 @@ fn defeat_a_backup_damaged_on_disk_is_refused_by_restore_and_the_database_is_unt
     let after_change = h.app_state();
     let (code, out) = h.melt(&["restore", &label]);
     assert_eq!(code, 2, "{out}");
-    assert_eq!(h.app_state(), after_change, "a refused restore touched the database");
+    assert_eq!(
+        h.app_state(),
+        after_change,
+        "a refused restore touched the database"
+    );
 }
