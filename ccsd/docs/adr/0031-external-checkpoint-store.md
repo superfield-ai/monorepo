@@ -1,6 +1,6 @@
 # ADR 0031: External checkpoint store
 
-**Status:** Proposed. Built and run as real `ccsd-audit-sink` and `ccsd-checkpoint-store` processes, with `ccsd` and core's runtime, on one machine and one UID. No real infrastructure.
+**Status:** Proposed. Built and run as real `ccsd-audit-sink` and `ccsd-checkpoint-store` processes, with `ccsd` and core's runtime, on one machine and one UID. No real infrastructure. Review of 15 November 2026: a publish may not move the counter back (fixed), the publisher is still not authenticated (`ccsd-m5-checkpoint-publisher-authentication`).
 **Date:** 2026-11-15
 **Scope:** [ADR 0005](0005-sealing-and-recovery.md) (freshness), [ADR 0010](0010-denial-durability-and-fencing.md), [ADR 0023](0023-offhost-audit-sink-and-verifier.md), feature `ccsd-m5-external-checkpoint-store`.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/src/checkpoint_tests.rs`, `ccsd/crates/audit/tests/checkpoint.rs`, `checkpoint_process.rs` and `ccsd/crates/core/tests/checkpoint_daemon_process.rs`, advisory, local two-process, one UID.
