@@ -30,6 +30,20 @@ Decided 16 November 2026 (`ccsd-m4-rotation-candidate-activation`), by the super
 
 **Not decided here.** Erasing the old key when the overlap budget ends without a confirmed retire, the overlap cap, and derivative accounting belong to the overlap feature. Evidence is advisory: a fixture provider and one host UID.
 
+## Tier 2 rotation under a quorum
+
+Decided 16 November 2026 (`ccsd-m4-tier2-rotation-quorum`), by the supervisor.
+
+**The ceremony is configured when the store has a roster and `Config::tier2_quorum_key`.** Until both exist every Tier 2 path is refused with `TierNotSupported` (code 87), as before. The quorum key is the public half of a P-256 key the quorum holds. Core never has the private half.
+
+**Custody.** A Tier 2 entry (an import, or a rotation candidate) has its data key wrapped to the quorum key with an ephemeral ECDH, never to the software KEK. Core cannot open it (`open_entry` refuses Tier 2 with `UnsupportedTier`) and a restore does not rewrap it. The entry carries an approver tier label, software or hardware, in the vault. A candidate's label is the lower of the configured tier and the tier of the bundle that started the job, so a software quorum is never labelled hardware. The label is encoded for Tier 2 entries only, so a Tier 0 or Tier 1 vault encodes byte for byte as before. A single administrator may import a first Tier 2 version, and replacing one by import is `QuorumRequired`.
+
+**Steps.** The start, the activation and the retirement each need one bundle of the roster's M-of-N approvers (ADR 0001 actions 9, 6 and 7). Staging and the canary need none, because they only create or test a candidate nothing issues. A plain start, activation or retirement of a Tier 2 job is `QuorumRequired`. The request binds the path (target), the old version (target version), a payload of `[job id, path, old version, new version, step]` and a base hash over the job state, the candidate digest and the active entry. A start's job id is chosen by core and signed in the payload. A bundle for another step is `WrongStep` (code 97), one already used is `Replayed`, and one for a job that moved on is `StalePrecondition`. A Tier 1 path asked for a quorum rotation is `NotTier2` (code 98).
+
+**Order and crash.** Core journals the bundle's consumption (`TeamApproval`) before the rotation step. A crash between the two loses the step and leaves no reusable bundle: the approvers sign a new request. A restart rebuilds the consumed set and each started job's approver tier from the journal.
+
+**Not decided or built here.** Wire messages and `ccsd-ctl` and `ccsd-approver` commands for these requests, a hardware approver, and how the quorum shares the private half of its key. Evidence is advisory: software approvers, a fixture provider and one host UID.
+
 ## Release decision
 
 Adapters are compiled into the artifact and isolated at runtime; arbitrary dynamic plugins are unsupported. No plugin ABI or unimplemented plugin signature loader is promised. Adding runtime plugins requires a separate compatibility/trust ADR.

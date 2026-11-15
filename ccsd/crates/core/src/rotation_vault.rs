@@ -104,9 +104,23 @@ impl Inner {
                     .filter(|s| !s.is_empty())
                     .ok_or(rf(RotationFault::NoCandidate))?;
                 let seal = self.seal.as_ref().expect("checked");
-                v.with_candidate(seal, path, old, new, secret.expose(), rec.time)
-                    .map(|n| Some((n, VAULT_ROTATION_STAGE)))
-                    .map_err(vf)
+                // A Tier 2 candidate is sealed to the quorum key, never to
+                // the software KEK, and labelled with its approver tier.
+                let quorum = match v.latest_active(path).map(|e| e.tier) {
+                    Some(t) if t >= 2 => Some(self.candidate_quorum_key(&rec.job_id)?),
+                    _ => None,
+                };
+                v.candidate_with(
+                    seal,
+                    path,
+                    old,
+                    new,
+                    secret.expose(),
+                    rec.time,
+                    quorum.as_ref(),
+                )
+                .map(|n| Some((n, VAULT_ROTATION_STAGE)))
+                .map_err(vf)
             }
             RotationState::Active => {
                 if !v.has(path, new, EntryState::Candidate) {

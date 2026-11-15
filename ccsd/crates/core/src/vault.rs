@@ -24,8 +24,9 @@
 //! the journal, the latch, the audit chain or any log. Only ciphertext reaches
 //! the disk.
 //!
-//! Tier 2 (shared custody) needs the M-of-N ceremony of ADR 0005 and is not
-//! implemented. A Tier 2 import is refused by name.
+//! Tier 2 (shared custody) is sealed to a quorum-held public key, never to the
+//! software KEK (`vault_quorum.rs`). Core cannot open a Tier 2 entry. A Tier 2
+//! import without a configured quorum key is refused by name.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -152,6 +153,9 @@ pub struct Entry {
     pub provider: String,
     pub state: EntryState,
     pub created: u64,
+    /// Who approved a Tier 2 entry's custody: 1 software, 2 hardware, and 0
+    /// for a Tier 0 or Tier 1 entry. Encoded only for Tier 2.
+    pub approver_tier: u8,
     wrapped_dek: Vec<u8>,
     nonce: [u8; AEAD_NONCE_LEN],
     ciphertext: Vec<u8>,
@@ -178,6 +182,8 @@ pub struct SecretInfo {
     pub provider: String,
     pub state: EntryState,
     pub created: u64,
+    /// See [`Entry::approver_tier`].
+    pub approver_tier: u8,
 }
 
 /// The team state a restore carries into the next incarnation (ADR 0001,
@@ -239,7 +245,7 @@ impl Entry {
 
     fn encode(&self) -> ciborium::Value {
         use codec::{array, bytes, text, uint};
-        array(vec![
+        let mut fields = vec![
             bytes(&self.id),
             text(&self.path),
             uint(self.version),
@@ -251,7 +257,11 @@ impl Entry {
             bytes(&self.wrapped_dek),
             bytes(&self.nonce),
             bytes(&self.ciphertext),
-        ])
+        ];
+        if self.tier == 2 {
+            fields.push(uint(u64::from(self.approver_tier)));
+        }
+        array(fields)
     }
 
     fn decode(f: &mut Fields<'_>) -> Result<Entry, VaultFault> {
@@ -272,10 +282,12 @@ impl Entry {
         let wrapped_dek = f.blob(4096)?.to_vec();
         let nonce = f.fixed()?;
         let ciphertext = f.blob(MAX_SECRET_LEN + 64)?.to_vec();
+        let approver_tier = if tier == 2 { f.u8()? } else { 0 };
         if !crate::policy::is_valid_path(&path)
             || !valid_provider(&provider)
             || version == 0
-            || tier > 1
+            || tier > 2
+            || (tier == 2 && !matches!(approver_tier, 1 | 2))
             || (state == EntryState::Retired && (!wrapped_dek.is_empty() || !ciphertext.is_empty()))
             || (state.holds_key() && (wrapped_dek.is_empty() || ciphertext.len() < 16))
         {
@@ -290,6 +302,7 @@ impl Entry {
             provider,
             state,
             created,
+            approver_tier,
             wrapped_dek,
             nonce,
             ciphertext,
@@ -369,10 +382,27 @@ impl Vault {
         value: &[u8],
         now: u64,
     ) -> Result<(Vault, u64), VaultFault> {
+        self.import_with(seal, owner_uid, path, tier, provider, value, now, None)
+    }
+
+    /// As [`Vault::with_import`]. A Tier 2 import needs the quorum key and
+    /// seals its key to it, never to `seal`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_with(
+        &self,
+        seal: &dyn SealBackend,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        value: &[u8],
+        now: u64,
+        quorum: Option<&QuorumKey>,
+    ) -> Result<(Vault, u64), VaultFault> {
         if !crate::policy::is_valid_path(path) || !valid_provider(provider) {
             return Err(VaultFault::BadName);
         }
-        if tier >= 2 {
+        if tier > 2 || (tier == 2 && quorum.is_none()) {
             return Err(VaultFault::UnsupportedTier);
         }
         if value.is_empty() || value.len() > MAX_SECRET_LEN {
@@ -409,6 +439,7 @@ impl Vault {
             provider: provider.to_string(),
             state: EntryState::Active,
             created: now,
+            approver_tier: quorum.filter(|_| tier == 2).map_or(0, |q| q.approver_tier),
             wrapped_dek: Vec::new(),
             nonce: [0; AEAD_NONCE_LEN],
             ciphertext: Vec::new(),
@@ -416,7 +447,10 @@ impl Vault {
         let (nonce, ct) = seal::aead_encrypt(&dek, &entry.data_aad(&self.store_id), value)?;
         entry.nonce = nonce;
         entry.ciphertext = ct;
-        entry.wrapped_dek = seal.seal(&dek[..], &next.binding(seal, entry.id))?;
+        entry.wrapped_dek = match quorum.filter(|_| tier == 2) {
+            Some(q) => quorum::wrap(q, &dek, &entry.data_aad(&self.store_id))?,
+            None => seal.seal(&dek[..], &next.binding(seal, entry.id))?,
+        };
         next.entries.push(entry);
         next.counter += 1;
         Ok((next, version))
@@ -452,6 +486,10 @@ impl Vault {
     ) -> Result<Zeroizing<Vec<u8>>, VaultFault> {
         if entry.state != EntryState::Active {
             return Err(VaultFault::NoSuchSecret);
+        }
+        // Tier 2 is sealed to the quorum key. Core never opens it.
+        if entry.tier >= 2 {
+            return Err(VaultFault::UnsupportedTier);
         }
         let dek = seal
             .unseal(
@@ -491,7 +529,8 @@ impl Vault {
         next.counter += 1;
         let digest = seal.config_digest();
         for (old, new) in self.entries.iter().zip(next.entries.iter_mut()) {
-            if !old.state.holds_key() {
+            // A Tier 2 key is sealed to the quorum key, not to this store.
+            if !old.state.holds_key() || old.tier >= 2 {
                 continue;
             }
             let dek = seal
@@ -678,6 +717,10 @@ impl Vault {
 #[path = "vault_rotation.rs"]
 mod rotation;
 
+#[path = "vault_quorum.rs"]
+mod quorum;
+pub use quorum::QuorumKey;
+
 fn info_of(e: &Entry) -> SecretInfo {
     SecretInfo {
         path: e.path.clone(),
@@ -687,6 +730,7 @@ fn info_of(e: &Entry) -> SecretInfo {
         provider: e.provider.clone(),
         state: e.state,
         created: e.created,
+        approver_tier: e.approver_tier,
     }
 }
 
@@ -1003,6 +1047,7 @@ mod tests {
                 provider: "p".into(),
                 state: EntryState::Retired,
                 created: 0,
+                approver_tier: 0,
                 wrapped_dek: Vec::new(),
                 nonce: [0; AEAD_NONCE_LEN],
                 ciphertext: Vec::new(),

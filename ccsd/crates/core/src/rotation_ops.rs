@@ -16,7 +16,8 @@
 //!   the new state and the deadline.
 //! * Only an administrator, under a typed policy rule that allows action
 //!   `Rotate` for that UID and that exact path, starts, advances or aborts a
-//!   job. Tier 2 is refused (it needs a quorum, ADR 0007). A provider the
+//!   job. Tier 2 is refused until the ceremony is configured, and then it
+//!   needs a quorum bundle per step (`rotation_quorum.rs`). A provider the
 //!   operator did not list in `Config::rotation_providers` is refused at
 //!   start. A second job for a path that has a job in flight is refused.
 //! * A crash between an effect's intent and its settlement leaves the job in
@@ -43,7 +44,8 @@
 //!
 //! The wire (types 102 to 111) is `rotation_wire.rs`, `rotation_client.rs`
 //! and `ccsd-ctl rotation`. Not implemented: the overlap cap and derivative
-//! accounting of ADR 0007, Tier 2 quorum, and any real provider adapter.
+//! accounting of ADR 0007, the Tier 2 quorum's wire and ctl commands, and any
+//! real provider adapter.
 
 use ccsd_protocol::SecretBytes;
 use sha2::{Digest, Sha256};
@@ -101,6 +103,10 @@ pub enum RotationFault {
     RetryExhausted,
     /// A retire of an `outcome_unknown` job: a human reconciles it first.
     RetryForbidden,
+    /// The approval bundle is for another rotation step than the one asked.
+    WrongStep,
+    /// A quorum rotation was asked for a secret that is not Tier 2.
+    NotTier2,
 }
 
 /// The ADR 0007 job states. The numbers are the journal's.
@@ -769,7 +775,9 @@ impl Inner {
         if self.is_denied(&Scope::Principal(uid)) || self.is_denied(&Scope::Store) {
             return self.refuse(uid, action, job, Refusal::Denied);
         }
-        if tier >= 2 {
+        // Tier 2 needs the ceremony: the roster and the quorum key. Until
+        // both are configured every Tier 2 path is refused by name.
+        if tier >= 2 && self.tier2_quorum().is_none() {
             return self.refuse(uid, action, job, rf(RotationFault::TierNotSupported));
         }
         let Some(policy) = self.policy.as_ref() else {
@@ -807,10 +815,27 @@ impl Runtime {
         deadline_secs: u64,
     ) -> Result<RotationJobView, Refusal> {
         let mut g = self.guard()?;
+        let job_id = random16()?;
+        g.start_locked(actor_uid, path, lease, deadline_secs, job_id, false)
+    }
+}
+
+impl Inner {
+    /// The body of `rotation_start`. `quorum_ok` is set only by a verified
+    /// quorum bundle for this start (`rotation_quorum.rs`).
+    pub(super) fn start_locked(
+        &mut self,
+        actor_uid: u32,
+        path: &str,
+        lease: Option<[u8; 16]>,
+        deadline_secs: u64,
+        job_id: [u8; 16],
+        quorum_ok: bool,
+    ) -> Result<RotationJobView, Refusal> {
+        let g = self;
         g.require_normal()?;
         g.vault_ready()?;
         let now = g.now()?;
-        let job_id = random16()?;
         let found = g
             .vault
             .as_ref()
@@ -835,6 +860,15 @@ impl Runtime {
         } else {
             g.authorize_rotation(actor_uid, job_id, path, tier)?
         };
+        // A Tier 2 job starts only with a quorum bundle for this start.
+        if tier >= 2 && !quorum_ok && !g.defeat_tier2_single_admin() {
+            return g.refuse(
+                actor_uid,
+                AuditAction::RotationStep,
+                job_id,
+                Refusal::QuorumRequired,
+            );
+        }
         let action = AuditAction::RotationStep;
         if !g.cfg.rotation_providers.contains(&identity) {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::Unsupported));
@@ -879,7 +913,9 @@ impl Runtime {
         let job = g.commit_rotation(actor_uid, rec, None)?;
         Ok(job.view(job_id))
     }
+}
 
+impl Runtime {
     /// A human asks for the next step. A provider effect returns the order the
     /// broker carries out, and its intent is durable before this returns.
     pub fn rotation_advance(
@@ -889,6 +925,21 @@ impl Runtime {
         step: RotationStep,
     ) -> Result<RotationAdvance, Refusal> {
         let mut g = self.guard()?;
+        g.advance_locked(actor_uid, job_id, step, false)
+    }
+}
+
+impl Inner {
+    /// The body of `rotation_advance`. `quorum_ok` is set only by a verified
+    /// quorum bundle for this step (`rotation_quorum.rs`).
+    pub(super) fn advance_locked(
+        &mut self,
+        actor_uid: u32,
+        job_id: [u8; 16],
+        step: RotationStep,
+        quorum_ok: bool,
+    ) -> Result<RotationAdvance, Refusal> {
+        let g = self;
         g.require_normal()?;
         let now = g.now()?;
         let action = AuditAction::RotationStep;
@@ -904,6 +955,14 @@ impl Runtime {
             .and_then(|v| v.latest_active(&job.path).map(|e| e.tier))
             .unwrap_or(1);
         let epoch = g.authorize_rotation(actor_uid, job_id, &job.path, tier)?;
+        // A Tier 2 activation and retirement need a quorum bundle each.
+        if tier >= 2
+            && matches!(step, RotationStep::Activate | RotationStep::Retire)
+            && !quorum_ok
+            && !g.defeat_tier2_single_admin()
+        {
+            return g.refuse(actor_uid, action, job_id, Refusal::QuorumRequired);
+        }
         if job.pending.is_some() {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::StepPending));
         }
@@ -974,7 +1033,9 @@ impl Runtime {
         g.commit_rotation(actor_uid, rec, Some(job))?;
         Ok(RotationAdvance::Order(call))
     }
+}
 
+impl Runtime {
     /// The broker's secret-free account of the effect in flight. Only the
     /// broker configured for the job's provider may report. A report after
     /// the effect's deadline is recorded as `outcome_unknown` and refused.
@@ -1368,6 +1429,11 @@ impl Runtime {
 
 #[path = "rotation_vault.rs"]
 mod vault_step;
+
+#[path = "rotation_quorum.rs"]
+mod quorum_step;
+pub(super) use quorum_step::quorum_payload_job;
+pub use quorum_step::{QuorumStep, RotationApprovalSpec};
 
 #[path = "rotation_reconcile.rs"]
 mod reconcile_step;

@@ -68,12 +68,15 @@ pub const MAX_PENDING_APPROVALS: usize = 256;
 /// The roster, the consumed operations and the pending requests.
 #[derive(Default)]
 pub(super) struct TeamState {
-    roster: Option<Roster>,
+    pub(super) roster: Option<Roster>,
     /// Operation ID to its request hash and recorded outcome. Journaled, so
     /// it survives a restart.
-    consumed: HashMap<[u8; 16], Consumed>,
+    pub(super) consumed: HashMap<[u8; 16], Consumed>,
     /// Journaled (`TeamRequested`): a restart rebuilds the still-valid ones.
-    pending: HashMap<[u8; 16], Pending>,
+    pub(super) pending: HashMap<[u8; 16], Pending>,
+    /// Tier 2 rotation job to the approver tier of the bundle that started
+    /// it. A restart rebuilds it from the journaled start approval.
+    pub(super) rotation_tiers: HashMap<[u8; 16], ApproverTier>,
 }
 
 impl TeamState {
@@ -83,23 +86,23 @@ impl TeamState {
     }
 }
 
-struct Pending {
-    request_hash: [u8; 32],
+pub(super) struct Pending {
+    pub(super) request_hash: [u8; 32],
     /// The request's wall-clock expiry.
-    expires_at: u64,
+    pub(super) expires_at: u64,
     /// The monotonic deadline of a request made in this process. A request
     /// rebuilt from the journal has none and expires on `expires_at`.
-    deadline: Option<Instant>,
-    target: String,
+    pub(super) deadline: Option<Instant>,
+    pub(super) target: String,
     /// The canonical request bytes, for the approvers' list.
-    request: Vec<u8>,
+    pub(super) request: Vec<u8>,
     /// The payload the request was made with. Memory only: a request rebuilt
     /// from the journal has none, and the requester supplies it again.
-    payload: Vec<u8>,
+    pub(super) payload: Vec<u8>,
 }
 
 impl Pending {
-    fn expired(&self, now: u64) -> bool {
+    pub(super) fn expired(&self, now: u64) -> bool {
         match self.deadline {
             Some(d) => d <= Instant::now() || now >= self.expires_at,
             None => now >= self.expires_at,
@@ -107,9 +110,9 @@ impl Pending {
     }
 }
 
-struct Consumed {
-    request_hash: [u8; 32],
-    outcome: ApprovalOutcome,
+pub(super) struct Consumed {
+    pub(super) request_hash: [u8; 32],
+    pub(super) outcome: ApprovalOutcome,
 }
 
 /// The requester id core binds into a request: the kernel UID of the peer that
@@ -323,6 +326,20 @@ impl Replay {
                     recipient_key_hash: *recipient,
                 });
             }
+            // A rotation approval only consumes the operation. The rotation
+            // step it authorized is its own journal record. A start names the
+            // job, whose candidate custody carries this approver tier.
+            Some(
+                ApprovalAction::RotationStart
+                | ApprovalAction::RotationActivate
+                | ApprovalAction::RotationRetire,
+            ) => {
+                if *kind == ApprovalAction::RotationStart as u8 {
+                    let job = super::rotation_ops::quorum_payload_job(payload)
+                        .ok_or_else(|| corrupt("stored rotation approval invalid"))?;
+                    self.team.rotation_tiers.insert(job, outcome.tier);
+                }
+            }
             _ => return Err(corrupt("unknown approval action")),
         }
         self.team.consumed.insert(
@@ -380,7 +397,7 @@ impl Inner {
         }
     }
 
-    fn drop_expired_pending(&mut self, now: u64) {
+    pub(super) fn drop_expired_pending(&mut self, now: u64) {
         self.team.pending.retain(|_, p| !p.expired(now));
     }
 

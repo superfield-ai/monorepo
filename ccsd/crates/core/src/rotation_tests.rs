@@ -59,6 +59,10 @@ struct Env {
     sources: bool,
     /// Whether the policy carries a `Rotate` rule at all.
     rotate_rule: bool,
+    /// The Tier 2 quorum key of `rotation_quorum_tests.rs`.
+    quorum_key: Option<crate::vault::QuorumKey>,
+    defeat_t2_single: bool,
+    defeat_t2_replay: bool,
 }
 
 fn env() -> Env {
@@ -70,6 +74,9 @@ fn env() -> Env {
         defeat_flip: false,
         sources: true,
         rotate_rule: true,
+        quorum_key: None,
+        defeat_t2_single: false,
+        defeat_t2_replay: false,
     }
 }
 
@@ -102,6 +109,9 @@ impl Env {
         c.defeat_rotation_journal = self.defeat_journal;
         c.defeat_rotation_canary = self.defeat_canary;
         c.defeat_rotation_vault_flip = self.defeat_flip;
+        c.tier2_quorum_key = self.quorum_key;
+        c.defeat_tier2_single_admin = self.defeat_t2_single;
+        c.defeat_tier2_replay = self.defeat_t2_replay;
         c
     }
 
@@ -167,6 +177,9 @@ mod vault_flip;
 
 #[path = "rotation_reconcile_tests.rs"]
 mod reconcile;
+
+#[path = "rotation_quorum_tests.rs"]
+mod quorum;
 
 #[path = "rotation_retire_tests.rs"]
 mod retire;

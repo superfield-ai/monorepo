@@ -342,7 +342,8 @@ impl Runtime {
 
     /// Imports `value` as a new version of `path`, held for `owner_uid`. The
     /// previous version, if any, is crypto-erased in the same commit.
-    /// Administrators only. Tier 2 is refused. Returns the version.
+    /// Administrators only. Tier 2 is refused until the quorum ceremony is
+    /// configured, and then only as a first version. Returns the version.
     pub fn import_secret(
         &self,
         uid: u32,
@@ -416,12 +417,34 @@ impl Runtime {
             return Err(vf(VaultFault::AlreadyImported));
         }
         let now = g.now()?;
+        // A Tier 2 secret is sealed to the quorum key once the ceremony is
+        // configured. Replacing one is a rotation, which needs the quorum.
+        let quorum = if tier == 2 { g.tier2_quorum() } else { None };
+        if tier == 2
+            && replace
+            && g.vault
+                .as_ref()
+                .expect("checked")
+                .latest_active(path)
+                .is_some()
+        {
+            return Err(Refusal::QuorumRequired);
+        }
         let (next, version) = {
             let seal = g.seal.as_ref().expect("checked");
             g.vault
                 .as_ref()
                 .expect("checked")
-                .with_import(seal, owner_uid, path, tier, provider, &value, now)
+                .import_with(
+                    seal,
+                    owner_uid,
+                    path,
+                    tier,
+                    provider,
+                    &value,
+                    now,
+                    quorum.as_ref(),
+                )
                 .map_err(vf)?
         };
         g.commit_vault(
