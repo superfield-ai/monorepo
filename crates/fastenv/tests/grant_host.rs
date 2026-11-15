@@ -1055,6 +1055,51 @@ fn grant_host_a_same_uid_process_joining_a_job_namespace() {
     }
 }
 
+/// The part of the join boundary that holds (feature
+/// `fastenv-same-uid-process-can-join-job-user-namespace`). The launcher and its
+/// PID 1 keep the memory map they had before the unshare, so their mm belongs to
+/// the host user namespace and PR_SET_DUMPABLE 0 makes /proc/<pid>/ns/user
+/// unreachable to a same-uid process: the open is refused. The job payload does
+/// not have that protection (its execve builds a new mm in the job namespace,
+/// which the invoking uid owns), and
+/// `grant_host_a_same_uid_process_joining_a_job_namespace` records that gap.
+#[test]
+fn grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process() {
+    if !grant_host("grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process") {
+        return;
+    }
+    let job = Job::new();
+    let mut child = job
+        .launcher(
+            &["/bin/sh", "-c", "echo > /workspace/up; exec sleep 31"],
+            &[],
+        )
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = job.workspace.join("up");
+    assert!(
+        wait_until(Duration::from_secs(10), || up.exists()),
+        "the job never ran"
+    );
+    let verdicts: Vec<(i32, String)> = launcher_pids(child.id() as i32)
+        .into_iter()
+        .map(|p| (p, join_user_namespace(p as u32).to_string()))
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        verdicts.len() >= 2,
+        "no PID 1 under the launcher: {verdicts:?}"
+    );
+    for (pid, v) in &verdicts {
+        assert!(
+            v.contains("denied (errno 13)") || v.contains("denied (errno 1)"),
+            "pid {pid}: {v}"
+        );
+    }
+}
+
 /// The outcome of a same-uid attempt to join another process's user namespace.
 enum JoinOutcome {
     OpenDenied(i32),
