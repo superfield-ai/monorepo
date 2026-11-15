@@ -26,6 +26,10 @@ ADR 0011 makes the receipt issuer the trusted component for retention claims. AD
 
 Rejected: appending to one file per stream (a truncation then needs only one write bit, and sequences need parsing), and a sink that signs its own receipts (it would be the trusted component and sit on the same host).
 
+## The running alarm
+
+`ccsd-audit-verifier --serve SOCKET --alarm-file F [--scan-interval-ms N]` runs `Verifier::scan` on a timer (default 1000 ms) in its own thread with its own sink handle. Each `OldIncarnationAdvanced` alarm is written to stderr and appended to F, created 0600 in the verifier's own directory, once per `(stream, height)`. The frozen heights are in the verifier's memory only. A restarted verifier freezes each old stream at the height it first sees, so records an old incarnation retained while no verifier ran raise no alarm. The sink still holds them. Operator paging past stderr and the file is not built. `tests/alarm_process.rs` runs the real sink and verifier as one UID, with a defeat run (`--test-skip-scan`, feature `test-skip-scan`).
+
 ## Validation
 
 Library tests: write-once and on-disk mode, a receipt for a retained record that core accepts (and refuses for another incarnation), no receipt for a missing record, a gap, a fork, a tampered signature or a foreign key, and the old-incarnation alarm. Defeat run: with the test-only feature `test-defeat-verifier-readback` the verifier signs for a record the sink does not hold, and core accepts it. The two-process test runs both binaries with disjoint 0700 directories and separate keys as one UID. Not proven: two UIDs, two hosts, a real object-lock store, a hardware seal, a wire from core to the verifier, restart persistence of the verifier's state, or load.

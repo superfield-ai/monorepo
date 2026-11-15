@@ -35,8 +35,9 @@
 //! machines, a second user, a partition of the network (SIGSTOP freezes A
 //! entirely, its sockets are not cut), a real provider or gateway, the
 //! hardened profile of a running daemon (the daemon refuses to start in it), an
-//! alarm raised to an operator by a running process (only the library
-//! `Verifier::scan` raises it), a lease or share envelope reaching B over the
+//! alarm raised to an operator by a running process in THIS test (this test calls
+//! the library `Verifier::scan`; a running verifier raises it in
+//! `ccsd/crates/audit/tests/alarm_process.rs`), a lease or share envelope reaching B over the
 //! wire (no wire message carries them: they go through `Runtime::admit_incarnation`
 //! on B's reopened store).
 

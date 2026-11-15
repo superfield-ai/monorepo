@@ -12,9 +12,18 @@
 //! (`--core-socket PATH --core-uid N`, ADR 0032: the verifier checks the
 //! kernel's answer for who runs core and asks for every epoch's key), or from
 //! `--audit-key-file`, read before every request.
+//!
+//! With `--serve` and `--alarm-file F` (in the verifier's own directory) it also
+//! runs `Verifier::scan` every `--scan-interval-ms` (default 1000) and writes
+//! each `OldIncarnationAdvanced` alarm to stderr and to F (0600), once per new
+//! height (ADR 0010, ADR 0023). The frozen heights are in memory only: a
+//! restarted verifier freezes each old stream at the height it first sees, so
+//! records an old incarnation retained while no verifier ran raise no alarm.
+//! The test-only `--test-skip-scan` runs the timer and never scans.
 
 use std::path::PathBuf;
 
+use ccsd_audit::alarm_watch::AlarmWatch;
 use ccsd_audit::sink::{unhex, RemoteSink, StreamId};
 use ccsd_audit::verifier::Verifier;
 use ccsd_audit::verifier_server::{KeySource, VerifierServer};
@@ -47,6 +56,27 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         [0; 32],
         issuer,
     );
+    if let Some(file) = m.get("--alarm-file") {
+        let every = std::time::Duration::from_millis(
+            m.get("--scan-interval-ms")
+                .map_or(1000, |v| v.parse().expect("scan interval")),
+        );
+        let sink = PathBuf::from(get("--sink"));
+        let file = PathBuf::from(file);
+        let seed = arr::<32>(seed_text.trim());
+        let key_id = arr(&get("--key-id"));
+        let skip = cfg!(feature = "test-skip-scan") && m.contains_key("--test-skip-scan");
+        // The verifier is built in the thread: its sink handle is not Send.
+        std::thread::spawn(move || {
+            let issuer = ReceiptIssuer::from_seed(&seed, key_id).expect("seed");
+            let v = Verifier::new(Box::new(RemoteSink::new(&sink)), [0; 65], [0; 32], issuer);
+            let mut watch = AlarmWatch::new(v, &file).expect("alarm file");
+            loop {
+                watch.tick(skip);
+                std::thread::sleep(every);
+            }
+        });
+    }
     let _ = std::fs::remove_file(socket);
     let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind");
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).expect("chmod");

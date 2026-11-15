@@ -98,6 +98,9 @@ pub enum SealError {
     InvalidBinding,
     /// Malformed, truncated or modified blob.
     CorruptBlob,
+    /// The operator seal service already holds an unrevoked instance for this
+    /// store at this incarnation or a later one (ADR 0022).
+    DuplicateEnrollment,
 }
 
 /// What a backend is and does not do (ADR 0005: "state whether key bytes

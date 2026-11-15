@@ -988,7 +988,7 @@ impl Runtime {
                 }
                 let new = operator_seal::store_instance(&cfg.dir, new_instance)
                     .and_then(|_| OperatorSeal::connect_unix(sock, new_instance))
-                    .and_then(|s| s.register(cfg.store_id, new_inc).map(|_| s))
+                    .and_then(|s| s.register_restore(cfg.store_id, new_inc, prior).map(|_| s))
                     .map_err(|e| vf(VaultFault::Seal(e)))?;
                 let next = old.resealed_for(seal.as_ref(), &new, new_inc).map_err(vf)?;
                 if next.verify_opens(&new).map_err(vf)? != old.sealed_entries() {

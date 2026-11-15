@@ -234,9 +234,91 @@ fn a_service_directory_others_can_enter_is_refused() {
     assert!(SealService::open_or_create(&open).is_err());
 }
 
+#[test]
+fn a_second_unrevoked_instance_for_the_same_store_and_incarnation_is_refused() {
+    let rig = Rig::new();
+    let (a, b) = (rig.client(1), rig.client(2));
+    a.register(STORE, 1).unwrap();
+    let before = fs::read(rig.dir.join(REGISTRY_FILE)).unwrap();
+    assert_eq!(b.register(STORE, 1), Err(SealError::DuplicateEnrollment));
+    assert_eq!(fs::read(rig.dir.join(REGISTRY_FILE)).unwrap(), before);
+    // The rival opens nothing, and the holder still does.
+    assert_eq!(
+        b.seal(KEY, &binding(&b, STORE, 1)),
+        Err(SealError::AuthorizationDenied)
+    );
+    assert!(a.seal(KEY, &binding(&a, STORE, 1)).is_ok());
+    // Another store is unaffected, and a revoked holder frees the slot.
+    rig.client(3).register(OTHER_STORE, 1).unwrap();
+    a.revoke().unwrap();
+    b.register(STORE, 1).unwrap();
+}
+
+#[test]
+fn a_rebind_onto_an_incarnation_another_instance_holds_is_refused() {
+    let rig = Rig::new();
+    let (a, b) = (rig.client(1), rig.client(2));
+    a.register(STORE, 1).unwrap();
+    b.register(STORE, 2).unwrap();
+    let before = fs::read(rig.dir.join(REGISTRY_FILE)).unwrap();
+    assert_eq!(a.rebind(STORE, 2), Err(SealError::DuplicateEnrollment));
+    assert_eq!(fs::read(rig.dir.join(REGISTRY_FILE)).unwrap(), before);
+}
+
+#[test]
+fn a_restore_replaces_the_abandoned_attempt_and_only_for_a_live_prior() {
+    let rig = Rig::new();
+    let (prior, first, retry, rival) = (rig.client(1), rig.client(2), rig.client(3), rig.client(4));
+    prior.register(STORE, 1).unwrap();
+    // The earlier attempt registered at the new incarnation, then failed.
+    first.register_restore(STORE, 2, [1; 16]).unwrap();
+    let held = fs::read(rig.dir.join(REGISTRY_FILE)).unwrap();
+    // A plain register and a restore naming no live prior are refused.
+    assert_eq!(
+        rival.register(STORE, 2),
+        Err(SealError::DuplicateEnrollment)
+    );
+    assert_eq!(
+        rival.register_restore(STORE, 2, [9; 16]),
+        Err(SealError::DuplicateEnrollment)
+    );
+    assert_eq!(
+        rival.register_restore(STORE, 2, [2; 16]),
+        Err(SealError::DuplicateEnrollment)
+    );
+    assert_eq!(fs::read(rig.dir.join(REGISTRY_FILE)).unwrap(), held);
+    // The retry replaces the first attempt's instance and revokes it.
+    retry.register_restore(STORE, 2, [1; 16]).unwrap();
+    assert_eq!(
+        first.seal(KEY, &binding(&first, STORE, 2)),
+        Err(SealError::AuthorizationDenied)
+    );
+    assert!(retry.seal(KEY, &binding(&retry, STORE, 2)).is_ok());
+    // The prior is untouched and still opens its own incarnation.
+    assert!(prior.seal(KEY, &binding(&prior, STORE, 1)).is_ok());
+    // A restore never replaces a holder of a later incarnation.
+    rig.client(5).register_restore(STORE, 3, [1; 16]).unwrap();
+    assert_eq!(
+        rival.register_restore(STORE, 2, [1; 16]),
+        Err(SealError::DuplicateEnrollment)
+    );
+}
+
 #[cfg(feature = "test-defeat-seal-service-binding")]
 mod defeat {
     use super::*;
+
+    #[test]
+    fn defeat_run_with_no_enrollment_check_a_rival_registers_for_the_same_store() {
+        let mut rig = Rig::new();
+        rig.stop();
+        rig.start(true);
+        let (a, b) = (rig.client(1), rig.client(2));
+        a.register(STORE, 1).unwrap();
+        // The refusal test above fails here: the rival enrolls and seals.
+        b.register(STORE, 1).unwrap();
+        assert!(b.seal(KEY, &binding(&b, STORE, 1)).is_ok());
+    }
 
     #[test]
     fn defeat_run_with_no_registry_check_a_revoked_instance_unseals() {
