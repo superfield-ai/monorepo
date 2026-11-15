@@ -87,12 +87,22 @@ pub struct CheckRequest {
     pub workspace_root: PathBuf,
     /// The cargo build cache (`CARGO_TARGET_DIR`), the one writable path.
     pub target_dir: Option<PathBuf>,
+    /// The command to run instead of `cargo check`: the land gate and the
+    /// projection gate set it (argv, first element the program). `None` is the
+    /// merge check, `cargo check --message-format=json --quiet`.
+    pub command: Option<Vec<String>>,
+    /// Extra environment for a `command` (`SHARP_GATE=1`).
+    pub env: Vec<(String, String)>,
+    /// A time limit for this request. `None` leaves the runner's own limit.
+    pub timeout: Option<Duration>,
 }
 
 /// What a runner hands back: cargo's exit status and its two streams.
 #[derive(Debug, Clone)]
 pub struct CargoOutput {
     pub success: bool,
+    /// The exit code, `None` when a signal ended the process.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -111,7 +121,7 @@ pub trait CheckRunner: std::fmt::Debug + Send + Sync {
     fn run<'a>(&'a self, req: &'a CheckRequest) -> CheckFuture<'a>;
 }
 
-/// Runs `cargo check` on the host, so the checked crate's `build.rs` and proc
+/// Runs the request on the host, so the checked crate's `build.rs` and proc
 /// macros run with the caller's full authority. Use it only on a tree whose
 /// code you trust. It is never a default and never a fallback.
 #[derive(Debug, Clone, Copy, Default)]
@@ -120,12 +130,15 @@ pub struct HostCheck;
 impl CheckRunner for HostCheck {
     fn run<'a>(&'a self, req: &'a CheckRequest) -> CheckFuture<'a> {
         Box::pin(async move {
-            let mut cmd = tokio::process::Command::new("cargo");
-            cmd.args(CARGO_ARGS);
+            let mut cmd = command_of(req, None);
             if let Some(dir) = &req.target_dir {
                 cmd.env("CARGO_TARGET_DIR", dir);
             }
-            collect(cmd, &req.workspace_root, "cargo check").await
+            with_limit(
+                req.timeout,
+                collect(cmd, &req.workspace_root, "host command"),
+            )
+            .await
         })
     }
 }
@@ -195,48 +208,93 @@ impl CheckRunner for SandboxedCheck {
                      sandbox launcher command line"
                 )));
             };
-            let mut cmd = tokio::process::Command::new(&launcher[0]);
-            cmd.args(&launcher[1..]).arg("cargo").args(CARGO_ARGS);
+            let mut cmd = command_of(req, Some(launcher));
             cmd.env("SHARP_SANDBOX_WORKSPACE", &req.workspace_root);
             if let Some(dir) = &req.target_dir {
                 cmd.env("SHARP_SANDBOX_TARGET", dir);
                 cmd.env("CARGO_TARGET_DIR", dir);
             }
-            cmd.process_group(0);
-            match tokio::time::timeout(
-                self.timeout,
-                collect(cmd, &req.workspace_root, "sandboxed cargo check"),
+            let limit = req.timeout.unwrap_or(self.timeout);
+            with_limit(
+                Some(limit),
+                collect(cmd, &req.workspace_root, "sandboxed command"),
             )
             .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(SharpError::CargoCheckProcess(format!(
-                    "sandboxed cargo check exceeded {}s",
-                    self.timeout.as_secs()
-                ))),
-            }
         })
     }
 }
 
 const CARGO_ARGS: [&str; 3] = ["check", "--message-format=json", "--quiet"];
 
+/// The child to start: the request's command or `cargo check`, behind the
+/// launcher when there is one. It leads its own process group.
+fn command_of(req: &CheckRequest, launcher: Option<&Vec<String>>) -> tokio::process::Command {
+    let mut argv: Vec<String> = launcher.cloned().unwrap_or_default();
+    match &req.command {
+        Some(c) => argv.extend(c.iter().cloned()),
+        None => {
+            argv.push("cargo".into());
+            argv.extend(CARGO_ARGS.iter().map(|a| a.to_string()));
+        }
+    }
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// Await `fut` for at most `limit`. A timeout is an error, and dropping the
+/// future kills the process group (see [`collect`]).
+async fn with_limit(
+    limit: Option<Duration>,
+    fut: impl Future<Output = Result<CargoOutput, SharpError>>,
+) -> Result<CargoOutput, SharpError> {
+    match limit {
+        None => fut.await,
+        Some(d) => match tokio::time::timeout(d, fut).await {
+            Ok(r) => r,
+            Err(_) => Err(SharpError::CargoCheckProcess(format!(
+                "command exceeded {}s",
+                d.as_secs()
+            ))),
+        },
+    }
+}
+
+/// Kills the child's process group when dropped before the child finished, so
+/// a timeout takes the grandchildren with it.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        crate::hooks::kill_process_group(self.0);
+    }
+}
+
 async fn collect(
     mut cmd: tokio::process::Command,
     dir: &Path,
     what: &str,
 ) -> Result<CargoOutput, SharpError> {
-    let output = cmd
+    let child = cmd
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .map_err(|e| SharpError::CargoCheckProcess(format!("failed to spawn {what}: {e}")))?;
+    let mut guard = GroupKill(child.id());
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| SharpError::CargoCheckProcess(format!("failed to run {what}: {e}")))?;
+    guard.0 = None;
     Ok(CargoOutput {
         success: output.status.success(),
+        code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
@@ -272,6 +330,9 @@ pub async fn run_cargo_check_with(
     let req = CheckRequest {
         workspace_root: workspace_root.to_path_buf(),
         target_dir: target_dir.map(Path::to_path_buf),
+        command: None,
+        env: Vec::new(),
+        timeout: None,
     };
     parse_output(runner.run(&req).await?)
 }
