@@ -301,6 +301,10 @@ pub struct Config {
     /// verifies. The first defeat run of the migration tests sets it.
     #[cfg(test)]
     pub(crate) defeat_migration_erase_first: bool,
+    /// Test-only (ADR 0019): the erase ignores the seal revoke, as it did
+    /// before the revoke was confirmed. The defeat run of the erase tests.
+    #[cfg(test)]
+    pub(crate) defeat_erase_ignores_revoke: bool,
     /// Test-only: a migration step named here fails after the effect it names
     /// has reached the disk, standing in for a crash at that point.
     #[cfg(test)]
@@ -506,6 +510,8 @@ impl Config {
             defeat_migration_fence: false,
             #[cfg(test)]
             defeat_migration_erase_first: false,
+            #[cfg(test)]
+            defeat_erase_ignores_revoke: false,
             #[cfg(test)]
             migration_crash: None,
             #[cfg(test)]
@@ -1416,7 +1422,9 @@ impl Runtime {
         // An erased shard has no vault to verify (ADR 0019): it finishes the
         // erase a crash interrupted and refuses every call.
         let (seal, vault) = if let migration::MigState::Erased(..) = replay.migration {
-            migration::finish_erase(&cfg);
+            // An incomplete erase is retried by `migrate_erase_receipt`. The
+            // store refuses every call meanwhile, so start does not fail.
+            let _ = migration::finish_erase(&cfg);
             (None, None)
         } else {
             custody::load_vault(&cfg, replay.vault, incarnation)?
