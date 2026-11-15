@@ -1,0 +1,605 @@
+// The operator enrolls a controller principal by pid (feature `fastenv-operator-enroll-controller-by-pid`).
+//
+// Canonical docs: "The controller enrollment, as implemented" in crates/fastenv/docs/service-seam.md, and
+// runtime chapter 9, "Socket access and principal assignment".
+//
+// REAL: a `wire_server::Server` on a real journal, serving its real version 1 socket behind the real
+// socket grant gate; the real operator socket (`watcher_token::bind`, `watcher_token::serve_record`)
+// answering over a real Unix socket; the shipped `fastenv enroll-controller` binary as its own process;
+// stand-in workers that are real processes (this test binary re-executed), started BEFORE they are
+// enrolled, pinned through `/proc`. The server's own refusals (`token-audience-mismatch`,
+// `operation-not-granted`) are what the assertions read.
+//
+// FIXTURE: the cgroup host (`wire_server::fixture::Host`). The server runs in this process. Advisory,
+// development host. The shipped `fastenv serve` is exercised by
+// `the_shipped_serve_enrolls_a_worker_that_started_first` where the host delegates a cgroup subtree.
+//
+// - `a_worker_that_started_first_is_enrolled_by_pid_and_only_it_is_admitted`
+// - `a_refused_enrollment_names_its_reason_and_enrolls_nothing`
+// - `re_enrolling_a_principal_replaces_only_its_own_enrollment`
+// - `defeat_run_without_the_cgroup_check_a_workload_is_enrolled`
+// - `the_fastenv_command_writes_the_token_private_and_refuses_an_unrecorded_principal`
+// - `the_shipped_serve_enrolls_a_worker_that_started_first`
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fastenv::launcher::barrier::conformance::PlainHold;
+use fastenv::launcher::barrier::host_boot_id;
+use fastenv::socket_grant::Grant;
+use fastenv::watcher_token::{self, EnrollRequest, Record};
+use fastenv::wire_server::{self, fixture};
+use serde_json::{json, Value};
+
+const WORKER: &str = "platform-worker";
+const OTHER: &str = "second-worker";
+
+fn private_dir(tag: &str) -> tempfile::TempDir {
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let d = tempfile::Builder::new()
+        .prefix(&format!("fe-ec-{tag}-"))
+        .tempdir_in(&base)
+        .unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+/// The grant a recorded controller's token carries: the `operation` read and nothing else.
+fn grant() -> Grant {
+    Grant {
+        ops: BTreeSet::from(["operation".to_owned()]),
+        ..Grant::default()
+    }
+}
+
+fn record() -> Record {
+    Record {
+        watchers: BTreeSet::new(),
+        controllers: BTreeMap::from([(WORKER.to_owned(), grant()), (OTHER.to_owned(), grant())]),
+    }
+}
+
+struct Rig {
+    root: tempfile::TempDir,
+    server: Arc<wire_server::Server>,
+    v1: PathBuf,
+    operator: PathBuf,
+}
+
+fn rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Rig {
+    let root = private_dir(tag);
+    let host = fixture::Host::new(&root.path().join("host")).unwrap();
+    let job = root.path().join("job");
+    std::fs::create_dir_all(&job).unwrap();
+    let mut cfg = wire_server::Config::new(
+        root.path().join("state"),
+        &host_boot_id().unwrap(),
+        host.cgroup_root().to_path_buf(),
+        &host.reported_root(),
+    );
+    cfg.profiles = vec![fastenv::conformance::CORE_PROFILE.to_owned()];
+    tweak(&mut cfg);
+    let server = wire_server::Server::open(
+        cfg,
+        Arc::new(PlainHold {
+            dir: job,
+            defeat: None,
+        }),
+        Box::new(host.probe()),
+    )
+    .unwrap();
+    let v1 = root.path().join("v1.sock");
+    let listener = fastenv::service::bind(&v1).unwrap();
+    let serving = Arc::clone(&server);
+    std::thread::spawn(move || {
+        let _ = serving.serve(listener);
+    });
+    let operator = root
+        .path()
+        .join("op")
+        .join("operator")
+        .join("operator.sock");
+    let listener = watcher_token::bind(&operator).unwrap();
+    let serving = Arc::clone(&server);
+    std::thread::spawn(move || {
+        let _ = watcher_token::serve_record(listener, serving, record());
+    });
+    std::mem::forget(host);
+    Rig {
+        root,
+        server,
+        v1,
+        operator,
+    }
+}
+
+/// One request line on the version 1 socket, presenting `token`.
+fn call_on(v1: &Path, token: &str, mut line: Value) -> Value {
+    let s = UnixStream::connect(v1).unwrap();
+    line["protocol"] = json!(1);
+    line["token"] = json!(token);
+    let mut w = s.try_clone().unwrap();
+    writeln!(w, "{line}").unwrap();
+    let mut out = String::new();
+    BufReader::new(s.take(1 << 20)).read_line(&mut out).unwrap();
+    serde_json::from_str(&out).unwrap()
+}
+
+fn operation_query() -> Value {
+    json!({"query": "operation", "request": "00000000-0000-4000-8000-000000000001"})
+}
+
+fn snapshot_query() -> Value {
+    json!({"query": "attest_snapshot"})
+}
+
+fn text(v: &Value) -> String {
+    v.to_string()
+}
+
+/// A reply the gate let through the token and grant checks: whatever else it says, it is not one of the
+/// gate's refusals.
+fn admitted(v: &Value) -> bool {
+    let t = text(v);
+    !t.contains("token-audience-mismatch")
+        && !t.contains("token-invalid")
+        && !t.contains("operation-not-granted")
+        && !t.contains("token-expired")
+        && !t.contains("grant-revoked")
+}
+
+impl Rig {
+    fn enroll(&self, principal: &str, pid: u32) -> Result<watcher_token::IssuedToken, String> {
+        watcher_token::request_enroll(&self.operator, principal, pid, None)
+    }
+    fn usable(&self, principal: &str) -> usize {
+        self.server
+            .authority()
+            .usable_tokens_of_job(principal)
+            .len()
+    }
+}
+
+// ---- the stand-in worker ---------------------------------------------------------------------
+
+/// A worker that is a real process: it starts, then for each line on its stdin it reads the token file
+/// named on the line (it need not exist yet) and asks the server two questions. It is this test binary
+/// re-executed, as `runtime_watchdog.rs` does.
+#[test]
+fn enroll_controller_worker_helper() {
+    let Ok(v1) = std::env::var("FASTENV_EC_V1") else {
+        return;
+    };
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line.unwrap();
+        let token = match std::fs::read_to_string(line.trim()) {
+            Ok(t) => t.trim().to_owned(),
+            Err(e) => {
+                println!("{}", json!({"no_token_file": e.to_string()}));
+                continue;
+            }
+        };
+        let a = call_on(Path::new(&v1), &token, operation_query());
+        let b = call_on(Path::new(&v1), &token, snapshot_query());
+        println!("{}", json!({"operation": a, "snapshot": b}));
+    }
+}
+
+struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+}
+
+impl Worker {
+    /// Start a worker that knows the socket and nothing else: no token, no enrollment.
+    fn start(v1: &Path) -> Worker {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "enroll_controller_worker_helper", "--nocapture"])
+            .env("FASTENV_EC_V1", v1)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut w = Worker { child, stdin, out };
+        // The test harness prints its own banner lines first: nothing to skip, the helper only answers lines.
+        w.wait_ready();
+        w
+    }
+
+    fn wait_ready(&mut self) {
+        // Ask for a token file that cannot exist: the helper answers once it is running.
+        let reply = self.ask(Path::new("/nonexistent-fastenv-ec-token"));
+        assert!(reply.get("no_token_file").is_some(), "{reply}");
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The helper reads `token_file` and calls the server with what it holds.
+    fn ask(&mut self, token_file: &Path) -> Value {
+        writeln!(self.stdin, "{}", token_file.display()).unwrap();
+        loop {
+            let mut line = String::new();
+            let n = self.out.read_line(&mut line).unwrap();
+            assert!(n > 0, "the worker exited");
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                if v.get("operation").is_some() || v.get("no_token_file").is_some() {
+                    return v;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn gone_pid() -> u32 {
+    let mut c = Command::new("/bin/true").spawn().unwrap();
+    let pid = c.id();
+    c.wait().unwrap();
+    pid
+}
+
+fn my_cgroup() -> String {
+    let text = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .expect("a cgroup v2 line")
+        .to_owned()
+}
+
+// ---- tests -----------------------------------------------------------------------------------
+
+#[test]
+fn a_worker_that_started_first_is_enrolled_by_pid_and_only_it_is_admitted() {
+    let r = rig("ok", |_| {});
+    let token_file = r.root.path().join("worker.token");
+    let mut worker = Worker::start(&r.v1);
+
+    // Before the operator acts there is no token file: the worker is told so, and nothing is enrolled.
+    assert!(worker.ask(&token_file).get("no_token_file").is_some());
+    assert_eq!(r.usable(WORKER), 0);
+
+    // The worker's pid was unknown until it started. The operator names it now.
+    let t = r.enroll(WORKER, worker.pid()).expect("enrolled");
+    assert!(!format!("{t:?}").contains(t.token.expose()));
+    watcher_token::write_token_file(&token_file, &t.token).unwrap();
+
+    let seen = worker.ask(&token_file);
+    assert!(
+        admitted(&seen["operation"]),
+        "the worker holds the grant its record names: {seen}"
+    );
+    // The grant is the record's, never wider: the watcher read is not in it.
+    assert!(
+        text(&seen["snapshot"]).contains("operation-not-granted"),
+        "{seen}"
+    );
+
+    // The same token from a second process (this one) is refused: the token is bound to the pid.
+    let second = call_on(&r.v1, t.token.expose(), operation_query());
+    assert!(
+        text(&second).contains("token-audience-mismatch"),
+        "{second}"
+    );
+}
+
+#[test]
+fn a_refused_enrollment_names_its_reason_and_enrolls_nothing() {
+    let r = rig("refused", |_| {});
+    let reason = |res: Result<watcher_token::IssuedToken, String>| res.expect_err("refused");
+
+    // A principal outside the controllers record.
+    let why = reason(r.enroll("stranger", std::process::id()));
+    assert!(
+        why.contains(watcher_token::CONTROLLER_NOT_RECORDED),
+        "{why}"
+    );
+    // A watcher is not a controller either.
+    let why = reason(r.enroll("ccsd-watcher", std::process::id()));
+    assert!(
+        why.contains(watcher_token::CONTROLLER_NOT_RECORDED),
+        "{why}"
+    );
+
+    // A pid that is gone.
+    let why = reason(r.enroll(WORKER, gone_pid()));
+    assert!(
+        why.contains(watcher_token::CONTROLLER_PROCESS_REFUSED),
+        "{why}"
+    );
+
+    // A pid of another uid, where the host has one (pid 1 on a plain host).
+    let me = unsafe { libc::getuid() };
+    let other_uid_pid = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("Uid:"))
+                        .and_then(|l| l.split_whitespace().next()?.parse::<u32>().ok())
+                })
+                .is_some_and(|u| u != me)
+        });
+    match other_uid_pid {
+        Some(pid) => {
+            let why = reason(r.enroll(WORKER, pid));
+            assert!(why.contains("host-account-unauthorized"), "{why}");
+        }
+        None => {
+            eprintln!("not run: another-uid refusal: this host shows no process of another uid")
+        }
+    }
+
+    // A malformed or unknown verb.
+    let s = UnixStream::connect(&r.operator).unwrap();
+    let mut w = s.try_clone().unwrap();
+    writeln!(
+        w,
+        r#"{{"verb":"enroll-everyone","principal":"{WORKER}","pid":1}}"#
+    )
+    .unwrap();
+    let mut out = String::new();
+    BufReader::new(s).read_line(&mut out).unwrap();
+    assert!(out.contains("request-malformed"), "{out}");
+
+    assert_eq!(r.usable(WORKER), 0, "nothing was enrolled or issued");
+}
+
+#[test]
+fn a_pid_inside_the_job_cgroup_root_is_refused_by_name() {
+    // The server's job root is the cgroup this test process runs in, so this process stands where a
+    // workload of the daemon would. In process, past the operator-peer check.
+    let mine = my_cgroup();
+    let r = rig("job", |c| c.reported_cgroup_root = mine.clone());
+    let req = EnrollRequest {
+        verb: watcher_token::ENROLL_CONTROLLER.into(),
+        principal: WORKER.into(),
+        pid: std::process::id(),
+        ttl_secs: None,
+    };
+    let why = watcher_token::enroll_controller(&r.server, &record().controllers, &req)
+        .expect_err("refused");
+    assert_eq!(why.reason, watcher_token::CONTROLLER_PROCESS_REFUSED);
+    assert_eq!(r.usable(WORKER), 0);
+}
+
+#[test]
+fn defeat_run_without_the_cgroup_check_a_workload_is_enrolled() {
+    let mine = my_cgroup();
+    let r = rig("defeat", |c| c.reported_cgroup_root = mine.clone());
+    let req = EnrollRequest {
+        verb: watcher_token::ENROLL_CONTROLLER.into(),
+        principal: WORKER.into(),
+        pid: std::process::id(),
+        ttl_secs: None,
+    };
+    let controllers = record().controllers;
+    // Undefeated: refused, nothing issued.
+    assert!(watcher_token::enroll_controller(&r.server, &controllers, &req).is_err());
+    assert_eq!(r.usable(WORKER), 0);
+    // Defeated: the workload is enrolled and its token admitted. The cgroup check is what refuses it.
+    let t = watcher_token::enroll_controller_with_defeat(
+        &r.server,
+        &controllers,
+        &req,
+        watcher_token::Defeat::SkipCgroupCheck,
+    )
+    .expect("the defeated check enrolls a workload");
+    assert!(admitted(&call_on(
+        &r.v1,
+        t.token.expose(),
+        operation_query()
+    )));
+}
+
+/// Records the answer to the planner's open question: what a re-enrollment, or an unenroll, does to the
+/// tokens of other live processes.
+#[test]
+fn re_enrolling_a_principal_replaces_only_its_own_enrollment() {
+    let r = rig("reenroll", |_| {});
+    let dir = r.root.path();
+    let (fa, fb) = (dir.join("a.token"), dir.join("b.token"));
+    let mut a = Worker::start(&r.v1);
+    let mut b = Worker::start(&r.v1);
+    let ta = r.enroll(WORKER, a.pid()).unwrap();
+    watcher_token::write_token_file(&fa, &ta.token).unwrap();
+    let tb = r.enroll(OTHER, b.pid()).unwrap();
+    watcher_token::write_token_file(&fb, &tb.token).unwrap();
+    assert!(admitted(&a.ask(&fa)["operation"]));
+    assert!(admitted(&b.ask(&fb)["operation"]));
+
+    // (1) The same principal, the same pid, again: the earlier token is still good, so is the new one.
+    let ta2 = r.enroll(WORKER, a.pid()).unwrap();
+    let fa2 = dir.join("a2.token");
+    watcher_token::write_token_file(&fa2, &ta2.token).unwrap();
+    assert!(admitted(&a.ask(&fa)["operation"]), "the old token lives");
+    assert!(admitted(&a.ask(&fa2)["operation"]));
+
+    // (2) A refused re-enrollment leaves the principal's enrollment as it was.
+    assert!(r.enroll(WORKER, gone_pid()).is_err());
+    assert!(admitted(&a.ask(&fa)["operation"]));
+
+    // (3) The same principal at another pid: the earlier process loses it. The other principal's
+    // process is untouched.
+    let mut a_new = Worker::start(&r.v1);
+    let _ = r.enroll(WORKER, a_new.pid()).unwrap();
+    let why = a.ask(&fa);
+    assert!(
+        text(&why["operation"]).contains("token-audience-mismatch"),
+        "the replaced process is refused: {why}"
+    );
+    assert!(
+        admitted(&b.ask(&fb)["operation"]),
+        "another principal's live token is not killed"
+    );
+    // The principal's earlier token is bound to the principal, so the new pid holds it too.
+    assert!(
+        admitted(&a_new.ask(&fa)["operation"]),
+        "an earlier token of the principal is admitted from the newly enrolled pid"
+    );
+
+    // (4) Unenrolling one principal leaves the other's token alive.
+    r.server.authority().unenroll(WORKER);
+    assert!(text(&a_new.ask(&fa)["operation"]).contains("token-audience-mismatch"));
+    assert!(admitted(&b.ask(&fb)["operation"]));
+}
+
+fn operator_file(r: &Rig) -> PathBuf {
+    let f = r.root.path().join("operator.json");
+    std::fs::write(
+        &f,
+        json!({
+            "state_dir": r.root.path().join("op"),
+            "controllers": {WORKER: {"ops": ["operation"]}, OTHER: {"ops": ["operation"]}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f
+}
+
+fn run_cli(cfg: &Path, principal: &str, pid: u32, out: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+        .arg("enroll-controller")
+        .arg("--wire-config")
+        .arg(cfg)
+        .args(["--principal", principal])
+        .args(["--pid", &pid.to_string()])
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_fastenv_command_writes_the_token_private_and_refuses_an_unrecorded_principal() {
+    let r = rig("cli", |_| {});
+    let cfg = operator_file(&r);
+    let parsed =
+        fastenv::wire_serve::OperatorConfig::parse(&std::fs::read_to_string(&cfg).unwrap())
+            .unwrap();
+    assert!(
+        parsed.serves_operator_socket(),
+        "controllers alone bind the socket"
+    );
+    assert!(parsed.ccsd.is_none());
+    assert_eq!(fastenv::wire_serve::operator_socket(&parsed), r.operator);
+
+    let mut worker = Worker::start(&r.v1);
+    let out = r.root.path().join("worker.token");
+    let o = run_cli(&cfg, WORKER, worker.pid(), &out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let token = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(stdout.starts_with("token_id "), "{stdout}");
+    assert!(!stdout.contains(token.trim()));
+    assert!(admitted(&worker.ask(&out)["operation"]));
+
+    let bad = r.root.path().join("bad.token");
+    let o = run_cli(&cfg, "stranger", worker.pid(), &bad);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(watcher_token::CONTROLLER_NOT_RECORDED),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!bad.exists(), "a refusal writes nothing");
+}
+
+#[test]
+fn the_shipped_serve_enrolls_a_worker_that_started_first() {
+    let dir = private_dir("serve");
+    let cfg = dir.path().join("operator.json");
+    std::fs::write(
+        &cfg,
+        json!({
+            "state_dir": dir.path().join("op"),
+            "controllers": {WORKER: {"ops": ["operation"]}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let parsed =
+        fastenv::wire_serve::OperatorConfig::parse(&std::fs::read_to_string(&cfg).unwrap())
+            .unwrap();
+    if fastenv::wire_serve::delegated_placement().is_err() {
+        eprintln!(
+            "not run: the_shipped_serve_enrolls_a_worker_that_started_first: needs a cgroup v2 subtree \
+             delegated to this uid (user@UID.service), as `fastenv serve` does"
+        );
+        return;
+    }
+    let v1 = dir.path().join("v1.sock");
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+        .arg("serve")
+        .arg("--wire-config")
+        .arg(&cfg)
+        .arg("--wire-socket")
+        .arg(&v1)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let operator = fastenv::wire_serve::operator_socket(&parsed);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(operator.exists() && v1.exists()) {
+        if let Some(st) = serve.try_wait().unwrap() {
+            let mut err = String::new();
+            let _ = serve.stderr.take().unwrap().read_to_string(&mut err);
+            panic!("fastenv serve exited {st}: {err}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fastenv serve did not open its sockets"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Recovery marks the authority ready a moment after the sockets open.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut worker = Worker::start(&v1);
+    let out = dir.path().join("worker.token");
+    let o = run_cli(&cfg, WORKER, worker.pid(), &out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let seen = worker.ask(&out);
+    let stranger = call_on(
+        &v1,
+        std::fs::read_to_string(&out).unwrap().trim(),
+        operation_query(),
+    );
+    let _ = serve.kill();
+    let _ = serve.wait();
+    assert!(admitted(&seen["operation"]), "{seen}");
+    assert!(
+        text(&stranger).contains("token-audience-mismatch"),
+        "{stranger}"
+    );
+}

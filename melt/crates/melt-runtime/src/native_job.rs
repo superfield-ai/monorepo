@@ -33,10 +33,11 @@
 //! Evidence: `tests/native_job.rs` runs it against a stateful provider double (advisory). No real container ran.
 
 use fastenv::backend::{
-    Backend, BackendError, Credentials, DeploymentId, Envelope, ExitView, ImageRef, Lifecycle,
-    Limits, LogCursor, Mutation, NetworkSpec, Next, Operation, OperationState, RequestId, Scope,
-    ServiceId, ServiceSpec, SessionId, StreamItem, UnixStreamDialer, UnixTransport, VolumeMount,
-    WireBackend, PROTOCOL_VERSION,
+    Backend, BackendError, Capabilities, Credentials, Cursor, DeploymentId, Envelope, EventStream,
+    ExitView, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
+    NetworkSpec, Next, Operation, OperationState, RequestId, Scope, ServiceId, ServiceSpec,
+    SessionId, Snapshot, StreamItem, UnixStreamDialer, UnixTransport, VolumeMount, WireBackend,
+    PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -290,6 +291,42 @@ fn dial(
     )
 }
 
+/// The backend of a client whose token file did not exist when it was built. Every call is refused as not
+/// sent, with the file named, so nothing starts and `NativeJobs::reconnect` dials once the file exists.
+struct NoTokenYet {
+    token_file: PathBuf,
+}
+
+impl NoTokenYet {
+    fn refuse<T>(&self) -> Result<T, BackendError> {
+        Err(BackendError::NotSent(format!(
+            "no job token yet: {} does not exist, the operator has not enrolled this worker",
+            self.token_file.display()
+        )))
+    }
+}
+
+impl Backend for NoTokenYet {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        self.refuse()
+    }
+    fn submit(&self, _: &Envelope) -> Result<Operation, BackendError> {
+        self.refuse()
+    }
+    fn operation(&self, _: &SessionId, _: &RequestId) -> Result<Operation, BackendError> {
+        self.refuse()
+    }
+    fn snapshot(&self, _: &Scope) -> Result<Snapshot, BackendError> {
+        self.refuse()
+    }
+    fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
+        self.refuse()
+    }
+    fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
+        self.refuse()
+    }
+}
+
 fn from_backend(e: BackendError) -> JobError {
     match e {
         BackendError::Refused(r) => unsupported(r),
@@ -313,14 +350,25 @@ impl NativeJobs {
 
     /// Connect to the operator's fastenv service socket with a job token, and run jobs on it. The socket's
     /// owner decides what the token may do. A socket or token that cannot be used is an error, never a fallback.
+    ///
+    /// A token file that does not exist yet is not an error (feature
+    /// `fastenv-operator-enroll-controller-by-pid`): the worker starts first and the operator enrolls its pid
+    /// afterwards, then writes the file. Until then every job call is refused as not sent, naming the file,
+    /// and starts nothing. The first call after the file exists dials. A token file that exists and cannot
+    /// be read, or a socket that cannot be reached, is still an error.
     pub fn connect(
         socket: &std::path::Path,
         token_file: &std::path::Path,
         deployment: &str,
         session: &str,
     ) -> Result<Self, String> {
-        let backend = dial(socket, token_file)?;
-        let mut jobs = Self::new(Arc::new(backend), deployment, session)?;
+        let backend: Arc<dyn Backend> = match std::fs::metadata(token_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Arc::new(NoTokenYet {
+                token_file: token_file.to_path_buf(),
+            }),
+            _ => Arc::new(dial(socket, token_file)?),
+        };
+        let mut jobs = Self::new(backend, deployment, session)?;
         jobs.dial = Some(Dial {
             socket: socket.to_path_buf(),
             token_file: token_file.to_path_buf(),
