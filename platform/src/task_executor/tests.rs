@@ -1108,6 +1108,49 @@ fn run_real(
     (e, exec, id, r)
 }
 
+/// A spawned helper process that is killed and reaped when this guard drops, so a start that fails (a return, a
+/// panic, a failed assert) leaves nothing running. `take` defuses it once the process is owned by a `RealServer`.
+struct Reaped(Option<Child>);
+
+impl Reaped {
+    fn new(c: Child) -> Reaped {
+        SPAWNED.with(|s| s.borrow_mut().push(c.id()));
+        Reaped(Some(c))
+    }
+    fn get(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+    fn take(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+thread_local! {
+    /// The pids `start_with` spawned on this thread, so a test can check by exact pid that a failed start left none.
+    static SPAWNED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A failure forced into `start_with`, for the test that proves each early exit reaps its children.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The operator config is not JSON, so `serve` exits before it opens a socket.
+    ServeExits,
+    /// The wait for the sockets is over before it starts.
+    NoSockets,
+    /// The controller is enrolled under a principal the config does not hold.
+    EnrollRefused,
+}
+
 /// A real `fastenv serve --wire-config` with the operator socket and one recorded controller. `None` where this
 /// host delegates no cgroup subtree, which the test then names as not run.
 struct RealServer {
@@ -1147,6 +1190,17 @@ impl RealServer {
         job_prefix: &str,
         imaged: bool,
         capture: Option<u64>,
+    ) -> Option<RealServer> {
+        Self::start_faulty(tag, job_prefix, imaged, capture, Fault::None)
+    }
+
+    #[allow(clippy::zombie_processes)]
+    fn start_faulty(
+        tag: &str,
+        job_prefix: &str,
+        imaged: bool,
+        capture: Option<u64>,
+        fault: Fault,
     ) -> Option<RealServer> {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         fs::create_dir_all(&base).unwrap();
@@ -1210,35 +1264,49 @@ impl RealServer {
         if let Some(bound) = capture {
             config["capture"] = json!({"max_raw_bytes": bound});
         }
-        fs::write(&cfg, config.to_string()).unwrap();
+        if fault == Fault::ServeExits {
+            fs::write(&cfg, "not json").unwrap();
+        } else {
+            fs::write(&cfg, config.to_string()).unwrap();
+        }
         // The domain watchdog enforces a job's deadline. Without it the server refuses a job that has one.
-        let watchdog = Command::new(fastenv_bin())
-            .arg("watchdog")
-            .arg("--wire-config")
-            .arg(&cfg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        // Each process is guarded right after its spawn: every early exit below kills and reaps it.
+        let watchdog = Reaped::new(
+            Command::new(fastenv_bin())
+                .arg("watchdog")
+                .arg("--wire-config")
+                .arg(&cfg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let v1 = dir.join("v1.sock");
         let operator = dir.join("op").join("operator").join("operator.sock");
-        let mut child = Command::new(fastenv_bin())
-            .arg("serve")
-            .arg("--wire-config")
-            .arg(&cfg)
-            .arg("--wire-socket")
-            .arg(&v1)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut child = Reaped::new(
+            Command::new(fastenv_bin())
+                .arg("serve")
+                .arg("--wire-config")
+                .arg(&cfg)
+                .arg("--wire-socket")
+                .arg(&v1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let wait = if fault == Fault::NoSockets {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(30)
+        };
+        let until = std::time::Instant::now() + wait;
         while !(operator.exists() && v1.exists()) {
-            if let Some(st) = child.try_wait().unwrap() {
+            if let Some(st) = child.get().try_wait().unwrap() {
                 let mut err = String::new();
-                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                let _ = child.get().stderr.take().unwrap().read_to_string(&mut err);
                 if err.contains("delegated") {
                     eprintln!(
                         "not run: a real fastenv serve needs a delegated cgroup subtree: {err}"
@@ -1262,7 +1330,14 @@ impl RealServer {
             .arg("enroll-controller")
             .arg("--wire-config")
             .arg(&cfg)
-            .args(["--principal", PRINCIPAL])
+            .args([
+                "--principal",
+                if fault == Fault::EnrollRefused {
+                    "not-a-principal"
+                } else {
+                    PRINCIPAL
+                },
+            ])
             .args(["--pid", &std::process::id().to_string()])
             .arg("--out")
             .arg(&shared)
@@ -1270,8 +1345,8 @@ impl RealServer {
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         Some(RealServer {
-            watchdog,
-            child,
+            watchdog: watchdog.take(),
+            child: child.take(),
             dir,
             v1,
             operator,
@@ -2811,4 +2886,42 @@ fn real_server_a_task_with_both_mounts_really_runs_and_its_output_is_collected_b
     assert_eq!(tap.calls("unregister:").len(), 2, "{l:?}");
     assert!(s.registered_ids().is_empty(), "{:?}", s.registered_ids());
     assert!(s.data_entries().is_empty(), "{:?}", s.data_entries());
+}
+
+/// Whether `pid` is still a process (kill -0 on the exact pid, never a pattern match). A reaped child is gone.
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Force `fault` into a start, and return the pids it spawned. Each start must panic (or return) with none left.
+fn failed_start_pids(fault: Fault) -> Vec<u32> {
+    SPAWNED.with(|s| s.borrow_mut().clear());
+    let r = std::panic::catch_unwind(|| {
+        RealServer::start_faulty("leak", "op-", false, Some(CAPTURE_BOUND), fault).is_some()
+    });
+    assert!(
+        r.is_err(),
+        "the forced failure must fail the start: it returned {r:?}"
+    );
+    SPAWNED.with(|s| s.borrow().clone())
+}
+
+#[test]
+fn a_real_server_start_that_fails_leaves_no_watchdog_or_serve_process() {
+    if std::env::var_os("FASTENV_HOST_GRANT").is_none() {
+        eprintln!("not run: FASTENV_HOST_GRANT is not set");
+        return;
+    }
+    for (name, fault) in [
+        ("serve exits", Fault::ServeExits),
+        ("no sockets", Fault::NoSockets),
+        ("enroll refused", Fault::EnrollRefused),
+    ] {
+        let pids = failed_start_pids(fault);
+        // The watchdog and the serve child were both spawned before the failure.
+        assert_eq!(pids.len(), 2, "{name}: {pids:?}");
+        for pid in &pids {
+            assert!(!pid_alive(*pid), "{name}: pid {pid} is still alive");
+        }
+    }
 }
