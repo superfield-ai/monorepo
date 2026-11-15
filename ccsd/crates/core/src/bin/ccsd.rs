@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
-//!      [--profile development|hardened]
+//!      [--profile development|hardened] [--service-uid UID]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
 //!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
@@ -14,8 +14,10 @@
 //!      [--typed-sign FILE]
 //! ```
 //!
-//! `--profile` defaults to `development`. `hardened` is refused by name: on
-//! macOS there is no isolation parity, and on Linux it is not implemented yet.
+//! `--profile` defaults to `development`. `hardened` is refused by name on
+//! macOS (no isolation parity). On Linux it runs the isolation controls of
+//! `ccsd_core::install` first, needs `--store` and `--service-uid`, and aborts
+//! naming every control that fails (ADR 0030). It never falls back to development.
 //! On macOS the daemon runs the development convenience mode only: it prints a
 //! banner saying so, uses `LOCAL_PEERCRED` through `ccsd-peercred` and the
 //! software-sealed development vault, and refuses `--pg-workload`,
@@ -382,6 +384,8 @@ struct Args {
     profile: Profile,
     /// The `--typed-sign` file (ADR 0018). Typed signing is off without it.
     typed_sign: Option<String>,
+    /// `--service-uid`: the service user the hardened install check expects.
+    service_uid: Option<u32>,
 }
 
 /// The flags this run uses that need Linux isolation.
@@ -405,7 +409,33 @@ fn linux_only_flags(args: &Args) -> Vec<&'static str> {
 /// Refuses what this host cannot serve, before anything is touched.
 fn check_host(host: Host, args: &Args) -> Result<(), String> {
     platform::check_profile(host, args.profile)?;
-    platform::check_linux_only(host, &linux_only_flags(args))
+    platform::check_linux_only(host, &linux_only_flags(args))?;
+    if args.profile == Profile::Hardened {
+        hardened_install_check(args)?;
+    }
+    Ok(())
+}
+
+/// Hardened startup: every isolation control must hold, or this names the ones
+/// that do not. The caller exits, so the daemon never runs as development.
+fn hardened_install_check(args: &Args) -> Result<(), String> {
+    let store = args
+        .store
+        .as_ref()
+        .ok_or("hardened startup aborted: --profile hardened needs --store")?;
+    let service_uid = args.service_uid.ok_or(
+        "hardened startup aborted: core-service-uids: --profile hardened needs --service-uid",
+    )?;
+    ccsd_core::install::make_non_dumpable();
+    let facts = ccsd_core::install::RealFacts;
+    let spec = ccsd_core::install::Spec {
+        core_uid: ccsd_core::install::HostFacts::euid(&facts),
+        service_uid,
+        store_dir: store.dir.clone(),
+        socket: std::path::absolute(&args.daemon.socket_path)
+            .unwrap_or_else(|_| args.daemon.socket_path.clone()),
+    };
+    ccsd_core::install::enforce(&spec, &facts)
 }
 
 fn uid(flag: &str, v: &str) -> Result<u32, String> {
@@ -492,6 +522,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut typed_sign = None;
     let mut audit = AuditShipArgs::default();
     let mut profile = Profile::default();
+    let mut service_uid = None;
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
     while let Some(arg) = args.next() {
@@ -499,6 +530,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         match arg.as_str() {
             "--socket" => socket_path = Some(PathBuf::from(value()?)),
             "--profile" => profile = Profile::parse(&value()?)?,
+            "--service-uid" => service_uid = Some(uid("--service-uid", &value()?)?),
             "--allow-uid" => {
                 allowed_uids.insert(uid("--allow-uid", &value()?)?);
             }
@@ -986,6 +1018,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         store,
         profile,
         typed_sign,
+        service_uid,
     })
 }
 

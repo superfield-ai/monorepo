@@ -53,6 +53,8 @@ pub mod fencing_config;
 pub mod fencing_wire;
 pub mod file_source;
 pub mod http_adapter;
+pub mod install;
+pub mod install_cli;
 pub mod journal;
 pub mod keys;
 pub mod latch;
