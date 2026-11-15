@@ -105,7 +105,8 @@ fn text(o: &Output) -> String {
 
 // ── The merge gate through the launcher ──────────────────────────────────────
 
-const MAIN_BASE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\nfn main() { let _x: i32 = GENERATED; }\n";
+const MAIN_BASE: &str =
+    "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\nfn main() { let _x: i32 = GENERATED; }\n";
 const MAIN_OURS: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\nfn main() { let _x: i32 = GENERATED + 1; }\n";
 const MAIN_BROKEN: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\nfn main() { let _x: i32 = \"not an int\"; }\n";
 
@@ -159,7 +160,9 @@ fn through_the_launcher() -> Arc<SandboxedCheck> {
 
 #[tokio::test]
 async fn grant_host_the_marker_build_script_runs_in_the_sandbox_and_leaves_no_marker_on_the_host() {
-    if !grant_host("grant_host_the_marker_build_script_runs_in_the_sandbox_and_leaves_no_marker_on_the_host") {
+    if !grant_host(
+        "grant_host_the_marker_build_script_runs_in_the_sandbox_and_leaves_no_marker_on_the_host",
+    ) {
         return;
     }
     require_cargo();
@@ -198,7 +201,10 @@ async fn grant_host_the_marker_build_script_runs_in_the_sandbox_and_leaves_no_ma
         }
         other => panic!("a non-compiling merge must be refused by the sandboxed check: {other:?}"),
     }
-    assert!(!marker.exists(), "the build script wrote its marker on the host");
+    assert!(
+        !marker.exists(),
+        "the build script wrote its marker on the host"
+    );
 }
 
 /// The defeat run of the test above: the same fixture and merge on the host, which is what the
@@ -263,7 +269,10 @@ fn grant_host_the_sandbox_has_no_network() {
     assert_eq!(ifaces, ["lo:", "0"], "{}", text(&out));
 
     // The defeat run: the same connect, on the host, succeeds. The refusal above is the sandbox.
-    let host = Command::new("bash").args(["-c", &connect]).output().unwrap();
+    let host = Command::new("bash")
+        .args(["-c", &connect])
+        .output()
+        .unwrap();
     assert!(
         host.status.success(),
         "the control connect on the host must succeed: {}",
@@ -277,7 +286,9 @@ fn grant_host_the_sandbox_has_no_network() {
 
 #[test]
 fn grant_host_the_sandbox_cannot_write_the_read_only_tree_and_writes_only_the_target() {
-    if !grant_host("grant_host_the_sandbox_cannot_write_the_read_only_tree_and_writes_only_the_target") {
+    if !grant_host(
+        "grant_host_the_sandbox_cannot_write_the_read_only_tree_and_writes_only_the_target",
+    ) {
         return;
     }
     let d = dirs();
@@ -311,17 +322,33 @@ fn grant_host_the_sandbox_cannot_write_the_read_only_tree_and_writes_only_the_ta
             .any(|l| l.starts_with(&format!("{k}=")) && !l.ends_with("=0"))
     };
     for k in ["new", "tracked", "rm", "usr", "outside"] {
-        assert!(nonzero(k), "the sandbox did not refuse `{k}`: {}", text(&out));
+        assert!(
+            nonzero(k),
+            "the sandbox did not refuse `{k}`: {}",
+            text(&out)
+        );
     }
     assert!(codes.contains(&"target=0"), "{}", text(&out));
     assert!(codes.contains(&"tmp=0"), "{}", text(&out));
 
     // The host agrees: the tree is as it was, the target holds the one write, the private /tmp is gone.
     assert!(!d.ws.join("new.rs").exists());
-    assert_eq!(std::fs::read_to_string(d.ws.join("tracked.rs")).unwrap(), "original");
-    assert_eq!(std::fs::read_to_string(d.target.join("built")).unwrap().trim(), "ok");
+    assert_eq!(
+        std::fs::read_to_string(d.ws.join("tracked.rs")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.target.join("built"))
+            .unwrap()
+            .trim(),
+        "ok"
+    );
     assert!(!Path::new("/tmp/scratch").exists());
-    assert!(!out.stdout.windows(4).any(|w| w == b"host"), "{}", text(&out));
+    assert!(
+        !out.stdout.windows(4).any(|w| w == b"host"),
+        "{}",
+        text(&out)
+    );
 
     // The defeat run: the same writes on the host, with no launcher, succeed.
     let host = Command::new("sh")
