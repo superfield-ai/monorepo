@@ -531,3 +531,6 @@ fn a_leak_on_a_lease_that_cannot_be_revoked_reports_unsupported_with_its_expiry(
     assert_eq!(inc[0].provider, ProviderStatus::Expired);
     assert_eq!(inc[0].provider_expires_at, Some(1_600));
 }
+
+#[path = "rotation_overlap_tests.rs"]
+mod overlap;

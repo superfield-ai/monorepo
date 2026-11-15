@@ -287,7 +287,9 @@ fn step(
 }
 
 fn start(rt: &Runtime) -> [u8; 16] {
-    rt.rotation_start(ADMIN, KEY, None, 3600).unwrap().job_id
+    rt.rotation_start(ADMIN, KEY, None, 3600, 604_800)
+        .unwrap()
+        .job_id
 }
 
 fn old_version_is_active(rt: &Runtime, v: u64) -> bool {
@@ -306,7 +308,7 @@ fn a_rotation_walks_every_state_and_each_step_is_journaled_and_audited() {
     let e = env();
     let rt = stocked(&e);
     let fake = Fake::new();
-    let v = rt.rotation_start(ADMIN, KEY, None, 3600).unwrap();
+    let v = rt.rotation_start(ADMIN, KEY, None, 3600, 604_800).unwrap();
     let job = v.job_id;
     assert_eq!(v.state, RotationState::Requested);
     assert_eq!((v.old_version, v.new_version), (1, 2));
@@ -329,7 +331,7 @@ fn a_rotation_walks_every_state_and_each_step_is_journaled_and_audited() {
     assert_eq!(done.candidate, digest());
     assert_eq!(fake.calls(), ["stage", "canary", "retire-old"]);
     // A finished job frees the path for a new one.
-    rt.rotation_start(ADMIN, KEY, None, 60).unwrap();
+    rt.rotation_start(ADMIN, KEY, None, 60, 604_800).unwrap();
     rt.shutdown_clean().unwrap();
 
     // Read the journal: eight records for the job, each with its signed audit
@@ -546,7 +548,7 @@ fn an_effect_in_flight_at_a_crash_is_an_unknown_outcome_nothing_retries() {
     assert!(!aborted.rotated && !aborted.activated);
     assert!(old_version_is_active(&rt, 1));
     // Failed is terminal: a new rotation may start.
-    rt.rotation_start(ADMIN, KEY, None, 60).unwrap();
+    rt.rotation_start(ADMIN, KEY, None, 60, 604_800).unwrap();
 }
 
 // ---- canary failure -------------------------------------------------------------
@@ -663,24 +665,24 @@ fn a_second_rotation_of_one_secret_is_refused_until_the_first_ends() {
     let fake = Fake::new();
     let job = start(&rt);
     assert_eq!(
-        rt.rotation_start(ADMIN, KEY, None, 60),
+        rt.rotation_start(ADMIN, KEY, None, 60, 604_800),
         Err(Refusal::Rotation(RotationFault::ConcurrentRotation))
     );
     // Another secret is independent.
     let other = rt
-        .rotation_start(ADMIN, "/app/other", None, 60)
+        .rotation_start(ADMIN, "/app/other", None, 60, 604_800)
         .unwrap()
         .job_id;
     // It holds through a crash.
     drop(rt);
     let rt = e.reopen();
     assert_eq!(
-        rt.rotation_start(ADMIN, KEY, None, 60),
+        rt.rotation_start(ADMIN, KEY, None, 60, 604_800),
         Err(Refusal::Rotation(RotationFault::ConcurrentRotation))
     );
     // An aborted job ends it.
     rt.rotation_abort(ADMIN, job).unwrap();
-    rt.rotation_start(ADMIN, KEY, None, 60).unwrap();
+    rt.rotation_start(ADMIN, KEY, None, 60, 604_800).unwrap();
     assert_eq!(
         rt.rotation_advance(ADMIN, other, RotationStep::Activate),
         Err(Refusal::Rotation(RotationFault::BadState))
@@ -696,7 +698,7 @@ fn only_an_authorized_human_under_a_permitting_policy_may_rotate() {
     // Not an administrator: the application, a broker, a monitor, a responder.
     for uid in [APP, BROKER_A, MONITOR, RESPONDER, READER] {
         assert_eq!(
-            rt.rotation_start(uid, "/app/other", None, 60),
+            rt.rotation_start(uid, "/app/other", None, 60, 604_800),
             Err(Refusal::Unauthorized),
             "start {uid}"
         );
@@ -713,7 +715,7 @@ fn only_an_authorized_human_under_a_permitting_policy_may_rotate() {
     }
     // An administrator with an `Authorize` rule only, which must not grant it.
     for r in [
-        rt.rotation_start(ADMIN_NO_RULE, "/app/other", None, 60)
+        rt.rotation_start(ADMIN_NO_RULE, "/app/other", None, 60, 604_800)
             .map(|_| ()),
         rt.rotation_advance(ADMIN_NO_RULE, job, RotationStep::Stage)
             .map(|_| ()),
@@ -730,7 +732,7 @@ fn only_an_authorized_human_under_a_permitting_policy_may_rotate() {
     e2.rotate_rule = false;
     let rt2 = stocked(&e2);
     assert!(matches!(
-        rt2.rotation_start(ADMIN, KEY, None, 60),
+        rt2.rotation_start(ADMIN, KEY, None, 60, 604_800),
         Err(Refusal::Policy(_))
     ));
     // Only the job's own broker reports. A reader sees no secret field.
@@ -760,7 +762,7 @@ fn only_an_authorized_human_under_a_permitting_policy_may_rotate() {
     // The denial of the administrator stops them too.
     rt.deny(RESPONDER, Scope::Principal(ADMIN)).unwrap();
     assert_eq!(
-        rt.rotation_start(ADMIN, "/app/other", None, 60),
+        rt.rotation_start(ADMIN, "/app/other", None, 60, 604_800),
         Err(Refusal::Denied)
     );
 }
@@ -771,7 +773,7 @@ fn a_provider_without_rotation_is_refused_by_name_and_a_bare_adapter_reports_uns
     let rt = stocked(&e);
     // No rotation adapter configured for the provider.
     assert_eq!(
-        rt.rotation_start(ADMIN, "/app/noadapter", None, 60),
+        rt.rotation_start(ADMIN, "/app/noadapter", None, 60, 604_800),
         Err(Refusal::Rotation(RotationFault::Unsupported))
     );
     assert_eq!(
@@ -780,12 +782,12 @@ fn a_provider_without_rotation_is_refused_by_name_and_a_bare_adapter_reports_uns
     );
     // A missing secret.
     assert_eq!(
-        rt.rotation_start(ADMIN, "/app/nothing", None, 60),
+        rt.rotation_start(ADMIN, "/app/nothing", None, 60, 604_800),
         Err(Refusal::Vault(VaultFault::NoSuchSecret))
     );
     // Listed, but the adapter implements none of the optional operations.
     let job = rt
-        .rotation_start(ADMIN, "/app/bare", None, 60)
+        .rotation_start(ADMIN, "/app/bare", None, 60, 604_800)
         .unwrap()
         .job_id;
     let v = rotate_step_with_adapter(&rt, &Bare, ADMIN, BROKER_A, job, RotationStep::Stage);
@@ -815,7 +817,7 @@ fn an_adapter_that_reports_unsupported_fails_the_job_and_stages_nothing() {
     )
     .unwrap();
     let job = rt
-        .rotation_start(ADMIN, "/app/bare", None, 60)
+        .rotation_start(ADMIN, "/app/bare", None, 60, 604_800)
         .unwrap()
         .job_id;
     let v = rotate_step_with_adapter(&rt, &Bare, ADMIN, 3002, job, RotationStep::Stage).unwrap();
@@ -940,11 +942,17 @@ fn ambiguous_and_bad_reports_fail_closed() {
     );
     // A step out of order, a bad deadline, an unknown job.
     assert_eq!(
-        rt.rotation_start(ADMIN, "/app/other", None, 0),
+        rt.rotation_start(ADMIN, "/app/other", None, 0, 604_800),
         Err(Refusal::Rotation(RotationFault::BadDeadline))
     );
     assert_eq!(
-        rt.rotation_start(ADMIN, "/app/other", None, MAX_ROTATION_JOB_SECS + 1),
+        rt.rotation_start(
+            ADMIN,
+            "/app/other",
+            None,
+            MAX_ROTATION_JOB_SECS + 1,
+            604_800
+        ),
         Err(Refusal::Rotation(RotationFault::BadDeadline))
     );
     assert_eq!(
@@ -957,7 +965,10 @@ fn ambiguous_and_bad_reports_fail_closed() {
 fn a_job_past_its_deadline_cannot_take_a_new_step() {
     let e = env();
     let rt = stocked(&e);
-    let job = rt.rotation_start(ADMIN, KEY, None, 100).unwrap().job_id;
+    let job = rt
+        .rotation_start(ADMIN, KEY, None, 100, 604_800)
+        .unwrap()
+        .job_id;
     e.advance(101);
     assert_eq!(
         rt.rotation_advance(ADMIN, job, RotationStep::Stage),
@@ -1038,10 +1049,12 @@ fn the_rotation_work_queue_links_an_incidents_lease_to_its_job() {
     assert_eq!(work[0].job, None, "no human started a job yet");
     // A lease that no incident put on the queue is refused.
     assert_eq!(
-        rt.rotation_start(ADMIN, KEY, Some([0x99; 16]), 60),
+        rt.rotation_start(ADMIN, KEY, Some([0x99; 16]), 60, 604_800),
         Err(Refusal::Rotation(RotationFault::UnknownLease))
     );
-    let v = rt.rotation_start(ADMIN, KEY, Some(LEASE), 3600).unwrap();
+    let v = rt
+        .rotation_start(ADMIN, KEY, Some(LEASE), 3600, 604_800)
+        .unwrap();
     assert_eq!(v.lease, Some(LEASE));
     assert_eq!(rt.rotation_work(ADMIN).unwrap()[0].job, Some(v.job_id));
     // The link survives a crash.
@@ -1053,7 +1066,9 @@ fn the_rotation_work_queue_links_an_incidents_lease_to_its_job() {
     // A finished attempt does not hide a newer one: the newest job is linked.
     rt.rotation_abort(ADMIN, v.job_id).unwrap();
     e.advance(5);
-    let again = rt.rotation_start(ADMIN, KEY, Some(LEASE), 3600).unwrap();
+    let again = rt
+        .rotation_start(ADMIN, KEY, Some(LEASE), 3600, 604_800)
+        .unwrap();
     assert_eq!(rt.rotation_work(ADMIN).unwrap()[0].job, Some(again.job_id));
 }
 
@@ -1079,6 +1094,7 @@ fn replay_refuses_a_rotation_step_out_of_order() {
         lease: [0; 16],
         candidate: [3; 32],
         vault: None,
+        overlap_secs: 0,
     };
     let mut j = new_job(&rec(0, RotationState::Requested as u8, 0));
     // Straight to active, a canary before staging, a second intent.

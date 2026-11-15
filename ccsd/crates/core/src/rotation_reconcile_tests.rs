@@ -276,7 +276,7 @@ fn a_stage_the_provider_never_created_fails_the_job_with_nothing_to_clean_up() {
     assert_eq!(states(&rt), [(1, EntryState::Active)]);
     assert!(rt.rotation_orders(BROKER_A).unwrap().is_empty());
     // The path is free again.
-    rt.rotation_start(ADMIN, KEY, None, 60).unwrap();
+    rt.rotation_start(ADMIN, KEY, None, 60, 604_800).unwrap();
 }
 
 #[test]

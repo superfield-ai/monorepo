@@ -936,10 +936,13 @@ pub enum Message {
     },
     /// An administrator starts the rotation job of the secret at `path`
     /// (`lease` is the incident lease it answers); answered by `RotationJob`.
+    /// `overlap_secs` is the overlap cap of ADR 0007: how long the old
+    /// version's derivatives may outlive the activation. Zero is refused.
     RotationStart {
         path: String,
         lease: Option<[u8; 16]>,
         deadline_secs: u64,
+        overlap_secs: u64,
     },
     /// An administrator asks for the next step (`ROTATION_STEP_*`); answered
     /// by `RotationJob`.
@@ -1874,10 +1877,12 @@ impl Frame {
                 path,
                 lease,
                 deadline_secs,
+                overlap_secs,
             } => Value::Array(vec![
                 Value::Text(path.clone()),
                 rotation_wire::opt_id_value(lease),
                 Value::Integer((*deadline_secs).into()),
+                Value::Integer((*overlap_secs).into()),
             ]),
             Message::RotationAdvance { job_id, step } => Value::Array(vec![
                 Value::Bytes(job_id.to_vec()),
@@ -2707,12 +2712,14 @@ impl Frame {
                 }
             }
             message_type::ROTATION_START => {
-                let [path_v, lease_v, dl_v] = array_n(body)?;
+                let [path_v, lease_v, dl_v, ov_v] = array_n(body)?;
                 Message::RotationStart {
                     path: text_val(path_v)?,
                     lease: rotation_wire::opt_id_of(lease_v)?,
                     deadline_secs: as_u64(&dl_v)
                         .ok_or(DecodeError::Shape("deadline is not a uint"))?,
+                    overlap_secs: as_u64(&ov_v)
+                        .ok_or(DecodeError::Shape("overlap is not a uint"))?,
                 }
             }
             message_type::ROTATION_ADVANCE => {

@@ -739,7 +739,15 @@ impl World {
     }
 
     fn start_job(&self) -> String {
-        let o = self.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+        let o = self.ctl(&[
+            "rotation",
+            "start",
+            PATH,
+            "--deadline-secs",
+            "600",
+            "--overlap-secs",
+            "3600",
+        ]);
         let (out, err) = text(&o);
         assert!(o.status.success(), "rotation start: {out}{err}");
         fields(&out)["job"].clone()

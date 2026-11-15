@@ -165,6 +165,9 @@ pub struct Constraints {
     pub destinations: Option<BTreeSet<String>>,
     pub delivery_modes: Option<BTreeSet<DeliveryMode>>,
     pub min_assurance: Option<u8>,
+    /// A `Rotate` rule's overlap cap in seconds (ADR 0007). Smaller than the
+    /// operator's maximum wins. It bounds a rotation start's cap only.
+    pub max_rotation_overlap_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +325,10 @@ impl Constraints {
             destinations: inter(&self.destinations, &other.destinations),
             delivery_modes: inter(&self.delivery_modes, &other.delivery_modes),
             min_assurance: max_opt(self.min_assurance, other.min_assurance),
+            max_rotation_overlap_secs: min_opt(
+                self.max_rotation_overlap_secs,
+                other.max_rotation_overlap_secs,
+            ),
         }
     }
 
@@ -579,6 +586,17 @@ impl Policy {
         Ok(policy)
     }
 
+    /// The smallest overlap cap any rule that applies to the `Rotate` request
+    /// `req` sets, or `None` when no rule sets one.
+    pub fn rotation_overlap_cap(&self, req: &Request) -> Option<u64> {
+        let path = path_segments(&req.path)?;
+        self.rules
+            .iter()
+            .filter(|r| r.kind != RuleKind::Deny && r.selectors.applies(req, &path))
+            .filter_map(|r| r.constraints.max_rotation_overlap_secs)
+            .min()
+    }
+
     /// Evaluates `req`. `Ok` holds the effective constraints that were met.
     pub fn evaluate(&self, req: &Request) -> Result<Constraints, Denial> {
         let Some(path) = path_segments(&req.path) else {
@@ -671,14 +689,21 @@ fn encode_rule(rule: &Rule) -> Value {
             enc_set(s.paths.iter(), |p| codec::text(p)),
             enc_set(s.tiers.iter(), |t| codec::uint(u64::from(*t))),
         ]),
-        codec::array(vec![
-            enc_opt_u64(c.max_local_lifetime_secs),
-            enc_opt_u64(c.max_upstream_lifetime_secs),
-            enc_opt_set(&c.scopes, |x| codec::text(x)),
-            enc_opt_set(&c.destinations, |x| codec::text(x)),
-            enc_opt_set(&c.delivery_modes, |m| codec::uint(*m as u64)),
-            enc_opt_u64(c.min_assurance.map(u64::from)),
-        ]),
+        codec::array(
+            vec![
+                enc_opt_u64(c.max_local_lifetime_secs),
+                enc_opt_u64(c.max_upstream_lifetime_secs),
+                enc_opt_set(&c.scopes, |x| codec::text(x)),
+                enc_opt_set(&c.destinations, |x| codec::text(x)),
+                enc_opt_set(&c.delivery_modes, |m| codec::uint(*m as u64)),
+                enc_opt_u64(c.min_assurance.map(u64::from)),
+            ]
+            .into_iter()
+            // Appended only when set, so a policy without the field keeps its
+            // canonical bytes and hash.
+            .chain(c.max_rotation_overlap_secs.map(codec::uint))
+            .collect(),
+        ),
     ])
 }
 
@@ -743,7 +768,7 @@ fn dec_opt_set<'a, T: Ord>(
 }
 
 fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
-    let mut c = r.array(6)?;
+    let mut c = r.array(7)?;
     let max_local_lifetime_secs = c.optional(codec::value_u64)?;
     let max_upstream_lifetime_secs = c.optional(codec::value_u64)?;
     let scopes = dec_opt_set(&mut c, |v| Ok(codec::value_text(v, MAX_STR)?.to_string()))?;
@@ -759,6 +784,11 @@ fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
     })?;
     let min_assurance =
         c.optional(|v| u8::try_from(codec::value_u64(v)?).map_err(|_| CodecError::Shape))?;
+    let max_rotation_overlap_secs = if c.remaining() > 0 {
+        Some(c.optional(codec::value_u64)?.ok_or(CodecError::Shape)?)
+    } else {
+        None
+    };
     c.finish()?;
     Ok(Constraints {
         max_local_lifetime_secs,
@@ -767,6 +797,7 @@ fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
         destinations,
         delivery_modes,
         min_assurance,
+        max_rotation_overlap_secs,
     })
 }
 
