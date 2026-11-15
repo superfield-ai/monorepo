@@ -317,9 +317,13 @@ fn migration_from_the_operator_seal_is_refused() {
         socket: svc.socket.clone(),
     };
     rt.seal_migrate(ADMIN, &t).unwrap();
+    // A rotation of the service's own KEK needs a staged KEK (ADR 0037):
+    // with none staged it is refused by name and changes nothing.
     assert_eq!(
         rt.seal_migrate(ADMIN, &SealTarget::RotateKek),
-        Err(Refusal::Vault(VaultFault::OperatorSealMigration))
+        Err(Refusal::Vault(VaultFault::Seal(
+            crate::seal::SealError::RotationState
+        )))
     );
     // A migration to the operator seal again is refused by the same name.
     assert_eq!(

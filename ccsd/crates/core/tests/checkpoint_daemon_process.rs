@@ -247,3 +247,27 @@ fn the_checkpoint_flags_go_together() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--checkpoint-socket"));
 }
+
+#[test]
+fn a_hardened_checkpoint_config_needs_the_publisher_seed() {
+    let r = root();
+    let store = private(r.path(), "s");
+    stocked_store(&store);
+    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        .arg("--socket")
+        .arg(r.path().join("c.sock"))
+        .args(["--allow-uid", &me().to_string()])
+        .arg("--store")
+        .arg(&store)
+        .arg("--store-id")
+        .arg(hex(&STORE))
+        .args(["--checkpoint-socket", "/nonexistent.sock"])
+        .args(["--checkpoint-key", &hex(&[7; 32])])
+        .arg("--checkpoint-hardened")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--checkpoint-publisher-seed-file"));
+}

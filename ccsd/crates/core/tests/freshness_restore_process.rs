@@ -52,6 +52,16 @@ use ccsd_core::runtime::{Config, Runtime};
 
 const STORE: [u8; 16] = [0x64; 16];
 const SEED: [u8; 32] = [9; 32];
+/// Core's publisher seed. The service pins its public key (ADR 0031).
+const PUBLISHER_SEED: [u8; 32] = [0x21; 32];
+
+fn publisher_key_hex() -> String {
+    hex(
+        &ccsd_core::checkpoint::CheckpointSigner::from_seed(&PUBLISHER_SEED)
+            .unwrap()
+            .public_key(),
+    )
+}
 
 fn me() -> u32 {
     // SAFETY: getuid cannot fail.
@@ -189,6 +199,16 @@ impl World {
             "--socket",
             self.ckpt_sock.to_str().unwrap(),
         ];
+        let (uid, pk, sid) = (me().to_string(), publisher_key_hex(), hex(&STORE));
+        a.extend([
+            "--hardened",
+            "--core-uid",
+            &uid,
+            "--publisher-key",
+            &pk,
+            "--store-id",
+            &sid,
+        ]);
         if defeat {
             a.extend(["--test-defeat-head-check", "1"]);
         }
@@ -209,6 +229,9 @@ fn world() -> World {
     let seed = head_dir.join("seed");
     std::fs::write(&seed, hex(&SEED)).unwrap();
     std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let pub_seed = root.path().join("pub.seed");
+    std::fs::write(&pub_seed, hex(&PUBLISHER_SEED)).unwrap();
+    std::fs::set_permissions(&pub_seed, std::fs::Permissions::from_mode(0o600)).unwrap();
     let sink_sock = root.path().join("s.sock");
     let ckpt_sock = root.path().join("k.sock");
     let (sink, _) = spawn_ready(
@@ -258,6 +281,8 @@ impl Ccsd {
             .arg(&w.ckpt_sock)
             .arg("--checkpoint-key")
             .arg(&w.key)
+            .arg("--checkpoint-publisher-seed-file")
+            .arg(w.p("pub.seed"))
             .arg("--checkpoint-hardened")
             .env_clear()
             .stdin(Stdio::null())
@@ -336,6 +361,11 @@ fn ctl_restore(
         .args(["--store-id", &hex(&STORE)])
         .args(["--checkpoint-socket", w.ckpt_sock.to_str().unwrap()])
         .args(["--checkpoint-key", &w.key])
+        .args([
+            "--checkpoint-publisher-seed-file",
+            w.p("pub.seed").to_str().unwrap(),
+        ])
+        .arg("--development-unfenced")
         .args(extra)
         .env_clear()
         .stdin(Stdio::null())
@@ -503,4 +533,34 @@ fn a_lost_sink_is_refused_hardened_and_unproven_in_development() {
     // Development without the reset still refuses: nothing is proven.
     let (ok, text) = ctl_restore(&w, &primary, &backup, "t4", &[]);
     assert!(!ok && text.contains("CheckpointUnavailable"), "{text}");
+}
+
+#[test]
+fn a_peer_without_the_pinned_publisher_key_cannot_raise_the_counter() {
+    use ccsd_core::checkpoint::{
+        CheckpointBody, CheckpointError, CheckpointSigner, CheckpointStore, RemoteCheckpointStore,
+    };
+    let w = world();
+    let body = CheckpointBody {
+        store_id: STORE,
+        incarnation: 1,
+        vault_counter: 1,
+        manifest_hash: [1; 32],
+        policy_hash: [0; 32],
+        roster_hash: [0; 32],
+        audit_seq: 0,
+        audit_head: [0; 32],
+    };
+    // Same UID as core, so only the signature stops these.
+    let unsigned = RemoteCheckpointStore::new(&w.ckpt_sock);
+    assert_eq!(unsigned.publish(&body), Err(CheckpointError::Invalid));
+    let other = RemoteCheckpointStore::new(&w.ckpt_sock).with_publisher(std::sync::Arc::new(
+        CheckpointSigner::from_seed(&[0x22; 32]).unwrap(),
+    ));
+    assert_eq!(other.publish(&body), Err(CheckpointError::Invalid));
+    assert_eq!(checkpoint_count(&w), 0, "nothing was retained");
+    let pinned = RemoteCheckpointStore::new(&w.ckpt_sock).with_publisher(std::sync::Arc::new(
+        CheckpointSigner::from_seed(&PUBLISHER_SEED).unwrap(),
+    ));
+    assert_eq!(pinned.publish(&body), Ok(1));
 }

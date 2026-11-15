@@ -21,6 +21,8 @@ fn run() -> Result<(), String> {
     let mut uid = unsafe { libc::getuid() };
     #[cfg(feature = "test-defeat-seal-service-binding")]
     let mut defeat = false;
+    #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+    let mut defeat_wait = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || {
@@ -35,6 +37,8 @@ fn run() -> Result<(), String> {
             "--allow-uid" => uid = value()?.parse().map_err(|_| "--allow-uid needs a UID")?,
             #[cfg(feature = "test-defeat-seal-service-binding")]
             "--test-defeat-binding-check" => defeat = true,
+            #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+            "--test-defeat-rotation-wait" => defeat_wait = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -44,17 +48,24 @@ fn run() -> Result<(), String> {
                 .into(),
         );
     };
-    #[cfg_attr(not(feature = "test-defeat-seal-service-binding"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(
+            feature = "test-defeat-seal-service-binding",
+            feature = "test-defeat-seal-service-rotation-wait"
+        )),
+        allow(unused_mut)
+    )]
     let mut svc =
         SealService::open_or_create(&dir).map_err(|e| format!("cannot open {dir:?}: {e:?}"))?;
     #[cfg(feature = "test-defeat-seal-service-binding")]
     {
         svc.defeat_binding_check = defeat;
     }
-    let listener = {
-        let _ = std::fs::remove_file(&socket);
-        std::os::unix::net::UnixListener::bind(&socket).map_err(|e| format!("bind: {e}"))?
-    };
+    #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+    {
+        svc.defeat_rotation_wait = defeat_wait;
+    }
+    let listener = ccsd_peercred::bind_private(&socket).map_err(|e| format!("bind: {e}"))?;
     // 0600 by default. With --socket-gid the group may connect (mode 0660) so a
     // core under another UID in that group can reach the service (ADR 0038).
     ccsd_core::operator_seal::set_socket_access(&socket, gid).map_err(|e| e.to_string())?;

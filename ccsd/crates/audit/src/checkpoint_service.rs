@@ -6,6 +6,13 @@
 //! is [`CheckpointError::Stale`], and so is one with retained checkpoints
 //! removed.
 //!
+//! Publisher authentication (ADR 0031): with a [`PublisherAuth`] the service
+//! answers a publish only from the kernel-reported core UID, only when the body
+//! carries a signature by the pinned core key, only for the pinned store, and
+//! only when the body is within `max_jump` of the newest checkpoint. A read is
+//! answered for the core UID and the operator UID. A peer that fails any of
+//! these is refused with `ST_DENIED` and nothing is retained.
+//!
 //! The live head is a plain file in a directory the sink process cannot enter
 //! in a two-account deployment. It is not signed: a party that can write both
 //! the sink and this directory can roll both back. That is not proven here.
@@ -18,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ccsd_core::checkpoint::{
-    read_request, status_of, write_reply, Checkpoint, CheckpointBody, CheckpointError,
-    CheckpointSigner, CheckpointStore, SignedCheckpoint, OP_NEWEST, OP_PUBLISH, ST_INVALID, ST_OK,
+    read_request, status_of, verify_publish, write_reply, Checkpoint, CheckpointBody,
+    CheckpointError, CheckpointSigner, CheckpointStore, SignedCheckpoint, OP_NEWEST, OP_PUBLISH,
+    OP_PUBLISH_SIGNED, ST_DENIED, ST_INVALID, ST_OK,
 };
 use sha2::{Digest, Sha256};
 
@@ -48,13 +56,39 @@ fn sink_err(e: SinkError) -> CheckpointError {
     }
 }
 
+/// Who may publish and read, and how far a body may move the chain.
+#[derive(Debug, Clone, Copy)]
+pub struct PublisherAuth {
+    /// The only UID that may publish. It may also read.
+    pub core_uid: u32,
+    /// A second UID that may read the newest checkpoint (the restore operator).
+    pub operator_uid: Option<u32>,
+    /// Core's pinned Ed25519 publisher key. When set, an unsigned publish and
+    /// one signed by any other key are refused.
+    pub publisher_key: Option<[u8; 32]>,
+    /// The only store ID that may be published, when set.
+    pub store_id: Option<[u8; 16]>,
+    /// The most a body's counter may exceed the newest checkpoint's, and the
+    /// most a fresh chain may start at. The incarnation may rise by one.
+    pub max_jump: u64,
+}
+
+/// The default of [`PublisherAuth::max_jump`]: far above the commits a
+/// store outage of a day produces, far below a poisoned counter.
+pub const DEFAULT_MAX_JUMP: u64 = 1024;
+
 pub struct CheckpointService {
     sink: Box<dyn AuditSink + Send + Sync>,
     signer: CheckpointSigner,
     head_dir: PathBuf,
     lock: Mutex<()>,
+    auth: Option<PublisherAuth>,
     #[cfg(feature = "test-defeat-checkpoint-head")]
     pub skip_head_check: bool,
+    #[cfg(feature = "test-defeat-checkpoint-auth")]
+    pub skip_peer_check: bool,
+    #[cfg(feature = "test-defeat-checkpoint-auth")]
+    pub skip_signature_check: bool,
 }
 
 impl CheckpointService {
@@ -77,9 +111,32 @@ impl CheckpointService {
             signer,
             head_dir: head_dir.to_path_buf(),
             lock: Mutex::new(()),
+            auth: None,
             #[cfg(feature = "test-defeat-checkpoint-head")]
             skip_head_check: false,
+            #[cfg(feature = "test-defeat-checkpoint-auth")]
+            skip_peer_check: false,
+            #[cfg(feature = "test-defeat-checkpoint-auth")]
+            skip_signature_check: false,
         })
+    }
+
+    /// Turns publisher authentication on for [`Self::serve`].
+    pub fn with_auth(mut self, auth: PublisherAuth) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// A body that moves the chain further than the journal could have.
+    fn jump_too_far(&self, b: &CheckpointBody, newest: Option<&Checkpoint>) -> bool {
+        let Some(a) = &self.auth else { return false };
+        match newest {
+            None => b.vault_counter > a.max_jump || b.incarnation > a.max_jump,
+            Some(c) => {
+                b.incarnation > c.body.incarnation.saturating_add(1)
+                    || b.vault_counter > c.body.vault_counter.saturating_add(a.max_jump)
+            }
+        }
     }
 
     fn head_path(&self, store_id: [u8; 16]) -> PathBuf {
@@ -191,6 +248,9 @@ impl CheckpointStore for CheckpointService {
                 // An older incarnation keeps publishing until fenced out: its
                 // checkpoints are retained, and its lower counters are refused.
                 // (Review finding, ADR 0031.)
+                if self.jump_too_far(body, Some(&c)) {
+                    return Err(CheckpointError::Invalid);
+                }
                 let b = &body;
                 let w = &c.body;
                 if b.incarnation < w.incarnation && b.vault_counter < w.vault_counter {
@@ -206,7 +266,12 @@ impl CheckpointStore for CheckpointService {
                 }
                 (c.seq + 1, s.hash())
             }
-            Ok(None) => (1, [0; 32]),
+            Ok(None) => {
+                if self.jump_too_far(body, None) {
+                    return Err(CheckpointError::Invalid);
+                }
+                (1, [0; 32])
+            }
             // Nothing is added to a chain that is stale or forged.
             Err(e) => return Err(e),
         };
@@ -230,30 +295,94 @@ impl CheckpointStore for CheckpointService {
 }
 
 impl CheckpointService {
+    fn peer_allowed(&self, uid: Option<u32>, publish: bool) -> bool {
+        let Some(a) = &self.auth else { return true };
+        #[cfg(feature = "test-defeat-checkpoint-auth")]
+        if self.skip_peer_check {
+            return true;
+        }
+        match uid {
+            None => false,
+            Some(u) if u == a.core_uid => true,
+            Some(u) => !publish && a.operator_uid == Some(u),
+        }
+    }
+
+    /// Splits a signed publish payload and checks the signature, the store and
+    /// the pinned key. Returns the body bytes.
+    fn authenticated_body<'a>(&self, op: u8, payload: &'a [u8]) -> Option<&'a [u8]> {
+        // No pinned key: a signed publish is read without checking the
+        // signature, so a plain service works with a signing core.
+        let key = self.auth.and_then(|a| a.publisher_key);
+        let Some(key) = key else {
+            return if op == OP_PUBLISH_SIGNED {
+                payload.get(..payload.len().checked_sub(64)?)
+            } else {
+                Some(payload)
+            };
+        };
+        #[cfg(feature = "test-defeat-checkpoint-auth")]
+        if self.skip_signature_check {
+            return Some(
+                payload
+                    .get(..payload.len().saturating_sub(64))
+                    .unwrap_or(payload),
+            );
+        }
+        if op != OP_PUBLISH_SIGNED {
+            return None;
+        }
+        let at = payload.len().checked_sub(64)?;
+        let sig: [u8; 64] = payload[at..].try_into().ok()?;
+        verify_publish(&key, &payload[..at], &sig).then_some(&payload[..at])
+    }
+
     fn handle(&self, c: &mut UnixStream) -> io::Result<()> {
+        let uid = ccsd_peercred::peer_credentials(&*c).ok().map(|p| p.uid);
         let (op, payload) = read_request(c)?;
         match op {
-            OP_PUBLISH => match CheckpointBody::decode(&payload) {
-                Err(_) => write_reply(c, ST_INVALID, &[]),
-                Ok(b) => match self.publish(&b) {
-                    Ok(seq) => write_reply(c, ST_OK, &seq.to_le_bytes()),
-                    Err(e) => write_reply(c, status_of(e), &[]),
-                },
-            },
-            OP_NEWEST => match <[u8; 16]>::try_from(payload.as_slice()) {
-                Err(_) => write_reply(c, ST_INVALID, &[]),
-                Ok(id) => match self.newest(id) {
-                    Ok(Some(s)) => write_reply(c, ST_OK, &s.object()),
-                    Ok(None) => write_reply(c, ST_OK, &[]),
-                    Err(e) => write_reply(c, status_of(e), &[]),
-                },
-            },
+            OP_PUBLISH | OP_PUBLISH_SIGNED => {
+                if !self.peer_allowed(uid, true) {
+                    return write_reply(c, ST_DENIED, &[]);
+                }
+                let Some(body) = self.authenticated_body(op, &payload) else {
+                    return write_reply(c, ST_DENIED, &[]);
+                };
+                match CheckpointBody::decode(body) {
+                    Err(_) => write_reply(c, ST_INVALID, &[]),
+                    Ok(b) => {
+                        if self
+                            .auth
+                            .is_some_and(|a| a.store_id.is_some_and(|s| s != b.store_id))
+                        {
+                            return write_reply(c, ST_DENIED, &[]);
+                        }
+                        match self.publish(&b) {
+                            Ok(seq) => write_reply(c, ST_OK, &seq.to_le_bytes()),
+                            Err(e) => write_reply(c, status_of(e), &[]),
+                        }
+                    }
+                }
+            }
+            OP_NEWEST => {
+                if !self.peer_allowed(uid, false) {
+                    return write_reply(c, ST_DENIED, &[]);
+                }
+                match <[u8; 16]>::try_from(payload.as_slice()) {
+                    Err(_) => write_reply(c, ST_INVALID, &[]),
+                    Ok(id) => match self.newest(id) {
+                        Ok(Some(s)) => write_reply(c, ST_OK, &s.object()),
+                        Ok(None) => write_reply(c, ST_OK, &[]),
+                        Err(e) => write_reply(c, status_of(e), &[]),
+                    },
+                }
+            }
             _ => write_reply(c, ST_INVALID, &[]),
         }
     }
 
     /// Serves one request per connection until the listener fails. The caller
-    /// binds the socket 0600.
+    /// binds the socket 0600 with `ccsd_peercred::bind_private`.
     pub fn serve(&self, listener: &UnixListener) -> io::Result<()> {
         for conn in listener.incoming() {
             let mut c = conn?;

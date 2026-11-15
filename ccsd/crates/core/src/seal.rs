@@ -105,6 +105,13 @@ pub enum SealError {
     /// kernel peer UID differs from the expected service UID, or it could not
     /// prove the pinned service key (ADR 0038). Nothing was sent to it.
     ServiceNotAuthenticated,
+    /// The service's own KEK rotation cannot promote: an unrevoked instance has
+    /// not rewrapped its vault to the staged KEK (ADR 0037).
+    RotationIncomplete,
+    /// No staged KEK, or a rotation step that does not fit the service's state
+    /// (a stage while the retired KEK is not erased, an erase with nothing
+    /// retired). Service-local, ADR 0037.
+    RotationState,
 }
 
 /// What a backend is and does not do (ADR 0005: "state whether key bytes

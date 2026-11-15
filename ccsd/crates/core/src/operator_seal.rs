@@ -30,7 +30,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ciborium::Value;
@@ -62,6 +62,13 @@ const OP_REGISTER_RESTORE: u8 = 8;
 const OP_HELLO: u8 = 14;
 const SERVICE_KEY_FILE: &str = "service.key";
 const HELLO_CONTEXT: &[u8] = b"ccsd-seal-hello-v1\0";
+// The service's own KEK rotation (ADR 0037). Operator steps: stage, promote,
+// erase the retired KEK, read the status. Core's step: mark one instance.
+const OP_STAGE: u8 = 9;
+const OP_MARK: u8 = 10;
+const OP_PROMOTE: u8 = 11;
+const OP_ERASE_RETIRED: u8 = 12;
+const OP_STATUS: u8 = 13;
 
 fn status_of(e: SealError) -> u8 {
     match e {
@@ -72,6 +79,8 @@ fn status_of(e: SealError) -> u8 {
         SealError::DuplicateEnrollment => 5,
         // Raised by the client only. The service never answers with it.
         SealError::ServiceNotAuthenticated => 1,
+        SealError::RotationIncomplete => 6,
+        SealError::RotationState => 7,
     }
 }
 
@@ -81,6 +90,8 @@ fn error_of(status: u8) -> SealError {
         3 => SealError::InvalidBinding,
         4 => SealError::CorruptBlob,
         5 => SealError::DuplicateEnrollment,
+        6 => SealError::RotationIncomplete,
+        7 => SealError::RotationState,
         _ => SealError::Unavailable,
     }
 }
@@ -123,15 +134,34 @@ struct Registration {
     store_id: [u8; 16],
     incarnation: u64,
     revoked: bool,
+    /// The staged KEK epoch this instance's vault was rewrapped to and
+    /// committed under, or 0. Only a rotation's promote reads it (ADR 0037).
+    marked: u64,
 }
 
-/// The seal service's state: the KEK and the registry of instance bindings.
+/// The KEKs the service opens: the current one and, during a rotation, the
+/// staged next one (ADR 0037).
+struct Keys {
+    current: SoftwareSeal,
+    next: Option<SoftwareSeal>,
+}
+
+#[path = "operator_seal_rotation.rs"]
+mod rotation;
+#[cfg(feature = "test-kill-at-step")]
+pub use rotation::kill_point;
+pub use rotation::{ServiceAdmin, ServiceStatus};
+
+/// The seal service's state: the KEKs and the registry of instance bindings.
 pub struct SealService {
-    inner: SoftwareSeal,
+    keys: RwLock<Keys>,
     dir: PathBuf,
     registry: Mutex<HashMap<[u8; 16], Registration>>,
     /// The Ed25519 key that proves this service to core (ADR 0038).
     identity: ring::signature::Ed25519KeyPair,
+    /// Test-only: promote without waiting for every instance to rewrap.
+    #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+    pub defeat_rotation_wait: bool,
     /// Test-only: skip the registry check, to show what it prevents.
     #[cfg(feature = "test-defeat-seal-service-binding")]
     pub defeat_binding_check: bool,
@@ -142,15 +172,27 @@ impl SealService {
     /// `dir` must be mode 0700. A KEK or registry that is unreadable or
     /// malformed is an error, never silently replaced.
     pub fn open_or_create(dir: &Path) -> Result<SealService, SealError> {
-        let inner = if SoftwareSeal::exists(dir) {
+        rotation::recover(dir)?;
+        let current = if SoftwareSeal::exists(dir) {
             SoftwareSeal::open(dir)?
         } else {
             SoftwareSeal::create(dir)?
         };
+        let next = if SoftwareSeal::has_next(dir) {
+            let n = SoftwareSeal::open_next(dir)?;
+            if Some(n.epoch()) != current.epoch().checked_add(1) {
+                return Err(SealError::Unavailable);
+            }
+            Some(n)
+        } else {
+            None
+        };
         let registry = load_registry(&dir.join(REGISTRY_FILE))?;
         let identity = load_identity(&dir.join(SERVICE_KEY_FILE))?;
         Ok(SealService {
-            inner,
+            keys: RwLock::new(Keys { current, next }),
+            #[cfg(feature = "test-defeat-seal-service-rotation-wait")]
+            defeat_rotation_wait: false,
             dir: dir.to_path_buf(),
             registry: Mutex::new(registry),
             identity,
@@ -189,6 +231,7 @@ impl SealService {
                         codec::bytes(&r.store_id),
                         codec::uint(r.incarnation),
                         codec::uint(u64::from(r.revoked)),
+                        codec::uint(r.marked),
                     ])
                 })
                 .collect(),
@@ -242,10 +285,13 @@ impl SealService {
             }
             OP_INFO => {
                 f.finish().map_err(bad)?;
-                let epoch = self.inner.epoch();
+                let keys = self.keys.read().map_err(|_| SealError::Unavailable)?;
+                let epoch = keys.current.epoch();
+                let next = keys.next.as_ref().map_or(0, |n| n.epoch());
                 Ok(vec![
                     codec::uint(epoch),
                     codec::bytes(&config_digest_of(epoch)),
+                    codec::uint(next),
                 ])
             }
             OP_REGISTER | OP_REBIND => {
@@ -281,6 +327,28 @@ impl SealService {
                 f.finish().map_err(bad)?;
                 self.authorize(&instance, &binding)?;
                 self.wrap(op == OP_SEAL, &data, &binding)
+            }
+            OP_STAGE => {
+                f.finish().map_err(bad)?;
+                self.stage()
+            }
+            OP_MARK => {
+                let epoch = f.u64().map_err(bad)?;
+                f.finish().map_err(bad)?;
+                self.mark(&instance, epoch)
+            }
+            OP_PROMOTE => {
+                let epoch = f.u64().map_err(bad)?;
+                f.finish().map_err(bad)?;
+                self.promote(epoch)
+            }
+            OP_ERASE_RETIRED => {
+                f.finish().map_err(bad)?;
+                self.erase_retired()
+            }
+            OP_STATUS => {
+                f.finish().map_err(bad)?;
+                self.status()
             }
             _ => Err(SealError::CorruptBlob),
         }
@@ -362,6 +430,7 @@ impl SealService {
                 store_id,
                 incarnation,
                 revoked: false,
+                marked: 0,
             },
         );
         if let Err(e) = self.save(&reg) {
@@ -390,20 +459,26 @@ impl SealService {
         Ok(())
     }
 
-    /// Wraps or unwraps with the KEK. The operator configuration digest is a
-    /// function of the epoch, so it is swapped for the inner backend's own.
+    /// Wraps or unwraps with the KEK the binding's epoch names: the current
+    /// one, or the staged one during a rotation (ADR 0037). The operator
+    /// configuration digest is a function of the epoch, so it is swapped for
+    /// the inner backend's own.
     fn wrap(&self, seal: bool, data: &[u8], binding: &Binding) -> Result<Vec<Value>, SealError> {
-        let epoch = self.inner.epoch();
-        if binding.config_digest != config_digest_of(epoch) {
+        let keys = self.keys.read().map_err(|_| SealError::Unavailable)?;
+        let inner_seal = match &keys.next {
+            Some(n) if n.epoch() == binding.epoch => n,
+            _ => &keys.current,
+        };
+        if binding.config_digest != config_digest_of(inner_seal.epoch()) {
             return Err(SealError::InvalidBinding);
         }
         let mut inner = *binding;
-        inner.config_digest = self.inner.config_digest();
+        inner.config_digest = inner_seal.config_digest();
         if seal {
-            let blob = self.inner.seal(data, &inner)?;
+            let blob = inner_seal.seal(data, &inner)?;
             Ok(vec![codec::bytes(&blob)])
         } else {
-            let key = self.inner.unseal(data, &inner, &UnsealAuth::core())?;
+            let key = inner_seal.unseal(data, &inner, &UnsealAuth::core())?;
             Ok(vec![codec::bytes(&key)])
         }
     }
@@ -474,12 +549,18 @@ fn load_registry(path: &Path) -> Result<HashMap<[u8; 16], Registration>, SealErr
     let value = codec::decode_canonical(&raw, MAX_FRAME).map_err(bad)?;
     let mut rows = Fields::new(&value).map_err(bad)?;
     while rows.remaining() > 0 {
-        let mut r = rows.array(4).map_err(bad)?;
+        let mut r = rows.array(5).map_err(bad)?;
         let id: [u8; 16] = r.fixed().map_err(bad)?;
         let reg = Registration {
             store_id: r.fixed().map_err(bad)?,
             incarnation: r.u64().map_err(bad)?,
             revoked: r.u8().map_err(bad)? != 0,
+            // A registry written before ADR 0037 has no mark.
+            marked: if r.remaining() > 0 {
+                r.u64().map_err(bad)?
+            } else {
+                0
+            },
         };
         r.finish().map_err(bad)?;
         out.insert(id, reg);
@@ -573,9 +654,7 @@ pub fn spawn(
     socket: &Path,
     allowed_uid: u32,
 ) -> std::io::Result<ServiceHandle> {
-    let _ = fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let listener = ccsd_peercred::bind_private(socket)?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
@@ -727,6 +806,8 @@ pub struct OperatorSeal {
     instance: [u8; 16],
     epoch: u64,
     digest: [u8; 32],
+    /// The staged KEK epoch the service offered at connect, or 0.
+    staged: u64,
 }
 
 impl std::fmt::Debug for OperatorSeal {
@@ -749,6 +830,7 @@ impl OperatorSeal {
             instance,
             epoch: 0,
             digest: [0; 32],
+            staged: 0,
         };
         let r = s.rpc(OP_INFO, vec![])?;
         let mut f = Fields::new(&r).map_err(|_| SealError::CorruptBlob)?;
@@ -756,6 +838,12 @@ impl OperatorSeal {
         f.u8().map_err(bad)?;
         s.epoch = f.u64().map_err(bad)?;
         s.digest = f.fixed().map_err(bad)?;
+        // A service from before ADR 0037 sends no staged epoch.
+        s.staged = if f.remaining() > 0 {
+            f.u64().map_err(bad)?
+        } else {
+            0
+        };
         if s.epoch == 0 || s.digest != config_digest_of(s.epoch) {
             return Err(SealError::Unavailable);
         }
@@ -787,6 +875,55 @@ impl OperatorSeal {
         peer: &SealPeer,
     ) -> Result<OperatorSeal, SealError> {
         OperatorSeal::connect(Box::new(UnixTransport::new(socket, peer.clone())), instance)
+    }
+
+    /// As [`OperatorSeal::connect_unix`], and the seal is pinned to the staged
+    /// KEK epoch when `epoch` names it, which is how a vault rewrapped to the
+    /// staged KEK opens before the service promotes it (ADR 0037). Any other
+    /// epoch leaves the current KEK, and a vault that names another epoch
+    /// then refuses to open.
+    pub fn connect_unix_at(
+        socket: &Path,
+        instance: [u8; 16],
+        epoch: Option<u64>,
+        peer: &SealPeer,
+    ) -> Result<OperatorSeal, SealError> {
+        let mut s = OperatorSeal::connect_peer(socket, instance, peer)?;
+        if let Some(e) = epoch.filter(|e| *e != 0 && *e == s.staged) {
+            s.pin_staged(e);
+        }
+        Ok(s)
+    }
+
+    /// Connects pinned to the staged KEK. `RotationState` when none is staged.
+    pub fn connect_staged(
+        socket: &Path,
+        instance: [u8; 16],
+        peer: &SealPeer,
+    ) -> Result<OperatorSeal, SealError> {
+        let mut s = OperatorSeal::connect_peer(socket, instance, peer)?;
+        if s.staged == 0 {
+            return Err(SealError::RotationState);
+        }
+        s.pin_staged(s.staged);
+        Ok(s)
+    }
+
+    fn pin_staged(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.digest = config_digest_of(epoch);
+    }
+
+    /// Whether this seal is pinned to the staged KEK, so the service still has
+    /// to be told this instance's vault committed under it.
+    pub fn on_staged(&self) -> bool {
+        self.staged != 0 && self.staged == self.epoch
+    }
+
+    /// Tells the service this instance's vault is committed under the staged
+    /// KEK. Idempotent. The service's promote waits for every unrevoked one.
+    pub fn mark_rewrapped(&self) -> Result<(), SealError> {
+        self.rpc(OP_MARK, vec![codec::uint(self.epoch)]).map(|_| ())
     }
 
     pub fn instance(&self) -> [u8; 16] {
