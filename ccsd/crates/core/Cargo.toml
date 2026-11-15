@@ -150,6 +150,9 @@ test-fixture-rotation-adapter = []
 # Test-only. Adds `runtime::Config::defeat_rotation_policy` and the `ccsd` flag
 # `--test-defeat-rotation-policy`: `rotation_start` skips the administrator and
 # `Rotate` policy check, for the defeat run of `tests/rotation_process.rs`.
+# Test-only. Makes `platform::check_profile` accept the hardened profile on macOS,
+# for the defeat run of its unit test. No binary and no default build has it.
+test-defeat-macos-refusal = []
 test-defeat-rotation-policy = []
 # Test-only. Adds `runtime::Config::defeat_rotation_vault_flip` and the `ccsd`
 # flag `--test-defeat-rotation-vault-flip`: activation skips the vault flip,

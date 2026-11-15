@@ -59,6 +59,7 @@ pub mod operator_import;
 pub mod pg_broker;
 pub mod pg_issue;
 pub mod pg_rotation;
+pub mod platform;
 pub mod policy;
 pub mod provider;
 pub mod provider_aws_sts;

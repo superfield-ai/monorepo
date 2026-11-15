@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
+//!      [--profile development|hardened]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
 //!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
@@ -10,6 +11,15 @@
 //!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]
 //!       [--mcp-peer UID ...]]
 //! ```
+//!
+//! `--profile` defaults to `development`. `hardened` is refused by name: on
+//! macOS there is no isolation parity, and on Linux it is not implemented yet.
+//! On macOS the daemon runs the development convenience mode only: it prints a
+//! banner saying so, uses `LOCAL_PEERCRED` through `ccsd-peercred` and the
+//! software-sealed development vault, and refuses `--pg-workload`,
+//! `--proxy-workload`, `--monitor` and `--fastenv` by name
+//! (`ccsd_core::platform`). That mode is built and tested on Linux with a fake
+//! host and has not been run on a Mac.
 //!
 //! At least one `--allow-uid` is required; there is no default peer. The
 //! daemon removes its socket file on SIGINT or SIGTERM.
@@ -150,6 +160,7 @@ use ccsd_core::monitor_supervisor::{
     launch_path as monitor_launch_path, spec_from_file, MonitorSpec, MonitorSupervisor,
     RESTART_BACKOFF_MIN,
 };
+use ccsd_core::platform::{self, Host, Profile};
 use ccsd_core::proxy_workload::{proxy_workload_from_file, ProxyWorkload};
 use ccsd_core::runtime::{
     system_clock, Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
@@ -158,7 +169,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
-[--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
+[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
@@ -317,6 +328,31 @@ fn workload_from(file: &str) -> Result<WorkloadBroker, String> {
 struct Args {
     daemon: Config,
     store: Option<StoreArgs>,
+    profile: Profile,
+}
+
+/// The flags this run uses that need Linux isolation.
+fn linux_only_flags(args: &Args) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if let Some(s) = &args.store {
+        for (present, flag) in [
+            (!s.workloads.is_empty(), "--pg-workload"),
+            (!s.proxy_workloads.is_empty(), "--proxy-workload"),
+            (!s.monitors.is_empty(), "--monitor"),
+            (s.fastenv.is_some(), "--fastenv"),
+        ] {
+            if present {
+                v.push(flag);
+            }
+        }
+    }
+    v
+}
+
+/// Refuses what this host cannot serve, before anything is touched.
+fn check_host(host: Host, args: &Args) -> Result<(), String> {
+    platform::check_profile(host, args.profile)?;
+    platform::check_linux_only(host, &linux_only_flags(args))
 }
 
 fn uid(flag: &str, v: &str) -> Result<u32, String> {
@@ -374,12 +410,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut monitors: Vec<MonitorSpec> = Vec::new();
     let mut monitor_bin = None;
     let mut monitor_restart = RESTART_BACKOFF_MIN;
+    let mut profile = Profile::default();
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--socket" => socket_path = Some(PathBuf::from(value()?)),
+            "--profile" => profile = Profile::parse(&value()?)?,
             "--allow-uid" => {
                 allowed_uids.insert(uid("--allow-uid", &value()?)?);
             }
@@ -774,6 +812,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             frame_deadline,
         },
         store,
+        profile,
     })
 }
 
@@ -1027,6 +1066,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let host = Host::current();
+    if let Err(e) = check_host(host, &args) {
+        eprintln!("ccsd: {e}");
+        return ExitCode::from(2);
+    }
+    if let Some(b) = host.banner() {
+        eprintln!("ccsd: {b}");
+    }
     // Every supervised broker must be startable before the store is touched.
     let mut program = None;
     if let Some(s) = args.store.as_ref().filter(|s| !s.workloads.is_empty()) {
@@ -1341,6 +1388,33 @@ mod tests {
                 .contains("--mcp-peer UID 4242 is not an --allow-uid")
         );
         assert!(err(&["--mcp-peer", "1000"]).contains("--store"));
+    }
+
+    #[test]
+    fn the_hardened_profile_is_refused_on_a_macos_host_and_development_is_not() {
+        let hardened = with(&["--profile", "hardened"]).unwrap();
+        let e = check_host(Host::MacOs, &hardened).unwrap_err();
+        assert!(e.contains("--profile hardened is refused on macOS"), "{e}");
+        let dev = with(&[]).unwrap();
+        assert_eq!(dev.profile, Profile::Development);
+        assert!(check_host(Host::MacOs, &dev).is_ok());
+        assert!(with(&["--profile", "secure"]).is_err());
+    }
+
+    #[test]
+    fn linux_isolation_flags_are_refused_on_macos_by_name() {
+        let f = std::env::temp_dir().join("ccsd-mac-fastenv.json");
+        let a = with(&[
+            "--store",
+            "d",
+            "--create-store",
+            "--fastenv",
+            f.to_str().unwrap(),
+        ])
+        .unwrap();
+        let e = check_host(Host::MacOs, &a).unwrap_err();
+        assert!(e.starts_with("--fastenv is unsupported on macOS"), "{e}");
+        assert!(check_host(Host::Linux, &a).is_ok());
     }
 
     #[test]
