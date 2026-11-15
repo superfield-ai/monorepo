@@ -1042,3 +1042,6 @@ fn an_optional_source_only_reports_degraded_health() {
     rt.report_source_health(MONITOR, SOURCE, false).unwrap();
     assert_eq!(rt.bind_refusal(&e), Some(Refusal::SourcePaused));
 }
+
+#[path = "file_source_monitor_tests.rs"]
+mod file_source;
