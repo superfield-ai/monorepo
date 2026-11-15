@@ -85,11 +85,23 @@ impl PerRunCa {
     }
 }
 
+/// Releases held by destination, with each release's own expiry.
+type HeldReleases = std::collections::HashMap<String, (Zeroizing<Vec<u8>>, u64)>;
+
+/// One request on its way out: where, the rebuilt message and the credential
+/// it carries (kept so the response can be checked for it).
+struct Egress<'a> {
+    target: &'a str,
+    host: &'a str,
+    message: Vec<u8>,
+    secret: &'a [u8],
+}
+
 /// The credential handoff from core to the proxy process.
 #[derive(Clone, Default)]
 pub struct SecretSource {
     /// Held releases by destination, with the release's own expiry.
-    cache: Arc<tokio::sync::Mutex<std::collections::HashMap<String, (Zeroizing<Vec<u8>>, u64)>>>,
+    cache: Arc<tokio::sync::Mutex<HeldReleases>>,
 }
 
 /// Configuration for the execution proxy service.
@@ -658,10 +670,12 @@ async fn handle_connect_tunnel(
 
     // Forward to upstream
     forward_to_upstream(
-        &target,
-        &host,
-        reconstructed,
-        &secret,
+        Egress {
+            target: &target,
+            host: &host,
+            message: reconstructed,
+            secret: &secret,
+        },
         &mut tls_client,
         &config,
         transport,
@@ -756,10 +770,12 @@ async fn handle_direct_http(
     };
 
     forward_to_upstream(
-        &target,
-        vreq.host(),
-        reconstructed,
-        &secret,
+        Egress {
+            target: &target,
+            host: vreq.host(),
+            message: reconstructed,
+            secret: &secret,
+        },
         &mut client_stream,
         &config,
         transport,
@@ -912,10 +928,7 @@ fn plan_upstream(config: &ProxyConfig) -> Result<UpstreamTransport, &'static str
 }
 
 async fn forward_to_upstream<S>(
-    target: &str,
-    host: &str,
-    reconstructed: Vec<u8>,
-    secret: &[u8],
+    egress: Egress<'_>,
     client: &mut S,
     config: &ProxyConfig,
     transport: UpstreamTransport,
@@ -923,25 +936,12 @@ async fn forward_to_upstream<S>(
 ) where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    forward_attempt(
-        target,
-        host,
-        reconstructed,
-        secret,
-        client,
-        config,
-        transport,
-        &slot,
-    )
-    .await;
+    forward_attempt(egress, client, config, transport, &slot).await;
     slot.end().await;
 }
 
 async fn forward_attempt<S>(
-    target: &str,
-    host: &str,
-    reconstructed: Vec<u8>,
-    secret: &[u8],
+    egress: Egress<'_>,
     client: &mut S,
     config: &ProxyConfig,
     transport: UpstreamTransport,
@@ -949,6 +949,12 @@ async fn forward_attempt<S>(
 ) where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
+    let Egress {
+        target,
+        host,
+        message: reconstructed,
+        secret,
+    } = egress;
     // Connect and handshake share one budget: the setup limit, cut to what is
     // left of the authorization window.
     let left = slot.expires_at.saturating_sub(config.now());
