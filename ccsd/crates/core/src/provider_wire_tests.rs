@@ -150,7 +150,12 @@ pub(crate) struct Env {
     pub(crate) session: [u8; 16],
 }
 
-pub(crate) fn start(revocation: RevocationMode, as_broker: bool, defeat_validator: bool) -> Env {
+pub(crate) fn start(
+    revocation: RevocationMode,
+    as_broker: bool,
+    defeat_validator: bool,
+    upstream_max_secs: u64,
+) -> Env {
     let me = own_uid();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ccsd.sock");
@@ -185,7 +190,7 @@ pub(crate) fn start(revocation: RevocationMode, as_broker: bool, defeat_validato
             },
             constraints: Constraints {
                 max_local_lifetime_secs: Some(60),
-                max_upstream_lifetime_secs: Some(600),
+                max_upstream_lifetime_secs: Some(upstream_max_secs),
                 scopes: Some(set(&["contents:read", "issues:read"])),
                 delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
                 ..Default::default()
@@ -290,7 +295,7 @@ fn mint(
 }
 
 /// Files under the store directory, as bytes, for the credential scan.
-fn dir_bytes(e: &Env) -> Vec<u8> {
+pub(crate) fn dir_bytes(e: &Env) -> Vec<u8> {
     let mut out = Vec::new();
     let mut stack = vec![e.dir.path().to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -312,7 +317,7 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn a_mint_over_the_socket_is_accepted_and_the_lease_shows_both_expiries() {
-    let e = start(RevocationMode::Supported, true, false);
+    let e = start(RevocationMode::Supported, true, false, 600);
     let fx = Fixture::new(&e.time, RevocationMode::Supported);
     let client = ProviderClient::new(&e.socket);
     let WireIssue::Accepted {
@@ -349,7 +354,7 @@ fn a_mint_over_the_socket_is_accepted_and_the_lease_shows_both_expiries() {
 #[test]
 fn a_report_broader_in_scope_or_longer_in_expiry_is_rejected_and_revoked_over_the_wire() {
     for mode in [Mode2::BroaderScope, Mode2::LongerExpiry(500)] {
-        let e = start(RevocationMode::Supported, true, false);
+        let e = start(RevocationMode::Supported, true, false, 600);
         let fx = Fixture::new(&e.time, RevocationMode::Supported);
         *fx.mode.lock().unwrap() = mode;
         let client = ProviderClient::new(&e.socket);
@@ -368,7 +373,7 @@ fn a_report_broader_in_scope_or_longer_in_expiry_is_rejected_and_revoked_over_th
 
 #[test]
 fn defeat_run_without_the_validator_the_broader_grant_is_accepted() {
-    let e = start(RevocationMode::Supported, true, true);
+    let e = start(RevocationMode::Supported, true, true, 600);
     let fx = Fixture::new(&e.time, RevocationMode::Supported);
     *fx.mode.lock().unwrap() = Mode2::BroaderScope;
     let client = ProviderClient::new(&e.socket);
@@ -384,7 +389,7 @@ fn defeat_run_without_the_validator_the_broader_grant_is_accepted() {
 
 #[test]
 fn a_peer_that_is_not_a_configured_broker_cannot_reserve_or_report() {
-    let e = start(RevocationMode::Supported, false, false);
+    let e = start(RevocationMode::Supported, false, false, 600);
     let fx = Fixture::new(&e.time, RevocationMode::Supported);
     let client = ProviderClient::new(&e.socket);
     assert!(matches!(
@@ -398,7 +403,7 @@ fn a_peer_that_is_not_a_configured_broker_cannot_reserve_or_report() {
 
 #[test]
 fn a_requested_revoke_is_carried_out_by_the_broker_and_confirmed() {
-    let e = start(RevocationMode::Supported, true, false);
+    let e = start(RevocationMode::Supported, true, false, 600);
     let fx = Fixture::new(&e.time, RevocationMode::Supported);
     let client = ProviderClient::new(&e.socket);
     let WireIssue::Accepted { operation_id, .. } = mint(&e, &client, &fx, 300).unwrap() else {
@@ -428,7 +433,7 @@ fn a_requested_revoke_is_carried_out_by_the_broker_and_confirmed() {
 
 #[test]
 fn a_provider_that_cannot_revoke_shows_a_non_revocable_copy_and_never_confirms() {
-    let e = start(RevocationMode::Unsupported, true, false);
+    let e = start(RevocationMode::Unsupported, true, false, 600);
     let fx = Fixture::new(&e.time, RevocationMode::Unsupported);
     let client = ProviderClient::new(&e.socket);
     let WireIssue::Accepted { operation_id, .. } = mint(&e, &client, &fx, 300).unwrap() else {
@@ -451,7 +456,7 @@ fn a_provider_that_cannot_revoke_shows_a_non_revocable_copy_and_never_confirms()
 
 #[test]
 fn unknown_wire_codes_are_refused_and_never_defaulted() {
-    let e = start(RevocationMode::Supported, true, false);
+    let e = start(RevocationMode::Supported, true, false, 600);
     let client = ProviderClient::new(&e.socket);
     let r = client.call(p::Message::ProviderMintComplete {
         operation_id: [1; 16],
@@ -480,7 +485,7 @@ fn unknown_wire_codes_are_refused_and_never_defaulted() {
 
 #[test]
 fn only_the_principal_the_broker_and_a_responder_may_see_or_revoke_a_lease() {
-    let e = start(RevocationMode::Supported, true, false);
+    let e = start(RevocationMode::Supported, true, false, 600);
     let fx = Fixture::new(&e.time, RevocationMode::Supported);
     let client = ProviderClient::new(&e.socket);
     let WireIssue::Accepted { operation_id, .. } = mint(&e, &client, &fx, 300).unwrap() else {
