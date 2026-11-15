@@ -44,6 +44,18 @@ Decided 16 November 2026 (`ccsd-m4-tier2-rotation-quorum`), by the supervisor.
 
 **Not decided or built here.** Wire messages and `ccsd-ctl` and `ccsd-approver` commands for these requests, a hardware approver, and how the quorum shares the private half of its key. Evidence is advisory: software approvers, a fixture provider and one host UID.
 
+## Scheduled rotation
+
+Decided 16 November 2026 (`ccsd-m6-scheduled-rotation`), by the supervisor.
+
+A schedule drives the manual job. It is a second caller of the same steps, never a second authority. It names one secret path, one administrator, an interval, a window at the start of each interval and a retry bound (at most 3, `rotation_schedule.rs`). Each step runs as that administrator and needs typed policy to allow `Rotate` for that UID and path at that step, so a policy that stops allowing it stops the schedule and a schedule never widens policy. The window is bounded: a tick starts a job, or moves one to activation, only inside the window. An activated job is still retired after the window, because leaving the old credential live is the worse outcome. The schedule keeps no state of its own. What was done in the window is read from the journaled jobs, so a restart cannot start a second rotation.
+
+**Coverage.** Each adapter ships its own list of `stage_rotation`, `canary` and `retire` (`adapter_coverage`, with the Postgres list in `pg_rotation.rs`). A schedule is refused by name unless the secret's adapter has all three: `UnsupportedAdapter` (code 140), or `NoRetirement` (141) when only the retire is missing. No adapter inherits another's claim, and an adapter no list names is unsupported. Postgres passes. The GitHub App key fails.
+
+**Explicit limits.** No scheduling for a Tier 2 secret (`Tier2NeedsQuorum`, 142): each of its steps needs a quorum bundle that a timer cannot hold. A quorum-approved schedule is not built. No scheduling for a provider with no retirement. A rotation can cause an availability gap: activation directs new issuance to the candidate, and the old credential ends when the provider retires it. A failed rotation leaves the old credential active and is never reported rotated: the tick says `Complete` only for a job whose provider retire was confirmed. A tick never retries an `outcome_unknown` step (reconcile asks the provider), a retire already asked 5 times, an unsupported retire, or a retire that outstanding leases block. A failed job is retried at most the schedule's bound within one window, then the tick says `GaveUp`.
+
+Not done: the daemon calling the tick on a timer, a wire or `ccsd-ctl` view, a quorum-approved schedule, the audit of a scheduler-only refusal (the tick returns it).
+
 ## Release decision
 
 Adapters are compiled into the artifact and isolated at runtime; arbitrary dynamic plugins are unsupported. No plugin ABI or unimplemented plugin signature loader is promised. Adding runtime plugins requires a separate compatibility/trust ADR.

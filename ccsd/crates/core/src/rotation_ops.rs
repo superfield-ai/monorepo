@@ -1440,8 +1440,15 @@ mod reconcile_step;
 
 #[path = "rotation_retire.rs"]
 mod retire_step;
+#[path = "rotation_schedule.rs"]
+mod schedule_step;
 pub use reconcile_step::{inspect_report, reconcile_with_adapter, InspectAnswer};
 pub use retire_step::OutstandingLease;
+pub use schedule_step::{
+    adapter_coverage, AdapterCoverage, RotationSchedule, ScheduleAction, ScheduleFault,
+    ScheduleOutcome, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
+    MIN_SCHEDULE_INTERVAL_SECS,
+};
 
 /// The state an inspect's report proves, and the provider status to record.
 /// Core never retries an effect: every answer but a definite one leaves the
