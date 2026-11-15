@@ -30,9 +30,10 @@
 //! never acknowledged and is ignored. Any other damage is [`FenceError::Corrupt`]
 //! and the store must be treated as fenced.
 //!
-//! Tier: "local two-process", advisory. This is a library with a clock seam. It
-//! has no wire message and is not called from restore ([`crate::runtime`]'s
-//! restore takes `FencingEvidence` and does not consume this state yet).
+//! Tier: "local two-process", advisory. This is a library with a clock seam.
+//! The runtime holds it (`fence_ops.rs`, ADR 0027): a restore with fencing
+//! configured writes the log, the daemon serves nothing until `activated`, and
+//! wire types 176 to 178 submit evidence.
 //! Signatures are Ed25519 through `ring`, including the quorum.
 //! [`NOT_PROVEN`] lists what no test here shows.
 
@@ -439,6 +440,7 @@ pub trait Item1Backend {
 /// The local implementation: the operator seal service (ADR 0022) over its
 /// Unix socket, and marker files for the provider interface and the gateway
 /// trust list, which have no real implementation here.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalItem1 {
     pub seal_socket: PathBuf,
     pub provider_dir: PathBuf,
