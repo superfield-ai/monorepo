@@ -4,4 +4,17 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+# Test-only. Adds `Verifier::sign_without_readback`, the defeat run of
+# `tests/verifier.rs`. No binary and no default build has it.
+test-defeat-verifier-readback = []
+
 [dependencies]
+# The audit record, the receipt and the receipt issuer are core's own types, so
+# the verifier's receipts are the ones core's `ReceiptTracker` checks (ADR 0023).
+ccsd-core = { path = "../core" }
+sha2 = "0.11.0"
+libc = "0.2"
+
+[dev-dependencies]
+ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback"] }
