@@ -116,9 +116,12 @@ pub enum FencingEvidence {
     /// The explicit development exception. The residual dual-writer window is
     /// recorded in the audit chain. There is no hardened-mode equivalent.
     DevelopmentUnfenced,
-    /// A signed termination record from trusted infrastructure. Not implemented.
+    /// A signed termination record from trusted infrastructure. Restore does
+    /// not take it yet: the machine that checks it is [`crate::fencing`]
+    /// (ADR 0025), a library restore does not call.
     TrustedInfrastructure,
-    /// A quorum-signed manual attestation. Needs quorum, which does not exist.
+    /// A quorum-signed manual attestation. Checked by [`crate::fencing`]
+    /// (ADR 0025), which restore does not call yet.
     ManualAttestation,
 }
 

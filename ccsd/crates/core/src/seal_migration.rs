@@ -12,7 +12,7 @@
 //!    sealed to the quorum key and are not touched.
 //! 3. Verify: decode the new file under the new backend and decrypt every
 //!    entry ([`Vault::verify_opens`]).
-//! 4. Activate: one journal record (`VaultCommit`, kind 9, audit action 60)
+//! 4. Activate: one journal record (`VaultCommit`, kind 9, audit action 70)
 //!    carrying the new manifest hash, with the new file written and synced
 //!    first and renamed in after the record. This is the only point where
 //!    "old" becomes "new".
