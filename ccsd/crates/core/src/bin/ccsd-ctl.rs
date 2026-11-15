@@ -30,7 +30,8 @@
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR]
 //!     --checkpoint-socket SOCKET --checkpoint-key HEX64
-//!     [--checkpoint-hardened] [--development-reset]
+//!     [--checkpoint-hardened] [--development-reset] [--profile development|hardened]
+//!     [--fencing-config FILE] [--seal-socket SOCKET] [--development-unfenced] (ADR 0039)
 //! ccsd-ctl receipt-key create FILE
 //! ccsd-ctl release-key create FILE
 //! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
@@ -239,7 +240,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH audit rotate-key
   ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
-  ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset]
+  ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.

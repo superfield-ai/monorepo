@@ -365,6 +365,7 @@ fn ctl_restore(
             "--checkpoint-publisher-seed-file",
             w.p("pub.seed").to_str().unwrap(),
         ])
+        .arg("--development-unfenced")
         .args(extra)
         .env_clear()
         .stdin(Stdio::null())
