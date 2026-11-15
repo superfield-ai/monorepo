@@ -1,6 +1,7 @@
 # ADR 0019: Shard enrollment and migration
 
 **Status:** Proposed. Written before the code, as [testing design](../testing-design.md) "Before enabling the relevant capability" requires. Evidence is two local store directories and synthetic secrets, and no real host, credential or provider (owner direction of 14 November 2026).
+**Process evidence (15 November 2026, `ccsd-m5-shard-access-enrollment-tests`):** `crates/core/tests/shard_access_enrollment_process.rs` refuses a reused bundle (`TargetNotEmpty`, `Tampered` under a new one-time key) and a begin receipt with another manifest hash or migration id (`MigrationMismatch`), in the test process, one UID, advisory. The receipt and one-time key have no expiry, so an expired enrollment token is not refused: plan feature `ccsd-m5-enrollment-token-expiry`. `ccsd_core::runtime` re-exports `BeginReceipt`, `TargetSession`, `MigrationStanding` and `ReceiveReport` for that test.
 **Date:** 2026-11-15
 **Scope:** [ADR 0005](0005-sealing-and-recovery.md) ("Failure, restore, and migration"), [ADR 0010](0010-denial-durability-and-fencing.md) (store incarnation, writer fencing), [architecture §5](../architecture.md), [testing design D-04, D-05, D-07 and the shard migration paragraph](../testing-design.md), [plan M6](../plan.md).
 **Reviewers / acceptance evidence:** Pending
