@@ -10,8 +10,7 @@
 //! "A failed backup never interrupts work").
 //!
 //! Each backup restores with the documented `superfield-platform restore <dir>`. This sweep covers the data volume
-//! only. The database backup (`melt deploy backup`, `melt.db_backup`) is hosted by `melt deploy backup-worker`
-//! and `WorkerApiServer::bind_with_schedule_sweep`, which Platform does not bind.
+//! only. The database backup (`melt.db_backup`) is scheduled by `crate::db_backup_sweep`.
 
 use std::fs;
 use std::io::Write;
