@@ -26,6 +26,8 @@ use serde_json::json;
 pub const INTERVAL_ENV: &str = "PLATFORM_BACKUP_INTERVAL_SECS";
 pub const DIR_ENV: &str = "PLATFORM_BACKUP_DIR";
 pub const KEEP_ENV: &str = "PLATFORM_BACKUP_KEEP";
+/// How many complete copies the off-host destination keeps (whole number 1 to 1000). Unset: none is removed.
+pub const OFFHOST_KEEP_ENV: &str = "PLATFORM_BACKUP_OFFHOST_KEEP";
 /// The `resource_type` of every row the sweep writes. The `resource_id` is the backup's label.
 pub const RESOURCE_TYPE: &str = "platform_backup";
 pub const ACTION: &str = "backup.scheduled";
@@ -46,6 +48,8 @@ pub struct Config {
     key: SigningKey,
     /// Where each new backup is copied and verified (`crate::offhost_copy`). `None`: no off-host copy.
     pub offhost: Option<Box<dyn crate::offhost_copy::Destination>>,
+    /// Keep the newest N complete off-host copies and remove the rest after a verified copy. `None`: keep all.
+    pub offhost_keep: Option<usize>,
 }
 
 impl Config {
@@ -73,6 +77,10 @@ impl Config {
                 _ => return Err(format!("{KEEP_ENV} must be a whole number from 1 to 1000")),
             },
         };
+        let offhost_keep = parse_offhost_keep(
+            std::env::var(OFFHOST_KEEP_ENV).ok().as_deref(),
+            std::env::var_os(crate::offhost_copy::DEST_ENV).is_some(),
+        )?;
         let key_path = std::env::var_os(crate::backup::KEY_ENV)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -97,8 +105,31 @@ impl Config {
             keep,
             key,
             offhost,
+            offhost_keep,
         }))
     }
+}
+
+/// Check `PLATFORM_BACKUP_OFFHOST_KEEP` whole. Unset is `None`. It needs an off-host destination to act on.
+fn parse_offhost_keep(raw: Option<&str>, has_destination: bool) -> Result<Option<usize>, String> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    let n = match v.parse::<usize>() {
+        Ok(n) if (1..=1000).contains(&n) => n,
+        _ => {
+            return Err(format!(
+                "{OFFHOST_KEEP_ENV} must be a whole number from 1 to 1000"
+            ))
+        }
+    };
+    if !has_destination {
+        return Err(format!(
+            "{OFFHOST_KEEP_ENV} is set but {} is not",
+            crate::offhost_copy::DEST_ENV
+        ));
+    }
+    Ok(Some(n))
 }
 
 fn now_ms() -> u128 {
@@ -119,8 +150,9 @@ pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<S
     let mut offhost = None;
     let mut retried = Vec::new();
     let mut copy_failed = false;
+    let mut pruned: Vec<serde_json::Value> = Vec::new();
     if let Some(dest) = cfg.offhost.as_deref() {
-        let rec = reconcile(&cfg.dir, dest);
+        let rec = reconcile(&cfg.dir, dest, cfg.offhost_keep);
         let mut uncopied = Vec::new();
         for (l, copied) in &rec.attempts {
             let entry = match copied {
@@ -157,18 +189,40 @@ pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<S
             }
         }
     }
+    // Retention at the destination: only after a verified copy in this run, never after a failed one. A copy
+    // verified in this run is protected. A removal failure is logged and never fails the run.
+    if let (Some(dest), Some(keep)) = (cfg.offhost.as_deref(), cfg.offhost_keep) {
+        let verified: Vec<String> = offhost_verified(&retried, &offhost);
+        if !verified.is_empty() && !any_failed(&retried, &offhost) {
+            match crate::offhost_copy::prune_destination(dest, keep, &verified) {
+                Ok(p) => {
+                    for l in &p.removed {
+                        pruned.push(json!({ "label": l, "outcome": "removed" }));
+                    }
+                    for (l, e) in &p.failed {
+                        eprintln!("scheduled backup: off-host retention could not remove {l}: {e}");
+                        pruned.push(json!({ "label": l, "outcome": "failed", "error": e }));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("scheduled backup: off-host retention failed: {e}");
+                    pruned.push(json!({ "outcome": "failed", "error": e }));
+                }
+            }
+        }
+    }
     let (outcome, detail) = match &result {
         Ok((summary, removed)) => (
             "taken",
-            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "summary": summary, "removed": removed, "offhost": offhost, "offhost_retried": retried }),
+            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "summary": summary, "removed": removed, "offhost": offhost, "offhost_retried": retried, "offhost_pruned": pruned }),
         ),
         Err(e) if copy_failed => (
             "offhost_failed",
-            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "offhost": offhost, "offhost_retried": retried, "error": e }),
+            json!({ "outcome": "taken", "label": label, "at_ms": at as u64, "offhost": offhost, "offhost_retried": retried, "offhost_pruned": pruned, "error": e }),
         ),
         Err(e) => (
             "failed",
-            json!({ "outcome": "failed", "label": label, "at_ms": at as u64, "offhost_retried": retried, "error": e }),
+            json!({ "outcome": "failed", "label": label, "at_ms": at as u64, "offhost_retried": retried, "offhost_pruned": pruned, "error": e }),
         ),
     };
     if let Err(e) = append_line(&cfg.dir, &detail) {
@@ -197,6 +251,32 @@ pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<S
     result.map(|_| label)
 }
 
+fn entry_outcome(v: &serde_json::Value) -> Option<(&str, &str)> {
+    Some((v["label"].as_str()?, v["outcome"].as_str()?))
+}
+
+/// The labels whose copy was verified in this run, from the line's own entries.
+fn offhost_verified(
+    retried: &[serde_json::Value],
+    this: &Option<serde_json::Value>,
+) -> Vec<String> {
+    retried
+        .iter()
+        .chain(this.iter())
+        .filter_map(entry_outcome)
+        .filter(|(_, o)| *o == "verified")
+        .map(|(l, _)| l.to_string())
+        .collect()
+}
+
+fn any_failed(retried: &[serde_json::Value], this: &Option<serde_json::Value>) -> bool {
+    retried
+        .iter()
+        .chain(this.iter())
+        .filter_map(entry_outcome)
+        .any(|(_, o)| o == "failed")
+}
+
 /// The most backups one run copies off-host, newest first. A destination that stays down costs this many tries per run.
 pub const MAX_COPIES_PER_RUN: usize = 5;
 
@@ -209,9 +289,16 @@ struct Reconciled {
 
 /// Copy every complete local backup that has no complete copy at the destination. A label with a complete copy is
 /// skipped and never overwritten. A backup that vanished (removed by retention) before its turn is not an error.
-fn reconcile(dir: &Path, dest: &dyn crate::offhost_copy::Destination) -> Reconciled {
+fn reconcile(
+    dir: &Path,
+    dest: &dyn crate::offhost_copy::Destination,
+    offhost_keep: Option<usize>,
+) -> Reconciled {
+    // With off-host retention, only the newest `offhost_keep` local backups are candidates. An older one would be
+    // copied and removed again by the next retention pass, every run.
     let mut todo: Vec<String> = complete_labels(dir)
         .into_iter()
+        .take(offhost_keep.unwrap_or(usize::MAX))
         .filter(|l| !crate::offhost_copy::has_complete_copy(dest, l))
         .collect();
     let pending = todo.split_off(todo.len().min(MAX_COPIES_PER_RUN));
@@ -299,6 +386,7 @@ pub fn spawn(root: PathBuf, cfg: Config, audit: Option<Arc<AuditLog>>) {
 mod tests {
     use super::*;
     use crate::offhost_copy::fixture::Remote;
+    use crate::offhost_copy::Destination as _;
 
     fn cfg(dir: PathBuf, offhost: Option<Box<dyn crate::offhost_copy::Destination>>) -> Config {
         Config {
@@ -307,6 +395,7 @@ mod tests {
             keep: 7,
             key: melt_auth::token::generate_signing_key().unwrap(),
             offhost,
+            offhost_keep: None,
         }
     }
 
@@ -392,6 +481,9 @@ mod tests {
         }
         fn delete(&self, key: &str) -> Result<(), String> {
             self.0.inner.delete(key)
+        }
+        fn list(&self) -> Result<Vec<String>, String> {
+            self.0.inner.list()
         }
     }
 
@@ -550,5 +642,148 @@ mod tests {
         let e2 = run_once(&root, &c, None).unwrap_err();
         assert!(e2.contains(&labels[0]), "{e2}");
         fs::remove_dir_all(base).unwrap();
+    }
+
+    fn pruned_of(line: &serde_json::Value) -> Vec<(String, String)> {
+        line["offhost_pruned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["label"].as_str().unwrap_or("").to_string(),
+                    p["outcome"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retention_keeps_the_newest_n_copies_records_each_removal_and_never_recopies_a_removed_label()
+    {
+        for use_dir in [true, false] {
+            let (base, root, dir) = root_and_dir("ret");
+            let off = base.join("offsite");
+            let f = flaky(false);
+            let dest: Box<dyn crate::offhost_copy::Destination> = if use_dir {
+                Box::new(crate::offhost_copy::DirDestination::new(off.clone()).unwrap())
+            } else {
+                Box::new(Shared(f.clone()))
+            };
+            let mut c = cfg(dir.clone(), Some(dest));
+            c.offhost_keep = Some(2);
+            let mut taken = Vec::new();
+            for _ in 0..4 {
+                taken.push(run_once(&root, &c, None).unwrap());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // The run that took the third backup removed the first.
+            let at = |i: usize, c: &Config| {
+                let t = fs::read_to_string(c.dir.join(LOG)).unwrap();
+                serde_json::from_str::<serde_json::Value>(t.lines().nth(i).unwrap()).unwrap()
+            };
+            assert!(pruned_of(&at(1, &c)).is_empty());
+            assert_eq!(
+                pruned_of(&at(2, &c)),
+                vec![(taken[0].clone(), "removed".to_string())]
+            );
+            assert_eq!(
+                pruned_of(&at(3, &c)),
+                vec![(taken[1].clone(), "removed".to_string())]
+            );
+            // The line of the last run lists no retried copy: a removed label is not copied again, though
+            // its local backup is still kept (local keep 7).
+            assert!(at(3, &c)["offhost_retried"].as_array().unwrap().is_empty());
+            assert!(dir.join(&taken[0]).join(crate::backup::MANIFEST).is_file());
+            let mut left = c.offhost.as_deref().unwrap().list().unwrap();
+            left.sort();
+            assert_eq!(left, vec![taken[2].clone(), taken[3].clone()]);
+            for l in &left {
+                let into = base.join(format!("fetched-{l}"));
+                crate::offhost_copy::fetch(c.offhost.as_deref().unwrap(), l, &into).unwrap();
+                assert!(into.join(crate::backup::MANIFEST).is_file());
+            }
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn defeat_a_failed_copy_with_a_destination_full_of_old_copies_removes_none() {
+        let (base, root, dir) = root_and_dir("ret-defeat");
+        let f = flaky(false);
+        let mut c = cfg(dir.clone(), Some(Box::new(Shared(f.clone()))));
+        // Old copies, put in directly by a run with no retention.
+        c.offhost_keep = None;
+        for _ in 0..3 {
+            run_once(&root, &c, None).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let before = f.inner.objects.lock().unwrap().len();
+        assert_eq!(f.inner.list().unwrap().len(), 3);
+        c.offhost_keep = Some(1);
+        f.down.store(true, Ordering::SeqCst);
+        run_once(&root, &c, None).unwrap_err();
+        // The only deletes are the failed copy's own cleanup of keys it tried to put: no old copy lost a file.
+        assert_eq!(f.inner.objects.lock().unwrap().len(), before);
+        assert!(pruned_of(&last_line(&dir)).is_empty());
+        // The destination back up: the failed label verifies, and keep 1 leaves exactly the copy just made.
+        f.down.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2));
+        let newest = run_once(&root, &c, None).unwrap();
+        assert_eq!(f.inner.list().unwrap(), vec![newest.clone()]);
+        assert!(has(&f, &newest));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_retention_removal_failure_is_logged_and_does_not_fail_the_backup() {
+        struct Stuck(Arc<Flaky>);
+        impl crate::offhost_copy::Destination for Stuck {
+            fn put(&self, k: &str, f: &Path) -> Result<(), String> {
+                self.0.inner.put(k, f)
+            }
+            fn get(&self, k: &str, t: &Path) -> Result<(), String> {
+                self.0.inner.get(k, t)
+            }
+            fn delete(&self, k: &str) -> Result<(), String> {
+                if self.0.down.load(Ordering::SeqCst) {
+                    return Err(format!("cannot delete {k}"));
+                }
+                self.0.inner.delete(k)
+            }
+            fn list(&self) -> Result<Vec<String>, String> {
+                self.0.inner.list()
+            }
+        }
+        let (base, root, dir) = root_and_dir("ret-stuck");
+        let f = flaky(false);
+        // "down" here means deletes fail. Puts are unaffected through Stuck.
+        let mut c = cfg(dir.clone(), Some(Box::new(Stuck(f.clone()))));
+        c.offhost_keep = Some(1);
+        run_once(&root, &c, None).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        f.down.store(true, Ordering::SeqCst);
+        run_once(&root, &c, None).unwrap();
+        let line = last_line(&dir);
+        assert_eq!(line["outcome"], "taken");
+        let p = line["offhost_pruned"].as_array().unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["outcome"], "failed");
+        assert!(p[0]["error"].as_str().unwrap().contains("cannot delete"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_bad_offhost_keep_stops_startup() {
+        // from_env returns this error with `?`, so a bad value stops the server at startup.
+        for bad in ["0", "1001", "x", "-1", ""] {
+            let e = parse_offhost_keep(Some(bad), true).unwrap_err();
+            assert!(e.contains(OFFHOST_KEEP_ENV), "{bad}: {e}");
+        }
+        let e = parse_offhost_keep(Some("3"), false).unwrap_err();
+        assert!(e.contains(crate::offhost_copy::DEST_ENV), "{e}");
+        assert_eq!(parse_offhost_keep(None, true), Ok(None));
+        assert_eq!(parse_offhost_keep(Some("1"), true), Ok(Some(1)));
+        assert_eq!(parse_offhost_keep(Some("1000"), true), Ok(Some(1000)));
     }
 }
