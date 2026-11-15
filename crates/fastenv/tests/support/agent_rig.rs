@@ -234,6 +234,7 @@ pub fn rig_full(agent: bool, agent_volumes: bool, mounts: &[&str], no_natural_ex
         settings,
         monitoring: Monitoring::Declared,
         redactor: Redactor::new(Fingerprints::new([7u8; 32])),
+        spool_dir: None,
     });
     let state = tmp.path().join("state");
     let binds = Arc::new(Mutex::new(Vec::new()));

@@ -476,6 +476,8 @@ pub struct LogCapture {
     /// reports complete coverage.
     pub monitoring: Monitoring,
     pub redactor: log_pipeline::detect::Redactor,
+    /// Where the spool lives. `None`: `<state>/logs`.
+    pub spool_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -909,7 +911,7 @@ impl Server {
             None => None,
             Some(c) => {
                 let (p, restored) = Pipeline::open(
-                    &cfg.dir.join("logs"),
+                    &c.spool_dir.clone().unwrap_or_else(|| cfg.dir.join("logs")),
                     Arc::clone(&ledger),
                     Arc::new(crate::journal::SystemClock),
                     c.redactor.clone(),
