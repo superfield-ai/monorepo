@@ -1952,6 +1952,19 @@ fn dave_routes_to_the_next_listed_provider_and_meters_each_reply_once() {
     assert_eq!(r.status, 201, "{}", r.body);
     assert_eq!(r.json()["usage"]["provider"], "fake-b");
 
+    // A fails mid-reply: it answers 200 with the text but the token counts are cut off, as a stream that ends
+    // before its usage chunk. The partial reply is dropped, B answers, and the reply is billed once, under B.
+    let mut cut = completion("A half reply", Value::Null, 5, 5);
+    cut.as_object_mut().unwrap().remove("usage");
+    a.push(200, cut);
+    let r = say(&api, &agent, &id, Some("k3b"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], "fake-b");
+    assert!(!r.body.contains("A half reply"), "{}", r.body);
+    let rows = rows_for(&mut api, &agent.tenant, "k3b");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][1].as_deref(), Some("fake-b"));
+
     // Every listed provider fails: a named error, and nothing is metered.
     let before = ledger(&mut api, &agent.tenant).len();
     a.push(500, json!({}));
