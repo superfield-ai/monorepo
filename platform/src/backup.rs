@@ -120,7 +120,7 @@ impl Manifest {
             .count()
     }
 
-    fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         let artifacts = self
             .files
             .iter()

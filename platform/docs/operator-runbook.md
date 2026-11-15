@@ -145,7 +145,13 @@ openssl dgst -sha256 -verify <backup-public-key.pem> -signature $BACKUP_DIR/mani
 
 Evidence: it prints `Verified OK`.
 
-**Not built:** a schedule that runs the database backup on its own on a deployed host. `melt deploy backup-worker` exists, but no API server process in this tree binds the schedule sweep (`melt/docs/design/deploy.md`, "Scheduled backup", "Not run, and why"). No plan feature covers it. Run the two commands above from the host's own timer until it is built.
+3. Schedule the data volume backup. Set these on the Platform API server: `PLATFORM_BACKUP_INTERVAL_SECS` (1 to 31536000, unset means off), `PLATFORM_BACKUP_DIR` (the directory that receives the backups), `PLATFORM_BACKUP_KEY` (the key of step 2, which the server reads) and `PLATFORM_BACKUP_KEEP` (1 to 1000, default 7). A missing or bad setting stops the server at startup. Each interval the server takes one signed backup into `$PLATFORM_BACKUP_DIR/backup-<epoch ms>`, built in a `.tmp-` directory and renamed only when it has a manifest. It then removes the complete backups past the newest `PLATFORM_BACKUP_KEEP`. Every run, taken or failed, appends one line to `$PLATFORM_BACKUP_DIR/backups.jsonl` and writes one audit row (`resource_type` `platform_backup`, action `backup.scheduled` or `backup.scheduled.failed`, the outcome in the detail) when the server has a database. A failed run leaves the kept backups alone and never stops the server. Restore any of them with the command in "Restore", step 2.
+
+Evidence: `backups.jsonl` gains a line with `"outcome":"taken"`, and the directory holds `manifest.json` and `manifest.sig`. `platform/tests/scheduled_backup.rs` proves the sweep, the audit row, the retention, the restore of a swept backup (`restore complete: ...` and the pushed ref back), a failed run, and the defeat run (no interval, so no backup appears).
+
+**Not built:** a schedule that runs the database backup (`melt.db_backup`) on a deployed host. `melt deploy backup-worker` exists, but the Platform API server does not bind `WorkerApiServer::bind_with_schedule_sweep` (`melt/docs/design/deploy.md`, "Scheduled backup"), so that task is never fired. Run `melt deploy backup $SPEC` from the host's own timer until it is built. No plan feature covers it.
+
+**Not proven:** a run on a real host under a real timer or service manager, and the sweep against a volume of production size.
 
 **Not built:** a copy of either backup off the host. `melt/docs/design/deploy.md` ("Limits") says there is none, and no plan feature builds it. Until then a backup on the same host does not survive the loss of the host.
 

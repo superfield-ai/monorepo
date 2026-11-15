@@ -40,6 +40,7 @@ mod registry;
 mod release;
 mod requests;
 mod reviewed_dataset;
+mod scheduled_backup;
 mod seed;
 mod snapshot_admit;
 mod surfaces;
@@ -384,6 +385,8 @@ async fn run_api() -> BoxResult<()> {
     // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
     quota::SizeCaps::from_env()?;
     telemetry::sweep_interval()?;
+    // The scheduled backup's settings are checked whole here, so a bad one stops the API at startup.
+    let scheduled_backup = scheduled_backup::Config::from_env()?;
     conversation_retention::sweep_interval()?;
     registry::onboarding_purge_interval()?;
     // The open onboarding routes are rate limited per source, and the push rate per tenant.
@@ -437,6 +440,9 @@ async fn run_api() -> BoxResult<()> {
         ))),
         None => None,
     };
+    if let Some(cfg) = scheduled_backup {
+        scheduled_backup::spawn(data_root().await?, cfg, audit.clone());
+    }
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
     let mut worker_cmd = Command::new(std::env::current_exe()?);
