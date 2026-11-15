@@ -45,6 +45,10 @@ fn catalog_with(d: &str) -> Catalog {
             "src":  {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","hang"],"memory_bytes":268435456,"deadline_secs":30,
                      "source_mount":"/workspace"}},
+            "real_run_both": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                     "command":["/bin/sh","-c","read l < /workspace/a.txt; echo \"$l\" > /out/result.txt; echo SAW-SOURCE-$l; if echo x > /workspace/new.txt; then echo SOURCE-WRITABLE; else echo SOURCE-READONLY; fi; exit 0"],
+                     "memory_bytes":268435456,"pids":64,"deadline_secs":30,
+                     "source_mount":"/workspace","output_mount":"/out"}},
             "both": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","write","result.txt","hello-out"],"memory_bytes":268435456,
                      "deadline_secs":30,"source_mount":"/workspace","output_mount":"/out"}},
@@ -1169,7 +1173,12 @@ impl RealServer {
             fs::create_dir_all(&rd).unwrap();
             let mut reg = melt_runtime::testregistry::RegistryStandIn::start(&rd).unwrap();
             reg.remove_on_drop(rd.clone());
-            let layer = melt_runtime::testregistry::job_root_layer(&["/bin/sh"]).unwrap();
+            // The mount points of the staged volumes are in the image: the launcher refuses a mount whose point it lacks.
+            let layer = melt_runtime::testregistry::job_root_layer_with(
+                &["/bin/sh"],
+                &["workspace", "out"],
+            )
+            .unwrap();
             served = reg.serve("r/t", &layer).unwrap();
             images = json!({
                 "cache_dir": dir.join("cache"), "registry_socket": reg.socket(), "policy_revision": 1,
@@ -2756,4 +2765,50 @@ fn defeat_run_real_server_a_config_with_no_capture_section_puts_no_program_outpu
         !log.contains("OUT-task-marker") && !log.contains("ERR-task-marker"),
         "{log:?}"
     );
+}
+
+#[test]
+fn real_server_a_task_with_both_mounts_really_runs_and_its_output_is_collected_before_unregister() {
+    // The installed launcher and a pinned `/bin/sh` image from the registry stand-in. The job reads the source
+    // mount and writes a file into the output mount, and nothing here writes for it.
+    let Some(s) = RealServer::start_imaged("vrun", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-vols-run");
+    let grants = Arc::new(s.grants(SESSION, &e.root));
+    let tap = Tap::new(grants.clone(), false);
+    let exec = TaskExecutor::granted(
+        grants,
+        e.root.clone(),
+        catalog_with(s.served.strip_prefix("sha256:").unwrap()),
+    )
+    .with_volume_root(s.volume_root())
+    .with_volume_registry(tap.clone());
+    let id = real_job(71);
+    assert_eq!(exec.submit(&op(&e, &id, "real_run_both")), Submit::Accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    let mut r = report_of(&exec, &id);
+    while matches!(r.status.as_str(), "running" | "queued") && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+        r = report_of(&exec, &id);
+    }
+    assert_eq!(r.status, "succeeded", "{r:?} log={:?}", task_log(&r));
+    assert!(clean(&r), "{r:?}");
+    // The job saw the source: the first line of the pinned a.txt, and found the source mount read-only.
+    let log = task_log(&r);
+    eprintln!("what the job saw: {log:?}");
+    assert!(log.contains("SAW-SOURCE-hello"), "{log:?}");
+    assert!(log.contains("SOURCE-READONLY"), "{log:?}");
+    // The file the job wrote into the output mount is the artifact.
+    assert_eq!(
+        artifact_text(&r, "output.result.txt").as_deref(),
+        Some("hello\n"),
+        "{r:?}"
+    );
+    // Unregister came after collection, and the registry holds neither volume.
+    let l = tap.log.lock().unwrap().clone();
+    assert_eq!(tap.calls("register:").len(), 2, "{l:?}");
+    assert_eq!(tap.calls("unregister:").len(), 2, "{l:?}");
+    assert!(s.registered_ids().is_empty(), "{:?}", s.registered_ids());
+    assert!(s.data_entries().is_empty(), "{:?}", s.data_entries());
 }
