@@ -35,6 +35,7 @@
 pub mod audit;
 pub mod binding;
 pub mod broker;
+pub mod broker_identity;
 pub mod broker_supervisor;
 pub mod codec;
 pub mod daemon;

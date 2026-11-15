@@ -170,17 +170,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(u32, BrokerConf
 
 /// Refuses a process that is not exactly the configured broker UID.
 fn check_identity(broker_uid: u32) -> Result<(), String> {
-    // SAFETY: getuid and geteuid have no preconditions.
-    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-    if uid == 0 || euid == 0 {
-        return Err("refusing to run as root: run as the configured broker UID".into());
-    }
-    if uid != broker_uid || euid != broker_uid {
-        return Err(format!(
-            "running as uid {uid} (effective {euid}), not the configured broker UID {broker_uid}"
-        ));
-    }
-    Ok(())
+    ccsd_core::broker_identity::check_own_identity(broker_uid).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "test-fixture-app-signer")]
@@ -193,10 +183,9 @@ fn run_with_signer(cfg: BrokerConfig) -> ExitCode {
 #[cfg(not(feature = "test-fixture-app-signer"))]
 fn run_with_signer(cfg: BrokerConfig) -> ExitCode {
     let _ = (&cfg, run::<NoSigner>);
-    eprintln!(
-        "ccsd-provider-broker: this build has no App JWT signer. The real RS256 signer is \
-         not built yet (ccsd-m2-github-app-rs256-signer)."
-    );
+    if let Err(e) = ccsd_core::broker_identity::signer_check(false) {
+        eprintln!("ccsd-provider-broker: {e}");
+    }
     ExitCode::from(2)
 }
 
