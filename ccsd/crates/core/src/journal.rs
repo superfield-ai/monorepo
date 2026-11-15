@@ -316,12 +316,26 @@ pub enum Event {
         roster: Vec<u8>,
         policy: Vec<u8>,
     },
+    /// A pending approval request (ADR 0001): core generated it and accepts
+    /// only a bundle for these exact bytes. `request` is the canonical
+    /// request, so replay rebuilds its hash, its target and its wall-clock
+    /// deadline (`expires_at`). Journal type 27. A bundle executed later
+    /// consumes it (`TeamApproval`, type 24). It is no audit-bearing record:
+    /// it changes no authority.
+    TeamRequested {
+        time: u64,
+        actor_uid: u32,
+        request: Vec<u8>,
+    },
 }
 
 /// A hit on a known lease's fingerprint: it denies.
 pub const INCIDENT_ATTRIBUTED: u8 = 1;
 /// A vendor-pattern or entropy hit with no lease: it freezes, never denies.
 pub const INCIDENT_UNATTRIBUTED: u8 = 2;
+
+/// Longest canonical approval request one journal record holds.
+pub const MAX_TEAM_REQUEST: usize = 8 * 1024;
 
 /// Longest source id in one event.
 pub const MAX_SOURCE_ID: usize = 128;
@@ -385,7 +399,8 @@ impl Event {
             | Event::MonitorGap { time, .. }
             | Event::RotationStep { time, .. }
             | Event::TeamApproval { time, .. }
-            | Event::TeamCarried { time, .. } => *time,
+            | Event::TeamCarried { time, .. }
+            | Event::TeamRequested { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -726,6 +741,16 @@ impl Event {
                 bytes(roster),
                 bytes(policy),
             ]),
+            Event::TeamRequested {
+                time,
+                actor_uid,
+                request,
+            } => array(vec![
+                uint(27),
+                uint(*time),
+                uint(u64::from(*actor_uid)),
+                bytes(request),
+            ]),
         }
     }
 
@@ -933,6 +958,11 @@ impl Event {
                 prior_incarnation: f.u64()?,
                 roster: f.blob(crate::approval::MAX_APPROVAL_PAYLOAD)?.to_vec(),
                 policy: f.blob(crate::policy::MAX_POLICY_BYTES)?.to_vec(),
+            },
+            27 => Event::TeamRequested {
+                time: f.u64()?,
+                actor_uid: f.u32()?,
+                request: f.blob(MAX_TEAM_REQUEST)?.to_vec(),
             },
             _ => return Err(CodecError::Shape),
         };
@@ -1638,6 +1668,11 @@ mod tests {
                 torn: 0,
             },
             Event::AuditOnly { time: 13 },
+            Event::TeamRequested {
+                time: 14,
+                actor_uid: 2,
+                request: vec![9; 300],
+            },
         ];
         for e in events {
             let payload = encode_payload(&e, None);

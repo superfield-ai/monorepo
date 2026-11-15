@@ -38,6 +38,7 @@ struct Env {
     time: Arc<AtomicU64>,
     defeat_quorum: bool,
     defeat_stale: bool,
+    defeat_pending: bool,
 }
 
 fn env() -> Env {
@@ -46,6 +47,7 @@ fn env() -> Env {
         time: Arc::new(AtomicU64::new(10_000)),
         defeat_quorum: false,
         defeat_stale: false,
+        defeat_pending: false,
     }
 }
 
@@ -58,6 +60,7 @@ impl Env {
         c.clock = Arc::new(move || time.load(Ordering::SeqCst));
         c.defeat_approval_quorum = self.defeat_quorum;
         c.defeat_approval_stale_check = self.defeat_stale;
+        c.defeat_pending_journal = self.defeat_pending;
         c
     }
 
@@ -646,37 +649,28 @@ fn a_consumed_bundle_cannot_replay_not_even_after_a_restart() {
     let req = rt.approval_request(ADMIN, &s).unwrap();
     let b = bundle(&req, &s.payload, &[&t[0], &t[1]]);
     rt.approval_execute(ADMIN, &b).unwrap();
+    // A second request on the same operation ID is a replay. The same
+    // request again is a retry: see `team_pending_tests.rs`.
+    let mut other = ApprovalRequest::decode(&req).unwrap();
+    other.nonce = [7; 32];
+    let other_bundle = Bundle {
+        request: other.encode(),
+        payload: s.payload.clone(),
+        sigs: vec![t[0].approve(&other).unwrap(), t[1].approve(&other).unwrap()],
+    }
+    .encode();
     assert_eq!(
-        rt.approval_execute(ADMIN, &b).unwrap_err(),
+        rt.approval_execute(ADMIN, &other_bundle).unwrap_err(),
         fault(ApprovalFault::Replayed)
     );
     drop(rt);
     let rt = e.reopen();
     assert_eq!(
-        rt.approval_execute(ADMIN, &b).unwrap_err(),
+        rt.approval_execute(ADMIN, &other_bundle).unwrap_err(),
         fault(ApprovalFault::Replayed),
         "the consumed set is journaled"
     );
     assert_eq!(policy_epoch(&rt), 2);
-}
-
-#[test]
-fn a_restart_drops_every_pending_request() {
-    let e = env();
-    let rt = e.fresh();
-    let t = approvers(&["alice", "bob", "carol"]);
-    bootstrap(&rt, &t, 2);
-    let s = spec(ApprovalAction::PolicyApply, team_policy(2, 1, "x").encode());
-    let req = rt.approval_request(ADMIN, &s).unwrap();
-    let b = bundle(&req, &s.payload, &[&t[0], &t[1]]);
-    drop(rt);
-    let rt = e.reopen();
-    assert_eq!(
-        rt.approval_execute(ADMIN, &b).unwrap_err(),
-        fault(ApprovalFault::NotPending)
-    );
-    // A fresh request and fresh signatures work.
-    assert!(apply_team_policy(&rt, 2, "x", &[&t[0], &t[1]]).is_ok());
 }
 
 #[test]
@@ -1490,3 +1484,6 @@ fn a_key_file_another_account_can_read_is_refused() {
         Some(ApprovalFault::Malformed)
     );
 }
+
+#[path = "team_pending_tests.rs"]
+mod pending;
