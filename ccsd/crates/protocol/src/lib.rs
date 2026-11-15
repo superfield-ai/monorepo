@@ -77,6 +77,7 @@
 //! | 107     | `RotationJob` (one job view) | daemon → administrator or broker |
 //! | 108, 109 | `RotationOrdersRequest`, `RotationOrders` | provider broker → daemon, daemon → broker |
 //! | 110     | `RotationReport` (answered by `RotationJob`) | provider broker → daemon |
+//! | 111     | `RotationCandidate` (the stage report with the candidate's bytes; answered by `RotationJob`) | provider broker → daemon |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -93,11 +94,14 @@
 //! Rotation messages, added 16 November 2026 for the manual rotation job
 //! (`ccsd/docs/adr/0007-rotation-and-release.md`, bodies in [`rotation_wire`]).
 //! They are new type numbers in version 1 (types 102 to 125 were free), so the
-//! version stays 1. No body carries a secret or a provider handle. Core
+//! version stays 1. No body except type 111 carries a secret or a provider
+//! handle. Type 111 carries the new root's bytes in a [`SecretBytes`] field
+//! (redacted `Debug`, zeroized on drop), only from the job's provider broker.
+//! Core
 //! decides every caller from the connection's kernel peer UID: an
 //! administrator under a typed `Rotate` rule for 100 to 102, the job's
 //! provider broker UID for 106 to 108. A refusal is `RuntimeRefused` with a
-//! code 80 to 91 or the general codes.
+//! code 80 to 93 or the general codes.
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
 //! "passwords always come from credential managers. ccsd is our inhouse one"
@@ -406,6 +410,7 @@ pub mod message_type {
     pub const ROTATION_ORDERS_REQUEST: u64 = 108;
     pub const ROTATION_ORDERS: u64 = 109;
     pub const ROTATION_REPORT: u64 = 110;
+    pub const ROTATION_CANDIDATE: u64 = 111;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -951,6 +956,16 @@ pub enum Message {
         candidate: [u8; 32],
         outcome: u8,
     },
+    /// The broker's stage report with the candidate's bytes (ADR 0007).
+    /// `handle` is the digest of the provider's handle. `secret` is the new
+    /// root, which core seals in its vault as a non-issuing candidate. Accepted
+    /// only from the job's provider broker while its stage effect is in
+    /// flight. Answered by `RotationJob`.
+    RotationCandidate {
+        job_id: [u8; 16],
+        handle: [u8; 32],
+        secret: SecretBytes,
+    },
     /// Asks for the sources an unattributed incident froze; answered by `FrozenSources`.
     FrozenSourcesRequest,
     FrozenSources {
@@ -1115,6 +1130,7 @@ impl Message {
             Self::RotationOrdersRequest => message_type::ROTATION_ORDERS_REQUEST,
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
+            Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1794,6 +1810,15 @@ impl Frame {
                 Value::Integer((*kind as u64).into()),
                 Value::Bytes(candidate.to_vec()),
                 Value::Integer((*outcome as u64).into()),
+            ]),
+            Message::RotationCandidate {
+                job_id,
+                handle,
+                secret,
+            } => Value::Array(vec![
+                Value::Bytes(job_id.to_vec()),
+                Value::Bytes(handle.to_vec()),
+                Value::Bytes(secret.expose().to_vec()),
             ]),
             Message::RotationOrdersRequest
             | Message::ProviderRevokeOrdersRequest
@@ -2613,6 +2638,14 @@ impl Frame {
                     kind: u8_val(&kind_v)?,
                     candidate: fixed(cand_v)?,
                     outcome: u8_val(&out_v)?,
+                }
+            }
+            message_type::ROTATION_CANDIDATE => {
+                let [job_v, handle_v, secret_v] = array_n(body)?;
+                Message::RotationCandidate {
+                    job_id: fixed(job_v)?,
+                    handle: fixed(handle_v)?,
+                    secret: SecretBytes::new(bytes_val(secret_v)?),
                 }
             }
             message_type::PROVIDER_REVOKE_ORDERS_REQUEST => match body {

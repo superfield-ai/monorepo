@@ -10,7 +10,7 @@
 //! Lines, one request and one reply per connection:
 //!
 //! ```text
-//! STAGE job_hex op_hex        -> STAGED handle_hex | FAIL | NO
+//! STAGE job_hex op_hex        -> STAGED secret_hex | FAIL | NO
 //! CANARY job_hex cand_hex     -> PASS | FAIL | NO
 //! RETIRE job_hex old|cand cand_hex -> DONE | PENDING | FAIL | NO
 //! ```
@@ -18,7 +18,8 @@
 //! A connection that cannot be opened before anything is sent is a definite
 //! `Failed` for a stage. A connection cut after the request was sent, or a
 //! reply that does not arrive in time, is `Ambiguous`: the provider may have
-//! acted. The handle is held only to take its digest.
+//! acted. The staged value is the new root itself: its digest is the handle
+//! digest, and the bytes go to the broker, which sends them to core.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -95,8 +96,9 @@ impl ProviderAdapter for FixtureRotationAdapter {
         )) {
             Reply::Line(l) => match l.split_once(' ') {
                 Some(("STAGED", h)) => match unhex(h) {
-                    Some(handle) if !handle.is_empty() => StageOutcome::Staged {
-                        candidate: handle_digest(&handle),
+                    Some(secret) if !secret.is_empty() => StageOutcome::Staged {
+                        candidate: handle_digest(&secret),
+                        secret: ccsd_protocol::SecretBytes::new(secret),
                     },
                     _ => StageOutcome::Ambiguous,
                 },

@@ -1227,6 +1227,7 @@ async fn serve_connection(
             | Message::RotationAbort { .. }
             | Message::RotationJobsRequest { .. }
             | Message::RotationOrdersRequest
+            | Message::RotationCandidate { .. }
             | Message::RotationReport { .. }) => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(

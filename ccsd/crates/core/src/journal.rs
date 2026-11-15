@@ -281,6 +281,10 @@ pub enum Event {
         lease: [u8; 16],
         /// Digest of the candidate's handle, or zeros. Never the handle.
         candidate: [u8; 32],
+        /// The vault commit this step carries, in the same record: its kind
+        /// (a `VAULT_ROTATION_*` constant), counter and manifest hash. The
+        /// record is journal type 25. A step with no vault change is type 23.
+        vault: Option<(u8, u64, [u8; 32])>,
     },
     /// One approved team operation (ADR 0001), consumed and applied in this
     /// one record. `kind` is an `ApprovalAction`. For a policy apply or a
@@ -335,6 +339,12 @@ pub const VAULT_INIT: u8 = 1;
 pub const VAULT_IMPORT: u8 = 2;
 pub const VAULT_RETIRE: u8 = 3;
 pub const VAULT_RESTORE: u8 = 4;
+/// A rotation stage report sealed the candidate (`RotationStep` with a vault).
+pub const VAULT_ROTATION_STAGE: u8 = 5;
+/// A rotation activation flipped candidate and old version.
+pub const VAULT_ROTATION_ACTIVATE: u8 = 6;
+/// A rotation erased a candidate or a retiring version.
+pub const VAULT_ROTATION_ERASE: u8 = 7;
 
 impl Event {
     pub fn time(&self) -> u64 {
@@ -633,24 +643,33 @@ impl Event {
                 provider_status,
                 lease,
                 candidate,
-            } => array(vec![
-                uint(23),
-                uint(*time),
-                bytes(job_id),
-                bytes(operation_id),
-                codec::text(identity),
-                codec::text(path),
-                uint(u64::from(*actor_uid)),
-                uint(u64::from(*intent)),
-                uint(u64::from(*state)),
-                uint(*old_version),
-                uint(*new_version),
-                uint(*policy_epoch),
-                uint(*deadline),
-                uint(u64::from(*provider_status)),
-                bytes(lease),
-                bytes(candidate),
-            ]),
+                vault,
+            } => {
+                let mut v = vec![
+                    uint(if vault.is_some() { 25 } else { 23 }),
+                    uint(*time),
+                    bytes(job_id),
+                    bytes(operation_id),
+                    codec::text(identity),
+                    codec::text(path),
+                    uint(u64::from(*actor_uid)),
+                    uint(u64::from(*intent)),
+                    uint(u64::from(*state)),
+                    uint(*old_version),
+                    uint(*new_version),
+                    uint(*policy_epoch),
+                    uint(*deadline),
+                    uint(u64::from(*provider_status)),
+                    bytes(lease),
+                    bytes(candidate),
+                ];
+                if let Some((kind, counter, hash)) = vault {
+                    v.push(uint(u64::from(*kind)));
+                    v.push(uint(*counter));
+                    v.push(bytes(hash));
+                }
+                array(v)
+            }
             Event::TeamApproval {
                 time,
                 actor_uid,
@@ -846,7 +865,7 @@ impl Event {
                 bytes_lost: f.u64()?,
                 kind: f.u8()?,
             },
-            23 => Event::RotationStep {
+            t @ (23 | 25) => Event::RotationStep {
                 time: f.u64()?,
                 job_id: f.fixed()?,
                 operation_id: f.fixed()?,
@@ -862,6 +881,11 @@ impl Event {
                 provider_status: f.u8()?,
                 lease: f.fixed()?,
                 candidate: f.fixed()?,
+                vault: if t == 25 {
+                    Some((f.u8()?, f.u64()?, f.fixed()?))
+                } else {
+                    None
+                },
             },
             24 => Event::TeamApproval {
                 time: f.u64()?,

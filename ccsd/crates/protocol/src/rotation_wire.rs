@@ -6,10 +6,12 @@
 //!   and reads jobs (105, 106, 107). Core decides from the socket's kernel
 //!   peer UID and a typed `Rotate` policy rule, never from a field.
 //! * The job's provider broker polls its orders (108, 109) and reports the
-//!   outcome of one provider effect (110). Core accepts the report only from
+//!   outcome of one provider effect (110, or 111 for a stage with its bytes). Core accepts the report only from
 //!   the broker UID configured for the job's provider identity.
 //!
-//! No body carries a secret or a provider handle. A job view holds versions,
+//! No body except `RotationCandidate` (111) carries a secret or a provider
+//! handle. That one carries the new root's bytes in a redacted `SecretBytes`,
+//! from the job's provider broker only. A job view holds versions,
 //! states, flags and the SHA-256 digest of the candidate's handle. An order
 //! holds the same secret-free fields core journaled for the step.
 
@@ -71,6 +73,10 @@ pub struct RotationJobWire {
     pub policy_epoch: u64,
     pub started: u64,
     pub deadline: u64,
+    /// The version the vault issues from. Separate from `state`.
+    pub issued_version: u64,
+    /// The old version is kept, not issued, until its retirement is confirmed.
+    pub old_retiring: bool,
 }
 
 /// One provider effect the broker must carry out.
@@ -145,11 +151,13 @@ fn job_value(j: &RotationJobWire) -> Value {
         uint(j.policy_epoch),
         uint(j.started),
         uint(j.deadline),
+        uint(j.issued_version),
+        Value::Bool(j.old_retiring),
     ])
 }
 
 fn job_of(body: Value) -> Result<RotationJobWire, DecodeError> {
-    let [id, path, ident, lease, state, old, new, act, rot, cand, prov, cleanup, inflight, from, actor, epoch, started, deadline] =
+    let [id, path, ident, lease, state, old, new, act, rot, cand, prov, cleanup, inflight, from, actor, epoch, started, deadline, issued, retiring] =
         array_n(body)?;
     Ok(RotationJobWire {
         job_id: fixed(id)?,
@@ -170,6 +178,8 @@ fn job_of(body: Value) -> Result<RotationJobWire, DecodeError> {
         policy_epoch: num(&epoch)?,
         started: num(&started)?,
         deadline: num(&deadline)?,
+        issued_version: num(&issued)?,
+        old_retiring: flag(retiring)?,
     })
 }
 
@@ -259,6 +269,8 @@ mod tests {
             policy_epoch: 4,
             started: 10,
             deadline: 99,
+            issued_version: 1,
+            old_retiring: false,
         }
     }
 
@@ -312,6 +324,11 @@ mod tests {
                 kind: ROTATION_REPORT_STAGED,
                 candidate: [8; 32],
                 outcome: 0,
+            },
+            Message::RotationCandidate {
+                job_id: [1; 16],
+                handle: [8; 32],
+                secret: crate::SecretBytes::new(b"candidate".to_vec()),
             },
         ];
         for m in msgs {
