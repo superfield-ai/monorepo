@@ -149,7 +149,7 @@ fn defeat_run_skipping_the_store_directory_check_wrongly_gets_past_it() {
 
 #[test]
 fn install_check_reports_each_control_by_name_from_real_facts() {
-    let (t, store, sock) = dirs(0o755);
+    let (_t, store, sock) = dirs(0o755);
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
         .args([
             "install",
@@ -173,7 +173,7 @@ fn install_check_reports_each_control_by_name_from_real_facts() {
 
 #[test]
 fn install_plan_prints_commands_and_changes_nothing() {
-    let (t, store, sock) = dirs(0o700);
+    let (_t, store, sock) = dirs(0o700);
     let before = std::fs::metadata(&store).unwrap().permissions().mode();
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
         .args([
