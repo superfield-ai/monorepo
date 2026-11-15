@@ -31,6 +31,7 @@ use clap::{Arg, ArgMatches, Command};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::cargo_check::{CheckRunner, SandboxedCheck};
 use crate::error::SharpError;
 use crate::gitlib::{self, Conflict, ObjectId, Repo};
 use crate::ops::{self, RefMove};
@@ -125,12 +126,14 @@ pub fn command() -> Command {
                 .value_name("REF")
                 .help("Target branch; default: main, else master"),
         )
+        .arg(crate::land::trusted_tree_arg())
 }
 
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let branch = matches.get_one::<String>("branch").expect("required");
     let target = target_or_default(repo, matches.get_one::<String>("target"))?;
-    let p = compute(repo, branch, &target)?;
+    let runner = crate::land::runner_of(matches);
+    let p = compute_with(repo, branch, &target, runner.as_ref())?;
     finish(p)
 }
 
@@ -253,7 +256,22 @@ pub fn load_note(repo: &Repo, commit: ObjectId) -> Result<Option<ConflictNote>, 
 
 /// Compute the projection of `branch` over `target`, write the commit, move
 /// the ref, write the note. Always recomputes.
+///
+/// A both-sides merge runs the gate command on the merged tree, which is candidate code, so
+/// `compute` runs it through the default [`SandboxedCheck`] and refuses with
+/// [`SharpError::SandboxUnavailable`] when none is configured. [`compute_with`] names the runner.
 pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, SharpError> {
+    compute_with(repo, branch, target, &SandboxedCheck::from_env())
+}
+
+/// [`compute`] with the gate command run through `runner` ([`crate::cargo_check::HostCheck`]
+/// for a trusted tree).
+pub fn compute_with(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    runner: &dyn CheckRunner,
+) -> Result<Projection, SharpError> {
     let branch_ref = full_ref(branch);
     let target_ref = full_ref(target);
     let branch_tip = gitlib::ref_target(repo, &branch_ref)?
@@ -311,8 +329,15 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
     if terms.is_empty() {
         if let Some(bt) = base_tree {
             let sides = Sides::compute(repo, bt, ours_tree, theirs_tree)?;
-            let (extra, gated) =
-                honesty_terms(repo, tree, ours_tree, theirs_tree, &sides, target_tip)?;
+            let (extra, gated) = honesty_terms(
+                repo,
+                tree,
+                ours_tree,
+                theirs_tree,
+                &sides,
+                target_tip,
+                runner,
+            )?;
             terms.extend(extra);
             gated_at = gated;
         }
@@ -706,6 +731,7 @@ fn honesty_terms(
     theirs_tree: ObjectId,
     s: &Sides,
     trunk: ObjectId,
+    runner: &dyn CheckRunner,
 ) -> Result<(Vec<Term>, Option<ObjectId>), SharpError> {
     if s.ours.is_empty() || s.theirs.is_empty() {
         return Ok((Vec::new(), None));
@@ -715,7 +741,7 @@ fn honesty_terms(
     if crate::land::detect_gate(repo, tree, &policy)?.is_none() {
         return Ok((Vec::new(), None));
     }
-    let report = crate::land::gate(repo, tree, trunk)?;
+    let report = crate::land::gate_with(repo, tree, trunk, runner)?;
     if report.passed() {
         return Ok((Vec::new(), Some(trunk)));
     }
@@ -724,7 +750,7 @@ fn honesty_terms(
         return Ok((Vec::new(), None));
     }
     // The branch alone must pass, or the breakage is its own.
-    let alone = crate::land::gate(repo, ours_tree, trunk)?;
+    let alone = crate::land::gate_with(repo, ours_tree, trunk, runner)?;
     if !alone.passed() {
         return Ok((Vec::new(), None));
     }
@@ -800,6 +826,16 @@ pub fn set_gated_at(
 /// The projection of `branch` over `target`, reused when the stored one was
 /// computed from the current tips, recomputed otherwise.
 pub fn ensure(repo: &Repo, branch: &str, target: &str) -> Result<Projection, SharpError> {
+    ensure_with(repo, branch, target, &SandboxedCheck::from_env())
+}
+
+/// [`ensure`] with the gate command of a recompute run through `runner`.
+pub fn ensure_with(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    runner: &dyn CheckRunner,
+) -> Result<Projection, SharpError> {
     let branch_ref = full_ref(branch);
     let target_ref = full_ref(target);
     let refname = projection_ref(&target_ref, &branch_ref);
@@ -818,7 +854,7 @@ pub fn ensure(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sha
             }
         }
     }
-    compute(repo, branch, target)
+    compute_with(repo, branch, target, runner)
 }
 
 /// Delete every projection whose target or branch is `moved_ref` (a short
