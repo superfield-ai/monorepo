@@ -23,6 +23,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use zeroize::Zeroizing;
 
 /// Default maximum buffer size for request head and body.
 pub const DEFAULT_MAX_BUFFER: usize = 65536;
@@ -84,6 +85,13 @@ impl PerRunCa {
     }
 }
 
+/// The credential handoff from core to the proxy process.
+#[derive(Clone, Default)]
+pub struct SecretSource {
+    /// Held releases by destination, with the release's own expiry.
+    cache: Arc<tokio::sync::Mutex<std::collections::HashMap<String, (Zeroizing<Vec<u8>>, u64)>>>,
+}
+
 /// Configuration for the execution proxy service.
 #[derive(Clone)]
 pub struct ProxyConfig {
@@ -92,7 +100,13 @@ pub struct ProxyConfig {
     pub vault_path: String,
     pub scopes: Vec<String>,
     pub incarnation_id: [u8; 16],
+    /// A fixed credential, for tests and for a proxy that is handed one. In a
+    /// proxy process it is empty and `secret_source` supplies the credential.
     pub secret: Vec<u8>,
+    /// Where the proxy obtains the credential: core's socket, by
+    /// `ReleaseToBroker` (ADR 0008). The credential is held in this process's
+    /// memory only, never in an argument, the environment or a file.
+    pub secret_source: Option<SecretSource>,
     pub adapter_spec: AdapterSpec,
     pub allowed_destinations: BTreeSet<String>,
     pub upstream_ca_roots: rustls::RootCertStore,
@@ -622,7 +636,16 @@ async fn handle_connect_tunnel(
 
     // Reconstruct request with authorized secret
     let slot = ProxySlot::new(&config, auth);
-    let reconstructed = match vreq.reconstruct(&config.secret) {
+    let secret = match credential(&config, &target).await {
+        Ok(s) => s,
+        Err(why) => {
+            slot.end().await;
+            let resp = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nRefused: {why}\r\n");
+            let _ = tls_client.write_all(resp.as_bytes()).await;
+            return;
+        }
+    };
+    let reconstructed = match vreq.reconstruct(&secret) {
         Ok(b) => b,
         Err(_) => {
             slot.end().await;
@@ -638,6 +661,7 @@ async fn handle_connect_tunnel(
         &target,
         &host,
         reconstructed,
+        &secret,
         &mut tls_client,
         &config,
         transport,
@@ -711,7 +735,16 @@ async fn handle_direct_http(
     };
 
     let slot = ProxySlot::new(&config, auth);
-    let reconstructed = match vreq.reconstruct(&config.secret) {
+    let secret = match credential(&config, &target).await {
+        Ok(s) => s,
+        Err(why) => {
+            slot.end().await;
+            let resp = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nRefused: {why}\r\n");
+            let _ = client_stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+    };
+    let reconstructed = match vreq.reconstruct(&secret) {
         Ok(b) => b,
         Err(_) => {
             slot.end().await;
@@ -726,6 +759,7 @@ async fn handle_direct_http(
         &target,
         vreq.host(),
         reconstructed,
+        &secret,
         &mut client_stream,
         &config,
         transport,
@@ -881,6 +915,7 @@ async fn forward_to_upstream<S>(
     target: &str,
     host: &str,
     reconstructed: Vec<u8>,
+    secret: &[u8],
     client: &mut S,
     config: &ProxyConfig,
     transport: UpstreamTransport,
@@ -892,6 +927,7 @@ async fn forward_to_upstream<S>(
         target,
         host,
         reconstructed,
+        secret,
         client,
         config,
         transport,
@@ -905,6 +941,7 @@ async fn forward_attempt<S>(
     target: &str,
     host: &str,
     reconstructed: Vec<u8>,
+    secret: &[u8],
     client: &mut S,
     config: &ProxyConfig,
     transport: UpstreamTransport,
@@ -1016,7 +1053,7 @@ async fn forward_attempt<S>(
             if tls_upstream.write_all(&reconstructed).await.is_err() {
                 return;
             }
-            let _ = copy_stream(&mut tls_upstream, client, config, slot).await;
+            let _ = copy_stream(&mut tls_upstream, client, config, slot, secret).await;
         }
         #[cfg(feature = "test-plaintext-upstream")]
         UpstreamTransport::PlaintextForTest => {
@@ -1030,8 +1067,68 @@ async fn forward_attempt<S>(
             if tcp_stream.write_all(&reconstructed).await.is_err() {
                 return;
             }
-            let _ = copy_stream(&mut tcp_stream, client, config, slot).await;
+            let _ = copy_stream(&mut tcp_stream, client, config, slot, secret).await;
         }
+    }
+}
+
+/// The credential for one request. A fixed `secret` is used as is. With a
+/// `secret_source`, core releases it over its socket (`ReleaseToBroker`) when
+/// none is held for this destination or the held one is past its own expiry.
+async fn credential(config: &ProxyConfig, target: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let Some(src) = &config.secret_source else {
+        return Ok(Zeroizing::new(config.secret.clone()));
+    };
+    let now = config.now();
+    let mut cache = src.cache.lock().await;
+    if let Some((s, exp)) = cache.get(target) {
+        if now < *exp {
+            return Ok(s.clone());
+        }
+    }
+    cache.remove(target);
+    let mut stream = UnixStream::connect(&config.core_socket)
+        .await
+        .map_err(|e| format!("cannot connect to core socket: {e}"))?;
+    let frame = Frame {
+        request_id: [4u8; 16],
+        message: Message::ReleaseToBroker {
+            session_id: config.session_id,
+            path: config.vault_path.clone(),
+            scopes: config.scopes.clone(),
+            destination: Some(target.to_string()),
+            incarnation_id: config.incarnation_id,
+            observed_at: now,
+        },
+    };
+    stream
+        .write_all(&frame.encode())
+        .await
+        .map_err(|e| format!("cannot write frame: {e}"))?;
+    let mut prefix = [0u8; LENGTH_PREFIX_LEN];
+    stream
+        .read_exact(&mut prefix)
+        .await
+        .map_err(|e| format!("cannot read prefix: {e}"))?;
+    let len = check_length(prefix).map_err(|e| format!("invalid length: {e}"))?;
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .map_err(|e| format!("cannot read payload: {e}"))?;
+    match Frame::decode_payload(&payload)
+        .map_err(|e| format!("decode error: {e}"))?
+        .message
+    {
+        Message::BrokerRelease {
+            secret, expires_at, ..
+        } => {
+            let secret = Zeroizing::new(secret);
+            cache.insert(target.to_string(), (secret.clone(), expires_at));
+            Ok(secret)
+        }
+        Message::RuntimeRefused { reason, .. } => Err(reason),
+        _ => Err("unexpected core reply".into()),
     }
 }
 
@@ -1084,6 +1181,7 @@ async fn copy_stream<U, C>(
     client: &mut C,
     config: &ProxyConfig,
     slot: &ProxySlot,
+    secret: &[u8],
 ) -> io::Result<()>
 where
     U: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -1094,7 +1192,6 @@ where
     // Bytes held back because they could begin the credential. The guard
     // delivers nothing it has not compared with the credential, so a value
     // split across reads is caught too (ADR 0008 step 4, E-09).
-    let secret = config.secret.as_slice();
     let guard = !secret.is_empty() && !config.defeat_reflection;
     let mut held: Vec<u8> = Vec::new();
     loop {
@@ -1249,6 +1346,7 @@ mod tests {
             scopes: vec![],
             incarnation_id: [0; 16],
             secret: vec![],
+            secret_source: None,
             adapter_spec: AdapterSpec {
                 name: "t".into(),
                 methods: vec!["GET".into(), "POST".into()],

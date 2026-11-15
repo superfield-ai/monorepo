@@ -99,15 +99,29 @@ struct TestHarness {
 
 impl TestHarness {
     async fn setup(with_mandatory_source: bool) -> Self {
+        Self::setup_at(with_mandatory_source, 1000).await
+    }
+
+    /// Core's clock starts at `start` (a real-epoch start ticks with the wall clock). A proxy process uses the real clock,
+    /// so its tests start core at the real time.
+    async fn setup_at(with_mandatory_source: bool, start: u64) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let core_socket = dir.path().join("ccsd-core.sock");
         let store_dir = dir.path().join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
 
-        let time = Arc::new(AtomicU64::new(1000));
+        let time = Arc::new(AtomicU64::new(start));
         let t_clone = Arc::clone(&time);
-        let clock: Clock = Arc::new(move || t_clone.load(Ordering::SeqCst));
+        // A start time in the real epoch means a real, ticking clock.
+        let real = start > 1_000_000_000;
+        let clock: Clock = Arc::new(move || {
+            if real {
+                real_now()
+            } else {
+                t_clone.load(Ordering::SeqCst)
+            }
+        });
 
         let mut rt_cfg = RuntimeConfig::new(&store_dir, STORE);
         let caller_uid = own_uid();
@@ -180,7 +194,7 @@ impl TestHarness {
             incarnation_id,
             nonce: [2u8; 16],
             digest: [3u8; 32],
-            job_deadline: Some(99999),
+            job_deadline: Some(start + 99999),
         };
         let pol_req = ccsd_core::policy::Request {
             action: ccsd_core::policy::Action::Authorize,
@@ -204,7 +218,7 @@ impl TestHarness {
             nonce: [2u8; 16],
             service_id: [1u8; 16],
             digest: [3u8; 32],
-            observed_at: 1000,
+            observed_at: if start > 1_000_000_000 { real_now() } else { start },
         };
         // Activation needs every mandatory source healthy (ADR 0006). Bind
         // under a healthy report and then take the report away again: core
@@ -378,6 +392,7 @@ async fn test_e01_permitted_request_with_tls_and_core_authorization() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: upstream_roots,
@@ -466,6 +481,7 @@ async fn test_framing_ambiguity_rejected_and_not_forwarded() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: rustls::RootCertStore::empty(),
@@ -552,6 +568,7 @@ async fn test_defeat_run_framing_ambiguity_received_by_evil_observer() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: evil_roots,
@@ -633,6 +650,7 @@ async fn test_destination_enforcement_and_defeat_run() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]), // Only api.example.test allowed
         upstream_ca_roots: rustls::RootCertStore::empty(),
@@ -688,6 +706,7 @@ async fn test_destination_enforcement_and_defeat_run() {
         scopes: vec!["chat".into()],
         incarnation_id: harness_defeat.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: evil_roots,
@@ -774,6 +793,7 @@ async fn test_stale_monitoring_source_pauses_authorization() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: upstream_roots,
@@ -891,6 +911,7 @@ async fn test_denied_session_is_refused() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: rustls::RootCertStore::empty(),
@@ -985,6 +1006,7 @@ async fn test_e09_tls_trust_failure_fails_closed() {
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([ALLOWED_DEST.into()]),
         upstream_ca_roots: rustls::RootCertStore::empty(), // Does NOT trust upstream!
@@ -1238,6 +1260,7 @@ async fn start_proxy_with(
         scopes: vec!["chat".into()],
         incarnation_id: harness.incarnation_id,
         secret: TEST_SECRET.to_vec(),
+        secret_source: None,
         adapter_spec: test_adapter_spec(),
         allowed_destinations: BTreeSet::from([dest.into()]),
         upstream_ca_roots: upstream_roots,
@@ -1923,4 +1946,214 @@ async fn test_e08_a_core_outage_stops_new_proxy_requests() {
         "a request was forwarded with core down"
     );
     assert!(!resp.contains("SYNTHETIC-TOKEN"));
+}
+
+// ---------------------------------------------------------------------------
+// The proxy as its own process: the credential comes from core's socket
+// (ReleaseToBroker), never from an argument, the environment or a file.
+// Developer-host, advisory. The test process is the only UID, so it is the
+// broker UID too; network isolation of the child is not exercised here.
+// ---------------------------------------------------------------------------
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+
+struct ProxyProcess {
+    child: Child,
+    addr: SocketAddr,
+    ca_pem: String,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for ProxyProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn proxy_args(
+    h: &TestHarness,
+    dir: &std::path::Path,
+    upstream: SocketAddr,
+    uid: u32,
+) -> (Command, std::path::PathBuf) {
+    let ca_out = dir.join("child-ca.pem");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-proxy"));
+    c.arg("--core-socket")
+        .arg(&h.core_socket)
+        .args(["--broker-uid", &uid.to_string()])
+        .args(["--session-id", &hex(&h.session_id)])
+        .args(["--incarnation-id", &hex(&h.incarnation_id)])
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--ca-out")
+        .arg(&ca_out)
+        .arg("--upstream-ca")
+        .arg(dir.join("upstream-ca.pem"))
+        .args(["--path", "/app/key"])
+        .args(["--adapter", "test-adapter"])
+        .args(["--auth-header", "authorization"])
+        .args(["--auth-prefix", "Bearer "])
+        .args(["--method", "GET", "--method", "POST"])
+        .args(["--allow-destination", DEST_8443])
+        .args(["--scope", "chat"])
+        .args(["--test-pin-upstream", &upstream.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    (c, ca_out)
+}
+
+fn start_proxy_process(
+    h: &TestHarness,
+    upstream: SocketAddr,
+    upstream_ca: &PerRunCa,
+) -> ProxyProcess {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("upstream-ca.pem"), upstream_ca.cert_pem()).unwrap();
+    let (mut cmd, ca_out) = proxy_args(h, dir.path(), upstream, own_uid());
+    let mut child = cmd.spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening ")
+        .unwrap_or_else(|| panic!("no listening line: {line:?}"))
+        .parse()
+        .unwrap();
+    let ca_pem = std::fs::read_to_string(ca_out).unwrap();
+    ProxyProcess {
+        child,
+        addr,
+        ca_pem,
+        dir,
+    }
+}
+
+/// True when the credential is in the process's argument vector or environment.
+fn process_leaks(pid: u32, secret: &[u8]) -> bool {
+    ["cmdline", "environ"].iter().any(|f| {
+        std::fs::read(format!("/proc/{pid}/{f}"))
+            .map(|b| contains(&b, secret))
+            .unwrap_or(false)
+    })
+}
+
+async fn process_request(p: &ProxyProcess) -> String {
+    let mut tls = tls_over_tunnel(p.addr, &p.ca_pem, DEST_8443).await;
+    tls.write_all(GOOD_REQ).await.unwrap();
+    let mut all = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_millis(1500), tls.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => all.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+fn real_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+async fn tls_upstream() -> (PlantedUpstream, PerRunCa) {
+    let ca = PerRunCa::generate().unwrap();
+    let (cert, key) = ca.issue_server_cert("api.example.test").unwrap();
+    (PlantedUpstream::start_tls(cert, key).await, ca)
+}
+
+#[tokio::test]
+async fn test_proxy_process_takes_the_credential_from_core_and_the_child_never_holds_it() {
+    let harness = TestHarness::setup_at(false, real_now()).await;
+    let (upstream, ca) = tls_upstream().await;
+    let p = start_proxy_process(&harness, upstream.addr, &ca);
+    let resp = process_request(&p).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let seen = upstream.received.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        contains(&seen[0], TEST_SECRET),
+        "core handed it to the proxy"
+    );
+    // Nothing the child can read holds the credential.
+    assert!(!process_leaks(p.child.id(), TEST_SECRET));
+    assert!(!resp.contains("SYNTHETIC-TOKEN"));
+    for f in std::fs::read_dir(p.dir.path()).unwrap().flatten() {
+        assert!(!contains(&std::fs::read(f.path()).unwrap(), TEST_SECRET));
+    }
+    // The only file the proxy wrote is the public CA certificate.
+    assert!(p.ca_pem.contains("BEGIN CERTIFICATE"));
+    assert!(!p.ca_pem.contains("PRIVATE KEY"));
+}
+
+#[tokio::test]
+async fn test_defeat_run_the_leak_scan_detects_a_credential_placed_in_argv() {
+    let mut decoy = Command::new("sleep")
+        .arg("5")
+        .arg(std::str::from_utf8(TEST_SECRET).unwrap())
+        .spawn()
+        .unwrap();
+    assert!(
+        process_leaks(decoy.id(), TEST_SECRET),
+        "the scan must see a credential in argv, or its pass proves nothing"
+    );
+    let _ = decoy.kill();
+    let _ = decoy.wait();
+}
+
+#[tokio::test]
+async fn test_proxy_process_gets_nothing_for_a_denied_session_or_a_core_outage() {
+    let harness = TestHarness::setup_at(false, real_now()).await;
+    let (upstream, ca) = tls_upstream().await;
+    let p = start_proxy_process(&harness, upstream.addr, &ca);
+    assert!(process_request(&p).await.starts_with("HTTP/1.1 200 OK"));
+    harness
+        .runtime
+        .deny(
+            own_uid(),
+            ccsd_core::latch::Scope::Session(harness.session_id),
+        )
+        .unwrap();
+    let resp = process_request(&p).await;
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+    assert_eq!(
+        upstream.received.lock().unwrap().len(),
+        1,
+        "forwarded after a denial"
+    );
+    harness.stop_core().await;
+    let resp = process_request(&p).await;
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+    assert_eq!(
+        upstream.received.lock().unwrap().len(),
+        1,
+        "forwarded with core down"
+    );
+    assert!(!process_leaks(p.child.id(), TEST_SECRET));
+}
+
+#[tokio::test]
+async fn test_proxy_process_refuses_to_start_as_another_uid() {
+    let harness = TestHarness::setup(false).await;
+    let ca = PerRunCa::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("upstream-ca.pem"), ca.cert_pem()).unwrap();
+    let wrong = own_uid() + 1;
+    let (mut cmd, _) = proxy_args(&harness, dir.path(), "127.0.0.1:9".parse().unwrap(), wrong);
+    let status = cmd.status().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "a wrong service account must not start"
+    );
 }
