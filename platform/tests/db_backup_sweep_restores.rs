@@ -651,6 +651,7 @@ fn a_task_fired_by_platforms_sweep_is_backed_up_by_the_worker_process_and_restor
         "a table made after the backup survived the restore"
     );
     assert!(!h.database_exists("melt_restore"));
+    assert_restored_line(&h, label);
 }
 
 /// Defeat run: a worker whose certificate the API server does not enroll takes no backup. The fired tasks stay
@@ -733,6 +734,10 @@ fn defeat_a_backup_damaged_on_disk_is_refused_by_restore_and_the_database_is_unt
     let after_change = h.app_state();
     let (code, out) = h.melt(&["restore", &label]);
     assert_eq!(code, 2, "{out}");
+    assert!(
+        !deployments_log(&h).exists(),
+        "a refused restore appended a deployments.jsonl line"
+    );
     assert_eq!(
         h.app_state(),
         after_change,
@@ -774,6 +779,26 @@ fn take_backup(h: &Host) -> String {
     let labels = h.backup_labels();
     assert_eq!(labels.len(), 1, "{:?}", h.labels());
     labels.into_iter().next().unwrap()
+}
+
+/// The deployments log of the spec's runtime root (`runtime.root` is `<dir>/melt`).
+fn deployments_log(h: &Host) -> PathBuf {
+    h.dir.join("melt/deploy/deployments.jsonl")
+}
+
+/// The last `deployments.jsonl` line is the native restore of `label`: outcome `restored`, the label, the database
+/// service, and a tier that is the native provider's and no legacy one.
+fn assert_restored_line(h: &Host, label: &str) {
+    let text = std::fs::read_to_string(deployments_log(h))
+        .expect("the restore wrote no deployments.jsonl");
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["outcome"], "restored", "{last}");
+    assert_eq!(last["snapshot"], label, "{last}");
+    assert_eq!(last["tier"], "native", "{last}");
+    assert!(
+        last["services"].as_array().unwrap().iter().any(|s| s == "db"),
+        "{last}"
+    );
 }
 
 /// Criteria 1 and 2: the snapshot directory is copied and verified, then, with the local snapshot gone as after a
@@ -835,8 +860,7 @@ fn a_database_snapshot_copied_off_host_and_fetched_back_restores_every_row() {
         out.contains(&format!("is back at snapshot {label}")),
         "{out}"
     );
-    // The native provider's restore passes no tier, so melt writes no `deployments.jsonl` line for it, for a
-    // local snapshot or a fetched one alike. The evidence is the exit code, the report line and the rows.
+    assert_restored_line(&h, &label);
     assert_eq!(h.app_state(), original, "the fetched copy did not restore");
     assert_eq!(
         count(

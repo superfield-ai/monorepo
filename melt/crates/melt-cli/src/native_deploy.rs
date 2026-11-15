@@ -3173,6 +3173,13 @@ mod tests {
             "{:?}",
             r.lines
         );
+        // The restore after the failed job records its line, with the label and the native tier.
+        let log = fs::read_to_string(n.dir.join("melt/deploy/deployments.jsonl"))
+            .expect("the restore after a failed job wrote no line");
+        let last: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last["outcome"], "restored", "{last}");
+        assert_eq!(last["snapshot"], label, "{last}");
+        assert_eq!(last["tier"], "native", "{last}");
         // Each tool job was removed once it ended, so nothing of it stays at the provider.
         assert!(!n.provider.services().contains(&"db-snapshot".to_string()));
     }
