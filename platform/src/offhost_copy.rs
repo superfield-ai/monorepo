@@ -769,7 +769,7 @@ mod tests {
         copy(&numbered_backup(&root, 9), &remote).unwrap();
         // A retried old label is verified after a newer one exists: it is protected.
         let old = copy(&numbered_backup(&root, 2), &remote).unwrap();
-        let p = prune_destination(&remote, 1, &[old.clone()]).unwrap();
+        let p = prune_destination(&remote, 1, std::slice::from_ref(&old)).unwrap();
         assert!(p.removed.is_empty(), "{p:?}");
         let mut l = remote.list().unwrap();
         l.sort();
