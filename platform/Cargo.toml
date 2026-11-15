@@ -99,6 +99,9 @@ tar = "0.4"
 # shared test support (`melt/crates/melt-cli/tests/support_ccsd`), so every deployed Platform workload reaches
 # Postgres through its own broker. No Platform binary links a CCSD crate.
 ccsd-core = { path = "../ccsd/crates/core" }
+# The CCSD wire frame, so the rotation test (`tests/db_password_rotation.rs`) reads the credential core would issue, to
+# check it logs in and is in no log. Dev-dependency only, as ccsd-core is.
+ccsd-protocol = { path = "../ccsd/crates/protocol" }
 # That shared test support is melt-test's `ccsd` module, behind its test-only `ccsd-broker` feature. Dev-dependency
 # only, so no Platform binary links it.
 melt-test = { path = "../melt/crates/melt-test", features = ["ccsd-broker"] }

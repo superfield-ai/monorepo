@@ -7855,6 +7855,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "ccsd-core",
+ "ccsd-protocol",
  "chord-server-rs",
  "flate2",
  "getrandom 0.4.3",

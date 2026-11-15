@@ -244,7 +244,52 @@ openssl ecparam -name prime256v1 -genkey -noout -out <new-backup-key.pem>
 
 Evidence: the next `superfield-platform backup` signs a manifest that the new public half verifies.
 
-**Not built:** rotating the database password through CCSD. CCSD's plan lists a manual rotation workflow (M4, `ccsd/docs/plan.md`) and automated provider rotation (M6). No command in this tree rotates the password of a role, and no plan feature covers the Platform procedure. It is a gap the supervisor files.
+5. The database password, through CCSD. Feature `platform-database-password-rotation-through-ccsd`. Platform holds no database password (`architecture.md`, "The database password comes from CCSD"). CCSD holds it, and the CCSD Postgres broker logs in with it. A Postgres role has one password, so CCSD rotates a blue and green pair of login roles that share one group role (CCSD ADR 0014). Rotation changes which login is active and its password, and retires the other. Platform's connection settings do not change.
+
+Once, with the database owner's own tools (not part of any rotation). Do these in the application database, after the seed:
+
+```sql
+-- the administrator that rotation uses: CREATEROLE, never a superuser
+create role $ADMIN login createrole password '<password>';
+-- the group holds every privilege Platform needs. The pair holds none of its own.
+create role $GROUP nologin in role platform_app;
+create role $BLUE login password '<password>' in role $GROUP;
+create role $GREEN nologin in role $GROUP;
+grant $BLUE, $GREEN, $GROUP to $ADMIN with admin option;
+comment on role $BLUE is 'ccsd v1 active';
+-- the seed's role owns Platform's tables, so the group needs grants on them. Skip audit_log: platform_app keeps its own.
+grant select, insert, update, delete on <each public table except audit_log> to $GROUP;
+grant usage, select on <each public sequence except audit_log_id_seq> to $GROUP;
+```
+
+Import the active login and the administrator into CCSD on standard input, never as arguments. The entry for Platform is `<login>:<password>`. Apply a policy with a `rotate` rule for the operator's UID on `$PATH_DB` and an `authorize` rule for `/platform/**`. Start `ccsd` with `--rotation-provider` for the provider, and start the broker with the rotation flags (`--rotation-admin-path`, `--rotation-admin-role`, `--rotation-admin-owner-uid`, `--rotation-group`, `--rotation-blue`, `--rotation-green`; `ccsd/crates/core/src/bin/ccsd-pg-broker.rs`).
+
+```sh
+ccsd-ctl --socket $CCSD_SOCKET vault import --path $PATH_DB --owner-uid $UID --tier 1 --provider $PROVIDER
+```
+
+To rotate, run each step and wait for it. `rotation show` prints the job's `state`, `in_flight` and `provider_status`.
+
+```sh
+ccsd-ctl --socket $CCSD_SOCKET rotation start $PATH_DB --deadline-secs 600 --overlap-secs 3600
+ccsd-ctl --socket $CCSD_SOCKET rotation advance $JOB stage
+ccsd-ctl --socket $CCSD_SOCKET rotation show $JOB
+ccsd-ctl --socket $CCSD_SOCKET rotation advance $JOB canary
+ccsd-ctl --socket $CCSD_SOCKET rotation show $JOB
+ccsd-ctl --socket $CCSD_SOCKET rotation advance $JOB activate
+ccsd-ctl --socket $CCSD_SOCKET rotation advance $JOB retire
+ccsd-ctl --socket $CCSD_SOCKET rotation show $JOB
+```
+
+Evidence: after `stage`, `show` says `staged` with `in_flight none`. After `canary`, it says `canary_passed`. After `retire`, it ends `complete` with `provider_status confirmed` and `cleanup_unconfirmed false`. Postgres refuses the old password, the old login has `rolcanlogin` false, and Platform serves through the broker as the other login (`select current_user` through the broker names it). No step puts a password in an argument, an environment variable, a file or a log line: the new password goes only to CCSD's vault, and Postgres gets a SCRAM verifier.
+
+A rotation that fails leaves the old password active. A refused stage (the administrator cannot alter the pair) ends `failed` with no candidate. A failed canary ends `failed`, and the broker retires the candidate. A connection cut during stage ends `outcome_unknown`, so run `ccsd-ctl --socket $CCSD_SOCKET rotation reconcile $JOB`, which asks Postgres and never repeats the stage. In each case the credential CCSD issues still logs in, and Platform keeps serving. To stop a job before `activate`, run `ccsd-ctl --socket $CCSD_SOCKET rotation abort $JOB`.
+
+`platform/tests/db_password_rotation.rs` runs these commands with Platform's real API server and seed, a real Postgres, and the real `ccsd`, `ccsd-pg-broker` and `ccsd-ctl`. It shows the rotation, a second rotation back to the first login, a stage failure and a canary failure that each leave the old password active with Platform serving and a repository created through the API, and a scan that finds none of the old, administrator or new password in CCSD's store, its socket directory, Platform's data directory and log, the argv and environment of `ccsd`, the broker and Platform, or any `ccsd-ctl` output (with a positive control). Its defeat run skips `retire` and shows the old password still logs in. Evidence tier: advisory.
+
+**Not proven:** one host UID is administrator, broker, workload and test. One Postgres version, and a plaintext loopback upstream (the TLS upstream is not run). Retire stops new logins as the old role. A session already open on it is not ended, so a connection Platform holds open keeps its old credential until it closes (CCSD ADR 0014, section 6). The test does not hold a Platform connection open across a retire, so the effect on one is not proven.
+
+**Not built:** `melt deploy` does not start the broker in rotation mode or provision the role pair and the administrator entry, so an operator or a supervisor does it as above. Scheduled rotation exists in CCSD (`ccsd-m6-scheduled-rotation`), and no daemon calls its tick yet, so rotation here is run by hand. This is a gap, and no plan feature covers it.
 
 ## Probe the edge from outside
 

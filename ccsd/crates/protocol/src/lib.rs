@@ -439,6 +439,20 @@ pub mod message_type {
     pub const KEY_SIGN_TYPED: u64 = 121;
     pub const KEY_CREATE_SECP256K1: u64 = 122;
     pub const SIGNATURE_RECOVERABLE: u64 = 123;
+    // 140 to 150 are reserved for shard enrollment and migration (ADR 0019).
+    // The numbers 124 to 139 belong to other features. No `Message` variant
+    // carries them yet, so the daemon refuses them as outside the registry.
+    pub const MIGRATION_BEGIN: u64 = 140;
+    pub const MIGRATION_BEGUN: u64 = 141;
+    pub const MIGRATION_EXPORT: u64 = 142;
+    pub const MIGRATION_BUNDLE: u64 = 143;
+    pub const MIGRATION_RECEIVE: u64 = 144;
+    pub const MIGRATION_RECEIVED: u64 = 145;
+    pub const MIGRATION_ERASE: u64 = 146;
+    pub const MIGRATION_ERASED: u64 = 147;
+    pub const MIGRATION_ACTIVATE: u64 = 148;
+    pub const MIGRATION_ABORT: u64 = 149;
+    pub const MIGRATION_STANDING: u64 = 150;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
