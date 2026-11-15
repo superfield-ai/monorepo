@@ -3012,7 +3012,7 @@ fn real_server_a_task_cannot_reach_another_projects_workspace_or_a_secret_it_was
         .join(format!("{ja}.token"));
     // A third job of project A, granted only A's source volume, makes the foreign attempts below: its name is
     // the granted one, so a refusal is the volume grant's and not a wrong job name.
-    let host_d = g.host(&jd, 120, &[src_a.clone()]).unwrap();
+    let host_d = g.host(&jd, 120, std::slice::from_ref(&src_a)).unwrap();
     let tok_b = e
         .root
         .join("tasks")
@@ -3081,8 +3081,7 @@ fn real_server_a_task_cannot_reach_another_projects_workspace_or_a_secret_it_was
     cred.credentials_mode = "file".into();
     let why = host_d
         .start(&cred)
-        .err()
-        .expect("a job with credentials it was not granted must be refused")
+        .expect_err("a job with credentials it was not granted must be refused")
         .to_string();
     eprintln!("the server's answer to an ungranted credential: {why}");
     assert!(why.contains("credentials:file"), "{why}");
