@@ -1477,8 +1477,8 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
             pid: job,
             status,
             wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
-            // The installed launcher leaves the job the descriptors it
-            // inherited, so there is no capture pipe to hand over.
+            // This test's own launcher hands over no capture pipe. The
+            // production `NsHold` does (`tests/ns_job_output_capture.rs`).
             output: None,
             // On the fastenv-ns path the relay agent is a child of the job's
             // own PID 1, so the kernel reaps it with the namespace.

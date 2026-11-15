@@ -34,6 +34,7 @@ use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 
 use crate::keys::{public_key, random_signing_key};
+use crate::runtime::code_map::WATCHER_BASE;
 use crate::runtime::{
     Authorization, Clock, EnvEntry, EnvRelease, Evidence, Liveness, Presence, Refusal, Renewal,
     Runtime, LIVENESS_MAX_AGE_SECS,
@@ -158,14 +159,14 @@ impl BindFault {
     /// [`Refusal::code`] uses.
     pub fn code(&self) -> u16 {
         match self {
-            Self::NotEnrolled => 100,
-            Self::SourceUnavailable => 101,
-            Self::UnknownIncarnation => 102,
-            Self::NotPrepared => 103,
-            Self::StaleObservation => 104,
-            Self::Mismatch => 105,
-            Self::IncompleteIdentity => 106,
-            Self::PresentRefused(_) => 107,
+            Self::NotEnrolled => WATCHER_BASE,
+            Self::SourceUnavailable => WATCHER_BASE + 1,
+            Self::UnknownIncarnation => WATCHER_BASE + 2,
+            Self::NotPrepared => WATCHER_BASE + 3,
+            Self::StaleObservation => WATCHER_BASE + 4,
+            Self::Mismatch => WATCHER_BASE + 5,
+            Self::IncompleteIdentity => WATCHER_BASE + 6,
+            Self::PresentRefused(_) => WATCHER_BASE + 7,
             Self::Runtime(r) => r.code(),
         }
     }

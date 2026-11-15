@@ -1,0 +1,249 @@
+//! Every `RuntimeRefused.code` is unique (feature
+//! `ccsd-refusal-wire-codes-are-unique`).
+//!
+//! Refusal codes are a different number space from wire message types: the
+//! static secret messages are types 58 to 60, and a refusal may use 58 to 60
+//! as a code. Each helper below matches its enum without a wildcard, so a new
+//! variant fails to compile until it is listed here and gets a code.
+
+use std::collections::BTreeMap;
+
+use crate::binding::BindFault;
+use crate::policy::{Denial, PolicyError};
+use crate::runtime::code_map;
+use crate::runtime::{MonitorFault, ProviderFault, ProxyFault, Refusal, State};
+use crate::vault::VaultFault;
+
+fn proxy_faults() -> Vec<ProxyFault> {
+    use ProxyFault::*;
+    let all = vec![
+        NoAdapter,
+        AdapterMismatch,
+        UnknownRequest,
+        UnknownSource,
+        TooManyOpen,
+    ];
+    for f in &all {
+        match f {
+            NoAdapter | AdapterMismatch | UnknownRequest | UnknownSource | TooManyOpen => {}
+        }
+    }
+    all
+}
+
+fn monitor_faults() -> Vec<MonitorFault> {
+    use MonitorFault::*;
+    let all = vec![
+        UnknownSource,
+        NotDurable,
+        CursorRegressed,
+        StaleGeneration,
+        TooManyIncidents,
+        UnknownGapKind,
+    ];
+    for f in &all {
+        match f {
+            UnknownSource | NotDurable | CursorRegressed | StaleGeneration | TooManyIncidents
+            | UnknownGapKind => {}
+        }
+    }
+    all
+}
+
+fn provider_faults() -> Vec<ProviderFault> {
+    use ProviderFault::*;
+    let all = vec![
+        Unsupported,
+        BadRequest,
+        ScopeNotSupported,
+        LifetimeNotSupported,
+        ExposureNotExplicit,
+        UnknownOutcomePending,
+        TooManyLeases,
+        UnknownOperation,
+        NotOrdered,
+        RevocationUnsupported,
+    ];
+    for f in &all {
+        match f {
+            Unsupported
+            | BadRequest
+            | ScopeNotSupported
+            | LifetimeNotSupported
+            | ExposureNotExplicit
+            | UnknownOutcomePending
+            | TooManyLeases
+            | UnknownOperation
+            | NotOrdered
+            | RevocationUnsupported => {}
+        }
+    }
+    all
+}
+
+/// Every refusal core can send, one value per code the variant can take.
+fn every_refusal() -> Vec<Refusal> {
+    let mut v = vec![
+        Refusal::Unauthorized,
+        Refusal::State(State::Stopped),
+        Refusal::NoPolicy,
+        Refusal::Policy(Denial::ExplicitDeny),
+        Refusal::BadPolicy(PolicyError::Version),
+        Refusal::WrongStore,
+        Refusal::BindingMismatch,
+        Refusal::RenewTooEarly,
+        Refusal::NotRenewable,
+        Refusal::PolicyRegression,
+        Refusal::QuorumRequired,
+        Refusal::UnknownSession,
+        Refusal::Denied,
+        Refusal::Expired,
+        Refusal::Replay,
+        Refusal::StaleEpoch,
+        Refusal::StaleLiveness,
+        Refusal::IncarnationMismatch,
+        Refusal::ClockRollback,
+        Refusal::Vault(VaultFault::NotInitialized),
+        Refusal::DevelopmentOnly,
+        Refusal::SourcePaused,
+        Refusal::SourceFrozen,
+        Refusal::Provider(ProviderFault::BadRequest),
+        Refusal::Unavailable,
+    ];
+    v.extend(proxy_faults().into_iter().map(Refusal::Proxy));
+    v.extend(monitor_faults().into_iter().map(Refusal::Monitor));
+    // Exhaustive: a new variant is a compile error here until it is listed.
+    for r in &v {
+        match r {
+            Refusal::Unauthorized
+            | Refusal::State(_)
+            | Refusal::NoPolicy
+            | Refusal::Policy(_)
+            | Refusal::BadPolicy(_)
+            | Refusal::WrongStore
+            | Refusal::BindingMismatch
+            | Refusal::RenewTooEarly
+            | Refusal::NotRenewable
+            | Refusal::PolicyRegression
+            | Refusal::QuorumRequired
+            | Refusal::UnknownSession
+            | Refusal::Denied
+            | Refusal::Expired
+            | Refusal::Replay
+            | Refusal::StaleEpoch
+            | Refusal::StaleLiveness
+            | Refusal::IncarnationMismatch
+            | Refusal::ClockRollback
+            | Refusal::Vault(_)
+            | Refusal::Proxy(_)
+            | Refusal::SourcePaused
+            | Refusal::SourceFrozen
+            | Refusal::Monitor(_)
+            | Refusal::Provider(_)
+            | Refusal::DevelopmentOnly
+            | Refusal::Unavailable => {}
+        }
+    }
+    v
+}
+
+fn bind_faults() -> Vec<BindFault> {
+    let all = vec![
+        BindFault::NotEnrolled,
+        BindFault::SourceUnavailable,
+        BindFault::UnknownIncarnation,
+        BindFault::NotPrepared,
+        BindFault::StaleObservation,
+        BindFault::Mismatch,
+        BindFault::IncompleteIdentity,
+        BindFault::PresentRefused(String::new()),
+    ];
+    for f in &all {
+        match f {
+            BindFault::NotEnrolled
+            | BindFault::SourceUnavailable
+            | BindFault::UnknownIncarnation
+            | BindFault::NotPrepared
+            | BindFault::StaleObservation
+            | BindFault::Mismatch
+            | BindFault::IncompleteIdentity
+            | BindFault::PresentRefused(_)
+            | BindFault::Runtime(_) => {}
+        }
+    }
+    all
+}
+
+#[test]
+fn every_refusal_and_bind_fault_has_its_own_wire_code() {
+    let mut seen: BTreeMap<u16, String> = BTreeMap::new();
+    let mut put = |code: u16, who: String| {
+        if let Some(other) = seen.insert(code, who.clone()) {
+            panic!("wire code {code} is used by both {other} and {who}");
+        }
+    };
+    for r in every_refusal() {
+        put(r.code(), format!("{r:?}"));
+    }
+    // Every other fault of a family that maps one code per fault, and the
+    // provider faults, which share their family's one code.
+    for f in provider_faults() {
+        assert_eq!(Refusal::Provider(f).code(), code_map::PROVIDER, "{f:?}");
+    }
+    for f in bind_faults() {
+        put(f.code(), format!("{f:?}"));
+    }
+}
+
+#[test]
+fn the_family_counts_match_the_fault_enums() {
+    // The last variant's index plus one is the count the const assertions use.
+    assert_eq!(
+        ProxyFault::TooManyOpen as u16 + 1,
+        code_map::PROXY_COUNT,
+        "ProxyFault grew: raise PROXY_COUNT and check the ranges"
+    );
+    assert_eq!(
+        MonitorFault::UnknownGapKind as u16 + 1,
+        code_map::MONITOR_COUNT,
+        "MonitorFault grew: raise MONITOR_COUNT and check the ranges"
+    );
+    assert_eq!(proxy_faults().len() as u16, code_map::PROXY_COUNT);
+    assert_eq!(monitor_faults().len() as u16, code_map::MONITOR_COUNT);
+    // Each fault's code is inside its family's range.
+    for f in proxy_faults() {
+        let c = Refusal::Proxy(f).code();
+        assert!((code_map::PROXY_BASE..code_map::PROXY_BASE + code_map::PROXY_COUNT).contains(&c));
+    }
+    for f in monitor_faults() {
+        let c = Refusal::Monitor(f).code();
+        assert!(
+            (code_map::MONITOR_BASE..code_map::MONITOR_BASE + code_map::MONITOR_COUNT).contains(&c)
+        );
+    }
+}
+
+/// Published codes. A change here is a wire change: record it in
+/// `ccsd/docs/architecture.md` "Refusal codes".
+#[test]
+fn the_published_codes_are_pinned() {
+    let pins: [(Refusal, u16); 12] = [
+        (Refusal::Unauthorized, 1),
+        (Refusal::DevelopmentOnly, 21),
+        (Refusal::Proxy(ProxyFault::NoAdapter), 30),
+        (Refusal::Proxy(ProxyFault::TooManyOpen), 34),
+        (Refusal::SourcePaused, 55),
+        (Refusal::SourceFrozen, 56),
+        (Refusal::Monitor(MonitorFault::UnknownSource), 57),
+        (Refusal::Monitor(MonitorFault::StaleGeneration), 60),
+        (Refusal::Monitor(MonitorFault::TooManyIncidents), 61),
+        (Refusal::Monitor(MonitorFault::UnknownGapKind), 62),
+        (Refusal::Provider(ProviderFault::Unsupported), 63),
+        (Refusal::Unavailable, 99),
+    ];
+    for (r, c) in pins {
+        assert_eq!(r.code(), c, "{r:?}");
+    }
+    assert_eq!(BindFault::NotEnrolled.code(), 100);
+    assert_eq!(BindFault::PresentRefused(String::new()).code(), 107);
+}

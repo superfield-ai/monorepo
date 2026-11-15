@@ -181,11 +181,10 @@ from upstream, does not resolve a tag, and does not ask docker.
   version 0 `fork` path pulls, so only a stored digest runs. This is the gap
   named in section 5. The authorized pull that `layer_cache` and
   `registry_source` implement is a library and is not wired to `fork`.
-- Streaming the task's stdout and stderr. A task's artifacts are its
-  workspace. Read them with `diff` and the workspace directory. Version 1's
-  `logs` stream is a deployed service's redacted output, not a version 0
-  task's: `exec` has no stream either way
-  (`fastenv-wire-event-log-streams`).
+- Streaming the task's stdout and stderr on the version 0 `fork` path. A version 0 task's artifacts are its
+  workspace. Read them with `diff` and the workspace directory: `exec` has no stream. A job on the version 1
+  server is different. Its stdout and stderr are captured and read through the version 1 `logs` stream when the
+  operator configures a `capture` section ("The job output capture", feature `fastenv-ns-job-output-capture`).
 - Egress. A task has loopback only (I-3).
 - Task policy and pricing. Those are Platform's.
 
@@ -1172,6 +1171,10 @@ Without both flags it binds nothing. `FILE` is the operator's JSON (`wire_serve:
   repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
+- `capture`: `max_raw_bytes` (required, above zero), optional `max_public_bytes` (default `max_raw_bytes`) and
+  optional absolute `spool_dir` (default `<state_dir>/state/logs`). It sets `wire_server::LogCapture` on the
+  declared-gap profile with a per-start redaction key, so the daemon advertises `logs` and captures every job's
+  output. Absent: output is drained and discarded and `logs` is not advertised ("The job output capture").
 - `relay`: the bounded TCP relay table, a list of `relay::Declared` entries (feature
   `fastenv-relay-table-in-config`). It is loaded whole with `relay::Declarations::load` when the file is read, so a
   bad table is refused at load with the relay's own refusal name (`operator config: relay: ...`), and an unknown
@@ -1185,8 +1188,37 @@ affected jobs by name.
 
 Implementer defaults, not owner decisions: a pinned tree must hold `/proc`, `/dev` and `/tmp` (an OCI base layer
 does) because creating them would change the verified tree. The held job is found as the child of the job's PID 1
-that still holds the barrier descriptor, because PID 1 also parents the relay agent. The launcher gives the job no
-capture pipe (`Held::output` is `None`), so the log capture sees no output from a fastenv-ns job yet.
+that still holds the barrier descriptor, because PID 1 also parents the relay agent. The daemon-side launcher
+(`NsHold`) gives each held job one pipe for its stdout and stderr and returns the read end in `Held::output`
+("The job output capture").
+
+**The job output capture** (feature `fastenv-ns-job-output-capture`, 15 November 2026). `NsHold::prepare_mounted`
+makes one close-on-exec pipe per held job and hands the write end to the installed `fastenv-ns` as the descriptors 1
+and 2 it is spawned with (`Stdio`), so the job's stdout and stderr both reach it. The launcher is unchanged and
+static, and no loader variable is added. The read end is `Held::output`. The daemon is its only reader:
+`Server::start_capture` runs `Pipeline::pump` on it when the config has a `capture` section, and otherwise drains
+and discards it so a job never blocks on a full pipe. The controller reads the redacted public stream through the
+version 1 `logs` stream with the job token whose grant names that job. A token for another job is `scope-denied`.
+Over the `max_raw_bytes` bound the capture drops with a `spool-full` gap record that counts the bytes it dropped,
+the public stream carries it as a `[fastenv: gap spool-full ..., N bytes not captured]` line, and the job is
+neither killed nor blocked. Anything the launcher itself writes to stdout or stderr is in the same stream.
+
+What ran, on this host with the installed launcher (`FASTENV_HOST_GRANT=1`, real `fastenv serve`, a pinned
+one-layer `/bin/sh` image from the registry stand-in), in `tests/ns_job_output_capture.rs`:
+
+| Test                                                                           | What it shows                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_jobs_stdout_and_stderr_are_read_through_logs_by_its_own_token_and_no_other` | A stdout and a stderr marker are read through `logs`, `logs` is advertised, the stream ends `closed`, another job's token is `scope-denied`, another principal's token and a bad token are refused |
+| `output_over_the_spool_bound_is_a_counted_gap_and_the_job_exits_normally`      | About 400 KB against a 16 KiB bound: the public stream stays bounded, gap lines count more than 100000 dropped bytes, and the job exits with code 0                                                |
+| `defeat_run_a_launcher_with_no_capture_pipe_serves_no_output`                  | With the pipe removed (debug-only `FASTENV_DEFEAT_NS_NO_CAPTURE_PIPE=1`) no marker is served. The marker test run under the same variable fails                                                    |
+| `defeat_run_a_config_with_no_capture_section_serves_no_logs`                   | No `capture` section: `logs` is `false` in the hello, a `logs` open is refused, and the job still runs to exit 0                                                                                   |
+
+Not proven: redaction of a planted secret on the real launcher (`wire_streams.rs` proves it on a fixture
+launcher), a monitor reading the protected raw spool (CCSD's), several processes in one job writing at once, a
+host without this grant, and a reader of one job who is another process of the same uid inside that job's user
+namespace (an accepted boundary, `grant_host.rs`). The other-principal denial in the test is
+`token-audience-mismatch`, because that token is bound to a different process, so it does not reach a scope check.
+The capture is advisory evidence on this development host.
 
 What `serve` does not do, and so is not claimed: it enrolls no caller but one. `Server::authority` enrollment is bound
 to a process identity (uid, pid, start time, cgroup). The one operator command that makes one is

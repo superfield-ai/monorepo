@@ -377,6 +377,40 @@ pub enum Refusal {
     Unavailable,
 }
 
+/// The one table of `RuntimeRefused.code` values, in order. These are refusal
+/// codes, a different number space from wire message types. A family that
+/// maps one code per fault (proxy, monitor) owns `BASE..BASE + COUNT`; the
+/// assertions below fail the build when two ranges overlap or run out of
+/// order. The watcher's faults (`BindFault::code`) start at [`WATCHER_BASE`].
+/// `refusal_codes_tests` lists every refusal and fails on a duplicate.
+pub(crate) mod code_map {
+    /// `ProxyFault` as `PROXY_BASE + index`.
+    pub const PROXY_BASE: u16 = 30;
+    pub const PROXY_COUNT: u16 = 5;
+    pub const SOURCE_PAUSED: u16 = 55;
+    pub const SOURCE_FROZEN: u16 = 56;
+    /// `MonitorFault` as `MONITOR_BASE + index`.
+    pub const MONITOR_BASE: u16 = 57;
+    pub const MONITOR_COUNT: u16 = 6;
+    /// Every `ProviderFault` shares it, the reason names the fault. It was 60,
+    /// which `Monitor(StaleGeneration)` also used.
+    pub const PROVIDER: u16 = 63;
+    pub const UNAVAILABLE: u16 = 99;
+    /// `BindFault` codes, 100 to 107.
+    pub const WATCHER_BASE: u16 = 100;
+
+    const _: () = {
+        assert!(PROXY_BASE + PROXY_COUNT <= SOURCE_PAUSED);
+        assert!(SOURCE_PAUSED < SOURCE_FROZEN);
+        assert!(SOURCE_FROZEN < MONITOR_BASE);
+        assert!(MONITOR_BASE + MONITOR_COUNT <= PROVIDER);
+        assert!(PROVIDER < UNAVAILABLE);
+        assert!(UNAVAILABLE < WATCHER_BASE);
+        // The fixed codes 1 to 21 stay below the proxy range.
+        assert!(21 < PROXY_BASE);
+    };
+}
+
 impl Refusal {
     pub fn code(&self) -> u16 {
         match self {
@@ -401,12 +435,12 @@ impl Refusal {
             Self::ClockRollback => 19,
             Self::Vault(_) => 20,
             Self::DevelopmentOnly => 21,
-            Self::Proxy(f) => 30 + (*f as u16),
-            Self::SourcePaused => 55,
-            Self::SourceFrozen => 56,
-            Self::Monitor(f) => 57 + (*f as u16),
-            Self::Provider(_) => 60,
-            Self::Unavailable => 99,
+            Self::Proxy(f) => code_map::PROXY_BASE + (*f as u16),
+            Self::SourcePaused => code_map::SOURCE_PAUSED,
+            Self::SourceFrozen => code_map::SOURCE_FROZEN,
+            Self::Monitor(f) => code_map::MONITOR_BASE + (*f as u16),
+            Self::Provider(_) => code_map::PROVIDER,
+            Self::Unavailable => code_map::UNAVAILABLE,
         }
     }
 }
@@ -2135,3 +2169,6 @@ mod tests;
 #[cfg(test)]
 #[path = "lease_tests.rs"]
 mod lease_tests;
+#[cfg(test)]
+#[path = "refusal_codes_tests.rs"]
+mod refusal_codes_tests;
