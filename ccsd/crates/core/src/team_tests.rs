@@ -1171,3 +1171,78 @@ fn a_software_bundle_never_claims_hardware() {
     assert_eq!(v.tier, ApproverTier::Software);
     assert_ne!(v.tier, ApproverTier::Hardware);
 }
+
+// ---- findings of the independent crypto review --------------------------------
+
+#[test]
+fn a_rekeyed_approver_must_prove_the_new_key_not_just_sign_with_the_old_one() {
+    for defeat_proof in [false, true] {
+        let e = env();
+        let rt = e.fresh();
+        let t = approvers(&["alice", "bob", "carol"]);
+        bootstrap(&rt, &t, 2);
+        let new_bob = SoftwareApprover::generate("bob").unwrap();
+        let next = roster_of(2, 2, &[&t[0], &new_bob, &t[2]], &[]);
+        let s = spec(ApprovalAction::RosterChange, next.encode());
+        // Bob signs with the OLD key only: quorum, but no proof of the new key.
+        let req = rt.approval_request(ADMIN, &s).unwrap();
+        let by: Vec<&SoftwareApprover> = if defeat_proof {
+            vec![&t[0], &new_bob]
+        } else {
+            vec![&t[0], &t[1]]
+        };
+        let r = rt.approval_execute(ADMIN, &bundle(&req, &s.payload, &by));
+        if defeat_proof {
+            // The new key signs: that is the proof, and alice is the quorum
+            // together with carol below. Alice and the new key alone are one
+            // current approver short.
+            assert_eq!(r.unwrap_err(), fault(ApprovalFault::BelowQuorum));
+        } else {
+            assert_eq!(r.unwrap_err(), fault(ApprovalFault::PossessionMissing));
+        }
+        let req = rt.approval_request(ADMIN, &s).unwrap();
+        let out = rt
+            .approval_execute(ADMIN, &bundle(&req, &s.payload, &[&t[0], &t[2], &new_bob]))
+            .unwrap();
+        assert_eq!(out.roster_epoch, 2);
+    }
+}
+
+#[test]
+fn identifiers_with_control_characters_are_refused_and_escaped() {
+    let mut r = fixed_request(ApprovalAction::PolicyApply);
+    r.target = "policy\nrecipient_key_hash: none".into();
+    assert_eq!(
+        ApprovalRequest::decode(&r.encode()),
+        Err(ApprovalFault::Malformed)
+    );
+    let mut r = fixed_request(ApprovalAction::PolicyApply);
+    r.requester_id = "ops\u{1b}[2J".into();
+    assert_eq!(
+        ApprovalRequest::decode(&r.encode()),
+        Err(ApprovalFault::Malformed)
+    );
+    // A request that never went through decode still renders escaped.
+    let mut r = fixed_request(ApprovalAction::PolicyApply);
+    r.target = "a\nb".into();
+    let shown = render_request(&r, &[]).unwrap();
+    assert!(shown.contains("target: a\\nb"), "{shown}");
+    assert_eq!(
+        shown.lines().filter(|l| l.starts_with("target: ")).count(),
+        1
+    );
+}
+
+#[test]
+fn a_key_file_another_account_can_read_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k");
+    let a = SoftwareApprover::generate("alice").unwrap();
+    a.save(&path).unwrap();
+    assert!(SoftwareApprover::load("alice", &path).is_ok());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(
+        SoftwareApprover::load("alice", &path).err(),
+        Some(ApprovalFault::Malformed)
+    );
+}

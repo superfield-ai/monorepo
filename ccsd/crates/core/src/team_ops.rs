@@ -277,10 +277,6 @@ impl Inner {
     fn defeat_quorum(&self) -> bool {
         self.cfg.defeat_approval_quorum
     }
-    #[cfg(not(test))]
-    fn defeat_quorum(&self) -> bool {
-        false
-    }
 
     #[cfg(test)]
     fn defeat_stale_check(&self) -> bool {
@@ -324,9 +320,11 @@ impl Inner {
             ApprovalAction::RosterChange => Some(Roster::decode(&bundle.payload).map_err(A)?),
             _ => None,
         };
-        let defeat = approval::VerifyOptions {
+        let defeat = VerifyOptions::default();
+        #[cfg(test)]
+        let defeat = VerifyOptions {
             defeat_quorum: self.defeat_quorum(),
-            ..VerifyOptions::default()
+            ..defeat
         };
         let verified = match (&self.team.roster, &proposed) {
             (None, Some(new)) if req.action == ApprovalAction::RosterChange => {
@@ -406,9 +404,9 @@ impl Inner {
                             .entries
                             .iter()
                             .any(|o| o.id == e.id && o.public_key == e.public_key && !o.revoked);
-                        let proved =
-                            verified.signers.contains(&e.id) || verified.proven.contains(&e.id);
-                        if !unchanged && !proved {
+                        // A new or re-keyed approver proves possession of the
+                        // NEW key. A signature with the old key does not.
+                        if !unchanged && !verified.proven.contains(&e.id) {
                             return Err(A(ApprovalFault::PossessionMissing));
                         }
                     }

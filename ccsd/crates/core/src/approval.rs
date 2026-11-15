@@ -222,10 +222,16 @@ impl ApprovalRequest {
         let nonce = f.fixed()?;
         let action = ApprovalAction::from_u8(f.u8()?).ok_or(CodecError::Shape)?;
         let target = f.text(MAX_ID_BYTES)?.to_string();
+        if target.chars().any(char::is_control) {
+            return Err(CodecError::Shape);
+        }
         let target_version = f.u64()?;
         let expected_base_hash = f.fixed()?;
         let payload_hash = f.fixed()?;
         let requester_id = f.text(MAX_ID_BYTES)?.to_string();
+        if requester_id.chars().any(char::is_control) {
+            return Err(CodecError::Shape);
+        }
         let requester_assurance = f.u8()?;
         let policy_epoch = f.u64()?;
         let roster_epoch = f.u64()?;
@@ -335,6 +341,15 @@ impl SoftwareApprover {
 
     /// Reads the key file.
     pub fn load(id: &str, path: &Path) -> Result<Self, ApprovalFault> {
+        use std::os::unix::fs::PermissionsExt;
+        // A key another account can read is not a key this approver holds.
+        let mode = std::fs::metadata(path)
+            .map_err(|_| ApprovalFault::Malformed)?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(ApprovalFault::Malformed);
+        }
         let text =
             Zeroizing::new(std::fs::read_to_string(path).map_err(|_| ApprovalFault::Malformed)?);
         let raw = Zeroizing::new(hex::decode(text.trim()).map_err(|_| ApprovalFault::Malformed)?);
@@ -352,9 +367,15 @@ impl SoftwareApprover {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        f.write_all(hexed.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()
+        let written = f
+            .write_all(hexed.as_bytes())
+            .and_then(|_| f.write_all(b"\n"))
+            .and_then(|_| f.sync_all());
+        if written.is_err() {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+        }
+        written
     }
 }
 
@@ -517,7 +538,7 @@ impl Roster {
             if e.tier == ApproverTier::Hardware {
                 return Err(ApprovalFault::HardwareUnsupported);
             }
-            if e.id.is_empty() || e.id.len() > MAX_ID_BYTES {
+            if e.id.is_empty() || e.id.len() > MAX_ID_BYTES || e.id.chars().any(char::is_control) {
                 return Err(ApprovalFault::BadRoster);
             }
             if VerifyingKey::from_sec1_bytes(&e.public_key).is_err() {
@@ -631,6 +652,7 @@ pub struct Verified {
 /// feature.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyOptions<'a> {
+    #[cfg(test)]
     pub defeat_quorum: bool,
     /// The roster a roster change proposes. A signer it enrolls with its own
     /// key and the current roster does not is a possession proof.
@@ -699,7 +721,11 @@ pub fn verify_bundle(
     }
     signers.sort();
     proven.sort();
-    let needed = if opts.defeat_quorum {
+    #[cfg(test)]
+    let defeat = opts.defeat_quorum;
+    #[cfg(not(test))]
+    let defeat = false;
+    let needed = if defeat {
         1
     } else if opts.bootstrap {
         roster.entries.iter().filter(|e| !e.revoked).count()
@@ -735,6 +761,20 @@ pub fn check_window(request: &ApprovalRequest, now: u64) -> Result<(), ApprovalF
     Ok(())
 }
 
+/// `s` with every control character escaped, so a request cannot move the
+/// cursor or forge a line in an approver's terminal.
+fn printable(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 /// What an approver sees before signing: every security-relevant field, one
 /// per line. The approver CLI prints it. It verifies the payload hash first.
 pub fn render_request(request: &ApprovalRequest, payload: &[u8]) -> Result<String, ApprovalFault> {
@@ -749,7 +789,7 @@ pub fn render_request(request: &ApprovalRequest, payload: &[u8]) -> Result<Strin
         s.push('\n');
     };
     line("action", format!("{:?}", request.action));
-    line("target", request.target.clone());
+    line("target", printable(&request.target));
     line("target_version", request.target_version.to_string());
     line(
         "expected_base_hash",
@@ -757,7 +797,7 @@ pub fn render_request(request: &ApprovalRequest, payload: &[u8]) -> Result<Strin
     );
     line("payload_hash", hex::encode(request.payload_hash));
     line("payload_bytes", payload.len().to_string());
-    line("requester", request.requester_id.clone());
+    line("requester", printable(&request.requester_id));
     line(
         "requester_assurance",
         request.requester_assurance.to_string(),

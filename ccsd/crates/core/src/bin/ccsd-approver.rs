@@ -6,7 +6,7 @@
 //!     --entry ID:PUBKEY_HEX130 [--entry ...] [--revoked ID ...] --out FILE
 //! ccsd-approver show --request FILE --payload FILE [--current-payload FILE]
 //! ccsd-approver sign --id ID --key FILE --request FILE --payload FILE
-//!     --out FILE [--yes]
+//!     [--current-payload FILE] --out FILE [--yes]
 //! ccsd-approver bundle --request FILE --payload FILE --sig FILE ... --out FILE
 //! ```
 //!
@@ -37,7 +37,7 @@ const USAGE: &str = "usage:
   ccsd-approver keygen --id ID --key FILE
   ccsd-approver roster --store HEX32 --epoch N --threshold M --entry ID:PUBKEY_HEX [--entry ...] [--revoked ID ...] --out FILE
   ccsd-approver show --request FILE --payload FILE [--current-payload FILE]
-  ccsd-approver sign --id ID --key FILE --request FILE --payload FILE --out FILE [--yes]
+  ccsd-approver sign --id ID --key FILE --request FILE --payload FILE [--current-payload FILE] --out FILE [--yes]
   ccsd-approver bundle --request FILE --payload FILE --sig FILE [--sig FILE ...] --out FILE";
 
 enum Failure {
@@ -178,6 +178,48 @@ fn view(
     Ok(s)
 }
 
+/// What `sign` refuses to put a key to: an action core does not execute, a
+/// payload that does not decode as that action's schema, and a supplied
+/// current policy that is not the state the request is bound to.
+fn payload_signable(
+    request: &ApprovalRequest,
+    payload: &[u8],
+    current: Option<&[u8]>,
+) -> Result<(), Failure> {
+    use ccsd_core::approval::{hash, ApprovalAction as A};
+    match request.action {
+        A::PolicyApply => {
+            fault(
+                Policy::decode(payload)
+                    .map(|_| ())
+                    .map_err(|_| ccsd_core::approval::ApprovalFault::BadPayload),
+            )?;
+            match current {
+                Some(c) if hash(c) != request.expected_base_hash => {
+                    return Err(Fail(
+                        "refused: --current-payload is not the policy this request is bound to"
+                            .into(),
+                    ))
+                }
+                None => eprintln!(
+                    "warning: no --current-payload, so no difference from the current policy is shown"
+                ),
+                _ => {}
+            }
+            Ok(())
+        }
+        A::RosterChange => fault(Roster::decode(payload).map(|_| ())),
+        A::Export => {
+            if payload.is_empty() {
+                Ok(())
+            } else {
+                fault(Err(ccsd_core::approval::ApprovalFault::BadPayload))
+            }
+        }
+        _ => fault(Err(ccsd_core::approval::ApprovalFault::UnsupportedAction)),
+    }
+}
+
 fn run(args: Vec<String>) -> Result<(), Failure> {
     let Some(cmd) = args.first().cloned() else {
         return Err(Usage("no command".into()));
@@ -255,8 +297,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let payload = read(&a.one("--payload")?)?;
             // The payload must hash to the signed digest before anything is
             // shown as signable. The window is checked against this clock.
-            let shown = view(&req, &payload, None)?;
+            let current = a.opt("--current-payload").map(|p| read(&p)).transpose()?;
+            let shown = view(&req, &payload, current.as_deref())?;
             fault(ccsd_core::approval::check_window(&req, now()))?;
+            payload_signable(&req, &payload, current.as_deref())?;
             print!("{shown}");
             if !a.has("--yes") {
                 eprint!("sign this request as {id}? type yes: ");

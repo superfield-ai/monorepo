@@ -921,6 +921,11 @@ impl Replay {
                 {
                     return Err(corrupt("policy epoch did not advance"));
                 }
+                // Once a team policy governs, only an approved bundle
+                // (`TeamApproval`) changes it (ADR 0001).
+                if self.policy.as_ref().is_some_and(|c| c.mode == Mode::Team) {
+                    return Err(corrupt("plain policy apply after a team policy"));
+                }
                 self.policy = Some(p);
             }
             Event::SessionPrepared(rec) => {
