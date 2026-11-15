@@ -736,9 +736,9 @@ fn rotate_receipt_key(defeat: bool) -> (Stale, Vec<String>) {
     if !defeat {
         // The new key lifts it.
         a.receipt_head(SEED_A2, KEY_A2);
-        let (ack, head_now) = a.status();
-        assert_eq!(ack, head_now);
-        assert!(head_now >= head);
+        // The receipt's own audit record may sit above it.
+        let (ack, _) = a.status();
+        assert!(ack >= head, "the new key's receipt did not advance");
         assert_ne!(a.grant_code(), 22, "the new key did not lift the denial");
         // Only the pin set changed: same store, incarnation, KEK, value.
         assert_eq!(others(&a), before, "another authority changed");
