@@ -1,5 +1,5 @@
 //! The operator seal service (ADR 0022): `ccsd-seal-service --dir DIR --socket
-//! PATH [--allow-uid UID]`.
+//! PATH [--allow-uid UID] [--socket-gid GID]`.
 //!
 //! It holds the KEK in `DIR` (mode 0700, created on the first start) and wraps
 //! and unwraps data keys for ccsd over a Unix socket, only for an instance
@@ -16,6 +16,7 @@ use ccsd_core::operator_seal::SealService;
 fn run() -> Result<(), String> {
     let mut dir = None;
     let mut socket = None;
+    let mut gid: Option<u32> = None;
     // SAFETY: getuid cannot fail.
     let mut uid = unsafe { libc::getuid() };
     #[cfg(feature = "test-defeat-seal-service-binding")]
@@ -30,6 +31,7 @@ fn run() -> Result<(), String> {
         match a.as_str() {
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--socket" => socket = Some(PathBuf::from(value()?)),
+            "--socket-gid" => gid = Some(value()?.parse().map_err(|_| "--socket-gid needs a GID")?),
             "--allow-uid" => uid = value()?.parse().map_err(|_| "--allow-uid needs a UID")?,
             #[cfg(feature = "test-defeat-seal-service-binding")]
             "--test-defeat-binding-check" => defeat = true,
@@ -37,7 +39,10 @@ fn run() -> Result<(), String> {
         }
     }
     let (Some(dir), Some(socket)) = (dir, socket) else {
-        return Err("usage: ccsd-seal-service --dir DIR --socket PATH [--allow-uid UID]".into());
+        return Err(
+            "usage: ccsd-seal-service --dir DIR --socket PATH [--allow-uid UID] [--socket-gid GID]"
+                .into(),
+        );
     };
     #[cfg_attr(not(feature = "test-defeat-seal-service-binding"), allow(unused_mut))]
     let mut svc =
@@ -50,9 +55,17 @@ fn run() -> Result<(), String> {
         let _ = std::fs::remove_file(&socket);
         std::os::unix::net::UnixListener::bind(&socket).map_err(|e| format!("bind: {e}"))?
     };
-    std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .map_err(|e| e.to_string())?;
+    // 0600 by default. With --socket-gid the group may connect (mode 0660) so a
+    // core under another UID in that group can reach the service (ADR 0037).
+    ccsd_core::operator_seal::set_socket_access(&socket, gid).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    // The public key is not a secret. Core pins it as --seal-service-key.
+    let key: String = svc
+        .public_key()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    eprintln!("ccsd-seal-service: public key {key}");
     eprintln!("ccsd-seal-service: listening on {}", socket.display());
     ccsd_core::operator_seal::serve(
         listener,

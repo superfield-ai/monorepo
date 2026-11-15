@@ -193,7 +193,7 @@ pub(super) fn open_seal(cfg: &Config) -> Result<DynSeal, SealError> {
     match &cfg.seal_service {
         Some(sock) => {
             let instance = operator_seal::load_instance(&cfg.dir, false)?;
-            match OperatorSeal::connect_unix(sock, instance) {
+            match OperatorSeal::connect_peer(sock, instance, &cfg.seal_peer) {
                 Ok(s) => Ok(Box::new(s)),
                 #[cfg(any(test, feature = "test-defeat-seal-fallback"))]
                 Err(_) if cfg.defeat_seal_fallback => {
@@ -210,7 +210,7 @@ pub(super) fn open_seal(cfg: &Config) -> Result<DynSeal, SealError> {
 pub(super) fn open_seal_for_erase(cfg: &Config) -> Option<OperatorSeal> {
     let sock = cfg.seal_service.as_ref()?;
     let instance = operator_seal::load_instance(&cfg.dir, false).ok()?;
-    OperatorSeal::connect_unix(sock, instance).ok()
+    OperatorSeal::connect_peer(sock, instance, &cfg.seal_peer).ok()
 }
 
 /// Verifies the vault against the journal. Called by `Runtime::open` before it
@@ -430,7 +430,7 @@ impl Runtime {
         let (seal, kek_path): (DynSeal, PathBuf) = match &g.cfg.seal_service {
             Some(sock) => {
                 let seal = operator_seal::load_instance(&g.cfg.dir, true)
-                    .and_then(|id| OperatorSeal::connect_unix(sock, id))
+                    .and_then(|id| OperatorSeal::connect_peer(sock, id, &g.cfg.seal_peer))
                     .and_then(|s| s.register(g.cfg.store_id, g.incarnation).map(|_| s))
                     .map_err(|e| vf(VaultFault::Seal(e)));
                 let path = g.cfg.dir.join(operator_seal::INSTANCE_FILE);
@@ -743,9 +743,7 @@ impl Runtime {
                 value,
             }),
             Err(f) => {
-                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
-                    g.vault_poisoned = true;
-                }
+                g.poison_vault(broker_uid, &f);
                 Err(vf(f))
             }
         }
@@ -873,8 +871,8 @@ impl Runtime {
                 if cfg.dir.join(operator_seal::INSTANCE_FILE).exists() {
                     return Err(vf(VaultFault::TargetNotEmpty));
                 }
-                let s =
-                    OperatorSeal::connect_unix(sock, prior).map_err(|e| vf(VaultFault::Seal(e)))?;
+                let s = OperatorSeal::connect_peer(sock, prior, &cfg.seal_peer)
+                    .map_err(|e| vf(VaultFault::Seal(e)))?;
                 (Box::new(s), Some(prior))
             }
         };
@@ -987,7 +985,7 @@ impl Runtime {
                     return Err(vf(VaultFault::PriorSealRequired));
                 }
                 let new = operator_seal::store_instance(&cfg.dir, new_instance)
-                    .and_then(|_| OperatorSeal::connect_unix(sock, new_instance))
+                    .and_then(|_| OperatorSeal::connect_peer(sock, new_instance, &cfg.seal_peer))
                     .and_then(|s| s.register_restore(cfg.store_id, new_inc, prior).map(|_| s))
                     .map_err(|e| vf(VaultFault::Seal(e)))?;
                 let next = old.resealed_for(seal.as_ref(), &new, new_inc).map_err(vf)?;

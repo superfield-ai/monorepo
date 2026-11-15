@@ -310,7 +310,7 @@ impl Inner {
             }
             SealTarget::Operator { socket } => {
                 let seal = operator_seal::load_instance(&self.cfg.dir, true)
-                    .and_then(|id| OperatorSeal::connect_unix(socket, id))
+                    .and_then(|id| OperatorSeal::connect_peer(socket, id, &self.cfg.seal_peer))
                     .and_then(|s| s.register(self.cfg.store_id, self.incarnation).map(|_| s))
                     .map_err(|e| vf(VaultFault::Seal(e)))?;
                 Box::new(seal)

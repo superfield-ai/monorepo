@@ -201,7 +201,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
-[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] [--seal-service SOCKET] \
+[--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] [--seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64]] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
@@ -227,6 +227,8 @@ struct StoreArgs {
     kek_dir: Option<PathBuf>,
     /// The operator seal service's socket (ADR 0022).
     seal_service: Option<PathBuf>,
+    /// Who core accepts behind the seal socket (ADR 0037).
+    seal_peer: ccsd_core::operator_seal::SealPeer,
     admins: BTreeSet<u32>,
     responders: BTreeSet<u32>,
     /// UIDs of the optional MCP interface (ADR 0016).
@@ -443,6 +445,45 @@ fn hardened_install_check(args: &Args) -> Result<(), String> {
     ccsd_core::install::enforce(&spec, &facts)
 }
 
+/// Who core accepts behind `--seal-service` (ADR 0037). The hardened profile
+/// takes the UID from `--service-uid` and requires the pinned service key.
+/// Elsewhere the UID is `--seal-service-uid` or this process's own, and the
+/// key is optional.
+fn seal_peer_of(
+    profile: Profile,
+    service_uid: Option<u32>,
+    has_service: bool,
+    uid: Option<u32>,
+    key: Option<[u8; 32]>,
+) -> Result<ccsd_core::operator_seal::SealPeer, String> {
+    use ccsd_core::operator_seal::SealPeer;
+    if !has_service {
+        if uid.is_some() || key.is_some() {
+            return Err("--seal-service-uid and --seal-service-key need --seal-service".into());
+        }
+        return Ok(SealPeer::own());
+    }
+    if profile == Profile::Hardened {
+        let svc = service_uid
+            .ok_or("hardened startup aborted: --profile hardened needs --service-uid")?;
+        if uid.is_some_and(|u| u != svc) {
+            return Err("--seal-service-uid differs from --service-uid".into());
+        }
+        let key = key.ok_or(
+            "hardened startup aborted: seal-service-authenticated: --seal-service needs \
+             --seal-service-key (the service's pinned public key)",
+        )?;
+        return Ok(SealPeer {
+            uid: svc,
+            key: Some(key),
+        });
+    }
+    Ok(SealPeer {
+        uid: uid.unwrap_or_else(|| SealPeer::own().uid),
+        key,
+    })
+}
+
 fn uid(flag: &str, v: &str) -> Result<u32, String> {
     v.parse().map_err(|_| format!("{flag}: invalid UID {v:?}"))
 }
@@ -491,6 +532,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut create_store = false;
     let mut kek_dir = None;
     let mut seal_service = None;
+    let mut seal_service_uid: Option<u32> = None;
+    let mut seal_service_key: Option<[u8; 32]> = None;
     let mut admins = BTreeSet::new();
     let mut responders = BTreeSet::new();
     let mut mcp_peers = BTreeSet::new();
@@ -592,6 +635,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 seal_service = Some(PathBuf::from(v));
                 store_flags.push("--seal-service");
+            }
+            "--seal-service-uid" => {
+                seal_service_uid = Some(uid("--seal-service-uid", &value()?)?);
+                store_flags.push("--seal-service-uid");
+            }
+            "--seal-service-key" => {
+                seal_service_key = Some(hex32("--seal-service-key", &value()?)?);
+                store_flags.push("--seal-service-key");
             }
             "--admin" => {
                 admins.insert(uid("--admin", &value()?)?);
@@ -957,6 +1008,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             if monitors.is_empty() && monitor_bin.is_some() {
                 return Err("--monitor-bin needs a --monitor".into());
             }
+            let seal_peer = seal_peer_of(
+                profile,
+                service_uid,
+                seal_service.is_some(),
+                seal_service_uid,
+                seal_service_key,
+            )?;
             audit.check(&allowed_uids, profile)?;
             if fastenv.is_none() {
                 if let Some(w) = proxy_workloads.iter().find(|w| w.fastenv_service.is_some()) {
@@ -977,6 +1035,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 mode,
                 kek_dir,
                 seal_service,
+                seal_peer,
                 admins,
                 responders,
                 mcp_peers,
@@ -1091,6 +1150,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
         cfg.kek_dir = k;
     }
     cfg.seal_service = s.seal_service;
+    cfg.seal_peer = s.seal_peer;
     cfg.admins = s.admins;
     cfg.responders = s.responders;
     cfg.mcp_peers = s.mcp_peers;

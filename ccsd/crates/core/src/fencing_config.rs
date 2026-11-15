@@ -9,6 +9,8 @@
 //!   "quorum": {"threshold": 2, "keys": [{"key_id": "...", "public_key": "..."}]},
 //!   "max_credential_lifetime_secs": 900,
 //!   "seal_socket": "/path/seal.sock",
+//!   "seal_service_uid": 990,
+//!   "seal_service_key": "<64 hex>",
 //!   "provider_dir": "/path/providers",
 //!   "gateway_dir": "/path/gateway",
 //!   "old_instance": "<32 hex>",
@@ -24,6 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::fencing::{FenceConfig, FencingMode, LocalItem1, Roster};
+use crate::operator_seal::SealPeer;
 use crate::platform::Profile;
 use crate::receipt::PinnedKey;
 use crate::runtime::FencingSetup;
@@ -50,6 +53,13 @@ struct File {
     quorum: QuorumFile,
     max_credential_lifetime_secs: u64,
     seal_socket: PathBuf,
+    /// The UID of the seal service (ADR 0037). Needed by the hardened profile.
+    #[serde(default)]
+    seal_service_uid: Option<u32>,
+    /// The seal service's Ed25519 public key, 64 hex digits. Needed by the
+    /// hardened profile.
+    #[serde(default)]
+    seal_service_key: Option<String>,
     provider_dir: PathBuf,
     gateway_dir: PathBuf,
     old_instance: String,
@@ -95,6 +105,25 @@ pub fn load(path: &Path, profile: Profile) -> Result<FencingSetup, String> {
     if old_instance == new_instance {
         return Err("--fencing-config: old_instance and new_instance are the same".into());
     }
+    let seal_peer = match (f.seal_service_uid, &f.seal_service_key) {
+        (Some(uid), Some(k)) => SealPeer {
+            uid,
+            key: Some(hex_fixed::<32>("seal_service_key", k)?),
+        },
+        _ if profile == Profile::Hardened => {
+            return Err(
+                "--fencing-config: the hardened profile needs seal_service_uid and \
+                 seal_service_key (the seal service must be authenticated)"
+                    .into(),
+            )
+        }
+        (None, None) => SealPeer::own(),
+        _ => {
+            return Err(
+                "--fencing-config: seal_service_uid and seal_service_key go together".into(),
+            )
+        }
+    };
     Ok(FencingSetup {
         config: FenceConfig::new(
             profile,
@@ -105,6 +134,7 @@ pub fn load(path: &Path, profile: Profile) -> Result<FencingSetup, String> {
         ),
         item1: LocalItem1 {
             seal_socket: f.seal_socket,
+            seal_peer,
             provider_dir: f.provider_dir,
             gateway_dir: f.gateway_dir,
         },
@@ -131,9 +161,10 @@ mod tests {
         );
         format!(
             r#"{{"mode":"manual","infrastructure_keys":[{k}],"quorum":{{"threshold":1,"keys":[{k}]}},
-            "max_credential_lifetime_secs":900,"seal_socket":"/s","provider_dir":"/p","gateway_dir":"/g",
+            "max_credential_lifetime_secs":900,"seal_socket":"/s","seal_service_uid":990,"seal_service_key":"{key}","provider_dir":"/p","gateway_dir":"/g",
             "old_instance":"{old}","new_instance":"{}"}}"#,
-            "bb".repeat(16)
+            "bb".repeat(16),
+            key = "03".repeat(32)
         )
     }
 
@@ -150,5 +181,22 @@ mod tests {
         assert!(load(&short, Profile::Hardened).is_err());
         let junk = file(d.path(), "{}");
         assert!(load(&junk, Profile::Hardened).is_err());
+    }
+
+    #[test]
+    fn the_hardened_profile_needs_an_authenticated_seal_service() {
+        let d = tempfile::tempdir().unwrap();
+        let bare = good(&"aa".repeat(16))
+            .replace(r#""seal_service_uid":990,"#, "")
+            .replace(&format!(r#""seal_service_key":"{}","#, "03".repeat(32)), "");
+        let p = file(d.path(), &bare);
+        let e = load(&p, Profile::Hardened).err().unwrap();
+        assert!(e.contains("seal_service_uid"), "{e}");
+        // Development accepts it and takes the current UID with no pinned key.
+        let s = load(&p, Profile::Development).unwrap();
+        assert_eq!(s.item1.seal_peer, SealPeer::own());
+        let full = load(&file(d.path(), &good(&"aa".repeat(16))), Profile::Hardened).unwrap();
+        assert_eq!(full.item1.seal_peer.uid, 990);
+        assert_eq!(full.item1.seal_peer.key, Some([3; 32]));
     }
 }

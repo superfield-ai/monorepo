@@ -556,6 +556,7 @@ fn pair(tag: u8, mode: FencingMode, lifetime: u64, defeat: bool) -> Pair {
             lifetime,
         ),
         item1: LocalItem1 {
+            seal_peer: ccsd_core::operator_seal::SealPeer::own(),
             seal_socket: svc_sock.clone(),
             provider_dir: providers.clone(),
             gateway_dir: gateway.clone(),
@@ -760,7 +761,9 @@ fn after_activation(p: Pair, first_alarm: u64, mut v: Verifier, via_unfenced: bo
         matches!(&m, Message::RuntimeRefused { reason, .. } if reason.contains("AuthorizationDenied")),
         "A at the seal service: {m:?}"
     );
-    let old_seal = OperatorSeal::connect_unix(&p.setup.item1.seal_socket, p.old).unwrap();
+    let old_seal =
+        OperatorSeal::connect_unix(&p.setup.item1.seal_socket, p.old, unsafe { libc::getuid() })
+            .unwrap();
     assert!(
         old_seal.register(p.store, 1).is_err(),
         "A's instance is revoked"

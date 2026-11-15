@@ -302,9 +302,7 @@ impl Inner {
                 Ok((version, verifier))
             }
             Err(f) => {
-                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
-                    g.vault_poisoned = true;
-                }
+                g.poison_vault(uid, &f);
                 Err(Refusal::Vault(f))
             }
         }

@@ -58,6 +58,10 @@ const OP_SEAL: u8 = 5;
 const OP_UNSEAL: u8 = 6;
 const OP_PING: u8 = 7;
 const OP_REGISTER_RESTORE: u8 = 8;
+/// The service proves its pinned key over a fresh nonce (ADR 0037).
+const OP_HELLO: u8 = 14;
+const SERVICE_KEY_FILE: &str = "service.key";
+const HELLO_CONTEXT: &[u8] = b"ccsd-seal-hello-v1\0";
 
 fn status_of(e: SealError) -> u8 {
     match e {
@@ -66,6 +70,8 @@ fn status_of(e: SealError) -> u8 {
         SealError::InvalidBinding => 3,
         SealError::CorruptBlob => 4,
         SealError::DuplicateEnrollment => 5,
+        // Raised by the client only. The service never answers with it.
+        SealError::ServiceNotAuthenticated => 1,
     }
 }
 
@@ -124,6 +130,8 @@ pub struct SealService {
     inner: SoftwareSeal,
     dir: PathBuf,
     registry: Mutex<HashMap<[u8; 16], Registration>>,
+    /// The Ed25519 key that proves this service to core (ADR 0037).
+    identity: ring::signature::Ed25519KeyPair,
     /// Test-only: skip the registry check, to show what it prevents.
     #[cfg(feature = "test-defeat-seal-service-binding")]
     pub defeat_binding_check: bool,
@@ -140,13 +148,23 @@ impl SealService {
             SoftwareSeal::create(dir)?
         };
         let registry = load_registry(&dir.join(REGISTRY_FILE))?;
+        let identity = load_identity(&dir.join(SERVICE_KEY_FILE))?;
         Ok(SealService {
             inner,
             dir: dir.to_path_buf(),
             registry: Mutex::new(registry),
+            identity,
             #[cfg(feature = "test-defeat-seal-service-binding")]
             defeat_binding_check: false,
         })
+    }
+
+    /// The public key core pins as `--seal-service-key` (ADR 0037).
+    pub fn public_key(&self) -> [u8; 32] {
+        use ring::signature::KeyPair;
+        let mut k = [0u8; 32];
+        k.copy_from_slice(self.identity.public_key().as_ref());
+        k
     }
 
     fn defeat(&self) -> bool {
@@ -215,6 +233,12 @@ impl SealService {
             OP_PING => {
                 f.finish().map_err(bad)?;
                 Ok(vec![])
+            }
+            OP_HELLO => {
+                let nonce: [u8; 32] = f.fixed().map_err(bad)?;
+                f.finish().map_err(bad)?;
+                let sig = self.identity.sign(&hello_message(&nonce, &instance));
+                Ok(vec![codec::bytes(sig.as_ref())])
             }
             OP_INFO => {
                 f.finish().map_err(bad)?;
@@ -385,6 +409,46 @@ impl SealService {
     }
 }
 
+fn hello_message(nonce: &[u8; 32], instance: &[u8; 16]) -> Vec<u8> {
+    let mut m = HELLO_CONTEXT.to_vec();
+    m.extend_from_slice(nonce);
+    m.extend_from_slice(instance);
+    m
+}
+
+/// Reads the service's signing key, creating it (PKCS#8, mode 0600) on the
+/// first start. A key file others can read is refused.
+fn load_identity(path: &Path) -> Result<ring::signature::Ed25519KeyPair, SealError> {
+    use ring::signature::Ed25519KeyPair;
+    match fs::read(path) {
+        Ok(b) => {
+            let mode = fs::metadata(path)
+                .map_err(|_| SealError::Unavailable)?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(SealError::Unavailable);
+            }
+            Ed25519KeyPair::from_pkcs8(&b).map_err(|_| SealError::Unavailable)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .map_err(|_| SealError::Unavailable)?;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|_| SealError::Unavailable)?;
+            f.write_all(doc.as_ref())
+                .and_then(|_| f.sync_all())
+                .map_err(|_| SealError::Unavailable)?;
+            Ed25519KeyPair::from_pkcs8(doc.as_ref()).map_err(|_| SealError::Unavailable)
+        }
+        Err(_) => Err(SealError::Unavailable),
+    }
+}
+
 fn load_registry(path: &Path) -> Result<HashMap<[u8; 16], Registration>, SealError> {
     let mut out = HashMap::new();
     let mut f = match File::open(path) {
@@ -468,6 +532,40 @@ impl Drop for ServiceHandle {
     }
 }
 
+fn instance_of(request: &[u8]) -> Result<[u8; 16], SealError> {
+    let bad = |_| SealError::CorruptBlob;
+    let v = codec::decode_canonical(request, MAX_FRAME).map_err(bad)?;
+    let mut f = Fields::new(&v).map_err(bad)?;
+    f.u8().map_err(bad)?;
+    f.fixed().map_err(bad)
+}
+
+fn is_hello(request: &[u8]) -> bool {
+    codec::decode_canonical(request, MAX_FRAME)
+        .ok()
+        .and_then(|v| Fields::new(&v).ok().and_then(|mut f| f.u8().ok()))
+        == Some(OP_HELLO)
+}
+
+/// Opens the socket to a group (ADR 0037): owner and group may connect, the
+/// peer UID check still decides who is answered. `None` keeps it 0600.
+pub fn set_socket_access(socket: &Path, gid: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let mode = match gid {
+        Some(g) => {
+            let c = std::ffi::CString::new(socket.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            // SAFETY: `c` is a valid NUL-terminated path. uid -1 leaves the owner.
+            if unsafe { libc::chown(c.as_ptr(), u32::MAX, g) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            0o660
+        }
+        None => 0o600,
+    };
+    fs::set_permissions(socket, fs::Permissions::from_mode(mode))
+}
+
 /// Binds `socket` (mode 0600) and serves `service` on a thread. Only a peer
 /// whose kernel UID is `allowed_uid` is answered.
 pub fn spawn(
@@ -508,8 +606,12 @@ pub fn serve(
                         Ok(p) if p.uid == allowed_uid => {}
                         _ => return,
                     }
-                    if let Ok(req) = read_frame(&mut s) {
-                        let _ = write_frame(&mut s, &svc.handle(&req));
+                    // At most a hello, then the request.
+                    for _ in 0..2 {
+                        let Ok(req) = read_frame(&mut s) else { return };
+                        if write_frame(&mut s, &svc.handle(&req)).is_err() || !is_hello(&req) {
+                            return;
+                        }
                     }
                 });
             }
@@ -532,13 +634,67 @@ pub trait Transport: Send + Sync {
 /// restarts is reached again with no stale connection to repair.
 pub struct UnixTransport {
     socket: PathBuf,
+    peer: SealPeer,
+    /// Test-only: skip the peer UID and key checks, to show what they prevent.
+    #[cfg(feature = "test-defeat-seal-peer-check")]
+    pub defeat_peer_check: bool,
+}
+
+/// Who core accepts behind the seal socket (ADR 0037): the kernel UID of the
+/// process that bound it, and, when pinned, the service's Ed25519 public key.
+/// The hardened profile requires both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealPeer {
+    pub uid: u32,
+    pub key: Option<[u8; 32]>,
+}
+
+impl SealPeer {
+    /// This process's own UID and no pinned key: the one-UID development case.
+    pub fn own() -> SealPeer {
+        // SAFETY: getuid cannot fail.
+        SealPeer {
+            uid: unsafe { libc::getuid() },
+            key: None,
+        }
+    }
 }
 
 impl UnixTransport {
-    pub fn new(socket: &Path) -> UnixTransport {
+    pub fn new(socket: &Path, peer: SealPeer) -> UnixTransport {
         UnixTransport {
             socket: socket.to_path_buf(),
+            peer,
+            #[cfg(feature = "test-defeat-seal-peer-check")]
+            defeat_peer_check: false,
         }
+    }
+
+    /// The service proves its key over a fresh nonce, or this refuses.
+    fn authenticate(&self, s: &mut UnixStream, request: &[u8]) -> Result<(), SealError> {
+        let Some(key) = self.peer.key else {
+            return Ok(());
+        };
+        let instance = &instance_of(request)?;
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|_| SealError::Unavailable)?;
+        let hello = codec::encode(&codec::array(vec![
+            codec::uint(u64::from(OP_HELLO)),
+            codec::bytes(instance),
+            codec::bytes(&nonce),
+        ]));
+        let no = SealError::ServiceNotAuthenticated;
+        write_frame(s, &hello).map_err(|_| no)?;
+        let resp = read_frame(s).map_err(|_| no)?;
+        let v = codec::decode_canonical(&resp, MAX_FRAME).map_err(|_| no)?;
+        let mut f = Fields::new(&v).map_err(|_| no)?;
+        if f.u8().map_err(|_| no)? != 0 {
+            return Err(no);
+        }
+        let sig = f.blob(64).map_err(|_| no)?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(&hello_message(&nonce, instance), sig)
+            .map_err(|_| SealError::ServiceNotAuthenticated)
     }
 }
 
@@ -548,6 +704,18 @@ impl Transport for UnixTransport {
         s.set_read_timeout(Some(IO_TIMEOUT))
             .and_then(|_| s.set_write_timeout(Some(IO_TIMEOUT)))
             .map_err(|_| SealError::Unavailable)?;
+        // The kernel recorded the peer's UID when it called listen(). Nothing
+        // is sent to a socket held by another UID (ADR 0037).
+        #[cfg(feature = "test-defeat-seal-peer-check")]
+        if self.defeat_peer_check {
+            write_frame(&mut s, request).map_err(|_| SealError::Unavailable)?;
+            return read_frame(&mut s).map_err(|_| SealError::Unavailable);
+        }
+        match ccsd_peercred::peer_credentials(&s) {
+            Ok(p) if p.uid == self.peer.uid => {}
+            _ => return Err(SealError::ServiceNotAuthenticated),
+        }
+        self.authenticate(&mut s, request)?;
         write_frame(&mut s, request).map_err(|_| SealError::Unavailable)?;
         read_frame(&mut s).map_err(|_| SealError::Unavailable)
     }
@@ -594,9 +762,31 @@ impl OperatorSeal {
         Ok(s)
     }
 
-    /// Connects over a Unix socket.
-    pub fn connect_unix(socket: &Path, instance: [u8; 16]) -> Result<OperatorSeal, SealError> {
-        OperatorSeal::connect(Box::new(UnixTransport::new(socket)), instance)
+    /// Connects over a Unix socket held by `service_uid`. A socket whose kernel
+    /// peer UID differs is refused before any request is sent (ADR 0037).
+    pub fn connect_unix(
+        socket: &Path,
+        instance: [u8; 16],
+        service_uid: u32,
+    ) -> Result<OperatorSeal, SealError> {
+        OperatorSeal::connect_peer(
+            socket,
+            instance,
+            &SealPeer {
+                uid: service_uid,
+                key: None,
+            },
+        )
+    }
+
+    /// As [`Self::connect_unix`], with the full peer: the UID and, when
+    /// pinned, the service key the service must prove on every connection.
+    pub fn connect_peer(
+        socket: &Path,
+        instance: [u8; 16],
+        peer: &SealPeer,
+    ) -> Result<OperatorSeal, SealError> {
+        OperatorSeal::connect(Box::new(UnixTransport::new(socket, peer.clone())), instance)
     }
 
     pub fn instance(&self) -> [u8; 16] {
@@ -767,3 +957,7 @@ pub fn store_instance(dir: &Path, id: [u8; 16]) -> Result<(), SealError> {
 #[cfg(test)]
 #[path = "operator_seal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "operator_seal_peer_tests.rs"]
+mod peer_tests;

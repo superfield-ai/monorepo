@@ -774,10 +774,11 @@ fn local_item1_revokes_the_old_binding_and_registers_the_new_incarnation() {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let handle = spawn(Arc::new(svc), &sock, uid).unwrap();
-    let old = OperatorSeal::connect_unix(&sock, A).unwrap();
+    let old = OperatorSeal::connect_unix(&sock, A, unsafe { libc::getuid() }).unwrap();
     old.register(STORE, 1).unwrap();
 
     let local = LocalItem1 {
+        seal_peer: crate::operator_seal::SealPeer::own(),
         seal_socket: sock.clone(),
         provider_dir: root.path().join("prov"),
         gateway_dir: root.path().join("gw"),
@@ -799,7 +800,7 @@ fn local_item1_revokes_the_old_binding_and_registers_the_new_incarnation() {
         config_digest: old.config_digest(),
     };
     assert_eq!(old.seal(&[1], &b), Err(SealError::AuthorizationDenied));
-    let new = OperatorSeal::connect_unix(&sock, B).unwrap();
+    let new = OperatorSeal::connect_unix(&sock, B, unsafe { libc::getuid() }).unwrap();
     let nb = Binding {
         store_incarnation: 2,
         ..b

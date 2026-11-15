@@ -284,9 +284,7 @@ impl Runtime {
         let value = match opened {
             Ok(value) => value,
             Err(f) => {
-                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
-                    g.vault_poisoned = true;
-                }
+                g.poison_vault(peer_uid, &f);
                 return Err(Refusal::Vault(f));
             }
         };

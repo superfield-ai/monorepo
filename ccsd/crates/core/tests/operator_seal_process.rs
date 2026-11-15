@@ -81,6 +81,36 @@ struct Service {
 }
 
 impl Service {
+    /// Starts the service and reads its public key from its stderr.
+    fn start_keyed(dir: &Path, socket: &Path) -> (Service, String) {
+        let _ = std::fs::remove_file(socket);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
+            .arg("--dir")
+            .arg(dir)
+            .arg("--socket")
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let mut key = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if let Some(k) = line.trim().strip_prefix("ccsd-seal-service: public key ") {
+                key = k.to_string();
+            }
+            if line.contains("listening on") {
+                break;
+            }
+            line.clear();
+        }
+        assert_eq!(key.len(), 64, "no public key line");
+        // The reader stays open in a thread so the service never blocks on stderr.
+        std::thread::spawn(move || while reader.read_line(&mut line).unwrap_or(0) > 0 {});
+        (Service { child }, key)
+    }
+
     fn start(dir: &Path, socket: &Path, defeat: bool) -> Service {
         // A killed service leaves its socket file: wait for the new one.
         let _ = std::fs::remove_file(socket);
@@ -120,6 +150,16 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(socket: &Path, store: &Path, seal_socket: &Path, id: Option<[u8; 16]>) -> Ccsd {
+        Ccsd::start_with(socket, store, seal_socket, id, &[])
+    }
+
+    fn start_with(
+        socket: &Path,
+        store: &Path,
+        seal_socket: &Path,
+        id: Option<[u8; 16]>,
+        extra: &[&str],
+    ) -> Ccsd {
         let uid = me().to_string();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket")
@@ -127,7 +167,8 @@ impl Ccsd {
             .args(["--allow-uid", &uid, "--admin", &uid, "--store"])
             .arg(store)
             .arg("--seal-service")
-            .arg(seal_socket);
+            .arg(seal_socket)
+            .args(extra);
         match id {
             None => cmd.arg("--create-store"),
             Some(id) => cmd
@@ -416,7 +457,7 @@ fn revoke_and_read(defeat: bool) -> Message {
     let p = Pair::new(defeat);
     assert!(released(&release(p.core())));
     let instance = load_instance(&p.store(), false).unwrap();
-    OperatorSeal::connect_unix(&p.svc_sock(), instance)
+    OperatorSeal::connect_unix(&p.svc_sock(), instance, unsafe { libc::getuid() })
         .unwrap()
         .revoke()
         .unwrap();
@@ -435,4 +476,90 @@ fn a_revoked_instance_cannot_read_the_vault() {
 #[test]
 fn defeat_run_with_the_binding_check_skipped_a_revoked_instance_still_reads() {
     assert!(released(&revoke_and_read(true)));
+}
+
+/// A fake service of the same UID takes the socket path: core, pinned to the
+/// real service's key, refuses by name and sends it nothing but a nonce.
+#[test]
+fn core_pinned_to_the_service_key_refuses_a_same_uid_impostor_by_name() {
+    use ccsd_core::operator_seal::{spawn, SealService};
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
+    let root = private_dir("pin");
+    let (svc_dir, sock) = (root.path().join("seal"), root.path().join("seal.sock"));
+    let (store, core) = (root.path().join("store"), root.path().join("core.sock"));
+    let (svc, key) = Service::start_keyed(&svc_dir, &sock);
+    let ccsd = Ccsd::start_with(&core, &store, &sock, None, &["--seal-service-key", &key]);
+    let id = ccsd.store_id();
+    assert!(matches!(
+        call(&core, Message::PolicyApply { policy: policy(id) }),
+        Message::PolicyApplied { .. }
+    ));
+    assert_eq!(call(&core, Message::VaultInit), Message::ControlOk);
+    let store_secret = |path: &str| {
+        call(
+            &core,
+            Message::SecretStore {
+                owner_uid: me(),
+                path: path.into(),
+                secret: SecretBytes::new(PW.to_vec()),
+            },
+        )
+    };
+    assert_eq!(store_secret(ROLE), Message::VaultVersion { version: 1 });
+    assert!(released(&release(&core)));
+
+    // The real service dies. A fake of the same UID, with its own key, binds.
+    svc.kill();
+    let _ = std::fs::remove_file(&sock);
+    let fake = SealService::open_or_create(&root.path().join("fake")).unwrap();
+    let handle = spawn(Arc::new(fake), &sock, me()).unwrap();
+    let m = store_secret("/db/app/other");
+    assert!(
+        matches!(&m, Message::RuntimeRefused { reason, .. } if reason.contains("ServiceNotAuthenticated")),
+        "{m:?}"
+    );
+    // A restart of core under the fake does not start, and says why.
+    ccsd.stop();
+    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        .arg("--socket")
+        .arg(&core)
+        .args(["--allow-uid", &me().to_string(), "--store"])
+        .arg(&store)
+        .arg("--store-id")
+        .arg(id.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .arg("--seal-service")
+        .arg(&sock)
+        .args(["--seal-service-key", &key])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ServiceNotAuthenticated"), "{err}");
+    handle.stop();
+}
+
+/// The hardened profile will not start a seal service client that does not pin
+/// the service key, and a socket the wrong UID holds is not reachable.
+#[test]
+fn hardened_needs_the_pinned_service_key() {
+    let root = private_dir("hard");
+    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        .arg("--socket")
+        .arg(root.path().join("core.sock"))
+        .args(["--allow-uid", &me().to_string(), "--profile", "hardened"])
+        .args(["--service-uid", "65534", "--store"])
+        .arg(root.path().join("store"))
+        .arg("--create-store")
+        .arg("--seal-service")
+        .arg(root.path().join("seal.sock"))
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--seal-service-key"), "{err}");
+    assert!(err.contains("hardened startup aborted"), "{err}");
 }

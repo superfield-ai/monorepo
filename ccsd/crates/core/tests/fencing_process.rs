@@ -314,6 +314,7 @@ fn a_running_old_writer_is_fenced_out_and_the_new_store_activates_only_with_evid
         )
     };
     let local = LocalItem1 {
+        seal_peer: ccsd_core::operator_seal::SealPeer::own(),
         seal_socket: svc_sock.clone(),
         provider_dir: private(r, "providers"),
         gateway_dir: private(r, "gateway"),
@@ -382,7 +383,8 @@ fn a_running_old_writer_is_fenced_out_and_the_new_store_activates_only_with_evid
     assert_eq!(f.admit(Carrier::Lease, 2), Ok(()));
 
     // B's instance is bound at incarnation 2 in the service's registry.
-    let b_seal = OperatorSeal::connect_unix(&svc_sock, new_instance).unwrap();
+    let b_seal =
+        OperatorSeal::connect_unix(&svc_sock, new_instance, unsafe { libc::getuid() }).unwrap();
     assert!(
         b_seal.register(store_id, 2).is_ok(),
         "registration is recorded and idempotent"

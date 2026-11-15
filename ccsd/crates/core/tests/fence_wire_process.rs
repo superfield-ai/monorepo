@@ -364,7 +364,7 @@ fn restored_host(w: &World, tag: u8, mode: FencingMode, lifetime: u64, defeat: b
     let info = a.backup_vault(me(), &backup).unwrap();
     a.shutdown_clean().unwrap();
     let old = load_instance(&private(r, &format!("ai{tag}")), true).unwrap();
-    OperatorSeal::connect_unix(&w.svc_sock, old)
+    OperatorSeal::connect_unix(&w.svc_sock, old, unsafe { libc::getuid() })
         .unwrap()
         .register(store, 1)
         .unwrap();
@@ -393,6 +393,7 @@ fn restored_host(w: &World, tag: u8, mode: FencingMode, lifetime: u64, defeat: b
             lifetime,
         ),
         item1: LocalItem1 {
+            seal_peer: ccsd_core::operator_seal::SealPeer::own(),
             seal_socket: w.svc_sock.clone(),
             provider_dir: providers.clone(),
             gateway_dir: gateway.clone(),

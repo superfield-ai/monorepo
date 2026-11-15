@@ -443,6 +443,8 @@ pub trait Item1Backend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalItem1 {
     pub seal_socket: PathBuf,
+    /// Who answers at `seal_socket` (ADR 0037).
+    pub seal_peer: crate::operator_seal::SealPeer,
     pub provider_dir: PathBuf,
     pub gateway_dir: PathBuf,
 }
@@ -472,7 +474,7 @@ fn marker(dir: &Path, name: &str) -> Result<(), String> {
 
 impl LocalItem1 {
     fn seal_probe(&self, instance: [u8; 16], store: [u8; 16], inc: u64) -> Result<bool, String> {
-        let s = OperatorSeal::connect_unix(&self.seal_socket, instance)
+        let s = OperatorSeal::connect_peer(&self.seal_socket, instance, &self.seal_peer)
             .map_err(|e| format!("{e:?}"))?;
         let b = Binding {
             store_id: store,
@@ -491,7 +493,7 @@ impl LocalItem1 {
 
 impl Item1Backend for LocalItem1 {
     fn revoke_seal(&self, old: [u8; 16]) -> Result<(), String> {
-        OperatorSeal::connect_unix(&self.seal_socket, old)
+        OperatorSeal::connect_peer(&self.seal_socket, old, &self.seal_peer)
             .and_then(|s| s.revoke())
             .map_err(|e| format!("{e:?}"))?;
         // Observed: the old instance can no longer wrap, whatever it is bound to.
@@ -510,7 +512,7 @@ impl Item1Backend for LocalItem1 {
     }
 
     fn record_incarnation(&self, r: &Request) -> Result<(), String> {
-        OperatorSeal::connect_unix(&self.seal_socket, r.new_instance)
+        OperatorSeal::connect_peer(&self.seal_socket, r.new_instance, &self.seal_peer)
             .and_then(|s| s.register(r.store_id, r.new_incarnation))
             .map_err(|e| format!("{e:?}"))?;
         match self.seal_probe(r.new_instance, r.store_id, r.new_incarnation)? {

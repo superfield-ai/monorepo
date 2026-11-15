@@ -58,6 +58,7 @@ fn setup(profile: Profile, mode: FencingMode) -> FencingSetup {
             900,
         ),
         item1: LocalItem1 {
+            seal_peer: crate::operator_seal::SealPeer::own(),
             seal_socket: "/nonexistent/seal.sock".into(),
             provider_dir: "/nonexistent".into(),
             gateway_dir: "/nonexistent".into(),

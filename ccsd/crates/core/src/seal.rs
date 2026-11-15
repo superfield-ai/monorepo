@@ -101,6 +101,10 @@ pub enum SealError {
     /// The operator seal service already holds an unrevoked instance for this
     /// store at this incarnation or a later one (ADR 0022).
     DuplicateEnrollment,
+    /// The process behind the seal socket is not the configured service: its
+    /// kernel peer UID differs from the expected service UID, or it could not
+    /// prove the pinned service key (ADR 0037). Nothing was sent to it.
+    ServiceNotAuthenticated,
 }
 
 /// What a backend is and does not do (ADR 0005: "state whether key bytes

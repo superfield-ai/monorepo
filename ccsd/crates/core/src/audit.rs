@@ -163,6 +163,10 @@ pub enum Action {
     /// record of the old epoch, signed under the old key. Outcome 0, or the
     /// refusal. `detail` is zeros.
     AuditKeyRotate = 112,
+    /// The seal service behind the socket did not authenticate: a wrong peer
+    /// UID or a key that is not the pinned one (ADR 0038). Outcome 100 + the
+    /// refusal's audit code (42). `detail` is zeros. Nothing was sent to it.
+    SealServiceRefused = 113,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

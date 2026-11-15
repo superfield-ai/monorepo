@@ -192,9 +192,7 @@ impl Runtime {
                     })
                 }
                 (_, Err(f)) => {
-                    if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
-                        g.vault_poisoned = true;
-                    }
+                    g.poison_vault(broker_uid, &f);
                     Err(Refusal::Vault(f))
                 }
             }
