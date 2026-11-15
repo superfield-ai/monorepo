@@ -1,4 +1,4 @@
-//! The daemon starts and supervises one `ccsd-pg-broker` per configured
+//! The daemon starts and supervises one `ccsd-pg-broker` or `ccsd-proxy` per configured
 //! workload (feature `ccsd-daemon-supervises-pg-broker`, ADR 0013 "Broker
 //! supervision").
 //!
@@ -57,6 +57,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+
+use crate::proxy_workload::ProxyWorkload;
 
 /// Domain of the service ID derived from a workload name. `ccsd-ctl session
 /// bind --workload NAME` binds a session with this service ID.
@@ -201,6 +203,74 @@ impl WorkloadBroker {
     }
 }
 
+/// What the supervisor runs for one workload: a Postgres broker or an
+/// execution proxy (feature `ccsd-m2-installer-starts-proxy-per-session`).
+/// Both are started the same way, as the broker UID, one per bound session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Pg(WorkloadBroker),
+    Proxy(ProxyWorkload),
+}
+
+impl Target {
+    pub fn workload(&self) -> &str {
+        match self {
+            Self::Pg(w) => &w.workload,
+            Self::Proxy(w) => &w.workload,
+        }
+    }
+
+    pub fn workload_uid(&self) -> u32 {
+        match self {
+            Self::Pg(w) => w.workload_uid,
+            Self::Proxy(w) => w.workload_uid,
+        }
+    }
+
+    pub fn broker_uid(&self) -> u32 {
+        match self {
+            Self::Pg(w) => w.broker_uid,
+            Self::Proxy(w) => w.broker_uid,
+        }
+    }
+
+    pub fn broker_gid(&self) -> Option<u32> {
+        match self {
+            Self::Pg(w) => w.broker_gid,
+            Self::Proxy(w) => w.broker_gid,
+        }
+    }
+
+    pub fn service_id(&self) -> [u8; 16] {
+        match self {
+            Self::Pg(w) => w.service_id(),
+            Self::Proxy(w) => w.service_id(),
+        }
+    }
+
+    /// The program's name, for the log.
+    pub fn program_name(&self) -> &'static str {
+        match self {
+            Self::Pg(_) => "ccsd-pg-broker",
+            Self::Proxy(_) => "ccsd-proxy",
+        }
+    }
+
+    fn args(&self, core: &Path, session: &[u8; 16], inc: &[u8; 16]) -> Vec<OsString> {
+        match self {
+            Self::Pg(w) => w.broker_args(core, session, inc),
+            Self::Proxy(w) => w.proxy_args(core, session, inc),
+        }
+    }
+}
+
+/// The programs the supervisor starts.
+#[derive(Debug, Clone, Default)]
+pub struct Programs {
+    pub pg_broker: PathBuf,
+    pub proxy: PathBuf,
+}
+
 /// How the daemon starts a broker under its broker UID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchPath {
@@ -233,7 +303,7 @@ impl std::fmt::Display for LaunchRefusal {
                 f,
                 "cannot start a broker as UID {broker_uid}: ccsd runs as UID {daemon_uid} \
                  without CAP_SETUID and CAP_SETGID; grant both to ccsd, run ccsd as UID \
-                 {broker_uid}, or start ccsd-pg-broker by hand as UID {broker_uid}"
+                 {broker_uid}, or start the broker by hand as UID {broker_uid}"
             ),
             Self::NoBrokerGid { broker_uid } => write!(
                 f,
@@ -329,7 +399,7 @@ struct SlotState {
 }
 
 struct Slot {
-    cfg: WorkloadBroker,
+    cfg: Target,
     path: LaunchPath,
     state: Mutex<SlotState>,
     cv: Condvar,
@@ -337,7 +407,7 @@ struct Slot {
 
 struct Inner {
     core_socket: PathBuf,
-    program: PathBuf,
+    programs: Programs,
     log: Log,
     stop: AtomicBool,
     slots: Vec<Slot>,
@@ -363,10 +433,28 @@ impl Supervisor {
         workloads: Vec<WorkloadBroker>,
         log: Log,
     ) -> Result<Self, (String, LaunchRefusal)> {
+        Self::start_targets(
+            core_socket,
+            Programs {
+                pg_broker: program,
+                proxy: PathBuf::new(),
+            },
+            workloads.into_iter().map(Target::Pg).collect(),
+            log,
+        )
+    }
+
+    /// As [`Supervisor::start`], for Postgres brokers and execution proxies.
+    pub fn start_targets(
+        core_socket: PathBuf,
+        programs: Programs,
+        targets: Vec<Target>,
+        log: Log,
+    ) -> Result<Self, (String, LaunchRefusal)> {
         Self::start_inner(
             core_socket,
-            program,
-            workloads,
+            programs,
+            targets,
             log,
             #[cfg(test)]
             Defeat::default(),
@@ -384,21 +472,53 @@ impl Supervisor {
         log: Log,
         defeat: Defeat,
     ) -> Result<Self, (String, LaunchRefusal)> {
-        Self::start_inner(core_socket, program, workloads, log, defeat, prefix)
+        Self::start_inner(
+            core_socket,
+            Programs {
+                pg_broker: program.clone(),
+                proxy: program,
+            },
+            workloads.into_iter().map(Target::Pg).collect(),
+            log,
+            defeat,
+            prefix,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_targets_for_test(
+        core_socket: PathBuf,
+        program: PathBuf,
+        prefix: Prefix,
+        targets: Vec<Target>,
+        log: Log,
+        defeat: Defeat,
+    ) -> Result<Self, (String, LaunchRefusal)> {
+        Self::start_inner(
+            core_socket,
+            Programs {
+                pg_broker: program.clone(),
+                proxy: program,
+            },
+            targets,
+            log,
+            defeat,
+            prefix,
+        )
     }
 
     fn start_inner(
         core_socket: PathBuf,
-        program: PathBuf,
-        workloads: Vec<WorkloadBroker>,
+        programs: Programs,
+        workloads: Vec<Target>,
         log: Log,
         #[cfg(test)] defeat: Defeat,
         #[cfg(test)] prefix: Prefix,
     ) -> Result<Self, (String, LaunchRefusal)> {
         let mut slots = Vec::with_capacity(workloads.len());
         for w in workloads {
-            let path =
-                launch_path(w.broker_uid, w.broker_gid).map_err(|r| (w.workload.clone(), r))?;
+            let path = launch_path(w.broker_uid(), w.broker_gid())
+                .map_err(|r| (w.workload().to_string(), r))?;
             slots.push(Slot {
                 cfg: w,
                 path,
@@ -408,7 +528,7 @@ impl Supervisor {
         }
         let inner = Arc::new(Inner {
             core_socket,
-            program,
+            programs,
             log,
             stop: AtomicBool::new(false),
             slots,
@@ -448,7 +568,7 @@ impl Supervisor {
     ) -> bool {
         let mut hit = false;
         for s in &self.inner.slots {
-            if s.cfg.workload_uid != owner_uid || s.cfg.service_id() != service_id {
+            if s.cfg.workload_uid() != owner_uid || s.cfg.service_id() != service_id {
                 continue;
             }
             let mut st = s.state.lock().unwrap();
@@ -466,7 +586,7 @@ impl Supervisor {
         self.inner
             .slots
             .iter()
-            .find(|s| s.cfg.workload == workload)
+            .find(|s| s.cfg.workload() == workload)
             .map(|s| s.state.lock().unwrap().status.clone())
     }
 
@@ -498,17 +618,21 @@ fn spawn_broker(
     session: &[u8; 16],
     inc: &[u8; 16],
 ) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&inner.program);
+    let program = match &slot.cfg {
+        Target::Pg(_) => &inner.programs.pg_broker,
+        Target::Proxy(_) => &inner.programs.proxy,
+    };
+    let mut cmd = Command::new(program);
     #[cfg(test)]
     cmd.args(&inner.prefix);
-    cmd.args(slot.cfg.broker_args(&inner.core_socket, session, inc))
+    cmd.args(slot.cfg.args(&inner.core_socket, session, inc))
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let switch = match slot.path {
         LaunchPath::SameUid => None,
-        LaunchPath::SetUid { gid } => Some((gid, slot.cfg.broker_uid)),
+        LaunchPath::SetUid { gid } => Some((gid, slot.cfg.broker_uid())),
     };
     // SAFETY: the closure runs in the forked child before exec and calls only
     // async-signal-safe functions (setgroups, setgid, setuid, prctl, getppid).
@@ -554,7 +678,8 @@ enum End {
 
 fn supervise(inner: &Inner, i: usize) {
     let slot = &inner.slots[i];
-    let name = &slot.cfg.workload;
+    let name = slot.cfg.workload();
+    let prog = slot.cfg.program_name();
     let mut backoff = RESTART_BACKOFF_MIN;
     loop {
         // Wait for a bound session.
@@ -575,7 +700,7 @@ fn supervise(inner: &Inner, i: usize) {
             Ok(c) => c,
             Err(e) => {
                 (inner.log)(&format!(
-                    "cannot start ccsd-pg-broker for workload {name}: {e}; retrying in {} ms",
+                    "cannot start {prog} for workload {name}: {e}; retrying in {} ms",
                     backoff.as_millis()
                 ));
                 if wait_or_stop(inner, slot, backoff, generation) {
@@ -594,8 +719,8 @@ fn supervise(inner: &Inner, i: usize) {
             st.status.starts
         };
         (inner.log)(&format!(
-            "started ccsd-pg-broker for workload {name} as UID {} pid {pid} start {starts} session {}",
-            slot.cfg.broker_uid,
+            "started {prog} for workload {name} as UID {} pid {pid} start {starts} session {}",
+            slot.cfg.broker_uid(),
             hex::encode(session)
         ));
         // Watch it until it exits, a new session replaces it, or we stop.
@@ -640,7 +765,7 @@ fn supervise(inner: &Inner, i: usize) {
             return;
         }
         (inner.log)(&format!(
-            "ccsd-pg-broker pid {pid} for workload {name} exited ({status}); restarting in {} ms",
+            "{prog} pid {pid} for workload {name} exited ({status}); restarting in {} ms",
             backoff.as_millis()
         ));
         if wait_or_stop(inner, slot, backoff, generation) {
@@ -672,3 +797,7 @@ fn wait_or_stop(inner: &Inner, slot: &Slot, d: Duration, generation: u64) -> boo
 #[cfg(test)]
 #[path = "broker_supervisor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "proxy_supervisor_tests.rs"]
+mod proxy_tests;
