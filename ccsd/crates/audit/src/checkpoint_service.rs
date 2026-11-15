@@ -183,7 +183,29 @@ impl CheckpointStore for CheckpointService {
     fn publish(&self, body: &CheckpointBody) -> Result<u64, CheckpointError> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let (seq, prev) = match self.verified_newest(body.store_id) {
-            Ok(Some((c, s))) => (c.seq + 1, s.hash()),
+            Ok(Some((c, s))) => {
+                // The counter never moves back: the newest checkpoint is what a
+                // restore trusts, so a lower one would let an older backup pass.
+                // A later incarnation (a restore) may start lower. The same
+                // position needs the same manifest (a retry), else it is a fork.
+                // An older incarnation keeps publishing until fenced out: its
+                // checkpoints are retained, and its lower counters are refused.
+                // (Review finding, ADR 0031.)
+                let b = &body;
+                let w = &c.body;
+                if b.incarnation < w.incarnation && b.vault_counter < w.vault_counter {
+                    return Err(CheckpointError::Stale);
+                }
+                if b.incarnation == w.incarnation {
+                    if b.vault_counter < w.vault_counter {
+                        return Err(CheckpointError::Stale);
+                    }
+                    if b.vault_counter == w.vault_counter && b.manifest_hash != w.manifest_hash {
+                        return Err(CheckpointError::Invalid);
+                    }
+                }
+                (c.seq + 1, s.hash())
+            }
             Ok(None) => (1, [0; 32]),
             // Nothing is added to a chain that is stale or forged.
             Err(e) => return Err(e),

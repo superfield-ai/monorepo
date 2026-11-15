@@ -315,6 +315,11 @@ impl<S: AuditSink> SinkServer<S> {
     pub fn serve(&self, listener: &UnixListener) -> io::Result<()> {
         for conn in listener.incoming() {
             let mut c = conn?;
+            // One thread serves every peer, so a peer that stalls must not
+            // hold it. (Review finding: an idle connection stopped retention.)
+            let t = Some(std::time::Duration::from_secs(5));
+            let _ = c.set_read_timeout(t);
+            let _ = c.set_write_timeout(t);
             let _ = self.handle(&mut c);
         }
         Ok(())
