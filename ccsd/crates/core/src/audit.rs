@@ -129,8 +129,13 @@ pub enum Action {
     /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
     /// is the development trust of the shipper's own acknowledgement.
     ReceiptTrust = 53,
-    // Audit actions 60 to 63: writer fencing (ADR 0025). 54 to 59 belong to
-    // other features.
+    /// The retention alert (10 s without a valid receipt, outcome 0) or the
+    /// start of the denial (60 s, outcome 100 + refusal code 22) (ADR 0024).
+    /// The principal is 0: no peer caused it. `detail` binds the head and the
+    /// acknowledged sequence.
+    ReceiptAlert = 54,
+    // Audit actions 60 to 63: writer fencing (ADR 0025). 55 to 59 belong to
+    // other features (54 is the retention alert).
     /// A step of the writer fencing state machine, or accepted evidence.
     /// `detail` binds the step tag, never a key or a signature.
     FenceStep = 60,
