@@ -129,6 +129,8 @@ pub enum PaymentError {
     Unknown,
     /// The settlement notice did not verify. Nothing was applied.
     Forged,
+    /// The notice verified but it is older than [`NOTICE_TTL_SECS`]. Nothing was applied.
+    Expired,
     /// The notice verified but does not match the payment it names.
     Mismatch(String),
     /// The browser does not hold the billing role for this principal.
@@ -142,6 +144,7 @@ impl fmt::Display for PaymentError {
             PaymentError::Invalid(m) => write!(f, "invalid: {m}"),
             PaymentError::Unknown => write!(f, "unknown"),
             PaymentError::Forged => write!(f, "the settlement notice does not verify"),
+            PaymentError::Expired => write!(f, "the settlement notice has expired"),
             PaymentError::Mismatch(m) => write!(f, "the settlement does not match: {m}"),
             PaymentError::Forbidden => {
                 write!(f, "this browser holds no billing role for this page")
@@ -180,17 +183,36 @@ pub struct Settlement {
     pub session_id: String,
     pub amount_minor: u64,
     pub currency: String,
-    /// The provider's ID for this settlement. A replayed notice carries the same one.
+    /// The provider's ID for this settlement, Platform's idempotency key. A replayed notice carries the same one.
     pub settlement_key: String,
+    /// When the provider issued the notice, in seconds since the Unix epoch. Platform refuses a notice older
+    /// than [`NOTICE_TTL_SECS`], so a captured notice cannot be held back and replayed later.
+    pub issued_at: u64,
 }
 
+/// How long a settlement notice stays acceptable, in seconds. A provider that retries delivery for longer must
+/// re-issue the notice.
+pub const NOTICE_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// How far ahead of Platform's clock a notice may be dated, in seconds. A notice dated further ahead is refused.
+pub const NOTICE_SKEW_SECS: u64 = 300;
+
 /// A payment provider. Every session is for one amount, paid once. There is no recurring call.
+///
+/// **This is the only seam a vendor touches.** The adapter supplies the authenticity check: it alone knows how its
+/// provider signs a notice. It answers a [`Settlement`] only for a notice it has verified, and refuses every
+/// other with [`PaymentError::Forged`]. Everything after that is provider-neutral and lives in
+/// [`apply_settlement`]: the session and amount match, the notice's age, and the exactly-once credit keyed by
+/// [`Settlement::settlement_key`]. The advance needs no field of its own. A tenant has one advance and it closes
+/// when a payment that paid an amount owed after acceptance is credited (`credit.rs`, `closing_payment`), so the
+/// payment Platform opened with [`PaymentProvider::open_session`] is the reference to it.
 pub trait PaymentProvider: Send + Sync {
     /// The provider's name as Platform records it.
     fn name(&self) -> &'static str;
     /// Open a session to collect `amount_minor` of `currency` once, for Platform's `payment_id`.
     fn open_session(&self, payment_id: &str, amount_minor: u64, currency: &str) -> Result<Session>;
-    /// Verify a settlement notice and say what it settles. A forged or altered notice is refused.
+    /// Verify a settlement notice and say what it settles. A forged or altered notice is refused with
+    /// [`PaymentError::Forged`]. The adapter does not judge age, duplicates, or the amount: Platform does.
     fn verify_settlement(&self, notice: &str) -> Result<Settlement>;
 }
 
@@ -222,6 +244,11 @@ impl MockProvider {
     /// The payer paid. Returns the settlement notice. Confirming again returns the same notice, as a
     /// provider that delivers a notice twice would.
     pub fn confirm(&self, session_id: &str) -> Result<String> {
+        self.confirm_at(session_id, unix_now())
+    }
+
+    /// [`MockProvider::confirm`] with the notice dated `issued_at`, for tests of an old notice.
+    pub fn confirm_at(&self, session_id: &str, issued_at: u64) -> Result<String> {
         let (amount, currency) = self.session(session_id).ok_or(PaymentError::Unknown)?;
         let payload = serde_json::json!({
             "provider": self.name(),
@@ -229,6 +256,7 @@ impl MockProvider {
             "amount_minor": amount,
             "currency": currency,
             "settlement_id": format!("mock-settlement-{session_id}"),
+            "issued_at": issued_at,
         })
         .to_string();
         Ok(self.sign_notice(&payload))
@@ -300,7 +328,16 @@ fn verify_notice(key: &VerifyingKey, provider: &str, notice: &str) -> Result<Set
         amount_minor: doc["amount_minor"].as_u64().ok_or(PaymentError::Forged)?,
         currency: text("currency")?,
         settlement_key: text("settlement_id")?,
+        issued_at: doc["issued_at"].as_u64().ok_or(PaymentError::Forged)?,
     })
+}
+
+/// Seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The provider Platform uses, and the mock's own handle for its confirmation step.
@@ -872,7 +909,25 @@ pub fn apply_settlement(
     provider: &dyn PaymentProvider,
     notice: &str,
 ) -> Result<Applied> {
+    apply_settlement_at(c, provider, notice, unix_now())
+}
+
+/// [`apply_settlement`] with Platform's clock given, in seconds since the Unix epoch. Every provider's notice
+/// takes this one path: the adapter proves authenticity, and the rest is the same for all of them.
+pub fn apply_settlement_at(
+    c: &mut Connection,
+    provider: &dyn PaymentProvider,
+    notice: &str,
+    now: u64,
+) -> Result<Applied> {
     let s = provider.verify_settlement(notice)?;
+    if s.issued_at.saturating_add(NOTICE_TTL_SECS) < now {
+        return Err(PaymentError::Expired);
+    }
+    // A notice dated ahead of Platform's clock cannot be genuine.
+    if s.issued_at > now.saturating_add(NOTICE_SKEW_SECS) {
+        return Err(PaymentError::Forged);
+    }
     let r = c.query(
         "select payment_id::text, amount_minor::text, currency from payments where provider = $1 and provider_session = $2",
         &[Some(provider.name()), Some(&s.session_id)],
@@ -942,7 +997,7 @@ fn applied_body(a: &Applied, notice: Option<&str>) -> Value {
 ///   browser at `address` holds no billing role for the page's principal; 404.
 /// - `billing.checkout`: [`wire::Checkout`], whose `request` is `{"prepaid_minor": n}` -> 201 JSON checkout; 403;
 ///   400; 404.
-/// - `payments.settle`: [`Settle`] -> 200 JSON `{applied: new|replayed, ...}`; 401 forged; 404; 409.
+/// - `payments.settle`: [`Settle`] -> 200 JSON `{applied: new|replayed, ...}`; 401 forged or expired; 404; 409.
 /// - `mockpay.show`: [`MockSession`] -> 200 JSON `{amount_minor, currency}`; 404.
 /// - `mockpay.confirm`: [`MockSession`] -> the mock's payer pays, and its notice is applied as
 ///   `payments.settle` would; the answer carries the notice.
@@ -1021,6 +1076,7 @@ pub fn handle(
         Err(PaymentError::Forged) => {
             refused(401, "refused", "the settlement notice does not verify")
         }
+        Err(PaymentError::Expired) => refused(401, "refused", "the settlement notice has expired"),
         Err(PaymentError::Mismatch(m)) => refused(409, "refused", &m),
         Err(PaymentError::Billing(BillingError::NotPriced { service, unit })) => {
             refused(400, "refused", &format!("no price for {service}/{unit}"))
@@ -1048,9 +1104,8 @@ mod tests {
 
     const ORIGIN: &str = "https://app.superfield.test";
 
-    fn seeded(pg: &TestPg, db: &str) -> Connection {
-        pg.psql(&format!("create database {db}")).unwrap();
-        let mut c = Connection::connect(&ConnectOptions {
+    fn options(pg: &TestPg, db: &str) -> ConnectOptions {
+        ConnectOptions {
             host: pg.host.into(),
             port: pg.port,
             user: USER.into(),
@@ -1058,8 +1113,12 @@ mod tests {
             database: db.into(),
             timeout: Some(Duration::from_secs(30)),
             statement_timeout: None,
-        })
-        .unwrap();
+        }
+    }
+
+    fn seeded(pg: &TestPg, db: &str) -> Connection {
+        pg.psql(&format!("create database {db}")).unwrap();
+        let mut c = Connection::connect(&options(pg, db)).unwrap();
         crate::seed::apply(&mut c).unwrap();
         // One reply costs 15.01, so a 5.00 balance ends 10.01 short after one reply.
         insert_price_version(
@@ -1517,8 +1576,301 @@ mod tests {
             .is_err());
     }
 
+    // ---- Provider-neutral settlement ----
+    //
+    // The settlement suite is written once, over `&dyn Rig`. A rig is a provider plus the means to play the
+    // provider's side: deliver a genuine notice, a forged one, and a tampered one. It runs against the mock and
+    // against `TagProvider`, a second provider with another notice format and another authenticity check.
+
+    /// A provider and its test counterpart. The suite knows nothing else about either.
+    trait Rig: Sync {
+        fn provider(&self) -> &dyn PaymentProvider;
+        /// The genuine notice for `session_id`, settling `amount_minor` of `currency`, dated `issued_at`.
+        fn notice(
+            &self,
+            session_id: &str,
+            amount_minor: u64,
+            currency: &str,
+            issued_at: u64,
+        ) -> String;
+        /// A notice that claims to settle the session but was not made with the provider's key or secret.
+        fn forged(&self, session_id: &str, amount_minor: u64, currency: &str) -> String;
+        /// A genuine notice with its settled amount changed afterwards, the authenticity proof untouched.
+        fn tampered(&self, genuine: &str, amount_minor: u64) -> String;
+    }
+
+    struct MockRig(Payments);
+
+    /// A notice the mock signs for any session, amount, and date, as the provider's side of a test may.
+    fn mock_notice(
+        m: &MockProvider,
+        session: &str,
+        amount: u64,
+        currency: &str,
+        issued: u64,
+    ) -> String {
+        m.sign_notice(
+            &serde_json::json!({
+                "provider": m.name(),
+                "session_id": session,
+                "amount_minor": amount,
+                "currency": currency,
+                "settlement_id": format!("mock-settlement-{session}"),
+                "issued_at": issued,
+            })
+            .to_string(),
+        )
+    }
+
+    impl Rig for MockRig {
+        fn provider(&self) -> &dyn PaymentProvider {
+            self.0.provider.as_ref()
+        }
+        fn notice(&self, session_id: &str, amount: u64, currency: &str, issued_at: u64) -> String {
+            mock_notice(&self.0.mock, session_id, amount, currency, issued_at)
+        }
+        fn forged(&self, session_id: &str, amount: u64, currency: &str) -> String {
+            let other = MockProvider::new(melt_auth::token::generate_signing_key().unwrap());
+            mock_notice(&other, session_id, amount, currency, unix_now())
+        }
+        fn tampered(&self, genuine: &str, amount: u64) -> String {
+            let (payload, sig) = genuine.split_once('.').unwrap();
+            let mut doc: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+            doc["amount_minor"] = amount.into();
+            format!("{}.{sig}", URL_SAFE_NO_PAD.encode(doc.to_string()))
+        }
+    }
+
+    /// A second provider, nothing like the mock: a text notice, authenticated by a SHA-256 tag over a shared
+    /// secret. It names no vendor. It exists to show settlement does not depend on how a provider proves a notice.
+    struct TagProvider {
+        secret: String,
+    }
+
+    impl TagProvider {
+        fn tag(secret: &str, body: &str) -> String {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(format!("{secret}|{body}").as_bytes()))
+        }
+        fn make(secret: &str, session: &str, amount: u64, currency: &str, issued: u64) -> String {
+            let body =
+                format!("tag-v1|{session}|{amount}|{currency}|tag-settle-{session}|{issued}");
+            format!("{body}|{}", Self::tag(secret, &body))
+        }
+    }
+
+    impl PaymentProvider for TagProvider {
+        fn name(&self) -> &'static str {
+            "tag-test"
+        }
+        fn open_session(&self, payment_id: &str, _amount: u64, _currency: &str) -> Result<Session> {
+            Ok(Session {
+                session_id: format!("tag-{payment_id}"),
+                pay_url: format!("https://pay.invalid/{payment_id}"),
+            })
+        }
+        fn verify_settlement(&self, notice: &str) -> Result<Settlement> {
+            let (body, tag) = notice.rsplit_once('|').ok_or(PaymentError::Forged)?;
+            if Self::tag(&self.secret, body) != tag {
+                return Err(PaymentError::Forged);
+            }
+            let f: Vec<&str> = body.split('|').collect();
+            let [version, session, amount, currency, key, issued] = f[..] else {
+                return Err(PaymentError::Forged);
+            };
+            if version != "tag-v1" {
+                return Err(PaymentError::Forged);
+            }
+            Ok(Settlement {
+                session_id: session.into(),
+                amount_minor: amount.parse().map_err(|_| PaymentError::Forged)?,
+                currency: currency.into(),
+                settlement_key: key.into(),
+                issued_at: issued.parse().map_err(|_| PaymentError::Forged)?,
+            })
+        }
+    }
+
+    struct TagRig(TagProvider);
+
+    impl Rig for TagRig {
+        fn provider(&self) -> &dyn PaymentProvider {
+            &self.0
+        }
+        fn notice(&self, session_id: &str, amount: u64, currency: &str, issued_at: u64) -> String {
+            TagProvider::make(&self.0.secret, session_id, amount, currency, issued_at)
+        }
+        fn forged(&self, session_id: &str, amount: u64, currency: &str) -> String {
+            TagProvider::make("not-the-secret", session_id, amount, currency, unix_now())
+        }
+        fn tampered(&self, genuine: &str, amount: u64) -> String {
+            let (body, tag) = genuine.rsplit_once('|').unwrap();
+            let mut f: Vec<String> = body.split('|').map(String::from).collect();
+            f[2] = amount.to_string();
+            format!("{}|{tag}", f.join("|"))
+        }
+    }
+
+    fn credits(c: &mut Connection) -> String {
+        c.query("select count(*)::text from balance_credits", &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap()
+    }
+
+    /// Criteria legacy-2 and legacy-3 for any provider. Each refusal is a named error and credits nothing. A
+    /// settled payment credits once, whether the notice comes again later or at the same moment.
+    fn settlement_suite(pg: &TestPg, db: &str, rig: &dyn Rig) {
+        let mut c = seeded(pg, db);
+        let p = rig.provider();
+        let now = unix_now();
+        // The tenant owes 15.01 and pays it with 5.00 more: one payment of 20.02.
+        billing::record(&mut c, &reply("owed")).unwrap();
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), -1501);
+        let k = checkout(&mut c, p, "agent-a", 500).unwrap();
+        assert_eq!(k.amount_minor, 2001);
+        let sid = k.session.session_id.clone();
+        let refused = |c: &mut Connection, notice: &str| apply_settlement_at(c, p, notice, now);
+
+        // Forged: the proof is not the provider's.
+        assert!(matches!(
+            refused(&mut c, &rig.forged(&sid, 2001, "USD")),
+            Err(PaymentError::Forged)
+        ));
+        // Tampered: a genuine proof over a changed amount.
+        let genuine = rig.notice(&sid, 2001, "USD", now);
+        assert!(matches!(
+            refused(&mut c, &rig.tampered(&genuine, 50_000)),
+            Err(PaymentError::Forged)
+        ));
+        for junk in ["", "no-delimiter", "a.b", "a|b|c"] {
+            assert!(
+                matches!(refused(&mut c, junk), Err(PaymentError::Forged)),
+                "{junk:?}"
+            );
+        }
+        // Expired: genuine, but older than the window. Dated ahead of the clock: not genuine.
+        let old = rig.notice(&sid, 2001, "USD", now - NOTICE_TTL_SECS - 1);
+        assert!(matches!(refused(&mut c, &old), Err(PaymentError::Expired)));
+        let ahead = rig.notice(&sid, 2001, "USD", now + NOTICE_SKEW_SECS + 60);
+        assert!(matches!(refused(&mut c, &ahead), Err(PaymentError::Forged)));
+        // Genuine for a session Platform never opened, and genuine for the wrong amount.
+        assert!(matches!(
+            refused(&mut c, &rig.notice("tag-stray", 2001, "USD", now)),
+            Err(PaymentError::Unknown)
+        ));
+        assert!(matches!(
+            refused(&mut c, &rig.notice(&sid, 1, "USD", now)),
+            Err(PaymentError::Mismatch(_))
+        ));
+        // A notice for this session from another provider's name never reaches this payment.
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), -1501);
+        assert_eq!(credits(&mut c), "0");
+
+        // The genuine notice settles once: the amount owed is cleared and 5.00 is prepaid.
+        let Applied::New(first) = refused(&mut c, &genuine).unwrap() else {
+            panic!("the first notice was not new")
+        };
+        assert_eq!(first.amount_minor, 2001);
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), 500);
+        // A replay, and a re-issued notice with the same key, credit nothing.
+        assert_eq!(
+            refused(&mut c, &genuine).unwrap(),
+            Applied::Replayed(first.clone())
+        );
+        let reissued = rig.notice(&sid, 2001, "USD", now + 1);
+        assert_eq!(
+            refused(&mut c, &reissued).unwrap(),
+            Applied::Replayed(first)
+        );
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), 500);
+        assert_eq!(credits(&mut c), "1");
+
+        // The same notice delivered at the same moment on several connections credits once.
+        let k2 = checkout(&mut c, p, "agent-a", 300).unwrap();
+        let notice = rig.notice(&k2.session.session_id, 300, "USD", now);
+        let outcomes: Vec<Applied> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut own = Connection::connect(&options(pg, db)).unwrap();
+                        apply_settlement_at(&mut own, p, &notice, now).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let new = outcomes
+            .iter()
+            .filter(|a| matches!(a, Applied::New(_)))
+            .count();
+        assert_eq!(new, 1, "{outcomes:?}");
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), 800);
+        assert_eq!(credits(&mut c), "2");
+    }
+
     #[test]
-    fn no_vendor_is_named_outside_the_mock() {
+    fn settlement_is_exactly_once_and_refuses_bad_notices_for_the_mock() {
+        let pg = melt_runtime::testpg::start();
+        settlement_suite(&pg, "suite_mock", &MockRig(Payments::mock().unwrap()));
+    }
+
+    #[test]
+    fn settlement_is_exactly_once_and_refuses_bad_notices_for_a_second_provider() {
+        let pg = melt_runtime::testpg::start();
+        let rig = TagRig(TagProvider {
+            secret: "tag-test-secret".into(),
+        });
+        settlement_suite(&pg, "suite_tag", &rig);
+    }
+
+    /// A notice from one provider cannot settle a session another provider opened, so swapping providers
+    /// leaves earlier payments safe.
+    #[test]
+    fn a_notice_is_applied_only_through_the_provider_that_opened_the_session() {
+        let pg = melt_runtime::testpg::start();
+        let mut c = seeded(&pg, "crossed");
+        let mock = Payments::mock().unwrap();
+        let tag = TagProvider {
+            secret: "tag-test-secret".into(),
+        };
+        let k = checkout(&mut c, mock.provider.as_ref(), "agent-a", 500).unwrap();
+        // The second provider vouches for the mock's session ID. It is refused: no payment of its own has it.
+        let notice = TagProvider::make(&tag.secret, &k.session.session_id, 500, "USD", unix_now());
+        assert!(matches!(
+            apply_settlement(&mut c, &tag, &notice),
+            Err(PaymentError::Unknown)
+        ));
+        assert_eq!(credits(&mut c), "0");
+    }
+
+    /// The defeat run for criterion legacy-2: take the idempotency check away and the replay credits twice.
+    /// The check is the two unique indexes on `balance_credits`. The same replay on the intact tables
+    /// (`a_replayed_settlement_is_applied_once`) credits once.
+    #[test]
+    fn defeat_run_without_the_idempotency_check_a_replay_credits_twice() {
+        let pg = melt_runtime::testpg::start();
+        let mut c = seeded(&pg, "defeat");
+        let p = Payments::mock().unwrap();
+        c.batch_execute(
+            "drop index balance_credits_payment;
+             drop index balance_credits_settlement",
+        )
+        .unwrap();
+        let k = checkout(&mut c, p.provider.as_ref(), "agent-a", 500).unwrap();
+        let notice = p.mock.confirm(&k.session.session_id).unwrap();
+        apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
+        apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), 1000);
+        assert_eq!(credits(&mut c), "2");
+    }
+
+    /// Criterion legacy-5: no source file names a vendor, except an adapter. An adapter is a file in `src/`
+    /// named `payment_adapter_<name>.rs`, the one place a vendor may be named. None exists yet.
+    #[test]
+    fn no_vendor_is_named_outside_an_adapter() {
         // Built from parts, so this test does not name them either.
         let vendors = [
             ["str", "ipe"].concat(),
@@ -1528,18 +1880,35 @@ mod tests {
             ["pad", "dle"].concat(),
             ["lemon", "squeezy"].concat(),
         ];
-        for (name, source) in [
-            ("payments.rs", include_str!("payments.rs")),
-            ("billing.rs", include_str!("billing.rs")),
-            ("edge.rs", include_str!("edge.rs")),
-            ("worker.rs", include_str!("worker.rs")),
-            ("main.rs", include_str!("main.rs")),
-            ("billing.md", include_str!("../docs/billing.md")),
-        ] {
-            let lower = source.to_ascii_lowercase();
-            for v in &vendors {
-                assert!(!lower.contains(v.as_str()), "{name} names {v}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files: Vec<std::path::PathBuf> = vec![root.join("docs/billing.md")];
+        let mut dirs = vec![root.join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
             }
         }
+        let is_adapter = |p: &std::path::Path| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("payment_adapter_") && n.ends_with(".rs"))
+        };
+        let mut scanned = 0;
+        for path in files.iter().filter(|p| !is_adapter(p)) {
+            let lower = std::fs::read_to_string(path).unwrap().to_ascii_lowercase();
+            scanned += 1;
+            for v in &vendors {
+                assert!(!lower.contains(v.as_str()), "{} names {v}", path.display());
+            }
+        }
+        assert!(scanned > 10, "the scan found only {scanned} files");
+        // The check bites: a file named like an adapter is exempt, and any other is not.
+        assert!(is_adapter(std::path::Path::new("src/payment_adapter_x.rs")));
+        assert!(!is_adapter(std::path::Path::new("src/payments.rs")));
     }
 }
