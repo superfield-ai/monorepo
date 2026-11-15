@@ -806,7 +806,9 @@ fn a_backup_under_the_operator_seal_restores_onto_a_new_store_bound_to_a_service
     soft.admins = BTreeSet::from([ADMIN]);
     assert!(Runtime::open(soft).is_err());
     // The old instance is still bound to the old incarnation: the backup
-    // restores again from it, so a failed restore can be retried.
+    // restores again from it, so a failed restore can be retried. The second
+    // restore replaces the first restore's instance at the same incarnation
+    // (ADR 0022 and 0029).
     let c_dir = e.dir.path().join("c");
     std::fs::create_dir(&c_dir).unwrap();
     std::fs::set_permissions(&c_dir, std::fs::Permissions::from_mode(0o700)).unwrap();

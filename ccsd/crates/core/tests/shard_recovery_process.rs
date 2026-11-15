@@ -748,10 +748,15 @@ fn d05_a_provisioning_crash_reconciles_with_no_second_writer_or_new_identity() {
         registry,
         "the enrollment changed"
     );
-    // KNOWN GAP, not asserted: the seal service accepts a second instance
-    // identity for the same store and incarnation (ADR 0022 does not forbid
-    // it, and ADR 0029 relies on a second restore registering one). Plan
-    // feature `ccsd-m5-seal-service-duplicate-enrollment` carries it.
+    // A rival instance cannot enroll for the same store and incarnation at the
+    // real seal service (ADR 0022 item 4). The registry file is unchanged.
+    let rival = ccsd_core::operator_seal::OperatorSeal::connect_unix(&a.seal_sock(), [0xee; 16])
+        .and_then(|s| s.register(a.id, 1));
+    assert_eq!(
+        rival,
+        Err(ccsd_core::seal::SealError::DuplicateEnrollment),
+        "a rival enrolled for the same store and incarnation"
+    );
     assert_eq!(bytes(&a.seal_dir().join("registry.cbor")), registry);
 
     // The seal service itself crashes and returns: the enrollment survives.
