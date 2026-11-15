@@ -895,7 +895,11 @@ fn defeat_a_damaged_database_snapshot_copy_is_refused_and_the_database_is_untouc
     .unwrap();
     let (code, out) = h.melt(&["restore", &label]);
     assert_eq!(code, 2, "{out}");
-    assert_eq!(h.app_state(), after_change, "a refused restore touched the database");
+    assert_eq!(
+        h.app_state(),
+        after_change,
+        "a refused restore touched the database"
+    );
 }
 
 /// Defeat run: a snapshot directory with an extra non-regular entry (a symlink) is refused by the copy, and nothing
