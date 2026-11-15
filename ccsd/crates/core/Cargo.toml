@@ -234,6 +234,11 @@ test-defeat-seal-service-rotation-wait = []
 # `tests/seal_service_kek_rotation_process.rs` (ADR 0037). No default build has it.
 test-kill-at-step = []
 
+# Test-only. Adds `operator_seal::UnixTransport::defeat_peer_check`: the seal
+# client's peer UID and service key checks are skipped, for the defeat run of
+# `operator_seal_peer_tests.rs`. No binary and no default build has it.
+test-defeat-seal-peer-check = []
+
 # Test-only. Adds `receipt::ReceiptConfig::defeat_trust_unsigned_ack`, the defeat
 # run of `receipt_tests.rs`. No binary and no default build has it.
 test-defeat-receipt-trust = []
@@ -265,7 +270,7 @@ test-fixture-identity-gateway = []
 test-defeat-gateway-binding = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue", "test-defeat-receipt-trust", "test-defeat-seal-service-binding", "test-defeat-seal-peer-check", "test-defeat-seal-service-rotation-wait", "test-kill-at-step", "test-defeat-fencing-evidence", "test-defeat-fence-gate", "test-defeat-seal-erase-quorum", "test-defeat-seal-fallback", "test-defeat-skip-install-check", "test-fixture-identity-gateway", "test-defeat-gateway-binding", "test-defeat-enrollment-expiry", "test-defeat-audit-rotation", "test-defeat-keep-workload-key"] }
 tempfile = { workspace = true }
 # The partition test (tests/fencing_partition_process.rs) reads the real sink
 # process through `RemoteSink` and runs the verifier's `scan`. A dev-dependency

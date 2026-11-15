@@ -55,7 +55,7 @@ impl Rig {
     }
 
     fn client(&self, instance: u8) -> OperatorSeal {
-        OperatorSeal::connect_unix(&self.socket, [instance; 16]).unwrap()
+        OperatorSeal::connect_unix(&self.socket, [instance; 16], unsafe { libc::getuid() }).unwrap()
     }
 }
 
@@ -203,7 +203,7 @@ fn a_service_that_is_down_fails_closed_with_no_local_key() {
     assert_eq!(s.seal(KEY, &b), Err(SealError::Unavailable));
     assert_eq!(unseal(&s, &blob, &b), Err(SealError::Unavailable));
     assert_eq!(
-        OperatorSeal::connect_unix(&rig.socket, [1; 16]).unwrap_err(),
+        OperatorSeal::connect_unix(&rig.socket, [1; 16], unsafe { libc::getuid() }).unwrap_err(),
         SealError::Unavailable
     );
     // The client holds no KEK: nothing in it can open the blob.

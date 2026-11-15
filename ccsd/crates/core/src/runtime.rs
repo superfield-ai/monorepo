@@ -210,6 +210,9 @@ pub struct Config {
     /// KEK: it wraps and unwraps through the service and never falls back to a
     /// local key.
     pub seal_service: Option<PathBuf>,
+    /// Who core accepts behind `seal_service`: the service UID and the pinned
+    /// service key (ADR 0038). The hardened profile requires both.
+    pub seal_peer: crate::operator_seal::SealPeer,
     /// Writer fencing (ADR 0025, ADR 0027). With it, a restore starts the new
     /// store fenced and the store serves nothing until fencing evidence
     /// activates it. A store directory that holds a fence log refuses to open
@@ -467,6 +470,7 @@ impl Config {
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
             seal_service: None,
+            seal_peer: crate::operator_seal::SealPeer::own(),
             fencing: None,
             checkpoint: None,
             providers: BTreeMap::new(),
@@ -711,6 +715,9 @@ pub(crate) mod code_map {
     /// was free (typed signing owns 110 to 122).
     pub const FENCE_BASE: u16 = 130;
     pub const FENCE_COUNT: u16 = crate::runtime::FenceFault::COUNT;
+    /// The seal service behind the socket is not the configured one (ADR 0038).
+    /// The fixed range 24 to 29 was free.
+    pub const SEAL_SERVICE_NOT_AUTHENTICATED: u16 = 24;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
@@ -733,6 +740,7 @@ pub(crate) mod code_map {
         assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= 200);
         // The fixed codes 1 to 21 stay below the proxy range.
         assert!(21 < PROXY_BASE);
+        assert!(SEAL_SERVICE_NOT_AUTHENTICATED < PROXY_BASE && SEAL_SERVICE_NOT_AUTHENTICATED > 23);
     };
 }
 
@@ -758,6 +766,9 @@ impl Refusal {
             Self::StaleLiveness => 17,
             Self::IncarnationMismatch => 18,
             Self::ClockRollback => 19,
+            Self::Vault(VaultFault::Seal(crate::seal::SealError::ServiceNotAuthenticated)) => {
+                code_map::SEAL_SERVICE_NOT_AUTHENTICATED
+            }
             Self::Vault(_) => 20,
             Self::DevelopmentOnly => 21,
             Self::AuditDeadline => 22,
@@ -2213,6 +2224,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::BindingMismatch => 8,
             Refusal::RenewTooEarly => 9,
             Refusal::NotRenewable => 20,
+            Refusal::Vault(VaultFault::Seal(crate::seal::SealError::ServiceNotAuthenticated)) => 42,
             Refusal::Vault(_) => 40,
             Refusal::Unauthorized => 41,
             Refusal::Provider(f) => 50 + *f as u16,
@@ -2269,6 +2281,30 @@ impl Inner {
     }
 
     /// Journals a refusal's audit record where possible, then returns it.
+    /// A vault open failed. The vault stays poisoned until a restart. A seal
+    /// service that did not authenticate is audited by name (ADR 0038).
+    pub(crate) fn poison_vault(&mut self, uid: u32, f: &VaultFault) {
+        if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
+            self.vault_poisoned = true;
+        }
+        let why = Refusal::Vault(*f);
+        if matches!(
+            f,
+            VaultFault::Seal(crate::seal::SealError::ServiceNotAuthenticated)
+        ) {
+            let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+            let meta = Meta::new(
+                uid,
+                AuditAction::SealServiceRefused,
+                [0; 16],
+                epoch,
+                refusal_code(&why),
+            );
+            let t = (self.cfg.clock)().max(self.high_water);
+            let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+        }
+    }
+
     fn refuse<T>(
         &mut self,
         uid: u32,

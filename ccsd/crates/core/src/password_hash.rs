@@ -226,9 +226,7 @@ impl Runtime {
         let password = match opened {
             Ok(password) => password,
             Err(f) => {
-                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
-                    g.vault_poisoned = true;
-                }
+                g.poison_vault(peer_uid, &f);
                 return Err(Refusal::Vault(f));
             }
         };

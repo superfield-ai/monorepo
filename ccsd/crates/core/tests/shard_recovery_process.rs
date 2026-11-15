@@ -750,7 +750,10 @@ fn d05_a_provisioning_crash_reconciles_with_no_second_writer_or_new_identity() {
     );
     // A rival instance cannot enroll for the same store and incarnation at the
     // real seal service (ADR 0022 item 4). The registry file is unchanged.
-    let rival = ccsd_core::operator_seal::OperatorSeal::connect_unix(&a.seal_sock(), [0xee; 16])
+    let rival =
+        ccsd_core::operator_seal::OperatorSeal::connect_unix(&a.seal_sock(), [0xee; 16], unsafe {
+            libc::getuid()
+        })
         .and_then(|s| s.register(a.id, 1));
     assert_eq!(
         rival,
@@ -857,6 +860,7 @@ fn d05_a_replaced_host_activates_only_after_fencing_evidence() {
             lifetime,
         ),
         item1: LocalItem1 {
+            seal_peer: ccsd_core::operator_seal::SealPeer::own(),
             seal_socket: a_sock.clone(),
             provider_dir: providers.clone(),
             gateway_dir: gateway.clone(),
@@ -971,8 +975,10 @@ fn d05_a_replaced_host_activates_only_after_fencing_evidence() {
     assert!(matches!(m, Message::PolicyApplied { .. }), "{m:?}");
     assert!(is_value(&release(&d.socket, ROLE), PW_A));
     assert!(is_value(&release(&d.socket, ONLY_A_PATH), ONLY_A));
-    let rival = ccsd_core::operator_seal::OperatorSeal::connect_unix(&a_sock, old)
-        .and_then(|s| s.register(a.id, 2));
+    let rival = ccsd_core::operator_seal::OperatorSeal::connect_unix(&a_sock, old, unsafe {
+        libc::getuid()
+    })
+    .and_then(|s| s.register(a.id, 2));
     assert!(rival.is_err(), "the revoked old identity enrolled again");
     // The old host's store still does not start, after the activation.
     assert!(a.recover(&[]).is_err());

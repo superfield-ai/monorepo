@@ -101,6 +101,10 @@ pub enum SealError {
     /// The operator seal service already holds an unrevoked instance for this
     /// store at this incarnation or a later one (ADR 0022).
     DuplicateEnrollment,
+    /// The process behind the seal socket is not the configured service: its
+    /// kernel peer UID differs from the expected service UID, or it could not
+    /// prove the pinned service key (ADR 0038). Nothing was sent to it.
+    ServiceNotAuthenticated,
     /// The service's own KEK rotation cannot promote: an unrevoked instance has
     /// not rewrapped its vault to the staged KEK (ADR 0037).
     RotationIncomplete,

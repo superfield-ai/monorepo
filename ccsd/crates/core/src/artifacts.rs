@@ -95,6 +95,25 @@ fn digest_file(path: &Path) -> Result<String, String> {
     Ok(hex(&Sha256::digest(bytes)))
 }
 
+/// Reads a seed or key file. Refuses a file that is not a regular file, or that
+/// group or other can read or write (review findings L3 and L9). The error
+/// names the file and its mode, so a start never panics on a bad file.
+pub fn read_secret_file(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mode = m.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{} is readable or writable by group or other (mode {mode:04o}), it must be 0600",
+            path.display()
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Writes `MANIFEST` and `MANIFEST.sig` for every other file in `dir`.
 pub fn sign(dir: &Path, key_text: &str) -> Result<usize, String> {
     let pair = load_key(key_text)?;
@@ -305,6 +324,23 @@ mod tests {
         assert!(verify(d.path(), &p)
             .unwrap_err()
             .contains("unlisted file extra"));
+    }
+
+    #[test]
+    fn a_key_file_open_to_group_or_other_is_refused_and_a_0600_one_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("k");
+        std::fs::write(&f, "abc").unwrap();
+        for (mode, ok) in [(0o644, false), (0o660, false), (0o600, true), (0o400, true)] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            let r = read_secret_file(&f);
+            assert_eq!(r.is_ok(), ok, "{mode:o}: {r:?}");
+            if !ok {
+                assert!(r.unwrap_err().contains("0600"));
+            }
+        }
+        assert!(read_secret_file(d.path()).unwrap_err().contains("regular"));
     }
 
     #[test]

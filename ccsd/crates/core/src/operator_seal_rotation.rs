@@ -226,9 +226,15 @@ pub struct ServiceAdmin {
 }
 
 impl ServiceAdmin {
+    /// Expects the service to run as the caller's own UID (the one-UID setup).
     pub fn unix(socket: &Path) -> ServiceAdmin {
+        ServiceAdmin::unix_peer(socket, SealPeer::own())
+    }
+
+    /// Expects the service as `peer` says (ADR 0038).
+    pub fn unix_peer(socket: &Path, peer: SealPeer) -> ServiceAdmin {
         ServiceAdmin {
-            transport: Box::new(UnixTransport::new(socket)),
+            transport: Box::new(UnixTransport::new(socket, peer)),
         }
     }
 

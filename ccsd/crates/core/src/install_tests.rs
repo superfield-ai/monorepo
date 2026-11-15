@@ -43,6 +43,15 @@ fn good() -> Fake {
             is_dir: false,
         },
     );
+    paths.insert("/usr/local/libexec/fastenv".into(), dir(0, 0o755));
+    paths.insert(
+        "/usr/local/libexec/fastenv/fastenv-ns".into(),
+        PathFacts {
+            uid: 0,
+            mode: 0o755,
+            is_dir: false,
+        },
+    );
     Fake {
         paths,
         files: BTreeMap::new(),
@@ -249,4 +258,45 @@ fn real_facts_read_this_host() {
     assert!(r.mount_options(Path::new("/")).is_some());
     assert!(r.user_exists(0));
     assert!(r.exe_path().is_some());
+}
+
+#[test]
+fn a_program_owned_by_core_and_owner_writable_fails_but_a_root_one_passes() {
+    let mut f = good();
+    f.paths.insert(
+        "/usr/libexec/ccsd/ccsd".into(),
+        PathFacts {
+            uid: CORE,
+            mode: 0o755,
+            is_dir: false,
+        },
+    );
+    assert_eq!(failed(&f), vec!["no-writable-executables"]);
+}
+
+#[test]
+fn an_egress_launcher_the_core_or_others_can_write_fails() {
+    for (path, facts) in [
+        (
+            "/usr/local/libexec/fastenv/fastenv-ns",
+            PathFacts {
+                uid: CORE,
+                mode: 0o755,
+                is_dir: false,
+            },
+        ),
+        (
+            "/usr/local/libexec/fastenv/fastenv-ns",
+            PathFacts {
+                uid: 0,
+                mode: 0o775,
+                is_dir: false,
+            },
+        ),
+        ("/usr/local/libexec/fastenv", dir(0, 0o777)),
+    ] {
+        let mut f = good();
+        f.paths.insert(path.into(), facts);
+        assert_eq!(failed(&f), vec!["egress-launcher"], "{path}");
+    }
 }

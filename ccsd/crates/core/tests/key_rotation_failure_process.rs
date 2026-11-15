@@ -1147,12 +1147,13 @@ fn host_identity_rotates_and_the_old_identity_is_refused() {
     assert_ne!(new_a, old_a, "the host identity did not change");
 
     // The operator revokes the old identity at the service.
-    OperatorSeal::connect_unix(&svc_sock, old_a)
+    OperatorSeal::connect_unix(&svc_sock, old_a, unsafe { libc::getuid() })
         .unwrap()
         .revoke()
         .unwrap();
     // The old identity can never enrol again, and the old store does not start.
-    let rival = OperatorSeal::connect_unix(&svc_sock, old_a).and_then(|s| s.register(a.id, 2));
+    let rival = OperatorSeal::connect_unix(&svc_sock, old_a, unsafe { libc::getuid() })
+        .and_then(|s| s.register(a.id, 2));
     assert!(rival.is_err(), "the revoked identity enrolled again");
     let old_store = a.store.clone();
     let old_start = a.restart(&[], &[]);

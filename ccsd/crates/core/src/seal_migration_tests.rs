@@ -289,6 +289,7 @@ fn a_migration_to_the_operator_seal_keeps_every_entry_readable() {
     let op = OperatorSeal::connect_unix(
         &svc.socket,
         operator_seal::load_instance(&e.store(""), false).unwrap(),
+        unsafe { libc::getuid() },
     )
     .unwrap();
     assert!(Vault::decode(&old_file, &op).is_err());
