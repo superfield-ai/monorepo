@@ -27,6 +27,9 @@
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
 //! ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
+//! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR]
+//!     --checkpoint-socket SOCKET --checkpoint-key HEX64
+//!     [--checkpoint-hardened] [--development-reset]
 //! ccsd-ctl receipt-key create FILE
 //! ccsd-ctl release-key create FILE
 //! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
@@ -231,6 +234,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
   ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
+  ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-hardened] [--development-reset]
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -1200,6 +1204,17 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             ccsd_core::install_cli::Failure::Usage(m) => Failure::Usage(m),
             ccsd_core::install_cli::Failure::Controls(m) => Failure::Core(m),
         });
+    }
+    if it.peek().map(String::as_str) == Some("restore") {
+        it.next();
+        return match ccsd_core::restore_cli::run(&it.collect::<Vec<_>>()) {
+            Ok(text) => {
+                print!("{text}");
+                Ok(())
+            }
+            Err(ccsd_core::restore_cli::Failure::Usage(m)) => Err(Failure::Usage(m)),
+            Err(ccsd_core::restore_cli::Failure::Refused(m)) => Err(Failure::Core(m)),
+        };
     }
     if matches!(
         it.peek().map(String::as_str),
