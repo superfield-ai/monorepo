@@ -114,7 +114,9 @@ pub use custody::{
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
-pub use migration::{BeginReceipt, MigrationStanding, ReceiveReport, TargetSession};
+pub use migration::{
+    BeginReceipt, MigrationStanding, ReceiveReport, TargetSession, ENROLLMENT_TOKEN_TTL_SECS,
+};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
     MAX_INCIDENTS,
@@ -260,6 +262,9 @@ pub struct Config {
     /// `test-defeat-provider-validator`, this crate's own dev-dependency).
     #[cfg(any(test, feature = "test-defeat-provider-validator"))]
     pub defeat_provider_validator: bool,
+    /// Test-only: `migrate_receive` skips the enrollment token expiry check.
+    #[cfg(any(test, feature = "test-defeat-enrollment-expiry"))]
+    pub defeat_enrollment_expiry: bool,
     /// Test-only: `rotation_start` skips the administrator and `Rotate` policy
     /// check. The defeat run of `tests/rotation_process.rs` sets it (feature
     /// `test-defeat-rotation-policy`, this crate's own dev-dependency).
@@ -474,6 +479,8 @@ impl Config {
             clock: system_clock(),
             #[cfg(any(test, feature = "test-defeat-provider-validator"))]
             defeat_provider_validator: false,
+            #[cfg(any(test, feature = "test-defeat-enrollment-expiry"))]
+            defeat_enrollment_expiry: false,
             #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
             defeat_app_jwt_check: false,
             #[cfg(any(test, feature = "test-defeat-rotation-policy"))]

@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use super::*;
 
 const BUNDLE_DOMAIN: &str = "ccsd-migration-dek-v1";
-const BUNDLE_FORMAT: u64 = 1;
+const BUNDLE_FORMAT: u64 = 2;
 /// Most bytes of the entries array of a bundle.
 const MAX_BUNDLE: usize = MAX_FILE;
 
@@ -33,6 +33,9 @@ pub struct MigrationHeader {
     pub content_digest: [u8; 32],
     /// The source's one-time public key for the transport agreement.
     pub sender_public: Vec<u8>,
+    /// The enrollment token's expiry, in clock seconds. The bundle MAC covers
+    /// it, so a receipt holder cannot extend it (ADR 0019).
+    pub expires_at: u64,
 }
 
 impl Vault {
@@ -110,6 +113,7 @@ impl Vault {
             codec::bytes(&header.source_hash),
             codec::bytes(&self.content_digest()),
             codec::bytes(&header.sender_public),
+            codec::uint(header.expires_at),
             codec::array(list),
         ];
         if let Some(t) = &self.team {
@@ -236,6 +240,7 @@ fn header_of(f: &mut Fields<'_>) -> Result<MigrationHeader, VaultFault> {
     let source_hash = f.fixed()?;
     let content_digest = f.fixed()?;
     let sender_public = f.blob(256)?.to_vec();
+    let expires_at = f.u64()?;
     Ok(MigrationHeader {
         id,
         store_id,
@@ -244,6 +249,7 @@ fn header_of(f: &mut Fields<'_>) -> Result<MigrationHeader, VaultFault> {
         source_hash,
         content_digest,
         sender_public,
+        expires_at,
     })
 }
 

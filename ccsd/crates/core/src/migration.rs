@@ -229,6 +229,9 @@ fn peer_digest(public: &[u8]) -> [u8; 32] {
     Sha256::digest(public).into()
 }
 
+/// How long a begin receipt and its bundle stay acceptable, in clock seconds.
+pub const ENROLLMENT_TOKEN_TTL_SECS: u64 = 3600;
+
 /// What `migrate_begin` returns. The operator carries it to the target, which
 /// refuses a bundle that does not match it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +239,9 @@ pub struct BeginReceipt {
     pub id: [u8; 16],
     pub counter: u64,
     pub manifest_hash: [u8; 32],
+    /// Clock seconds after which `migrate_receive` refuses this receipt
+    /// (`ENROLLMENT_TOKEN_TTL_SECS` after it was issued).
+    pub expires_at: u64,
 }
 
 /// The target's one-time transport key pair. Its public half goes to the
@@ -429,13 +435,16 @@ impl Runtime {
             id,
             counter: v.counter,
             manifest_hash: hash,
+            expires_at: now.saturating_add(ENROLLMENT_TOKEN_TTL_SECS),
         })
     }
 
     /// Source, while fenced: the begin receipt again, if the first answer was
     /// lost in a crash. It is recomputed from the committed vault.
+    /// The expiry is not journaled, so a recomputed receipt gets a new window.
     pub fn migrate_begin_receipt(&self, uid: u32) -> Result<BeginReceipt, Refusal> {
         let g = self.guard()?;
+        let now = g.now()?;
         g.require_admin(uid)?;
         let id = g.fenced_id()?;
         g.vault_ready()?;
@@ -445,6 +454,7 @@ impl Runtime {
             id,
             counter: v.counter,
             manifest_hash: hash,
+            expires_at: now.saturating_add(ENROLLMENT_TOKEN_TTL_SECS),
         })
     }
 
@@ -498,6 +508,7 @@ impl Runtime {
             source_hash: hash,
             content_digest: vault.content_digest(),
             sender_public,
+            expires_at: now.saturating_add(ENROLLMENT_TOKEN_TTL_SECS),
         };
         let body = {
             let seal = g.seal.as_ref().expect("checked");
@@ -663,6 +674,16 @@ impl Runtime {
             || header.store_id != cfg.store_id
         {
             return Err(mismatch());
+        }
+        // The token is spent after its expiry, whichever copy says so. The
+        // bundle's copy is MAC covered. Nothing is written before this check.
+        let now = (cfg.clock)();
+        #[cfg(any(test, feature = "test-defeat-enrollment-expiry"))]
+        let skip = cfg.defeat_enrollment_expiry;
+        #[cfg(not(any(test, feature = "test-defeat-enrollment-expiry")))]
+        let skip = false;
+        if !skip && (now > header.expires_at || now > begin.expires_at) {
+            return Err(vf(VaultFault::EnrollmentTokenExpired));
         }
         let keys = agreement::agree_ephemeral(
             session.private,

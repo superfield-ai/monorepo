@@ -831,3 +831,112 @@ fn defeat_run_letting_both_incarnations_serve_fails_the_fencing_check() {
     // With the fence removed, the old and the new incarnation both serve.
     assert_eq!(serving(true), 2, "the defeat did not show two writers");
 }
+
+/// The enrollment token expiry (ADR 0019): a begin receipt and its bundle are
+/// refused by name once the target's clock passes the expiry, and the target
+/// stays empty.
+fn expired_receive(defeat: bool) -> (Result<(), Refusal>, Env) {
+    let (_s, src) = source();
+    let t = target();
+    let begin = src.migrate_begin(ADMIN).unwrap();
+    assert_eq!(begin.expires_at, 1_000 + ENROLLMENT_TOKEN_TTL_SECS);
+    let session = TargetSession::new().unwrap();
+    let bundle = src.migrate_export(ADMIN, session.public()).unwrap();
+    t.time
+        .store(1_000 + ENROLLMENT_TOKEN_TTL_SECS + 1, Ordering::SeqCst);
+    let mut c = t.cfg();
+    c.defeat_enrollment_expiry = defeat;
+    let r = Runtime::migrate_receive(c, ADMIN, &bundle, session, &begin).map(|_| ());
+    (r, t)
+}
+
+#[test]
+fn an_expired_enrollment_token_is_refused_and_the_target_stays_empty() {
+    let (r, t) = expired_receive(false);
+    assert_eq!(fault(r), VaultFault::EnrollmentTokenExpired);
+    let entries: Vec<_> = std::fs::read_dir(t.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from("kek")],
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn a_token_at_its_expiry_second_is_still_accepted() {
+    let (_s, src) = source();
+    let t = target();
+    let begin = src.migrate_begin(ADMIN).unwrap();
+    let session = TargetSession::new().unwrap();
+    let bundle = src.migrate_export(ADMIN, session.public()).unwrap();
+    t.time
+        .store(1_000 + ENROLLMENT_TOKEN_TTL_SECS, Ordering::SeqCst);
+    Runtime::migrate_receive(t.cfg(), ADMIN, &bundle, session, &begin).unwrap();
+}
+
+#[test]
+fn a_receipt_with_a_pushed_out_expiry_cannot_revive_an_expired_bundle() {
+    let (_s, src) = source();
+    let t = target();
+    let mut begin = src.migrate_begin(ADMIN).unwrap();
+    let session = TargetSession::new().unwrap();
+    let bundle = src.migrate_export(ADMIN, session.public()).unwrap();
+    t.time
+        .store(1_000 + 2 * ENROLLMENT_TOKEN_TTL_SECS, Ordering::SeqCst);
+    begin.expires_at = u64::MAX;
+    assert_eq!(
+        fault(Runtime::migrate_receive(
+            t.cfg(),
+            ADMIN,
+            &bundle,
+            session,
+            &begin
+        )),
+        VaultFault::EnrollmentTokenExpired
+    );
+}
+
+#[test]
+fn defeat_run_without_the_expiry_check_an_expired_token_is_accepted() {
+    let (r, _t) = expired_receive(true);
+    // The assertion of the test above, that the expired token is refused, fails here.
+    assert_eq!(r, Ok(()), "the defeat did not accept the expired token");
+}
+
+#[test]
+fn a_consumed_token_is_refused_again_and_the_recorded_result_is_the_receipt() {
+    let (_s, src) = source();
+    let t = target();
+    let begin = src.migrate_begin(ADMIN).unwrap();
+    let session = TargetSession::new().unwrap();
+    let bundle = src.migrate_export(ADMIN, session.public()).unwrap();
+    let (tgt, report) = Runtime::migrate_receive(t.cfg(), ADMIN, &bundle, session, &begin).unwrap();
+    // The receive is durable: reopening the target keeps it, and the retry
+    // gets the recorded result instead of a second enrollment.
+    drop(tgt);
+    let again = TargetSession::new().unwrap();
+    assert_eq!(
+        fault(Runtime::migrate_receive(
+            t.cfg(),
+            ADMIN,
+            &bundle,
+            again,
+            &begin
+        )),
+        VaultFault::TargetNotEmpty
+    );
+    let reopened = t.open();
+    assert_eq!(
+        reopened.migrate_receipt(ADMIN).unwrap(),
+        report.activation_receipt
+    );
+    // The token carries no key: neither the receipt nor the bundle holds the
+    // target's seal KEK, and the receipt alone opens nothing.
+    let kek = t.kek_bytes();
+    let has = |hay: &[u8]| hay.windows(kek.len()).any(|w| w == kek.as_slice());
+    assert!(!has(&bundle) && !has(&report.activation_receipt));
+    assert!(!has(&begin.id) && !has(&begin.manifest_hash));
+}
