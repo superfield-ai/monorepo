@@ -109,6 +109,9 @@ pub enum VaultFault {
     /// A migration call out of sequence, or a bundle or receipt that does not
     /// match the migration it names.
     MigrationMismatch,
+    /// The enrollment token (begin receipt and bundle) is past its expiry
+    /// (ADR 0019). The target stays empty. Begin the migration again.
+    EnrollmentTokenExpired,
     /// A seal migration left old key material that has not been erased yet
     /// (ADR 0026). Erase it after the restore drill before the next one.
     SealRetirePending,
