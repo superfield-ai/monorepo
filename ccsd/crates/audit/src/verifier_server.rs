@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ccsd_core::receipt::SignedReceipt;
+use ccsd_protocol::{read_frame, write_frame, Frame, Message};
 
 use crate::sink::{unhex, StreamId};
-use crate::verifier::Verifier;
+use crate::verifier::{EpochInfo, Verifier};
 
 const REQUEST_LEN: usize = 32 + 8 + 32;
 const MAX_REPLY: usize = 4096;
@@ -29,18 +30,79 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Where the verifier learns the audit keys of core's stream epochs.
+pub enum KeySource {
+    /// A file of 130 hex digits, read before every request, so an operator can
+    /// pin the audit key of a restarted core. Kept for a verifier that has no
+    /// route to core. It names one key and no earlier epoch.
+    File(PathBuf),
+    /// Core's socket (ADR 0032). The verifier asks for the stream epochs with
+    /// their keys before each request, and checks the kernel's answer for
+    /// who is at the other end: the peer must run under `core_uid`.
+    Core { socket: PathBuf, core_uid: u32 },
+}
+
 pub struct VerifierServer {
     verifier: Mutex<Verifier>,
-    /// A file of 130 hex digits, read before every request, so an operator can
-    /// pin the audit key of a restarted core.
-    key_file: Option<PathBuf>,
+    keys: Option<KeySource>,
+}
+
+/// Asks core for its epochs over `socket`. Refuses unless the kernel says the
+/// peer is `core_uid`. Nothing in the answer is believed from any other path.
+pub fn fetch_epochs(socket: &Path, core_uid: u32) -> Result<Vec<(StreamId, EpochInfo)>, String> {
+    let mut c = UnixStream::connect(socket).map_err(|e| format!("connect core: {e}"))?;
+    let t = Some(std::time::Duration::from_secs(10));
+    let _ = c.set_read_timeout(t);
+    let _ = c.set_write_timeout(t);
+    let peer = ccsd_peercred::peer_credentials(&c).map_err(|e| format!("peer of core: {e}"))?;
+    if peer.uid != core_uid {
+        return Err(format!(
+            "the process at the core socket runs as uid {}, not core's {core_uid}",
+            peer.uid
+        ));
+    }
+    write_frame(
+        &mut c,
+        &Frame {
+            request_id: [0xe5; 16],
+            message: Message::AuditEpochsRequest,
+        },
+    )
+    .map_err(|e| format!("write: {e}"))?;
+    match read_frame(&mut c)
+        .map_err(|e| format!("read: {e}"))?
+        .message
+    {
+        Message::AuditEpochs { epochs } => Ok(epochs
+            .into_iter()
+            .map(|e| {
+                (
+                    StreamId {
+                        store_id: e.store_id,
+                        incarnation: e.incarnation,
+                        epoch: e.epoch,
+                    },
+                    EpochInfo {
+                        audit_key: e.audit_key,
+                        prev_head: e.prev_head,
+                        records: e.records,
+                        head_hash: e.head_hash,
+                    },
+                )
+            })
+            .collect()),
+        Message::RuntimeRefused { code, reason } => {
+            Err(format!("core refused the epochs: {code} {reason}"))
+        }
+        other => Err(format!("core answered {other:?}")),
+    }
 }
 
 impl VerifierServer {
-    pub fn new(verifier: Verifier, key_file: Option<PathBuf>) -> Self {
+    pub fn new(verifier: Verifier, keys: Option<KeySource>) -> Self {
         Self {
             verifier: Mutex::new(verifier),
-            key_file,
+            keys,
         }
     }
 
@@ -51,15 +113,26 @@ impl VerifierServer {
         let seq = u64::from_le_bytes(req[32..40].try_into().unwrap());
         let hash: [u8; 32] = req[40..].try_into().unwrap();
         let mut v = self.verifier.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(f) = &self.key_file {
-            let key = std::fs::read_to_string(f)
-                .ok()
-                .and_then(|t| unhex(t.trim()))
-                .and_then(|b| <[u8; 65]>::try_from(b).ok());
-            match key {
-                Some(k) => v.set_audit_key(k),
-                None => return reply(c, 1, b"audit key file unreadable"),
+        match &self.keys {
+            Some(KeySource::File(f)) => {
+                let key = std::fs::read_to_string(f)
+                    .ok()
+                    .and_then(|t| unhex(t.trim()))
+                    .and_then(|b| <[u8; 65]>::try_from(b).ok());
+                match key {
+                    Some(k) => v.set_audit_key(k),
+                    None => return reply(c, 1, b"audit key file unreadable"),
+                }
             }
+            Some(KeySource::Core { socket, core_uid }) => match fetch_epochs(socket, *core_uid) {
+                Ok(list) => {
+                    if let Err(e) = v.set_epochs(list) {
+                        return reply(c, 1, format!("{e:?}").as_bytes());
+                    }
+                }
+                Err(e) => return reply(c, 1, e.as_bytes()),
+            },
+            None => {}
         }
         match v.request_receipt(stream, seq, hash, now_secs()) {
             Ok(r) => {

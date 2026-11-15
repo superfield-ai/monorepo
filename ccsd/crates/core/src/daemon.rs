@@ -93,6 +93,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::audit::Action as AuditAction;
 use crate::binding::{ActivationReceipt, BindFault, BindingIntent};
 use crate::keys::{KeyError, KeyStore};
 use crate::runtime::{Refusal, Runtime};
@@ -278,6 +279,19 @@ async fn off_worker<T: Send + 'static>(
         .unwrap_or(Err(Refusal::Unavailable))
 }
 
+/// The receipt deadline gate for a signing the daemon runs outside the
+/// runtime (ADR 0032). Without a runtime nothing ships, so nothing is gated.
+async fn gate_signing(
+    rt: Option<&Arc<Runtime>>,
+    uid: u32,
+    action: AuditAction,
+) -> Result<(), Refusal> {
+    match rt {
+        Some(rt) => off_worker(rt, move |rt| rt.audit_gate_for(uid, action)).await,
+        None => Ok(()),
+    }
+}
+
 /// A reauthorization that takes longer than this in core is logged with its
 /// phase times.
 pub(crate) const SLOW_REAUTH: Duration = Duration::from_secs(1);
@@ -406,10 +420,16 @@ async fn serve_connection(
                 .inspect(peer.uid, &key_id)
                 .map(|public_key| Message::KeyInfo { key_id, public_key })
                 .map_err(DaemonOutcomeError::Key),
-            Message::KeySign { key_id, message } => keys
-                .sign(peer.uid, &key_id, &message)
-                .map(Message::Signature)
-                .map_err(DaemonOutcomeError::Key),
+            Message::KeySign { key_id, message } => {
+                // No signature while retention is lost (ADR 0032).
+                match gate_signing(runtime.as_ref(), peer.uid, AuditAction::KeySign).await {
+                    Err(r) => Err(DaemonOutcomeError::Refusal(r)),
+                    Ok(()) => keys
+                        .sign(peer.uid, &key_id, &message)
+                        .map(Message::Signature)
+                        .map_err(DaemonOutcomeError::Key),
+                }
+            }
             Message::KeySignTyped {
                 key_id,
                 format,
@@ -417,48 +437,54 @@ async fn serve_connection(
                 approved_digest,
                 payload,
             } => {
-                let Some(signer) = typed.clone() else {
-                    let _ = send_error(
-                        &mut stream,
-                        &config,
-                        frame.request_id,
-                        ErrorCode::Unavailable,
-                    )
+                // No signature while retention is lost (ADR 0032).
+                let gate = gate_signing(runtime.as_ref(), peer.uid, AuditAction::TypedSign).await;
+                if let Err(r) = gate {
+                    Err(DaemonOutcomeError::Refusal(r))
+                } else {
+                    let Some(signer) = typed.clone() else {
+                        let _ = send_error(
+                            &mut stream,
+                            &config,
+                            frame.request_id,
+                            ErrorCode::Unavailable,
+                        )
+                        .await;
+                        return;
+                    };
+                    let (keys, uid) = (Arc::clone(&keys), peer.uid);
+                    // The ledger fsyncs, so it runs off the async workers.
+                    let done = tokio::task::spawn_blocking(move || {
+                        signer.sign(
+                            &keys,
+                            uid,
+                            &TypedRequest {
+                                key_id,
+                                format,
+                                nonce,
+                                approved_digest,
+                                payload: &payload,
+                            },
+                        )
+                    })
                     .await;
-                    return;
-                };
-                let (keys, uid) = (Arc::clone(&keys), peer.uid);
-                // The ledger fsyncs, so it runs off the async workers.
-                let done = tokio::task::spawn_blocking(move || {
-                    signer.sign(
-                        &keys,
-                        uid,
-                        &TypedRequest {
-                            key_id,
-                            format,
-                            nonce,
-                            approved_digest,
-                            payload: &payload,
-                        },
-                    )
-                })
-                .await;
-                match done {
-                    Ok(Ok(TypedSignature::P256(sig))) => Ok(Message::Signature(sig)),
-                    Ok(Ok(TypedSignature::Recoverable(sig))) => {
-                        Ok(Message::SignatureRecoverable(sig))
+                    match done {
+                        Ok(Ok(TypedSignature::P256(sig))) => Ok(Message::Signature(sig)),
+                        Ok(Ok(TypedSignature::Recoverable(sig))) => {
+                            Ok(Message::SignatureRecoverable(sig))
+                        }
+                        Ok(Err(fault)) => {
+                            log(format_args!(
+                                "refused typed signing from {}: {fault:?}",
+                                describe(&peer)
+                            ));
+                            Ok(Message::RuntimeRefused {
+                                code: fault.code(),
+                                reason: format!("{fault:?}"),
+                            })
+                        }
+                        Err(_) => Err(DaemonOutcomeError::Key(KeyError::Unavailable)),
                     }
-                    Ok(Err(fault)) => {
-                        log(format_args!(
-                            "refused typed signing from {}: {fault:?}",
-                            describe(&peer)
-                        ));
-                        Ok(Message::RuntimeRefused {
-                            code: fault.code(),
-                            reason: format!("{fault:?}"),
-                        })
-                    }
-                    Err(_) => Err(DaemonOutcomeError::Key(KeyError::Unavailable)),
                 }
             }
             Message::KeyDelete(key_id) => keys
@@ -1389,7 +1415,9 @@ async fn serve_connection(
             m @ (Message::AuditPull { .. }
             | Message::ReceiptSubmit { .. }
             | Message::ShipperAck { .. }
-            | Message::AuditStatusRequest) => {
+            | Message::AuditStatusRequest
+            | Message::AuditEpochsRequest
+            | Message::AuditHistoryPull { .. }) => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
                         &mut stream,
@@ -1732,6 +1760,7 @@ async fn serve_connection(
             | Message::MonitorCursor { .. }
             | Message::MonitorIncidentsRecorded { .. }
             | Message::AuditBatch { .. }
+            | Message::AuditEpochs { .. }
             | Message::AuditStatus { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {

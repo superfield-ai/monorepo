@@ -35,6 +35,8 @@ These records are **proposed implementation decisions**, not evidence of impleme
 | [0030](0030-isolation-install-and-hardened-startup.md) | Isolation install plan and check by control name, hardened startup aborts when one fails and never runs as development. |
 | [0031](0031-external-checkpoint-store.md) | External checkpoint store: a verifier-signed checkpoint after every vault commit, a live head that refuses a stale sink, restore reads freshness from the store, no reachable checkpoint refuses, local two-process | Proposed | M5 |
 
+| [0032](0032-complete-audit-deadline-gates-and-restart-shipping.md) | Complete audit deadline gates and restart shipping: renewal, secret release, provider mint, key and typed signing refused with code 22 after 60 s, an enumeration test, earlier epochs shipped from the sink's retained head, the verifier asks core for each epoch's key, wire types 210 to 212, audit actions 110 and 111 | Proposed | M5 |
+
 Records 0001–0007 are dated 2026-09-28; 0001 and 0004 were revised and 0008–0011 added on 2026-10-02 to close the High findings of the [adversarial design review](../code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026). 0012 was added on 2026-11-06 for the owner decision that passwords always come from a credential manager, and 0013 the same day for the decision that brokers are the default. Milestones are defined in [plan.md](../plan.md). Cross-platform limitations are owned by [DESIGN.md](../DESIGN.md), not a second conflicting ADR 0004. Monitoring is ADR 0006; references to ADR 0011 written before 2026-10-02 meant monitoring, while ADR 0011 now names the audit receipt record.
 
 ## Process

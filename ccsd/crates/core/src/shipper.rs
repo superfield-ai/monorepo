@@ -28,8 +28,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ccsd_protocol::audit_wire::{
-    AuditBatchWire, AuditRecordWire, AuditStatusWire, HEALTH_ALERT, HEALTH_DENY, HEALTH_OK,
-    TRUST_DEVELOPMENT_SHIPPER_ACK, TRUST_RECEIPTS,
+    AuditBatchWire, AuditEpochWire, AuditRecordWire, AuditStatusWire, HEALTH_ALERT, HEALTH_DENY,
+    HEALTH_OK, TRUST_DEVELOPMENT_SHIPPER_ACK, TRUST_RECEIPTS,
 };
 use ccsd_protocol::Message;
 use serde::Deserialize;
@@ -45,6 +45,41 @@ pub fn serve(rt: &Runtime, uid: u32, message: Message) -> Result<Message, Refusa
     match message {
         Message::AuditPull { after, max } => {
             let b = rt.audit_pull(uid, after, max as usize)?;
+            Ok(Message::AuditBatch {
+                batch: AuditBatchWire {
+                    store_id: b.store_id,
+                    incarnation: b.incarnation,
+                    epoch: b.epoch,
+                    head: b.head,
+                    acknowledged: b.acknowledged,
+                    records: b
+                        .records
+                        .into_iter()
+                        .map(|r| AuditRecordWire {
+                            bytes: r.bytes,
+                            signature: r.signature,
+                        })
+                        .collect(),
+                },
+            })
+        }
+        Message::AuditEpochsRequest => Ok(Message::AuditEpochs {
+            epochs: rt
+                .audit_epochs(uid)?
+                .into_iter()
+                .map(|e| AuditEpochWire {
+                    store_id: e.store_id,
+                    incarnation: e.incarnation,
+                    epoch: e.epoch,
+                    audit_key: e.audit_key,
+                    prev_head: e.prev_head,
+                    records: e.records,
+                    head_hash: e.head_hash,
+                })
+                .collect(),
+        }),
+        Message::AuditHistoryPull { epoch, after, max } => {
+            let b = rt.audit_history(uid, epoch, after, max as usize)?;
             Ok(Message::AuditBatch {
                 batch: AuditBatchWire {
                     store_id: b.store_id,
@@ -99,6 +134,8 @@ pub fn is_shipper_request(m: &Message) -> bool {
             | Message::ReceiptSubmit { .. }
             | Message::ShipperAck { .. }
             | Message::AuditStatusRequest
+            | Message::AuditEpochsRequest
+            | Message::AuditHistoryPull { .. }
     )
 }
 
@@ -112,6 +149,9 @@ pub struct ShipperSpec {
     /// The independent verifier's socket. Without it the shipper has no receipt
     /// to return and only the development trust can advance.
     pub verifier_socket: Option<PathBuf>,
+    /// The UID the independent verifier runs under. It may read the stream
+    /// epochs and their audit keys from core's socket (ADR 0032).
+    pub verifier_uid: Option<u32>,
     pub poll_ms: u64,
 }
 
@@ -144,6 +184,8 @@ struct ShipperFile {
     #[serde(default)]
     verifier_socket: Option<PathBuf>,
     #[serde(default)]
+    verifier_uid: Option<u32>,
+    #[serde(default)]
     poll_ms: Option<u64>,
 }
 
@@ -152,6 +194,9 @@ pub fn spec_from_file(file: &str) -> Result<ShipperSpec, String> {
     let bad = |e: String| format!("--audit-shipper {file:?}: {e}");
     let text = std::fs::read_to_string(file).map_err(|e| bad(e.to_string()))?;
     let f: ShipperFile = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if f.verifier_uid == Some(0) {
+        return Err(bad("verifier_uid is never root (0)".into()));
+    }
     if f.uid == 0 || f.gid == Some(0) {
         return Err(bad("uid and gid are never root (0)".into()));
     }
@@ -172,6 +217,7 @@ pub fn spec_from_file(file: &str) -> Result<ShipperSpec, String> {
         gid: f.gid,
         sink_socket: f.sink_socket,
         verifier_socket: f.verifier_socket,
+        verifier_uid: f.verifier_uid,
         poll_ms,
     })
 }
@@ -292,6 +338,11 @@ impl AuditShipArgs {
                         s.uid
                     ));
                 }
+                if let Some(v) = s.verifier_uid.filter(|v| !allowed_uids.contains(v)) {
+                    return Err(format!(
+                        "--audit-shipper: verifier_uid {v} is not an --allow-uid"
+                    ));
+                }
                 if profile == Profile::Hardened && self.issuers.is_empty() {
                     return Err("--profile hardened needs a pinned --receipt-issuer-key: \
                                 core never trusts the shipper's own acknowledgement there"
@@ -316,6 +367,7 @@ impl AuditShipArgs {
             },
             profile: self.profile,
             shippers: BTreeSet::from([s.uid]),
+            verifiers: s.verifier_uid.into_iter().collect(),
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_trust_unsigned_ack: self.defeat,
         })

@@ -1,6 +1,7 @@
 # ADR 0022: Operator seal service, local profile
 
 **Status:** Proposed. Evidence is a local two-process deployment on one UID, advisory. No real host or hardware seal exists (owner decision of 15 November 2026, `docs/engineering-strategy.md` section 4, "Optional external items").
+**Process evidence (15 November 2026, `ccsd-m5-shard-recovery-tests`):** `crates/core/tests/shard_recovery_process.rs` kills the service and shows the shard refusing to start with no local fallback, even with a copy of the KEK planted beside the store. The test-only feature `test-defeat-seal-fallback` and `ccsd --test-defeat-seal-fallback` open that local copy and make the defeat run serve. One UID, advisory. Gap: the service registers a second instance for the same store and incarnation (plan feature `ccsd-m5-seal-service-duplicate-enrollment`).
 **Date:** 2026-11-15
 **Scope:** [ADR 0005](0005-sealing-and-recovery.md) seal backend contract, [ADR 0010](0010-denial-durability-and-fencing.md) fencing evidence item 1, plan feature `ccsd-m5-operator-seal-backend`.
 **Reviewers / acceptance evidence:** Pending
