@@ -41,9 +41,12 @@
 //!
 //! # What is not claimed
 //!
-//! * No transport. The writer is a [`ProxyStream::push`] call. A real
-//!   `ccsd-proxy` process does not emit these events yet, and no socket or
-//!   file reader feeds the queue.
+//! * The transport is `proxy_emit` (the proxy side) and `proxy_receiver` (the
+//!   monitor side), a Unix stream socket. Events the proxy could not send
+//!   arrive as a loss count and enter the queue through
+//!   [`ProxyStream::record_transport_loss`]. Events the proxy wrote that the
+//!   monitor died before reading are in no count: only the restarted
+//!   monitor's [`GapKind::Restart`] gap covers them.
 //! * The queue is in memory. A restart of the process that holds it loses it.
 //!   After such a restart a core cursor beyond the new stream is a
 //!   [`GapKind::Restart`] gap.
@@ -309,6 +312,33 @@ impl ProxyStream {
         Ok(())
     }
 
+    /// Records `events` the writer reports it could not send (the transport
+    /// was down or full). No byte of them ever reached the queue, so the
+    /// range is empty and sits at the frontier: a [`GapKind::Overflow`] gap
+    /// with 0 bytes known lost and `events` counted in [`ProxyCoverage`].
+    /// Never blocks, and zero events record nothing.
+    pub fn record_transport_loss(&self, events: u64) {
+        let mut g = lock(&self.inner);
+        if events == 0 || g.silent {
+            return;
+        }
+        let start = g.base + g.buf.len() as u64;
+        match g.drops.last_mut() {
+            Some(d) if !d.sealed && d.start + d.bytes == start => d.events += events,
+            _ => {
+                let seq = g.seq();
+                g.drops.push(DroppedRange {
+                    seq,
+                    start,
+                    bytes: 0,
+                    events,
+                    sealed: false,
+                });
+            }
+        }
+        g.dropped_events += events;
+    }
+
     /// One past the last byte written.
     pub fn frontier(&self) -> u64 {
         let g = lock(&self.inner);
@@ -454,6 +484,7 @@ impl ProxySource {
         c.dropped_events = g.dropped_events;
         c.complete = c.complete
             && g.dropped_bytes == 0
+            && g.dropped_events == 0
             && c.malformed_records == 0
             && c.oversize_records == 0;
         c

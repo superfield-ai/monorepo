@@ -17,7 +17,10 @@
 //! Evidence tier: grant evidence from an unprotected developer host, advisory.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+#[path = "support/launcher.rs"]
+mod launcher_rule;
 
 use fastenv::backend::{Backend, ImageRef};
 use fastenv::conformance::cases_identity::{
@@ -44,17 +47,7 @@ fn parent() -> PathBuf {
 }
 
 fn launcher() -> Launcher {
-    match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    }
+    launcher_rule::launcher()
 }
 
 /// The tests here run one at a time. A grant-tier harness starts principals as processes of their own

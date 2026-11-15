@@ -27,6 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "support/launcher.rs"]
+mod launcher_rule;
+
 use fastenv::backend::{
     Backend, Credentials, DeploymentId, Envelope, Generation, ImageRef, IncarnationId, Lifecycle,
     Limits, Mutation, NetworkSpec, Operation, OperationState, RequestId, Scope, ServiceId,
@@ -52,17 +55,7 @@ fn parent() -> PathBuf {
 }
 
 fn launcher() -> Launcher {
-    match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    }
+    launcher_rule::launcher()
 }
 
 fn start(hooks: &Hooks) -> Option<ThrowawayServer> {

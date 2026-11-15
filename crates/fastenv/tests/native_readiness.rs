@@ -20,6 +20,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "support/launcher.rs"]
+mod launcher_rule;
+
 use fastenv::backend::{
     Backend, BackendError, Capabilities, Cursor, Envelope, EventStream, LogCursor, LogStream,
     Mutation, Operation, RequestId, Scope, SessionId, Snapshot,
@@ -45,17 +48,7 @@ fn parent() -> PathBuf {
 }
 
 fn launcher() -> Launcher {
-    match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    }
+    launcher_rule::launcher()
 }
 
 /// The job root a job with no admitted image sees: the host's read-only `/usr`, `/bin` and libraries,
