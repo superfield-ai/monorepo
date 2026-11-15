@@ -106,8 +106,10 @@ Evidence: exit 0 and the line `release <label> is running`. The `status` line fo
 
 5. Let the application's database login use the telemetry store. The seed creates the `episodes` schema and grants it to `platform_app`, a role that cannot log in. `melt init-host` creates the application's login (`app_rw`) and does not make it a member. Without this step the collector answers 503, `permission denied for schema episodes`, and stores nothing. Run it once after the first seed, as the database administrator.
 
-```sh
-psql <db> -c 'grant platform_app to app_rw'
+Run this statement in `superfield_app` with your database client:
+
+```sql
+grant platform_app to app_rw;
 ```
 
 Evidence: a customer app's `POST /v1/telemetry/v1/traces` with its ingest token answers 200 instead of 503, and its tenant reads the span back. `platform/tests/hosted_app_hosting.rs` shows the 503 before the step and the 200 after it, on the host target.
