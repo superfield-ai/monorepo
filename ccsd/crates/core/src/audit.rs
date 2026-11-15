@@ -129,6 +129,11 @@ pub enum Action {
     /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
     /// is the development trust of the shipper's own acknowledgement.
     ReceiptTrust = 53,
+    /// The retention alert (10 s without a valid receipt, outcome 0) or the
+    /// start of the denial (60 s, outcome 100 + refusal code 22) (ADR 0024).
+    /// The principal is 0: no peer caused it. `detail` binds the head and the
+    /// acknowledged sequence.
+    ReceiptAlert = 54,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

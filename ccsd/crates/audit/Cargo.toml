@@ -8,13 +8,19 @@ license.workspace = true
 # Test-only. Adds `Verifier::sign_without_readback`, the defeat run of
 # `tests/verifier.rs`. No binary and no default build has it.
 test-defeat-verifier-readback = []
+# Test-only. Adds the `ccsd-audit-shipper` flag `--test-lie`: the shipper
+# retains nothing and acknowledges the head, the lying shipper of
+# `tests/ship_process.rs`. No default build has it.
+test-lying-shipper = []
 
 [dependencies]
 # The audit record, the receipt and the receipt issuer are core's own types, so
 # the verifier's receipts are the ones core's `ReceiptTracker` checks (ADR 0023).
 ccsd-core = { path = "../core" }
+# The shipper speaks core's socket protocol (ADR 0024).
+ccsd-protocol = { path = "../protocol" }
 sha2 = "0.11.0"
 libc = "0.2"
 
 [dev-dependencies]
-ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback"] }
+ccsd-audit = { path = ".", features = ["test-defeat-verifier-readback", "test-lying-shipper"] }

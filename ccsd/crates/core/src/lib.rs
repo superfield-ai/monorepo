@@ -81,6 +81,7 @@ pub mod rotation_timer;
 pub mod rotation_wire;
 pub mod runtime;
 pub mod seal;
+pub mod shipper;
 pub mod ssh_cert;
 pub mod ssh_issue;
 pub mod ssh_session;

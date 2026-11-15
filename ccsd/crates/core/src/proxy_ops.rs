@@ -413,6 +413,10 @@ impl Inner {
         kind: GateKind,
     ) -> Result<Gate, Refusal> {
         self.require_normal()?;
+        // No new proxy use or database connection while retention is lost.
+        if let Err(r) = self.audit_gate() {
+            return self.refuse(broker_uid, action, session_id, r);
+        }
         // The broker is the caller's kernel peer UID. Only a configured broker
         // UID has a provider identity, so any other peer is refused here,
         // before a session or a secret is looked at.

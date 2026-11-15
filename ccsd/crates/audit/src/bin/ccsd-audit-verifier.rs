@@ -5,17 +5,42 @@
 //! F (kept 0600 in a directory the sink process cannot enter in a two-account
 //! deployment), and prints the signed receipt as `HEX(bytes) HEX(signature)`
 //! when it confirmed the record. Otherwise it prints the refusal and exits 1.
+//!
+//! With `--serve SOCKET` (and `--audit-key-file F` in place of `--audit-key`) it
+//! instead serves the shipper's receipt requests on a 0600 socket until killed,
+//! and prints `ready` (ADR 0024). The key file is read before every request.
 
 use std::path::PathBuf;
 
 use ccsd_audit::sink::{unhex, RemoteSink, StreamId};
 use ccsd_audit::verifier::Verifier;
+use ccsd_audit::verifier_server::VerifierServer;
 use ccsd_core::receipt::ReceiptIssuer;
 
 fn arr<const N: usize>(s: &str) -> [u8; N] {
     unhex(s)
         .and_then(|v| v.try_into().ok())
         .expect("bad hex length")
+}
+
+fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let get = |k: &str| m.get(k).cloned().unwrap_or_else(|| panic!("missing {k}"));
+    let seed_text = std::fs::read_to_string(get("--seed-file")).expect("seed");
+    let issuer = ReceiptIssuer::from_seed(&arr::<32>(seed_text.trim()), arr(&get("--key-id")))
+        .expect("seed");
+    let key_file = PathBuf::from(get("--audit-key-file"));
+    let v = Verifier::new(
+        Box::new(RemoteSink::new(&PathBuf::from(get("--sink")))),
+        [0; 65],
+        [0; 32],
+        issuer,
+    );
+    let _ = std::fs::remove_file(socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind");
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    println!("ready");
+    let _ = VerifierServer::new(v, Some(key_file)).serve(&listener);
 }
 
 fn main() {
@@ -25,6 +50,10 @@ fn main() {
         m.insert(f, a.next().unwrap_or_default());
     }
     let get = |k: &str| m.get(k).cloned().unwrap_or_else(|| panic!("missing {k}"));
+    if let Some(socket) = m.get("--serve") {
+        serve(&m, socket);
+        return;
+    }
     let seed_text = std::fs::read_to_string(PathBuf::from(get("--seed-file"))).expect("seed");
     let issuer = ReceiptIssuer::from_seed(&arr::<32>(seed_text.trim()), arr(&get("--key-id")))
         .expect("seed");

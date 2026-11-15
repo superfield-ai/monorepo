@@ -98,6 +98,9 @@
 //! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
 //! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
+//! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
+//! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
+//! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -457,6 +460,13 @@ pub mod message_type {
     // 160 and 161: the scheduled-rotation view (`rotation_wire`).
     pub const ROTATION_SCHEDULES_REQUEST: u64 = 160;
     pub const ROTATION_SCHEDULES: u64 = 161;
+    // 170 to 175: audit shipping (`audit_wire`, ADR 0024).
+    pub const AUDIT_PULL: u64 = 170;
+    pub const AUDIT_BATCH: u64 = 171;
+    pub const RECEIPT_SUBMIT: u64 = 172;
+    pub const SHIPPER_ACK: u64 = 173;
+    pub const AUDIT_STATUS_REQUEST: u64 = 174;
+    pub const AUDIT_STATUS: u64 = 175;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -1002,6 +1012,29 @@ pub enum Message {
     RotationSchedules {
         schedules: Vec<rotation_wire::RotationScheduleWire>,
     },
+    /// The audit shipper asks for signed audit records above `after`, at most
+    /// `max`; answered by `AuditBatch` (ADR 0024).
+    AuditPull {
+        after: u64,
+        max: u32,
+    },
+    AuditBatch {
+        batch: audit_wire::AuditBatchWire,
+    },
+    /// The shipper hands core a signed retention receipt; answered by
+    /// `ControlOk` or `RuntimeRefused`.
+    ReceiptSubmit {
+        receipt: Vec<u8>,
+        signature: [u8; 64],
+    },
+    /// The shipper's own acknowledgement. Only the development trust accepts it.
+    ShipperAck {
+        sequence: u64,
+    },
+    AuditStatusRequest,
+    AuditStatus {
+        status: audit_wire::AuditStatusWire,
+    },
     RotationOrders {
         orders: Vec<rotation_wire::RotationOrderWire>,
     },
@@ -1237,6 +1270,12 @@ impl Message {
             Self::RotationOrdersRequest => message_type::ROTATION_ORDERS_REQUEST,
             Self::RotationSchedulesRequest => message_type::ROTATION_SCHEDULES_REQUEST,
             Self::RotationSchedules { .. } => message_type::ROTATION_SCHEDULES,
+            Self::AuditPull { .. } => message_type::AUDIT_PULL,
+            Self::AuditBatch { .. } => message_type::AUDIT_BATCH,
+            Self::ReceiptSubmit { .. } => message_type::RECEIPT_SUBMIT,
+            Self::ShipperAck { .. } => message_type::SHIPPER_ACK,
+            Self::AuditStatusRequest => message_type::AUDIT_STATUS_REQUEST,
+            Self::AuditStatus { .. } => message_type::AUDIT_STATUS,
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
@@ -1936,6 +1975,13 @@ impl Frame {
             }
             Message::RotationJobs { jobs } => rotation_wire::jobs_value(jobs),
             Message::RotationSchedules { schedules } => rotation_wire::schedules_value(schedules),
+            Message::AuditPull { after, max } => audit_wire::pull_value(*after, *max),
+            Message::AuditBatch { batch } => audit_wire::batch_value(batch),
+            Message::ReceiptSubmit { receipt, signature } => {
+                audit_wire::receipt_value(receipt, signature)
+            }
+            Message::ShipperAck { sequence } => Value::Array(vec![Value::Integer((*sequence).into())]),
+            Message::AuditStatus { status } => audit_wire::status_value(status),
             Message::RotationJob { job } => rotation_wire::job_body(job),
             Message::RotationOrders { orders } => rotation_wire::orders_value(orders),
             Message::RotationReport {
@@ -1967,6 +2013,7 @@ impl Frame {
             Message::TeamRosterRequest | Message::TeamPendingRequest => Value::Bytes(Vec::new()),
             Message::RotationOrdersRequest
             | Message::RotationSchedulesRequest
+            | Message::AuditStatusRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
             | Message::IncidentReportRequest
@@ -2833,6 +2880,30 @@ impl Frame {
             message_type::ROTATION_SCHEDULES_REQUEST => match body {
                 Value::Bytes(b) if b.is_empty() => Message::RotationSchedulesRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::AUDIT_PULL => {
+                let (after, max) = audit_wire::pull_of(body)?;
+                Message::AuditPull { after, max }
+            }
+            message_type::AUDIT_BATCH => Message::AuditBatch {
+                batch: audit_wire::batch_of(body)?,
+            },
+            message_type::RECEIPT_SUBMIT => {
+                let (receipt, signature) = audit_wire::receipt_of(body)?;
+                Message::ReceiptSubmit { receipt, signature }
+            }
+            message_type::SHIPPER_ACK => {
+                let [s] = array_n(body)?;
+                Message::ShipperAck {
+                    sequence: as_u64(&s).ok_or(DecodeError::Shape("item is not a uint"))?,
+                }
+            }
+            message_type::AUDIT_STATUS_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::AuditStatusRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::AUDIT_STATUS => Message::AuditStatus {
+                status: audit_wire::status_of(body)?,
             },
             message_type::ROTATION_SCHEDULES => Message::RotationSchedules {
                 schedules: rotation_wire::schedules_of(body)?,
@@ -4498,6 +4569,7 @@ mod tests {
 }
 
 // Proposal modules are inert; no production registration.
+pub mod audit_wire;
 pub mod binding;
 pub mod log_monitor;
 pub mod monitor_wire;

@@ -9,6 +9,7 @@
 //!       [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...]
 //!       [--proxy-bin PATH] [--fastenv FILE]
 //!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]
+//!       [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]]
 //!       [--mcp-peer UID ...]]
 //!      [--typed-sign FILE]
 //! ```
@@ -125,6 +126,13 @@
 //!   `CAP_SETGID` (and `gid` is given); otherwise it refuses to start.
 //! * `--monitor-bin PATH` is the monitor program. The default is
 //!   `ccsd-monitor` next to this executable.
+//! * `--audit-shipper FILE` starts and supervises `ccsd-audit-shipper` under the
+//!   UID in FILE (JSON: `uid`, `gid`, `sink_socket`, `verifier_socket`,
+//!   `poll_ms`; ADR 0024). `--receipt-issuer-key KEYID:PUBKEY` pins a receipt
+//!   issuer. With one, only a verified signed receipt advances the
+//!   acknowledged sequence, and `--profile hardened` needs one. Without one the
+//!   shipper's own acknowledgement is trusted, declared in the audit stream.
+//!   After 60 s without a valid receipt new grants and proxy use are refused.
 //! * `--fastenv FILE` enrolls fastenv's socket, the watcher's token and the
 //!   receipt issuer key (`ccsd_core::fastenv_watch`, feature
 //!   `ccsd-daemon-renews-from-fastenv`). FILE is a JSON document with
@@ -152,8 +160,7 @@
 //! `ReconcileRequired` next time, and a responder must confirm it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -169,12 +176,13 @@ use ccsd_core::monitor_supervisor::{
     launch_path as monitor_launch_path, spec_from_file, MonitorSpec, MonitorSupervisor,
     RESTART_BACKOFF_MIN,
 };
-use ccsd_core::platform::{self, Host, Profile};
+use ccsd_core::platform::{self, check_store_dir, Host, Profile};
 use ccsd_core::proxy_workload::{proxy_workload_from_file, ProxyWorkload};
 use ccsd_core::rotation_timer::{
     rotation_adapter_arg, rotation_schedules_from, rotation_tick_arg, RotationTimer,
     DEFAULT_TICK_PERIOD,
 };
+use ccsd_core::shipper::{sibling_bin, AuditShipArgs, ShipperSupervisor};
 use ccsd_core::runtime::{
     system_clock, Config as RuntimeConfig, Refusal, RotationSchedule, Runtime, State,
     STATIC_RELEASE_PROVIDER,
@@ -187,6 +195,7 @@ const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID 
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
+[--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] \
 [--mcp-peer UID ...]] [--typed-sign FILE]";
 
 /// Longest provider identity accepted on the command line.
@@ -244,6 +253,8 @@ struct StoreArgs {
     monitor_bin: Option<PathBuf>,
     /// First wait before a monitor that exited is started again.
     monitor_restart: Duration,
+    /// The audit shipper, the pinned receipt issuer keys (ADR 0024).
+    audit: AuditShipArgs,
 }
 
 /// One `--pg-workload` file.
@@ -438,6 +449,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut monitor_bin = None;
     let mut monitor_restart = RESTART_BACKOFF_MIN;
     let mut typed_sign = None;
+    let mut audit = AuditShipArgs::default();
     let mut profile = Profile::default();
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
@@ -695,6 +707,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 };
                 store_flags.push("--monitor-restart-ms");
             }
+            f if AuditShipArgs::is_flag(f) => store_flags.push(audit.take(f, &mut value)?),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -818,6 +831,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             if monitors.is_empty() && monitor_bin.is_some() {
                 return Err("--monitor-bin needs a --monitor".into());
             }
+            audit.check(&allowed_uids, profile)?;
             if fastenv.is_none() {
                 if let Some(w) = proxy_workloads.iter().find(|w| w.fastenv_service.is_some()) {
                     return Err(format!(
@@ -861,6 +875,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 monitors,
                 monitor_bin,
                 monitor_restart,
+                audit,
             })
         }
     };
@@ -874,46 +889,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         profile,
         typed_sign,
     })
-}
-
-/// Refuses a store directory this process does not own alone.
-fn check_store_dir(dir: &Path, create: bool) -> Result<(), String> {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir)
-                .map_err(|e| format!("--store: cannot create {}: {e}", dir.display()))?;
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
-            "--store: {} does not exist (use --create-store for a new store)",
-            dir.display()
-        )),
-        Err(e) => Err(format!("--store: cannot read {}: {e}", dir.display())),
-        Ok(m) => {
-            if !m.is_dir() {
-                return Err(format!("--store: {} is not a directory", dir.display()));
-            }
-            // SAFETY: geteuid has no preconditions.
-            let me = unsafe { libc::geteuid() };
-            if m.uid() != me {
-                return Err(format!(
-                    "--store: {} is owned by UID {}, not this process's UID {me}",
-                    dir.display(),
-                    m.uid()
-                ));
-            }
-            if m.mode() & 0o077 != 0 {
-                return Err(format!(
-                    "--store: {} has mode {:o}; it must have no group or other access (0700)",
-                    dir.display(),
-                    m.mode() & 0o7777
-                ));
-            }
-            Ok(())
-        }
-    }
 }
 
 fn refusal_name(r: &Refusal) -> String {
@@ -970,6 +945,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     cfg.admins = s.admins;
     cfg.responders = s.responders;
     cfg.mcp_peers = s.mcp_peers;
+    cfg.receipts = s.audit.receipt_setup();
     fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
     cfg.rotation_providers = s.rotation_providers;
     cfg.rotation_adapters = s.rotation_adapters;
@@ -1058,46 +1034,17 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     Ok(rt)
 }
 
-/// `ccsd-pg-broker` next to this executable.
+/// The broker, proxy and monitor programs next to this executable.
 fn default_broker_bin() -> Result<PathBuf, String> {
-    let me = std::env::current_exe()
-        .map_err(|e| format!("--pg-broker-bin: cannot find this executable: {e}"))?;
-    let p = me.with_file_name("ccsd-pg-broker");
-    if !p.is_file() {
-        return Err(format!(
-            "--pg-broker-bin: no broker program at {}; name one",
-            p.display()
-        ));
-    }
-    Ok(p)
+    sibling_bin("ccsd-pg-broker", "--pg-broker-bin")
 }
 
-/// `ccsd-proxy` next to this executable.
 fn default_proxy_bin() -> Result<PathBuf, String> {
-    let me = std::env::current_exe()
-        .map_err(|e| format!("--proxy-bin: cannot find this executable: {e}"))?;
-    let p = me.with_file_name("ccsd-proxy");
-    if !p.is_file() {
-        return Err(format!(
-            "--proxy-bin: no proxy program at {}; name one",
-            p.display()
-        ));
-    }
-    Ok(p)
+    sibling_bin("ccsd-proxy", "--proxy-bin")
 }
 
-/// `ccsd-monitor` next to this executable.
 fn default_monitor_bin() -> Result<PathBuf, String> {
-    let me = std::env::current_exe()
-        .map_err(|e| format!("--monitor-bin: cannot find this executable: {e}"))?;
-    let p = me.with_file_name("ccsd-monitor");
-    if !p.is_file() {
-        return Err(format!(
-            "--monitor-bin: no monitor program at {}; name one",
-            p.display()
-        ));
-    }
-    Ok(p)
+    sibling_bin("ccsd-monitor", "--monitor-bin")
 }
 
 /// Serves until a signal or an accept error. Returns whether it ended on a signal.
@@ -1196,6 +1143,13 @@ fn main() -> ExitCode {
             }
         }
     }
+    let ship_plan = match args.store.as_ref().map(|s| s.audit.plan()).transpose() {
+        Ok(p) => p.flatten(),
+        Err(e) => {
+            eprintln!("ccsd: {e}");
+            return ExitCode::from(2);
+        }
+    };
     // fastenv's socket, token and receipt key are checked before the store is
     // touched too. The watcher reads the runtime's clock, the system clock.
     let enrolled = match args.store.as_ref().and_then(|s| s.fastenv.clone()) {
@@ -1374,6 +1328,23 @@ fn main() -> ExitCode {
         }
         _ => None,
     };
+    // The audit shipper is a separate process under its own UID. The thread
+    // that supervises it also audits the retention alert and the denial.
+    let ship_sup = match (ship_plan, &runtime) {
+        (Some((spec, bin)), Some(rt)) => {
+            let core = std::path::absolute(&socket_path).unwrap_or(socket_path.clone());
+            let log = Arc::new(|l: &str| eprintln!("ccsd: {l}"));
+            match ShipperSupervisor::start(core, bin, spec, Arc::clone(rt), log) {
+                Ok(s) => Some(s),
+                Err(why) => {
+                    eprintln!("ccsd: --audit-shipper: {why}");
+                    let _ = std::fs::remove_file(&socket_path);
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => None,
+    };
     // The timer only calls the library tick. It starts after the monitors.
     let mut rotation_timer = match (tick_plan, &runtime) {
         (Some(period), Some(rt)) => match RotationTimer::start(
@@ -1413,6 +1384,10 @@ fn main() -> ExitCode {
     if let Some(sup) = &supervisor {
         // Every broker ends before the store closes.
         sup.stop();
+    }
+    if let Some(sup) = ship_sup {
+        sup.stop();
+        drop(sup);
     }
     if let Some(sup) = monitor_sup {
         // Every monitor ends before the store closes, and the hook's runtime

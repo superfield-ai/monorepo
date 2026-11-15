@@ -88,6 +88,8 @@ mod password_hash;
 mod provider_ops;
 #[path = "proxy_ops.rs"]
 mod proxy_ops;
+#[path = "receipt_ops.rs"]
+mod receipt_ops;
 #[path = "rotation_ops.rs"]
 mod rotation_ops;
 #[path = "scram_verifier.rs"]
@@ -121,6 +123,7 @@ pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
+pub use receipt_ops::{AuditBatch, AuditStatus, ReceiptSetup};
 pub use rotation_ops::{
     adapter_coverage, AdapterCoverage, RotationSchedule, ScheduleAction, ScheduleFault,
     ScheduleOutcome, ScheduleView, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
@@ -182,6 +185,9 @@ pub struct Config {
     /// UIDs of the optional MCP interface (ADR 0016). Core answers such a UID
     /// the three read and request messages only, and audits each call.
     pub mcp_peers: BTreeSet<u32>,
+    /// Audit shipping and the receipt deadline (ADR 0024). `None` ships
+    /// nothing and gates nothing.
+    pub receipts: Option<ReceiptSetup>,
     /// UIDs allowed to apply a development policy (ADR 0004).
     pub admins: BTreeSet<u32>,
     /// Broker UIDs and the one provider identity each may receive secrets of
@@ -407,6 +413,7 @@ impl Config {
             store_id,
             responders: BTreeSet::new(),
             mcp_peers: BTreeSet::new(),
+            receipts: None,
             admins: BTreeSet::new(),
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
@@ -587,6 +594,13 @@ pub enum Refusal {
     /// policy whose mode is not `Development`: a production profile never
     /// gets it.
     DevelopmentOnly,
+    /// Sixty seconds without a valid retention receipt while audit records are
+    /// unacknowledged: new grants and proxy use are refused until one arrives
+    /// (ADR 0011, ADR 0024).
+    AuditDeadline,
+    /// A retention receipt or acknowledgement was ignored. See
+    /// [`crate::receipt::Rejection`].
+    Receipt(crate::receipt::Rejection),
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
 }
@@ -674,6 +688,8 @@ impl Refusal {
             Self::ClockRollback => 19,
             Self::Vault(_) => 20,
             Self::DevelopmentOnly => 21,
+            Self::AuditDeadline => 22,
+            Self::Receipt(_) => 23,
             Self::Proxy(f) => code_map::PROXY_BASE + (*f as u16),
             Self::SourcePaused => code_map::SOURCE_PAUSED,
             Self::SourceFrozen => code_map::SOURCE_FROZEN,
@@ -881,6 +897,8 @@ struct Inner {
     team: team_ops::TeamState,
     /// The shard migration this store is part of (ADR 0019), from the journal.
     migration: migration::MigState,
+    /// Audit shipping state and the receipt deadline (ADR 0024).
+    receipts: Option<receipt_ops::Receipts>,
 }
 
 pub struct Runtime {
@@ -1221,11 +1239,12 @@ impl Runtime {
                 None,
             )
             .map_err(journal_refusal)?;
-        Ok(Runtime {
-            mcp_peers: cfg.mcp_peers.clone(),
-            keep_alive: KeepAliveGate::new(&cfg),
-            durable: journal.durability(),
-            inner: Mutex::new(Inner {
+        let receipts = cfg
+            .receipts
+            .as_ref()
+            .map(|r| receipt_ops::Receipts::new(r, cfg.store_id, incarnation, 1, now))
+            .transpose()?;
+        let mut inner = Inner {
                 cfg,
                 journal,
                 defer_sync: false,
@@ -1257,7 +1276,14 @@ impl Runtime {
                 schedule_last: BTreeMap::new(),
                 team: team_ops::TeamState::default(),
                 migration: migration::MigState::None,
-            }),
+                receipts,
+        };
+        inner.flush_receipt_events(0);
+        Ok(Runtime {
+            mcp_peers: inner.cfg.mcp_peers.clone(),
+            keep_alive: KeepAliveGate::new(&inner.cfg),
+            durable: inner.journal.durability(),
+            inner: Mutex::new(inner),
         })
     }
 
@@ -1336,6 +1362,11 @@ impl Runtime {
             )
             .map_err(journal_refusal)?;
         let head = genesis_hash(&cfg.store_id, incarnation, epoch, &replay.audit_head);
+        let receipts = cfg
+            .receipts
+            .as_ref()
+            .map(|r| receipt_ops::Receipts::new(r, cfg.store_id, incarnation, epoch, now))
+            .transpose()?;
 
         let mut inner = Inner {
             cfg,
@@ -1373,7 +1404,9 @@ impl Runtime {
             schedule_last: BTreeMap::new(),
             team: replay.team,
             migration: replay.migration,
+            receipts,
         };
+        inner.flush_receipt_events(0);
         let mut invalidated = Vec::new();
         if reconcile {
             let ids: Vec<[u8; 16]> = inner
@@ -1628,6 +1661,9 @@ impl Runtime {
     ) -> Result<[u8; 16], Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
+        if let Err(r) = g.audit_gate() {
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
+        }
         let now = g.now()?;
         // The authenticated UID is the principal. The body never chooses it.
         request.uid = uid;
@@ -1698,6 +1734,9 @@ impl Runtime {
     /// Step 5: bind the session to the observed incarnation. Single use.
     pub fn bind_session(&self, uid: u32, id: [u8; 16], ev: Evidence) -> Result<(), Refusal> {
         let mut g = self.guard()?;
+        if let Err(r) = g.audit_gate() {
+            return g.refuse(uid, AuditAction::SessionBind, id, r);
+        }
         let now = g.check_session(uid, &id, AuditAction::SessionBind)?;
         let s = &g.sessions[&id];
         let fail = if s.status != Status::Prepared {
@@ -1734,6 +1773,9 @@ impl Runtime {
         live: Liveness,
     ) -> Result<Authorization, Refusal> {
         let mut g = self.guard()?;
+        if let Err(r) = g.audit_gate() {
+            return g.refuse(uid, AuditAction::SessionUse, id, r);
+        }
         let now = g.check_session(uid, &id, AuditAction::SessionUse)?;
         let s = &g.sessions[&id];
         let fail = if s.status != Status::Bound {
@@ -2090,6 +2132,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Approval(f) => 120 + *f as u16,
             Refusal::Schedule(f) => 140 + *f as u16,
             Refusal::Proxy(f) => 70 + *f as u16,
+            Refusal::AuditDeadline => 22,
             _ => 0,
         }
 }
@@ -2288,6 +2331,9 @@ impl Inner {
         if let Some(s) = &signed {
             self.audit.seq += 1;
             self.audit.head = s.hash();
+            if let Some(r) = self.receipts.as_mut() {
+                r.note(s, self.audit.seq, time);
+            }
         }
         self.high_water = self.high_water.max(time);
         Ok(())
@@ -2473,3 +2519,7 @@ mod lease_tests;
 #[cfg(test)]
 #[path = "refusal_codes_tests.rs"]
 mod refusal_codes_tests;
+
+#[cfg(test)]
+#[path = "receipt_ops_tests.rs"]
+mod receipt_ops_tests;
