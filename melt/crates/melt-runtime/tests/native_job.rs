@@ -526,6 +526,73 @@ fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
     drop(dir);
 }
 
+#[test]
+fn connect_with_no_token_file_is_ok_a_call_before_it_exists_fails_by_name_and_it_dials_after() {
+    // feature fastenv-operator-enroll-controller-by-pid: the worker starts before the operator enrolls it.
+    let dir = socket_dir();
+    let sock = dir.join("fastenv.sock");
+    let token = dir.join("token");
+    let d = Dbl::new();
+    serve(&sock, Arc::new(d.clone())).unwrap();
+    let j = NativeJobs::connect(&sock, &token, "tasks", SESSION)
+        .expect("no token file is not an error");
+
+    let mut spec = job("late-1");
+    spec.command = vec!["/task".into(), "exit".into(), "0".into()];
+    let before = j.start(&spec).expect_err("no token yet");
+    let named = format!("{before:?}");
+    assert!(
+        named.contains("no job token yet") && named.contains("token"),
+        "fails by name: {named}"
+    );
+    assert!(j.observe("late-1").is_err());
+    assert!(
+        d.effects().is_empty() && d.services().is_empty(),
+        "nothing was started: {:?}",
+        d.effects()
+    );
+
+    // The operator enrolls, then writes the file. The next call dials and works.
+    std::fs::write(&token, "job-token\n").unwrap();
+    let s = j
+        .start(&spec)
+        .expect("dials on first use once the file exists");
+    assert_eq!(j.observe("late-1").unwrap().phase, JobPhase::Exited);
+    assert_eq!(
+        d.effects()
+            .iter()
+            .filter(|e| e.starts_with("create"))
+            .count(),
+        1
+    );
+    let _ = s;
+
+    // An unreadable token file that exists is still an error at connect, never a pending client.
+    let bad = dir.join("dir-not-file");
+    std::fs::create_dir(&bad).unwrap();
+    assert!(NativeJobs::connect(&sock, &bad, "tasks", SESSION).is_err());
+    drop(dir);
+}
+
+#[test]
+fn defeat_run_without_a_dial_on_first_use_a_call_after_the_file_exists_still_fails() {
+    let dir = socket_dir();
+    let sock = dir.join("fastenv.sock");
+    let token = dir.join("token");
+    let d = Dbl::new();
+    serve(&sock, Arc::new(d.clone())).unwrap();
+    let j = NativeJobs::connect(&sock, &token, "tasks", SESSION).unwrap();
+    j.set_defeat(JobDefeat::NoReconnect);
+    std::fs::write(&token, "job-token\n").unwrap();
+    let mut spec = job("late-2");
+    spec.command = vec!["/task".into(), "exit".into(), "0".into()];
+    assert!(
+        j.start(&spec).is_err(),
+        "the defeat never dials, so the test above fails on it"
+    );
+    drop(dir);
+}
+
 // ---- the seed job of a native deploy (feature melt-native-provider-typical-app-profile) -------------------------
 
 /// A deploy with one seed job and the service that follows it, driven by `native::Deployer` against this fixture.

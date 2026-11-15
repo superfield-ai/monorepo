@@ -8,6 +8,10 @@ bash "$ROOT/scripts/check-agents-build-dir.sh" "$ROOT/AGENTS.md"
 printf -- '- Give a parallel worker a private `CARGO_TARGET_DIR` and delete it when done.\n' >"$T/old.md"
 if bash "$ROOT/scripts/check-agents-build-dir.sh" "$T/old.md" 2>/dev/null; then
   echo "agents-build-dir-selftest: FAIL: old wording passed" >&2; exit 1; fi
+# defeat run: the real recipe without --init must fail (ci-image-recipe-needs-init)
+sed 's/ --init / /' "$ROOT/AGENTS.md" >"$T/noinit.md"
+if bash "$ROOT/scripts/check-agents-build-dir.sh" "$T/noinit.md" 2>/dev/null; then
+  echo "agents-build-dir-selftest: FAIL: recipe without --init passed" >&2; exit 1; fi
 # two workers: derived dirs differ, share one root, no shared lock path
 derive() { (cd "$1" && echo "$T/root/$(basename "$PWD")"); }
 mkdir -p "$T/wt-a" "$T/wt-b"

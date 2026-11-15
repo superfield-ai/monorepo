@@ -36,7 +36,7 @@ d=$HOME/tmp/monorepo-ci-user/$(basename "$PWD") && mkdir -p "$d/home" "$d/target
 trap 'rm -rf "$d"' EXIT   # release the build dir when this shell ends
 g=$(git rev-parse --path-format=absolute --git-common-dir)
 store=$HOME/.cache/forge-rustc-cache && mkdir -p "$store" "$d/rustc-store"
-docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
+docker run --rm --init --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
   -v "$d:$d" -e HOME="$d/home" -v "$d/target:/target" -e CARGO_TARGET_DIR=/target \
   -v ~/.local/bin/forge-rustc-cache:/usr/local/bin/forge-rustc-cache:ro -e RUSTC_WRAPPER=/usr/local/bin/forge-rustc-cache \
   -v "$store:$store:ro" -e FORGE_RUSTC_CACHE_READ_ONLY_DIR="$store" -e FORGE_RUSTC_CACHE_DIR="$d/rustc-store" \
@@ -44,6 +44,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
   monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
 
+- `--init` is required. Without it the command is PID 1 and never reaps, so a killed test child stays a zombie and a test that waits for `/proc/<pid>` to vanish fails with "did not die" (`ci-image-recipe-needs-init`).
 - Register the build dir when you create it: `forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
 - Push `main` to origin when the network allows.

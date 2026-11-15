@@ -14,12 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use forge_ci::platform_executor::{serve, Adapter};
+use forge_flowd::attempt_state::{RuntimeProbe, RuntimeSupervisor};
 use forge_flowd::execution::{AttemptEngine, AttemptStepRuntime, StepRun};
 use forge_flowd::receipt::ReceiptKey;
 use forge_flowd_client::{BeginExecutionOptions, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
 use forge_flowd_proto_grpc::{FlowdAdminService, FlowdService, SessionStore};
 use forge_flowd_protocol::{
-    BearerToken, Endpoint, ExecutionSpec, InstallProfile, ManifestDefaults,
+    AttemptRecord, BearerToken, Endpoint, ExecutionSpec, InstallProfile, ManifestDefaults,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,6 +33,20 @@ fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../flowd-client/tests/fixtures")
         .join(name)
+}
+
+/// The steps here are local processes, so no container exists to find. Without this the engine asks the host's
+/// Docker, and a host with a docker client and no daemon (the CI image) answers "undeterminable", which marks the
+/// engine degraded and refuses every begin (`ci-image-platform-executor-needs-no-docker`).
+struct NoContainers;
+
+impl RuntimeSupervisor for NoContainers {
+    fn probe(&self, _record: &AttemptRecord) -> RuntimeProbe {
+        RuntimeProbe::Absent
+    }
+    fn terminate(&self, _record: &AttemptRecord) -> RuntimeProbe {
+        RuntimeProbe::Absent
+    }
 }
 
 /// Runs `sh -c <command>` in the attempt's workspace, counting runs.
@@ -180,6 +195,7 @@ async fn world(
             }) as Arc<dyn AttemptStepRuntime>)
             // The registered image is not a `dockerfile:` spec, so no builder runs and no docker is needed.
             .with_docker_probe(Arc::new(|| true))
+            .with_runtime_supervisor(Arc::new(NoContainers))
             .with_install_profile(profile)
             .with_receipt_key(Arc::clone(&key)),
     );

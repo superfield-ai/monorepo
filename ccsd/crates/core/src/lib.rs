@@ -28,7 +28,7 @@
 //! approval, and any real provider adapter are not implemented. Since 30
 //! October 2026 [`binding`] holds the lifecycle watcher, the activation
 //! receipt and the liveness reconciliation (`ccsd-bind-session-to-container`),
-//! against a source trait only: no fastenv wire client exists.
+//! against a source trait only: no fastenv wire client exists. The execution-proxy event source of ADR 0006 is in [`proxy_source`], against an in-test writer only: the real proxy emits no events yet.
 
 pub mod audit;
 pub mod binding;
@@ -56,6 +56,7 @@ pub mod provider_client;
 pub mod provider_github;
 pub mod provider_wire;
 pub mod proxy;
+pub mod proxy_source;
 pub mod runtime;
 pub mod seal;
 pub mod vault;

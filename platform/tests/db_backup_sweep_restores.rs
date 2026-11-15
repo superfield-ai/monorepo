@@ -739,3 +739,181 @@ fn defeat_a_backup_damaged_on_disk_is_refused_by_restore_and_the_database_is_unt
         "a refused restore touched the database"
     );
 }
+
+// ---- Off-host copy of a database snapshot (feature `platform-offhost-copy-database-snapshot`) ----------------
+//
+// The snapshot is taken by `melt deploy backup`, copied by `superfield-platform backup-copy` to a `dir:`
+// destination, and fetched back by `superfield-platform backup-fetch`. The destination is a second directory, not a
+// second host.
+
+fn platform_cmd(cmd: &str, args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
+        .arg(cmd)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+fn p(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// Deploy, take one `melt deploy backup`, and return its label.
+fn take_backup(h: &Host) -> String {
+    h.deploy();
+    let (code, out) = h.melt(&["backup"]);
+    assert_eq!(code, 0, "{out}");
+    let labels = h.backup_labels();
+    assert_eq!(labels.len(), 1, "{:?}", h.labels());
+    labels.into_iter().next().unwrap()
+}
+
+/// Criteria 1 and 2: the snapshot directory is copied and verified, then, with the local snapshot gone as after a
+/// host loss, fetched back to where `melt deploy restore` reads it. The restore returns every row.
+#[test]
+fn a_database_snapshot_copied_off_host_and_fetched_back_restores_every_row() {
+    let h = host("offhost", false);
+    let original = h.app_state();
+    assert_eq!(original.lines().count(), ROWS);
+    let label = take_backup(&h);
+    let local = h.snaps().join(&label);
+    assert!(local.join("dump").is_file() && local.join("snapshot.json").is_file());
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(local.join("snapshot.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["kind"], "backup", "{record}");
+
+    let offsite = h.dir.join("offsite");
+    let dest = format!("dir:{}", offsite.display());
+    let (code, out) = platform_cmd("backup-copy", &[p(&local), &dest]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("off-host copy complete"), "{out}");
+    let copied = offsite.join(&label);
+    // The copy holds the dump, the record and the table of contents, and its own record lists all with their digests.
+    let off: Value =
+        serde_json::from_str(&std::fs::read_to_string(copied.join("offhost.json")).unwrap())
+            .unwrap();
+    let listed: Vec<&str> = off["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["dump", "snapshot.json", "toc.txt"], "{off}");
+    assert_eq!(
+        std::fs::read(copied.join("dump")).unwrap(),
+        std::fs::read(local.join("dump")).unwrap()
+    );
+    // A second copy of the same label is refused, as for a data volume backup.
+    let (code, out) = platform_cmd("backup-copy", &[p(&local), &dest]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("already has a copy"), "{out}");
+
+    // The data changes after the backup. The local snapshot is lost, and the fetch places the copy in its stead.
+    connect(&h.pg, APP_DB)
+        .batch_execute("delete from t where id <= 1500; update t set v = 'changed' where id > 2900; create table late (x int);")
+        .unwrap();
+    assert_ne!(h.app_state(), original);
+    std::fs::remove_dir_all(&local).unwrap();
+    let (code, out) = h.melt(&["restore", &label]);
+    assert_eq!(code, 2, "a restore with no snapshot must be refused: {out}");
+
+    let (code, out) = platform_cmd("backup-fetch", &[&dest, &label, p(&local)]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("off-host fetch complete"), "{out}");
+    let (code, out) = h.melt(&["restore", &label]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(&format!("is back at snapshot {label}")),
+        "{out}"
+    );
+    // The native provider's restore passes no tier, so melt writes no `deployments.jsonl` line for it, for a
+    // local snapshot or a fetched one alike. The evidence is the exit code, the report line and the rows.
+    assert_eq!(h.app_state(), original, "the fetched copy did not restore");
+    assert_eq!(
+        count(
+            &h.pg,
+            APP_DB,
+            "select count(*) from information_schema.tables where table_name = 'late'"
+        ),
+        0
+    );
+    assert!(!h.database_exists("melt_restore"));
+}
+
+/// Criterion 3, defeat run: one byte of the copied dump is flipped. The fetch is refused and places nothing, the
+/// restore is never reached (no snapshot exists to restore), and the database is untouched. The same flip made to
+/// a dump placed in the snapshot directory directly is refused by `melt deploy restore` itself.
+#[test]
+fn defeat_a_damaged_database_snapshot_copy_is_refused_and_the_database_is_untouched() {
+    let h = host("offhost-defeat", false);
+    let label = take_backup(&h);
+    let local = h.snaps().join(&label);
+    let offsite = h.dir.join("offsite");
+    let dest = format!("dir:{}", offsite.display());
+    let (code, out) = platform_cmd("backup-copy", &[p(&local), &dest]);
+    assert_eq!(code, 0, "{out}");
+
+    let dump = offsite.join(&label).join("dump");
+    let mut bytes = std::fs::read(&dump).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    std::fs::write(&dump, &bytes).unwrap();
+
+    connect(&h.pg, APP_DB)
+        .batch_execute("delete from t where id <= 10")
+        .unwrap();
+    let after_change = h.app_state();
+    std::fs::remove_dir_all(&local).unwrap();
+
+    let (code, out) = platform_cmd("backup-fetch", &[&dest, &label, p(&local)]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("is damaged") && out.contains("Nothing was placed"),
+        "{out}"
+    );
+    assert!(!local.exists(), "a refused fetch placed files");
+    let (code, out) = h.melt(&["restore", &label]);
+    assert_eq!(code, 2, "no restore may follow a refused fetch: {out}");
+    assert_eq!(h.app_state(), after_change, "the database was touched");
+
+    // Second line of defence: the damaged dump put in place by hand is refused by restore (snapshot.json digest).
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("dump"), &bytes).unwrap();
+    std::fs::copy(
+        offsite.join(&label).join("snapshot.json"),
+        local.join("snapshot.json"),
+    )
+    .unwrap();
+    let (code, out) = h.melt(&["restore", &label]);
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(
+        h.app_state(),
+        after_change,
+        "a refused restore touched the database"
+    );
+}
+
+/// Defeat run: a snapshot directory with an extra non-regular entry (a symlink) is refused by the copy, and nothing
+/// is left at the destination.
+#[test]
+fn defeat_a_snapshot_directory_with_a_non_regular_entry_is_refused_by_the_copy() {
+    let h = host("offhost-link", false);
+    let label = take_backup(&h);
+    let local = h.snaps().join(&label);
+    std::os::unix::fs::symlink("dump", local.join("extra")).unwrap();
+    let offsite = h.dir.join("offsite");
+    let dest = format!("dir:{}", offsite.display());
+    let (code, out) = platform_cmd("backup-copy", &[p(&local), &dest]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("is not a regular file"), "{out}");
+    assert!(!offsite.join(&label).exists(), "a refused copy left files");
+}
