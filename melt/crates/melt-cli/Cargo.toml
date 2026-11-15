@@ -45,6 +45,8 @@ melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
 # and its uses (src/deploy/backup.rs, new.rs, runbook_run.rs, scheduler_wiring.rs, scheduler_real_recovery.rs,
 # replica_credentials.rs, native_deploy.rs and others) to change.
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
+# The in-process API server the initial-task source pre-claims through (`scheduler_wiring::InProcessInitialTasks`).
+melt-queue = { version = "0.1.0", path = "../melt-queue" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-quic = { version = "0.1.0", path = "../melt-quic" }
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }

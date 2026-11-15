@@ -306,6 +306,7 @@ impl ProcBackend {
             bounds: Bounds::default(),
             incarnation_env: true,
             incarnation_root_pid: false,
+            launch_env: false,
         }
     }
 }

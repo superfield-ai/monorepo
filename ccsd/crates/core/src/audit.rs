@@ -95,6 +95,11 @@ pub enum Action {
     /// (ADR 0002), or the refusal. `detail` is the SHA-256 of the signing
     /// input, which holds no secret: it is the unsigned JWT header and claims.
     AppJwtSign = 28,
+    /// A team approval bundle executed (policy apply, roster change or Tier 2
+    /// export ceremony), or the refusal (ADR 0001). `session_id` holds the
+    /// operation id and `detail` the request hash. An allowed record carries
+    /// [`OUTCOME_ALLOWED_SOFTWARE_APPROVERS`]: the approvers were software.
+    TeamApproval = 30,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
@@ -106,6 +111,9 @@ pub const OUTCOME_ALLOWED_DEVELOPMENT_RESET: u16 = 1;
 /// ADR 0008): the plaintext of a static secret went to the consuming peer,
 /// which holds a copy local revocation cannot recall (ADR 0012).
 pub const OUTCOME_ALLOWED_WEAK_PATH: u16 = 2;
+/// Allowed by a quorum of software approvers (ADR 0001). A hardware-backed
+/// approval would be a distinct outcome. None exists, so none is claimed.
+pub const OUTCOME_ALLOWED_SOFTWARE_APPROVERS: u16 = 3;
 pub const OUTCOME_DENIED_BASE: u16 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

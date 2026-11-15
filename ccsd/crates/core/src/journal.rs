@@ -283,8 +283,27 @@ pub enum Event {
         candidate: [u8; 32],
         /// The vault commit this step carries, in the same record: its kind
         /// (a `VAULT_ROTATION_*` constant), counter and manifest hash. The
-        /// record is journal type 24. A step with no vault change is type 23.
+        /// record is journal type 25. A step with no vault change is type 23.
         vault: Option<(u8, u64, [u8; 32])>,
+    },
+    /// One approved team operation (ADR 0001), consumed and applied in this
+    /// one record. `kind` is an `ApprovalAction`. For a policy apply or a
+    /// roster change `payload` is the new canonical policy or roster, so replay
+    /// rebuilds the state. `tier` is an `ApproverTier`: always software here.
+    TeamApproval {
+        time: u64,
+        actor_uid: u32,
+        kind: u8,
+        operation_id: [u8; 16],
+        request_hash: [u8; 32],
+        target_version: u64,
+        expected_base_hash: [u8; 32],
+        policy_epoch: u64,
+        roster_epoch: u64,
+        tier: u8,
+        signers: u8,
+        recipient: [u8; 32],
+        payload: Vec<u8>,
     },
 }
 
@@ -351,7 +370,8 @@ impl Event {
             | Event::LeakIncident { time, .. }
             | Event::MonitorCursor { time, .. }
             | Event::MonitorGap { time, .. }
-            | Event::RotationStep { time, .. } => *time,
+            | Event::RotationStep { time, .. }
+            | Event::TeamApproval { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -626,7 +646,7 @@ impl Event {
                 vault,
             } => {
                 let mut v = vec![
-                    uint(if vault.is_some() { 24 } else { 23 }),
+                    uint(if vault.is_some() { 25 } else { 23 }),
                     uint(*time),
                     bytes(job_id),
                     bytes(operation_id),
@@ -650,6 +670,36 @@ impl Event {
                 }
                 array(v)
             }
+            Event::TeamApproval {
+                time,
+                actor_uid,
+                kind,
+                operation_id,
+                request_hash,
+                target_version,
+                expected_base_hash,
+                policy_epoch,
+                roster_epoch,
+                tier,
+                signers,
+                recipient,
+                payload,
+            } => array(vec![
+                uint(24),
+                uint(*time),
+                uint(u64::from(*actor_uid)),
+                uint(u64::from(*kind)),
+                bytes(operation_id),
+                bytes(request_hash),
+                uint(*target_version),
+                bytes(expected_base_hash),
+                uint(*policy_epoch),
+                uint(*roster_epoch),
+                uint(u64::from(*tier)),
+                uint(u64::from(*signers)),
+                bytes(recipient),
+                bytes(payload),
+            ]),
         }
     }
 
@@ -815,7 +865,7 @@ impl Event {
                 bytes_lost: f.u64()?,
                 kind: f.u8()?,
             },
-            t @ (23 | 24) => Event::RotationStep {
+            t @ (23 | 25) => Event::RotationStep {
                 time: f.u64()?,
                 job_id: f.fixed()?,
                 operation_id: f.fixed()?,
@@ -831,11 +881,26 @@ impl Event {
                 provider_status: f.u8()?,
                 lease: f.fixed()?,
                 candidate: f.fixed()?,
-                vault: if t == 24 {
+                vault: if t == 25 {
                     Some((f.u8()?, f.u64()?, f.fixed()?))
                 } else {
                     None
                 },
+            },
+            24 => Event::TeamApproval {
+                time: f.u64()?,
+                actor_uid: f.u32()?,
+                kind: f.u8()?,
+                operation_id: f.fixed()?,
+                request_hash: f.fixed()?,
+                target_version: f.u64()?,
+                expected_base_hash: f.fixed()?,
+                policy_epoch: f.u64()?,
+                roster_epoch: f.u64()?,
+                tier: f.u8()?,
+                signers: f.u8()?,
+                recipient: f.fixed()?,
+                payload: f.blob(crate::approval::MAX_APPROVAL_PAYLOAD)?.to_vec(),
             },
             _ => return Err(CodecError::Shape),
         };

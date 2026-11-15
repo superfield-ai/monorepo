@@ -1,0 +1,515 @@
+//! Team authorization at runtime (ADR 0001, ADR 0004; milestone M3).
+//!
+//! The runtime half of [`crate::approval`]: it creates a pending request that
+//! binds an operation to the exact state it was reviewed against, and it
+//! executes a bundle of M-of-N approver signatures.
+//!
+//! * [`Runtime::approval_request`] fixes the operation ID, the nonce, the
+//!   store incarnation, the target version and the state hash, and returns the
+//!   canonical request bytes. The pending request lives in memory with a
+//!   monotonic deadline. A restart drops every pending request: a new request
+//!   and new signatures are needed (ADR 0001 blocks pending approvals after a
+//!   restart until the clock is healthy, and this is the conservative form of
+//!   that rule).
+//! * [`Runtime::approval_execute`] verifies the bundle, rechecks the
+//!   incarnation, both epochs, the target version and the state hash, and then
+//!   consumes the operation and applies the result in ONE fsynced journal
+//!   record (`TeamApproval`) with its signed audit record. A bundle that no
+//!   longer matches the current state is `StalePrecondition`: nothing is
+//!   consumed and nothing is applied. Two approved changes of one base
+//!   serialize through the single state lock, so exactly one applies.
+//! * Three actions execute: a team policy apply, a roster change (the first
+//!   roster needs every approver to sign, a later one needs the current
+//!   quorum and a possession proof from each new or re-keyed approver), and
+//!   the Tier 2 export ceremony. The ceremony authorizes and records: the
+//!   export result for the recipient key is NOT produced, because the vault
+//!   holds no Tier 2 entry (`UnsupportedTier`). A bundle signed only by
+//!   software approvers is recorded as software, in the journal event and as
+//!   the audit outcome [`OUTCOME_ALLOWED_SOFTWARE_APPROVERS`].
+//! * Once a team policy governs, [`Runtime::apply_policy`] refuses every
+//!   change with `QuorumRequired`: the bundle is the only path.
+//!
+//! Not proven: any hardware approver, approvers on separate devices (every key
+//! in the tests is a file one process reads on one host UID), and a restore
+//! that carries the roster (a restore starts a new incarnation with no policy
+//! and no roster, so a team bootstraps again).
+
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::approval::{
+    self, ApprovalAction, ApprovalFault, ApprovalRequest, ApproverTier, Bundle, Roster,
+    VerifyOptions, MAX_APPROVAL_PAYLOAD, MAX_VALIDITY_SECS,
+};
+use crate::audit::OUTCOME_ALLOWED_SOFTWARE_APPROVERS;
+use crate::vault::Entry;
+
+/// Most pending requests the runtime keeps.
+pub const MAX_PENDING_APPROVALS: usize = 256;
+
+/// The roster, the consumed operations and the pending requests.
+#[derive(Default)]
+pub(super) struct TeamState {
+    roster: Option<Roster>,
+    /// Operation ID to request hash. Journaled, so it survives a restart.
+    consumed: HashMap<[u8; 16], [u8; 32]>,
+    /// Memory only: a restart drops it.
+    pending: HashMap<[u8; 16], Pending>,
+}
+
+struct Pending {
+    request_hash: [u8; 32],
+    deadline: Instant,
+}
+
+/// What an operator asks core to put in front of the approvers.
+#[derive(Debug, Clone)]
+pub struct TeamRequestSpec {
+    pub action: ApprovalAction,
+    /// The secret path for an export. Fixed for a policy or roster change.
+    pub target: String,
+    /// The new canonical policy or roster. Empty for an export.
+    pub payload: Vec<u8>,
+    /// Mandatory for an export, none otherwise.
+    pub recipient_key_hash: Option<[u8; 32]>,
+    pub requester_id: String,
+    /// Seconds the request stays valid, 1 to [`MAX_VALIDITY_SECS`].
+    pub validity_secs: u64,
+}
+
+/// What an authorized export ceremony records. No ciphertext: see the module
+/// doc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportGrant {
+    pub path: String,
+    pub version: u64,
+    pub recipient_key_hash: [u8; 32],
+}
+
+/// The result of an executed bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOutcome {
+    pub operation_id: [u8; 16],
+    pub action: ApprovalAction,
+    /// The policy epoch and roster epoch after the operation.
+    pub policy_epoch: u64,
+    pub roster_epoch: u64,
+    /// Always [`ApproverTier::Software`] here.
+    pub tier: ApproverTier,
+    pub signers: Vec<String>,
+    pub export: Option<ExportGrant>,
+}
+
+fn empty_hash() -> [u8; 32] {
+    approval::hash(&[])
+}
+
+fn export_state_hash(e: &Entry) -> [u8; 32] {
+    use crate::codec::{self, array, text, uint};
+    approval::hash(&codec::encode(&array(vec![
+        text(&e.path),
+        uint(e.version),
+        uint(u64::from(e.tier)),
+        uint(u64::from(e.owner_uid)),
+        text(&e.provider),
+        uint(e.state as u64),
+        uint(e.created),
+    ])))
+}
+
+impl Replay {
+    /// Rebuilds the roster and the consumed set from a journaled approval.
+    pub(super) fn apply_team(&mut self, event: &Event) -> Result<(), JournalError> {
+        let Event::TeamApproval {
+            kind,
+            operation_id,
+            request_hash,
+            target_version,
+            payload,
+            ..
+        } = event
+        else {
+            return Ok(());
+        };
+        if self
+            .team
+            .consumed
+            .insert(*operation_id, *request_hash)
+            .is_some()
+        {
+            return Err(corrupt("approval consumed twice"));
+        }
+        match ApprovalAction::from_u8(*kind) {
+            Some(ApprovalAction::PolicyApply) => {
+                let p = Policy::decode(payload).map_err(|_| corrupt("stored policy invalid"))?;
+                let cur = self.policy.as_ref().map_or(0, |c| c.policy_epoch);
+                let roster_ok = self
+                    .team
+                    .roster
+                    .as_ref()
+                    .is_some_and(|r| r.epoch == p.roster_epoch);
+                if Some(p.store_id) != self.store_id
+                    || p.mode != Mode::Team
+                    || p.policy_epoch <= cur
+                    || cur != *target_version
+                    || !roster_ok
+                {
+                    return Err(corrupt("approved policy does not fit its base"));
+                }
+                self.policy = Some(p);
+            }
+            Some(ApprovalAction::RosterChange) => {
+                let r = Roster::decode(payload).map_err(|_| corrupt("stored roster invalid"))?;
+                let cur = self.team.roster.as_ref().map_or(0, |c| c.epoch);
+                if Some(r.store_id) != self.store_id || r.epoch != cur + 1 || cur != *target_version
+                {
+                    return Err(corrupt("approved roster does not fit its base"));
+                }
+                self.team.roster = Some(r);
+            }
+            Some(ApprovalAction::Export) => {}
+            _ => return Err(corrupt("unknown approval action")),
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// The current version and state hash of what `action` targets, or `None`
+    /// when the target does not exist.
+    fn team_base(&self, action: ApprovalAction, target: &str) -> Option<(u64, [u8; 32])> {
+        match action {
+            ApprovalAction::PolicyApply => Some(match &self.policy {
+                Some(p) => (p.policy_epoch, approval::hash(&p.encode())),
+                None => (0, empty_hash()),
+            }),
+            ApprovalAction::RosterChange => Some(match &self.team.roster {
+                Some(r) => (r.epoch, r.hash()),
+                None => (0, empty_hash()),
+            }),
+            ApprovalAction::Export => self
+                .vault
+                .as_ref()
+                .and_then(|v| v.latest_active(target))
+                .map(|e| (e.version, export_state_hash(e))),
+            _ => None,
+        }
+    }
+
+    fn drop_expired_pending(&mut self) {
+        let now = Instant::now();
+        self.team.pending.retain(|_, p| p.deadline > now);
+    }
+
+    fn team_request(&mut self, uid: u32, spec: &TeamRequestSpec) -> Result<Vec<u8>, Refusal> {
+        use Refusal::Approval as A;
+        if !self.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        self.require_normal()?;
+        let now = self.now()?;
+        if spec.payload.len() > MAX_APPROVAL_PAYLOAD || spec.requester_id.is_empty() {
+            return Err(A(ApprovalFault::BadPayload));
+        }
+        if spec.validity_secs == 0 || spec.validity_secs > MAX_VALIDITY_SECS {
+            return Err(A(ApprovalFault::BadWindow));
+        }
+        let target = match spec.action {
+            ApprovalAction::PolicyApply => "policy".to_string(),
+            ApprovalAction::RosterChange => "roster".to_string(),
+            ApprovalAction::Export => spec.target.clone(),
+            _ => return Err(A(ApprovalFault::UnsupportedAction)),
+        };
+        if (spec.action == ApprovalAction::Export) != spec.recipient_key_hash.is_some() {
+            return Err(A(ApprovalFault::BadPayload));
+        }
+        if spec.action == ApprovalAction::Export && !spec.payload.is_empty() {
+            return Err(A(ApprovalFault::BadPayload));
+        }
+        if spec.action == ApprovalAction::PolicyApply && Policy::decode(&spec.payload).is_err() {
+            return Err(A(ApprovalFault::BadPayload));
+        }
+        if spec.action == ApprovalAction::RosterChange {
+            Roster::decode(&spec.payload).map_err(A)?;
+        }
+        if spec.action != ApprovalAction::RosterChange && self.team.roster.is_none() {
+            return Err(A(ApprovalFault::NoRoster));
+        }
+        let (target_version, expected_base_hash) = self
+            .team_base(spec.action, &target)
+            .ok_or(A(ApprovalFault::BadPayload))?;
+        self.drop_expired_pending();
+        if self.team.pending.len() >= MAX_PENDING_APPROVALS {
+            return Err(Refusal::Unavailable);
+        }
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|_| Refusal::Unavailable)?;
+        let request = ApprovalRequest {
+            store_id: self.cfg.store_id,
+            store_incarnation: self.incarnation,
+            operation_id: random16()?,
+            nonce,
+            action: spec.action,
+            target,
+            target_version,
+            expected_base_hash,
+            payload_hash: approval::hash(&spec.payload),
+            requester_id: spec.requester_id.clone(),
+            requester_assurance: 0,
+            policy_epoch: self.policy.as_ref().map_or(0, |p| p.policy_epoch),
+            roster_epoch: self.team.roster.as_ref().map_or(0, |r| r.epoch),
+            issued_at: now,
+            expires_at: now + spec.validity_secs,
+            recipient_key_hash: spec.recipient_key_hash,
+        };
+        let bytes = request.encode();
+        self.team.pending.insert(
+            request.operation_id,
+            Pending {
+                request_hash: approval::hash(&bytes),
+                deadline: Instant::now() + Duration::from_secs(spec.validity_secs),
+            },
+        );
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    fn defeat_quorum(&self) -> bool {
+        self.cfg.defeat_approval_quorum
+    }
+
+    #[cfg(test)]
+    fn defeat_stale_check(&self) -> bool {
+        self.cfg.defeat_approval_stale_check
+    }
+    #[cfg(not(test))]
+    fn defeat_stale_check(&self) -> bool {
+        false
+    }
+
+    fn team_execute(&mut self, uid: u32, bundle_bytes: &[u8]) -> Result<ApprovalOutcome, Refusal> {
+        use Refusal::Approval as A;
+        if !self.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        self.require_normal()?;
+        let now = self.now()?;
+        let bundle = Bundle::decode(bundle_bytes).map_err(A)?;
+        let req = ApprovalRequest::decode(&bundle.request).map_err(A)?;
+        if req.store_id != self.cfg.store_id {
+            return Err(Refusal::WrongStore);
+        }
+        if req.store_incarnation != self.incarnation {
+            return Err(Refusal::IncarnationMismatch);
+        }
+        if self.team.consumed.contains_key(&req.operation_id) {
+            return Err(A(ApprovalFault::Replayed));
+        }
+        let request_hash = approval::hash(&bundle.request);
+        match self.team.pending.get(&req.operation_id) {
+            Some(p) if p.request_hash == request_hash => {
+                if p.deadline <= Instant::now() {
+                    self.team.pending.remove(&req.operation_id);
+                    return Err(A(ApprovalFault::Expired));
+                }
+            }
+            _ => return Err(A(ApprovalFault::NotPending)),
+        }
+        // Which roster signs, and which proposes.
+        let proposed = match req.action {
+            ApprovalAction::RosterChange => Some(Roster::decode(&bundle.payload).map_err(A)?),
+            _ => None,
+        };
+        let defeat = VerifyOptions::default();
+        #[cfg(test)]
+        let defeat = VerifyOptions {
+            defeat_quorum: self.defeat_quorum(),
+            ..defeat
+        };
+        let verified = match (&self.team.roster, &proposed) {
+            (None, Some(new)) if req.action == ApprovalAction::RosterChange => {
+                approval::verify_bundle(
+                    &bundle,
+                    new,
+                    now,
+                    VerifyOptions {
+                        bootstrap: true,
+                        ..defeat
+                    },
+                )
+            }
+            (Some(cur), _) => approval::verify_bundle(
+                &bundle,
+                cur,
+                now,
+                VerifyOptions {
+                    proof_roster: proposed.as_ref(),
+                    ..defeat
+                },
+            ),
+            (None, _) => return Err(A(ApprovalFault::NoRoster)),
+        }
+        .map_err(A)?;
+        if !self.defeat_stale_check() {
+            let want_target = match req.action {
+                ApprovalAction::PolicyApply => "policy",
+                ApprovalAction::RosterChange => "roster",
+                _ => req.target.as_str(),
+            };
+            if req.target != want_target {
+                return Err(A(ApprovalFault::BadPayload));
+            }
+            let cur_policy = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+            let cur_roster = self.team.roster.as_ref().map_or(0, |r| r.epoch);
+            if req.policy_epoch != cur_policy
+                || (req.action != ApprovalAction::RosterChange && req.roster_epoch != cur_roster)
+            {
+                return Err(A(ApprovalFault::StalePrecondition));
+            }
+            match self.team_base(req.action, &req.target) {
+                Some((v, h)) if v == req.target_version && h == req.expected_base_hash => {}
+                _ => return Err(A(ApprovalFault::StalePrecondition)),
+            }
+        }
+        let mut export = None;
+        let mut new_policy = None;
+        let mut new_roster = None;
+        match req.action {
+            ApprovalAction::PolicyApply => {
+                let p = Policy::decode(&bundle.payload).map_err(Refusal::BadPolicy)?;
+                if p.store_id != self.cfg.store_id {
+                    return Err(Refusal::WrongStore);
+                }
+                if p.mode != Mode::Team {
+                    return Err(A(ApprovalFault::BadPayload));
+                }
+                let roster_epoch = self.team.roster.as_ref().map_or(0, |r| r.epoch);
+                if p.roster_epoch != roster_epoch {
+                    return Err(A(ApprovalFault::BadPayload));
+                }
+                if p.policy_epoch <= self.policy.as_ref().map_or(0, |c| c.policy_epoch) {
+                    return Err(Refusal::PolicyRegression);
+                }
+                new_policy = Some(p);
+            }
+            ApprovalAction::RosterChange => {
+                let new = proposed.expect("a roster change decoded its payload");
+                let cur_epoch = self.team.roster.as_ref().map_or(0, |r| r.epoch);
+                if new.store_id != self.cfg.store_id || new.epoch != cur_epoch + 1 {
+                    return Err(A(ApprovalFault::BadRoster));
+                }
+                if let Some(old) = &self.team.roster {
+                    for e in new.entries.iter().filter(|e| !e.revoked) {
+                        let unchanged = old
+                            .entries
+                            .iter()
+                            .any(|o| o.id == e.id && o.public_key == e.public_key && !o.revoked);
+                        // A new or re-keyed approver proves possession of the
+                        // NEW key. A signature with the old key does not.
+                        if !unchanged && !verified.proven.contains(&e.id) {
+                            return Err(A(ApprovalFault::PossessionMissing));
+                        }
+                    }
+                }
+                new_roster = Some(new);
+            }
+            ApprovalAction::Export => {
+                if !bundle.payload.is_empty() {
+                    return Err(A(ApprovalFault::BadPayload));
+                }
+                let recipient = req.recipient_key_hash.ok_or(A(ApprovalFault::BadPayload))?;
+                export = Some(ExportGrant {
+                    path: req.target.clone(),
+                    version: req.target_version,
+                    recipient_key_hash: recipient,
+                });
+            }
+            _ => return Err(A(ApprovalFault::UnsupportedAction)),
+        }
+        let policy_epoch = new_policy
+            .as_ref()
+            .map_or(req.policy_epoch, |p| p.policy_epoch);
+        let roster_epoch = new_roster.as_ref().map_or_else(
+            || self.team.roster.as_ref().map_or(0, |r| r.epoch),
+            |r| r.epoch,
+        );
+        let meta = Meta::new(
+            uid,
+            AuditAction::TeamApproval,
+            req.operation_id,
+            policy_epoch,
+            OUTCOME_ALLOWED_SOFTWARE_APPROVERS,
+        )
+        .with_detail(request_hash);
+        // One record consumes the operation and applies it.
+        self.commit(
+            Event::TeamApproval {
+                time: now,
+                actor_uid: uid,
+                kind: req.action as u8,
+                operation_id: req.operation_id,
+                request_hash,
+                target_version: req.target_version,
+                expected_base_hash: req.expected_base_hash,
+                policy_epoch: req.policy_epoch,
+                roster_epoch: req.roster_epoch,
+                tier: verified.tier as u8,
+                signers: u8::try_from(verified.signers.len()).unwrap_or(u8::MAX),
+                recipient: req.recipient_key_hash.unwrap_or([0; 32]),
+                payload: bundle.payload.clone(),
+            },
+            Some(meta),
+        )?;
+        self.team.consumed.insert(req.operation_id, request_hash);
+        self.team.pending.remove(&req.operation_id);
+        if let Some(p) = new_policy {
+            self.policy = Some(p);
+        }
+        if let Some(r) = new_roster {
+            self.team.roster = Some(r);
+        }
+        Ok(ApprovalOutcome {
+            operation_id: req.operation_id,
+            action: req.action,
+            policy_epoch,
+            roster_epoch,
+            tier: verified.tier,
+            signers: verified.signers,
+            export,
+        })
+    }
+}
+
+impl Runtime {
+    /// Creates a pending request and returns its canonical bytes for the
+    /// approvers. Only a configured administrator.
+    pub fn approval_request(&self, uid: u32, spec: &TeamRequestSpec) -> Result<Vec<u8>, Refusal> {
+        let mut g = self.guard()?;
+        match g.team_request(uid, spec) {
+            Ok(b) => Ok(b),
+            Err(e) => g.refuse(uid, AuditAction::TeamApproval, [0; 16], e),
+        }
+    }
+
+    /// Executes a bundle of approver signatures. See the module doc.
+    pub fn approval_execute(&self, uid: u32, bundle: &[u8]) -> Result<ApprovalOutcome, Refusal> {
+        let mut g = self.guard()?;
+        let op = Bundle::decode(bundle)
+            .ok()
+            .and_then(|b| ApprovalRequest::decode(&b.request).ok())
+            .map_or([0; 16], |r| r.operation_id);
+        match g.team_execute(uid, bundle) {
+            Ok(o) => Ok(o),
+            Err(e) => g.refuse(uid, AuditAction::TeamApproval, op, e),
+        }
+    }
+
+    /// The enrolled roster, if any.
+    pub fn roster(&self) -> Result<Option<Roster>, Refusal> {
+        Ok(self.guard()?.team.roster.clone())
+    }
+}
+
+#[cfg(test)]
+#[path = "team_tests.rs"]
+mod tests;

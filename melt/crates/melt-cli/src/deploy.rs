@@ -476,6 +476,9 @@ pub struct ScaleSpec {
     pub slots_per_replica: Option<u64>,
     /// Whole seconds of idle, claim-free reports before a replica above `min` is drained. Defaults to 120.
     pub idle_after_secs: Option<u64>,
+    /// The worker class's initial task payload option (`melt-deploy-manifest-initial-task-key`): each launch carries
+    /// the replica's first task in `MELT_INITIAL_TASK`. Off when absent.
+    pub initial_task: Option<melt_runtime::scheduler_launcher::InitialTaskOption>,
 }
 
 /// Where the scheduler reaches the queue API: the API server's QUIC address and name, the tenant, and the
@@ -1066,6 +1069,15 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if let Some(v) = f.get("scale") {
         native.scale = Some(parse_scale(&what, v)?);
     }
+    // `initial_task` is a key of `scale`. A service-level one is refused by name, never ignored.
+    if f.get("initial_task").is_some() {
+        let name = what.strip_prefix("service ").unwrap_or(&what);
+        return Err(if native.scale.is_none() {
+            format!("services.{name}.initial_task: a service with no scale has no initial task. It is a key of scale, services.{name}.scale.initial_task")
+        } else {
+            format!("services.{name}.initial_task: it is a key of scale, services.{name}.scale.initial_task")
+        });
+    }
     let databases = parse_databases(&what, f.get("database"), f.get("databases"))?;
     for db in &databases {
         for (k, v) in db.env() {
@@ -1171,6 +1183,10 @@ fn parse_scale(what: &str, v: &Value) -> Result<ScaleSpec, String> {
             .ok_or_else(|| format!("{what} scale: max is required"))?,
         slots_per_replica: sf.number("slots_per_replica")?,
         idle_after_secs: sf.number("idle_after_secs")?,
+        initial_task: sf
+            .get("initial_task")
+            .map(|v| parse_initial_task(what, v))
+            .transpose()?,
     };
     sf.done()?;
     if s.max == 0 {
@@ -1197,6 +1213,40 @@ fn parse_scale(what: &str, v: &Value) -> Result<ScaleSpec, String> {
         }
     }
     Ok(s)
+}
+
+/// A scale block's `initial_task`: `{payload, lease_secs}`. Every refusal names
+/// `services.<name>.scale.initial_task` and the field, and the value checks are the launcher's own
+/// ([`melt_runtime::scheduler_launcher::InitialTaskOption::check`]), so a spec and a launcher cannot disagree.
+fn parse_initial_task(
+    what: &str,
+    v: &Value,
+) -> Result<melt_runtime::scheduler_launcher::InitialTaskOption, String> {
+    let path = format!(
+        "services.{}.scale.initial_task",
+        what.strip_prefix("service ").unwrap_or(what)
+    );
+    let mut f = Fields::new(&path, v)?;
+    let payload = f.required("payload")?;
+    let lease = f
+        .number("lease_secs")?
+        .ok_or_else(|| format!("{path}: lease_secs is required"))?;
+    f.done()?;
+    let lease_secs = u32::try_from(lease)
+        .map_err(|_| format!("{path}.lease_secs: lease {lease} must be 5 to 3600 seconds"))?;
+    let option = melt_runtime::scheduler_launcher::InitialTaskOption {
+        payload,
+        lease_secs,
+    };
+    option.check().map_err(|e| {
+        let field = if e.contains("lease") {
+            "lease_secs"
+        } else {
+            "payload"
+        };
+        format!("{path}.{field}: {e}")
+    })?;
+    Ok(option)
 }
 
 fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
@@ -1783,6 +1833,13 @@ impl Spec {
         if provider.is_none() {
             // Name the scaling field itself: it is the one a legacy spec most likely meant.
             for w in &services {
+                if w.native
+                    .scale
+                    .as_ref()
+                    .is_some_and(|s| s.initial_task.is_some())
+                {
+                    return Err(format!("services.{}.scale.initial_task needs provider: fastenv and tier: grant. The legacy launcher has no worker scaling", w.name));
+                }
                 if w.native.scale.is_some() {
                     return Err(format!("service {}: scale needs provider: fastenv and tier: grant. The legacy launcher has no worker scaling", w.name));
                 }
@@ -3987,6 +4044,7 @@ mod tests {
                 max: 4,
                 slots_per_replica: Some(2),
                 idle_after_secs: Some(90),
+                initial_task: None,
             })
         );
         assert_eq!(w.native.drain_grace_secs, Some(45));
@@ -4057,6 +4115,166 @@ mod tests {
             .unwrap_err();
             assert!(e.contains(want), "{extra:?}: {e}");
         }
+    }
+
+    // ---- scale.initial_task (feature melt-deploy-manifest-initial-task-key) ---------------------------------------
+
+    fn initial_task_spec(scale: &str) -> Result<Spec, String> {
+        Spec::parse(&scaled_text(
+            &native_top(),
+            &format!("    profile: native-worker\n    scale: {scale}\n"),
+        ))
+    }
+
+    #[test]
+    fn scale_initial_task_parses_with_a_payload_name_and_a_lease() {
+        let s = initial_task_spec("{max: 2, initial_task: {payload: document.v1, lease_secs: 90}}")
+            .unwrap();
+        assert_eq!(
+            s.services[0].native.scale.as_ref().unwrap().initial_task,
+            Some(melt_runtime::scheduler_launcher::InitialTaskOption {
+                payload: "document.v1".into(),
+                lease_secs: 90
+            })
+        );
+        // The bounds are inclusive and the longest name is 64.
+        for scale in [
+            "{max: 2, initial_task: {payload: a, lease_secs: 5}}".to_string(),
+            "{max: 2, initial_task: {payload: 0_b-c.d, lease_secs: 3600}}".to_string(),
+            format!(
+                "{{max: 2, initial_task: {{payload: {}, lease_secs: 60}}}}",
+                "a".repeat(64)
+            ),
+        ] {
+            initial_task_spec(&scale).unwrap_or_else(|e| panic!("{scale}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_spec_without_initial_task_parses_to_none_and_the_scale_block_is_otherwise_unchanged() {
+        let s = initial_task_spec("{agent_type: render_jobs, min: 1, max: 4}").unwrap();
+        let sc = s.services[0].native.scale.as_ref().unwrap();
+        assert_eq!(sc.initial_task, None);
+        assert_eq!((sc.min, sc.max), (1, 4));
+        // `initial_task: null` is no key, as for every other field.
+        let s = initial_task_spec("{max: 2, initial_task: null}").unwrap();
+        assert_eq!(
+            s.services[0].native.scale.as_ref().unwrap().initial_task,
+            None
+        );
+    }
+
+    #[test]
+    fn a_bad_initial_task_is_refused_at_load_by_a_named_refusal_one_case_each() {
+        let at = "services.render.scale.initial_task";
+        for (scale, want) in [
+            // A payload name outside [a-z0-9][a-z0-9_.-]{0,63}.
+            (
+                "{max: 2, initial_task: {payload: Bad, lease_secs: 60}}",
+                format!("{at}.payload: "),
+            ),
+            (
+                "{max: 2, initial_task: {payload: '', lease_secs: 60}}",
+                format!("{at}.payload: "),
+            ),
+            (
+                "{max: 2, initial_task: {payload: '-a', lease_secs: 60}}",
+                format!("{at}.payload: "),
+            ),
+            (
+                "{max: 2, initial_task: {payload: 'a b', lease_secs: 60}}",
+                format!("{at}.payload: "),
+            ),
+            // A lease outside 5 to 3600 seconds.
+            (
+                "{max: 2, initial_task: {payload: doc, lease_secs: 4}}",
+                format!("{at}.lease_secs: "),
+            ),
+            (
+                "{max: 2, initial_task: {payload: doc, lease_secs: 3601}}",
+                format!("{at}.lease_secs: "),
+            ),
+            (
+                "{max: 2, initial_task: {payload: doc, lease_secs: 0}}",
+                format!("{at}.lease_secs: "),
+            ),
+            (
+                "{max: 2, initial_task: {payload: doc, lease_secs: 99999999999}}",
+                format!("{at}.lease_secs: "),
+            ),
+            // An unknown sub-key.
+            (
+                "{max: 2, initial_task: {payload: doc, lease_secs: 60, retry: 3}}",
+                format!("{at}: unknown field retry"),
+            ),
+            // A non-map value.
+            (
+                "{max: 2, initial_task: document}",
+                format!("{at} must be a mapping"),
+            ),
+            (
+                "{max: 2, initial_task: [document, 60]}",
+                format!("{at} must be a mapping"),
+            ),
+            // Missing or mistyped parts.
+            (
+                "{max: 2, initial_task: {lease_secs: 60}}",
+                format!("{at}: payload is required"),
+            ),
+            (
+                "{max: 2, initial_task: {payload: doc}}",
+                format!("{at}: lease_secs is required"),
+            ),
+            (
+                "{max: 2, initial_task: {payload: 7, lease_secs: 60}}",
+                format!("{at}: payload must be text"),
+            ),
+            (
+                "{max: 2, initial_task: {payload: doc, lease_secs: soon}}",
+                format!("{at}: lease_secs must be a whole number"),
+            ),
+        ] {
+            let e = initial_task_spec(scale).unwrap_err();
+            assert!(e.contains(&want), "{scale}: wanted {want:?} in {e:?}");
+        }
+        // The payload refusal quotes the bad name, and the lease refusal quotes the bound.
+        let e = initial_task_spec("{max: 2, initial_task: {payload: Bad, lease_secs: 60}}")
+            .unwrap_err();
+        assert!(e.contains("[a-z0-9][a-z0-9_.-]{0,63}"), "{e}");
+        let e =
+            initial_task_spec("{max: 2, initial_task: {payload: doc, lease_secs: 4}}").unwrap_err();
+        assert!(e.contains("5 to 3600 seconds"), "{e}");
+    }
+
+    #[test]
+    fn initial_task_on_a_service_with_no_scale_or_without_the_native_provider_is_refused_by_name() {
+        // A service-level key, no scale: refused, never ignored.
+        let e = Spec::parse(&scaled_text(
+            &native_top(),
+            "    profile: native-worker\n    health: {kind: tcp, port: 8080}\n    initial_task: {payload: doc, lease_secs: 60}\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("services.render.initial_task"), "{e}");
+        assert!(e.contains("no scale"), "{e}");
+        // A service-level key beside a scale: it belongs inside it.
+        let e = Spec::parse(&scaled_text(
+            &native_top(),
+            "    profile: native-worker\n    scale: {max: 2}\n    initial_task: {payload: doc, lease_secs: 60}\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("key of scale"), "{e}");
+        // No provider: the legacy launcher has no worker scaling and no launch environment.
+        let e = Spec::parse(&scaled_text(
+            QUEUE_API,
+            "    scale: {max: 2, initial_task: {payload: doc, lease_secs: 60}}\n",
+        ))
+        .unwrap_err();
+        assert!(
+            e.contains(
+                "services.render.scale.initial_task needs provider: fastenv and tier: grant"
+            ),
+            "{e}"
+        );
     }
 
     #[test]

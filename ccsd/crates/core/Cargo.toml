@@ -38,6 +38,14 @@ path = "src/bin/ccsd-provider-broker.rs"
 name = "ccsd-ctl"
 path = "src/bin/ccsd-ctl.rs"
 
+# The approver's command (ADR 0001): shows a request, signs it with a software
+# key held in a file, assembles a bundle and builds a roster. It never opens
+# core's socket and holds no core state. A hardware module is a later adapter
+# behind the same `Approver` trait.
+[[bin]]
+name = "ccsd-approver"
+path = "src/bin/ccsd-approver.rs"
+
 [dependencies]
 ccsd-peercred = { path = "../peercred" }
 ccsd-protocol = { path = "../protocol" }

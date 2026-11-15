@@ -177,7 +177,8 @@ impl JournalFixture {
                 let g = j.allocate_generation(t, spec)?;
                 (Outcome::Succeeded(json!({ "generation": g.get() })), None)
             }
-            Mutation::Prepare => {
+            // This fixture declares no `launch_env`, so `admit` refuses a `prepare_launch` before it gets here.
+            Mutation::Prepare | Mutation::PrepareLaunch { .. } => {
                 let id = j.allocate_incarnation(t)?;
                 j.transition(&id, Lifecycle::Preparing, None, None)?;
                 let pid = self.pids.fetch_add(1, Ordering::SeqCst) as u32;
@@ -259,6 +260,7 @@ impl Backend for JournalFixture {
             bounds: Bounds::default(),
             incarnation_env: false,
             incarnation_root_pid: false,
+            launch_env: false,
         })
     }
 

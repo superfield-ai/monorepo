@@ -14,6 +14,7 @@ melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-quic = { version = "0.1.0", path = "../melt-quic" }
 # The lease socket client only: no store, no keys, no vault (WORKER-P-001). See src/replica_lease.rs.
 melt-lease = { version = "0.1.0", path = "../melt-lease" }
+base64 = "0.23.1"
 serde_json = "1"
 sha2 = "0.11.0"
 libc = "0.2"

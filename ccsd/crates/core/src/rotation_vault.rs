@@ -2,7 +2,7 @@
 //! vault (ADR 0007, ADR 0005).
 //!
 //! Four steps change it, and each does so in the SAME fsynced journal record
-//! as the job transition and its signed audit record (journal type 24, a
+//! as the job transition and its signed audit record (journal type 25, a
 //! `RotationStep` that carries the vault's commit counter and manifest hash):
 //!
 //! | job step | vault change |

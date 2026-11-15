@@ -70,6 +70,10 @@ struct Inner {
     /// The environment each prepared incarnation would see, by incarnation: the spec's `env` plus the
     /// incarnation itself under `incarnation_env`, as a provider that declares it delivers.
     delivered: BTreeMap<String, BTreeMap<String, String>>,
+    /// The provider delivers a prepare's `launch_env` (the real version 1 server on a delivering launcher).
+    launch_env: bool,
+    /// Every prepare envelope the provider was sent, as the exact bytes it travels in.
+    prepares: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -156,6 +160,7 @@ fn caps() -> Capabilities {
         bounds: Bounds::default(),
         incarnation_env: true,
         incarnation_root_pid: false,
+        launch_env: false,
     }
 }
 
@@ -171,6 +176,7 @@ impl Backend for Dbl {
     fn capabilities(&self) -> Result<Capabilities, BackendError> {
         let mut c = caps();
         c.incarnation_env = !self.g().no_incarnation_env;
+        c.launch_env = self.g().launch_env;
         Ok(c)
     }
     fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -210,7 +216,8 @@ impl Backend for Dbl {
                     ok(json!({"generation": 1}))
                 }
             }
-            Mutation::Prepare => {
+            Mutation::Prepare | Mutation::PrepareLaunch { .. } => {
+                g.prepares.push(serde_json::to_string(env).unwrap());
                 if env.expected_generation.map(|x| x.get()) != Some(1) {
                     return Ok(fail(env, "generation-conflict"));
                 }
@@ -224,6 +231,9 @@ impl Backend for Dbl {
                 let mut seen = spec.env.clone();
                 if let Some(var) = &spec.incarnation_env {
                     seen.insert(var.clone(), id.to_string());
+                }
+                if let Mutation::PrepareLaunch { launch_env } = &env.body {
+                    seen.extend(launch_env.clone());
                 }
                 g.delivered.insert(id.to_string(), seen);
                 g.svcs.get_mut(&name).unwrap().incs.push(Inc {
@@ -1115,4 +1125,308 @@ fn a_template_that_sets_a_credential_name_is_refused() {
         .err()
         .expect("refused");
     assert!(err.contains("MELT_CRED_SOCKET"), "{err}");
+}
+
+// ---- the initial task of a launch (`melt-initial-task-payload-at-launch`) -------------------------------------
+
+const BUNDLE: &str = "{\"v\":1,\"claim-token-0f3a9c1d\":true}";
+
+/// An initial-task source that answers as told and records every ask: (agent type, worker id, payload, lease).
+struct Src {
+    asked: Mutex<Vec<(String, String, String, u32)>>,
+    answer: Mutex<Result<InitialTask, InitialRefusal>>,
+}
+
+impl Src {
+    fn new(answer: Result<InitialTask, InitialRefusal>) -> Arc<Src> {
+        Arc::new(Src {
+            asked: Mutex::new(Vec::new()),
+            answer: Mutex::new(answer),
+        })
+    }
+    fn carrying() -> Arc<Src> {
+        Src::new(Ok(InitialTask {
+            task_id: "5a1c0000-0000-4000-8000-000000000001".into(),
+            env_value: BUNDLE.into(),
+            sha256: "ab".repeat(32),
+            inline: true,
+        }))
+    }
+    fn asked(&self) -> Vec<(String, String, String, u32)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl InitialTaskSource for Src {
+    fn preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        payload: &str,
+        lease_secs: u32,
+    ) -> Result<InitialTask, InitialRefusal> {
+        self.asked.lock().unwrap().push((
+            agent_type.into(),
+            worker_id.into(),
+            payload.into(),
+            lease_secs,
+        ));
+        self.answer.lock().unwrap().clone()
+    }
+}
+
+fn option() -> InitialTaskOption {
+    InitialTaskOption {
+        payload: "document".into(),
+        lease_secs: 60,
+    }
+}
+
+fn with_initial(e: &Env, src: &Arc<Src>) -> NativeLauncher {
+    e.launcher(OrphanPolicy::Report)
+        .with_initial_task(option(), Arc::clone(src) as Arc<dyn InitialTaskSource>)
+        .unwrap()
+}
+
+/// The launch pre-claims for the replica's id, and the bundle reaches the job's environment through the prepare
+/// request. The spec the provider holds, and so its digest, is the one an option-off launch of the same replica
+/// has, and the value is not in it.
+#[test]
+fn the_launch_carries_the_initial_task_through_prepare_and_leaves_the_spec_digest_alone() {
+    let on = Env::new();
+    on.dbl.g().launch_env = true;
+    let epoch = on.acquire(SESSION_A);
+    let src = Src::carrying();
+    let l = with_initial(&on, &src);
+    let r = on.reserve(SESSION_A, epoch, REQ1);
+    let inc = l.start(&r).expect("started");
+
+    assert_eq!(
+        src.asked(),
+        vec![(SVC.into(), r.id.clone(), "document".into(), 60)],
+        "the pre-claim is keyed by the replica id (the worker id), for the worker type and the named payload"
+    );
+    assert_eq!(e_delivered(&on, &inc)["MELT_INITIAL_TASK"], BUNDLE);
+    assert_eq!(
+        l.initial_outcome(&r.id),
+        Some(InitialOutcome::Carried {
+            task_id: "5a1c0000-0000-4000-8000-000000000001".into(),
+            inline: true,
+            sha256: "ab".repeat(32),
+        })
+    );
+    let spec_on = on.dbl.spec_of(&svc_name(&r));
+    assert!(
+        !spec_on.env.contains_key("MELT_INITIAL_TASK"),
+        "{spec_on:?}"
+    );
+    let prepares = on.dbl.g().prepares.clone();
+    assert_eq!(prepares.len(), 1);
+    let v: Value = serde_json::from_str(&prepares[0]).unwrap();
+    assert_eq!(
+        v["body"],
+        json!({"op": "prepare_launch", "launch_env": {"MELT_INITIAL_TASK": BUNDLE}})
+    );
+
+    // The same replica launched with the option off.
+    let off = Env::new();
+    off.dbl.g().launch_env = true;
+    let epoch = off.acquire(SESSION_A);
+    let l = off.launcher(OrphanPolicy::Report);
+    let r_off = off.reserve(SESSION_A, epoch, REQ1);
+    assert_eq!(r_off.id, r.id, "the same replica id, so the same spec");
+    l.start(&r_off).expect("started");
+    let spec_off = off.dbl.spec_of(&svc_name(&r_off));
+    assert_eq!(spec_on, spec_off);
+    assert_eq!(
+        fastenv::journal::spec_digest(&spec_on),
+        fastenv::journal::spec_digest(&spec_off),
+        "the spec digest with the option on equals the digest with it off"
+    );
+}
+
+fn e_delivered(e: &Env, inc: &IncarnationId) -> BTreeMap<String, String> {
+    e.dbl.delivered(inc)
+}
+
+/// With the option off the prepare request is the one it always was: a `prepare` body with no launch
+/// environment, the source is never asked, and no outcome is kept.
+#[test]
+fn with_the_option_off_the_prepare_request_is_unchanged_and_the_source_is_never_asked() {
+    let e = Env::new();
+    e.dbl.g().launch_env = true;
+    let epoch = e.acquire(SESSION_A);
+    let l = e.launcher(OrphanPolicy::Report);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    let inc = l.start(&r).expect("started");
+    let prepares = e.dbl.g().prepares.clone();
+    assert_eq!(prepares.len(), 1);
+    let v: Value = serde_json::from_str(&prepares[0]).unwrap();
+    assert_eq!(v["body"], json!({"op": "prepare"}));
+    assert!(!prepares[0].contains("launch_env"), "{}", prepares[0]);
+    assert!(!e.dbl.delivered(&inc).contains_key("MELT_INITIAL_TASK"));
+    assert_eq!(l.initial_outcome(&r.id), None);
+    // The wire form of a plain prepare is its historic one.
+    assert_eq!(
+        serde_json::to_string(&Mutation::Prepare).unwrap(),
+        r#"{"op":"prepare"}"#
+    );
+}
+
+/// Each refusal is named in the launch outcome. The launch continues as the default path (a plain `prepare`, no
+/// `MELT_INITIAL_TASK`), and nothing is replaced.
+fn refused_launch(
+    why: InitialRefusal,
+    provider_delivers: bool,
+) -> (NativeLauncher, Env, Replica, Arc<Src>) {
+    let e = Env::new();
+    e.dbl.g().launch_env = provider_delivers;
+    let epoch = e.acquire(SESSION_A);
+    let src = Src::new(Err(why));
+    let l = with_initial(&e, &src);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    let inc = l
+        .start(&r)
+        .expect("a refused initial task does not stop the launch");
+    assert!(!e.dbl.delivered(&inc).contains_key("MELT_INITIAL_TASK"));
+    let prepares = e.dbl.g().prepares.clone();
+    assert_eq!(prepares.len(), 1);
+    let v: Value = serde_json::from_str(&prepares[0]).unwrap();
+    assert_eq!(v["body"], json!({"op": "prepare"}), "default path");
+    (l, e, r, src)
+}
+
+#[test]
+fn a_hash_mismatch_is_named_in_the_launch_outcome() {
+    let (l, _e, r, _) = refused_launch(InitialRefusal::HashMismatch, true);
+    let got = l.initial_outcome(&r.id);
+    assert_eq!(
+        got,
+        Some(InitialOutcome::Refused(InitialRefusal::HashMismatch))
+    );
+    assert_eq!(InitialRefusal::HashMismatch.name(), "hash_mismatch");
+}
+
+#[test]
+fn an_over_bound_payload_is_named_in_the_launch_outcome() {
+    let (l, _e, r, _) = refused_launch(InitialRefusal::OverBound, true);
+    assert_eq!(
+        l.initial_outcome(&r.id),
+        Some(InitialOutcome::Refused(InitialRefusal::OverBound))
+    );
+    assert_eq!(InitialRefusal::OverBound.name(), "over_bound");
+}
+
+#[test]
+fn a_missing_source_is_named_in_the_launch_outcome() {
+    let (l, _e, r, _) = refused_launch(InitialRefusal::NoSource, true);
+    assert_eq!(
+        l.initial_outcome(&r.id),
+        Some(InitialOutcome::Refused(InitialRefusal::NoSource))
+    );
+    assert_eq!(InitialRefusal::NoSource.name(), "no_source");
+}
+
+#[test]
+fn no_pending_task_is_named_in_the_launch_outcome() {
+    let (l, _e, r, _) = refused_launch(InitialRefusal::NoTask, true);
+    assert_eq!(
+        l.initial_outcome(&r.id),
+        Some(InitialOutcome::Refused(InitialRefusal::NoTask))
+    );
+    assert_eq!(InitialRefusal::NoTask.name(), "no_task");
+}
+
+/// A provider that cannot hand a job a launch environment is found out before anything is claimed: the source is
+/// not asked, the outcome is named, and the launch is the default path.
+#[test]
+fn a_provider_without_a_launch_environment_is_named_and_nothing_is_claimed() {
+    let (l, _e, r, src) = refused_launch(InitialRefusal::NoTask, false);
+    assert!(
+        src.asked().is_empty(),
+        "a task was claimed for a provider that cannot deliver it"
+    );
+    assert_eq!(
+        l.initial_outcome(&r.id),
+        Some(InitialOutcome::Refused(InitialRefusal::NoChannel))
+    );
+}
+
+/// A start that fails after the pre-claim leaves the task to its lease: the launcher has no release call, and a
+/// retried start asks again and carries the same bundle under the same request id (the provider double refuses a
+/// reused request id with another body).
+#[test]
+fn a_start_that_fails_after_the_pre_claim_retries_with_the_same_request() {
+    let e = Env::new();
+    e.dbl.g().launch_env = true;
+    let epoch = e.acquire(SESSION_A);
+    let src = Src::carrying();
+    let l = with_initial(&e, &src);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    e.dbl.g().unknown_on = Some("prepare");
+    match l.start(&r) {
+        Err(LaunchError::Unknown(_)) => {}
+        other => panic!("expected an unknown start, got {other:?}"),
+    }
+    assert_eq!(src.asked().len(), 1);
+    // The provider keeps the unknown answer for that request id, so the retry reads it again. The double
+    // asserts that the retry's body is the first one byte for byte, which is what a same-bundle retry is.
+    match l.start(&r) {
+        Err(LaunchError::Unknown(_)) => {}
+        other => panic!("expected the stored unknown answer, got {other:?}"),
+    }
+    assert_eq!(
+        src.asked().len(),
+        2,
+        "each start asks, and the source returns the same bundle"
+    );
+}
+
+/// A bad option is refused when it is set, never at the first launch.
+#[test]
+fn a_bad_option_or_a_template_that_sets_the_name_is_refused() {
+    let e = Env::new();
+    let src = Src::carrying();
+    for bad in [
+        InitialTaskOption {
+            payload: "".into(),
+            lease_secs: 60,
+        },
+        InitialTaskOption {
+            payload: "Doc".into(),
+            lease_secs: 60,
+        },
+        InitialTaskOption {
+            payload: "document".into(),
+            lease_secs: 4,
+        },
+        InitialTaskOption {
+            payload: "document".into(),
+            lease_secs: 3601,
+        },
+    ] {
+        let err = e
+            .launcher(OrphanPolicy::Report)
+            .with_initial_task(bad.clone(), Arc::clone(&src) as Arc<dyn InitialTaskSource>)
+            .err()
+            .expect("refused");
+        assert!(err.contains("initial task"), "{bad:?}: {err}");
+    }
+    let env = [("MELT_INITIAL_TASK".to_owned(), "x".to_owned())]
+        .into_iter()
+        .collect();
+    let err = e
+        .launcher_with(OrphanPolicy::Report, env)
+        .with_initial_task(option(), Arc::clone(&src) as Arc<dyn InitialTaskSource>)
+        .err()
+        .expect("refused");
+    assert!(err.contains("MELT_INITIAL_TASK"), "{err}");
+    // Debug output never carries the bundle.
+    let t = InitialTask {
+        task_id: "t".into(),
+        env_value: BUNDLE.into(),
+        sha256: "s".into(),
+        inline: true,
+    };
+    assert!(!format!("{t:?}").contains("claim-token"), "{t:?}");
 }

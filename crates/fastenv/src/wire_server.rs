@@ -1123,6 +1123,9 @@ impl Server {
             // The journalled identity of every incarnation carries its root pid
             // (`fastenv-incarnation-root-pid`).
             incarnation_root_pid: true,
+            // The launch environment is delivered exactly where the job environment is
+            // (`melt-initial-task-payload-at-launch`).
+            launch_env: launcher.delivers_env(),
         };
 
         let activation = match &cfg.activation {
@@ -2015,7 +2018,10 @@ impl Server {
             Mutation::Create { spec } | Mutation::Replace { spec } => {
                 self.do_generation(&ticket, env, spec)
             }
-            Mutation::Prepare => self.do_prepare(&ticket, env, admitted),
+            Mutation::Prepare => self.do_prepare(&ticket, env, admitted, None),
+            Mutation::PrepareLaunch { launch_env } => {
+                self.do_prepare(&ticket, env, admitted, Some(launch_env))
+            }
             Mutation::Activate => self.do_activate(&ticket, env),
             Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
             Mutation::Exec { command, .. } => self.do_exec(&ticket, env, command),
@@ -2114,6 +2120,7 @@ impl Server {
         ticket: &Ticket,
         env: &Envelope,
         admitted: Option<&AdmittedAuthority>,
+        launch_env: Option<&BTreeMap<String, String>>,
     ) -> Result<Step, StepError> {
         // Losing the watchdog closes timed-job admission. This runs before an
         // incarnation is allocated, anything is charged and anything is
@@ -2145,6 +2152,26 @@ impl Server {
             .transition(&incarnation, Lifecycle::Preparing, None, None)
             .map_err(journal_step_error)?;
         self.enable_telemetry(ticket, env, &incarnation, &spec);
+
+        // A launch environment never overrides a name the spec or the provider already hands the job.
+        if let Some(l) = launch_env {
+            if let Some(name) = l
+                .keys()
+                .find(|k| spec.env.contains_key(*k) || spec.incarnation_env.as_deref() == Some(k))
+            {
+                let refusal = Refusal::new(
+                    "launch_env",
+                    &format!("{name} is already set by the spec, so a launch environment cannot replace it"),
+                    None,
+                );
+                self.telemetry_refused(&incarnation, &refusal);
+                self.release_held(&incarnation);
+                return Err(StepError::RefusedWithLifecycle {
+                    refusal,
+                    lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+                });
+            }
+        }
 
         // Image admission and volumes come before any charge or launch. A refusal fails the
         // incarnation, gives back whatever was taken, and never falls back to an unadmitted image.
@@ -2216,7 +2243,7 @@ impl Server {
                 }
             })?;
 
-        let step = self.launch(&incarnation, &spec, &mounts);
+        let step = self.launch(&incarnation, &spec, &mounts, launch_env);
         if step.is_err() {
             // The charge is given back only once the cgroup is proven empty. An
             // unproven cleanup keeps it, and the next daemon's sweep retries.
@@ -2631,6 +2658,7 @@ impl Server {
         inc: &IncarnationId,
         spec: &ServiceSpec,
         mounts: &JobMounts,
+        launch_env: Option<&BTreeMap<String, String>>,
     ) -> Result<(), StepError> {
         let name = cgroup_name(inc);
         let limits = run_cgroup::Limits {
@@ -2678,10 +2706,10 @@ impl Server {
         let delivery = if self.cfg.defeat == Defeat::AcceptAndDropDelivery {
             JobDelivery::default()
         } else {
-            job_delivery(inc, spec)
+            job_delivery(inc, spec, launch_env)
         };
         #[cfg(not(debug_assertions))]
-        let delivery = job_delivery(inc, spec);
+        let delivery = job_delivery(inc, spec, launch_env);
         let launcher = Arc::clone(&self.launcher);
         let argv = spec.command.clone();
         let job_mounts = mounts.clone();
@@ -3357,7 +3385,7 @@ impl Server {
         let mounts = self
             .plan_mounts(&ticket.principal, &inc, &spec)
             .map_err(StepError::Refused)?;
-        let delivery = job_delivery(&inc, &spec);
+        let delivery = job_delivery(&inc, &spec, None);
         let name = cgroup_name(&inc);
         let cgroup = self.cfg.cgroup_root.join(&name);
 
@@ -4449,7 +4477,11 @@ impl Server {
 /// The environment and files a launch hands the job: the spec's `env`, the incarnation under the name
 /// the spec chose in `incarnation_env`, and the spec's `files` with the default mode `0400`.
 /// `admit_delivery` already refused anything here the launcher cannot deliver.
-fn job_delivery(inc: &IncarnationId, spec: &ServiceSpec) -> JobDelivery {
+fn job_delivery(
+    inc: &IncarnationId,
+    spec: &ServiceSpec,
+    launch_env: Option<&BTreeMap<String, String>>,
+) -> JobDelivery {
     let mut env: Vec<(String, String)> = spec
         .env
         .iter()
@@ -4457,6 +4489,11 @@ fn job_delivery(inc: &IncarnationId, spec: &ServiceSpec) -> JobDelivery {
         .collect();
     if let Some(name) = &spec.incarnation_env {
         env.push((name.clone(), inc.to_string()));
+    }
+    // The launch environment is the caller's per-incarnation values. It never replaces a name the spec or the
+    // provider already set: a clash is refused at `create`/`prepare` admission below, so a name here is new.
+    if let Some(l) = launch_env {
+        env.extend(l.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     JobDelivery {
         env,

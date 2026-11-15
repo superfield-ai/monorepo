@@ -596,6 +596,13 @@ impl DockerBackend {
                 )
             }
             Mutation::Prepare => self.prepare(live, t),
+            // This provider declares no `launch_env`, so `Capabilities::admit` refused a `prepare_launch` before
+            // it got here. It is never run without its environment.
+            Mutation::PrepareLaunch { .. } => self.finish(
+                t,
+                Outcome::Failed("this provider delivers no launch environment".into()),
+                None,
+            ),
             Mutation::Activate => {
                 let id = inc.clone().expect("admit requires an incarnation");
                 let Some(cid) = Self::container_of(live, &inc) else {
@@ -1360,6 +1367,7 @@ impl DockerBackend {
             bounds: Bounds::default(),
             incarnation_env: false,
             incarnation_root_pid: false,
+            launch_env: false,
         }
     }
 

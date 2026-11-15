@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::approval::ApprovalFault;
 use crate::binding::BindFault;
 use crate::policy::{Denial, PolicyError};
 use crate::runtime::code_map;
@@ -98,6 +99,42 @@ fn rotation_faults() -> Vec<RotationFault> {
     all
 }
 
+fn approval_faults() -> Vec<ApprovalFault> {
+    use ApprovalFault::*;
+    let all = vec![
+        Malformed,
+        PayloadMismatch,
+        Expired,
+        BadWindow,
+        UnknownApprover,
+        RevokedOrWrongKey,
+        BadSignature,
+        MixedRequest,
+        SelfApproval,
+        BelowQuorum,
+        BadRoster,
+        HardwareUnsupported,
+        RosterEpochMismatch,
+        NoRoster,
+        StalePrecondition,
+        Replayed,
+        NotPending,
+        UnsupportedAction,
+        BadPayload,
+        PossessionMissing,
+    ];
+    for f in &all {
+        match f {
+            Malformed | PayloadMismatch | Expired | BadWindow | UnknownApprover
+            | RevokedOrWrongKey | BadSignature | MixedRequest | SelfApproval | BelowQuorum
+            | BadRoster | HardwareUnsupported | RosterEpochMismatch | NoRoster
+            | StalePrecondition | Replayed | NotPending | UnsupportedAction | BadPayload
+            | PossessionMissing => {}
+        }
+    }
+    all
+}
+
 fn provider_faults() -> Vec<ProviderFault> {
     use ProviderFault::*;
     let all = vec![
@@ -162,6 +199,7 @@ fn every_refusal() -> Vec<Refusal> {
     v.extend(monitor_faults().into_iter().map(Refusal::Monitor));
     v.extend(app_jwt_faults().into_iter().map(Refusal::AppJwt));
     v.extend(rotation_faults().into_iter().map(Refusal::Rotation));
+    v.extend(approval_faults().into_iter().map(Refusal::Approval));
     // Exhaustive: a new variant is a compile error here until it is listed.
     for r in &v {
         match r {
@@ -192,6 +230,7 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::Provider(_)
             | Refusal::AppJwt(_)
             | Refusal::Rotation(_)
+            | Refusal::Approval(_)
             | Refusal::DevelopmentOnly
             | Refusal::Unavailable => {}
         }
@@ -272,6 +311,19 @@ fn the_family_counts_match_the_fault_enums() {
         "RotationFault grew: raise ROTATION_COUNT and check the ranges"
     );
     assert_eq!(rotation_faults().len() as u16, code_map::ROTATION_COUNT);
+    assert_eq!(
+        ApprovalFault::PossessionMissing as u16 + 1,
+        code_map::APPROVAL_COUNT,
+        "ApprovalFault grew: raise ApprovalFault::COUNT and check the ranges"
+    );
+    assert_eq!(approval_faults().len() as u16, code_map::APPROVAL_COUNT);
+    for f in approval_faults() {
+        let c = Refusal::Approval(f).code();
+        assert!(
+            (code_map::APPROVAL_BASE..code_map::APPROVAL_BASE + code_map::APPROVAL_COUNT)
+                .contains(&c)
+        );
+    }
     assert_eq!(proxy_faults().len() as u16, code_map::PROXY_COUNT);
     assert_eq!(monitor_faults().len() as u16, code_map::MONITOR_COUNT);
     // Each fault's code is inside its family's range.
@@ -304,11 +356,13 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 18] = [
+    let pins: [(Refusal, u16); 20] = [
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
         (Refusal::Proxy(ProxyFault::TooManyOpen), 34),
+        (Refusal::Approval(ApprovalFault::Malformed), 35),
+        (Refusal::Approval(ApprovalFault::PossessionMissing), 54),
         (Refusal::SourcePaused, 55),
         (Refusal::SourceFrozen, 56),
         (Refusal::Monitor(MonitorFault::UnknownSource), 57),

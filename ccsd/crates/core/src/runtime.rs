@@ -55,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+use crate::approval::ApprovalFault;
 use crate::audit::{
     self, genesis_hash, Action as AuditAction, AuditRecord, AuditSigner, SignedAudit,
     OUTCOME_ALLOWED, OUTCOME_DENIED_BASE,
@@ -89,6 +90,8 @@ mod rotation_ops;
 mod scram_verifier;
 #[path = "static_secret.rs"]
 mod static_secret;
+#[path = "team_ops.rs"]
+mod team_ops;
 pub use app_jwt::{
     check_lifetime, encode_app_key, parse_signing_input, AppJwtClaims, AppJwtFault,
     APP_JWT_MAX_LIFETIME_SECS, APP_KEY_PROVIDER_PREFIX,
@@ -123,6 +126,7 @@ pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{
     release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
 };
+pub use team_ops::{ApprovalOutcome, ExportGrant, TeamRequestSpec, MAX_PENDING_APPROVALS};
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
 /// and says provider policy and job deadline cap it further. This subset also
@@ -198,6 +202,14 @@ pub struct Config {
     /// `test-defeat-rotation-policy`, this crate's own dev-dependency).
     #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
     pub defeat_rotation_policy: bool,
+    /// Test-only: a team bundle needs one approver, not the roster's
+    /// threshold. The defeat run of the missing-share test sets it.
+    #[cfg(test)]
+    pub defeat_approval_quorum: bool,
+    /// Test-only: a team bundle skips the version, state-hash and epoch
+    /// recheck. The defeat run of the stale-precondition tests sets it.
+    #[cfg(test)]
+    pub defeat_approval_stale_check: bool,
     /// Test-only: a rotation step changes the job in memory without its
     /// journal record, to show the crash test detects a lost transition.
     #[cfg(test)]
@@ -318,6 +330,10 @@ impl Config {
             #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
             defeat_rotation_policy: false,
             #[cfg(test)]
+            defeat_approval_quorum: false,
+            #[cfg(test)]
+            defeat_approval_stale_check: false,
+            #[cfg(test)]
             defeat_rotation_journal: false,
             #[cfg(test)]
             defeat_rotation_canary: false,
@@ -433,6 +449,8 @@ pub enum Refusal {
     Rotation(RotationFault),
     /// An App JWT signature was refused. See [`AppJwtFault`].
     AppJwt(AppJwtFault),
+    /// A team approval was refused. See [`ApprovalFault`].
+    Approval(ApprovalFault),
     /// A development-only weak path (ADR 0008: environment delivery or a
     /// socket release of a static secret's plaintext) asked for under a
     /// policy whose mode is not `Development`: a production profile never
@@ -466,12 +484,17 @@ pub(crate) mod code_map {
     /// `AppJwtFault` as `APP_JWT_BASE + index`.
     pub const APP_JWT_BASE: u16 = 64;
     pub const APP_JWT_COUNT: u16 = 6;
+    /// `ApprovalFault` as `APPROVAL_BASE + index`. The range 35 to 54 was
+    /// free.
+    pub const APPROVAL_BASE: u16 = 35;
+    pub const APPROVAL_COUNT: u16 = crate::approval::ApprovalFault::COUNT;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
 
     const _: () = {
-        assert!(PROXY_BASE + PROXY_COUNT <= SOURCE_PAUSED);
+        assert!(PROXY_BASE + PROXY_COUNT <= APPROVAL_BASE);
+        assert!(APPROVAL_BASE + APPROVAL_COUNT <= SOURCE_PAUSED);
         assert!(SOURCE_PAUSED < SOURCE_FROZEN);
         assert!(SOURCE_FROZEN < MONITOR_BASE);
         assert!(MONITOR_BASE + MONITOR_COUNT <= PROVIDER);
@@ -515,6 +538,7 @@ impl Refusal {
             Self::Provider(_) => code_map::PROVIDER,
             Self::Rotation(f) => code_map::ROTATION_BASE + (*f as u16),
             Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
+            Self::Approval(f) => code_map::APPROVAL_BASE + (*f as u16),
             Self::Unavailable => code_map::UNAVAILABLE,
         }
     }
@@ -702,6 +726,8 @@ struct Inner {
     frozen_sources: BTreeSet<String>,
     /// Manual rotation jobs (ADR 0007), one in flight per secret path.
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
+    /// The team roster and consumed approvals (ADR 0001).
+    team: team_ops::TeamState,
 }
 
 pub struct Runtime {
@@ -801,6 +827,7 @@ struct Replay {
     gaps: Vec<GapRecord>,
     frozen_sources: BTreeSet<String>,
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
+    team: team_ops::TeamState,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -830,6 +857,7 @@ impl Replay {
             gaps: Vec::new(),
             frozen_sources: BTreeSet::new(),
             rotations: BTreeMap::new(),
+            team: team_ops::TeamState::default(),
         }
     }
 
@@ -869,6 +897,7 @@ impl Replay {
                 self.apply_monitor(event)?
             }
             Event::RotationStep { .. } => self.apply_rotation(event)?,
+            Event::TeamApproval { .. } => self.apply_team(event)?,
             Event::CleanShutdown { .. }
             | Event::AuditOnly { .. }
             | Event::SecretReleased { .. }
@@ -905,6 +934,11 @@ impl Replay {
                     .is_some_and(|c| p.policy_epoch <= c.policy_epoch)
                 {
                     return Err(corrupt("policy epoch did not advance"));
+                }
+                // Once a team policy governs, only an approved bundle
+                // (`TeamApproval`) changes it (ADR 0001).
+                if self.policy.as_ref().is_some_and(|c| c.mode == Mode::Team) {
+                    return Err(corrupt("plain policy apply after a team policy"));
                 }
                 self.policy = Some(p);
             }
@@ -1057,6 +1091,7 @@ impl Runtime {
                 gaps: Vec::new(),
                 frozen_sources: BTreeSet::new(),
                 rotations: BTreeMap::new(),
+                team: team_ops::TeamState::default(),
             }),
         })
     }
@@ -1163,6 +1198,7 @@ impl Runtime {
             gaps: replay.gaps,
             frozen_sources: replay.frozen_sources,
             rotations: replay.rotations,
+            team: replay.team,
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -1377,7 +1413,9 @@ impl Runtime {
         if new.store_id != g.cfg.store_id {
             return Err(Refusal::WrongStore);
         }
-        if new.mode == Mode::Team {
+        // A team policy, or any change once a team policy governs, is a
+        // bundle of M approvers (`approval_execute`), never this call.
+        if new.mode == Mode::Team || g.policy.as_ref().is_some_and(|p| p.mode == Mode::Team) {
             return Err(Refusal::QuorumRequired);
         }
         if let Some(cur) = &g.policy {
@@ -1874,6 +1912,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::SourceFrozen => 80,
             Refusal::Monitor(f) => 81 + *f as u16,
             Refusal::AppJwt(f) => 90 + *f as u16,
+            Refusal::Approval(f) => 120 + *f as u16,
             Refusal::Proxy(f) => 70 + *f as u16,
             _ => 0,
         }
