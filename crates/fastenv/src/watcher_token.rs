@@ -1,5 +1,6 @@
 //! The operator issues CCSD's lifecycle watcher its socket grant token (feature
-//! `fastenv-issues-token-to-ccsd`).
+//! `fastenv-issues-token-to-ccsd`), and enrolls a host controller by pid (feature
+//! `fastenv-operator-enroll-controller-by-pid`, [`enroll_controller`]).
 //!
 //! Canonical docs:
 //!   - docs/technical/runtime-architecture/09-security.md, "Socket access and principal assignment"
@@ -33,10 +34,16 @@
 //!   - The lifetime is the socket grant's: 15 minutes by default, 60 at most. There is no silent
 //!     renewal: the operator issues again. Issuing again to another process replaces the principal's
 //!     enrollment, so every token held by the earlier process is refused from then on.
+//!   - `enroll-controller {principal, pid}` is the same pattern for a principal the operator recorded in
+//!     the `controllers` section of the operator file, with the grant that record names and nothing the
+//!     request chooses. The worker starts first: the operator names its pid afterwards. The pid checks
+//!     are the watcher's ([`observe_target`]). A refused enrollment leaves any earlier enrollment of
+//!     that principal as it was. An enrollment replaces only the principal's own: another principal's
+//!     tokens are untouched (`enroll_controller` tests record this).
 //!   - The token goes back only on the operator socket. The command writes it to a file it creates
 //!     with mode 0600 and prints only the token ID and the expiry.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -59,6 +66,10 @@ pub const NO_RECEIPT_ISSUER: &str = "no-receipt-issuer";
 pub const OPERATOR_PEER_REFUSED: &str = "operator-peer-refused";
 /// The named process is gone, runs as another uid, or is a workload of this daemon.
 pub const WATCHER_PROCESS_REFUSED: &str = "watcher-process-refused";
+/// The principal is not in the operator's `controllers` record.
+pub const CONTROLLER_NOT_RECORDED: &str = "controller-not-recorded";
+/// The named process is gone, or is a workload of this daemon (`enroll-controller`).
+pub const CONTROLLER_PROCESS_REFUSED: &str = "controller-process-refused";
 /// The request line is not one [`IssueRequest`].
 pub const REQUEST_MALFORMED: &str = "request-malformed";
 
@@ -109,6 +120,34 @@ pub enum Defeat {
     None,
     /// Issue whatever operations the request names, as a plain grant, without `watcher_grant`.
     SkipScopeCheck,
+    /// `enroll-controller` enrolls a pid inside the job cgroup root.
+    SkipCgroupCheck,
+}
+
+/// The one other request the operator socket answers: enroll a recorded controller principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollRequest {
+    /// Always `enroll-controller`.
+    pub verb: String,
+    /// The controller principal, one of the operator's `controllers`.
+    pub principal: String,
+    /// The process the principal is enrolled as. Its uid, start time and cgroup are read from `/proc`.
+    pub pid: u32,
+    /// The lifetime in seconds. `None` is the socket grant's default (15 minutes).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// The verb name of [`EnrollRequest`].
+pub const ENROLL_CONTROLLER: &str = "enroll-controller";
+
+/// What the operator socket may do, written by the operator: the watcher principals and the controller
+/// principals with the grant each one's token carries.
+#[derive(Debug, Clone, Default)]
+pub struct Record {
+    pub watchers: BTreeSet<String>,
+    pub controllers: BTreeMap<String, socket_grant::Grant>,
 }
 
 fn refuse(field: &str, reason: &str) -> Refusal {
@@ -219,26 +258,14 @@ fn issue_impl(
     };
 
     // The named process, read by the daemon itself, never taken from the request.
-    let me = daemon_uid();
+    let peer = observe_target(
+        server,
+        req.pid,
+        WATCHER_PROCESS_REFUSED,
+        #[cfg(debug_assertions)]
+        Defeat::None,
+    )?;
     let pid = req.pid;
-    let gone = || refuse("pid", WATCHER_PROCESS_REFUSED);
-    match uids_of(pid).map_err(|_| gone())? {
-        Some((real, eff)) if real == me && eff == me => {}
-        Some(_) => return Err(refuse("pid", socket_grant::HOST_ACCOUNT_UNAUTHORIZED)),
-        None => return Err(gone()),
-    }
-    let seen = crate::recovery::observe_proc(Path::new("/proc"), pid)
-        .map_err(|_| gone())?
-        .ok_or_else(gone)?;
-    if under(&seen.cgroup, &server.config().reported_cgroup_root) {
-        return Err(gone());
-    }
-    let peer = Peer {
-        uid: me,
-        pid,
-        start_time: seen.start_time,
-        cgroup: seen.cgroup,
-    };
     let auth = server.authority();
     // A new enrollment replaces the principal's old one, so its earlier tokens stop working.
     auth.unenroll(&req.principal);
@@ -261,12 +288,146 @@ fn issue_impl(
     })
 }
 
+/// The process `pid` as the daemon reads it from `/proc`: its uid must be the daemon's own and it must
+/// be outside the job cgroup root. A gone pid or a workload is refused `gone_reason`; another uid is
+/// `host-account-unauthorized`. The checks the watcher token and `enroll-controller` share.
+fn observe_target(
+    server: &Server,
+    pid: u32,
+    gone_reason: &'static str,
+    #[cfg(debug_assertions)] defeat: Defeat,
+) -> Result<Peer, Refusal> {
+    let me = daemon_uid();
+    let gone = || refuse("pid", gone_reason);
+    #[cfg(debug_assertions)]
+    let skip_cgroup = defeat == Defeat::SkipCgroupCheck;
+    #[cfg(not(debug_assertions))]
+    let skip_cgroup = false;
+    match uids_of(pid).map_err(|_| gone())? {
+        Some((real, eff)) if real == me && eff == me => {}
+        Some(_) => return Err(refuse("pid", socket_grant::HOST_ACCOUNT_UNAUTHORIZED)),
+        None => return Err(gone()),
+    }
+    let seen = crate::recovery::observe_proc(Path::new("/proc"), pid)
+        .map_err(|_| gone())?
+        .ok_or_else(gone)?;
+    if !skip_cgroup && under(&seen.cgroup, &server.config().reported_cgroup_root) {
+        return Err(gone());
+    }
+    Ok(Peer {
+        uid: me,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    })
+}
+
+/// Enroll the recorded controller `req.principal` as the process `req.pid` and issue its token, with
+/// the grant `controllers` records for it. Each check in order, the first that fails is the refusal and
+/// nothing is enrolled or issued. A refusal leaves the principal's earlier enrollment as it was.
+pub fn enroll_controller(
+    server: &Server,
+    controllers: &BTreeMap<String, socket_grant::Grant>,
+    req: &EnrollRequest,
+) -> Result<IssuedToken, Refusal> {
+    #[cfg(debug_assertions)]
+    {
+        enroll_controller_with_defeat(server, controllers, req, Defeat::None)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        enroll_controller_impl(server, controllers, req)
+    }
+}
+
+/// [`enroll_controller`] with one protection turned off. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn enroll_controller_with_defeat(
+    server: &Server,
+    controllers: &BTreeMap<String, socket_grant::Grant>,
+    req: &EnrollRequest,
+    defeat: Defeat,
+) -> Result<IssuedToken, Refusal> {
+    enroll_controller_impl(server, controllers, req, defeat)
+}
+
+fn enroll_controller_impl(
+    server: &Server,
+    controllers: &BTreeMap<String, socket_grant::Grant>,
+    req: &EnrollRequest,
+    #[cfg(debug_assertions)] defeat: Defeat,
+) -> Result<IssuedToken, Refusal> {
+    if req.verb != ENROLL_CONTROLLER {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    let grant = match controllers.get(&req.principal) {
+        Some(g) if valid_principal(&req.principal) => g.clone(),
+        _ => return Err(refuse("principal", CONTROLLER_NOT_RECORDED)),
+    };
+    let ttl_ms = match req.ttl_secs {
+        None => None,
+        Some(s) => Some(
+            s.checked_mul(1000)
+                .ok_or_else(|| refuse("ttl", socket_grant::TTL_INVALID))?,
+        ),
+    };
+    let peer = observe_target(
+        server,
+        req.pid,
+        CONTROLLER_PROCESS_REFUSED,
+        #[cfg(debug_assertions)]
+        defeat,
+    )?;
+    let auth = server.authority();
+    // No unenroll first: `enroll` replaces this principal's own enrollment only when it succeeds, so a
+    // refused re-enrollment never leaves a live principal with none. Another principal is untouched.
+    auth.enroll(Enrollment::controller(
+        &req.principal,
+        &peer,
+        &server.config().boot_id,
+    ))?;
+    let issued = auth.issue_root(&req.principal, &req.principal, grant, ttl_ms, None)?;
+    tracing::info!(
+        principal = %req.principal,
+        pid = req.pid,
+        token_id = %issued.token_id,
+        "enrolled a controller"
+    );
+    Ok(IssuedToken {
+        token: issued.token,
+        token_id: issued.token_id,
+        expires_ms: issued.expires_ms,
+    })
+}
+
 fn refusal_value(r: &Refusal) -> Value {
     json!({"ok": false, "error": {"kind": "refused", "field": r.field, "reason": r.reason}})
 }
 
-/// Answer one connection on the operator socket: one request line, one reply, then close.
+/// Answer one connection on the operator socket for a watchers-only record.
 pub fn answer(server: &Server, watchers: &BTreeSet<String>, stream: UnixStream) -> io::Result<()> {
+    answer_record(
+        server,
+        &Record {
+            watchers: watchers.clone(),
+            controllers: BTreeMap::new(),
+        },
+        stream,
+    )
+}
+
+fn token_reply(t: IssuedToken) -> Value {
+    json!({
+        "ok": true,
+        "token": t.token.expose(),
+        "token_id": t.token_id,
+        "expires_ms": t.expires_ms,
+    })
+}
+
+/// Answer one connection on the operator socket: one request line, one reply, then close. A line with
+/// a `verb` is an [`EnrollRequest`]. A line without one is an [`IssueRequest`].
+pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
@@ -277,16 +438,26 @@ pub fn answer(server: &Server, watchers: &BTreeSet<String>, stream: UnixStream) 
             let read = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
             match read {
                 Ok(_) if line.ends_with('\n') => {
-                    match serde_json::from_str::<IssueRequest>(line.trim_end()) {
-                        Err(_) => refusal_value(&refuse("request", REQUEST_MALFORMED)),
-                        Ok(req) => match issue(server, watchers, &req) {
-                            Err(r) => refusal_value(&r),
-                            Ok(t) => json!({
-                                "ok": true,
-                                "token": t.token.expose(),
-                                "token_id": t.token_id,
-                                "expires_ms": t.expires_ms,
-                            }),
+                    let malformed = || refusal_value(&refuse("request", REQUEST_MALFORMED));
+                    match serde_json::from_str::<Value>(line.trim_end()) {
+                        Err(_) => malformed(),
+                        Ok(v) if v.get("verb").is_some() => {
+                            match serde_json::from_value::<EnrollRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => {
+                                    match enroll_controller(server, &record.controllers, &req) {
+                                        Err(r) => refusal_value(&r),
+                                        Ok(t) => token_reply(t),
+                                    }
+                                }
+                            }
+                        }
+                        Ok(v) => match serde_json::from_value::<IssueRequest>(v) {
+                            Err(_) => malformed(),
+                            Ok(req) => match issue(server, &record.watchers, &req) {
+                                Err(r) => refusal_value(&r),
+                                Ok(t) => token_reply(t),
+                            },
                         },
                     }
                 }
@@ -343,12 +514,24 @@ pub fn serve(
     server: Arc<Server>,
     watchers: BTreeSet<String>,
 ) -> io::Result<()> {
-    let watchers = Arc::new(watchers);
+    serve_record(
+        listener,
+        server,
+        Record {
+            watchers,
+            controllers: BTreeMap::new(),
+        },
+    )
+}
+
+/// [`serve`] for a record with controllers as well as watchers.
+pub fn serve_record(listener: UnixListener, server: Arc<Server>, record: Record) -> io::Result<()> {
+    let record = Arc::new(record);
     for stream in listener.incoming() {
         let stream = stream?;
-        let (server, watchers) = (Arc::clone(&server), Arc::clone(&watchers));
+        let (server, record) = (Arc::clone(&server), Arc::clone(&record));
         std::thread::spawn(move || {
-            if let Err(e) = answer(&server, &watchers, stream) {
+            if let Err(e) = answer_record(&server, &record, stream) {
                 tracing::warn!(error = %e, "operator connection ended");
             }
         });
@@ -360,11 +543,38 @@ pub fn serve(
 
 /// Ask the operator socket at `socket` for a watcher token. A refusal comes back as its reason.
 pub fn request(socket: &Path, req: &IssueRequest) -> Result<IssuedToken, String> {
+    send(
+        socket,
+        &serde_json::to_string(req).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Ask the operator socket at `socket` to enroll the recorded controller `principal` as `pid`. The
+/// reply is its token. A refusal comes back as its reason.
+pub fn request_enroll(
+    socket: &Path,
+    principal: &str,
+    pid: u32,
+    ttl_secs: Option<u64>,
+) -> Result<IssuedToken, String> {
+    let req = EnrollRequest {
+        verb: ENROLL_CONTROLLER.to_owned(),
+        principal: principal.to_owned(),
+        pid,
+        ttl_secs,
+    };
+    send(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+    )
+}
+
+fn send(socket: &Path, line: &str) -> Result<IssuedToken, String> {
     let s = UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     s.set_read_timeout(Some(IO_TIMEOUT))
         .and_then(|()| s.set_write_timeout(Some(IO_TIMEOUT)))
         .map_err(|e| format!("{}: {e}", socket.display()))?;
-    let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    let mut line = line.to_owned();
     line.push('\n');
     (&s).write_all(line.as_bytes())
         .map_err(|e| format!("{}: {e}", socket.display()))?;
