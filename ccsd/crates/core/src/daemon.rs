@@ -1331,6 +1331,26 @@ async fn serve_connection(
                     })
                     .map_err(DaemonOutcomeError::Release)
             }
+            Message::AppJwtSign {
+                path,
+                signing_input,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // The peer is the kernel's answer for this connection. Nothing
+                // in the frame names it. Only a signature leaves core.
+                rt.sign_app_jwt(peer.uid, &path, &signing_input)
+                    .map(|signature| Message::AppJwtSignature { signature })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::AuthorizeDbConnection {
                 session_id,
                 path,
@@ -1475,6 +1495,7 @@ async fn serve_connection(
             | Message::SecretReleased { .. }
             | Message::ScramVerifierReleased { .. }
             | Message::PasswordHashReleased { .. }
+            | Message::AppJwtSignature { .. }
             | Message::DbConnectionAuthorized { .. }
             | Message::ProviderMintIntent { .. }
             | Message::ProviderMintVerdict { .. }

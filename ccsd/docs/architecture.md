@@ -186,6 +186,7 @@ Library only on 25 October 2026: `ccsd-core` had no wire message for any of this
 | 55, 56 | `SourcePaused` 55, `SourceFrozen` 56 |
 | 57 to 62 | `Monitor(f)`: 57 plus the fault index (`UnknownSource` 57, `NotDurable` 58, `CursorRegressed` 59, `StaleGeneration` 60, `TooManyIncidents` 61, `UnknownGapKind` 62) |
 | 63 | `Provider(_)`, every provider fault |
+| 64 to 69 | `AppJwt(f)`: 64 plus the fault index (`NotAppJwt` 64, `WrongApp` 65, `BadLifetime` 66, `NoKey` 67, `NoMintInProgress` 68, `BadKey` 69), added 15 November 2026 (`ccsd-m2-github-app-rs256-signer`) |
 | 99 | `Unavailable` |
 | 100 to 107 | the watcher's `BindFault`: `NotEnrolled` 100 to `PresentRefused` 107; a core refusal inside a bind keeps its own code |
 

@@ -396,6 +396,8 @@ impl Runtime {
         if provider == super::static_secret::STATIC_RELEASE_PROVIDER {
             return Err(vf(VaultFault::BadName));
         }
+        // An App key entry must hold an App id and a usable RSA key.
+        super::app_jwt::check_import(provider, &value)?;
         g.require_normal()?;
         if g.denied_store_wide() {
             return Err(Refusal::Denied);
@@ -526,6 +528,7 @@ impl Runtime {
         // release is its hash, are never a broker's root.
         if e_provider == super::static_secret::STATIC_RELEASE_PROVIDER
             || e_provider == super::password_hash::PASSWORD_HASH_PROVIDER
+            || e_provider.starts_with(super::app_jwt::APP_KEY_PROVIDER_PREFIX)
         {
             return g.refuse(broker_uid, action, session_id, vf(VaultFault::NoSuchSecret));
         }

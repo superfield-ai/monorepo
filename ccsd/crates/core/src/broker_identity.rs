@@ -15,7 +15,8 @@ pub enum StartRefusal {
         euid: u32,
         broker_uid: u32,
     },
-    /// This build has no App JWT signer.
+    /// No App JWT signer is configured: no `--app-key-path`, and this build
+    /// has no fixture signer.
     NoSigner,
 }
 
@@ -36,8 +37,8 @@ impl std::fmt::Display for StartRefusal {
             ),
             Self::NoSigner => write!(
                 f,
-                "this build has no App JWT signer. The real RS256 signer is not built yet \
-                 (ccsd-m2-github-app-rs256-signer)."
+                "no App JWT signer is configured: pass --app-key-path, the vault path of the \
+                 App key core holds (core signs the App JWT, ADR 0002)"
             ),
         }
     }
@@ -66,8 +67,9 @@ pub fn check_own_identity(broker_uid: u32) -> Result<(), StartRefusal> {
     start_uid_check(uid, euid, broker_uid)
 }
 
-/// A build with no signer refuses to start. `built_in` is whether the build
-/// links one (feature `test-fixture-app-signer` today, the real one later).
+/// A broker with no signer refuses to start. `built_in` is whether one is
+/// configured: the key path of core's signer, or the test-only fixture signer
+/// (feature `test-fixture-app-signer`).
 pub fn signer_check(built_in: bool) -> Result<(), StartRefusal> {
     if built_in {
         Ok(())

@@ -853,6 +853,7 @@ name = "ccsd-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "bytes",
  "ccsd-core",
  "ccsd-peercred",
@@ -870,6 +871,7 @@ dependencies = [
  "p256 0.14.0",
  "postgres-protocol",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile 2.2.0",
  "serde",

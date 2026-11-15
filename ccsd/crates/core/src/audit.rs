@@ -86,6 +86,10 @@ pub enum Action {
     /// release"). `detail` is the digest of the secret's name, never the
     /// password or the hash.
     PasswordHashRelease = 27,
+    /// A GitHub App JWT signing input signed with the App key core holds
+    /// (ADR 0002), or the refusal. `detail` is the SHA-256 of the signing
+    /// input, which holds no secret: it is the unsigned JWT header and claims.
+    AppJwtSign = 28,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
