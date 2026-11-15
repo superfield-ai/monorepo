@@ -30,6 +30,8 @@ fn catalog() -> Catalog {
                      "command":["/task","hang"],"memory_bytes":268435456,"deadline_secs":30}},
             "real": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","hang"],"memory_bytes":268435456,"pids":64,"deadline_secs":30}},
+            "real_ok": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                     "command":["/bin/sh","-c","exit 0"],"memory_bytes":268435456,"pids":64,"deadline_secs":30}},
             "src":  {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","hang"],"memory_bytes":268435456,"deadline_secs":30,
                      "source_mount":"/workspace"}},
@@ -229,6 +231,10 @@ fn the_provider_receives_the_catalog_profile_bounds_and_endpoints_and_nothing_se
     assert_eq!(w["limits"]["wall_clock_secs"], 30);
     assert_eq!(w["limits"]["memory_bytes"], 268_435_456u64);
     assert_eq!(w["limits"]["pids"], 64);
+    // The catalog entry omits cpus and disk_bytes, so the documented defaults are sent: a fastenv server
+    // refuses a job that declares no bound in any of the four.
+    assert_eq!(w["limits"]["cpus"], DEFAULT_TASK_CPUS);
+    assert_eq!(w["limits"]["disk_bytes"], DEFAULT_TASK_DISK_BYTES);
     assert_eq!(w["image"]["digest"], format!("sha256:{}", "ab".repeat(32)));
     let env = w["env"].as_object().unwrap();
     assert_eq!(env["PLATFORM_COMMIT_SHA"], COMMIT);
@@ -487,6 +493,41 @@ fn the_catalog_refuses_a_tag_an_unknown_field_and_a_missing_bound() {
         &format!("sha256:{d}")
     ))
     .is_err());
+}
+
+#[test]
+fn every_catalog_task_sends_every_bound_fastenv_requires_and_each_is_overridable() {
+    let (e, _) = env("bounds");
+    // "bad" declares only memory and the deadline: pids, cpus and disk come from the documented defaults.
+    e.exec.submit(&op(&e, "op-20", "bad"));
+    let l = &e.provider.spec_json("op-20").unwrap()["limits"];
+    assert_eq!(l["memory_bytes"], 268_435_456u64);
+    assert_eq!(l["pids"], DEFAULT_TASK_PIDS);
+    assert_eq!(l["cpus"], DEFAULT_TASK_CPUS);
+    assert_eq!(l["disk_bytes"], DEFAULT_TASK_DISK_BYTES);
+    // A task overrides each.
+    let d = "ab".repeat(32);
+    let c = Catalog::parse(&format!(
+        r#"{{"operations":{{"t":{{"image_repository":"r","image_digest":"sha256:{d}","profile":"native-worker",
+           "command":["/x"],"memory_bytes":1,"deadline_secs":5,"cpus":2.5,"pids":7,"disk_bytes":4096}}}}}}"#
+    ))
+    .unwrap();
+    let t = &c.operations["t"];
+    assert_eq!((t.cpus, t.pids, t.disk_bytes), (2.5, 7, 4096));
+    // A zero or negative bound is refused at parse, by name.
+    for (field, v) in [
+        ("cpus", "0"),
+        ("cpus", "-1"),
+        ("pids", "0"),
+        ("disk_bytes", "0"),
+    ] {
+        let err = Catalog::parse(&format!(
+            r#"{{"operations":{{"t":{{"image_repository":"r","image_digest":"sha256:{d}","profile":"native-worker",
+               "command":["/x"],"memory_bytes":1,"deadline_secs":5,"{field}":{v}}}}}}}"#
+        ))
+        .unwrap_err();
+        assert!(err.contains(field) && err.contains("above zero"), "{err}");
+    }
 }
 
 #[test]
@@ -1110,9 +1151,13 @@ struct Spy {
 impl JobGrants for Spy {
     fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError> {
         let h = self.inner.host(job, ttl_secs)?;
-        let copy = self.dir.join(format!("copy-{job}.token"));
-        fs::copy(self.inner.token_file(job), &copy).unwrap();
-        self.copies.lock().unwrap().push((job.to_string(), copy));
+        // The executor asks for the host once per step of a running job. Keep the first copy of each job's token.
+        let mut copies = self.copies.lock().unwrap();
+        if !copies.iter().any(|(j, _)| j == job) {
+            let copy = self.dir.join(format!("copy-{job}.token"));
+            fs::copy(self.inner.token_file(job), &copy).unwrap();
+            copies.push((job.to_string(), copy));
+        }
         Ok(h)
     }
     fn revoke(&self, job: &str) -> Result<(), String> {
@@ -1133,19 +1178,26 @@ fn real_server_a_task_runs_under_its_own_grant_and_the_grant_is_revoked_at_its_e
     });
     let exec = TaskExecutor::granted(spy.clone(), e.root.clone(), catalog());
     let (a, b) = (real_job(1), real_job(2));
-    assert_eq!(exec.submit(&op(&e, &a, "real")), Submit::Accepted);
+    assert_eq!(exec.submit(&op(&e, &a, "real_ok")), Submit::Accepted);
     let r = report_of(&exec, &a);
-    // The own token got past the server's scope and authority checks, to the admission of the job's limits.
-    // That refusal is a gap of the task catalog (it declares no disk bound), recorded in the architecture
-    // document. The task does not run, so this proves the grant and its revocation, not a completed job.
-    let why = r.error.clone().unwrap();
-    assert!(why.contains("limits.disk_bytes"), "{why}");
+    // The catalog job passes the real server's admission of its limits (it declares memory, cpus, pids and
+    // disk) and starts under its own token. This RealServer has no image registry and no launcher
+    // (`images` is not configured), so the job has no root filesystem and its command is not found: the
+    // server reports exit 127. That is the honest end state here. A task that completes needs a task image
+    // served by an authorized registry (feature `platform-task-image-on-real-fastenv`).
+    let why = r.error.clone().unwrap_or_default();
+    assert!(
+        !why.contains("unbounded-limit") && !why.contains("limits.disk_bytes"),
+        "{why}"
+    );
     assert!(
         !why.contains("scope-denied")
             && !why.contains("operation-not-granted")
             && !why.contains("task_grant_refused"),
         "{why}"
     );
+    assert_eq!(r.status, "failed", "{r:?}");
+    assert_eq!(why, "task_exit_nonzero: 127", "{r:?}");
     // The task ended, so its grant is revoked: the token Platform used is refused afterwards, by name.
     let copies = spy.copies.lock().unwrap().clone();
     assert_eq!(copies.len(), 1, "one grant, for the one job");
@@ -1158,7 +1210,7 @@ fn real_server_a_task_runs_under_its_own_grant_and_the_grant_is_revoked_at_its_e
         "the token file is removed"
     );
     // A second task holds its own grant: nothing of the first is reused.
-    assert_eq!(exec.submit(&op(&e, &b, "real")), Submit::Accepted);
+    assert_eq!(exec.submit(&op(&e, &b, "real_ok")), Submit::Accepted);
     let copies = spy.copies.lock().unwrap().clone();
     assert_eq!(copies.len(), 2);
     assert_eq!(copies[1].0, b);
@@ -1299,4 +1351,54 @@ fn defeat_run_real_server_a_shared_token_cannot_start_a_task() {
         !why.contains("limits.disk_bytes"),
         "the shared token must not reach admission: {why}"
     );
+}
+
+/// A spec shaped as `job_spec` builds it for the "real_ok" task, with `disk` as given.
+fn real_spec(id: &str, disk: Option<u64>) -> JobSpec {
+    JobSpec {
+        id: id.to_string(),
+        image_repository: "r/t".into(),
+        image_digest: format!("sha256:{}", "ab".repeat(32)),
+        command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+        env: BTreeMap::new(),
+        profile: "native-worker".into(),
+        credentials_mode: "none".into(),
+        egress: vec![],
+        memory_bytes: 268_435_456,
+        cpus: Some(DEFAULT_TASK_CPUS),
+        pids: Some(DEFAULT_TASK_PIDS),
+        disk_bytes: disk,
+        wall_clock_secs: 30,
+        source_mount: None,
+        output_mount: None,
+        broker_mount: None,
+    }
+}
+
+#[test]
+fn defeat_run_real_server_a_spec_with_an_unbounded_limit_is_refused_by_name() {
+    let Some(s) = RealServer::start("unbounded", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-unbounded");
+    let grants = s.grants(SESSION, &e.root);
+    // The defeat: the old catalog's spec, with no disk bound. The real server refuses it by name.
+    let a = real_job(51);
+    let err = grants
+        .host(&a, 100)
+        .unwrap()
+        .start(&real_spec(&a, None))
+        .expect_err("an unbounded spec is refused")
+        .to_string();
+    assert!(
+        err.contains("limits.disk_bytes") && err.contains("unbounded-limit"),
+        "{err}"
+    );
+    // The same spec with the bound the catalog now sends is admitted.
+    let b = real_job(52);
+    let started = grants
+        .host(&b, 100)
+        .unwrap()
+        .start(&real_spec(&b, Some(DEFAULT_TASK_DISK_BYTES)));
+    assert!(started.is_ok(), "{started:?}");
 }
