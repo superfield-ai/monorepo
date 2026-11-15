@@ -200,6 +200,7 @@ fn start_platform_env(
         .env_remove("PLATFORM_BACKUP_INTERVAL_SECS")
         .env_remove("PLATFORM_DB_SNAPSHOTS_DIR")
         .env_remove("PLATFORM_BACKUP_OFFHOST")
+        .env_remove("PLATFORM_BACKUP_OFFHOST_KEEP")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     for (k, v) in extra {
@@ -1142,4 +1143,73 @@ fn defeat_an_unreachable_destination_keeps_the_snapshot_audits_the_failure_and_a
         (audit_count(&h, "backup.offhost.copied", &label) == 1).then_some(())
     });
     lose_fetch_and_restore(&h, &offsite, &label, &original);
+}
+
+/// Retention of the snapshot copies, on the real path: the real worker takes several snapshots on Platform's
+/// schedule over real Postgres, the server copies each and, with `PLATFORM_BACKUP_OFFHOST_KEEP=1`, removes every
+/// copy but the newest. The removals are in `backups.jsonl` and the audit log with the kind, and the copy that
+/// stays restores every row.
+#[test]
+fn the_sweep_keeps_only_the_newest_snapshot_copy_and_the_kept_copy_restores() {
+    let h = host("sched-copy-keep", false);
+    let original = h.app_state();
+    h.deploy();
+    let offsite = h.dir.join("offsite");
+    let mut env = copy_env(&h, &offsite);
+    env.push(("PLATFORM_BACKUP_OFFHOST_KEEP", "1".to_string()));
+    let (_api, addr) = start_platform_env(&h.data, &h.pg, &h.certs, "every 3s", &env);
+    let mut worker = h.spawn_worker(&addr, &h.certs.worker_cert, &h.certs.worker_key);
+    wait_for("three completed backup tasks", 300, || {
+        (h.tasks().iter().filter(|t| t.0 == "completed").count() >= 3).then_some(())
+    });
+    let status = h.stop_worker(&mut worker);
+    assert!(status.success(), "{status:?}");
+
+    let labels = h.backup_labels();
+    assert!(labels.len() >= 3, "{labels:?}");
+    let newest = labels.last().unwrap().clone();
+    // Only the newest snapshot copy remains at the destination.
+    wait_for(
+        "only the newest snapshot copy at the destination",
+        120,
+        || {
+            let mut at: Vec<String> = std::fs::read_dir(&offsite)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            at.sort();
+            (at == [newest.clone()] && offsite.join(&newest).join("offhost.json").is_file())
+                .then_some(())
+        },
+    );
+    // Every other copy that was verified is a removal in the log line and the audit row, with its kind.
+    let log = h.backup_log();
+    let verified: Vec<String> = log
+        .iter()
+        .filter(|l| l["outcome"] == "offhost_verified")
+        .map(|l| l["label"].as_str().unwrap().to_string())
+        .collect();
+    assert!(verified.len() >= 3, "{log:?}");
+    for l in verified.iter().filter(|l| **l != newest) {
+        assert!(
+            log.iter().any(|x| x["outcome"] == "offhost_pruned"
+                && x["kind"] == "snapshot"
+                && x["result"] == "removed"
+                && x["label"] == json!(l)),
+            "no removal line for {l}: {log:?}"
+        );
+        wait_for("the audit row of the removal", 30, || {
+            (audit_count(&h, "backup.offhost.pruned", l) == 1).then_some(())
+        });
+    }
+    assert!(
+        log.iter()
+            .all(|x| x["outcome"] != "offhost_pruned" || x["label"] != json!(newest)),
+        "the newest copy was removed: {log:?}"
+    );
+    // The local snapshots are never touched by the destination retention.
+    for l in &labels {
+        assert!(h.snaps().join(l).join("snapshot.json").is_file());
+    }
+    lose_fetch_and_restore(&h, &offsite, &newest, &original);
 }

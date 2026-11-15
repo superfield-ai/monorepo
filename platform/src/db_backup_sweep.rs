@@ -16,7 +16,8 @@
 //!
 //! With `PLATFORM_DB_SNAPSHOTS_DIR` and `PLATFORM_BACKUP_OFFHOST` set, a fifth thing runs beside the sweep: every
 //! sweep interval it copies each complete `kind: backup` snapshot in that directory to the destination
-//! ([`copy_snapshots`]).
+//! ([`copy_snapshots`]). With `PLATFORM_BACKUP_OFFHOST_KEEP` also set, a pass that verified a copy and had no failed
+//! copy then removes the oldest snapshot copies past the newest N ([`prune_after_pass`]).
 //!
 //! The backup itself runs in the worker process. Its outcome stays where Melt puts it: `backups.jsonl` next to the
 //! labeled snapshots, and the task row (`completed`, or `dead` with the error). A bad setting stops the server at
@@ -54,6 +55,10 @@ pub const SNAPSHOTS_ENV: &str = "PLATFORM_DB_SNAPSHOTS_DIR";
 /// The audit action of a database snapshot that was copied off-host and verified.
 pub const ACTION_COPIED: &str = "backup.offhost.copied";
 /// The `resource_type` of the audit rows of a snapshot copy. The `resource_id` is the snapshot's label.
+/// The audit action of a database snapshot copy removed at the destination by retention.
+pub const ACTION_PRUNED: &str = "backup.offhost.pruned";
+/// The `kind` an `offhost_pruned` entry carries for a database snapshot copy. A data volume copy is `volume`.
+pub const KIND_SNAPSHOT: &str = "snapshot";
 pub const COPY_RESOURCE_TYPE: &str = "db_backup_snapshot";
 const COPY_ACTOR: &str = "system:db-backup-offhost";
 
@@ -160,6 +165,9 @@ impl Config {
 pub struct SnapshotCopy {
     pub dir: PathBuf,
     pub dest: Box<dyn Destination>,
+    /// Keep the newest N complete snapshot copies at the destination (`PLATFORM_BACKUP_OFFHOST_KEEP`). `None`:
+    /// keep all.
+    pub keep: Option<usize>,
 }
 
 impl SnapshotCopy {
@@ -187,7 +195,13 @@ impl SnapshotCopy {
         })?;
         let dest =
             offhost_copy::open(&spec).map_err(|e| format!("{}: {e}", offhost_copy::DEST_ENV))?;
-        Ok(Some(SnapshotCopy { dir, dest }))
+        let keep = crate::scheduled_backup::parse_offhost_keep(
+            std::env::var(crate::scheduled_backup::OFFHOST_KEEP_ENV)
+                .ok()
+                .as_deref(),
+            true,
+        )?;
+        Ok(Some(SnapshotCopy { dir, dest, keep }))
     }
 }
 
@@ -241,8 +255,19 @@ pub struct CopyPass {
 /// [`crate::scheduled_backup::MAX_COPIES_PER_RUN`] per pass. A label with a complete copy is skipped and never
 /// overwritten. A snapshot that the backup retention removed before its turn is not an error. The local snapshot
 /// is never touched, whatever the outcome.
+#[cfg(test)]
 pub fn copy_snapshots(dir: &Path, dest: &dyn Destination) -> CopyPass {
-    let mut todo: Vec<String> = backup_snapshot_labels(dir)
+    copy_snapshots_keeping(dir, dest, None)
+}
+
+/// As [`copy_snapshots`]. With `keep`, only the newest `keep` local snapshots are candidates, so a snapshot that
+/// retention at the destination would remove again is not copied, every pass.
+pub fn copy_snapshots_keeping(dir: &Path, dest: &dyn Destination, keep: Option<usize>) -> CopyPass {
+    let mut labels = backup_snapshot_labels(dir);
+    if let Some(k) = keep {
+        labels.truncate(k);
+    }
+    let mut todo: Vec<String> = labels
         .into_iter()
         .filter(|l| !offhost_copy::has_complete_copy(dest, l))
         .collect();
@@ -256,6 +281,93 @@ pub fn copy_snapshots(dir: &Path, dest: &dyn Destination) -> CopyPass {
         attempts.push((l, copied));
     }
     CopyPass { attempts, pending }
+}
+
+/// One line in `<snapshots>/backups.jsonl` and one audit row for `label`.
+fn write_record(
+    dir: &Path,
+    audit: Option<&AuditLog>,
+    action: &str,
+    label: &str,
+    detail: &serde_json::Value,
+) {
+    let mut line = detail.clone();
+    line["at_ms"] = json!(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("backups.jsonl"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+    if let Some(log) = audit {
+        let entry = AuditEntry {
+            action: action.to_string(),
+            actor_kind: ActorKind::System,
+            actor_id: COPY_ACTOR.to_string(),
+            resource_type: COPY_RESOURCE_TYPE.to_string(),
+            resource_id: label.to_string(),
+            result: AuditResult::Allowed,
+            justification: None,
+            on_behalf_of: None,
+        };
+        if let Err(e) = log.record_with_detail(&entry, Some(detail)) {
+            eprintln!("db backup copy: the {action} row for {label} was not audited: {e}");
+        }
+    }
+}
+
+/// Retention at the destination for the snapshot copies, after one pass. It runs only when the operator set a
+/// keep count, the pass verified at least one copy, and no copy in the pass failed. Every copy verified in the
+/// pass is protected, and the data volume copies are never counted. `None`: retention did not run.
+pub fn prune_after_pass(
+    dest: &dyn Destination,
+    keep: Option<usize>,
+    pass: &CopyPass,
+) -> Option<Result<offhost_copy::Pruned, String>> {
+    let keep = keep?;
+    let verified: Vec<String> = pass
+        .attempts
+        .iter()
+        .filter(|(_, r)| r.is_ok())
+        .map(|(l, _)| l.clone())
+        .collect();
+    if verified.is_empty() || pass.attempts.iter().any(|(_, r)| r.is_err()) {
+        return None;
+    }
+    Some(offhost_copy::prune_snapshots(dest, keep, &verified))
+}
+
+/// Record each removal: a line `{"outcome":"offhost_pruned","kind":"snapshot","label":...,"result":"removed"}`
+/// (`"failed"` with the error when the removal failed) and an audit row with action [`ACTION_PRUNED`] per label.
+/// A removal failure is logged and never fails the backup.
+pub fn record_prune(
+    dir: &Path,
+    pruned: &Result<offhost_copy::Pruned, String>,
+    audit: Option<&AuditLog>,
+) {
+    let entry = |label: &str, result: &str, error: Option<&str>| {
+        let mut d = json!({ "outcome": "offhost_pruned", "kind": KIND_SNAPSHOT, "label": label, "result": result });
+        if let Some(e) = error {
+            d["error"] = json!(e);
+        }
+        write_record(dir, audit, ACTION_PRUNED, label, &d);
+    };
+    match pruned {
+        Ok(p) => {
+            for l in &p.removed {
+                entry(l, "removed", None);
+            }
+            for (l, e) in &p.failed {
+                eprintln!("db backup copy: off-host retention could not remove {l}: {e}");
+                entry(l, "failed", Some(e));
+            }
+        }
+        Err(e) => eprintln!("db backup copy: off-host retention failed: {e}"),
+    }
 }
 
 /// Record one pass: a line in `<snapshots>/backups.jsonl` and an audit row per attempt. A verified copy is
@@ -287,35 +399,26 @@ pub fn record_pass(
                 )
             }
         };
-        let mut line = detail.clone();
-        line["at_ms"] = json!(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64));
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("backups.jsonl"))
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{line}");
-        }
-        if let Some(log) = audit {
-            let entry = AuditEntry {
-                action: action.to_string(),
-                actor_kind: ActorKind::System,
-                actor_id: COPY_ACTOR.to_string(),
-                resource_type: COPY_RESOURCE_TYPE.to_string(),
-                resource_id: label.clone(),
-                result: AuditResult::Allowed,
-                justification: None,
-                on_behalf_of: None,
-            };
-            if let Err(e) = log.record_with_detail(&entry, Some(&detail)) {
-                eprintln!("db backup copy: the {action} row for {label} was not audited: {e}");
-            }
-        }
+        write_record(dir, audit, action, label, &detail);
     }
     *last_failed = failed_now;
+}
+
+/// One pass of the copier: copy, record, then retention. Returns the pass.
+pub fn copy_pass(
+    copy: &SnapshotCopy,
+    audit: Option<&AuditLog>,
+    last_failed: &mut Vec<(String, String)>,
+) -> CopyPass {
+    let pass = copy_snapshots_keeping(&copy.dir, copy.dest.as_ref(), copy.keep);
+    if let Some((l, Err(e))) = pass.attempts.iter().find(|(_, r)| r.is_err()) {
+        eprintln!("db backup copy: snapshot {l} not copied off-host: {e}");
+    }
+    record_pass(&copy.dir, &pass, audit, last_failed);
+    if let Some(p) = prune_after_pass(copy.dest.as_ref(), copy.keep, &pass) {
+        record_prune(&copy.dir, &p, audit);
+    }
+    pass
 }
 
 /// Run the copy pass every `every`, for as long as the server lives.
@@ -323,11 +426,7 @@ fn spawn_copier(copy: SnapshotCopy, every: Duration, audit: Option<Arc<AuditLog>
     std::thread::spawn(move || {
         let mut last_failed = Vec::new();
         loop {
-            let pass = copy_snapshots(&copy.dir, copy.dest.as_ref());
-            if let Some((l, Err(e))) = pass.attempts.iter().find(|(_, r)| r.is_err()) {
-                eprintln!("db backup copy: snapshot {l} not copied off-host: {e}");
-            }
-            record_pass(&copy.dir, &pass, audit.as_deref(), &mut last_failed);
+            copy_pass(&copy, audit.as_deref(), &mut last_failed);
             std::thread::sleep(every);
         }
     });
@@ -578,6 +677,212 @@ mod copy_tests {
             crate::scheduled_backup::MAX_COPIES_PER_RUN
         );
         assert_eq!(pass.pending.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A destination that refuses every put whose key starts with `fail`, as one unreachable path would.
+    struct FailOn {
+        inner: Remote,
+        fail: String,
+    }
+    impl Destination for FailOn {
+        fn put(&self, k: &str, f: &Path) -> Result<(), String> {
+            if k.starts_with(&self.fail) {
+                return Err("remote unreachable".into());
+            }
+            self.inner.put(k, f)
+        }
+        fn get(&self, k: &str, t: &Path) -> Result<(), String> {
+            self.inner.get(k, t)
+        }
+        fn delete(&self, k: &str) -> Result<(), String> {
+            self.inner.delete(k)
+        }
+        fn list(&self) -> Result<Vec<String>, String> {
+            self.inner.list()
+        }
+    }
+
+    fn full_snap(dir: &Path, label: &str) {
+        snap(dir, label, Some("backup"));
+    }
+
+    fn sl(n: u32) -> String {
+        format!("r1-backup-202611{:02}T000000Z", 10 + n)
+    }
+
+    fn volume_copy(dest: &dyn Destination, scratch: &Path, n: u64) {
+        let b = scratch.join(format!("backup-{n:013}"));
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("manifest.json"), format!("m{n}")).unwrap();
+        offhost_copy::copy(&b, dest).unwrap();
+    }
+
+    fn log_lines(dir: &Path) -> Vec<serde_json::Value> {
+        fs::read_to_string(dir.join("backups.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_pass_prunes_the_oldest_snapshot_copies_past_n_and_never_a_volume_copy() {
+        let dir = tmp("prune");
+        let scratch = tmp("prune-scratch");
+        let remote = Remote::default();
+        for n in 1..=5 {
+            volume_copy(&remote, &scratch, n);
+        }
+        let copy = SnapshotCopy {
+            dir: dir.clone(),
+            dest: Box::new(remote),
+            keep: Some(2),
+        };
+        let mut last = Vec::new();
+        // One snapshot a pass, as the schedule takes them: 5 snapshots (N+3) over 5 passes.
+        for n in 1..=5 {
+            full_snap(&dir, &sl(n));
+            let pass = copy_pass(&copy, None, &mut last);
+            assert!(pass.attempts.iter().all(|(_, r)| r.is_ok()), "{pass:?}");
+        }
+        let listed = sorted(copy.dest.list().unwrap());
+        let mut want: Vec<String> = (1..=5).map(|n| format!("backup-{n:013}")).collect();
+        want.extend([sl(4), sl(5)]);
+        assert_eq!(
+            listed,
+            sorted(want),
+            "volume copies evicted or too many snapshots stayed"
+        );
+        let lines = log_lines(&dir);
+        let removed: Vec<&str> = lines
+            .iter()
+            .filter(|l| l["outcome"] == "offhost_pruned" && l["result"] == "removed")
+            .map(|l| l["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(removed, [sl(1), sl(2), sl(3)]);
+        assert!(lines
+            .iter()
+            .filter(|l| l["outcome"] == "offhost_pruned")
+            .all(|l| l["kind"] == "snapshot"));
+        // The local snapshots are never touched, and each copy left stays restorable by a fetch.
+        for n in 1..=5 {
+            assert!(dir.join(sl(n)).join("snapshot.json").is_file());
+        }
+        offhost_copy::fetch(copy.dest.as_ref(), &sl(5), &scratch.join("f5")).unwrap();
+        offhost_copy::fetch(copy.dest.as_ref(), &sl(4), &scratch.join("f4")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn a_dir_destination_pass_prunes_and_audits_nothing_extra_without_a_keep() {
+        let dir = tmp("nokeep");
+        let off = tmp("nokeep-off");
+        for n in 1..=4 {
+            full_snap(&dir, &sl(n));
+        }
+        let copy = SnapshotCopy {
+            dir: dir.clone(),
+            dest: offhost_copy::open(&format!("dir:{}", off.display())).unwrap(),
+            keep: None,
+        };
+        copy_pass(&copy, None, &mut Vec::new());
+        assert_eq!(
+            copy.dest.list().unwrap().len(),
+            4,
+            "unset keep removed a copy"
+        );
+        assert!(log_lines(&dir)
+            .iter()
+            .all(|l| l["outcome"] != "offhost_pruned"));
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(off).unwrap();
+    }
+
+    #[test]
+    fn defeat_a_failed_copy_in_the_pass_with_a_destination_full_of_old_snapshots_removes_none() {
+        let dir = tmp("defeat-fail");
+        let scratch = tmp("defeat-fail-scratch");
+        let remote = FailOn {
+            inner: Remote::default(),
+            fail: sl(5),
+        };
+        // The destination holds old snapshot copies (made by earlier passes).
+        for n in 1..=3 {
+            full_snap(&scratch, &sl(n));
+            offhost_copy::copy(&scratch.join(sl(n)), &remote).unwrap();
+        }
+        // This pass: a new snapshot copies fine and a newer one fails.
+        full_snap(&dir, &sl(4));
+        full_snap(&dir, &sl(5));
+        let copy = SnapshotCopy {
+            dir: dir.clone(),
+            dest: Box::new(remote),
+            keep: Some(2),
+        };
+        let pass = copy_pass(&copy, None, &mut Vec::new());
+        assert!(
+            pass.attempts.iter().any(|(l, r)| *l == sl(4) && r.is_ok()),
+            "{pass:?}"
+        );
+        assert!(
+            pass.attempts.iter().any(|(l, r)| *l == sl(5) && r.is_err()),
+            "{pass:?}"
+        );
+        assert_eq!(
+            sorted(copy.dest.list().unwrap()),
+            vec![sl(1), sl(2), sl(3), sl(4)],
+            "retention ran after a failed copy"
+        );
+        assert!(log_lines(&dir)
+            .iter()
+            .all(|l| l["outcome"] != "offhost_pruned"));
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn a_pass_that_copied_nothing_prunes_nothing_and_keep_one_leaves_the_copy_just_made() {
+        let dir = tmp("one");
+        let remote = Remote::default();
+        full_snap(&dir, &sl(1));
+        full_snap(&dir, &sl(2));
+        let copy = SnapshotCopy {
+            dir: dir.clone(),
+            dest: Box::new(remote),
+            keep: Some(1),
+        };
+        // Only the newest 1 local snapshot is a candidate: sl(2) is copied, sl(1) never is.
+        let pass = copy_pass(&copy, None, &mut Vec::new());
+        assert_eq!(pass.attempts.len(), 1);
+        assert_eq!(copy.dest.list().unwrap(), vec![sl(2)]);
+        let pass = copy_pass(&copy, None, &mut Vec::new());
+        assert!(pass.attempts.is_empty());
+        assert!(prune_after_pass(copy.dest.as_ref(), Some(1), &pass).is_none());
+        assert_eq!(copy.dest.list().unwrap(), vec![sl(2)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_removal_failure_is_logged_and_the_pass_still_succeeds() {
+        let dir = tmp("rmfail");
+        let p = Ok(offhost_copy::Pruned {
+            removed: vec![sl(1)],
+            failed: vec![(sl(2), "cannot delete".into())],
+        });
+        record_prune(&dir, &p, None);
+        let lines = log_lines(&dir);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["result"], "removed");
+        assert_eq!(lines[1]["result"], "failed");
+        assert_eq!(lines[1]["error"], "cannot delete");
+        assert_eq!(lines[1]["kind"], "snapshot");
         fs::remove_dir_all(dir).unwrap();
     }
 }
