@@ -1005,7 +1005,7 @@ fn lose_fetch_and_restore(h: &Host, offsite: &Path, label: &str, original: &str)
         out.contains(&format!("is back at snapshot {label}")),
         "{out}"
     );
-    assert_restored_line(&h, label);
+    assert_restored_line(h, label);
     assert_eq!(h.app_state(), original, "the fetched copy did not restore");
     assert_eq!(
         count(
