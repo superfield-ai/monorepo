@@ -2,9 +2,11 @@
 //!
 //! HONEST SCOPE. The GitHub API is a FIXTURE: an in-process TLS server that
 //! imitates the installation-token calls. No real GitHub host, App, key,
-//! installation or token is used. The App JWT signature is a fixture signature
-//! (feature `test-fixture-app-signer`), because the real RS256 signer is a
-//! separate feature. Core runs in this test process behind the real daemon on
+//! installation or token is used. Most tests sign the App JWT with a fixture
+//! signature (feature `test-fixture-app-signer`). The tests under "core signs
+//! the App JWT" use a TEST RSA key held by core (`tests/data/app-test-key.pk8`,
+//! never a real App key), and the fixture verifies the RS256 signature with its
+//! public half. Core runs in this test process behind the real daemon on
 //! a real Unix socket, with the system clock. The broker is the real
 //! `ccsd-provider-broker` binary, started as a child process.
 //!
@@ -19,6 +21,12 @@
 //! - `a_broker_told_to_be_another_uid_refuses_to_start`
 //! - `a_broker_core_does_not_trust_mints_nothing`
 //! - `defeat_run_without_the_core_validator_the_broader_token_stays_usable`
+//! - `core_signs_the_app_jwt_and_the_fixture_verifies_the_rsa_signature_end_to_end`
+//! - `a_jwt_signed_with_another_key_is_rejected_by_the_fixture_and_nothing_is_minted`
+//! - `core_refuses_to_sign_what_is_not_an_app_jwt_with_a_bad_expiry_or_for_another_app`
+//! - `a_peer_core_does_not_trust_gets_no_signature_and_the_broker_mints_nothing`
+//! - `a_broker_without_a_key_entry_in_core_mints_nothing`
+//! - `defeat_run_without_the_core_jwt_check_any_bytes_are_signed`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -48,6 +56,19 @@ const HOST: &str = "api.github.test";
 const PATH: &str = "/app/key";
 const INCARNATION: [u8; 16] = [101; 16];
 const TOKEN_MARK: &str = "ghs_FIXTURE_TOKEN_";
+const APP_KEY_PATH: &str = "/app/github-app-key";
+/// A TEST RSA key (PKCS#8 DER), and a second one for the defeat run.
+const TEST_KEY: &[u8] = include_bytes!("data/app-test-key.pk8");
+const OTHER_TEST_KEY: &[u8] = include_bytes!("data/app-test-key-other.pk8");
+
+/// The RSAPublicKey DER of a test key, what the fixture verifies with.
+fn public_of(pkcs8: &[u8]) -> Vec<u8> {
+    ring::signature::RsaKeyPair::from_pkcs8(pkcs8)
+        .unwrap()
+        .public()
+        .as_ref()
+        .to_vec()
+}
 
 fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -80,6 +101,9 @@ enum Fx {
 
 struct Fixture {
     mode: Fx,
+    /// When set, the JWT signature must verify as RSASSA-PKCS1-v1_5 SHA-256
+    /// with this public key. Otherwise the fixture signature is expected.
+    public_key: Option<Vec<u8>>,
     tokens: Mutex<Vec<(String, bool)>>,
     seen: Mutex<Vec<(String, String)>>,
 }
@@ -138,8 +162,19 @@ impl Fixture {
                     head["alg"] == "RS256"
                         && pay["iss"] == APP_ID
                         && pay["exp"].as_u64()? - pay["iat"].as_u64()? <= 600
-                        && b64url_decode(parts[2])
-                            == fixture_sig(format!("{}.{}", parts[0], parts[1]).as_bytes())
+                        && {
+                            let input = format!("{}.{}", parts[0], parts[1]);
+                            let sig = b64url_decode(parts[2]);
+                            match &self.public_key {
+                                Some(pk) => ring::signature::UnparsedPublicKey::new(
+                                    &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                                    pk,
+                                )
+                                .verify(input.as_bytes(), &sig)
+                                .is_ok(),
+                                None => sig == fixture_sig(input.as_bytes()),
+                            }
+                        }
                 };
                 if !valid {
                     return Some((401, r#"{"message":"Bad credentials"}"#.into()));
@@ -263,6 +298,17 @@ struct Core {
 
 /// Starts core trusting `configured_broker` as the `github` provider's broker.
 fn core(configured_broker: u32, defeat: bool) -> Core {
+    core_with(configured_broker, defeat, None, false)
+}
+
+/// As [`core`], optionally holding an App key (PKCS#8 DER) for the `github`
+/// identity at [`APP_KEY_PATH`], and optionally with the App JWT check off.
+fn core_with(
+    configured_broker: u32,
+    defeat: bool,
+    app_key: Option<&[u8]>,
+    defeat_jwt_check: bool,
+) -> Core {
     let owner = me();
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = RuntimeConfig::new(dir.path(), STORE);
@@ -280,6 +326,7 @@ fn core(configured_broker: u32, defeat: bool) -> Core {
     let clock: Clock = Arc::new(now);
     cfg.clock = clock;
     cfg.defeat_provider_validator = defeat;
+    cfg.defeat_app_jwt_check = defeat_jwt_check;
     let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
     let policy = Policy {
         store_id: STORE,
@@ -316,6 +363,17 @@ fn core(configured_broker: u32, defeat: bool) -> Core {
         Zeroizing::new(b"SYNTHETIC-APP-ROOT-reference-only".to_vec()),
     )
     .unwrap();
+    if let Some(der) = app_key {
+        rt.import_secret(
+            owner,
+            owner,
+            APP_KEY_PATH,
+            1,
+            "ccsd-app-key.github",
+            ccsd_core::runtime::encode_app_key(APP_ID, der),
+        )
+        .unwrap();
+    }
     let ids = SessionIds {
         service_id: [1; 16],
         incarnation_id: INCARNATION,
@@ -401,6 +459,18 @@ fn hex(b: &[u8]) -> String {
 
 impl Broker {
     fn start(core: &Core, addr: SocketAddr, ca: &PerRunCa, broker_uid: u32) -> Broker {
+        Broker::start_with(core, addr, ca, broker_uid, None)
+    }
+
+    /// As [`Broker::start`]. With `app_key_path`, the broker asks core to sign
+    /// its App JWT, so it has no signer of its own.
+    fn start_with(
+        core: &Core,
+        addr: SocketAddr,
+        ca: &PerRunCa,
+        broker_uid: u32,
+        app_key_path: Option<&str>,
+    ) -> Broker {
         let work = tempfile::tempdir().unwrap();
         let ca_path = work.path().join("api-ca.pem");
         std::fs::write(&ca_path, ca.cert_pem()).unwrap();
@@ -421,8 +491,11 @@ impl Broker {
             .args(["--allowed-scope", "contents:read"])
             .args(["--allowed-scope", "issues:read"])
             .args(["--destination", "api.example"])
-            .args(["--poll-ms", "100"])
-            .env_clear()
+            .args(["--poll-ms", "100"]);
+        if let Some(path) = app_key_path {
+            cmd.args(["--app-key-path", path]);
+        }
+        cmd.env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -515,8 +588,13 @@ fn dir_bytes(root: &Path) -> Vec<u8> {
 }
 
 fn fixture(mode: Fx) -> (Arc<Fixture>, SocketAddr, PerRunCa) {
+    fixture_with(mode, None)
+}
+
+fn fixture_with(mode: Fx, public_key: Option<Vec<u8>>) -> (Arc<Fixture>, SocketAddr, PerRunCa) {
     let fx = Arc::new(Fixture {
         mode,
+        public_key,
         tokens: Mutex::new(Vec::new()),
         seen: Mutex::new(Vec::new()),
     });
@@ -671,4 +749,205 @@ fn defeat_run_without_the_core_validator_the_broader_token_stays_usable() {
         p::PROVIDER_LEASE_ACCEPTED
     );
     assert_eq!(b.stop(), 0);
+}
+
+// ---- core signs the App JWT -------------------------------------------------------
+
+#[test]
+fn core_signs_the_app_jwt_and_the_fixture_verifies_the_rsa_signature_end_to_end() {
+    let c = core_with(me(), false, Some(TEST_KEY), false);
+    let (fx, addr, ca) = fixture_with(Fx::Honest, Some(public_of(TEST_KEY)));
+    let mut b = Broker::start_with(&c, addr, &ca, me(), Some(APP_KEY_PATH));
+    b.wait_log("minted op=");
+    // The fixture verified an RS256 signature made by core with the test key.
+    assert_eq!(fx.tokens.lock().unwrap().len(), 1);
+    assert_eq!(
+        c.client().leases().unwrap()[0].state,
+        p::PROVIDER_LEASE_ACCEPTED
+    );
+    // The broker process never saw the key: nothing it can read holds a
+    // stretch of the private key, and its only key argument is a vault path.
+    let needle = &TEST_KEY[TEST_KEY.len() / 2..TEST_KEY.len() / 2 + 32];
+    let pid = b.child.id();
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+    assert!(contains(&cmdline, APP_KEY_PATH.as_bytes()));
+    assert!(!contains(&cmdline, needle));
+    assert!(!contains(&environ, needle));
+    assert!(!contains(&dir_bytes(&b.work_path), needle));
+    assert!(!b.log().contains(TOKEN_MARK));
+    // Core's own files hold it only sealed.
+    assert!(!contains(&dir_bytes(c.dir.path()), needle));
+    assert_eq!(b.stop(), 0);
+}
+
+#[test]
+fn a_jwt_signed_with_another_key_is_rejected_by_the_fixture_and_nothing_is_minted() {
+    // Defeat run: core signs with the other key, and the fixture knows only
+    // the first key's public half, so it rejects the JWT.
+    let c = core_with(me(), false, Some(OTHER_TEST_KEY), false);
+    let (fx, addr, ca) = fixture_with(Fx::Honest, Some(public_of(TEST_KEY)));
+    let mut b = Broker::start_with(&c, addr, &ca, me(), Some(APP_KEY_PATH));
+    assert_eq!(b.wait_exit(), 4, "{}", b.log());
+    assert!(fx.tokens.lock().unwrap().is_empty(), "no token was minted");
+    assert!(
+        fx.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "POST" && p.ends_with("/access_tokens")),
+        "the fixture did see the request and refused its JWT"
+    );
+}
+
+/// Reserves a mint with core as this process, the configured broker.
+fn reserve(c: &Core) {
+    let reply = c
+        .client()
+        .call(p::Message::ProviderMint {
+            session_id: c.session,
+            path: PATH.into(),
+            scopes: vec!["contents:read".into()],
+            destination: "api.example".into(),
+            upstream_lifetime_secs: 3600,
+            incarnation_id: INCARNATION,
+            observed_at: now(),
+        })
+        .unwrap();
+    assert!(matches!(reply, p::Message::ProviderMintIntent { .. }));
+}
+
+fn jwt_input(header: &str, claims: &str) -> Vec<u8> {
+    fn enc(s: &str) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in s.as_bytes().chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            if c.len() > 1 {
+                out.push(T[(n >> 6) as usize & 63] as char);
+            }
+            if c.len() > 2 {
+                out.push(T[n as usize & 63] as char);
+            }
+        }
+        out
+    }
+    format!("{}.{}", enc(header), enc(claims)).into_bytes()
+}
+
+const JWT_HEADER: &str = r#"{"alg":"RS256","typ":"JWT"}"#;
+
+fn claims(iat: u64, exp: u64, iss: u64) -> String {
+    format!(r#"{{"iat":{iat},"exp":{exp},"iss":{iss}}}"#)
+}
+
+fn sign_request(
+    c: &Core,
+    input: Vec<u8>,
+) -> Result<p::Message, ccsd_core::provider_client::WireError> {
+    c.client().call(p::Message::AppJwtSign {
+        path: APP_KEY_PATH.into(),
+        signing_input: input,
+    })
+}
+
+#[test]
+fn core_refuses_to_sign_what_is_not_an_app_jwt_with_a_bad_expiry_or_for_another_app() {
+    use ccsd_core::provider_client::WireError::Refused;
+    let c = core_with(me(), false, Some(TEST_KEY), false);
+    reserve(&c);
+    let t = now();
+    let cases = [
+        ("NotAppJwt", b"sign this please".to_vec()),
+        (
+            "NotAppJwt",
+            jwt_input(r#"{"alg":"none"}"#, &claims(t - 60, t + 540, APP_ID)),
+        ),
+        (
+            "BadLifetime",
+            jwt_input(JWT_HEADER, &claims(t - 60, t + 541, APP_ID)),
+        ),
+        (
+            "BadLifetime",
+            jwt_input(JWT_HEADER, &claims(t, t + 7200, APP_ID)),
+        ),
+        (
+            "WrongApp",
+            jwt_input(JWT_HEADER, &claims(t - 60, t + 540, APP_ID + 1)),
+        ),
+    ];
+    for (why, input) in cases {
+        match sign_request(&c, input) {
+            Err(Refused(reason)) => assert!(reason.contains(why), "{why}: {reason}"),
+            other => panic!("{why}: expected a refusal, got {other:?}"),
+        }
+    }
+    // The well-formed JWT is signed, and the signature is one modulus long.
+    let ok = jwt_input(JWT_HEADER, &claims(t - 60, t + 540, APP_ID));
+    match sign_request(&c, ok.clone()).unwrap() {
+        p::Message::AppJwtSignature { signature } => {
+            assert_eq!(signature.len(), 256);
+            assert!(ring::signature::UnparsedPublicKey::new(
+                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                public_of(TEST_KEY),
+            )
+            .verify(&ok, &signature)
+            .is_ok());
+        }
+        other => panic!("expected a signature, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_peer_core_does_not_trust_gets_no_signature_and_the_broker_mints_nothing() {
+    // Core trusts another UID as the broker, so this process is not one.
+    let c = core_with(me() + 1, false, Some(TEST_KEY), false);
+    let t = now();
+    match sign_request(&c, jwt_input(JWT_HEADER, &claims(t - 60, t + 540, APP_ID))) {
+        Err(ccsd_core::provider_client::WireError::Refused(r)) => {
+            assert!(r.contains("Unauthorized"), "{r}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let (fx, addr, ca) = fixture_with(Fx::Honest, Some(public_of(TEST_KEY)));
+    let mut b = Broker::start_with(&c, addr, &ca, me(), Some(APP_KEY_PATH));
+    assert_eq!(b.wait_exit(), 4, "{}", b.log());
+    assert!(
+        fx.seen.lock().unwrap().is_empty(),
+        "nothing reached the API"
+    );
+}
+
+#[test]
+fn a_broker_without_a_key_entry_in_core_mints_nothing() {
+    let c = core_with(me(), false, None, false);
+    let (fx, addr, ca) = fixture_with(Fx::Honest, Some(public_of(TEST_KEY)));
+    let mut b = Broker::start_with(&c, addr, &ca, me(), Some(APP_KEY_PATH));
+    assert_eq!(b.wait_exit(), 4, "{}", b.log());
+    assert!(
+        fx.seen.lock().unwrap().is_empty(),
+        "no JWT was made, so nothing reached the API"
+    );
+}
+
+#[test]
+fn defeat_run_without_the_core_jwt_check_any_bytes_are_signed() {
+    let c = core_with(me(), false, Some(TEST_KEY), true);
+    reserve(&c);
+    let junk = b"sign this please".to_vec();
+    match sign_request(&c, junk.clone()).unwrap() {
+        p::Message::AppJwtSignature { signature } => {
+            assert!(ring::signature::UnparsedPublicKey::new(
+                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                public_of(TEST_KEY),
+            )
+            .verify(&junk, &signature)
+            .is_ok())
+        }
+        other => panic!("expected a signature, got {other:?}"),
+    }
 }

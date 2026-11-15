@@ -45,6 +45,14 @@ ccsd-protocol = { path = "../protocol" }
 # same product, so no cross-product link (scripts/product-deps.toml).
 ccsd-scanner = { path = "../scanner" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
+# The App JWT signer (src/app_jwt.rs, ADR 0002) signs RS256 with `ring`'s RSA
+# PKCS#1 v1.5 SHA-256 and parses the JWT segments with `base64`. `ring` is
+# already in the tree under rustls and rcgen above. Not the `rsa` crate: it has
+# RUSTSEC-2023-0071 (a timing side channel on private-key operations) with no
+# fix ("Buy versus build", `docs/engineering-strategy.md` section 3, steps 4
+# and 5, entry of 15 November 2026).
+ring = "0.17"
+base64 = "0.22"
 getrandom = "0.4.3"
 zeroize = "1.9.0"
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
@@ -113,13 +121,17 @@ test-defeat-operator-admin = []
 # provider response validator, for the defeat run of the provider broker process
 # test. No binary and no default build has it.
 test-defeat-provider-validator = []
+# Test-only. Adds `runtime::Config::defeat_app_jwt_check`, which makes core sign
+# any bytes a broker sends as an App JWT, for the defeat run of the App JWT
+# signer process test. No binary and no default build has it.
+test-defeat-app-jwt-check = []
 # Test-only. Links a fixture App JWT signer (a hash over a public fixture
 # string, not a key) into `ccsd-provider-broker` and `provider_broker`. No
 # default build has it, so the shipped binary has no signer.
 test-fixture-app-signer = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-fixture-app-signer"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a

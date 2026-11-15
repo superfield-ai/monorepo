@@ -18,8 +18,9 @@
 //!   one reserved is rejected. It is never truncated or relabeled.
 //!
 //! What is not implemented: any real provider wire adapter (the GitHub App
-//! installation token path of ADR 0002 needs HTTP, TLS and an RS256 App JWT
-//! signed by core), `inspect` reconciliation of an ambiguous mint, and the
+//! installation token path of ADR 0002 is built in `provider_github.rs`, with
+//! its App JWT signed by core in `app_jwt.rs`, and proven against a fixture
+//! only), `inspect` reconciliation of an ambiguous mint, and the
 //! optional `stage_rotation`, `canary` and `retire` operations. Those report
 //! `Unsupported` and nothing claims them.
 
