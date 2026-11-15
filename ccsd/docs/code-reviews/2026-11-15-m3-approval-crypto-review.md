@@ -20,7 +20,7 @@
 | 8 | Low | The journal records the signer count, not the signer ids, so replay cannot re-verify a quorum. Replay also accepted a plain policy event after a team policy | Fixed the second part: replay refuses a plain `PolicyApplied` once a team policy governs. The first part is accepted: the signed audit record carries the request hash, and the bundle is not stored |
 | 9 | Low | `VerifyOptions::defeat_quorum` was a public field in release builds | Fixed: the field and its branch exist only under `cfg(test)` |
 | 10 | Low | One bad signature fails the whole bundle, and every refusal appends an fsynced audit record (unbounded growth under repeated failures by an administrator) | Accepted: failing closed is the intent, and the refusal audit pattern is the one every runtime call already uses |
-| 11 | Info | Pending requests are memory-only. A retry after a lost reply is `Replayed`, not the recorded outcome. `requester_assurance` is not validated. A `--revoked ID` that matches no entry is ignored | Documented. No change |
+| 11 | Info | Pending requests are memory-only. A retry after a lost reply is `Replayed`, not the recorded outcome. `requester_assurance` is not validated. A `--revoked ID` that matches no entry is ignored | Pending requests are now journaled and a retry returns the recorded outcome (`ccsd-m3-pending-approvals-journaled`). The rest: documented, no change |
 
 ## Checked and found sound
 

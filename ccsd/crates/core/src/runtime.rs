@@ -211,6 +211,11 @@ pub struct Config {
     /// run of the restore tests sets it.
     #[cfg(test)]
     pub(crate) defeat_restore_team_carry: bool,
+    /// Test-only: a pending approval request is kept in memory only, as it
+    /// was before `ccsd-m3-pending-approvals-journaled`. The defeat run of
+    /// the pending-request tests sets it.
+    #[cfg(test)]
+    pub(crate) defeat_pending_journal: bool,
     /// Test-only: a team bundle skips the version, state-hash and epoch
     /// recheck. The defeat run of the stale-precondition tests sets it.
     #[cfg(test)]
@@ -340,6 +345,8 @@ impl Config {
             defeat_approval_stale_check: false,
             #[cfg(test)]
             defeat_restore_team_carry: false,
+            #[cfg(test)]
+            defeat_pending_journal: false,
             #[cfg(test)]
             defeat_rotation_journal: false,
             #[cfg(test)]
@@ -904,7 +911,9 @@ impl Replay {
                 self.apply_monitor(event)?
             }
             Event::RotationStep { .. } => self.apply_rotation(event)?,
-            Event::TeamApproval { .. } | Event::TeamCarried { .. } => self.apply_team(event)?,
+            Event::TeamApproval { .. }
+            | Event::TeamCarried { .. }
+            | Event::TeamRequested { .. } => self.apply_team(event)?,
             Event::CleanShutdown { .. }
             | Event::AuditOnly { .. }
             | Event::SecretReleased { .. }
