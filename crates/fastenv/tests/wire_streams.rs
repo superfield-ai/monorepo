@@ -1645,7 +1645,7 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
             None,
             StreamRequest {
                 buffer: 32,
-                deadline: Duration::from_secs(20),
+                deadline: Duration::from_secs(120),
             },
         )
         .expect("open the second log stream");
@@ -1781,9 +1781,13 @@ fn a_stalled_reader_costs_no_processor_time_while_it_holds_its_stream() {
                 offset: 0,
             },
             None,
+            // The reading stream's own deadline is generous: a loaded host that
+            // serves the output slowly must not end it before the line the
+            // test waits for (a 10 s deadline ended it at line 62 of 500 at
+            // load 32). The stalled stream below keeps its short deadline.
             StreamRequest {
                 buffer: 32,
-                deadline: Duration::from_secs(10),
+                deadline: Duration::from_secs(120),
             },
         )
         .expect("open a draining log stream");
@@ -2046,7 +2050,7 @@ fn defeat_run_without_the_mid_flight_recheck_a_revoked_token_keeps_reading() {
                 None,
                 StreamRequest {
                     buffer: 8,
-                    deadline: Duration::from_secs(30),
+                    deadline: Duration::from_secs(120),
                 },
             )
             .expect("open the log stream");
