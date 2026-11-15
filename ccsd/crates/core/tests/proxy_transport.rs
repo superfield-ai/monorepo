@@ -2102,11 +2102,13 @@ async fn test_proxy_process_takes_the_credential_from_core_and_the_child_never_h
 
 #[tokio::test]
 async fn test_defeat_run_the_leak_scan_detects_a_credential_placed_in_argv() {
-    let mut decoy = Command::new("sleep")
-        .arg("5")
+    // A process that stays alive for the scan, with the credential in argv.
+    let mut decoy = Command::new("/usr/bin/python3")
+        .args(["-c", "import time; time.sleep(5)"])
         .arg(std::str::from_utf8(TEST_SECRET).unwrap())
         .spawn()
         .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
     assert!(
         process_leaks(decoy.id(), TEST_SECRET),
         "the scan must see a credential in argv, or its pass proves nothing"
