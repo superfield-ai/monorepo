@@ -179,6 +179,10 @@ pub struct ReceiptConfig {
     /// record. A receipt for an object the store never retained then advances.
     #[cfg(feature = "test-defeat-receipt-trust")]
     pub defeat_skip_hash_match: bool,
+    /// Test-only: keys a rotation retired that core still honors, so a receipt
+    /// signed by a retired key is taken as if the pin set had not changed.
+    #[cfg(feature = "test-defeat-receipt-trust")]
+    pub defeat_keep_pins: Vec<PinnedKey>,
 }
 
 impl ReceiptConfig {
@@ -201,6 +205,8 @@ impl ReceiptConfig {
             defeat_trust_unsigned_ack: false,
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_skip_hash_match: false,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_keep_pins: Vec::new(),
         }
     }
 }
@@ -401,10 +407,15 @@ impl ReceiptTracker {
         #[cfg(not(feature = "test-defeat-receipt-trust"))]
         let skip_signature = false;
         if !skip_signature {
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            let kept: &[PinnedKey] = &self.cfg.defeat_keep_pins;
+            #[cfg(not(feature = "test-defeat-receipt-trust"))]
+            let kept: &[PinnedKey] = &[];
             let Some(pin) = self
                 .cfg
                 .pinned
                 .iter()
+                .chain(kept)
                 .find(|p| p.key_id == r.receipt_key_id)
             else {
                 return Err(self.reject(Rejection::UnpinnedKey, seq));

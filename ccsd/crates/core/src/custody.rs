@@ -279,6 +279,12 @@ pub(super) fn load_vault(
 /// the journaled hash and its epoch is the staged epoch). Otherwise the
 /// rotation never activated and the staged key is erased (ADR 0026).
 fn resolve_staged_kek(cfg: &Config, vault_path: &Path, hash: [u8; 32]) -> Result<(), Refusal> {
+    // A crash between the creation of the staged file and its sync leaves a
+    // short or empty file. No commit used it, so it is erased, not refused.
+    if SoftwareSeal::next_is_partial(&cfg.kek_dir) {
+        SoftwareSeal::discard_next(&cfg.kek_dir);
+        return Ok(());
+    }
     let next = SoftwareSeal::open_next(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
     let committed_epoch = vault::read_file(vault_path)
         .ok()

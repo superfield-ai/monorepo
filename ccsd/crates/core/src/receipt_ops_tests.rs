@@ -52,6 +52,8 @@ impl Env {
             defeat_trust_unsigned_ack: false,
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_skip_hash_match: false,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_keep_pins: Vec::new(),
         });
         c
     }

@@ -495,6 +495,39 @@ fn a_planted_file_that_is_not_the_committed_one_is_not_rolled_forward() {
     assert_eq!(std::fs::read(e.store(VAULT_FILE)).unwrap(), good);
 }
 
+/// A crash between the creation of the staged KEK file and its sync leaves a
+/// short or empty file. No commit used it, so the start erases it. Found by
+/// `tests/key_rotation_failure_process.rs` (a SIGKILL during `seal rotate-kek`).
+#[test]
+fn a_staged_kek_cut_short_by_a_crash_is_erased_and_the_store_starts() {
+    for cut in [0usize, 7, 15, 40] {
+        let e = env();
+        let rt = e.stocked();
+        let good = std::fs::read(e.store(VAULT_FILE)).unwrap();
+        drop(rt);
+        let next = e.store("kek").join(crate::seal::KEK_NEXT_FILE);
+        std::fs::write(&next, vec![0x5au8; cut]).unwrap();
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(serves(e.cfg()), "cut at {cut} bytes");
+        assert!(!next.exists(), "the cut staged KEK stayed");
+        assert_eq!(std::fs::read(e.store(VAULT_FILE)).unwrap(), good);
+    }
+}
+
+/// A whole-size staged file that is not a KEK is not a crash artifact: the
+/// start still refuses and keeps it for the operator.
+#[test]
+fn a_whole_size_staged_file_that_is_not_a_kek_still_refuses_the_start() {
+    let e = env();
+    let rt = e.stocked();
+    drop(rt);
+    let next = e.store("kek").join(crate::seal::KEK_NEXT_FILE);
+    std::fs::write(&next, vec![0x5au8; 48]).unwrap();
+    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!serves(e.cfg()));
+    assert!(next.exists());
+}
+
 // ---- team mode ------------------------------------------------------------------
 
 struct Team {
