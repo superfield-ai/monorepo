@@ -374,3 +374,98 @@ fn defeat_run_without_the_policy_check_a_team_profile_gets_the_plaintext() {
     // Only the development-only check stood between the peer and the value.
     assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
 }
+
+// ---- explicit fallback (M2: strong mode fails closed, the weak path is named) --
+
+/// The strong-mode policy: `APP` may use the secret only through the proxy.
+fn strong_only() -> Vec<Rule> {
+    vec![Rule {
+        id: "app-strong".into(),
+        kind: RuleKind::Allow,
+        selectors: Selectors {
+            actions: BTreeSet::from([policy::Action::Authorize]),
+            uids: BTreeSet::from([APP]),
+            paths: BTreeSet::from([ROLE.to_string()]),
+            tiers: BTreeSet::from([0]),
+        },
+        constraints: Constraints {
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+            ..Default::default()
+        },
+    }]
+}
+
+fn weak_outcomes(e: &Env) -> usize {
+    audit_records(e)
+        .iter()
+        .filter(|r| r.outcome == OUTCOME_ALLOWED_WEAK_PATH)
+        .count()
+}
+
+#[test]
+fn strong_mode_with_the_proxy_missing_never_falls_back_to_the_value() {
+    let e = env();
+    let rt = e.stocked(e.cfg(), strong_only());
+    // No proxy or broker runs. The workload's only other route is the weak
+    // release, and strong-mode policy does not allow it.
+    let r = rt.release_static_secret(APP, ROLE).unwrap_err();
+    assert_eq!(r, Refusal::Policy(Denial::NoApplicableAllow));
+    // The workload is not a broker, so it cannot ask for the value as one.
+    let asked = rt.release_to_broker(
+        APP,
+        [0; 16],
+        crate::runtime::BrokerRequest {
+            path: ROLE.into(),
+            destination: None,
+            scopes: BTreeSet::new(),
+        },
+        crate::runtime::Liveness {
+            incarnation_id: [0; 16],
+            observed_at: e.time.load(Ordering::SeqCst),
+        },
+    );
+    assert!(asked.is_err());
+    // The refusal is audited, is not a weak-path record, and the value is on
+    // no disk in the clear.
+    assert_eq!(weak_outcomes(&e), 0);
+    let last = audit_records(&e)
+        .into_iter()
+        .rfind(|r| r.action == AuditAction::SecretRelease as u8)
+        .unwrap();
+    assert_ne!(last.outcome, OUTCOME_ALLOWED_WEAK_PATH);
+    for f in files(e.dir.path()) {
+        assert!(!contains(&std::fs::read(f).unwrap(), PW));
+    }
+}
+
+#[test]
+fn the_weak_fallback_is_a_separate_explicit_policy_and_is_audited_as_weak() {
+    let e = env();
+    let rt = e.stocked(e.cfg(), strong_only());
+    assert!(rt.release_static_secret(APP, ROLE).is_err());
+    assert_eq!(weak_outcomes(&e), 0);
+    // Choosing the fallback takes a new policy that names the release action
+    // and the socket-release delivery mode.
+    let mut p = policy(app_may_release());
+    p.policy_epoch = 2;
+    rt.apply_policy(ADMIN, &p.encode()).unwrap();
+    let got = rt.release_static_secret(APP, ROLE).unwrap();
+    assert_eq!(got.expose(), PW);
+    assert_eq!(weak_outcomes(&e), 1, "exactly one weak-path record");
+    let rec = audit_records(&e)
+        .into_iter()
+        .find(|r| r.outcome == OUTCOME_ALLOWED_WEAK_PATH)
+        .unwrap();
+    assert_eq!(rec.action, AuditAction::SecretRelease as u8);
+    assert_eq!(rec.detail, secret_name_digest(ROLE));
+}
+
+#[test]
+fn defeat_run_without_the_policy_check_strong_mode_silently_falls_back() {
+    let e = env();
+    let mut cfg = e.cfg();
+    cfg.defeat_release_policy = true;
+    let rt = e.stocked(cfg, strong_only());
+    // The same request that the strong-mode test refuses.
+    assert_eq!(rt.release_static_secret(APP, ROLE).unwrap().expose(), PW);
+}
