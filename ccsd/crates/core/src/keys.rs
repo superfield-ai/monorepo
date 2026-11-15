@@ -85,10 +85,24 @@ impl KeyStore {
         id: &KeyId,
         message: &[u8],
     ) -> Result<[u8; SIGNATURE_LEN], KeyError> {
+        self.sign_with_domain(uid, id, SIGN_DOMAIN, message)
+    }
+
+    /// Signs `domain` followed by `message` with a key owned by `uid`. It is
+    /// the one private-key operation. `KeySign` uses [`SIGN_DOMAIN`] and typed
+    /// transaction signing ([`crate::typed_sign`]) uses a different domain, so
+    /// neither signature verifies as the other.
+    pub fn sign_with_domain(
+        &self,
+        uid: u32,
+        id: &KeyId,
+        domain: &[u8],
+        message: &[u8],
+    ) -> Result<[u8; SIGNATURE_LEN], KeyError> {
         let keys = self.keys.lock().unwrap();
         let entry = owned(&keys, uid, id)?;
-        let mut signed = Vec::with_capacity(SIGN_DOMAIN.len() + message.len());
-        signed.extend_from_slice(SIGN_DOMAIN);
+        let mut signed = Vec::with_capacity(domain.len() + message.len());
+        signed.extend_from_slice(domain);
         signed.extend_from_slice(message);
         let signature: Signature = entry.key.sign(&signed);
         let mut out = [0u8; SIGNATURE_LEN];

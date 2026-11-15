@@ -84,5 +84,6 @@ pub mod ssh_issue;
 pub mod ssh_session;
 pub mod team_client;
 pub mod team_wire;
+pub mod typed_sign;
 pub mod vault;
 pub mod watcher;

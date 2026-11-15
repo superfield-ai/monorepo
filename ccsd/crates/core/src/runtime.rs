@@ -122,6 +122,11 @@ pub use proxy_ops::{
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
 pub use rotation_ops::{
+    adapter_coverage, AdapterCoverage, RotationSchedule, ScheduleAction, ScheduleFault,
+    ScheduleOutcome, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
+    MIN_SCHEDULE_INTERVAL_SECS,
+};
+pub use rotation_ops::{
     inspect_report, reconcile_with_adapter, rotate_step_with_adapter, InspectAnswer, QuorumStep,
     RotationAdvance, RotationApprovalSpec, RotationFault, RotationJobView, RotationOrder,
     RotationReport, RotationState, RotationStep, MAX_RETIRE_ATTEMPTS, MAX_ROTATION_JOBS,
@@ -205,6 +210,14 @@ pub struct Config {
     /// operations (ADR 0007). A secret held for any other identity is refused
     /// by `rotation_start`.
     pub rotation_providers: BTreeSet<String>,
+    /// The adapter each provider identity's rotation runs through, by the
+    /// name its coverage list uses (`rotation_schedule.rs`). A scheduled
+    /// rotation is refused for an identity with no entry or whose adapter
+    /// lacks stage, canary or retire.
+    pub rotation_adapters: BTreeMap<String, String>,
+    /// Scheduled rotations (ADR 0007, `rotation_schedule.rs`). A tick drives
+    /// each as the administrator it names, under typed policy.
+    pub rotation_schedules: Vec<crate::runtime::RotationSchedule>,
     /// The longest overlap cap a rotation start may carry, in seconds (ADR
     /// 0007). A `Rotate` rule may set a smaller one. Default
     /// [`crate::runtime::DEFAULT_MAX_ROTATION_OVERLAP_SECS`].
@@ -278,6 +291,12 @@ pub struct Config {
     /// version is still outstanding, to show the check is what refuses.
     #[cfg(test)]
     pub(crate) defeat_rotation_outstanding: bool,
+    /// Test-only: a scheduled rotation skips the adapter coverage check.
+    #[cfg(test)]
+    pub(crate) defeat_schedule_coverage: bool,
+    /// Test-only: a tick reports `Complete` for a job that did not complete.
+    #[cfg(test)]
+    pub(crate) defeat_schedule_done: bool,
     /// Test-only: activation skips the residual-lifetime check against the
     /// overlap cap.
     #[cfg(test)]
@@ -393,6 +412,12 @@ impl Config {
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             rotation_providers: BTreeSet::new(),
+            rotation_adapters: BTreeMap::new(),
+            rotation_schedules: Vec::new(),
+            #[cfg(test)]
+            defeat_schedule_coverage: false,
+            #[cfg(test)]
+            defeat_schedule_done: false,
             max_rotation_overlap_secs: DEFAULT_MAX_ROTATION_OVERLAP_SECS,
             tier2_quorum_key: None,
             clock: system_clock(),
@@ -542,6 +567,8 @@ pub enum Refusal {
     Provider(ProviderFault),
     /// A rotation call was refused. See [`RotationFault`].
     Rotation(RotationFault),
+    /// A scheduled rotation was refused. See [`ScheduleFault`].
+    Schedule(ScheduleFault),
     /// Activation refused: a derivative of the old version outlives the
     /// overlap cap (ADR 0007). Names the lease and the shortfall.
     OverlapShort(OverlapShortfall),
@@ -579,6 +606,9 @@ pub(crate) mod code_map {
     /// `RotationFault` as `ROTATION_BASE + index`.
     pub const ROTATION_BASE: u16 = 80;
     pub const ROTATION_COUNT: u16 = 19;
+    /// `ScheduleFault` as `SCHEDULE_BASE + index`.
+    pub const SCHEDULE_BASE: u16 = 140;
+    pub const SCHEDULE_COUNT: u16 = crate::runtime::ScheduleFault::COUNT;
     /// The overlap cap faults (`RotationFault` index 19 and up), then
     /// `Refusal::OverlapShort`. The range 70 to 79 was free.
     pub const ROTATION_OVERLAP_BASE: u16 = 70;
@@ -607,6 +637,8 @@ pub(crate) mod code_map {
         assert!(OVERLAP_SHORT < ROTATION_BASE);
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
+        assert!(WATCHER_BASE + 8 <= SCHEDULE_BASE);
+        assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= 200);
         // The fixed codes 1 to 21 stay below the proxy range.
         assert!(21 < PROXY_BASE);
     };
@@ -646,6 +678,7 @@ impl Refusal {
                 i => code_map::ROTATION_OVERLAP_BASE + (i - code_map::ROTATION_COUNT),
             },
             Self::OverlapShort(_) => code_map::OVERLAP_SHORT,
+            Self::Schedule(f) => code_map::SCHEDULE_BASE + (*f as u16),
             Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
             Self::Approval(f) => code_map::APPROVAL_BASE + (*f as u16),
             Self::Unavailable => code_map::UNAVAILABLE,
@@ -2044,6 +2077,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Monitor(f) => 81 + *f as u16,
             Refusal::AppJwt(f) => 90 + *f as u16,
             Refusal::Approval(f) => 120 + *f as u16,
+            Refusal::Schedule(f) => 140 + *f as u16,
             Refusal::Proxy(f) => 70 + *f as u16,
             _ => 0,
         }
