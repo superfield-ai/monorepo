@@ -23,11 +23,13 @@
 //! * Receipt issuer key: the pin set is the `--receipt-issuer-key` flags, so it
 //!   changes by a stop and a start of core.
 //! * Audit signing key: core makes a new one at every start (a new stream
-//!   epoch, ADR 0032). It cannot rotate without a start. A receipt pin
-//!   rotation therefore also starts a new audit epoch: that is stated, and the
-//!   cases that must show "only one authority changed" keep the pins fixed.
+//!   epoch, ADR 0032) and, since ADR 0036, on `ccsd-ctl audit rotate-key`
+//!   while it runs. A receipt pin rotation therefore also starts a new audit
+//!   epoch: that is stated, and the cases that must show "only one authority
+//!   changed" keep the pins fixed.
 //! * Workload key: `KeyCreate`, then `KeyDelete` of the old one. Keys live in
-//!   memory only (`keys.rs`), so a crash loses all of them.
+//!   memory only (`keys.rs`) and must not survive a restart, a clean one or a
+//!   crash (ADR 0036).
 //! * Host identity: the seal service instance. A restore into the next
 //!   incarnation takes a new identity, and the revoke of the old one is the
 //!   operator's step (the fencing sequence of ADR 0027 is proven in
@@ -40,6 +42,7 @@
 //! - `defeat_run_a_retired_receipt_key_still_honored_wrongly_passes`
 //! - `audit_signing_key_rotates_with_each_epoch_and_a_stale_epoch_is_refused`
 //! - `workload_key_rotates_and_the_deleted_key_is_refused`
+//! - `the_audit_key_rotates_while_core_runs_and_a_kill_leaves_a_verifiable_journal`
 //! - `host_identity_rotates_and_the_old_identity_is_refused`
 //! - `kek_rotates_alone_and_a_stale_vault_is_refused`
 //! - `a_kill_during_kek_rotation_leaves_one_valid_vault`
@@ -53,8 +56,7 @@
 //!
 //! NOT PROVEN: a real two-host network, a real hardware seal, separate
 //! machines, a second UID, a rotation of the seal service's own KEK (not
-//! built), a rotation of the audit key without a start (not built), a
-//! workload key that survives a restart (not built), the step-exact crash
+//! built, ADR 0036), the step-exact crash
 //! matrix of a seal migration (failpoints, `seal_migration_tests.rs`), and the
 //! window between the registration of a new host identity and the revoke of
 //! the old one outside the fencing path.
@@ -945,6 +947,19 @@ fn workload_key_rotates_and_the_deleted_key_is_refused() {
     a.crash();
     a.restart(&[], &[]).unwrap();
     assert!(unknown(&a, mid_old) && unknown(&a, mid_new) && unknown(&a, a_new));
+    // A clean stop is no different: no key survives (ADR 0036).
+    let (kept, _) = key_create(&a);
+    assert!(signs(&a, kept));
+    a.stop();
+    a.restart(&[], &[]).unwrap();
+    assert!(unknown(&a, kept) && !signs(&a, kept));
+    assert_eq!(
+        a.call(Message::KeySign {
+            key_id: kept,
+            message: b"claim".to_vec()
+        }),
+        Message::Error(ErrorCode::UnknownKey)
+    );
     let (again, again_pub) = key_create(&a);
     assert!(signs(&a, again));
     assert_ne!(again_pub, a_new_pub);
@@ -952,6 +967,120 @@ fn workload_key_rotates_and_the_deleted_key_is_refused() {
     assert!(signs(&b, b_key), "the other shard lost its key");
     let said = vec![a.log(), b.log()];
     no_secret_leaked(&said, &[&a, &b], &[]);
+}
+
+// ---- the audit key while core runs (ADR 0036) -------------------------------
+
+fn rotate_audit_key(n: &Node) -> (bool, String) {
+    let o = ctl(&["--socket", n.sock.to_str().unwrap(), "audit", "rotate-key"]);
+    (o.status.success(), format!("{}{}", out(&o), err(&o)))
+}
+
+#[test]
+fn the_audit_key_rotates_while_core_runs_and_a_kill_leaves_a_verifiable_journal() {
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
+    let pins = [(SEED_A1, KEY_A1)];
+    let a = Node::new("r8a", None, Some(&pins), PW_A);
+    let b = Node::new("r8b", None, Some(&[(SEED_B, KEY_B)]), PW_B);
+    let (a_pid, b_pid) = (a.pid(), b.pid());
+    a.grant_code();
+    let e1_batch = a.pull();
+    let before = others(&a);
+    let b_epochs = b.epochs();
+    let (key_a, _) = key_create(&a);
+
+    // Rotate with no restart: the same process, a new epoch under a new key.
+    let (okay, text) = rotate_audit_key(&a);
+    assert!(okay, "{text}");
+    assert_eq!(a.pid(), a_pid);
+    let e2 = a.epochs();
+    assert_eq!(e2.len(), 2, "no new epoch");
+    assert_ne!(e2[1].audit_key, e2[0].audit_key);
+    assert_eq!(e2[1].prev_head, e2[0].head_hash, "the epochs do not chain");
+    for r in &e1_batch.records {
+        assert!(record_verifies(r, &e2[0].audit_key));
+    }
+    a.grant_code();
+    let b2 = a.pull();
+    assert_eq!(b2.epoch, e2[1].epoch);
+    assert!(b2
+        .records
+        .iter()
+        .all(|r| record_verifies(r, &e2[1].audit_key)));
+    assert!(!b2
+        .records
+        .iter()
+        .any(|r| record_verifies(r, &e2[0].audit_key)));
+    // A receipt for epoch one is refused, one for the new epoch is taken.
+    let stale = receipt(&e1_batch, e1_batch.head, SEED_A1, KEY_A1);
+    assert_eq!(refusal_code(&a.call(stale)), Some(23));
+    a.receipt_head(SEED_A1, KEY_A1);
+    // Only the audit key changed: the store, KEK, workload key and value.
+    assert_eq!(others(&a), before);
+    assert!(signs(&a, key_a) && a.serves(PW_A));
+    // The other shard never moved.
+    assert!(b.alive() && b.pid() == b_pid && b.epochs() == b_epochs && b.serves(PW_B));
+    drop(a);
+
+    // A SIGKILL at an unknown step of the rotation: the journal verifies, the
+    // store starts, and every epoch has its own key and chains to the last.
+    let rounds: u64 = std::env::var("KR_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let delays = [0u64, 300, 1_000, 2_500, 5_000, 9_000, 15_000, 30_000];
+    let mut rotated_before_kill = BTreeSet::new();
+    for (i, delay_us) in (0..rounds)
+        .map(|r| delays[r as usize % delays.len()] + r / 8 * 137)
+        .enumerate()
+    {
+        let mut a = Node::new(&format!("r8k{i}"), None, Some(&pins), PW_A);
+        a.grant_code();
+        let sock = a.sock.display().to_string();
+        let mut rot = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+            .args(["--socket", &sock, "audit", "rotate-key"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_micros(delay_us));
+        a.crash();
+        let _ = rot.wait();
+        let journal = a.store.join("journal.log");
+        assert!(
+            ccsd_core::runtime::verify_audit_trail(&journal).is_ok(),
+            "round {i}: the journal does not verify after the kill"
+        );
+        a.restart(&pins, &[])
+            .unwrap_or_else(|e| panic!("round {i}: {e}"));
+        let eps = a.epochs();
+        rotated_before_kill.insert(eps.len());
+        let keys: BTreeSet<_> = eps.iter().map(|e| e.audit_key).collect();
+        assert_eq!(keys.len(), eps.len(), "round {i}: a key was reused");
+        for w in eps.windows(2) {
+            assert!(w[1].epoch == w[0].epoch + 1, "round {i}: {eps:?}");
+            if w[0].records > 0 {
+                assert_eq!(w[1].prev_head, w[0].head_hash, "round {i}: chain");
+            }
+        }
+        assert!(
+            ccsd_core::runtime::verify_audit_trail(&journal).is_ok(),
+            "round {i}: the journal does not verify after the restart"
+        );
+        assert!(a.serves(PW_A), "round {i}: the value is gone");
+        // A rotation can be run again and finishes.
+        let (okay, text) = rotate_audit_key(&a);
+        assert!(okay, "round {i}: {text}");
+        assert!(
+            b.alive() && b.pid() == b_pid && b.serves(PW_B),
+            "round {i}: B"
+        );
+    }
+    eprintln!("epoch counts after the kill: {rotated_before_kill:?}");
+    let said = vec![b.log()];
+    no_secret_leaked(&said, &[&b], &[]);
 }
 
 // ---- the host identity -----------------------------------------------------

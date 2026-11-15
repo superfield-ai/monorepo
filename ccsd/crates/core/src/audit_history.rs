@@ -83,7 +83,95 @@ fn scan(
     Ok(epochs)
 }
 
+impl Inner {
+    /// Starts the next stream epoch under a new key, while core runs
+    /// (ADR 0036). The same record a start journals (`Started`), so the
+    /// verifier's chain rules, the journal replay and the epoch listing need
+    /// no new case.
+    ///
+    /// 1. The old epoch ends with one audit record signed by the old key.
+    /// 2. The new key and the new epoch's tracker are built before anything is
+    ///    journaled, so a failure leaves the old epoch in place.
+    /// 3. `Started { epoch + 1, new key, prev_head }` is journaled and synced.
+    ///    This is the publication of the key: `audit_epochs` reads it from the
+    ///    journal.
+    /// 4. The signer, the sequence, the chain head and the receipt tracker
+    ///    switch in memory.
+    ///
+    /// A kill before step 3 leaves the old epoch and a record that names the
+    /// rotation. A kill after it leaves a journal a restart replays like any
+    /// other, and the restart opens the epoch after that.
+    pub(super) fn rotate_audit_epoch(&mut self, uid: u32) -> Result<(), Refusal> {
+        let policy_epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let now = (self.cfg.clock)().max(self.high_water);
+        let meta = Meta::new(
+            uid,
+            AuditAction::AuditKeyRotate,
+            [0; 16],
+            policy_epoch,
+            OUTCOME_ALLOWED,
+        );
+        self.commit(Event::AuditOnly { time: now }, Some(meta))?;
+        let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
+        let epoch = self.audit.epoch + 1;
+        let prev_head = self.audit.head;
+        let now = (self.cfg.clock)().max(self.high_water);
+        let receipts = self
+            .cfg
+            .receipts
+            .as_ref()
+            .map(|r| receipt_ops::Receipts::new(r, self.cfg.store_id, self.incarnation, epoch, now))
+            .transpose()?;
+        #[cfg(any(test, feature = "test-defeat-audit-rotation"))]
+        let publish = !self.cfg.defeat_skip_epoch_publication;
+        #[cfg(not(any(test, feature = "test-defeat-audit-rotation")))]
+        let publish = true;
+        if publish {
+            self.journal
+                .append(
+                    &Event::Started {
+                        time: now,
+                        epoch,
+                        audit_key: signer.public_key(),
+                        prev_head,
+                    },
+                    None,
+                )
+                .map_err(journal_refusal)?;
+        }
+        self.audit = AuditState {
+            head: genesis_hash(&self.cfg.store_id, self.incarnation, epoch, &prev_head),
+            signer,
+            epoch,
+            seq: 0,
+        };
+        if receipts.is_some() {
+            self.receipts = receipts;
+        }
+        self.high_water = self.high_water.max(now);
+        Ok(())
+    }
+}
+
 impl Runtime {
+    /// Rotates the audit signing key while core runs. Administrators only.
+    /// Returns the epochs, the new one last (ADR 0036). It is not gated by the
+    /// receipt deadline: it grants nothing, and a denied core must be able to
+    /// start an epoch (ADR 0032).
+    pub fn rotate_audit_key(&self, uid: u32) -> Result<Vec<AuditEpoch>, Refusal> {
+        let mut g = self.guard()?;
+        let r = (|| {
+            g.require_admin(uid)?;
+            g.rotate_audit_epoch(uid)
+        })();
+        if let Err(e) = r {
+            return g.refuse(uid, AuditAction::AuditKeyRotate, [0; 16], e);
+        }
+        let path = g.cfg.journal_path();
+        drop(g);
+        scan(&path, |_, _| {})
+    }
+
     fn history_caller(&self, uid: u32, verifier_too: bool) -> Result<PathBuf, Refusal> {
         let g = self.guard()?;
         let allowed = g.receipt_shipper(uid).is_ok()

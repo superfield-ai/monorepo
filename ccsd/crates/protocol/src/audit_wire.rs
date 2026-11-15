@@ -282,6 +282,7 @@ mod tests {
         round(Message::ShipperAck { sequence: 12 });
         round(Message::AuditStatusRequest);
         round(Message::AuditEpochsRequest);
+        round(Message::AuditKeyRotate);
         round(Message::AuditHistoryPull {
             epoch: 2,
             after: 5,

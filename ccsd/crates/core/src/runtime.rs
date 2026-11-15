@@ -265,6 +265,11 @@ pub struct Config {
     /// Test-only: `migrate_receive` skips the enrollment token expiry check.
     #[cfg(any(test, feature = "test-defeat-enrollment-expiry"))]
     pub defeat_enrollment_expiry: bool,
+    /// Test-only: a live audit key rotation does not journal the new epoch's
+    /// key, so nothing publishes it (ADR 0036). The defeat run of
+    /// `audit_rotation_tests.rs`.
+    #[cfg(any(test, feature = "test-defeat-audit-rotation"))]
+    pub defeat_skip_epoch_publication: bool,
     /// Test-only: `rotation_start` skips the administrator and `Rotate` policy
     /// check. The defeat run of `tests/rotation_process.rs` sets it (feature
     /// `test-defeat-rotation-policy`, this crate's own dev-dependency).
@@ -481,6 +486,8 @@ impl Config {
             defeat_provider_validator: false,
             #[cfg(any(test, feature = "test-defeat-enrollment-expiry"))]
             defeat_enrollment_expiry: false,
+            #[cfg(any(test, feature = "test-defeat-audit-rotation"))]
+            defeat_skip_epoch_publication: false,
             #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
             defeat_app_jwt_check: false,
             #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
