@@ -54,6 +54,7 @@ fn sf(args: &[&str], socket: &Path, state: &Path) -> Output {
         .env_remove("SF_HARNESS_NAME")
         .env_remove("SF_HARNESS_INSTALLATION_ID")
         .env_remove("SF_HARNESS_VERSION")
+        .env_remove("SF_PAYMENT_INSTRUMENT")
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -127,11 +128,13 @@ fn sf_signs_with_a_separate_device_key_shows_the_terms_and_accepts_only_on_comma
         .success());
     let _ = std::fs::remove_file(&prices);
     let data = std::env::temp_dir().join(format!("sf-credit-data-{}", uuid::Uuid::new_v4()));
-    let (child, port) = common::spawn_ready(
-        platform(&pg)
-            .env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", &data),
-    );
+    let provider = common::provider::Provider::start();
+    provider.verify_token("tok-sf-e2e-one", "card-sf-e2e-one");
+    let mut api = platform(&pg);
+    api.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", &data);
+    provider.configure(&mut api);
+    let (child, port) = common::spawn_ready(&mut api);
     let _api = Api(child);
     let origin = format!("http://127.0.0.1:{port}");
     let ccsd = Ccsd::start();
@@ -200,11 +203,20 @@ fn sf_signs_with_a_separate_device_key_shows_the_terms_and_accepts_only_on_comma
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("sf eligibility"));
 
-    // sf asks for the decision with its own device key. It shows the terms and accepts nothing.
+    // Without a verified payment instrument sf is told it pays as it goes, however good the other signals.
     let mut args = vec!["eligibility"];
     args.extend(HARNESS);
     let shown = sf_ok(&args, &ccsd.socket, &one);
-    assert!(shown.starts_with("eligible: score 3 of 3"), "{shown}");
+    assert!(shown.starts_with("not eligible: score 3 of 4"), "{shown}");
+    assert!(shown.contains("payment_instrument missing"), "{shown}");
+
+    // sf asks for the decision with its own device key and the instrument token. It shows the terms and
+    // accepts nothing.
+    let mut args = vec!["eligibility"];
+    args.extend(HARNESS);
+    args.extend(["--payment-instrument", "tok-sf-e2e-one"]);
+    let shown = sf_ok(&args, &ccsd.socket, &one);
+    assert!(shown.starts_with("eligible: score 4 of 4"), "{shown}");
     assert!(shown.contains("advance of up to 10.00 USD"), "{shown}");
     assert!(shown.contains("advance-terms-v1"), "{shown}");
     assert!(shown.contains("repayable advance"), "{shown}");
@@ -251,9 +263,11 @@ fn sf_signs_with_a_separate_device_key_shows_the_terms_and_accepts_only_on_comma
     std::fs::write(&two, doc.to_string()).unwrap();
     let mut args = vec!["eligibility"];
     args.extend(HARNESS);
+    args.extend(["--payment-instrument", "tok-sf-e2e-one"]);
     let shown = sf_ok(&args, &ccsd.socket, &two);
-    assert!(shown.starts_with("not eligible: score 1 of 3"), "{shown}");
+    assert!(shown.starts_with("not eligible: score 1 of 4"), "{shown}");
     assert!(shown.contains("device reused"), "{shown}");
+    assert!(shown.contains("payment_instrument reused"), "{shown}");
     assert!(shown.contains(&format!("{origin}/billing/")), "{shown}");
     let out = sf(&["accept-advance"], &ccsd.socket, &two);
     assert_eq!(out.status.code(), Some(1));

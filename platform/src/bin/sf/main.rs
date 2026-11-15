@@ -6,7 +6,7 @@
 //! sf login [--ccsd-socket PATH] [--state PATH]
 //! sf whoami [--ccsd-socket PATH] [--state PATH]
 //! sf recover <new-pairing-url> [--ccsd-socket PATH] [--state PATH]
-//! sf eligibility [--harness-name N --harness-installation ID --harness-version V] [--ccsd-socket PATH] [--state PATH]
+//! sf eligibility [--harness-name N --harness-installation ID --harness-version V] [--payment-instrument TOKEN] [--ccsd-socket PATH] [--state PATH]
 //! sf accept-advance [--amount USD] [--ccsd-socket PATH] [--state PATH]
 //! ```
 //!
@@ -43,7 +43,8 @@
 //! policy"). The development-device key is a second CCSD key, never the agent key. CCSD creates it once, and the
 //! state file remembers its ID across re-pairings. `sf` has CCSD sign the device challenge with it, sends the
 //! harness details from `--harness-name`, `--harness-installation`, and `--harness-version` (or `SF_HARNESS_NAME`,
-//! `SF_HARNESS_INSTALLATION_ID`, `SF_HARNESS_VERSION`), and prints the advance terms or the billing page. It
+//! `SF_HARNESS_INSTALLATION_ID`, `SF_HARNESS_VERSION`), sends the token of the person's verified payment
+//! instrument from `--payment-instrument` (or `SF_PAYMENT_INSTRUMENT`) for the payment provider to check, and prints the advance terms or the billing page. It
 //! accepts nothing.
 //!
 //! `sf accept-advance [--amount USD]` takes the advance the last `sf eligibility` offered. It is the only
@@ -77,7 +78,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> [--recovery-key PATH] | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf agent restore <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|prove|rotate|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> [--recovery-key PATH] | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf agent restore <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|prove|rotate|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] [--payment-instrument TOKEN] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -128,6 +129,7 @@ struct Args {
     harness_name: Option<String>,
     harness_installation: Option<String>,
     harness_version: Option<String>,
+    payment_instrument: Option<String>,
     amount: Option<String>,
     key: Option<PathBuf>,
     recovery_key: Option<PathBuf>,
@@ -155,6 +157,7 @@ fn parse(args: &[String]) -> R<Args> {
         harness_name: None,
         harness_installation: None,
         harness_version: None,
+        payment_instrument: None,
         amount: None,
         key: None,
         recovery_key: None,
@@ -177,6 +180,7 @@ fn parse(args: &[String]) -> R<Args> {
             "--harness-name" => out.harness_name = Some(value(a)?),
             "--harness-installation" => out.harness_installation = Some(value(a)?),
             "--harness-version" => out.harness_version = Some(value(a)?),
+            "--payment-instrument" => out.payment_instrument = Some(value(a)?),
             "--amount" => out.amount = Some(value(a)?),
             "--key" => out.key = Some(value(a)?.into()),
             "--recovery-key" => out.recovery_key = Some(value(a)?.into()),
@@ -313,7 +317,10 @@ fn run(args: &[String]) -> R<()> {
                         .or_else(|| env("SF_HARNESS_INSTALLATION_ID")),
                     version: a.harness_version.or_else(|| env("SF_HARNESS_VERSION")),
                 };
-                eligibility(a.socket, &path, &harness)
+                let instrument = a
+                    .payment_instrument
+                    .or_else(|| env("SF_PAYMENT_INSTRUMENT"));
+                eligibility(a.socket, &path, &harness, instrument.as_deref())
             } else {
                 accept_advance(a.socket, &path, a.amount.as_deref())
             }
@@ -1843,7 +1850,12 @@ fn parse_amount(text: &str) -> Option<u64> {
 }
 
 /// Ask for the decision, and print the terms or the billing page. Nothing is accepted.
-fn eligibility(socket: Option<PathBuf>, path: &std::path::Path, harness: &Harness) -> R<()> {
+fn eligibility(
+    socket: Option<PathBuf>,
+    path: &std::path::Path,
+    harness: &Harness,
+    instrument: Option<&str>,
+) -> R<()> {
     let mut st = live_session(socket.clone(), path)?;
     let (Some(origin), Some(agent), Some(token)) =
         (st.origin.clone(), st.agent_id.clone(), st.token.clone())
@@ -1897,6 +1909,9 @@ fn eligibility(socket: Option<PathBuf>, path: &std::path::Path, harness: &Harnes
     if let Some(h) = harness.json() {
         request["harness"] = h;
     }
+    if let Some(token) = instrument {
+        request["instrument"] = serde_json::json!({ "token": token });
+    }
     let d = http.call(
         "POST",
         "/v1/billing/eligibility",
@@ -1906,7 +1921,7 @@ fn eligibility(socket: Option<PathBuf>, path: &std::path::Path, harness: &Harnes
     if d.status != 200 {
         return Err(billing_refusal("the eligibility decision", &d));
     }
-    let signals = ["browser", "device", "harness"]
+    let signals = ["browser", "device", "harness", "payment_instrument"]
         .iter()
         .map(|k| {
             format!(
