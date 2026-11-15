@@ -189,6 +189,16 @@ fn platform_cmd(
     provider: &Provider,
     defeat: Option<&str>,
 ) -> Command {
+    let mut cmd = platform_base(pg, db, data_dir, defeat);
+    cmd.env("PLATFORM_TASK_CATALOG", &provider.catalog)
+        .env("PLATFORM_TASK_FASTENV_SOCKET", &provider.socket)
+        .env("PLATFORM_TASK_FASTENV_TOKEN_FILE", &provider.token)
+        .env("PLATFORM_TASK_VOLUME_ROOT", &provider.volumes);
+    cmd
+}
+
+/// The Platform binary on `db`, with no task provider named.
+fn platform_base(pg: &TestPg, db: &str, data_dir: &Path, defeat: Option<&str>) -> Command {
     let exe = if defeat.is_some() {
         common::defeat::build()
     } else {
@@ -210,10 +220,6 @@ fn platform_cmd(
             "PLATFORM_DB_TIMEOUT_SECS",
             melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
         )
-        .env("PLATFORM_TASK_CATALOG", &provider.catalog)
-        .env("PLATFORM_TASK_FASTENV_SOCKET", &provider.socket)
-        .env("PLATFORM_TASK_FASTENV_TOKEN_FILE", &provider.token)
-        .env("PLATFORM_TASK_VOLUME_ROOT", &provider.volumes)
         .env("PLATFORM_TASK_DEADLINE_GRACE_SECS", "3")
         .env("PLATFORM_DISPATCH_CLAIM_TTL_SECS", TTL.to_string())
         // No sweep: every dispatch step here is one the test takes.
@@ -226,23 +232,27 @@ fn platform_cmd(
 }
 
 fn start_api(pg: &TestPg, db: &str, provider: &Provider, defeat: Option<&str>) -> Api {
+    start_api_with(pg, db, &|data_dir| {
+        platform_cmd(pg, db, data_dir, provider, defeat)
+    })
+}
+
+/// As `start_api`, with the Platform command built by `mk` from the data directory.
+fn start_api_with(pg: &TestPg, db: &str, mk: &dyn Fn(&Path) -> Command) -> Api {
     let dir = Dir::new(db);
     let data_dir = dir.0.join("data");
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
         .unwrap();
-    let out = platform_cmd(pg, db, &data_dir, provider, defeat)
-        .arg("seed")
-        .output()
-        .unwrap();
+    let out = mk(&data_dir).arg("seed").output().unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     load_prices(pg, db, &dir);
-    let (child, port) = common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, provider, defeat));
+    let (child, port) = common::spawn_ready(&mut mk(&data_dir));
     Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
@@ -1338,4 +1348,304 @@ fn defeat_run_without_reconnect_a_dropped_socket_strands_the_task() {
     provider.fixture.finish(&op, 0);
     let status = settle(&api, &a, &id, &["succeeded"], 12);
     assert_ne!(status, "succeeded", "no reconnect, no outcome");
+}
+
+// ---- a task on the real fastenv serve, read through the public API (feature `platform-task-program-output-in-task-log`) ----
+
+use std::io::Read as _;
+
+/// The shipped `fastenv` binary, built once.
+fn fastenv_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = Command::new(cargo)
+            .args([
+                "build",
+                "-q",
+                "-p",
+                "fastenv",
+                "--bin",
+                "fastenv",
+                "--message-format=json",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for fastenv");
+        assert!(out.status.success(), "cargo build -p fastenv failed");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        PathBuf::from(
+            stdout
+                .lines()
+                .filter_map(|l| l.split("\"executable\":\"").nth(1))
+                .filter_map(|r| r.split('"').next())
+                .find(|p| p.ends_with("/fastenv"))
+                .expect("cargo reported no fastenv executable"),
+        )
+    })
+    .clone()
+}
+
+const REAL_PRINCIPAL: &str = "platform-worker";
+
+/// A real `fastenv serve` with the installed launcher, its domain watchdog, the operator socket, the pinned image
+/// from a local authorized registry stand-in, and (when `capture` is set) the `capture` section.
+struct RealFastenv {
+    child: Child,
+    watchdog: Child,
+    dir: PathBuf,
+    v1: PathBuf,
+    operator: PathBuf,
+    cfg: PathBuf,
+    catalog: PathBuf,
+    volumes: PathBuf,
+    _registry: melt_runtime::testregistry::RegistryStandIn,
+}
+
+impl Drop for RealFastenv {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.watchdog.kill();
+        let _ = self.watchdog.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl RealFastenv {
+    /// `None` where this host delegates no cgroup subtree (the caller names that as not run).
+    #[allow(clippy::zombie_processes)]
+    fn start(tag: &str, capture: Option<u64>) -> Option<RealFastenv> {
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!(
+            "tr-{tag}-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().to_string()[..6]
+        ));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        }
+        // A short directory: a socket address holds 107 bytes.
+        let rd = base.join(format!(
+            "rg-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().to_string()[..6]
+        ));
+        std::fs::create_dir_all(&rd).unwrap();
+        let mut reg = melt_runtime::testregistry::RegistryStandIn::start(&rd).unwrap();
+        reg.remove_on_drop(rd.clone());
+        let layer = melt_runtime::testregistry::job_root_layer(&["/bin/sh"]).unwrap();
+        let served = reg.serve("r/t", &layer).unwrap();
+        let unserved = format!("sha256:{}", "ab".repeat(32));
+        let mut config = json!({
+            "state_dir": dir.join("op"),
+            "controllers": {REAL_PRINCIPAL: {
+                "ops": ["create","prepare","activate","stop","remove","status","operation","capabilities","events","logs"],
+                "deployments": ["platform-tasks"],
+                "images": [served, unserved],
+                "profiles": ["native-worker"],
+                "ceilings": {"memory_bytes": 1u64 << 40, "cpus": 8_000, "pids": 4_096,
+                             "disk_bytes": 1u64 << 40, "wall_clock_secs": 86_400},
+                "job_prefix": "op-", "job_max_ttl_secs": 3600,
+            }},
+            "images": {
+                "cache_dir": dir.join("cache"), "registry_socket": reg.socket(), "policy_revision": 1,
+                "principals": {REAL_PRINCIPAL: ["r/t"]},
+                "max_bytes": 1u64 << 30, "max_files": 100_000, "max_secs": 120,
+            },
+        });
+        if let Some(bound) = capture {
+            config["capture"] = json!({"max_raw_bytes": bound});
+        }
+        let cfg = dir.join("operator.json");
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        let watchdog = Command::new(fastenv_bin())
+            .arg("watchdog")
+            .arg("--wire-config")
+            .arg(&cfg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let v1 = dir.join("v1.sock");
+        let operator = dir.join("op").join("operator").join("operator.sock");
+        let mut child = Command::new(fastenv_bin())
+            .arg("serve")
+            .arg("--wire-config")
+            .arg(&cfg)
+            .arg("--wire-socket")
+            .arg(&v1)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !(operator.exists() && v1.exists()) {
+            if let Some(st) = child.try_wait().unwrap() {
+                let mut err = String::new();
+                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                if err.contains("delegated") {
+                    eprintln!(
+                        "not run: a real fastenv serve needs a delegated cgroup subtree: {err}"
+                    );
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return None;
+                }
+                panic!("fastenv serve exited {st}: {err}");
+            }
+            if std::time::Instant::now() >= until {
+                let _ = child.kill();
+                let mut err = String::new();
+                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                panic!("fastenv serve opened no sockets: {err}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        // The catalog names the digest the registry serves, and its task prints a marker on each stream.
+        let d = served.strip_prefix("sha256:").unwrap();
+        let catalog = dir.join("catalog.json");
+        std::fs::write(
+            &catalog,
+            format!(
+                r#"{{"operations":{{"print":{{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                    "command":["/bin/sh","-c","echo OUT-public-marker; echo ERR-public-marker >&2; exit 0"],
+                    "memory_bytes":268435456,"pids":64,"deadline_secs":60}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let volumes = dir.join("vols");
+        std::fs::create_dir_all(&volumes).unwrap();
+        Some(RealFastenv {
+            child,
+            watchdog,
+            dir,
+            v1,
+            operator,
+            cfg,
+            catalog,
+            volumes,
+            _registry: reg,
+        })
+    }
+
+    /// The Platform binary as a controller that holds one grant per task through the operator socket.
+    fn platform_cmd(&self, pg: &TestPg, db: &str, data_dir: &Path) -> Command {
+        let mut cmd = platform_base(pg, db, data_dir, None);
+        cmd.env("PLATFORM_TASK_CATALOG", &self.catalog)
+            .env("PLATFORM_TASK_FASTENV_SOCKET", &self.v1)
+            .env("PLATFORM_TASK_FASTENV_OPERATOR_SOCKET", &self.operator)
+            .env("PLATFORM_TASK_FASTENV_PRINCIPAL", REAL_PRINCIPAL)
+            .env("PLATFORM_TASK_VOLUME_ROOT", &self.volumes);
+        cmd
+    }
+
+    /// Enroll the Platform process (by pid) as the controller, through the real verb.
+    fn enroll(&self, pid: u32) {
+        let o = Command::new(fastenv_bin())
+            .arg("enroll-controller")
+            .arg("--wire-config")
+            .arg(&self.cfg)
+            .args(["--principal", REAL_PRINCIPAL])
+            .args(["--pid", &pid.to_string()])
+            .arg("--out")
+            .arg(self.dir.join("shared.token"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// The pid of the worker process the API spawned, read from the kernel's child list.
+fn worker_pid(api: u32) -> u32 {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let kids =
+            std::fs::read_to_string(format!("/proc/{api}/task/{api}/children")).unwrap_or_default();
+        if let Some(pid) = kids.split_whitespace().next().and_then(|p| p.parse().ok()) {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the API has no worker child"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What a run of the catalog task `print` shows through the public API.
+struct RealRun {
+    /// Project A's `task.log` artifact body.
+    log: String,
+    /// Project B's status for A's request, and for A's `task.log`.
+    other_request: u16,
+    other_log: u16,
+}
+
+/// Run `print` for project A on a real fastenv serve and read `task.log` through the public API. `None` where this
+/// host cannot run a real serve.
+fn real_run(tag: &str, capture: Option<u64>) -> Option<RealRun> {
+    let fastenv = RealFastenv::start(tag, capture)?;
+    let pg = melt_runtime::testpg::start();
+    let db = format!("task_real_{tag}");
+    let mut api = start_api_with(&pg, &db, &|d| fastenv.platform_cmd(&pg, &db, d));
+    // The dispatcher, so the process that asks for grants and starts jobs, is the API's worker child.
+    fastenv.enroll(worker_pid(api.child.id()));
+    let scratch = Dir::new(&db);
+    let (a, sha_a) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    let (b, _) = tenant_with_task_project(&api, &scratch, "bravo\n");
+    prepay(&mut api, &a.tenant, 10_000);
+    let (ida, _, _) = filed(submit_task(&api, &a, "tr-1", &sha_a, "print"));
+    let status = settle(&api, &a, &ida, &["succeeded", "failed"], 120);
+    let res = get(&api, &a, &format!("/v1/requests/{ida}/results")).json();
+    assert_eq!(status, "succeeded", "{res}");
+    let log = get(&api, &a, &format!("/v1/requests/{ida}/artifacts/task.log"));
+    assert_eq!(log.status, 200, "{}", log.body);
+    let other_request = get(&api, &b, &format!("/v1/requests/{ida}")).status;
+    let other_log = get(&api, &b, &format!("/v1/requests/{ida}/artifacts/task.log")).status;
+    Some(RealRun {
+        log: log.body,
+        other_request,
+        other_log,
+    })
+}
+
+/// The task's program output is in `task.log` fetched through the public API on a real fastenv serve with the
+/// installed launcher and the capture section, and another project's request for it is a 404.
+#[test]
+fn real_fastenv_a_tasks_program_output_is_in_task_log_through_the_public_api_and_another_project_gets_404(
+) {
+    let Some(r) = real_run("cap", Some(16 * 1024)) else {
+        return;
+    };
+    assert!(
+        r.log.contains("OUT-public-marker"),
+        "stdout is in task.log: {:?}",
+        r.log
+    );
+    assert!(
+        r.log.contains("ERR-public-marker"),
+        "stderr is in task.log: {:?}",
+        r.log
+    );
+    assert_eq!(r.other_request, 404);
+    assert_eq!(r.other_log, 404);
+}
+
+/// Defeat run: with no `capture` section the same task succeeds and its `task.log` holds no marker.
+#[test]
+fn defeat_run_real_fastenv_with_no_capture_section_the_public_task_log_holds_no_program_output() {
+    let Some(r) = real_run("nocap", None) else {
+        return;
+    };
+    assert!(
+        !r.log.contains("OUT-public-marker") && !r.log.contains("ERR-public-marker"),
+        "{:?}",
+        r.log
+    );
 }
