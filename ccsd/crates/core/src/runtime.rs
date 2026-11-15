@@ -126,7 +126,10 @@ pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{
     release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
 };
-pub use team_ops::{ApprovalOutcome, ExportGrant, TeamRequestSpec, MAX_PENDING_APPROVALS};
+pub use team_ops::{
+    requester_of, ApprovalOutcome, ExportGrant, PendingRequest, TeamRequestSpec,
+    MAX_PENDING_APPROVALS,
+};
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
 /// and says provider policy and job deadline cap it further. This subset also

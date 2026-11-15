@@ -288,6 +288,9 @@ pub enum SourceFault {
     /// A file source's path refuses the monitor's read permission. The cursor
     /// does not move, even over bytes an open descriptor could still serve.
     PermissionLost,
+    /// A capture adapter was pointed at a file of another layout than the one
+    /// it declares, or a source type this build has no adapter for.
+    UnsupportedSource,
 }
 
 impl std::fmt::Display for SourceFault {
@@ -306,6 +309,7 @@ impl std::fmt::Display for SourceFault {
             SourceFault::Closed => "closed",
             SourceFault::SourceMissing => "source-missing",
             SourceFault::PermissionLost => "permission-lost",
+            SourceFault::UnsupportedSource => "unsupported-source",
         };
         f.write_str(s)
     }

@@ -8,10 +8,17 @@
 //! ccsd-approver sign --id ID --key FILE --request FILE --payload FILE
 //!     [--current-payload FILE] --out FILE [--yes]
 //! ccsd-approver bundle --request FILE --payload FILE --sig FILE ... --out FILE
+//! ccsd-approver fetch --socket PATH --out-dir DIR
+//! ccsd-approver fetch-roster --socket PATH --out FILE
 //! ```
 //!
-//! It reads and writes files and never opens core's socket, so an approver key
-//! never has to sit on the core host. `keygen` writes a software key (mode
+//! Every command but `fetch` and `fetch-roster` reads and writes files and
+//! never opens core's socket, so an approver key never has to sit on the core
+//! host. `fetch` reads the pending requests from core's socket (wire types
+//! 119 and 120) and writes `OPID.request` and `OPID.payload` (mode 0600, never
+//! overwriting) into `--out-dir`, ready for `show` and `sign`. `fetch-roster`
+//! writes the canonical roster. Core takes both only from an `--admin` UID, as
+//! the caller's kernel identity. The key is never read or sent by either. `keygen` writes a software key (mode
 //! 0600, never overwriting) and prints the public key for the roster. `show`
 //! verifies that the payload hashes to the signed digest and prints every
 //! security-relevant field, and for a policy payload the canonical rules and
@@ -38,7 +45,9 @@ const USAGE: &str = "usage:
   ccsd-approver roster --store HEX32 --epoch N --threshold M --entry ID:PUBKEY_HEX [--entry ...] [--revoked ID ...] --out FILE
   ccsd-approver show --request FILE --payload FILE [--current-payload FILE]
   ccsd-approver sign --id ID --key FILE --request FILE --payload FILE [--current-payload FILE] --out FILE [--yes]
-  ccsd-approver bundle --request FILE --payload FILE --sig FILE [--sig FILE ...] --out FILE";
+  ccsd-approver bundle --request FILE --payload FILE --sig FILE [--sig FILE ...] --out FILE
+  ccsd-approver fetch --socket PATH --out-dir DIR
+  ccsd-approver fetch-roster --socket PATH --out FILE";
 
 enum Failure {
     Usage(String),
@@ -252,8 +261,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let revoked = a.all("--revoked");
             let mut entries = Vec::new();
             for e in a.all("--entry") {
+                // The key is hex and has no colon, so the LAST colon splits:
+                // an id may hold one (`uid:1000`, the id core binds for a requester).
                 let (id, pk) = e
-                    .split_once(':')
+                    .rsplit_once(':')
                     .ok_or(Usage("--entry is ID:PUBKEY_HEX".into()))?;
                 let public_key = hex::decode(pk)
                     .ok()
@@ -317,6 +328,45 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             write_new(&a.one("--out")?, &sig.encode())?;
             println!("signed as {id} tier=software");
             Ok(())
+        }
+        "fetch" => {
+            let client = ccsd_core::provider_client::ProviderClient::new(a.one("--socket")?);
+            let dir = a.one("--out-dir")?;
+            let items = client
+                .team_pending()
+                .map_err(|e| Fail(ccsd_core::team_client::wire_text("fetch", e)))?;
+            for (i, p) in items.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                for line in ccsd_core::team_client::write_request_files(
+                    std::path::Path::new(&dir),
+                    &p.request,
+                    &p.payload,
+                )
+                .map_err(Fail)?
+                {
+                    println!("{line}");
+                }
+            }
+            println!("pending {}", items.len());
+            Ok(())
+        }
+        "fetch-roster" => {
+            let client = ccsd_core::provider_client::ProviderClient::new(a.one("--socket")?);
+            let out = a.one("--out")?;
+            match client
+                .team_roster()
+                .map_err(|e| Fail(ccsd_core::team_client::wire_text("fetch-roster", e)))?
+            {
+                None => Err(Fail("no roster is enrolled".into())),
+                Some(bytes) => {
+                    let r = fault(Roster::decode(&bytes))?;
+                    write_new(&out, &bytes)?;
+                    print!("{}", ccsd_core::team_client::display_roster(&r));
+                    Ok(())
+                }
+            }
         }
         "bundle" => {
             let request = read(&a.one("--request")?)?;

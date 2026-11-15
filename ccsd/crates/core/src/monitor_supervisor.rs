@@ -61,6 +61,12 @@ pub enum SourceKind {
     /// The execution proxy's events over a Unix socket the monitor binds
     /// (`proxy_receiver`). `path` is the socket.
     Proxy,
+    /// A container's raw json-file stdout log (`capture_source`).
+    Container,
+    /// One CI job's raw log file (`capture_source`).
+    Ci,
+    /// One terminal capture (`script(1)` typescript, `capture_source`).
+    Terminal,
 }
 
 impl SourceKind {
@@ -69,6 +75,9 @@ impl SourceKind {
             SourceKind::File => "file",
             SourceKind::Spool => "spool",
             SourceKind::Proxy => "proxy",
+            SourceKind::Container => "container",
+            SourceKind::Ci => "ci",
+            SourceKind::Terminal => "terminal",
         }
     }
 }
@@ -163,9 +172,12 @@ pub fn spec_from_file(file: &str) -> Result<MonitorSpec, String> {
         "file" => SourceKind::File,
         "spool" => SourceKind::Spool,
         "proxy" => SourceKind::Proxy,
+        "container" => SourceKind::Container,
+        "ci" => SourceKind::Ci,
+        "terminal" => SourceKind::Terminal,
         other => {
             return Err(bad(format!(
-                "kind must be file, spool or proxy, got {other:?}"
+                "kind must be file, spool, proxy, container, ci or terminal, got {other:?}"
             )))
         }
     };

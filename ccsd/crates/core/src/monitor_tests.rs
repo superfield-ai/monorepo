@@ -1054,3 +1054,6 @@ mod lag_backpressure;
 
 #[path = "encoding_monitor_tests.rs"]
 mod encoding;
+
+#[path = "capture_source_monitor_tests.rs"]
+mod capture_sources;
