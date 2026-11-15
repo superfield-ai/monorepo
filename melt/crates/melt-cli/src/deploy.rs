@@ -45,6 +45,7 @@ use sha2::{Digest as _, Sha256};
 
 pub(crate) mod backup;
 pub(crate) mod pg_rotation;
+pub(crate) mod pg_session;
 pub(crate) mod plan;
 pub(crate) mod snapshot;
 
@@ -3358,6 +3359,17 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         return crate::compose::cli(args);
     }
     let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
+    if let [sub, file, role] = args {
+        if sub == "pg-supervise" {
+            // The detached process `melt deploy` starts for a rotation broker (feature
+            // `melt-deploy-pg-broker-session-renewal`). It returns only on an error.
+            let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+            let spec = Spec::parse(&text)?;
+            pg_session::supervise(&spec, role)?;
+            return Ok((0, String::new()));
+        }
+    }
+    pg_session::remember_spec_file(args.get(1).or(args.first()));
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
         [sub, file]
@@ -3378,7 +3390,11 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
             let r = plan::plan(&spec)?;
             Ok((r.code, join(r.lines)))
         }
-        "status" => Ok((0, join(status(&spec)?))),
+        "status" => {
+            let mut lines = status(&spec)?;
+            lines.extend(pg_rotation::status(&spec));
+            Ok((0, join(lines)))
+        }
         "stop" => Ok((0, join(stop(&spec)?))),
         "restore" => {
             let r = snapshot::restore(&spec, label.unwrap_or_default())?;

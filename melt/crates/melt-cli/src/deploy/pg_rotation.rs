@@ -37,13 +37,13 @@ use super::{DbCredentials, Fields, Spec, Workload};
 /// A database password is a Tier 1 vault entry (ccsd ADR 0008).
 const TIER: u8 = 1;
 /// A bound session lasts at most this long (runtime chapter 7, step 2).
-const SESSION_SECS: u64 = 60;
-const CCSD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const SESSION_SECS: u64 = 60;
+pub(super) const CCSD_TIMEOUT: Duration = Duration::from_secs(30);
 const PG_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// A Unix socket path holds at most 107 bytes and a NUL.
 const MAX_SOCKET_PATH: usize = 107;
-const BROKER_PROGRAM: &str = "ccsd-pg-broker";
+pub(super) const BROKER_PROGRAM: &str = "ccsd-pg-broker";
 
 /// One broker endpoint: the socket `<endpoint>/.s.PGSQL.<socket>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub struct GrantTables {
     pub except_sequences: Vec<String>,
 }
 
-fn me() -> u32 {
+pub(super) fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
     unsafe { libc::getuid() }
 }
@@ -380,16 +380,16 @@ pub(super) fn check_against_workloads(
     Ok(())
 }
 
-fn is_socket(p: &Path) -> bool {
+pub(super) fn is_socket(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket())
 }
 
 /// A listener answers on the socket now. A file left by a broker that died does not.
-fn listening(p: &Path) -> bool {
+pub(super) fn listening(p: &Path) -> bool {
     is_socket(p) && UnixStream::connect(p).is_ok()
 }
 
-fn state_dir(spec: &Spec) -> PathBuf {
+pub(super) fn state_dir(spec: &Spec) -> PathBuf {
     spec.root.join("pg-rotation")
 }
 
@@ -440,7 +440,10 @@ pub(crate) fn ensure(spec: &Spec) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     for d in &spec.pg_rotation {
         lines.push(provision(d)?);
+        // A supervisor that runs would start the broker again behind this call, so it ends first.
+        super::pg_session::stop_supervisor(spec, d);
         lines.push(start_broker(spec, d)?);
+        lines.extend(super::pg_session::ensure_supervisor(spec, d)?);
     }
     Ok(lines)
 }
@@ -631,7 +634,7 @@ fn digest_of(tag: &str) -> [u8; 32] {
     Sha256::digest(tag.as_bytes()).into()
 }
 
-fn pid_file(spec: &Spec, d: &PgRotationSpec) -> PathBuf {
+pub(super) fn pid_file(spec: &Spec, d: &PgRotationSpec) -> PathBuf {
     state_dir(spec).join(format!("{}.pid", d.role))
 }
 
@@ -650,7 +653,7 @@ fn broker_program(d: &PgRotationSpec) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(BROKER_PROGRAM))
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -681,6 +684,47 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
             d.broker.endpoint.display()
         )
     })?;
+    let child = launch(spec, d, false)?;
+    // Detached: the broker is its own process, and nothing here waits on it.
+    drop(child);
+    Ok(format!(
+        "pg_rotation {}: started ccsd-pg-broker in rotation mode at {} (pair {} and {}, group {})",
+        d.role,
+        sock.display(),
+        d.blue,
+        d.green,
+        d.group
+    ))
+}
+
+/// The tag a role's service ID and digest derive from.
+fn tag_of(d: &PgRotationSpec) -> String {
+    format!("melt-pg-rotation:{}", d.role)
+}
+
+/// The service ID and digest a role's session is bound with, which a renewal presents again.
+pub(super) fn binding_of(d: &PgRotationSpec) -> ([u8; 16], [u8; 32]) {
+    let tag = tag_of(d);
+    let mut service_id = [0u8; 16];
+    service_id.copy_from_slice(&digest_of(&tag)[..16]);
+    (service_id, digest_of(&tag))
+}
+
+/// The file that records the session the running broker was started with: `<session hex> <incarnation hex>`.
+pub(super) fn session_file(spec: &Spec, d: &PgRotationSpec) -> PathBuf {
+    state_dir(spec).join(format!("{}.session", d.role))
+}
+
+/// Bind a new CCSD session as an administrator and start the broker on it, with its socket free. Waits until the
+/// broker listens. With `replace` the broker that runs is ended after the bind succeeds, so a refused bind leaves it
+/// alone. The caller owns the returned child. The session and its incarnation are recorded for the
+/// supervisor that renews it.
+pub(super) fn launch(
+    spec: &Spec,
+    d: &PgRotationSpec,
+    replace: bool,
+) -> Result<std::process::Child, String> {
+    let sock = d.broker.path();
     let dir = state_dir(spec);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, dir.display()))?;
@@ -689,9 +733,7 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
 
     let mut incarnation = [0u8; 16];
     getrandom::fill(&mut incarnation).map_err(|e| format!("no randomness: {e}"))?;
-    let tag = format!("melt-pg-rotation:{}", d.role);
-    let mut service_id = [0u8; 16];
-    service_id.copy_from_slice(&digest_of(&tag)[..16]);
+    let (service_id, digest) = binding_of(d);
     let mut ccsd = CcsdClient::connect(&d.ccsd_socket, CCSD_TIMEOUT).map_err(|e| {
         format!(
             "pg_rotation {}: cannot reach the CCSD daemon at {}: {e}",
@@ -704,7 +746,7 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
             d.owner_uid,
             service_id,
             incarnation,
-            digest_of(&tag),
+            digest,
             &d.path,
             TIER,
             SESSION_SECS,
@@ -712,6 +754,23 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
             &d.upstream,
         )
         .map_err(|e| ccsd_failure(d, "the session bind", e))?;
+
+    if replace {
+        kill_broker(spec, d);
+        if is_socket(&sock) && !listening(&sock) {
+            let _ = fs::remove_file(&sock);
+        }
+    }
+    let record = format!("{} {}\n", hex(&session), hex(&incarnation));
+    let sf = session_file(spec, d);
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&sf)
+        .and_then(|mut f| f.write_all(record.as_bytes()))
+        .map_err(|e| format!("pg_rotation {}: {}: {e}", d.role, sf.display()))?;
 
     let log = log_file(spec, d);
     let stderr = fs::OpenOptions::new()
@@ -786,44 +845,66 @@ fn start_broker(spec: &Spec, d: &PgRotationSpec) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Detached: the broker is its own process, and nothing here waits on it.
-    drop(child);
-    Ok(format!(
-        "pg_rotation {}: started ccsd-pg-broker in rotation mode at {} (pair {} and {}, group {})",
-        d.role,
-        sock.display(),
-        d.blue,
-        d.green,
-        d.group
-    ))
+    Ok(child)
+}
+
+/// The pid in `file`, when it is a live process whose command line is `program`. A zombie is not live.
+pub(super) fn live_pid(file: &Path, program_suffix: &str) -> Option<i32> {
+    let pid = fs::read_to_string(file)
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .filter(|p| *p > 1)?;
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    cmd.split(|b| *b == 0)
+        .next()
+        .is_some_and(|a| a.ends_with(program_suffix.as_bytes()))
+        .then_some(pid)
+}
+
+/// End the broker this deploy started, if one runs, and wait until it is gone so its socket can be reused.
+pub(super) fn kill_broker(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
+    let file = pid_file(spec, d);
+    let pid = live_pid(&file, BROKER_PROGRAM)?;
+    // SAFETY: kill on a pid whose command line is the broker's, read just above.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // A reaped process has no /proc entry, and a zombie has an empty command line.
+    while fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(&file);
+    Some(pid)
+}
+
+/// What `melt deploy status` prints for each declaration: whether the broker's CCSD session is kept alive, and the
+/// failure by name when it is not.
+pub(crate) fn status(spec: &Spec) -> Vec<String> {
+    spec.pg_rotation
+        .iter()
+        .map(|d| super::pg_session::status_line(spec, d))
+        .collect()
 }
 
 /// `melt deploy stop`: end each broker this deploy started, found by its pid file and checked by its command line.
 pub(crate) fn stop(spec: &Spec) -> Vec<String> {
     let mut out = Vec::new();
     for d in &spec.pg_rotation {
-        let file = pid_file(spec, d);
-        let Some(pid) = fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| t.trim().parse::<i32>().ok())
-            .filter(|p| *p > 1)
-        else {
-            continue;
-        };
-        let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if cmd
-            .split(|b| *b == 0)
-            .next()
-            .is_some_and(|a| a.ends_with(BROKER_PROGRAM.as_bytes()))
-        {
-            // SAFETY: kill on a pid whose command line is the broker's, read just above.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        // The supervisor first, or it would start the broker again.
+        if let Some(pid) = super::pg_session::stop_supervisor(spec, d) {
+            out.push(format!(
+                "pg_rotation {}: stopped the session supervisor (pid {pid})",
+                d.role
+            ));
+        }
+        if let Some(pid) = kill_broker(spec, d) {
             out.push(format!(
                 "pg_rotation {}: stopped the broker (pid {pid})",
                 d.role
             ));
         }
-        let _ = fs::remove_file(&file);
+        super::pg_session::forget(spec, d);
     }
     out
 }
