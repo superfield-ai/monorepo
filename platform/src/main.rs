@@ -15,6 +15,7 @@ mod claims;
 mod conversation_retention;
 mod credit;
 mod dave;
+mod db_backup_sweep;
 mod defeat;
 mod deploy_executor;
 mod deploy_operator;
@@ -387,6 +388,8 @@ async fn run_api() -> BoxResult<()> {
     telemetry::sweep_interval()?;
     // The scheduled backup's settings are checked whole here, so a bad one stops the API at startup.
     let scheduled_backup = scheduled_backup::Config::from_env()?;
+    // The database backup schedule's settings are checked whole too (`db_backup_sweep.rs`).
+    let db_backup_sweep = db_backup_sweep::Config::from_env()?;
     conversation_retention::sweep_interval()?;
     registry::onboarding_purge_interval()?;
     // The open onboarding routes are rate limited per source, and the push rate per tenant.
@@ -443,6 +446,18 @@ async fn run_api() -> BoxResult<()> {
     if let Some(cfg) = scheduled_backup {
         scheduled_backup::spawn(data_root().await?, cfg, audit.clone());
     }
+    // The worker API server stays bound for as long as the API runs.
+    let _db_backup_api = match db_backup_sweep {
+        Some(cfg) => {
+            let audit = audit.clone();
+            Some(
+                tokio::task::spawn_blocking(move || db_backup_sweep::spawn(cfg, audit))
+                    .await?
+                    .map_err(|e| format!("the database backup schedule: {e}"))?,
+            )
+        }
+        None => None,
+    };
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
     let mut worker_cmd = Command::new(std::env::current_exe()?);

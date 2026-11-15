@@ -2161,3 +2161,206 @@ async fn test_proxy_process_refuses_to_start_as_another_uid() {
         "a wrong service account must not start"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Network isolation and direct-egress bypass (M2, E-04, E-05, E-12 style).
+//
+// These need the fastenv host grant: the installed `fastenv-ns` launcher puts
+// the child in a fresh network namespace with loopback and nothing else, as
+// the invoking user. Without the grant they FAIL by name and say why. They
+// never pass vacuously. The CI lane has no grant, so they are listed in
+// `ci/not-run-in-ci.tsv` and reported as NOT RUN there.
+// ---------------------------------------------------------------------------
+
+use std::path::PathBuf;
+
+/// The launcher, or a failure naming what this host lacks.
+fn launcher() -> PathBuf {
+    let path = PathBuf::from(
+        std::env::var_os("FASTENV_THROWAWAY_NS")
+            .unwrap_or_else(|| "/usr/local/libexec/fastenv/fastenv-ns".into()),
+    );
+    let said = Command::new(&path)
+        .arg("probe")
+        .env_clear()
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    assert_eq!(
+        said,
+        "ok",
+        "NOT RUN: this test needs the fastenv host grant (launcher {} said {said:?}); \
+         run `fastenv doctor`",
+        path.display()
+    );
+    path
+}
+
+/// Runs `script` (python3) as the child: in the launcher's own network
+/// namespace when `isolated`, otherwise as a plain process. Returns stdout.
+fn run_child(isolated: bool, script: &str, env: &[(&str, &str)], argv_extra: &[&str]) -> String {
+    let out = if isolated {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Command::new(launcher());
+        c.args(["run", "--root"]).arg(root.path());
+        for d in ["/usr", "/bin", "/lib", "/lib64"] {
+            if std::path::Path::new(d).exists() {
+                c.args(["--bind", d, d, "ro"]);
+            }
+        }
+        c.args(["--cwd", "/", "--", "/usr/bin/python3", "-c", script])
+            .args(argv_extra)
+            .env_clear()
+            .envs(env.iter().copied());
+        c.output().unwrap()
+    } else {
+        Command::new("/usr/bin/python3")
+            .args(["-c", script])
+            .args(argv_extra)
+            .env_clear()
+            .envs(env.iter().copied())
+            .output()
+            .unwrap()
+    };
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A host-loopback listener that counts the connections it accepts.
+async fn observer() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n2 = Arc::clone(&n);
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = l.accept().await {
+            n2.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (addr, n)
+}
+
+/// Tries each target and prints CONNECTED or FAILED for it.
+const EGRESS_PROBE: &str = r#"
+import socket, sys
+for spec in sys.argv[1:]:
+    host, port = spec.rsplit(":", 1)
+    s = socket.socket(); s.settimeout(2)
+    try:
+        s.connect((host, int(port))); print("CONNECTED", spec)
+    except Exception as e:
+        print("FAILED", spec, type(e).__name__)
+"#;
+
+#[tokio::test]
+async fn test_e04_the_isolated_child_has_no_direct_route_to_the_observer_or_any_address() {
+    let (addr, hits) = observer().await;
+    let loopback = addr.to_string();
+    // A documentation address: nothing answers, and no packet leaves the host
+    // in the control run, which targets only the loopback observer.
+    let elsewhere = "203.0.113.9:80";
+    let out = tokio::task::spawn_blocking({
+        let (l, e) = (loopback.clone(), elsewhere.to_string());
+        move || run_child(true, EGRESS_PROBE, &[("PATH", "/usr/bin:/bin")], &[&l, &e])
+    })
+    .await
+    .unwrap();
+    assert!(out.contains(&format!("FAILED {loopback}")), "{out}");
+    assert!(out.contains(&format!("FAILED {elsewhere}")), "{out}");
+    assert!(!out.contains("CONNECTED"), "{out}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the observer was reached");
+}
+
+#[tokio::test]
+async fn test_defeat_run_without_isolation_the_same_child_reaches_the_observer() {
+    // The control. It proves the probe and the observer work, so the isolated
+    // run's refusal is the isolation's doing and not a broken probe.
+    let (addr, hits) = observer().await;
+    let loopback = addr.to_string();
+    let out = tokio::task::spawn_blocking({
+        let l = loopback.clone();
+        move || run_child(false, EGRESS_PROBE, &[("PATH", "/usr/bin:/bin")], &[&l])
+    })
+    .await
+    .unwrap();
+    assert!(out.contains(&format!("CONNECTED {loopback}")), "{out}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// What the child can learn about core and the proxy process.
+const REACH_PROBE: &str = r#"
+import os, socket, sys
+core, pid = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(core); print("CONNECTED core-socket")
+except Exception as e:
+    print("FAILED core-socket", type(e).__name__)
+try:
+    open("/proc/%s/environ" % pid, "rb").read(); print("READ proxy-environ")
+except Exception as e:
+    print("FAILED proxy-environ", type(e).__name__)
+try:
+    open("/proc/%s/cmdline" % pid, "rb").read(); print("READ proxy-cmdline")
+except Exception as e:
+    print("FAILED proxy-cmdline", type(e).__name__)
+print("ENV", sorted(os.environ.items()))
+print("ARGV", sys.argv)
+"#;
+
+#[tokio::test]
+async fn test_e05_the_isolated_child_cannot_reach_core_or_the_proxy_and_holds_only_a_handle() {
+    let harness = TestHarness::setup_at(false, real_now()).await;
+    let (upstream, ca) = tls_upstream().await;
+    let p = start_proxy_process(&harness, upstream.addr, &ca);
+    let core = harness.core_socket.to_string_lossy().into_owned();
+    let pid = p.child.id().to_string();
+    // The child's inputs are a handle and public configuration. The credential
+    // is held by the proxy process alone.
+    let handle = "HANDLE-opaque-run-handle-4f1c";
+    let out = tokio::task::spawn_blocking({
+        let (core, pid) = (core.clone(), pid.clone());
+        move || {
+            run_child(
+                true,
+                REACH_PROBE,
+                &[("PATH", "/usr/bin:/bin"), ("CCSD_HANDLE", handle)],
+                &[&core, &pid],
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.contains("FAILED core-socket"), "{out}");
+    assert!(out.contains("FAILED proxy-environ"), "{out}");
+    assert!(out.contains("FAILED proxy-cmdline"), "{out}");
+    assert!(
+        !out.contains("CONNECTED") && !out.contains("READ "),
+        "{out}"
+    );
+    // The transcript, the child's argv and its environment hold no credential.
+    assert!(!out.contains("SYNTHETIC-TOKEN"), "{out}");
+    assert!(!contains(out.as_bytes(), TEST_SECRET));
+    // The proxy process still serves from outside the child's reach.
+    assert!(process_request(&p).await.starts_with("HTTP/1.1 200 OK"));
+}
+
+#[tokio::test]
+async fn test_defeat_run_the_transcript_scan_detects_a_credential_in_the_child_inputs() {
+    let secret = std::str::from_utf8(TEST_SECRET).unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        run_child(
+            false,
+            REACH_PROBE,
+            &[("PATH", "/usr/bin:/bin"), ("LEAKED", secret)],
+            &["/nonexistent", "1"],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        contains(out.as_bytes(), TEST_SECRET),
+        "the scan must see a credential placed in the child's environment"
+    );
+}

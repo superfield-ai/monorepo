@@ -376,7 +376,7 @@ The tier each path was observed at. All evidence is advisory. One path ran nativ
 | `melt deploy backup` on a native spec | Fixture provider (`native_job_fixture`) on a unix socket, rootless Postgres | The command line, the provider wire protocol, the deploy before it, the health check and one provider job per tool are real. The fixture's operator thread runs each tool job's command as a real Postgres program against the test cluster, so the snapshot is really verified. No container, image or fastenv server ran. |
 | `melt deploy backup-worker` as a process, with its environment and certificate files | Not observed | No test starts the command. Its loop and handlers are the ones the end-to-end test runs. Its environment parsing and QUIC connection from files are not run by a test. |
 
-Not run, and why. No API server process in this tree binds with `bind_with_schedule_sweep` yet: it is the call an app's API server makes. The off-host copy is out of scope.
+Not run, and why. No API server process in this tree binds with `bind_with_schedule_sweep`. The Platform API server binds `WorkerApiServer::bind` and runs the same sweep loop itself, so it can audit each fired window (`platform/src/db_backup_sweep.rs`). No test runs `melt deploy backup-worker` against that server yet (`platform-db-backup-sweep-restores-end-to-end`). The off-host copy is out of scope.
 
 ## Limits
 
