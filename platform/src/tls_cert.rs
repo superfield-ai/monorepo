@@ -207,7 +207,9 @@ fn read_leaf(chain_pem: &[u8]) -> Result<(OffsetDateTime, Vec<String>)> {
                     GeneralName::DNSName(d) => names.push((*d).to_string()),
                     // A host with no DNS name is reached by address, so its certificate names the address.
                     GeneralName::IPAddress(b) => match b.len() {
-                        4 => names.push(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()),
+                        4 => {
+                            names.push(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string())
+                        }
                         16 => {
                             let mut o = [0u8; 16];
                             o.copy_from_slice(b);

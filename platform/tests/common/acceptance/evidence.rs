@@ -75,7 +75,8 @@ pub fn refusals(r: &Record) -> Vec<String> {
     }
     if r.authority == Authority::InProcess {
         why.push(
-            "the authority was made inside the test process, not by the operator `cert` commands".into(),
+            "the authority was made inside the test process, not by the operator `cert` commands"
+                .into(),
         );
     }
     match r.served_chain.as_slice() {
@@ -222,7 +223,16 @@ fn pem_blocks(text: &str) -> Vec<String> {
 /// What `openssl x509` says about one PEM certificate.
 pub fn describe_pem(pem: &str) -> Result<Cert, String> {
     let text = openssl(
-        &["x509", "-noout", "-subject", "-issuer", "-serial", "-enddate", "-fingerprint", "-sha256"],
+        &[
+            "x509",
+            "-noout",
+            "-subject",
+            "-issuer",
+            "-serial",
+            "-enddate",
+            "-fingerprint",
+            "-sha256",
+        ],
         pem.as_bytes(),
     )?;
     let field = |k: &str| -> String {
@@ -243,9 +253,19 @@ pub fn describe_pem(pem: &str) -> Result<Cert, String> {
 
 /// Connect to `addr:port` the way an outside client does, take the chain the edge serves, and verify its leaf
 /// against the authority file `ca` for `addr`. Returns the chain (leaf first) and whether the leaf verified.
-pub fn observe(addr: &str, port: u16, ca: &Path, scratch: &Path) -> Result<(Vec<Cert>, bool), String> {
+pub fn observe(
+    addr: &str,
+    port: u16,
+    ca: &Path,
+    scratch: &Path,
+) -> Result<(Vec<Cert>, bool), String> {
     let shown = openssl(
-        &["s_client", "-connect", &format!("{addr}:{port}"), "-showcerts"],
+        &[
+            "s_client",
+            "-connect",
+            &format!("{addr}:{port}"),
+            "-showcerts",
+        ],
         b"",
     )?;
     let blocks = pem_blocks(&shown);
@@ -264,7 +284,11 @@ pub fn observe(addr: &str, port: u16, ca: &Path, scratch: &Path) -> Result<(Vec<
             "verify",
             "-CAfile",
             ca.to_str().unwrap(),
-            if is_ip { "-verify_ip" } else { "-verify_hostname" },
+            if is_ip {
+                "-verify_ip"
+            } else {
+                "-verify_hostname"
+            },
             addr,
             leaf_file.to_str().unwrap(),
         ],

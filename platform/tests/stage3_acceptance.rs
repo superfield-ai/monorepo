@@ -211,7 +211,8 @@ fn deploy_ok(h: &Host, spec: &str) {
 }
 
 #[test]
-fn criterion_1_a_new_user_claims_gets_a_billing_decision_chats_with_dave_and_pushes_on_the_host_target() {
+fn criterion_1_a_new_user_claims_gets_a_billing_decision_chats_with_dave_and_pushes_on_the_host_target(
+) {
     let (h, t) = hosted();
     let Secrets { token } = init_host(&h);
     let image = image(&h);
@@ -424,7 +425,8 @@ fn good_record() -> Record {
 /// process. The certificate is the throwaway one `Host::new_tls` makes. The evidence check refuses it.
 #[test]
 fn defeat_a_loopback_edge_with_a_run_made_authority_is_refused_by_the_evidence_check() {
-    evidence::check(&good_record()).expect("a record from the host target and the operator authority counts");
+    evidence::check(&good_record())
+        .expect("a record from the host target and the operator authority counts");
 
     let dir = std::env::temp_dir().join(format!(
         "stage3-defeat-{}-{}",
@@ -442,7 +444,8 @@ fn defeat_a_loopback_edge_with_a_run_made_authority_is_refused_by_the_evidence_c
         verified: true,
         ..good_record()
     };
-    let err = evidence::check(&defeated).expect_err("a loopback edge with a run-made authority counts");
+    let err =
+        evidence::check(&defeated).expect_err("a loopback edge with a run-made authority counts");
     for reason in [
         "runner's own loopback edge",
         "made inside the test process",
@@ -508,13 +511,17 @@ fn defeat_without_a_deployed_run_criterion_1_has_no_evidence() {
     }
     let only_one = [good_record()];
     let err = evidence::require_scenarios(&only_one, &need).expect_err("one scenario of two");
-    assert!(err.contains("no run record for `criterion_1_sf_claim`"), "{err}");
+    assert!(
+        err.contains("no run record for `criterion_1_sf_claim`"),
+        "{err}"
+    );
     let loopback = [Record {
         addr: "127.0.0.1".into(),
         origin: "https://127.0.0.1:9443".into(),
         ..good_record()
     }];
-    let err = evidence::require_scenarios(&loopback, &["criterion_1_journey"]).expect_err("loopback");
+    let err =
+        evidence::require_scenarios(&loopback, &["criterion_1_journey"]).expect_err("loopback");
     assert!(err.contains("is not hosted evidence"), "{err}");
     evidence::require_scenarios(&only_one, &["criterion_1_journey"]).unwrap();
 
@@ -538,8 +545,10 @@ fn defeat_without_a_deployed_run_criterion_1_has_no_evidence() {
 /// Criterion 4: the Stage 3 exit line says "Exit met <date>" at the host-neutral tier and cites this suite.
 #[test]
 fn the_stage_3_exit_line_cites_the_run_at_the_host_neutral_tier() {
-    let doc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/engineering-strategy.md"))
-        .unwrap();
+    let doc = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/engineering-strategy.md"),
+    )
+    .unwrap();
     let line = doc
         .lines()
         .find(|l| l.contains("stage-3-acceptance-on-hosted-platform") && l.starts_with("Exit "))
