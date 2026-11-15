@@ -31,6 +31,12 @@ required-features = ["defeat-hooks"]
 name = "sf"
 path = "src/bin/sf/main.rs"
 
+# A small customer app for the hosted app-hosting test (`tests/hosted_app_hosting.rs`): a real process that `melt deploy`
+# runs in an image, serves a health route, and exports its own spans to the Platform that enrolled it. A test fixture.
+[[bin]]
+name = "hosted-customer-app"
+path = "tests/fixtures/hosted_customer_app.rs"
+
 [features]
 # Compiles the defeat hooks in, so a test can break a gate on purpose. Test builds only: a shipped build never
 # enables it, and `src/defeat.rs` refuses it under the release profile.

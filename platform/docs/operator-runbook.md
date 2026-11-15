@@ -104,6 +104,16 @@ melt deploy status $SPEC
 
 Evidence: exit 0 and the line `release <label> is running`. The `status` line for `platform` reads `healthy` and names the pinned digest as current. `platform/tests/deploy.rs` proves this on a test host.
 
+5. Let the application's database login use the telemetry store. The seed creates the `episodes` schema and grants it to `platform_app`, a role that cannot log in. `melt init-host` creates the application's login (`app_rw`) and does not make it a member. Without this step the collector answers 503, `permission denied for schema episodes`, and stores nothing. Run it once after the first seed, as the database administrator.
+
+Run this statement in `superfield_app` with your database client:
+
+```sql
+grant platform_app to app_rw;
+```
+
+Evidence: a customer app's `POST /v1/telemetry/v1/traces` with its ingest token answers 200 instead of 503, and its tenant reads the span back. `platform/tests/hosted_app_hosting.rs` shows the 503 before the step and the 200 after it, on the host target.
+
 ## Rollback
 
 A release whose health check fails is rolled back by `melt deploy` itself. It restores the last good release and exits 1. Nothing else needs running.
