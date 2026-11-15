@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use ccsd_core::audit::{genesis_hash, verifying_key, AuditRecord, SignedAudit};
 use ccsd_core::receipt::{Receipt, ReceiptIssuer, SignedReceipt};
 
+use crate::frozen_store::FrozenStore;
 use crate::sink::{AuditSink, SinkError, StreamId};
 
 /// The sink object for one signed record.
@@ -83,6 +84,9 @@ pub enum Refusal {
     EpochChain {
         epoch: u64,
     },
+    /// The persisted frozen heights are missing or damaged. The text names
+    /// the file. No receipt is signed (ADR 0023).
+    FrozenHeights(String),
     Sink(SinkError),
 }
 
@@ -119,6 +123,8 @@ pub struct Verifier {
     verified: HashMap<StreamId, (u64, [u8; 32])>,
     /// Per old stream: the highest sequence seen when it was first seen old.
     frozen: HashMap<StreamId, u64>,
+    /// Where the frozen heights are kept across restarts, when set.
+    store: Option<FrozenStore>,
     #[cfg(feature = "test-defeat-verifier-readback")]
     pub sign_without_readback: bool,
 }
@@ -138,9 +144,17 @@ impl Verifier {
             epochs: HashMap::new(),
             verified: HashMap::new(),
             frozen: HashMap::new(),
+            store: None,
             #[cfg(feature = "test-defeat-verifier-readback")]
             sign_without_readback: false,
         }
+    }
+
+    /// Keeps the frozen heights in `store`. A receipt is then signed only
+    /// after the file reads back whole and holds every old stream's height.
+    pub fn with_frozen_store(mut self, store: FrozenStore) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Pins another audit public key, the way before epochs were read from
@@ -329,6 +343,9 @@ impl Verifier {
         if self.newest_incarnation(&stream.store_id)? > stream.incarnation {
             return Err(Refusal::OldIncarnation);
         }
+        if self.store.is_some() {
+            self.freeze_pass()?;
+        }
         self.confirm_earlier(stream)?;
         let hash = self.confirm(stream, sequence)?;
         if hash != claimed {
@@ -337,12 +354,12 @@ impl Verifier {
         Ok(hash)
     }
 
-    /// Looks at every stream. A stream older than its store's newest
-    /// incarnation is frozen at the height first seen. Any record past that
-    /// height is an alarm, on this scan and on every later one.
-    pub fn scan(&mut self) -> Result<Vec<Alarm>, Refusal> {
+    /// Every old stream with the highest sequence it holds now, and the
+    /// height it is frozen at. With a store the heights are persisted before
+    /// this returns, and a missing or damaged file is a refusal.
+    fn freeze_pass(&mut self) -> Result<Vec<(StreamId, u64, u64)>, Refusal> {
         let streams = self.sink.streams().map_err(Refusal::Sink)?;
-        let mut alarms = Vec::new();
+        let mut seen = Vec::new();
         for s in &streams {
             let newest = streams
                 .iter()
@@ -360,14 +377,36 @@ impl Verifier {
                 .last()
                 .copied()
                 .unwrap_or(0);
-            let frozen = *self.frozen.entry(*s).or_insert(high);
-            if high > frozen {
-                alarms.push(Alarm::OldIncarnationAdvanced {
-                    stream: *s,
-                    sequence: high,
-                });
-            }
+            seen.push((*s, high));
         }
-        Ok(alarms)
+        let frozen = match &self.store {
+            Some(store) => store.freeze(&seen).map_err(Refusal::FrozenHeights)?,
+            None => {
+                for (s, h) in &seen {
+                    self.frozen.entry(*s).or_insert(*h);
+                }
+                self.frozen.clone()
+            }
+        };
+        Ok(seen
+            .into_iter()
+            .map(|(s, high)| (s, high, frozen[&s]))
+            .collect())
+    }
+
+    /// Looks at every stream. A stream older than its store's newest
+    /// incarnation is frozen at the height first seen, kept on disk when a
+    /// store is set. Any record past that height is an alarm, on this scan
+    /// and on every later one.
+    pub fn scan(&mut self) -> Result<Vec<Alarm>, Refusal> {
+        Ok(self
+            .freeze_pass()?
+            .into_iter()
+            .filter(|(_, high, frozen)| high > frozen)
+            .map(|(stream, high, _)| Alarm::OldIncarnationAdvanced {
+                stream,
+                sequence: high,
+            })
+            .collect())
     }
 }
