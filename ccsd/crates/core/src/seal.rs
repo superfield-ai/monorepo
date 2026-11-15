@@ -41,7 +41,7 @@ const HEADER_LEN: usize = 1 + 32 + NONCE_LEN;
 pub const MAX_PLAINTEXT: usize = 1 << 20;
 const AAD_DOMAIN: &[u8] = b"ccsd-seal-blob-v1\0";
 const KEK_MAGIC: &[u8; 8] = b"CCSDKEK1";
-const KEK_FILE: &str = "software.kek";
+pub(crate) const KEK_FILE: &str = "software.kek";
 
 /// What a blob is bound to. Every field is authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

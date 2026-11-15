@@ -19,8 +19,10 @@
 //! * Restore always starts a new store incarnation, carries the old latch's
 //!   denials, and leaves the runtime in `ReconcileRequired`.
 //!
+//! Shard migration to a store with its own KEK is in `migration.rs` (ADR 0019).
+//!
 //! Not implemented: Tier 2 shared custody, hardened or operator seal backends,
-//! KEK rotation, shard migration, off-host checkpoints, quorum authorization,
+//! KEK rotation, off-host checkpoints, quorum authorization,
 //! the fencing evidence kinds other than the explicit development exception,
 //! and any wire message for these operations.
 
@@ -247,7 +249,7 @@ impl Inner {
 
     /// Journals the commit, then installs the new vault file. See the module
     /// rules. Nothing changes on failure before the journal append.
-    fn commit_vault(
+    pub(super) fn commit_vault(
         &mut self,
         next: Vault,
         kind: u8,

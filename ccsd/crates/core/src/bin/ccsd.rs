@@ -10,6 +10,7 @@
 //!       [--proxy-bin PATH] [--fastenv FILE]
 //!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]
 //!       [--mcp-peer UID ...]]
+//!      [--typed-sign FILE]
 //! ```
 //!
 //! `--profile` defaults to `development`. `hardened` is refused by name: on
@@ -173,7 +174,7 @@ const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID 
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
-[--mcp-peer UID ...]]";
+[--mcp-peer UID ...]] [--typed-sign FILE]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -329,6 +330,8 @@ struct Args {
     daemon: Config,
     store: Option<StoreArgs>,
     profile: Profile,
+    /// The `--typed-sign` file (ADR 0018). Typed signing is off without it.
+    typed_sign: Option<String>,
 }
 
 /// The flags this run uses that need Linux isolation.
@@ -410,6 +413,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut monitors: Vec<MonitorSpec> = Vec::new();
     let mut monitor_bin = None;
     let mut monitor_restart = RESTART_BACKOFF_MIN;
+    let mut typed_sign = None;
     let mut profile = Profile::default();
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
@@ -468,6 +472,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--responder" => {
                 responders.insert(uid("--responder", &value()?)?);
                 store_flags.push("--responder");
+            }
+            "--typed-sign" => {
+                typed_sign = Some(value()?);
             }
             "--mcp-peer" => {
                 mcp_peers.insert(uid("--mcp-peer", &value()?)?);
@@ -813,6 +820,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         },
         store,
         profile,
+        typed_sign,
     })
 }
 
@@ -1170,6 +1178,16 @@ fn main() -> ExitCode {
         }
     };
     let socket_path = args.daemon.socket_path.clone();
+    let typed_sign = match args.typed_sign.as_deref() {
+        None => None,
+        Some(file) => match ccsd_core::typed_sign::TypedSigner::from_file(file) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("ccsd: --typed-sign {file:?}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let daemon = {
         let _g = tokio_rt.enter();
         match Daemon::bind(args.daemon) {
@@ -1179,6 +1197,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    };
+    let daemon = match typed_sign {
+        Some(t) => daemon.with_typed_signer(Arc::new(t)),
+        None => daemon,
     };
     let daemon = match &runtime {
         Some(rt) => daemon.with_runtime(Arc::clone(rt)),

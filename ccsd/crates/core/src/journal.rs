@@ -332,6 +332,19 @@ pub enum Event {
         actor_uid: u32,
         request: Vec<u8>,
     },
+    /// One step of a shard migration (ADR 0019): `kind` is a `MIGRATION_*`
+    /// constant, `id` the migration, `counter` and `hash` the source vault's
+    /// commit the migration is bound to, `peer` a digest of the other side's
+    /// transport public key (zeros when none). Journal type 40. Holds no key
+    /// and no secret.
+    MigrationStep {
+        time: u64,
+        kind: u8,
+        id: [u8; 16],
+        counter: u64,
+        hash: [u8; 32],
+        peer: [u8; 32],
+    },
 }
 
 /// A hit on a known lease's fingerprint: it denies.
@@ -364,6 +377,15 @@ pub const REVOKE_FAILED: u8 = 4;
 
 /// Longest joined scope list in one event (64 scopes of 128 bytes plus joins).
 const MAX_SCOPE_JOIN: usize = 64 * 129;
+
+/// `Event::MigrationStep` kinds (ADR 0019). Source side: begun (fenced),
+/// exported, erased, aborted. Target side: received, activated.
+pub const MIGRATION_BEGUN: u8 = 1;
+pub const MIGRATION_EXPORTED: u8 = 2;
+pub const MIGRATION_ERASED: u8 = 3;
+pub const MIGRATION_ABORTED: u8 = 4;
+pub const MIGRATION_RECEIVED: u8 = 5;
+pub const MIGRATION_ACTIVATED: u8 = 6;
 
 pub const VAULT_INIT: u8 = 1;
 pub const VAULT_IMPORT: u8 = 2;
@@ -405,7 +427,8 @@ impl Event {
             | Event::RotationStep { time, .. }
             | Event::TeamApproval { time, .. }
             | Event::TeamCarried { time, .. }
-            | Event::TeamRequested { time, .. } => *time,
+            | Event::TeamRequested { time, .. }
+            | Event::MigrationStep { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -765,6 +788,22 @@ impl Event {
                 uint(u64::from(*actor_uid)),
                 bytes(request),
             ]),
+            Event::MigrationStep {
+                time,
+                kind,
+                id,
+                counter,
+                hash,
+                peer,
+            } => array(vec![
+                uint(40),
+                uint(*time),
+                uint(u64::from(*kind)),
+                bytes(id),
+                uint(*counter),
+                bytes(hash),
+                bytes(peer),
+            ]),
         }
     }
 
@@ -978,6 +1017,14 @@ impl Event {
                 time: f.u64()?,
                 actor_uid: f.u32()?,
                 request: f.blob(MAX_TEAM_REQUEST)?.to_vec(),
+            },
+            40 => Event::MigrationStep {
+                time: f.u64()?,
+                kind: f.u8()?,
+                id: f.fixed()?,
+                counter: f.u64()?,
+                hash: f.fixed()?,
+                peer: f.fixed()?,
             },
             _ => return Err(CodecError::Shape),
         };
@@ -1687,6 +1734,14 @@ mod tests {
                 time: 14,
                 actor_uid: 2,
                 request: vec![9; 300],
+            },
+            Event::MigrationStep {
+                time: 15,
+                kind: MIGRATION_BEGUN,
+                id: [4; 16],
+                counter: 7,
+                hash: [5; 32],
+                peer: [6; 32],
             },
         ];
         for e in events {

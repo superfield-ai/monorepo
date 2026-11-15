@@ -101,6 +101,14 @@ pub enum VaultFault {
     TargetNotEmpty,
     /// Disk failure. Nothing was acknowledged.
     Io,
+    /// The shard is fenced for a migration, or is a migration's target that
+    /// is not yet activated. It serves nothing (ADR 0019).
+    Migrating,
+    /// The shard's secrets were crypto-erased after a migration (ADR 0019).
+    Erased,
+    /// A migration call out of sequence, or a bundle or receipt that does not
+    /// match the migration it names.
+    MigrationMismatch,
 }
 
 impl From<SealError> for VaultFault {
@@ -716,6 +724,10 @@ impl Vault {
 
 #[path = "vault_rotation.rs"]
 mod rotation;
+
+#[path = "vault_migration.rs"]
+mod migration;
+pub use migration::MigrationHeader;
 
 #[path = "vault_quorum.rs"]
 mod quorum;
