@@ -6,17 +6,26 @@
 //!
 //! * [`Runtime::approval_request`] fixes the operation ID, the nonce, the
 //!   store incarnation, the target version and the state hash, and returns the
-//!   canonical request bytes. The pending request lives in memory with a
-//!   monotonic deadline. A restart drops every pending request: a new request
-//!   and new signatures are needed (ADR 0001 blocks pending approvals after a
-//!   restart until the clock is healthy, and this is the conservative form of
-//!   that rule).
+//!   canonical request bytes. The request is journaled first (`TeamRequested`,
+//!   journal type 27, the canonical bytes), then held with a monotonic
+//!   deadline. A restart rebuilds every still-valid pending request from the
+//!   journal. A rebuilt request has no monotonic deadline, so it expires on
+//!   the wall clock (`expires_at`), and `Inner::now` already refuses a clock
+//!   that ran backwards past the journal's newest record (ADR 0001 blocks
+//!   pending approvals until the clock is healthy). An expired request, one
+//!   for another incarnation (a restore starts a new journal, so it carries
+//!   none) and one whose state moved on are refused as before.
 //! * [`Runtime::approval_execute`] verifies the bundle, rechecks the
 //!   incarnation, both epochs, the target version and the state hash, and then
 //!   consumes the operation and applies the result in ONE fsynced journal
 //!   record (`TeamApproval`) with its signed audit record. A bundle that no
 //!   longer matches the current state is `StalePrecondition`: nothing is
-//!   consumed and nothing is applied. Two approved changes of one base
+//!   consumed and nothing is applied. A retry of an executed bundle (the reply
+//!   was lost) returns the RECORDED outcome with `recorded` set and applies
+//!   nothing a second time. A different request that reuses the operation ID
+//!   is `Replayed`. After a restart the recorded outcome is rebuilt from the
+//!   journal: its signer names are not journaled, so `signers` is empty and
+//!   `signer_count` holds the number. Two approved changes of one base
 //!   serialize through the single state lock, so exactly one applies.
 //! * Three actions execute: a team policy apply, a roster change (the first
 //!   roster needs every approver to sign, a later one needs the current
@@ -29,10 +38,19 @@
 //! * Once a team policy governs, [`Runtime::apply_policy`] refuses every
 //!   change with `QuorumRequired`: the bundle is the only path.
 //!
-//! Not proven: any hardware approver, approvers on separate devices (every key
-//! in the tests is a file one process reads on one host UID), and a restore
-//! that carries the roster (a restore starts a new incarnation with no policy
-//! and no roster, so a team bootstraps again).
+//! * A restore keeps team mode. The roster and a governing team policy ride in
+//!   the sealed vault manifest ([`crate::vault::TeamAnchor`]). A roster or
+//!   team policy change commits a vault with the new anchor before its
+//!   `TeamApproval` record, and `init_vault` stamps the current roster. A
+//!   restore journals the carried state (`TeamCarried`) in the new
+//!   incarnation, so replay rebuilds it and `apply_policy` stays
+//!   `QuorumRequired`.
+//!
+//! Not proven: a real process kill or power cut (a restart here is a dropped
+//! runtime over the same journal), the ADR's clock-health wait beyond the
+//! rollback refusal, any hardware approver, approvers on separate devices (every key
+//! in the tests is a file one process reads on one host UID), and a KEK holder
+//! who re-seals a vault without its anchor (the software seal's limit).
 
 use std::time::{Duration, Instant};
 
@@ -42,7 +60,7 @@ use crate::approval::{
     VerifyOptions, MAX_APPROVAL_PAYLOAD, MAX_VALIDITY_SECS,
 };
 use crate::audit::OUTCOME_ALLOWED_SOFTWARE_APPROVERS;
-use crate::vault::Entry;
+use crate::vault::{Entry, TeamAnchor};
 
 /// Most pending requests the runtime keeps.
 pub const MAX_PENDING_APPROVALS: usize = 256;
@@ -51,15 +69,42 @@ pub const MAX_PENDING_APPROVALS: usize = 256;
 #[derive(Default)]
 pub(super) struct TeamState {
     roster: Option<Roster>,
-    /// Operation ID to request hash. Journaled, so it survives a restart.
-    consumed: HashMap<[u8; 16], [u8; 32]>,
-    /// Memory only: a restart drops it.
+    /// Operation ID to its request hash and recorded outcome. Journaled, so
+    /// it survives a restart.
+    consumed: HashMap<[u8; 16], Consumed>,
+    /// Journaled (`TeamRequested`): a restart rebuilds the still-valid ones.
     pending: HashMap<[u8; 16], Pending>,
+}
+
+impl TeamState {
+    /// Installs the roster a restore carried in.
+    pub(super) fn set_carried(&mut self, roster: Roster) {
+        self.roster = Some(roster);
+    }
 }
 
 struct Pending {
     request_hash: [u8; 32],
-    deadline: Instant,
+    /// The request's wall-clock expiry.
+    expires_at: u64,
+    /// The monotonic deadline of a request made in this process. A request
+    /// rebuilt from the journal has none and expires on `expires_at`.
+    deadline: Option<Instant>,
+    target: String,
+}
+
+impl Pending {
+    fn expired(&self, now: u64) -> bool {
+        match self.deadline {
+            Some(d) => d <= Instant::now() || now >= self.expires_at,
+            None => now >= self.expires_at,
+        }
+    }
+}
+
+struct Consumed {
+    request_hash: [u8; 32],
+    outcome: ApprovalOutcome,
 }
 
 /// What an operator asks core to put in front of the approvers.
@@ -96,8 +141,14 @@ pub struct ApprovalOutcome {
     pub roster_epoch: u64,
     /// Always [`ApproverTier::Software`] here.
     pub tier: ApproverTier,
+    /// The approvers that signed. Empty for an outcome rebuilt after a
+    /// restart: the journal keeps the count only.
     pub signers: Vec<String>,
+    pub signer_count: usize,
     pub export: Option<ExportGrant>,
+    /// True when this is the recorded outcome of a bundle executed earlier
+    /// (a retry after a lost reply). Nothing was applied by this call.
+    pub recorded: bool,
 }
 
 fn empty_hash() -> [u8; 32] {
@@ -120,25 +171,97 @@ fn export_state_hash(e: &Entry) -> [u8; 32] {
 impl Replay {
     /// Rebuilds the roster and the consumed set from a journaled approval.
     pub(super) fn apply_team(&mut self, event: &Event) -> Result<(), JournalError> {
+        if let Event::TeamRequested { time, request, .. } = event {
+            let r = ApprovalRequest::decode(request)
+                .map_err(|_| corrupt("journaled approval request invalid"))?;
+            if Some(r.store_id) != self.store_id || r.store_incarnation != self.incarnation {
+                return Err(corrupt("approval request for another incarnation"));
+            }
+            // A request that expired before this record is gone, so the set
+            // stays as small as the live one.
+            self.team.pending.retain(|_, p| p.expires_at > *time);
+            if self.team.consumed.contains_key(&r.operation_id)
+                || self.team.pending.contains_key(&r.operation_id)
+            {
+                return Err(corrupt("approval request journaled twice"));
+            }
+            self.team.pending.insert(
+                r.operation_id,
+                Pending {
+                    request_hash: approval::hash(request),
+                    expires_at: r.expires_at,
+                    deadline: None,
+                    target: r.target,
+                },
+            );
+            return Ok(());
+        }
+        if let Event::TeamCarried { roster, policy, .. } = event {
+            // Only the first team record of a restored incarnation may carry
+            // state in, and never over a roster or a policy already held.
+            let r = Roster::decode(roster).map_err(|_| corrupt("carried roster invalid"))?;
+            if self.team.roster.is_some()
+                || self.policy.is_some()
+                || !self.team.consumed.is_empty()
+                || Some(r.store_id) != self.store_id
+            {
+                return Err(corrupt("team state carried over existing state"));
+            }
+            if !policy.is_empty() {
+                let p = Policy::decode(policy).map_err(|_| corrupt("carried policy invalid"))?;
+                if Some(p.store_id) != self.store_id
+                    || p.mode != Mode::Team
+                    || p.roster_epoch != r.epoch
+                {
+                    return Err(corrupt("carried policy does not fit its roster"));
+                }
+                self.policy = Some(p);
+            }
+            self.team.roster = Some(r);
+            return Ok(());
+        }
         let Event::TeamApproval {
             kind,
             operation_id,
             request_hash,
             target_version,
             payload,
+            policy_epoch: event_policy_epoch,
+            roster_epoch: event_roster_epoch,
+            tier,
+            signers,
+            recipient,
             ..
         } = event
         else {
             return Ok(());
         };
-        if self
-            .team
-            .consumed
-            .insert(*operation_id, *request_hash)
-            .is_some()
-        {
+        if self.team.consumed.contains_key(operation_id) {
             return Err(corrupt("approval consumed twice"));
         }
+        // The journaled request, when there is one, names the export path.
+        let target = match self.team.pending.remove(operation_id) {
+            Some(p) if p.request_hash != *request_hash => {
+                return Err(corrupt("approval consumed another request"))
+            }
+            Some(p) => p.target,
+            None => String::new(),
+        };
+        let mut outcome = ApprovalOutcome {
+            operation_id: *operation_id,
+            action: ApprovalAction::from_u8(*kind).unwrap_or(ApprovalAction::Export),
+            policy_epoch: *event_policy_epoch,
+            roster_epoch: *event_roster_epoch,
+            tier: if *tier == ApproverTier::Hardware as u8 {
+                ApproverTier::Hardware
+            } else {
+                ApproverTier::Software
+            },
+            signers: Vec::new(),
+            signer_count: usize::from(*signers),
+            export: None,
+            recorded: true,
+        };
         match ApprovalAction::from_u8(*kind) {
             Some(ApprovalAction::PolicyApply) => {
                 let p = Policy::decode(payload).map_err(|_| corrupt("stored policy invalid"))?;
@@ -156,6 +279,7 @@ impl Replay {
                 {
                     return Err(corrupt("approved policy does not fit its base"));
                 }
+                outcome.policy_epoch = p.policy_epoch;
                 self.policy = Some(p);
             }
             Some(ApprovalAction::RosterChange) => {
@@ -165,16 +289,52 @@ impl Replay {
                 {
                     return Err(corrupt("approved roster does not fit its base"));
                 }
+                outcome.roster_epoch = r.epoch;
                 self.team.roster = Some(r);
             }
-            Some(ApprovalAction::Export) => {}
+            Some(ApprovalAction::Export) => {
+                outcome.export = Some(ExportGrant {
+                    path: target,
+                    version: *target_version,
+                    recipient_key_hash: *recipient,
+                });
+            }
             _ => return Err(corrupt("unknown approval action")),
         }
+        self.team.consumed.insert(
+            *operation_id,
+            Consumed {
+                request_hash: *request_hash,
+                outcome,
+            },
+        );
         Ok(())
     }
 }
 
 impl Inner {
+    /// The team state a vault carries: the roster and, while a team policy
+    /// governs, that policy. `None` when the store has no roster.
+    pub(super) fn team_anchor(&self) -> Option<TeamAnchor> {
+        self.team_anchor_with(None, None)
+    }
+
+    /// As [`Self::team_anchor`], for the state after a pending change.
+    fn team_anchor_with(
+        &self,
+        roster: Option<&Roster>,
+        policy: Option<&Policy>,
+    ) -> Option<TeamAnchor> {
+        let roster = roster.or(self.team.roster.as_ref())?;
+        let policy = policy
+            .or(self.policy.as_ref())
+            .filter(|p| p.mode == Mode::Team);
+        Some(TeamAnchor {
+            roster: roster.encode(),
+            policy: policy.map(Policy::encode),
+        })
+    }
+
     /// The current version and state hash of what `action` targets, or `None`
     /// when the target does not exist.
     fn team_base(&self, action: ApprovalAction, target: &str) -> Option<(u64, [u8; 32])> {
@@ -196,9 +356,8 @@ impl Inner {
         }
     }
 
-    fn drop_expired_pending(&mut self) {
-        let now = Instant::now();
-        self.team.pending.retain(|_, p| p.deadline > now);
+    fn drop_expired_pending(&mut self, now: u64) {
+        self.team.pending.retain(|_, p| !p.expired(now));
     }
 
     fn team_request(&mut self, uid: u32, spec: &TeamRequestSpec) -> Result<Vec<u8>, Refusal> {
@@ -238,7 +397,7 @@ impl Inner {
         let (target_version, expected_base_hash) = self
             .team_base(spec.action, &target)
             .ok_or(A(ApprovalFault::BadPayload))?;
-        self.drop_expired_pending();
+        self.drop_expired_pending(now);
         if self.team.pending.len() >= MAX_PENDING_APPROVALS {
             return Err(Refusal::Unavailable);
         }
@@ -263,11 +422,25 @@ impl Inner {
             recipient_key_hash: spec.recipient_key_hash,
         };
         let bytes = request.encode();
+        // Journaled before it is kept or returned: a request the approvers
+        // can see is a request a restart rebuilds.
+        if !self.defeat_pending_journal() {
+            self.commit(
+                Event::TeamRequested {
+                    time: now,
+                    actor_uid: uid,
+                    request: bytes.clone(),
+                },
+                None,
+            )?;
+        }
         self.team.pending.insert(
             request.operation_id,
             Pending {
                 request_hash: approval::hash(&bytes),
-                deadline: Instant::now() + Duration::from_secs(spec.validity_secs),
+                expires_at: request.expires_at,
+                deadline: Some(Instant::now() + Duration::from_secs(spec.validity_secs)),
+                target: request.target.clone(),
             },
         );
         Ok(bytes)
@@ -276,6 +449,15 @@ impl Inner {
     #[cfg(test)]
     fn defeat_quorum(&self) -> bool {
         self.cfg.defeat_approval_quorum
+    }
+
+    #[cfg(test)]
+    fn defeat_pending_journal(&self) -> bool {
+        self.cfg.defeat_pending_journal
+    }
+    #[cfg(not(test))]
+    fn defeat_pending_journal(&self) -> bool {
+        false
     }
 
     #[cfg(test)]
@@ -302,13 +484,21 @@ impl Inner {
         if req.store_incarnation != self.incarnation {
             return Err(Refusal::IncarnationMismatch);
         }
-        if self.team.consumed.contains_key(&req.operation_id) {
+        let request_hash = approval::hash(&bundle.request);
+        if let Some(done) = self.team.consumed.get(&req.operation_id) {
+            // The same request again: the reply was lost. Return what was
+            // recorded and apply nothing. Another request on this ID replays.
+            if done.request_hash == request_hash {
+                return Ok(ApprovalOutcome {
+                    recorded: true,
+                    ..done.outcome.clone()
+                });
+            }
             return Err(A(ApprovalFault::Replayed));
         }
-        let request_hash = approval::hash(&bundle.request);
         match self.team.pending.get(&req.operation_id) {
             Some(p) if p.request_hash == request_hash => {
-                if p.deadline <= Instant::now() {
+                if p.expired(now) {
                     self.team.pending.remove(&req.operation_id);
                     return Err(A(ApprovalFault::Expired));
                 }
@@ -441,6 +631,27 @@ impl Inner {
             OUTCOME_ALLOWED_SOFTWARE_APPROVERS,
         )
         .with_detail(request_hash);
+        // A change to the roster or the team policy is stamped into the vault
+        // FIRST, so a backup taken after it can only restore into team mode.
+        // A crash between the two records leaves the vault one step ahead of
+        // the journal, which restores stricter or equal, never looser.
+        if new_policy.is_some() || new_roster.is_some() {
+            if let (Some(cur), true) = (&self.vault, self.seal.is_some()) {
+                let mut next = cur.clone();
+                next.counter += 1;
+                next.team = self.team_anchor_with(new_roster.as_ref(), new_policy.as_ref());
+                let meta_outcome = OUTCOME_ALLOWED_SOFTWARE_APPROVERS;
+                self.commit_vault_detail(
+                    next,
+                    journal::VAULT_TEAM,
+                    AuditAction::TeamApproval,
+                    uid,
+                    meta_outcome,
+                    now,
+                    request_hash,
+                )?;
+            }
+        }
         // One record consumes the operation and applies it.
         self.commit(
             Event::TeamApproval {
@@ -460,7 +671,6 @@ impl Inner {
             },
             Some(meta),
         )?;
-        self.team.consumed.insert(req.operation_id, request_hash);
         self.team.pending.remove(&req.operation_id);
         if let Some(p) = new_policy {
             self.policy = Some(p);
@@ -468,15 +678,25 @@ impl Inner {
         if let Some(r) = new_roster {
             self.team.roster = Some(r);
         }
-        Ok(ApprovalOutcome {
+        let outcome = ApprovalOutcome {
             operation_id: req.operation_id,
             action: req.action,
             policy_epoch,
             roster_epoch,
             tier: verified.tier,
+            signer_count: verified.signers.len(),
             signers: verified.signers,
             export,
-        })
+            recorded: false,
+        };
+        self.team.consumed.insert(
+            req.operation_id,
+            Consumed {
+                request_hash,
+                outcome: outcome.clone(),
+            },
+        );
+        Ok(outcome)
     }
 }
 

@@ -165,6 +165,9 @@ fn stocked(e: &Env) -> Runtime {
 #[path = "rotation_vault_tests.rs"]
 mod vault_flip;
 
+#[path = "rotation_reconcile_tests.rs"]
+mod reconcile;
+
 // ---- the fixture provider ----------------------------------------------------
 
 struct Fake {
@@ -441,7 +444,8 @@ fn crash_walk(defeat_journal: bool) -> Result<(), String> {
             want.state = RotationState::OutcomeUnknown;
             want.in_flight = None;
             // An unknown outcome with a candidate on record needs cleanup.
-            want.cleanup_unconfirmed = !want.activated && want.candidate != [0; 32];
+            want.cleanup_unconfirmed = !want.activated
+                && (want.candidate != [0; 32] || before.in_flight == Some(RotationStep::Stage));
         }
         if after != want {
             return Err(format!("after crash {n}: want {want:?}, got {after:?}"));

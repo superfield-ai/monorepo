@@ -157,9 +157,15 @@ test-defeat-rotation-log = []
 # a lost connection is reported as `Failed`, for the second defeat run of
 # `tests/rotation_process.rs`.
 test-defeat-ambiguous-report = []
+# Test-only. Adds the `ccsd-provider-broker` flags `--test-defeat-no-inspect`
+# (an inspect order is answered "nothing learned" without asking the
+# provider) and `--test-defeat-reconcile-retry` (an inspect order of an unknown
+# stage repeats the stage), the defeat runs of
+# `tests/rotation_process.rs` for rotation reconcile.
+test-defeat-rotation-reconcile = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a

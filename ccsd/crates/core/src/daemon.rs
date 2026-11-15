@@ -1225,6 +1225,7 @@ async fn serve_connection(
             m @ (Message::RotationStart { .. }
             | Message::RotationAdvance { .. }
             | Message::RotationAbort { .. }
+            | Message::RotationReconcile { .. }
             | Message::RotationJobsRequest { .. }
             | Message::RotationOrdersRequest
             | Message::RotationCandidate { .. }

@@ -52,6 +52,11 @@
 //! - `a_daemon_killed_after_activation_restarts_on_the_new_version`
 //! - `defeat_run_skipping_the_vault_flip_serves_the_old_bytes_after_activation`
 //! - `defeat_run_a_candidate_in_a_log_line_is_found_by_the_secret_scan`
+//! - Reconcile of an unknown outcome (`ccsd-m4-rotation-unknown-outcome-reconciliation`,
+//!   wire type 112, `ccsd-ctl rotation reconcile`): the fixture provider also
+//!   answers `INSPECT` and `SECRET` from the operation ids it acted on. See the
+//!   `reconcile` section at the end of this file. The fixture's operation
+//!   lookup is a fixture, not a claim that any real provider has one.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -109,8 +114,23 @@ fn private_dir() -> tempfile::TempDir {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Ok,
-    /// Reads the request and closes the connection with no reply.
+    /// Reads the request and closes the connection with no reply. Nothing
+    /// was created.
     Cut,
+    /// Creates the candidate, then closes the connection with no reply.
+    CutCreated,
+}
+
+/// How the provider answers an `INSPECT` or a `SECRET` lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Insp {
+    /// Answers from what it did.
+    Ok,
+    /// Answers `INSPECT` truthfully and `SECRET` with `NO`: a found candidate
+    /// whose bytes the adapter cannot recover.
+    NoBytes,
+    /// Reads the request and says nothing until the broker gives up.
+    Hang,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,11 +145,14 @@ enum Canary {
 struct Behave {
     stage: Stage,
     canary: Canary,
+    inspect: Insp,
 }
 
 struct Provider {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
+    /// Operation id (hex) to the handle (hex) of what the provider did.
+    acted: Arc<Mutex<BTreeMap<String, String>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -140,20 +163,28 @@ impl Provider {
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let acted = Arc::new(Mutex::new(BTreeMap::new()));
         let (s, st) = (Arc::clone(&seen), Arc::clone(&stop));
+        let a = Arc::clone(&acted);
         std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((conn, _)) => {
                         let s = Arc::clone(&s);
                         let st = Arc::clone(&st);
-                        std::thread::spawn(move || serve(conn, b, &s, &st));
+                        let a = Arc::clone(&a);
+                        std::thread::spawn(move || serve(conn, b, &s, &a, &st));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
         });
-        Provider { addr, seen, stop }
+        Provider {
+            addr,
+            seen,
+            acted,
+            stop,
+        }
     }
 
     fn seen(&self) -> Vec<String> {
@@ -167,7 +198,13 @@ impl Drop for Provider {
     }
 }
 
-fn serve(conn: std::net::TcpStream, b: Behave, seen: &Mutex<Vec<String>>, stop: &AtomicBool) {
+fn serve(
+    conn: std::net::TcpStream,
+    b: Behave,
+    seen: &Mutex<Vec<String>>,
+    acted: &Mutex<BTreeMap<String, String>>,
+    stop: &AtomicBool,
+) {
     conn.set_nonblocking(false).unwrap();
     let mut line = String::new();
     let mut r = BufReader::new(conn.try_clone().unwrap());
@@ -177,10 +214,44 @@ fn serve(conn: std::net::TcpStream, b: Behave, seen: &Mutex<Vec<String>>, stop: 
     let line = line.trim().to_string();
     seen.lock().unwrap().push(line.clone());
     let mut w = conn;
-    let reply = match line.split(' ').next().unwrap_or("") {
+    let parts: Vec<&str> = line.split(' ').collect();
+    let hang = || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let reply = match parts[0] {
         "STAGE" => match b.stage {
-            Stage::Ok => format!("STAGED {}", hex(CANDIDATE)),
+            Stage::Ok => {
+                acted
+                    .lock()
+                    .unwrap()
+                    .insert(parts[2].to_string(), hex(CANDIDATE));
+                format!("STAGED {}", hex(CANDIDATE))
+            }
             Stage::Cut => return,
+            Stage::CutCreated => {
+                acted
+                    .lock()
+                    .unwrap()
+                    .insert(parts[2].to_string(), hex(CANDIDATE));
+                return;
+            }
+        },
+        "INSPECT" => match b.inspect {
+            Insp::Hang => {
+                hang();
+                return;
+            }
+            _ => match acted.lock().unwrap().get(parts[1]) {
+                Some(h) => format!("ISSUED {h}"),
+                None => "NONE".to_string(),
+            },
+        },
+        "SECRET" => match (b.inspect, acted.lock().unwrap().get(parts[1])) {
+            (Insp::Ok, Some(h)) => format!("SECRET {h}"),
+            _ => "NO".to_string(),
         },
         "CANARY" => match b.canary {
             Canary::Pass => "PASS".to_string(),
@@ -193,7 +264,13 @@ fn serve(conn: std::net::TcpStream, b: Behave, seen: &Mutex<Vec<String>>, stop: 
                 return;
             }
         },
-        "RETIRE" => "DONE".to_string(),
+        "RETIRE" => {
+            acted
+                .lock()
+                .unwrap()
+                .insert(parts[4].to_string(), hex(b"done"));
+            "DONE".to_string()
+        }
         _ => "FAIL".to_string(),
     };
     let _ = w.write_all(format!("{reply}\n").as_bytes());
@@ -340,6 +417,7 @@ impl Opts {
             behave: Behave {
                 stage: Stage::Ok,
                 canary: Canary::Pass,
+                inspect: Insp::Ok,
             },
             broker: Some(&[]),
         }
@@ -1252,6 +1330,7 @@ fn ambiguous_outcome(
 const CUT_STAGE: Behave = Behave {
     stage: Stage::Cut,
     canary: Canary::Pass,
+    inspect: Insp::Ok,
 };
 
 #[test]
@@ -1264,6 +1343,7 @@ fn a_provider_timeout_reports_ambiguous_and_the_job_is_outcome_unknown() {
     let hang = Behave {
         stage: Stage::Ok,
         canary: Canary::Hang,
+        inspect: Insp::Ok,
     };
     ambiguous_outcome(false, hang, &["--provider-timeout-ms", "300"], true).unwrap();
 }
@@ -1468,4 +1548,358 @@ fn defeat_run_a_candidate_in_a_log_line_is_found_by_the_secret_scan() {
     });
     let found = w.holders(CANDIDATE);
     assert!(found.iter().any(|f| f.starts_with("text ")), "{found:?}");
+}
+
+// ---- reconcile of an unknown outcome -----------------------------------------
+
+const CUT_CREATED: Behave = Behave {
+    stage: Stage::CutCreated,
+    canary: Canary::Pass,
+    inspect: Insp::Ok,
+};
+
+fn with_behave(b: Behave, flags: &'static [&'static str]) -> World {
+    let mut o = Opts::default();
+    o.behave = b;
+    o.broker = Some(flags);
+    World::new(o)
+}
+
+impl World {
+    /// Starts a job and stages it until the (lost) reply leaves it unknown.
+    fn unknown_stage(&self) -> String {
+        let (job, _) = self.start_job();
+        self.advance(&job, "stage");
+        let f = self.wait(&job, "outcome_unknown", |f| {
+            f["state"] == "outcome_unknown" && f["in_flight"] == "none"
+        });
+        assert_eq!(
+            f["cleanup_unconfirmed"], "true",
+            "a candidate may exist: {f:?}"
+        );
+        assert_eq!(f["candidate"], "none");
+        job
+    }
+
+    fn reconcile(&self, job: &str) -> BTreeMap<String, String> {
+        let o = self.ctl(&["rotation", "reconcile", job]);
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "rotation reconcile: {out}{err}");
+        fields(&out)
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        self.provider
+            .seen()
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .count()
+    }
+
+    /// The operation id of the newest journaled step with `intent`.
+    fn intent_op(&self, intent: u8) -> [u8; 16] {
+        let mut op = [0u8; 16];
+        ccsd_core::journal::replay_readonly(&self.store.path().join("s/journal.log"), |e, _| {
+            if let Event::RotationStep {
+                intent: i,
+                operation_id,
+                ..
+            } = e
+            {
+                if *i == intent {
+                    op = *operation_id;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        op
+    }
+}
+
+/// A stage whose reply was lost after the candidate was created: the reconcile
+/// must find it and stage it. Returns the first thing wrong.
+fn found_and_staged(flags: &'static [&'static str]) -> Result<(), String> {
+    let w = with_behave(CUT_CREATED, flags);
+    let job = w.unknown_stage();
+    let r = w.reconcile(&job);
+    if r["state"] != "outcome_unknown" || r["in_flight"] != "inspect" {
+        return Err(format!("the reconcile did not order an inspect: {r:?}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let f = loop {
+        let f = w.show(&job);
+        if f["state"] == "staged" {
+            break f;
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the orphan candidate was never found or staged: {f:?} (the provider created it: {})",
+                w.provider.acted.lock().unwrap().len()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if f["candidate"] == "none" || f["cleanup_unconfirmed"] != "false" || f["activated"] != "false"
+    {
+        return Err(format!("the found candidate is not staged cleanly: {f:?}"));
+    }
+    // A staged candidate is the vault's own, not issued until activation.
+    w.advance(&job, "canary");
+    w.wait(&job, "canary_passed", |f| f["state"] == "canary_passed");
+    w.advance(&job, "activate");
+    let (v, b) = w.issued();
+    if (v, b.as_slice()) != (2, CANDIDATE) {
+        return Err(format!("the recovered candidate was not issued: {v}"));
+    }
+    if w.count("STAGE") != 1 {
+        return Err(format!("the stage was repeated: {:?}", w.provider.seen()));
+    }
+    if !w.journal_steps().contains(&(me(), 5, 8)) {
+        return Err("no inspect intent was journaled".into());
+    }
+    if !w.holders(CANDIDATE).is_empty() {
+        return Err(format!("the candidate leaked: {:?}", w.holders(CANDIDATE)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stage_reply_lost_after_the_candidate_was_created_is_found_and_staged() {
+    found_and_staged(&[]).unwrap();
+}
+
+#[test]
+fn defeat_run_with_the_inspect_call_disabled_the_orphan_candidate_stays_live_and_unfound() {
+    let e = found_and_staged(&["--test-defeat-no-inspect"]).unwrap_err();
+    assert!(e.contains("never found or staged"), "{e}");
+    // The provider holds the candidate and nothing in core knows its digest.
+    assert!(e.contains("the provider created it: 1"), "{e}");
+}
+
+/// A stage the provider never created, and the stage is never repeated.
+fn never_created_fails_cleanly(flags: &'static [&'static str]) -> Result<(), String> {
+    let w = with_behave(CUT_STAGE, flags);
+    let job = w.unknown_stage();
+    w.reconcile(&job);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let f = loop {
+        let f = w.show(&job);
+        if f["state"] == "failed" {
+            break f;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the job did not fail: {f:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if f["failed_from"] != "outcome_unknown"
+        || f["cleanup_unconfirmed"] != "false"
+        || f["candidate"] != "none"
+        || f["activated"] != "false"
+    {
+        return Err(format!("not a clean failure: {f:?}"));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    if w.count("STAGE") != 1 {
+        return Err(format!(
+            "reconcile retried the stage: {:?}",
+            w.provider.seen()
+        ));
+    }
+    if w.count("RETIRE") != 0 || w.count("INSPECT") != 1 {
+        return Err(format!(
+            "unexpected provider calls: {:?}",
+            w.provider.seen()
+        ));
+    }
+    let (v, b) = w.issued();
+    if (v, b.as_slice()) != (1, SECRET.as_bytes()) {
+        return Err(format!("the old version is not still issued: {v}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stage_the_provider_never_created_fails_the_job_cleanly_and_is_not_retried() {
+    never_created_fails_cleanly(&[]).unwrap();
+}
+
+#[test]
+fn defeat_run_a_reconcile_that_retries_the_stage_is_caught_by_the_forbidden_retry_check() {
+    let e = never_created_fails_cleanly(&["--test-defeat-reconcile-retry"]).unwrap_err();
+    assert!(
+        e.contains("the job did not fail") || e.contains("retried the stage"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_found_candidate_the_adapter_cannot_give_bytes_for_fails_the_job_and_is_retired() {
+    let b = Behave {
+        inspect: Insp::NoBytes,
+        ..CUT_CREATED
+    };
+    let w = with_behave(b, &[]);
+    let job = w.unknown_stage();
+    w.reconcile(&job);
+    let f = w.wait(&job, "failed", |f| f["state"] == "failed");
+    assert_eq!(f["failed_from"], "outcome_unknown", "{f:?}");
+    assert_ne!(
+        f["candidate"], "none",
+        "the digest of the found candidate is kept"
+    );
+    assert_eq!(f["activated"], "false");
+    // The broker retires the orphan it found, and the job says so.
+    let f = w.wait(&job, "cleanup confirmed", |f| {
+        f["cleanup_unconfirmed"] == "false"
+    });
+    assert_eq!(f["provider_status"], "confirmed", "{f:?}");
+    assert!(
+        w.provider
+            .seen()
+            .iter()
+            .any(|l| l.starts_with("RETIRE") && l.contains(" cand ")),
+        "{:?}",
+        w.provider.seen()
+    );
+    assert_eq!(w.count("STAGE"), 1);
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (1, SECRET.as_bytes()));
+}
+
+#[test]
+fn an_inspect_that_times_out_leaves_the_job_unknown_and_the_candidate_unconfirmed() {
+    let b = Behave {
+        inspect: Insp::Hang,
+        ..CUT_CREATED
+    };
+    let w = with_behave(b, &["--provider-timeout-ms", "300"]);
+    let job = w.unknown_stage();
+    w.reconcile(&job);
+    // Wait for the broker's report of "nothing learned".
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while w.count("INSPECT") == 0 {
+        assert!(Instant::now() < deadline, "no inspect was asked");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let f = w.wait(&job, "inspect settled", |f| f["in_flight"] == "none");
+    assert_eq!(f["state"], "outcome_unknown", "{f:?}");
+    assert_eq!(f["cleanup_unconfirmed"], "true");
+    assert_eq!(f["candidate"], "none");
+    std::thread::sleep(Duration::from_millis(500));
+    // No retry of anything: one stage, one inspect.
+    assert_eq!(
+        (w.count("STAGE"), w.count("INSPECT")),
+        (1, 1),
+        "{:?}",
+        w.provider.seen()
+    );
+    // A human may still abort, and the job fails with the candidate unconfirmed.
+    let o = w.ctl(&["rotation", "abort", &job]);
+    let f = fields(&text(&o).0);
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(f["state"], "failed");
+    assert_eq!(f["cleanup_unconfirmed"], "true");
+}
+
+#[test]
+fn a_retire_in_flight_at_a_crash_is_reconciled_and_completes_the_job() {
+    let mut w = with_behave(CUT_STAGE_OK, &[]);
+    let (job, _) = w.start_job();
+    to_canary_passed(&w, &job);
+    w.advance(&job, "activate");
+    // No broker is polling when the retire is ordered. The provider retires
+    // the old key (this test plays the broker's call) and core crashes.
+    w.broker.take().unwrap().stop();
+    assert_eq!(w.advance(&job, "retire")["in_flight"], "retire");
+    let op = hex(&w.intent_op(4));
+    let cand = w.show(&job)["candidate"].clone();
+    assert_ne!(cand, "none");
+    let mut s = std::net::TcpStream::connect(w.provider.addr).unwrap();
+    s.write_all(format!("RETIRE {job} old {} {op}\n", "00".repeat(32)).as_bytes())
+        .unwrap();
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).unwrap();
+    assert_eq!(reply.trim(), "DONE");
+    w.kill_and_restart();
+    let f = w.show(&job);
+    assert_eq!(f["state"], "outcome_unknown", "{f:?}");
+    assert_eq!(f["activated"], "true");
+    assert_eq!(f["old_retiring"], "true");
+    // An activated job is never aborted: reconcile is the only way out.
+    let o = w.ctl(&["rotation", "abort", &job]);
+    assert!(
+        !o.status.success() && text(&o).1.contains("NotAbortable"),
+        "{:?}",
+        text(&o)
+    );
+    w.broker_flags = Some(&[]);
+    w.start_broker();
+    w.reconcile(&job);
+    let f = w.wait(&job, "complete", |f| f["state"] == "complete");
+    assert_eq!(f["rotated"], "true", "{f:?}");
+    assert_eq!(f["provider_status"], "confirmed");
+    assert_eq!(f["old_retiring"], "false");
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (2, CANDIDATE));
+    assert_eq!(w.count("RETIRE"), 1, "the retire was never repeated");
+    assert!(w.holders(CANDIDATE).is_empty());
+}
+
+const CUT_STAGE_OK: Behave = Behave {
+    stage: Stage::Ok,
+    canary: Canary::Pass,
+    inspect: Insp::Ok,
+};
+
+#[test]
+fn a_restart_in_the_middle_of_a_reconcile_leaves_the_job_unknown_and_it_is_asked_again() {
+    let mut o = Opts::default();
+    o.broker = None;
+    let mut w = World::new(o);
+    let (job, _) = w.start_job();
+    assert_eq!(w.advance(&job, "stage")["in_flight"], "stage");
+    w.kill_and_restart();
+    assert_eq!(w.show(&job)["state"], "outcome_unknown");
+    // The reconcile is journaled and no broker answers. Core dies again.
+    let r = w.reconcile(&job);
+    assert_eq!(r["in_flight"], "inspect", "{r:?}");
+    w.kill_and_restart();
+    let f = w.show(&job);
+    assert_eq!(f["state"], "outcome_unknown", "{f:?}");
+    assert_eq!(f["in_flight"], "none");
+    assert_eq!(f["cleanup_unconfirmed"], "true");
+    // The broker comes up. The provider never saw a stage: the job fails clean.
+    w.broker_flags = Some(&[]);
+    w.start_broker();
+    w.reconcile(&job);
+    let f = w.wait(&job, "failed", |f| f["state"] == "failed");
+    assert_eq!(f["cleanup_unconfirmed"], "false", "{f:?}");
+    assert_eq!(f["candidate"], "none");
+    assert_eq!(w.count("STAGE"), 0, "{:?}", w.provider.seen());
+    assert_eq!(w.count("INSPECT"), 1);
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (1, SECRET.as_bytes()));
+}
+
+#[test]
+fn the_ctl_refuses_a_reconcile_without_a_job_or_for_a_job_that_is_not_unknown() {
+    let w = with_behave(CUT_STAGE_OK, &[]);
+    let o = w.ctl(&["rotation", "reconcile"]);
+    assert_eq!(o.status.code(), Some(2), "{:?}", text(&o));
+    let (job, _) = w.start_job();
+    let o = w.ctl(&["rotation", "reconcile", &job]);
+    assert!(
+        !o.status.success() && text(&o).1.contains("BadState"),
+        "{:?}",
+        text(&o)
+    );
+    assert_eq!(w.show(&job)["state"], "requested");
+    let o = w.ctl(&["rotation", "reconcile", &"ab".repeat(16)]);
+    assert!(
+        !o.status.success() && text(&o).1.contains("UnknownJob"),
+        "{:?}",
+        text(&o)
+    );
 }

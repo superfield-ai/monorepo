@@ -38,6 +38,7 @@ struct Env {
     time: Arc<AtomicU64>,
     defeat_quorum: bool,
     defeat_stale: bool,
+    defeat_pending: bool,
 }
 
 fn env() -> Env {
@@ -46,6 +47,7 @@ fn env() -> Env {
         time: Arc::new(AtomicU64::new(10_000)),
         defeat_quorum: false,
         defeat_stale: false,
+        defeat_pending: false,
     }
 }
 
@@ -58,6 +60,7 @@ impl Env {
         c.clock = Arc::new(move || time.load(Ordering::SeqCst));
         c.defeat_approval_quorum = self.defeat_quorum;
         c.defeat_approval_stale_check = self.defeat_stale;
+        c.defeat_pending_journal = self.defeat_pending;
         c
     }
 
@@ -646,37 +649,28 @@ fn a_consumed_bundle_cannot_replay_not_even_after_a_restart() {
     let req = rt.approval_request(ADMIN, &s).unwrap();
     let b = bundle(&req, &s.payload, &[&t[0], &t[1]]);
     rt.approval_execute(ADMIN, &b).unwrap();
+    // A second request on the same operation ID is a replay. The same
+    // request again is a retry: see `team_pending_tests.rs`.
+    let mut other = ApprovalRequest::decode(&req).unwrap();
+    other.nonce = [7; 32];
+    let other_bundle = Bundle {
+        request: other.encode(),
+        payload: s.payload.clone(),
+        sigs: vec![t[0].approve(&other).unwrap(), t[1].approve(&other).unwrap()],
+    }
+    .encode();
     assert_eq!(
-        rt.approval_execute(ADMIN, &b).unwrap_err(),
+        rt.approval_execute(ADMIN, &other_bundle).unwrap_err(),
         fault(ApprovalFault::Replayed)
     );
     drop(rt);
     let rt = e.reopen();
     assert_eq!(
-        rt.approval_execute(ADMIN, &b).unwrap_err(),
+        rt.approval_execute(ADMIN, &other_bundle).unwrap_err(),
         fault(ApprovalFault::Replayed),
         "the consumed set is journaled"
     );
     assert_eq!(policy_epoch(&rt), 2);
-}
-
-#[test]
-fn a_restart_drops_every_pending_request() {
-    let e = env();
-    let rt = e.fresh();
-    let t = approvers(&["alice", "bob", "carol"]);
-    bootstrap(&rt, &t, 2);
-    let s = spec(ApprovalAction::PolicyApply, team_policy(2, 1, "x").encode());
-    let req = rt.approval_request(ADMIN, &s).unwrap();
-    let b = bundle(&req, &s.payload, &[&t[0], &t[1]]);
-    drop(rt);
-    let rt = e.reopen();
-    assert_eq!(
-        rt.approval_execute(ADMIN, &b).unwrap_err(),
-        fault(ApprovalFault::NotPending)
-    );
-    // A fresh request and fresh signatures work.
-    assert!(apply_team_policy(&rt, 2, "x", &[&t[0], &t[1]]).is_ok());
 }
 
 #[test]
@@ -1087,22 +1081,15 @@ fn the_approver_view_shows_every_field_and_checks_the_payload() {
 
 // ---- restore drill -----------------------------------------------------------
 
-#[test]
-fn a_restore_invalidates_pending_bundles_and_the_team_bootstraps_again() {
-    let src = env();
-    let rt = src.fresh();
-    let t = approvers(&["alice", "bob", "carol"]);
-    bootstrap(&rt, &t, 2);
-    vault_with_key(&rt);
-    apply_team_policy(&rt, 2, "x", &[&t[0], &t[1]]).unwrap();
-    // Approved but not yet executed, in incarnation 1.
-    let s = export_spec(approval::hash(b"recipient"));
-    let req = rt.approval_request(ADMIN, &s).unwrap();
-    let old_bundle = bundle(&req, &[], &[&t[0], &t[2]]);
+/// Backs `rt` up and restores it into a new directory, with the KEK from
+/// separate custody. `defeat` drops the team carry-over.
+fn restore_of(
+    src: &Env,
+    rt: &Runtime,
+    defeat: bool,
+) -> (Env, Runtime, crate::runtime::RestoreReport) {
     let backup = src.dir.path().join("backup.vault");
     let info = rt.backup_vault(ADMIN, &backup).unwrap();
-    drop(rt);
-    // The restore target, with the KEK from separate custody.
     let dst = env();
     std::fs::create_dir(dst.dir.path().join("kek")).unwrap();
     std::fs::set_permissions(
@@ -1115,8 +1102,10 @@ fn a_restore_invalidates_pending_bundles_and_the_team_bootstraps_again() {
         dst.dir.path().join("kek/software.kek"),
     )
     .unwrap();
+    let mut cfg = dst.cfg();
+    cfg.defeat_restore_team_carry = defeat;
     let (rt, report) = Runtime::restore(
-        dst.cfg(),
+        cfg,
         &backup,
         RestoreRequest {
             uid: ADMIN,
@@ -1129,28 +1118,277 @@ fn a_restore_invalidates_pending_bundles_and_the_team_bootstraps_again() {
         },
     )
     .unwrap();
+    (dst, rt, report)
+}
+
+/// A team store with a roster, a team policy at epoch 2 and a vault.
+fn team_store(src: &Env) -> (Runtime, Vec<SoftwareApprover>) {
+    let rt = src.fresh();
+    let t = approvers(&["alice", "bob", "carol"]);
+    bootstrap(&rt, &t, 2);
+    vault_with_key(&rt);
+    apply_team_policy(&rt, 2, "x", &[&t[0], &t[1]]).unwrap();
+    (rt, t)
+}
+
+#[test]
+fn a_restore_keeps_team_mode_and_refuses_a_non_team_policy() {
+    let src = env();
+    let (rt, t) = team_store(&src);
+    let roster = rt.roster().unwrap().unwrap();
+    // Approved but not yet executed, in incarnation 1.
+    let s = export_spec(approval::hash(b"recipient"));
+    let req = rt.approval_request(ADMIN, &s).unwrap();
+    let old_bundle = bundle(&req, &[], &[&t[0], &t[2]]);
+    let (_dst, rt, report) = restore_of(&src, &rt, false);
     assert_eq!(report.new_incarnation, 2);
     rt.confirm_reconcile(RESPONDER).unwrap();
-    // The old bundle names incarnation 1: refused, nothing exported.
+    // The roster came back unchanged.
+    assert_eq!(rt.roster().unwrap().unwrap(), roster);
+    // One administrator cannot drop the quorum requirement: a development
+    // policy, a newer epoch, or a team policy by the plain call, all refused.
+    for p in [dev_policy(3), dev_policy(1), team_policy(3, 1, "y")] {
+        assert_eq!(
+            rt.apply_policy(ADMIN, &p.encode()).unwrap_err(),
+            Refusal::QuorumRequired
+        );
+    }
+    // The old incarnation's bundle names incarnation 1.
     assert_eq!(
         rt.approval_execute(ADMIN, &old_bundle).unwrap_err(),
         Refusal::IncarnationMismatch
     );
-    // No roster, no policy: the restore carries neither. A new request that
-    // needs a roster is refused until the team bootstraps again.
+    // The quorum path works in the new incarnation, and one share is not
+    // enough there either.
+    assert_eq!(policy_epoch(&rt), 2);
+    assert_eq!(
+        apply_team_policy(&rt, 3, "y", &[&t[0]]).unwrap_err(),
+        fault(ApprovalFault::BelowQuorum)
+    );
+    let out = apply_team_policy(&rt, 3, "y", &[&t[1], &t[2]]).unwrap();
+    assert_eq!(out.policy_epoch, 3);
+    assert_eq!(policy_epoch(&rt), 3);
+}
+
+#[test]
+fn defeat_without_the_carry_over_a_development_policy_applies_after_restore() {
+    let src = env();
+    let (rt, _t) = team_store(&src);
+    let (_dst, rt, _report) = restore_of(&src, &rt, true);
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    // The bypass the review found: no roster, no policy, and one
+    // administrator applies a non-team policy.
     assert_eq!(rt.roster().unwrap(), None);
+    assert_eq!(rt.apply_policy(ADMIN, &dev_policy(1).encode()), Ok(1));
+}
+
+#[test]
+fn restored_team_mode_survives_a_restart_by_replay() {
+    let src = env();
+    let (rt, t) = team_store(&src);
+    let roster = rt.roster().unwrap().unwrap();
+    let (dst, rt, _report) = restore_of(&src, &rt, false);
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    drop(rt);
+    // The journal records the carry-over.
+    let carried = dst
+        .journal_events()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::TeamCarried {
+                    prior_incarnation: 1,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(carried, 1);
+    // A restart rebuilds the roster and the team policy from the journal.
+    let rt = dst.reopen();
+    assert_eq!(rt.roster().unwrap().unwrap(), roster);
+    assert_eq!(policy_epoch(&rt), 2);
     assert_eq!(
-        rt.approval_request(ADMIN, &export_spec(approval::hash(b"r")))
+        rt.apply_policy(ADMIN, &dev_policy(5).encode()).unwrap_err(),
+        Refusal::QuorumRequired
+    );
+    // A change after the restore is journaled and replayed on top of it.
+    apply_team_policy(&rt, 3, "z", &[&t[0], &t[1]]).unwrap();
+    drop(rt);
+    let rt = dst.reopen();
+    assert_eq!(policy_epoch(&rt), 3);
+}
+
+#[test]
+fn a_second_restore_keeps_team_mode_and_a_roster_change_is_carried() {
+    let src = env();
+    let (rt, t) = team_store(&src);
+    // Revoke carol: roster epoch 2. The team policy names roster epoch 1, so
+    // a new policy for epoch 2 follows.
+    let refs: Vec<&SoftwareApprover> = t.iter().collect();
+    let r2 = roster_of(2, 2, &refs, &["carol"]);
+    run(
+        &rt,
+        spec(ApprovalAction::RosterChange, r2.encode()),
+        &[&t[0], &t[1]],
+    )
+    .unwrap();
+    apply_team_policy(&rt, 3, "w", &[&t[0], &t[1]]).unwrap();
+    let (dst, rt, _) = restore_of(&src, &rt, false);
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    assert_eq!(rt.roster().unwrap().unwrap().epoch, 2);
+    assert_eq!(policy_epoch(&rt), 3);
+    // Carol is revoked: her signature is refused after the restore.
+    assert_eq!(
+        apply_team_policy(&rt, 4, "v", &[&t[0], &t[2]]).unwrap_err(),
+        fault(ApprovalFault::RevokedOrWrongKey)
+    );
+    // A second restore of the restored store still carries the team.
+    let (_dst2, rt2, report) = restore_of(&dst, &rt, false);
+    assert_eq!(report.new_incarnation, 3);
+    rt2.confirm_reconcile(RESPONDER).unwrap();
+    assert_eq!(
+        rt2.apply_policy(ADMIN, &dev_policy(9).encode())
             .unwrap_err(),
-        fault(ApprovalFault::NoRoster)
+        Refusal::QuorumRequired
     );
+}
+
+#[test]
+fn a_roster_enrolled_before_the_vault_exists_is_carried() {
+    let src = env();
+    let rt = src.fresh();
+    let t = approvers(&["alice", "bob"]);
     bootstrap(&rt, &t, 2);
-    assert_eq!(rt.roster().unwrap().unwrap().epoch, 1);
-    // Still refused: the old incarnation's request never becomes valid.
+    apply_team_policy(&rt, 2, "x", &[&t[0], &t[1]]).unwrap();
+    // The vault comes after the team: init stamps the anchor.
+    vault_with_key(&rt);
+    let (_dst, rt, _) = restore_of(&src, &rt, false);
+    rt.confirm_reconcile(RESPONDER).unwrap();
     assert_eq!(
-        rt.approval_execute(ADMIN, &old_bundle).unwrap_err(),
-        Refusal::IncarnationMismatch
+        rt.apply_policy(ADMIN, &dev_policy(3).encode()).unwrap_err(),
+        Refusal::QuorumRequired
     );
+}
+
+#[test]
+fn a_roster_without_a_team_policy_is_carried_and_a_development_policy_still_applies() {
+    let src = env();
+    let rt = src.fresh();
+    let t = approvers(&["alice", "bob"]);
+    bootstrap(&rt, &t, 2);
+    vault_with_key(&rt);
+    let (_dst, rt, _) = restore_of(&src, &rt, false);
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    assert_eq!(rt.roster().unwrap().unwrap().epoch, 1);
+    // No team policy governed, so no team mode to keep.
+    assert_eq!(rt.apply_policy(ADMIN, &dev_policy(1).encode()), Ok(1));
+}
+
+#[test]
+fn a_store_that_never_had_a_roster_restores_as_before() {
+    let src = env();
+    let rt = src.fresh();
+    vault_with_key(&rt);
+    let (_dst, rt, _) = restore_of(&src, &rt, false);
+    rt.confirm_reconcile(RESPONDER).unwrap();
+    assert_eq!(rt.roster().unwrap(), None);
+    assert_eq!(rt.apply_policy(ADMIN, &dev_policy(1).encode()), Ok(1));
+}
+
+#[test]
+fn a_backup_whose_sealed_team_anchor_is_invalid_is_not_restored() {
+    let src = env();
+    let (rt, _t) = team_store(&src);
+    let backup = src.dir.path().join("backup.vault");
+    rt.backup_vault(ADMIN, &backup).unwrap();
+    drop(rt);
+    // Re-seal the backup with an anchor naming a policy that is not a team
+    // policy of this roster. Only a holder of the KEK can do this.
+    let seal = crate::seal::SoftwareSeal::open(&src.dir.path().join("kek")).unwrap();
+    let (mut v, _) = Vault::decode(&std::fs::read(&backup).unwrap(), &seal).unwrap();
+    let mut anchor = v.team.clone().unwrap();
+    anchor.policy = Some(dev_policy(2).encode());
+    v.team = Some(anchor);
+    let (bytes, hash) = v.encode(&seal).unwrap();
+    let bad = src.dir.path().join("bad.vault");
+    std::fs::write(&bad, bytes).unwrap();
+    let dst = env();
+    std::fs::create_dir(dst.dir.path().join("kek")).unwrap();
+    std::fs::set_permissions(
+        dst.dir.path().join("kek"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::copy(
+        src.dir.path().join("kek/software.kek"),
+        dst.dir.path().join("kek/software.kek"),
+    )
+    .unwrap();
+    let err = Runtime::restore(
+        dst.cfg(),
+        &bad,
+        RestoreRequest {
+            uid: ADMIN,
+            evidence: FencingEvidence::DevelopmentUnfenced,
+            freshness: Freshness::Checkpoint {
+                counter: v.counter,
+                manifest_hash: hash,
+            },
+            prior_latch: PriorLatch::Unavailable,
+        },
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(err, Refusal::Vault(VaultFault::Corrupt));
+    assert!(!dst.cfg().journal_path().exists());
+}
+
+#[test]
+fn replay_refuses_carried_team_state_over_existing_state() {
+    let t = approvers(&["alice", "bob"]);
+    let refs: Vec<&SoftwareApprover> = t.iter().collect();
+    let roster = roster_of(1, 2, &refs, &[]).encode();
+    let carried = Event::TeamCarried {
+        time: 1,
+        prior_incarnation: 1,
+        roster,
+        policy: Vec::new(),
+    };
+    let mut r = Replay::new();
+    r.apply(
+        &Event::Bootstrap {
+            store_id: STORE,
+            incarnation: 2,
+            time: 1,
+        },
+        None,
+    )
+    .unwrap();
+    r.apply(&carried, None).unwrap();
+    assert!(r.apply(&carried, None).is_err());
+    // A carried policy that is not a team policy of the roster is corrupt.
+    let mut r = Replay::new();
+    r.apply(
+        &Event::Bootstrap {
+            store_id: STORE,
+            incarnation: 2,
+            time: 1,
+        },
+        None,
+    )
+    .unwrap();
+    let Event::TeamCarried { roster, .. } = carried else {
+        unreachable!()
+    };
+    let bad = Event::TeamCarried {
+        time: 1,
+        prior_incarnation: 1,
+        roster,
+        policy: dev_policy(2).encode(),
+    };
+    assert!(r.apply(&bad, None).is_err());
 }
 
 // ---- tier ---------------------------------------------------------------------
@@ -1246,3 +1484,6 @@ fn a_key_file_another_account_can_read_is_refused() {
         Some(ApprovalFault::Malformed)
     );
 }
+
+#[path = "team_pending_tests.rs"]
+mod pending;

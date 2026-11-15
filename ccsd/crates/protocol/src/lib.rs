@@ -78,6 +78,7 @@
 //! | 108, 109 | `RotationOrdersRequest`, `RotationOrders` | provider broker → daemon, daemon → broker |
 //! | 110     | `RotationReport` (answered by `RotationJob`) | provider broker → daemon |
 //! | 111     | `RotationCandidate` (the stage report with the candidate's bytes; answered by `RotationJob`) | provider broker → daemon |
+//! | 112     | `RotationReconcile` (orders the broker to `inspect` an unknown outcome; answered by `RotationJob`) | administrator → daemon |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -411,6 +412,7 @@ pub mod message_type {
     pub const ROTATION_ORDERS: u64 = 109;
     pub const ROTATION_REPORT: u64 = 110;
     pub const ROTATION_CANDIDATE: u64 = 111;
+    pub const ROTATION_RECONCILE: u64 = 112;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -966,6 +968,13 @@ pub enum Message {
         handle: [u8; 32],
         secret: SecretBytes,
     },
+    /// An administrator orders the broker to `inspect` the provider for the
+    /// effect that left a job `outcome_unknown`; answered by `RotationJob`
+    /// (still `outcome_unknown` with the inspect in flight). The broker's
+    /// report moves the job (ADR 0007).
+    RotationReconcile {
+        job_id: [u8; 16],
+    },
     /// Asks for the sources an unattributed incident froze; answered by `FrozenSources`.
     FrozenSourcesRequest,
     FrozenSources {
@@ -1131,6 +1140,7 @@ impl Message {
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
+            Self::RotationReconcile { .. } => message_type::ROTATION_RECONCILE,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1793,7 +1803,9 @@ impl Frame {
                 Value::Bytes(job_id.to_vec()),
                 Value::Integer((*step as u64).into()),
             ]),
-            Message::RotationAbort { job_id } => Value::Array(vec![Value::Bytes(job_id.to_vec())]),
+            Message::RotationAbort { job_id } | Message::RotationReconcile { job_id } => {
+                Value::Array(vec![Value::Bytes(job_id.to_vec())])
+            }
             Message::RotationJobsRequest { job } => {
                 Value::Array(vec![rotation_wire::opt_id_value(job)])
             }
@@ -2609,6 +2621,12 @@ impl Frame {
             message_type::ROTATION_ABORT => {
                 let [job_v] = array_n(body)?;
                 Message::RotationAbort {
+                    job_id: fixed(job_v)?,
+                }
+            }
+            message_type::ROTATION_RECONCILE => {
+                let [job_v] = array_n(body)?;
+                Message::RotationReconcile {
                     job_id: fixed(job_v)?,
                 }
             }

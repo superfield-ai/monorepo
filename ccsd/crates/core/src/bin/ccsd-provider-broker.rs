@@ -210,7 +210,8 @@ fn run_without_key_path(_cfg: BrokerConfig, _log: &dyn Fn(&str)) -> ExitCode {
 /// provider and mints nothing. Test builds only (feature
 /// `test-fixture-rotation-adapter`). Flags: `--core-socket PATH --broker-uid UID
 /// --rotation-fixture-addr IP:PORT [--poll-ms MS] [--core-timeout-ms MS]
-/// [--provider-timeout-ms MS] [--test-defeat-ambiguous-report]`.
+/// [--provider-timeout-ms MS] [--test-defeat-ambiguous-report]
+/// [--test-defeat-no-inspect] [--test-defeat-reconcile-retry]`.
 #[cfg(feature = "test-fixture-rotation-adapter")]
 fn fixture_rotation_mode(args: &[String]) -> ExitCode {
     use ccsd_core::provider_broker::run_rotation_only;
@@ -226,6 +227,7 @@ fn fixture_rotation_mode(args: &[String]) -> ExitCode {
     let mut core_timeout = Duration::from_secs(10);
     let mut provider_timeout = Duration::from_secs(2);
     let mut defeat = false;
+    let mut defeat_reconcile = 0u8;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || {
@@ -253,6 +255,8 @@ fn fixture_rotation_mode(args: &[String]) -> ExitCode {
                     provider_timeout = millis("--provider-timeout-ms", &value()?)?
                 }
                 "--test-defeat-ambiguous-report" => defeat = true,
+                "--test-defeat-no-inspect" => defeat_reconcile = 1,
+                "--test-defeat-reconcile-retry" => defeat_reconcile = 2,
                 other => return Err(format!("unknown argument {other:?}")),
             }
             Ok(())
@@ -290,6 +294,12 @@ fn fixture_rotation_mode(args: &[String]) -> ExitCode {
     }
     #[cfg(not(feature = "test-defeat-ambiguous-report"))]
     let _ = defeat;
+    #[cfg(feature = "test-defeat-rotation-reconcile")]
+    {
+        carrier.defeat_reconcile = defeat_reconcile;
+    }
+    #[cfg(not(feature = "test-defeat-rotation-reconcile"))]
+    let _ = defeat_reconcile;
     let log = |line: &str| eprintln!("ccsd-provider-broker: {line}");
     run_rotation_only(&carrier, poll, &log, &STOP);
     ExitCode::SUCCESS
