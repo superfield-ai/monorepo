@@ -545,7 +545,7 @@ fn connect_with_no_token_file_is_ok_a_call_before_it_exists_fails_by_name_and_it
         named.contains("no job token yet") && named.contains("token"),
         "fails by name: {named}"
     );
-    assert!(matches!(j.observe("late-1"), Err(_)));
+    assert!(j.observe("late-1").is_err());
     assert!(
         d.effects().is_empty() && d.services().is_empty(),
         "nothing was started: {:?}",
