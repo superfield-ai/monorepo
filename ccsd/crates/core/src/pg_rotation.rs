@@ -150,7 +150,7 @@ impl RotationConfig {
 // ---- a small blocking-free Postgres client over the broker's upstream ------------
 
 #[derive(Debug, PartialEq, Eq)]
-enum ConnErr {
+pub(crate) enum ConnErr {
     /// Nothing was sent: the server was not reached.
     Unreachable,
     /// The server refused the login (SQLSTATE class 28).
@@ -160,13 +160,13 @@ enum ConnErr {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum QueryErr {
+pub(crate) enum QueryErr {
     /// The statement was refused with this SQLSTATE. Nothing it did persists.
     Sql(String),
     Lost,
 }
 
-struct Pg {
+pub(crate) struct Pg {
     up: Box<dyn UpStream>,
     buf: BytesMut,
     deadline: Instant,
@@ -214,7 +214,27 @@ impl Pg {
         password: &[u8],
         deadline: Instant,
     ) -> Result<Pg, ConnErr> {
-        let (up, tls) = open_upstream(cfg.upstream, cfg.upstream_tls.as_ref(), deadline)
+        Pg::login_to(
+            cfg.upstream,
+            cfg.upstream_tls.as_ref(),
+            &cfg.database,
+            user,
+            password,
+            deadline,
+        )
+        .await
+    }
+
+    /// The same login for any upstream, so another adapter reuses this client.
+    pub(crate) async fn login_to(
+        upstream: SocketAddr,
+        upstream_tls: Option<&UpstreamTls>,
+        database: &str,
+        user: &str,
+        password: &[u8],
+        deadline: Instant,
+    ) -> Result<Pg, ConnErr> {
+        let (up, tls) = open_upstream(upstream, upstream_tls, deadline)
             .await
             .map_err(|_| ConnErr::Unreachable)?;
         let mut pg = Pg {
@@ -223,11 +243,8 @@ impl Pg {
             deadline,
         };
         let mut out = BytesMut::new();
-        frontend::startup_message(
-            [("user", user), ("database", cfg.database.as_str())],
-            &mut out,
-        )
-        .map_err(|_| ConnErr::Lost)?;
+        frontend::startup_message([("user", user), ("database", database)], &mut out)
+            .map_err(|_| ConnErr::Lost)?;
         pg.send(&out).await?;
         let mut scram: Option<ScramSha256> = None;
         let mut verified = false;
@@ -280,7 +297,7 @@ impl Pg {
     }
 
     /// One simple query. Returns its rows as text.
-    async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, QueryErr> {
+    pub(crate) async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, QueryErr> {
         let mut out = BytesMut::new();
         frontend::query(sql, &mut out).map_err(|_| QueryErr::Lost)?;
         self.send(&out).await.map_err(|_| QueryErr::Lost)?;
@@ -312,15 +329,15 @@ impl Pg {
 
 // ---- the role pair -----------------------------------------------------------
 
-fn ident(s: &str) -> String {
+pub(crate) fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-fn lit(s: &str) -> String {
+pub(crate) fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

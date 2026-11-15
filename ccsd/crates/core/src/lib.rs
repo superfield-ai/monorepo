@@ -56,6 +56,7 @@ pub mod monitor_supervisor;
 pub mod monitor_wire;
 pub mod operator_import;
 pub mod pg_broker;
+pub mod pg_issue;
 pub mod pg_rotation;
 pub mod policy;
 pub mod provider;
