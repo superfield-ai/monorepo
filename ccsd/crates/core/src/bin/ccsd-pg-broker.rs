@@ -11,6 +11,13 @@
 //!      [--channel-binding prefer|require]]
 //! ```
 //!
+//! Rotation mode (ADR 0014): with `--rotation-admin-path`, the broker also polls
+//! core for rotation orders and rotates the role's password through a blue/green
+//! pair of login roles. Flags: `--rotation-admin-path VAULT_PATH
+//! --rotation-admin-role NAME --rotation-admin-owner-uid UID --rotation-group NAME
+//! --rotation-blue NAME --rotation-green NAME [--rotation-poll-ms MS]
+//! [--rotation-timeout-ms MS]`. The vault entry is then `<login>:<password>`.
+//!
 //! With `--upstream-tls-ca` and `--upstream-tls-name` the broker reaches the
 //! upstream over TLS, trusting only the certificates in the PEM file and
 //! requiring a server certificate valid for the name. Without them the
@@ -35,19 +42,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ccsd_core::pg_broker::{ChannelBindingMode, PgBroker, PgBrokerConfig, UpstreamTls, WireCore};
+use ccsd_core::pg_rotation::{PgRotationAdapter, RotationConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: ccsd-pg-broker --core-socket PATH --broker-uid UID \
 --session-id HEX32 --incarnation-id HEX32 --socket-dir DIR --socket-number N \
 --upstream HOST:PORT --path VAULT_PATH --database NAME --role NAME \
 [--scope SCOPE ...] [--handshake-timeout-ms MS] [--core-timeout-ms MS] \
-[--upstream-tls-ca PEM_FILE --upstream-tls-name NAME [--channel-binding prefer|require]]";
+[--upstream-tls-ca PEM_FILE --upstream-tls-name NAME [--channel-binding prefer|require]] \
+[--rotation-admin-path VAULT_PATH --rotation-admin-role NAME --rotation-admin-owner-uid UID \
+--rotation-group NAME --rotation-blue NAME --rotation-green NAME \
+[--rotation-poll-ms MS] [--rotation-timeout-ms MS]]";
 
 struct Args {
     broker_uid: u32,
     core: WireCore,
     broker: PgBrokerConfig,
+    /// Rotation mode: the adapter's configuration and its poll interval.
+    rotation: Option<(RotationConfig, Duration)>,
 }
+
+/// Set by SIGINT and SIGTERM to stop the rotation thread.
+static STOP: AtomicBool = AtomicBool::new(false);
 
 fn hex16(name: &str, v: &str) -> Result<[u8; 16], String> {
     let bad = || format!("{name} must be 32 hex digits");
@@ -120,6 +137,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut handshake_timeout = Duration::from_secs(30);
     let mut core_timeout = Duration::from_secs(10);
     let (mut tls_ca, mut tls_name, mut binding) = (None, None, None);
+    let (mut admin_path, mut admin_role, mut admin_owner) = (None, None, None);
+    let (mut group, mut blue, mut green) = (None, None, None);
+    let mut rotation_poll = Duration::from_millis(500);
+    let mut rotation_timeout = Duration::from_secs(10);
+    #[cfg(feature = "test-defeat-pg-rotation")]
+    let mut defeat = ccsd_core::pg_rotation::Defeat::None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -158,11 +181,72 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--upstream-tls-ca" => tls_ca = Some(value()?),
             "--upstream-tls-name" => tls_name = Some(value()?),
             "--channel-binding" => binding = Some(value()?),
+            "--rotation-admin-path" => admin_path = Some(value()?),
+            "--rotation-admin-role" => admin_role = Some(value()?),
+            "--rotation-admin-owner-uid" => {
+                let v = value()?;
+                admin_owner = Some(v.parse::<u32>().map_err(|_| format!("invalid UID {v:?}"))?);
+            }
+            "--rotation-group" => group = Some(value()?),
+            "--rotation-blue" => blue = Some(value()?),
+            "--rotation-green" => green = Some(value()?),
+            "--rotation-poll-ms" => rotation_poll = millis("--rotation-poll-ms", &value()?)?,
+            "--rotation-timeout-ms" => {
+                rotation_timeout = millis("--rotation-timeout-ms", &value()?)?
+            }
+            #[cfg(feature = "test-defeat-pg-rotation")]
+            "--test-defeat-pg-retire-skip" => {
+                defeat = ccsd_core::pg_rotation::Defeat::RetireSkipsNologin
+            }
+            #[cfg(feature = "test-defeat-pg-rotation")]
+            "--test-defeat-pg-canary-pass" => {
+                defeat = ccsd_core::pg_rotation::Defeat::CanaryAlwaysPasses
+            }
+            #[cfg(feature = "test-defeat-pg-rotation")]
+            "--test-defeat-pg-stage-reuse" => {
+                defeat = ccsd_core::pg_rotation::Defeat::StageReusesOldPassword
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
     let need = |name: &str| format!("{name} is required");
+    let rotating = admin_path.is_some()
+        || admin_role.is_some()
+        || admin_owner.is_some()
+        || group.is_some()
+        || blue.is_some()
+        || green.is_some();
+    let (upstream_addr, database_name, scope_set) = (
+        upstream.ok_or_else(|| need("--upstream"))?,
+        database.ok_or_else(|| need("--database"))?,
+        scopes,
+    );
+    let upstream_tls = upstream_tls(tls_ca, tls_name, binding)?;
+    let rotation = if rotating {
+        let cfg = RotationConfig {
+            upstream: upstream_addr,
+            upstream_tls: upstream_tls.clone(),
+            database: database_name.clone(),
+            group: group.ok_or_else(|| need("--rotation-group"))?,
+            pair: (
+                blue.ok_or_else(|| need("--rotation-blue"))?,
+                green.ok_or_else(|| need("--rotation-green"))?,
+            ),
+            admin_path: admin_path.ok_or_else(|| need("--rotation-admin-path"))?,
+            admin_role: admin_role.ok_or_else(|| need("--rotation-admin-role"))?,
+            admin_owner_uid: admin_owner.ok_or_else(|| need("--rotation-admin-owner-uid"))?,
+            scopes: scope_set.clone(),
+            timeout: rotation_timeout,
+            #[cfg(feature = "test-defeat-pg-rotation")]
+            defeat,
+        };
+        cfg.validate()?;
+        Some((cfg, rotation_poll))
+    } else {
+        None
+    };
     Ok(Args {
+        rotation,
         broker_uid: broker_uid.ok_or_else(|| need("--broker-uid"))?,
         core: WireCore {
             socket: core_socket.ok_or_else(|| need("--core-socket"))?,
@@ -173,13 +257,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         broker: PgBrokerConfig {
             socket_dir: socket_dir.ok_or_else(|| need("--socket-dir"))?,
             socket_number: socket_number.ok_or_else(|| need("--socket-number"))?,
-            upstream: upstream.ok_or_else(|| need("--upstream"))?,
-            upstream_tls: upstream_tls(tls_ca, tls_name, binding)?,
+            upstream: upstream_addr,
+            upstream_tls,
             path: path.ok_or_else(|| need("--path"))?,
-            database: database.ok_or_else(|| need("--database"))?,
+            database: database_name,
             role: role.ok_or_else(|| need("--role"))?,
-            scopes,
+            scopes: scope_set,
             handshake_timeout,
+            login_from_secret: rotating,
         },
     })
 }
@@ -187,6 +272,26 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 /// Refuses a process that is not exactly the configured broker UID.
 fn check_identity(broker_uid: u32) -> Result<(), String> {
     ccsd_core::broker_identity::check_own_identity(broker_uid).map_err(|e| e.to_string())
+}
+
+/// The rotation poll (ADR 0014): asks core for this broker's rotation orders
+/// and carries each out with the Postgres adapter. A thread of its own, because
+/// the adapter blocks on Postgres and on core's socket.
+fn rotation_loop(cfg: RotationConfig, core: WireCore, poll: Duration) {
+    use ccsd_core::provider_client::ProviderClient;
+    use ccsd_core::rotation_client::RotationCarrier;
+    let mut client = ProviderClient::new(&core.socket);
+    client.timeout = core.timeout;
+    let adapter = match PgRotationAdapter::new(cfg, core) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("ccsd-pg-broker: rotation adapter did not start: {e}");
+            return;
+        }
+    };
+    let carrier = RotationCarrier::new(&client, &adapter);
+    let log = |line: &str| eprintln!("ccsd-pg-broker: {line}");
+    ccsd_core::provider_broker::run_rotation_only(&carrier, poll, &log, &STOP);
 }
 
 #[tokio::main]
@@ -203,6 +308,16 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let socket = args.broker.socket_path();
+    if let Some((cfg, poll)) = args.rotation {
+        let core = args.core.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rotation".into())
+            .spawn(move || rotation_loop(cfg, core, poll));
+        if let Err(e) = spawned {
+            eprintln!("ccsd-pg-broker: cannot start the rotation thread: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let broker = match PgBroker::bind(args.broker, Arc::new(args.core)) {
         Ok(b) => b,
         Err(e) => {
@@ -227,6 +342,7 @@ async fn main() -> ExitCode {
         _ = sigint.recv() => Ok(()),
         _ = sigterm.recv() => Ok(()),
     };
+    STOP.store(true, Ordering::SeqCst);
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

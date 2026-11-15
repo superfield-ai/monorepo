@@ -224,6 +224,7 @@ impl Env {
             role: ROLE.into(),
             scopes: set(&["connect"]),
             handshake_timeout: Duration::from_secs(30),
+            login_from_secret: false,
         }
     }
 
@@ -806,6 +807,7 @@ fn startup_checks_name_the_parameter_never_its_value() {
         role: ROLE.into(),
         scopes: set(&["connect"]),
         handshake_timeout: Duration::from_secs(1),
+        login_from_secret: false,
     };
     let body = b"user\0app\0database\0appdb\0options\0SECRET-VALUE\0\0";
     let err = check_startup(body, &cfg).unwrap_err();
@@ -1489,6 +1491,7 @@ fn new_connection_wait_while_ends_are_slow(defeat: bool) -> Duration {
         role: ROLE.into(),
         scopes: set(&["connect"]),
         handshake_timeout: Duration::from_secs(30),
+        login_from_secret: false,
     };
     let core = Arc::new(SlowEndCore {
         end_delay,

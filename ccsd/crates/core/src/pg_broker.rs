@@ -378,6 +378,10 @@ pub struct PgBrokerConfig {
     pub scopes: BTreeSet<String>,
     /// The longest a workload's startup plus the upstream handshake may take.
     pub handshake_timeout: Duration,
+    /// The vault entry is `<login>:<password>` and the broker logs in upstream
+    /// as `<login>`, not as `role` (ADR 0014 section 3, rotation by a
+    /// blue/green pair). The workload still names `role`.
+    pub login_from_secret: bool,
 }
 
 impl PgBrokerConfig {
@@ -612,14 +616,14 @@ pub fn tls_server_end_point(cert: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The byte stream to the upstream: a TCP socket, or TLS over one.
-trait UpStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait UpStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> UpStream for T {}
 
 /// What authentication needs to know about an upstream reached over TLS.
-struct TlsBinding {
-    mode: ChannelBindingMode,
+pub(crate) struct TlsBinding {
+    pub(crate) mode: ChannelBindingMode,
     /// The server certificate's `tls-server-end-point` hash, if it has one.
-    end_point: Option<Vec<u8>>,
+    pub(crate) end_point: Option<Vec<u8>>,
 }
 
 fn tls_failed(what: &str) -> Refused {
@@ -630,7 +634,7 @@ fn tls_failed(what: &str) -> Refused {
 /// answer but `S`, and completes a verified handshake: no plaintext
 /// fallback, and no byte the server sent before the handshake is ever read
 /// as Postgres data.
-async fn open_upstream(
+pub(crate) async fn open_upstream(
     addr: std::net::SocketAddr,
     tls: Option<&UpstreamTls>,
     deadline: Instant,
@@ -1172,8 +1176,15 @@ async fn authenticate(
     tls: Option<&TlsBinding>,
     deadline: Instant,
 ) -> Result<BytesMut, Refused> {
+    let login: String = if cfg.login_from_secret {
+        crate::pg_rotation::split_login(grant.secret.expose())
+            .map(|(l, _)| l.to_string())
+            .ok_or_else(auth_failed)?
+    } else {
+        cfg.role.clone()
+    };
     let mut params: Vec<(&str, &str)> = vec![
-        ("user", cfg.role.as_str()),
+        ("user", login.as_str()),
         ("database", cfg.database.as_str()),
     ];
     params.extend(
@@ -1216,7 +1227,14 @@ async fn authenticate(
                 let Some(s) = secret.take() else {
                     return Err(auth_failed());
                 };
-                let client = ScramSha256::new(s.expose(), binding);
+                let password = if cfg.login_from_secret {
+                    crate::pg_rotation::split_login(s.expose())
+                        .map(|(_, p)| p)
+                        .ok_or_else(auth_failed)?
+                } else {
+                    s.expose()
+                };
+                let client = ScramSha256::new(password, binding);
                 drop(s);
                 out.clear();
                 frontend::sasl_initial_response(mechanism, client.message(), &mut out)
@@ -1249,7 +1267,7 @@ async fn authenticate(
 /// server offers SCRAM-SHA-256-PLUS; otherwise it says it supports binding
 /// (`y`), so a server that offered PLUS and had it stripped refuses, or it
 /// refuses the server itself under [`ChannelBindingMode::Require`].
-fn choose_mechanism(
+pub(crate) fn choose_mechanism(
     offered: &[&str],
     tls: Option<&TlsBinding>,
 ) -> Result<(&'static str, ChannelBinding), Refused> {

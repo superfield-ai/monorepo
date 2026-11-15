@@ -322,6 +322,7 @@ impl TestCcsd {
                 role: role.into(),
                 scopes: BTreeSet::from([SCOPE.to_string()]),
                 handshake_timeout: Duration::from_secs(30),
+                login_from_secret: false,
             },
             authority,
         )

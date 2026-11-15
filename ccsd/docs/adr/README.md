@@ -17,6 +17,7 @@ These records are **proposed implementation decisions**, not evidence of impleme
 | [0011](0011-audit-receipts.md) | Verifiable audit shipping receipts (AR-07) | Proposed | M5 |
 | [0012](0012-released-static-secrets.md) | Static secrets, such as database passwords, released to the consuming peer by peer credentials and policy | Proposed | M1 / M6 |
 | [0013](0013-postgres-static-key-broker.md) | Postgres static-key broker: per-connection authorization, SCRAM upstream, no password in the workload | Proposed | M2 / M6 |
+| [0014](0014-postgres-rotation-model.md) | Postgres role password rotation: group role, blue/green login pair, admin credential in the vault, login name carried in the vault entry | Proposed | M4 |
 
 Records 0001–0007 are dated 2026-09-28; 0001 and 0004 were revised and 0008–0011 added on 2026-10-02 to close the High findings of the [adversarial design review](../code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026). 0012 was added on 2026-11-06 for the owner decision that passwords always come from a credential manager, and 0013 the same day for the decision that brokers are the default. Milestones are defined in [plan.md](../plan.md). Cross-platform limitations are owned by [DESIGN.md](../DESIGN.md), not a second conflicting ADR 0004. Monitoring is ADR 0006; references to ADR 0011 written before 2026-10-02 meant monitoring, while ADR 0011 now names the audit receipt record.
 
