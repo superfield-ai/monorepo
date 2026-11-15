@@ -679,6 +679,7 @@ impl ThrowawayServer {
             ccsd: None,
             capture: None,
             controllers: Default::default(),
+            cgroup_root: None,
         };
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
         let proven = match &opts.integrations.profile_evidence {

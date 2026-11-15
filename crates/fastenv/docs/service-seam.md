@@ -1163,7 +1163,11 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
 (`service::bind`, `Server::serve`) on `PATH` (mode 0600). `fastenv serve` binds no version 0 socket by default.
 Without both flags it binds nothing. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
-`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and three integrations:
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, optional `cgroup_root`, and three integrations.
+`cgroup_root` is one plain name (letters, digits, `-`, `_`) for the reserved cgroup root, default `fastenv-wire`. `serve` and
+`watchdog` on one config share it. Recovery at open kills the members of any `inc-` child not in the server's own journal, so
+two servers running at once on one host (parallel tests) each need their own name
+(`platform-real-server-tests-pass-in-parallel`):
 
 - `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
   `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
