@@ -100,6 +100,14 @@ pub struct ProxyConfig {
     pub max_buffer: usize,
     pub defeat_framing: bool,
     pub defeat_destination: bool,
+    /// Resolves the upstream host. `None` uses the system resolver. Every
+    /// answer must be a public address (ADR 0009, E-04) and the transport
+    /// connects to one of those addresses, never to the name again.
+    pub resolver: Option<Arc<dyn crate::broker::Resolver + Send + Sync>>,
+    /// Defeat run: skip the public-address check on resolved upstreams.
+    pub defeat_address: bool,
+    /// Defeat run: deliver response bytes that carry the credential (E-09).
+    pub defeat_reflection: bool,
     pub clock: Option<crate::runtime::Clock>,
     /// The longest the child may take to send one complete request: the head,
     /// then exactly the body its framing names. A slower child is refused.
@@ -915,12 +923,33 @@ async fn forward_attempt<S>(
             .await;
         return;
     }
-    let connect_addr = match config.upstream_addr_override {
-        Some(addr) => addr.to_string(),
-        None => target.to_string(),
+    let connect_addr = match tokio::time::timeout_at(
+        setup_deadline,
+        resolve_validated(config, target),
+    )
+    .await
+    {
+        Ok(Ok(addr)) => addr,
+        Ok(Err(why)) => {
+            let _ = client
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nRefused: {why}\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            return;
+        }
+        Err(_) => {
+            let _ = client
+                .write_all(b"HTTP/1.1 504 Gateway Timeout\r\n\r\nUpstream resolution timed out")
+                .await;
+            return;
+        }
     };
     let upstream_tcp =
-        match tokio::time::timeout_at(setup_deadline, TcpStream::connect(&connect_addr)).await {
+        match tokio::time::timeout_at(setup_deadline, TcpStream::connect(connect_addr)).await {
             Ok(Ok(t)) => t,
             Err(_) => {
                 let _ = client
@@ -1006,6 +1035,50 @@ async fn forward_attempt<S>(
     }
 }
 
+/// Resolves `target` (`host:port`) and returns the one address to dial. Every
+/// answer must be public, so a name that also answers a private, loopback,
+/// link-local or metadata address is refused whole, and the connection goes to
+/// the address that was checked, never to the name again. A configured
+/// `upstream_addr_override` with no resolver is the fixed test pin and skips
+/// resolution.
+async fn resolve_validated(config: &ProxyConfig, target: &str) -> Result<SocketAddr, String> {
+    if config.resolver.is_none() {
+        if let Some(addr) = config.upstream_addr_override {
+            return Ok(addr);
+        }
+    }
+    let (host, port) = target
+        .rsplit_once(':')
+        .and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h.to_string(), p)))
+        .ok_or_else(|| "destination has no port".to_string())?;
+    let resolver = config.resolver.clone();
+    let name = host.clone();
+    let ips = tokio::task::spawn_blocking(move || match resolver {
+        Some(r) => r.resolve(&name).map_err(|_| ()),
+        None => std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), port))
+            .map(|it| it.map(|a| a.ip()).collect::<Vec<_>>())
+            .map_err(|_| ()),
+    })
+    .await
+    .map_err(|_| "destination resolution failed".to_string())?
+    .map_err(|()| "destination resolution failed".to_string())?;
+    if ips.is_empty() {
+        return Err("destination resolution failed".into());
+    }
+    if !config.defeat_address && !ips.iter().all(|ip| crate::broker::is_public_address(*ip)) {
+        return Err("destination address is not public".into());
+    }
+    match config.upstream_addr_override {
+        Some(addr) => Ok(addr),
+        None => Ok(SocketAddr::new(ips[0], port)),
+    }
+}
+
+/// Finds `needle` in `hay`. An empty needle never matches.
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
 async fn copy_stream<U, C>(
     upstream: &mut U,
     client: &mut C,
@@ -1018,6 +1091,12 @@ where
 {
     let mut buf = vec![0u8; 8192];
     let mut last_reauth = slot.authorized;
+    // Bytes held back because they could begin the credential. The guard
+    // delivers nothing it has not compared with the credential, so a value
+    // split across reads is caught too (ADR 0008 step 4, E-09).
+    let secret = config.secret.as_slice();
+    let guard = !secret.is_empty() && !config.defeat_reflection;
+    let mut held: Vec<u8> = Vec::new();
     loop {
         // Check if stream needs reauthorization
         if last_reauth.elapsed() >= Duration::from_secs(STREAM_REAUTH_SECS) {
@@ -1045,9 +1124,29 @@ where
             Err(_) => continue, // timeout to check reauthorization interval
         };
         if n == 0 {
+            // The held tail is shorter than the credential, so it cannot hold it.
+            client.write_all(&held).await?;
             break;
         }
-        client.write_all(&buf[..n]).await?;
+        if !guard {
+            client.write_all(&buf[..n]).await?;
+            continue;
+        }
+        held.extend_from_slice(&buf[..n]);
+        if contains_bytes(&held, secret) {
+            // Reflection: cut the stream, deliver none of the held bytes.
+            return Ok(());
+        }
+        // Keep only a tail that could be the start of the credential.
+        let keep = (1..secret.len().min(held.len() + 1))
+            .rev()
+            .find(|k| held[held.len() - k..] == secret[..*k])
+            .unwrap_or(0);
+        let out = held.len() - keep;
+        if out > 0 {
+            client.write_all(&held[..out]).await?;
+            held.drain(..out);
+        }
     }
     Ok(())
 }
@@ -1171,6 +1270,9 @@ mod tests {
             defeat_destination: false,
             clock: None,
             read_deadline: deadline,
+            resolver: None,
+            defeat_address: false,
+            defeat_reflection: false,
             #[cfg(feature = "test-plaintext-upstream")]
             plaintext_upstream_for_test: false,
         }

@@ -527,7 +527,7 @@ impl Inner {
         };
         let meta =
             Meta::new(broker_uid, action, session_id, a.epoch, OUTCOME_ALLOWED).with_detail(hash);
-        self.commit(
+        let committed = self.commit(
             Event::ProxyIntent {
                 time: a.now,
                 session_id,
@@ -536,7 +536,14 @@ impl Inner {
                 request_hash: hash,
             },
             Some(meta),
-        )?;
+        );
+        #[cfg(test)]
+        let committed = if self.cfg.defeat_proxy_audit {
+            Ok(())
+        } else {
+            committed
+        };
+        committed?;
         Ok(ProxyAuthorization {
             session_id,
             request_hash: hash,
