@@ -1,8 +1,9 @@
 //! Pay-as-you-go checkout (`platform/docs/billing.md`, "Collecting the advance", PRD P16 and P19).
 //!
 //! **Owner decision, 9 October 2026: mock the payment provider.** Every payment goes through the
-//! [`PaymentProvider`] interface. [`MockProvider`] is the only implementation, and nothing outside it names
-//! a vendor. The real provider is still to be chosen.
+//! [`PaymentProvider`] interface. [`MockProvider`] is the default and the one tests use, and nothing outside an
+//! adapter names a vendor. A configured provider is [`crate::payment_http::HttpProvider`]. The real vendor is an
+//! optional adapter the owner chooses at any time (owner decision, 15 November 2026).
 //!
 //! **Balance.** A principal's balance is its credits minus its usage, both ledger rows that never change:
 //! `balance_credits` holds settled payments, and `usage_ledger` holds metered usage. There is no mutable
@@ -263,15 +264,20 @@ impl MockProvider {
     }
 
     fn sign_notice(&self, payload: &str) -> String {
-        // Sign in the low-S form. The verifier refuses the other encoding, as token verification does.
-        let sig: Signature = self.key.sign(payload.as_bytes());
-        let sig = sig.normalize_s();
-        format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(payload),
-            URL_SAFE_NO_PAD.encode(sig.to_bytes())
-        )
+        sign_payload(&self.key, payload)
     }
+}
+
+/// Sign a notice payload in the low-S form. The verifier refuses the other encoding, as token verification
+/// does. A provider's own side (the mock, or a test fixture) uses this to make a notice.
+pub(crate) fn sign_payload(key: &SigningKey, payload: &str) -> String {
+    let sig: Signature = key.sign(payload.as_bytes());
+    let sig = sig.normalize_s();
+    format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(payload),
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    )
 }
 
 impl PaymentProvider for MockProvider {
@@ -296,8 +302,13 @@ impl PaymentProvider for MockProvider {
     }
 }
 
-/// Check a notice's signature with `key`, then read it.
-fn verify_notice(key: &VerifyingKey, provider: &str, notice: &str) -> Result<Settlement> {
+/// Check a notice's signature with `key`, then read it. The notice is `base64url(payload).base64url(signature)`,
+/// the signature is ECDSA P-256 in the low-S form, and the payload is JSON that names the provider.
+pub(crate) fn verify_notice(
+    key: &VerifyingKey,
+    provider: &str,
+    notice: &str,
+) -> Result<Settlement> {
     let (payload, sig) = notice.trim().split_once('.').ok_or(PaymentError::Forged)?;
     let payload = URL_SAFE_NO_PAD
         .decode(payload)
@@ -333,7 +344,7 @@ fn verify_notice(key: &VerifyingKey, provider: &str, notice: &str) -> Result<Set
 }
 
 /// Seconds since the Unix epoch.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -356,6 +367,17 @@ impl Payments {
             provider: mock.clone(),
             mock,
         })
+    }
+
+    /// The provider the environment configures, else the mock. A configured provider is the thin HTTP client
+    /// of [`crate::payment_http`]: its name, endpoint and notice key are configuration, so it is swappable
+    /// at any time. The `mock` handle stays a mock that holds no session, so the mock's pay page finds none.
+    pub fn from_env() -> std::result::Result<Payments, String> {
+        let mut p = Payments::mock()?;
+        if let Some(provider) = crate::payment_http::HttpProvider::from_env()? {
+            p.provider = Arc::new(provider);
+        }
+        Ok(p)
     }
 }
 
@@ -1712,6 +1734,43 @@ mod tests {
         }
     }
 
+    /// The configured HTTP provider against the local fixture, which signs its own notices.
+    struct HttpRig {
+        provider: crate::payment_http::HttpProvider,
+        fixture: crate::payment_http::fixture::Fixture,
+    }
+
+    impl HttpRig {
+        fn new() -> HttpRig {
+            let fixture = crate::payment_http::fixture::Fixture::start();
+            HttpRig {
+                provider: fixture.provider(),
+                fixture,
+            }
+        }
+    }
+
+    impl Rig for HttpRig {
+        fn provider(&self) -> &dyn PaymentProvider {
+            &self.provider
+        }
+        fn notice(&self, session_id: &str, amount: u64, currency: &str, issued_at: u64) -> String {
+            self.fixture.notice(session_id, amount, currency, issued_at)
+        }
+        fn forged(&self, session_id: &str, amount: u64, currency: &str) -> String {
+            // Signed by a key the provider never configured.
+            let other = crate::payment_http::fixture::Fixture::start();
+            other.notice(session_id, amount, currency, unix_now())
+        }
+        fn tampered(&self, genuine: &str, amount: u64) -> String {
+            let (payload, sig) = genuine.split_once('.').unwrap();
+            let mut doc: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+            doc["amount_minor"] = amount.into();
+            format!("{}.{sig}", URL_SAFE_NO_PAD.encode(doc.to_string()))
+        }
+    }
+
     fn credits(c: &mut Connection) -> String {
         c.query("select count(*)::text from balance_credits", &[])
             .unwrap()
@@ -1824,6 +1883,65 @@ mod tests {
             secret: "tag-test-secret".into(),
         });
         settlement_suite(&pg, "suite_tag", &rig);
+    }
+
+    /// Criterion legacy-3: the configured HTTP provider, against a fixture that signs its notices, passes the
+    /// same suite as the mock. The session is opened over a real HTTP call to the fixture.
+    #[test]
+    fn settlement_is_exactly_once_and_refuses_bad_notices_for_the_http_provider() {
+        let pg = melt_runtime::testpg::start();
+        let rig = HttpRig::new();
+        settlement_suite(&pg, "suite_http", &rig);
+        // The fixture was asked for each session Platform opened: two checkouts, one amount each.
+        let asked = rig.fixture.requests.lock().unwrap().clone();
+        let amounts: Vec<u64> = asked
+            .iter()
+            .map(|r| r["amount_minor"].as_u64().unwrap())
+            .collect();
+        assert_eq!(amounts, [2001, 300]);
+    }
+
+    /// Defeat run for the signature check: the same genuine-looking notice, with the fixture's key swapped for
+    /// another, is refused and credits nothing. Then the replay credits once.
+    #[test]
+    fn defeat_run_a_notice_signed_by_another_key_credits_nothing_and_a_replay_credits_once() {
+        let pg = melt_runtime::testpg::start();
+        let mut c = seeded(&pg, "http_defeat");
+        let rig = HttpRig::new();
+        let p = rig.provider();
+        let k = checkout(&mut c, p, "agent-a", 500).unwrap();
+        let sid = k.session.session_id.clone();
+        assert_eq!(sid, format!("fx-{}", k.payment_id));
+        let bad = rig.forged(&sid, 500, "USD");
+        assert!(matches!(
+            apply_settlement(&mut c, p, &bad),
+            Err(PaymentError::Forged)
+        ));
+        assert_eq!(credits(&mut c), "0");
+        let good = rig.notice(&sid, 500, "USD", unix_now());
+        assert!(matches!(
+            apply_settlement(&mut c, p, &good).unwrap(),
+            Applied::New(_)
+        ));
+        assert!(matches!(
+            apply_settlement(&mut c, p, &good).unwrap(),
+            Applied::Replayed(_)
+        ));
+        assert_eq!(credits(&mut c), "1");
+        assert_eq!(balance(&mut c, "agent-a", "USD").unwrap(), 500);
+    }
+
+    /// A provider that is down opens no session and Platform records no payment for it.
+    #[test]
+    fn a_checkout_while_the_provider_is_down_opens_no_session() {
+        let pg = melt_runtime::testpg::start();
+        let mut c = seeded(&pg, "http_down");
+        let rig = HttpRig::new();
+        rig.fixture
+            .down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(checkout(&mut c, rig.provider(), "agent-a", 500).is_err());
+        assert_eq!(credits(&mut c), "0");
     }
 
     /// A notice from one provider cannot settle a session another provider opened, so swapping providers
