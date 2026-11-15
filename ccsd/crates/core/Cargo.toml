@@ -26,6 +26,14 @@ path = "src/bin/ccsd-monitor.rs"
 name = "ccsd-proxy"
 path = "src/bin/ccsd-proxy.rs"
 
+# The GitHub App provider broker as its own process (ADR 0002, ADR 0008). Built
+# and proven against a fixture GitHub App server only. Its App JWT signer is a
+# seam: the default build has none, so the binary refuses to start until the
+# real RS256 signer lands (ccsd-m2-github-app-rs256-signer).
+[[bin]]
+name = "ccsd-provider-broker"
+path = "src/bin/ccsd-provider-broker.rs"
+
 [[bin]]
 name = "ccsd-ctl"
 path = "src/bin/ccsd-ctl.rs"
@@ -101,8 +109,17 @@ test-defeat-db-broker-uid = []
 # on. No binary and no default build has it.
 test-defeat-operator-admin = []
 
+# Test-only. Adds `runtime::Config::defeat_provider_validator`, which skips the
+# provider response validator, for the defeat run of the provider broker process
+# test. No binary and no default build has it.
+test-defeat-provider-validator = []
+# Test-only. Links a fixture App JWT signer (a hash over a public fixture
+# string, not a key) into `ccsd-provider-broker` and `provider_broker`. No
+# default build has it, so the shipped binary has no signer.
+test-fixture-app-signer = []
+
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-fixture-app-signer"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
