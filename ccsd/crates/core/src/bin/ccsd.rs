@@ -85,6 +85,14 @@
 //!   every rotation is refused `Unsupported`. Starting, advancing and
 //!   aborting a job also needs an `--admin` UID and a typed `Rotate` policy
 //!   rule. Only the provider's broker UID polls orders and reports.
+//! * `--rotation-adapter PROVIDER=NAME` names the adapter of a
+//!   `--rotation-provider` by its coverage-list name. Unknown names are
+//!   refused. A schedule runs only for an adapter with stage, canary, retire.
+//! * `--rotation-schedule FILE` is one scheduled rotation (ADR 0007), JSON:
+//!   `id`, `path`, `actor_uid` (an `--admin`), `anchor`, `interval_secs`,
+//!   `window_secs`, `max_retries`, `job_deadline_secs`, `overlap_secs`.
+//!   Repeatable. The daemon ticks them every `--rotation-tick-ms` (default
+//!   30000, at least 50) under typed policy. See `ccsd-ctl rotation schedules`.
 //! * `--pg-broker-bin PATH` is the broker program. The default is
 //!   `ccsd-pg-broker` next to this executable.
 //! * `--proxy-workload FILE` configures one workload whose `ccsd-proxy` this
@@ -163,8 +171,13 @@ use ccsd_core::monitor_supervisor::{
 };
 use ccsd_core::platform::{self, Host, Profile};
 use ccsd_core::proxy_workload::{proxy_workload_from_file, ProxyWorkload};
+use ccsd_core::rotation_timer::{
+    rotation_adapter_arg, rotation_schedules_from, rotation_tick_arg, RotationTimer,
+    DEFAULT_TICK_PERIOD,
+};
 use ccsd_core::runtime::{
-    system_clock, Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
+    system_clock, Config as RuntimeConfig, Refusal, RotationSchedule, Runtime, State,
+    STATIC_RELEASE_PROVIDER,
 };
 use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
@@ -202,6 +215,12 @@ struct StoreArgs {
     http_adapters: Vec<HttpAdapter>,
     /// Provider identities whose rotation job is allowed (ADR 0007).
     rotation_providers: BTreeSet<String>,
+    rotation_adapters: BTreeMap<String, String>,
+    /// Scheduled rotations and their tick period.
+    rotation_schedules: Vec<RotationSchedule>,
+    rotation_tick: Duration,
+    #[cfg(feature = "test-defeat-schedule-window")]
+    defeat_schedule_window: bool,
     /// Test-only: skip the administrator and `Rotate` check of `RotationStart`.
     #[cfg(feature = "test-defeat-rotation-policy")]
     defeat_rotation_policy: bool,
@@ -399,6 +418,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut pg_brokers = BTreeMap::new();
     let mut http_adapters: Vec<HttpAdapter> = Vec::new();
     let mut rotation_providers: BTreeSet<String> = BTreeSet::new();
+    let mut rotation_adapters: BTreeMap<String, String> = BTreeMap::new();
+    let mut schedule_files: Vec<String> = Vec::new();
+    let mut rotation_tick = DEFAULT_TICK_PERIOD;
+    #[cfg(feature = "test-defeat-schedule-window")]
+    let mut defeat_schedule_window = false;
     #[cfg(feature = "test-defeat-rotation-policy")]
     let mut defeat_rotation_policy = false;
     #[cfg(feature = "test-defeat-rotation-vault-flip")]
@@ -542,6 +566,23 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     return Err(format!("--rotation-provider {v:?} is given twice"));
                 }
                 store_flags.push("--rotation-provider");
+            }
+            "--rotation-adapter" => {
+                rotation_adapter_arg(&value()?, &mut rotation_adapters)?;
+                store_flags.push("--rotation-adapter");
+            }
+            "--rotation-schedule" => {
+                schedule_files.push(value()?);
+                store_flags.push("--rotation-schedule");
+            }
+            "--rotation-tick-ms" => {
+                rotation_tick = rotation_tick_arg(&value()?)?;
+                store_flags.push("--rotation-tick-ms");
+            }
+            #[cfg(feature = "test-defeat-schedule-window")]
+            "--test-defeat-schedule-window" => {
+                defeat_schedule_window = true;
+                store_flags.push("--test-defeat-schedule-window");
             }
             #[cfg(feature = "test-defeat-rotation-policy")]
             "--test-defeat-rotation-policy" => {
@@ -733,6 +774,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                      --http-adapter UID, so no broker could carry its rotation"
                 ));
             }
+            let rotation_schedules = rotation_schedules_from(
+                &schedule_files,
+                &admins,
+                &rotation_providers,
+                &rotation_adapters,
+            )?;
             if let Some(w) = workloads
                 .iter()
                 .find(|w| !pg_brokers.contains_key(&w.broker_uid))
@@ -795,6 +842,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 pg_brokers,
                 http_adapters,
                 rotation_providers,
+                rotation_adapters,
+                rotation_schedules,
+                rotation_tick,
+                #[cfg(feature = "test-defeat-schedule-window")]
+                defeat_schedule_window,
                 #[cfg(feature = "test-defeat-rotation-policy")]
                 defeat_rotation_policy,
                 #[cfg(feature = "test-defeat-rotation-vault-flip")]
@@ -920,6 +972,12 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     cfg.mcp_peers = s.mcp_peers;
     fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
     cfg.rotation_providers = s.rotation_providers;
+    cfg.rotation_adapters = s.rotation_adapters;
+    cfg.rotation_schedules = s.rotation_schedules;
+    #[cfg(feature = "test-defeat-schedule-window")]
+    {
+        cfg.defeat_schedule_window = s.defeat_schedule_window;
+    }
     #[cfg(feature = "test-defeat-rotation-policy")]
     {
         cfg.defeat_rotation_policy = s.defeat_rotation_policy;
@@ -1159,6 +1217,11 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+    let tick_plan = args
+        .store
+        .as_ref()
+        .filter(|s| !s.rotation_schedules.is_empty())
+        .map(|s| s.rotation_tick);
     let (runtime, workloads, _) = match args.store.map(open_runtime).transpose() {
         Ok(Some((rt, w, b))) => (Some(Arc::new(rt)), w, b),
         Ok(None) => (None, Vec::new(), None),
@@ -1311,6 +1374,22 @@ fn main() -> ExitCode {
         }
         _ => None,
     };
+    // The timer only calls the library tick. It starts after the monitors.
+    let mut rotation_timer = match (tick_plan, &runtime) {
+        (Some(period), Some(rt)) => match RotationTimer::start(
+            Arc::clone(rt),
+            period,
+            Arc::new(|l: &str| eprintln!("ccsd: {l}")),
+        ) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("ccsd: --rotation-schedule: cannot start the timer: {e}");
+                let _ = std::fs::remove_file(&socket_path);
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => None,
+    };
     eprintln!(
         "ccsd: listening on {}{}{}",
         socket_path.display(),
@@ -1326,6 +1405,11 @@ fn main() -> ExitCode {
         }
     );
     let signalled = tokio_rt.block_on(serve(daemon));
+    if let Some(t) = rotation_timer.as_mut() {
+        // No tick after this, and the timer lets go of the store.
+        t.stop();
+    }
+    drop(rotation_timer);
     if let Some(sup) = &supervisor {
         // Every broker ends before the store closes.
         sup.stop();

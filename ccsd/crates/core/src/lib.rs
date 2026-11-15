@@ -76,6 +76,7 @@ pub mod proxy_workload;
 pub mod rotation_client;
 #[cfg(feature = "test-fixture-rotation-adapter")]
 pub mod rotation_fixture;
+pub mod rotation_timer;
 pub mod rotation_wire;
 pub mod runtime;
 pub mod seal;

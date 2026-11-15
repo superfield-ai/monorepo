@@ -90,6 +90,31 @@ pub struct RotationJobWire {
     pub old_retiring: bool,
 }
 
+/// Most schedules one reply carries. Core keeps at most 256.
+pub const MAX_ROTATION_SCHEDULES: usize = 256;
+/// Longest `last_result` text.
+pub const MAX_SCHEDULE_RESULT: usize = 64;
+
+/// One scheduled rotation as the wire shows it (types 160, 161). Times are
+/// seconds since the epoch. `last_tick` is 0 and `last_result` is empty until
+/// the daemon's first tick after it started: the view is not state a restart
+/// keeps, and what was done in a window is read from the jobs. `refusal` is 0
+/// or the code of the refusal the tick returned. `last_job` is zeros when the
+/// result names no job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationScheduleWire {
+    pub id: String,
+    pub path: String,
+    pub actor_uid: u32,
+    pub interval_secs: u64,
+    pub window_secs: u64,
+    pub next_due: u64,
+    pub last_tick: u64,
+    pub last_result: String,
+    pub last_job: [u8; 16],
+    pub refusal: u16,
+}
+
 /// One provider effect the broker must carry out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotationOrderWire {
@@ -213,6 +238,52 @@ pub(crate) fn jobs_of(body: Value) -> Result<Vec<RotationJobWire>, DecodeError> 
         .collect()
 }
 
+pub(crate) fn schedules_value(rows: &[RotationScheduleWire]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|r| {
+                Value::Array(vec![
+                    Value::Text(r.id.clone()),
+                    Value::Text(r.path.clone()),
+                    uint(u64::from(r.actor_uid)),
+                    uint(r.interval_secs),
+                    uint(r.window_secs),
+                    uint(r.next_due),
+                    uint(r.last_tick),
+                    Value::Text(r.last_result.clone()),
+                    Value::Bytes(r.last_job.to_vec()),
+                    uint(u64::from(r.refusal)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn schedules_of(body: Value) -> Result<Vec<RotationScheduleWire>, DecodeError> {
+    let mut out = Vec::new();
+    for item in rows(body, MAX_ROTATION_SCHEDULES, "schedules is not an array")? {
+        let [id, path, actor, interval, window, due, tick, result, job, refusal] = array_n(item)?;
+        let last_result = text_val(result)?;
+        if last_result.len() > MAX_SCHEDULE_RESULT {
+            return Err(DecodeError::Shape("schedule result is too long"));
+        }
+        out.push(RotationScheduleWire {
+            id: text_val(id)?,
+            path: text_val(path)?,
+            actor_uid: u32_val(&actor)?,
+            interval_secs: num(&interval)?,
+            window_secs: num(&window)?,
+            next_due: num(&due)?,
+            last_tick: num(&tick)?,
+            last_result,
+            last_job: fixed(job)?,
+            refusal: u16::try_from(num(&refusal)?)
+                .map_err(|_| DecodeError::Shape("uint overflows u16"))?,
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) fn orders_value(orders: &[RotationOrderWire]) -> Value {
     Value::Array(
         orders
@@ -318,6 +389,21 @@ mod tests {
             Message::RotationJobsRequest { job: Some([4; 16]) },
             Message::RotationJobs { jobs: vec![job()] },
             Message::RotationJob { job: job() },
+            Message::RotationSchedulesRequest,
+            Message::RotationSchedules {
+                schedules: vec![RotationScheduleWire {
+                    id: "nightly".into(),
+                    path: "/db/app".into(),
+                    actor_uid: 1000,
+                    interval_secs: 3600,
+                    window_secs: 600,
+                    next_due: 7200,
+                    last_tick: 3601,
+                    last_result: "started".into(),
+                    last_job: [6; 16],
+                    refusal: 0,
+                }],
+            },
             Message::RotationOrdersRequest,
             Message::RotationOrders {
                 orders: vec![RotationOrderWire {

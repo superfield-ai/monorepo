@@ -16,6 +16,7 @@
 //! ccsd-ctl --socket PATH rotation abort JOB_HEX32
 //! ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
 //! ccsd-ctl --socket PATH rotation show [JOB_HEX32]
+//! ccsd-ctl --socket PATH rotation schedules
 //! ccsd-ctl --socket PATH team request policy FILE --out-dir DIR [--validity-secs N]
 //! ccsd-ctl --socket PATH team request roster FILE --out-dir DIR [--validity-secs N]
 //! ccsd-ctl --socket PATH team pending --out-dir DIR
@@ -84,7 +85,10 @@
 //!   (`in_flight inspect` until it answers), and core moves the job to the
 //!   state the answer proves or leaves it `outcome_unknown` when the inspect
 //!   learned nothing. Run `rotation show JOB` to read the result. Code:
-//!   `ccsd_core::rotation_client`.
+//!   `ccsd_core::rotation_client`. `rotation schedules` (wire types 160 and
+//!   161) lists each scheduled rotation the daemon runs: `next_due`,
+//!   `last_tick`, `last_result`, `last_job` and the `refusal` the last tick
+//!   returned. `last_tick 0` means no tick has run since the daemon started.
 //! * `team request|pending|execute|roster` drive team authorization (ADR 0001,
 //!   wire types 113 to 120, `ccsd_core::team_client`). `team request policy
 //!   FILE` compiles a policy authoring file whose `"mode"` is `"team"` and
@@ -175,6 +179,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH rotation abort JOB_HEX32
   ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
   ccsd-ctl --socket PATH rotation show [JOB_HEX32]
+  ccsd-ctl --socket PATH rotation schedules
   ccsd-ctl --socket PATH team request policy|roster FILE --out-dir DIR [--validity-secs N]
   ccsd-ctl --socket PATH team pending --out-dir DIR
   ccsd-ctl --socket PATH team execute BUNDLE_FILE
@@ -849,6 +854,21 @@ fn rotation(
                     println!();
                 }
                 println!("{}", display_job(j));
+            }
+        }
+        "schedules" => {
+            no_more(&mut it)?;
+            let all = client
+                .rotation_schedules()
+                .map_err(|e| core("schedules", e))?;
+            if all.is_empty() {
+                println!("no schedule is configured");
+            }
+            for (i, r) in all.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                println!("{}", ccsd_core::rotation_client::display_schedule(r));
             }
         }
         other => return Err(usage(format!("unknown rotation command {other:?}"))),

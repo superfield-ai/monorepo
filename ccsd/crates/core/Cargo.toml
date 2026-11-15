@@ -157,6 +157,9 @@ test-fixture-app-signer = []
 # provider) into `ccsd-provider-broker`, enabled by `--rotation-fixture-addr`.
 # No default build has it, so the shipped binary has no such flag.
 test-fixture-rotation-adapter = []
+# Test-only. The tick forgets every job that is not live, so a window that
+# already ran starts again (the defeat run of `tests/rotation_schedule_process.rs`).
+test-defeat-schedule-window = []
 # Test-only. Adds `runtime::Config::defeat_rotation_policy` and the `ccsd` flag
 # `--test-defeat-rotation-policy`: `rotation_start` skips the administrator and
 # `Rotate` policy check, for the defeat run of `tests/rotation_process.rs`.
@@ -194,7 +197,7 @@ test-defeat-pg-issue = []
 test-defeat-ssh-issue = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-schedule-window", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue", "test-defeat-ssh-issue"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
