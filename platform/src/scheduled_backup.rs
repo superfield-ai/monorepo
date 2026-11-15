@@ -26,7 +26,8 @@ use serde_json::json;
 pub const INTERVAL_ENV: &str = "PLATFORM_BACKUP_INTERVAL_SECS";
 pub const DIR_ENV: &str = "PLATFORM_BACKUP_DIR";
 pub const KEEP_ENV: &str = "PLATFORM_BACKUP_KEEP";
-/// How many complete copies the off-host destination keeps (whole number 1 to 1000). Unset: none is removed.
+/// How many complete copies of each kind the off-host destination keeps (whole number 1 to 1000), applied to the
+/// data volume backup copies and to the database snapshot copies separately. Unset: none is removed.
 pub const OFFHOST_KEEP_ENV: &str = "PLATFORM_BACKUP_OFFHOST_KEEP";
 /// The `resource_type` of every row the sweep writes. The `resource_id` is the backup's label.
 pub const RESOURCE_TYPE: &str = "platform_backup";
@@ -111,7 +112,10 @@ impl Config {
 }
 
 /// Check `PLATFORM_BACKUP_OFFHOST_KEEP` whole. Unset is `None`. It needs an off-host destination to act on.
-fn parse_offhost_keep(raw: Option<&str>, has_destination: bool) -> Result<Option<usize>, String> {
+pub(crate) fn parse_offhost_keep(
+    raw: Option<&str>,
+    has_destination: bool,
+) -> Result<Option<usize>, String> {
     let Some(v) = raw else {
         return Ok(None);
     };
@@ -197,16 +201,16 @@ pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<S
             match crate::offhost_copy::prune_destination(dest, keep, &verified) {
                 Ok(p) => {
                     for l in &p.removed {
-                        pruned.push(json!({ "label": l, "outcome": "removed" }));
+                        pruned.push(json!({ "label": l, "kind": "volume", "outcome": "removed" }));
                     }
                     for (l, e) in &p.failed {
                         eprintln!("scheduled backup: off-host retention could not remove {l}: {e}");
-                        pruned.push(json!({ "label": l, "outcome": "failed", "error": e }));
+                        pruned.push(json!({ "label": l, "kind": "volume", "outcome": "failed", "error": e }));
                     }
                 }
                 Err(e) => {
                     eprintln!("scheduled backup: off-host retention failed: {e}");
-                    pruned.push(json!({ "outcome": "failed", "error": e }));
+                    pruned.push(json!({ "kind": "volume", "outcome": "failed", "error": e }));
                 }
             }
         }

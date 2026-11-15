@@ -2567,6 +2567,21 @@ fn log_run_with(
     reason: Option<&str>,
     snapshot: Option<&str>,
 ) {
+    log_line(spec, tier.as_str(), outcome, changed, reason, snapshot)
+}
+
+/// The `tier` a line of the native provider carries. It is not a legacy `Tier` value.
+pub(crate) const NATIVE_TIER: &str = "native";
+
+/// The one writer of a `deployments.jsonl` line. `tier` is a legacy `Tier` name or [`NATIVE_TIER`].
+pub(crate) fn log_line(
+    spec: &Spec,
+    tier: &str,
+    outcome: &str,
+    changed: &[String],
+    reason: Option<&str>,
+    snapshot: Option<&str>,
+) {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2574,7 +2589,7 @@ fn log_run_with(
     let mut line = json!({
         "at": at,
         "release": spec.release,
-        "tier": tier.as_str(),
+        "tier": tier,
         "outcome": outcome,
         "services": changed,
         "reason": reason,
