@@ -1934,6 +1934,12 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_cut_before_its_token_counts_is_a_provider_failure() {
+        let cut = json!({ "choices": [{ "message": { "content": "half" } }] });
+        assert!(parse_completion(&cut).unwrap_err().contains("token usage"));
+    }
+
+    #[test]
     fn a_refusal_is_a_provider_failure() {
         let refused = json!({
             "choices": [{ "message": { "content": "", "refusal": "no" } }],
