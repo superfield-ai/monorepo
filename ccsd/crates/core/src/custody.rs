@@ -286,6 +286,12 @@ fn repeat_rotation_mark(cfg: &Config, epoch: u64) -> Result<(), Refusal> {
     let Some(sock) = &cfg.seal_service else {
         return Ok(());
     };
+    // The defeat run serves from a local copy of the KEK with the service
+    // down: there is no service to tell.
+    #[cfg(any(test, feature = "test-defeat-seal-fallback"))]
+    if cfg.defeat_seal_fallback {
+        return Ok(());
+    }
     let marked = operator_seal::load_instance(&cfg.dir, false)
         .and_then(|id| OperatorSeal::connect_unix_at(sock, id, Some(epoch)))
         .and_then(|s| {
