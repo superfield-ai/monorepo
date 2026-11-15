@@ -2561,8 +2561,7 @@ The installed launcher is not the same binary as a fresh build (`cmp` differs at
 byte 26 on this host, 15 November 2026). It lists `barrier map-user nest-scope
 nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse`. Two
 tests need a launcher built with feature `nest-scope`:
-`tests/recursive_containment.rs` (REASON near line 1103, feature check near line
-1182) and `tests/native_containment.rs` (REASON near line 1890). Build the
+`tests/recursive_containment.rs` (REASON near line 1103, feature check near line 1182) and `tests/native_containment.rs` (REASON near line 1890). Build the
 launcher from the current commit with that feature and install it before those
 run. Every other test needs only the `REQUIRED` features in `src/throwaway.rs`.
 
