@@ -2548,6 +2548,23 @@ Evidence is `crates/fastenv/tests/throwaway_watchdog.rs`, at grant tier with
 `FASTENV_THROWAWAY_NS`. Each test prints `not run:` with the throwaway refusal's
 name where the host allows no throwaway server.
 
+Which launcher the throwaway and native tests use. One rule holds it,
+`crates/fastenv/tests/support/launcher.rs`: `FASTENV_THROWAWAY_NS` names a
+launcher and wins, else `FASTENV_HOST_GRANT=1` selects the installed launcher at
+`fastenv::grant::GRANT_PATH`, else the test builds its own under the cargo target
+dir. The AppArmor userns profile grants only the installed path, so a fresh build
+gets `uid_map` EPERM and the test prints `not run: ... no-host-grant`. Run the
+grant-host tests with `FASTENV_HOST_GRANT=1`. `src/throwaway.rs` never consults
+`GRANT_PATH`: only the test harness chooses it.
+
+The installed launcher is not the same binary as a fresh build (`cmp` differs at
+byte 26 on this host, 15 November 2026). It lists `barrier map-user nest-scope
+nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse`. Two
+tests need a launcher built with feature `nest-scope`:
+`tests/recursive_containment.rs` (REASON near line 1103, feature check near line 1182) and `tests/native_containment.rs` (REASON near line 1890). Build the
+launcher from the current commit with that feature and install it before those
+run. Every other test needs only the `REQUIRED` features in `src/throwaway.rs`.
+
 | Case                                                                                       | What it asserts                                                                                                                                                                                                                                                                                              |
 | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `a_timed_job_is_admitted_and_ended_at_its_deadline_then_refused_once_the_watchdog_is_gone` | The watchdog is its own live process and the server reads it live. A real job with a 2 s wall clock is admitted and acknowledged, runs, and is ended by the watchdog as `Enforced { pinned: true }`. The watchdog is SIGKILLed and the next timed job is `watchdog-unavailable` with `deadline`              |

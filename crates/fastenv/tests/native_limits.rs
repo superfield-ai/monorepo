@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
+#[path = "support/launcher.rs"]
+mod launcher_rule;
+
 use fastenv::backend::*;
 use fastenv::conformance::native::{NativeHarness, NativeOptions};
 use fastenv::conformance::{
@@ -47,17 +50,7 @@ fn parent() -> PathBuf {
 }
 
 fn launcher() -> Launcher {
-    match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    }
+    launcher_rule::launcher()
 }
 
 /// A fresh volume registry for one server.

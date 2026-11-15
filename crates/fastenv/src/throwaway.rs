@@ -329,6 +329,18 @@ impl fmt::Display for Refusal {
                 "{} has a dynamic loader; fastenv-ns must be a static build",
                 path.display()
             ),
+            Refusal::NoGrant { path, step, errno } if path != Path::new(crate::grant::GRANT_PATH) => {
+                write!(
+                    f,
+                    "{} cannot make a user and mount namespace on this host ({step}: {errno}); the \
+                     AppArmor userns profile grants only {}, so a launcher at any other path, such as a \
+                     fresh build under a cargo target dir, cannot. Use the installed launcher: set \
+                     FASTENV_HOST_GRANT=1 (tests) or FASTENV_THROWAWAY_NS=<path> (a launcher the host \
+                     grants)",
+                    path.display(),
+                    crate::grant::GRANT_PATH
+                )
+            }
             Refusal::NoGrant { path, step, errno } => write!(
                 f,
                 "{} cannot make a user and mount namespace on this host ({step}: {errno}); the host \
@@ -1138,6 +1150,26 @@ mod tests {
         let (status, out) = inherited_read(false);
         assert!(status.success(), "head exited {status}");
         assert_eq!(out, "go\n");
+    }
+
+    #[test]
+    fn a_no_grant_refusal_for_a_build_names_the_real_cause_and_both_fixes() {
+        let built = Refusal::NoGrant {
+            path: PathBuf::from("/t/fastenv-ns-build/x/fastenv-ns"),
+            step: "uid_map".into(),
+            errno: "EPERM".into(),
+        }
+        .to_string();
+        assert!(built.contains("FASTENV_HOST_GRANT"), "{built}");
+        assert!(built.contains("FASTENV_THROWAWAY_NS"), "{built}");
+        assert!(built.contains(crate::grant::GRANT_PATH), "{built}");
+        let installed = Refusal::NoGrant {
+            path: PathBuf::from(crate::grant::GRANT_PATH),
+            step: "uid_map".into(),
+            errno: "EPERM".into(),
+        }
+        .to_string();
+        assert!(installed.contains("operator's step"), "{installed}");
     }
 
     #[test]

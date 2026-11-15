@@ -11,6 +11,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+#[path = "support/launcher.rs"]
+mod launcher_rule;
+
 use fastenv::backend::{Backend, UnixTransport, WireBackend, PROTOCOL_VERSION};
 use fastenv::grant::GRANT_PATH;
 use fastenv::socket_grant::Grant;
@@ -134,15 +137,6 @@ fn throwaway_refuses_a_socket_path_too_long_for_a_unix_address() {
     assert_eq!(err.name(), "socket-path-too-long");
 }
 
-/// The repository root: `crates/fastenv` is two levels below it.
-fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .to_path_buf()
-}
-
 #[test]
 fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() {
     // A unix socket path is short, so the live root goes under FASTENV_THROWAWAY_PARENT or $HOME/tmp/ft.
@@ -150,13 +144,7 @@ fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() 
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp/ft"),
     };
-    let launcher = match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: workspace(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    };
+    let launcher = launcher_rule::launcher();
     let server = match ThrowawayServer::start(&opts(launcher, &dir)) {
         Ok(s) => s,
         Err(e) => {
