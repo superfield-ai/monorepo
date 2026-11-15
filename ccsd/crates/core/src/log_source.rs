@@ -41,7 +41,8 @@
 //! Not implemented here, and not claimed: the signed source registration of
 //! ADR 0006 (registration and the mandatory flag are operator configuration,
 //! `Config::monitors` and `Config::mandatory_sources`), a wire transport for
-//! either stream, any source other than a local spool directory, and
+//! either stream, any source other than a local spool directory or one configured file
+//! (see [`crate::file_source`]), and
 //! back-pressure on the writer, which belongs to whoever owns the spool.
 
 use std::collections::BTreeMap;
@@ -266,6 +267,12 @@ pub enum SourceFault {
     Unreadable,
     /// The source is closed.
     Closed,
+    /// A file source's path no longer names a file and nothing is left to
+    /// drain from its held descriptors. The cursor does not move.
+    SourceMissing,
+    /// A file source's path refuses the monitor's read permission. The cursor
+    /// does not move, even over bytes an open descriptor could still serve.
+    PermissionLost,
 }
 
 impl std::fmt::Display for SourceFault {
@@ -282,6 +289,8 @@ impl std::fmt::Display for SourceFault {
             SourceFault::NothingServed => "nothing-served",
             SourceFault::Unreadable => "unreadable",
             SourceFault::Closed => "closed",
+            SourceFault::SourceMissing => "source-missing",
+            SourceFault::PermissionLost => "permission-lost",
         };
         f.write_str(s)
     }
@@ -299,6 +308,9 @@ pub enum Defeat {
     AcceptRedactedStream,
     /// Let an acknowledgment through whose incidents are not durable yet.
     AckBeforeDurableIncidents,
+    /// Let a file source skip its truncation and rewrite check, the way a
+    /// reader that trusts the offset and the pathname would.
+    SkipFileGapCheck,
 }
 
 /// The source contract of ADR 0006. An adapter is a compiled-in module, never
