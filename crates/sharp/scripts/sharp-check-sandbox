@@ -1,0 +1,76 @@
+#!/bin/sh
+# sharp-check-sandbox: the sandbox launcher for Sharp's merge-gate `cargo check`.
+#
+# Canonical docs: crates/sharp/docs/git-backed-design.md section 7 (the gate runs
+# in a sandbox), crates/fastenv/docs/redesign-architecture.md section 3 (fastenv-ns,
+# the one container launcher; owner ruling 23 October 2026).
+#
+# Sharp links no Superfield crate (git-backed-design.md section 2.2), so this is an
+# external program. Point Sharp at it:
+#
+#   SHARP_CHECK_SANDBOX=/path/to/crates/sharp/scripts/sharp-check-sandbox
+#
+# Sharp runs `<this> cargo check --message-format=json --quiet` in the scratch
+# directory and sets SHARP_SANDBOX_WORKSPACE (the scratch tree) and
+# SHARP_SANDBOX_TARGET (the build cache). The command runs under fastenv-ns with:
+#   - no network: its own network namespace holds loopback and nothing else;
+#   - the scratch tree mounted read-only (one empty Cargo.lock aside, see below), and the host's /usr, CARGO_HOME and
+#     RUSTUP_HOME read-only: nothing else of the host is visible;
+#   - the target dir as the one writable mount (plus a private tmpfs scratch dir);
+#   - the invoking uid and gid, never root (fastenv-ns refuses uid 0);
+#   - a time limit, SHARP_CHECK_SANDBOX_TIMEOUT_SECS (default 600), after which
+#     the job and every process in its PID namespace are killed;
+#   - an environment of a short allowlist, so a build.rs reads no host secret.
+# Any setup failure exits non-zero with fastenv-ns's own message. The command is
+# never run unsandboxed: there is no fallback.
+#
+# Needs the fastenv host grant (a root-installed fastenv-ns, scripts/fastenv-host-grant.sh).
+# FASTENV_NS overrides the launcher path, for a test of a launcher that has no grant.
+set -eu
+
+ns="${FASTENV_NS:-/usr/local/libexec/fastenv/fastenv-ns}"
+ws="${SHARP_SANDBOX_WORKSPACE:?SHARP_SANDBOX_WORKSPACE names the scratch tree}"
+target="${SHARP_SANDBOX_TARGET:?SHARP_SANDBOX_TARGET names the one writable dir}"
+secs="${SHARP_CHECK_SANDBOX_TIMEOUT_SECS:-600}"
+home="${HOME:-/nonexistent}"
+cargo_home="${CARGO_HOME:-$home/.cargo}"
+rustup_home="${RUSTUP_HOME:-$home/.rustup}"
+scratch="${TMPDIR:-$home/tmp}"
+
+[ "$#" -gt 0 ] || { echo "sharp-check-sandbox: no command" >&2; exit 2; }
+[ "$(id -u)" -ne 0 ] || { echo "sharp-check-sandbox: refusing to run as root" >&2; exit 2; }
+[ -x "$ns" ] || { echo "sharp-check-sandbox: no fastenv-ns at $ns (the fastenv host grant is absent)" >&2; exit 2; }
+case "$ws$target$cargo_home$rustup_home" in
+  *[!A-Za-z0-9_./+@%:,=-]*) echo "sharp-check-sandbox: a mount path has a character outside [A-Za-z0-9_./+@%:,=-]" >&2; exit 2 ;;
+esac
+[ -d "$ws" ] || { echo "sharp-check-sandbox: $ws is not a directory" >&2; exit 2; }
+mkdir -p "$target" "$scratch"
+
+root="$(mktemp -d "$scratch/sharp-sandbox-root.XXXXXX")"
+trap 'rm -rf "$root"' EXIT
+ln -s usr/bin "$root/bin"
+ln -s usr/lib "$root/lib"
+ln -s usr/lib64 "$root/lib64"
+ln -s usr/sbin "$root/sbin"
+
+# The alternatives dir under etc is the only etc the toolchain needs: `cc` is a link into it.
+binds="--bind /usr /usr ro --bind /etc/alternatives /etc/alternatives ro --bind $ws $ws ro --bind $target $target rw"
+# cargo writes Cargo.lock when the tree has none, and the tree is read-only. The
+# launcher (trusted, not the job) makes an empty one and mounts that one file
+# writable, so a tree with no lockfile still checks. A tree with a lockfile gets none.
+if [ ! -e "$ws/Cargo.lock" ] && [ -f "$ws/Cargo.toml" ]; then
+  : >"$ws/Cargo.lock"
+  binds="$binds --bind $ws/Cargo.lock $ws/Cargo.lock rw"
+fi
+[ -d "$cargo_home" ] && binds="$binds --bind $cargo_home $cargo_home ro"
+[ -d "$rustup_home" ] && binds="$binds --bind $rustup_home $rustup_home ro"
+
+# The command is `cargo`, a rustup proxy under CARGO_HOME/bin, so that dir leads PATH.
+# The job's own /tmp is a private tmpfs that fastenv-ns mounts.
+# shellcheck disable=SC2086
+timeout -k 5 "$secs" env -i \
+  PATH="$cargo_home/bin:/usr/local/bin:/usr/bin:/bin" \
+  HOME="$home" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" \
+  CARGO_TARGET_DIR="$target" CARGO_NET_OFFLINE=true TMPDIR=/tmp \
+  LANG="${LANG:-C}" ${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"} \
+  "$ns" run --root "$root" $binds --cwd "$ws" -- "$@"
