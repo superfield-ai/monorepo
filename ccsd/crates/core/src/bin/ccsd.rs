@@ -259,6 +259,8 @@ struct StoreArgs {
     defeat_fence_gate: bool,
     #[cfg(feature = "test-defeat-seal-erase-quorum")]
     defeat_seal_erase_quorum: bool,
+    #[cfg(feature = "test-defeat-seal-fallback")]
+    defeat_seal_fallback: bool,
     /// Workloads whose broker this daemon starts and supervises.
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
@@ -511,6 +513,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut defeat_fence_gate = false;
     #[cfg(feature = "test-defeat-seal-erase-quorum")]
     let mut defeat_seal_erase_quorum = false;
+    #[cfg(feature = "test-defeat-seal-fallback")]
+    let mut defeat_seal_fallback = false;
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
@@ -720,6 +724,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-defeat-seal-erase-quorum" => {
                 defeat_seal_erase_quorum = true;
                 store_flags.push("--test-defeat-seal-erase-quorum");
+            }
+            #[cfg(feature = "test-defeat-seal-fallback")]
+            "--test-defeat-seal-fallback" => {
+                defeat_seal_fallback = true;
+                store_flags.push("--test-defeat-seal-fallback");
             }
             "--pg-workload" => {
                 let w = workload_from(&value()?)?;
@@ -995,6 +1004,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 defeat_fence_gate,
                 #[cfg(feature = "test-defeat-seal-erase-quorum")]
                 defeat_seal_erase_quorum,
+                #[cfg(feature = "test-defeat-seal-fallback")]
+                defeat_seal_fallback,
                 workloads,
                 broker_bin,
                 proxy_workloads,
@@ -1114,6 +1125,10 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     #[cfg(feature = "test-defeat-seal-erase-quorum")]
     {
         cfg.defeat_seal_erase_quorum = s.defeat_seal_erase_quorum;
+    }
+    #[cfg(feature = "test-defeat-seal-fallback")]
+    {
+        cfg.defeat_seal_fallback = s.defeat_seal_fallback;
     }
     // A configured source is mandatory, and its UID is a monitor UID core
     // authorizes. No other path registers one from the binary.
