@@ -9,9 +9,9 @@
 //! The store creates keys, signs with them, and describes them. A key belongs
 //! to the UID of the peer that created it, and only that UID may use it. The
 //! private key stays inside this module: no method returns it, and it is
-//! zeroized when dropped. Keys live in memory only. The sealed store does not
-//! exist yet, so a restart loses every key, and identity is not CCSD-backed
-//! across a restart. Each UID may hold [`MAX_KEYS_PER_UID`] keys, so one UID
+//! zeroized when dropped. Keys live in memory only, and that is the decision
+//! (ADR 0036): a restart loses every key, a workload makes a new one, and
+//! identity is not CCSD-backed across a restart. Each UID may hold [`MAX_KEYS_PER_UID`] keys, so one UID
 //! cannot exhaust the store. The owner may delete a key.
 
 use std::collections::HashMap;
@@ -63,6 +63,9 @@ struct Entry {
 #[derive(Default)]
 pub struct KeyStore {
     keys: Mutex<HashMap<KeyId, Entry>>,
+    /// Test-only: a delete keeps the key, the defeat run of ADR 0036.
+    #[cfg(feature = "test-defeat-keep-workload-key")]
+    keep_deleted: std::sync::atomic::AtomicBool,
 }
 
 impl KeyStore {
@@ -178,8 +181,20 @@ impl KeyStore {
     pub fn delete(&self, uid: u32, id: &KeyId) -> Result<(), KeyError> {
         let mut keys = self.keys.lock().unwrap();
         owned(&keys, uid, id)?;
+        #[cfg(feature = "test-defeat-keep-workload-key")]
+        if self.keep_deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         keys.remove(id);
         Ok(())
+    }
+
+    /// Test-only: from now on `delete` answers Ok and keeps the key, so a
+    /// retired workload key stays usable (the defeat run of ADR 0036).
+    #[cfg(feature = "test-defeat-keep-workload-key")]
+    pub fn defeat_keep_deleted_keys(&self) {
+        self.keep_deleted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

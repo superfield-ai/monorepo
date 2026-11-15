@@ -27,6 +27,10 @@
 //!   a core restart ships the earlier epoch while the verifier asks core for
 //!   the key (no key file).
 //!
+//! * `a_running_core_rotates_the_audit_key_and_shipper_and_verifier_follow` (ADR
+//!   0036): `AuditKeyRotate` on a running core with the real shipper, sink and
+//!   verifier. No restart, no key file.
+//!
 //! Not proven: two UIDs, two hosts, a real object-lock store, a hardware
 //! seal, load. The daemon's `--profile hardened` is still refused on Linux,
 //! so "hardened" means receipts-only trust.
@@ -678,5 +682,66 @@ fn a_restart_ships_the_earlier_epoch_and_the_verifier_learns_the_new_key_from_co
     // refused before anything is asked.
     let wrong = ccsd_audit::verifier_server::fetch_epochs(&s.sock, me() + 1);
     assert!(wrong.unwrap_err().contains("not core's"));
+    assert!(!s.log().contains("panicked"));
+}
+
+#[test]
+fn a_running_core_rotates_the_audit_key_and_shipper_and_verifier_follow() {
+    // The sink, the shipper and the verifier run from the start.
+    let s = stack("ship7", false, true, true);
+    let pid = s.ccsd.id();
+    for _ in 0..3 {
+        s.prepare();
+    }
+    let first = s.stream();
+    let (ack1, _) = s.caught_up();
+    assert!(ack1 >= 3);
+
+    // Rotate while core runs. Records of the old epoch made just before it
+    // may not be retained yet: the rotation must not lose them.
+    s.prepare();
+    let epochs = match s.call(Message::AuditKeyRotate) {
+        Message::AuditEpochs { epochs } => epochs,
+        other => panic!("rotate: {other:?}"),
+    };
+    assert_eq!(epochs.len(), 2, "no new epoch");
+    assert_ne!(epochs[1].audit_key, epochs[0].audit_key);
+    assert_eq!(s.ccsd.id(), pid, "core restarted");
+    for _ in 0..2 {
+        s.prepare();
+    }
+    let second = s.stream();
+    assert_eq!(second.epoch, first.epoch + 1);
+
+    // The shipper ships the old epoch in full and the new one, the verifier
+    // takes the new key from core (no key file), and core acknowledges the new
+    // epoch on a verified receipt.
+    let (ack, head) = s.caught_up();
+    assert!(ack == head && ack >= 3);
+    assert_eq!(s.status().3, TRUST_RECEIPTS);
+    let n1 = s.epoch_records(first.epoch);
+    let sink = RemoteSink::new(&s.sink_sock);
+    wait_for("the earlier epoch to be retained", 30, || {
+        (sink.sequences(first).unwrap() == (1..=n1).collect::<Vec<_>>()).then_some(())
+    });
+    assert_eq!(s.retained(), (1..=ack).collect::<Vec<_>>());
+    // The chain verifies across the change, in an independent verifier.
+    let listed = ccsd_audit::verifier_server::fetch_epochs(&s.sock, me()).unwrap();
+    assert_eq!(listed.len(), 2);
+    let mut v = Verifier::new(
+        Box::new(RemoteSink::new(&s.sink_sock)),
+        [0; 65],
+        [0; 32],
+        ReceiptIssuer::from_seed(&SEED, KEY_ID).unwrap(),
+    );
+    v.set_epochs(listed).unwrap();
+    let last = sink.read(second, ack).unwrap();
+    let hash: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&last).into()
+    };
+    assert!(v.request_receipt(second, ack, hash, 1).is_ok());
+    // The rotation is an audited record of the old epoch.
+    assert!(s.actions().contains(&(Action::AuditKeyRotate as u8, 0)));
     assert!(!s.log().contains("panicked"));
 }

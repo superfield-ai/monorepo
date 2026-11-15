@@ -25,6 +25,7 @@
 //! ccsd-ctl --socket PATH fence status
 //! ccsd-ctl --socket PATH fence item1|expiry-wait|activate
 //! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
+//! ccsd-ctl --socket PATH audit rotate-key
 //! ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
 //! ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR
 //! ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR]
@@ -135,6 +136,9 @@
 //!   is the quorum exception: core refuses it in the hardened profile. A
 //!   refusal prints core's reason, then the fence status so the missing parts
 //!   show. Core takes every fence call only from an `--admin` UID.
+//! * `audit rotate-key` starts a new audit stream epoch under a new signing
+//!   key while core runs (ADR 0036, wire type 213). It prints each epoch and
+//!   its key. Core takes it only from an `--admin` UID.
 //! * `seal migrate SEAL_SOCKET|rotate-kek|erase-retired` runs the seal library
 //!   paths of ADR 0026 over the socket (ADR 0029, wire types 180 to 183,
 //!   `ccsd_core::seal_client`). `migrate` moves a software-sealed vault to the
@@ -232,6 +236,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH fence status
   ccsd-ctl --socket PATH fence item1|expiry-wait|activate
   ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
+  ccsd-ctl --socket PATH audit rotate-key
   ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
   ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
   ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-hardened] [--development-reset]
@@ -1291,6 +1296,27 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         (Some("fence"), Some(verb)) => {
             let socket = need_socket(socket)?;
             fence(&socket, verb, it)
+        }
+        (Some("audit"), Some("rotate-key")) => {
+            let socket = need_socket(socket)?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            let reply = ccsd_core::provider_client::ProviderClient::new(&socket)
+                .call(ccsd_protocol::Message::AuditKeyRotate)
+                .map_err(|e| Failure::Core(format!("audit rotate-key: {e:?}")))?;
+            let ccsd_protocol::Message::AuditEpochs { epochs } = reply else {
+                return Err(Failure::Core("audit rotate-key: unexpected reply".into()));
+            };
+            for e in &epochs {
+                println!(
+                    "epoch {} records {} key {}",
+                    e.epoch,
+                    e.records,
+                    hex(&e.audit_key)
+                );
+            }
+            Ok(())
         }
         (Some("seal"), Some(verb)) => {
             let socket = need_socket(socket)?;

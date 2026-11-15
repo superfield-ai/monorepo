@@ -159,6 +159,10 @@ pub enum Action {
     /// A `KeySignTyped` refused because the receipt deadline passed
     /// (ADR 0032).
     TypedSign = 111,
+    /// The audit signing key rotated while core runs (ADR 0036). The last
+    /// record of the old epoch, signed under the old key. Outcome 0, or the
+    /// refusal. `detail` is zeros.
+    AuditKeyRotate = 112,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
