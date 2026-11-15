@@ -211,7 +211,10 @@ pub fn copy(backup: &Path, dest: &dyn Destination) -> Result<String> {
     let mut put: Vec<String> = Vec::new();
     let result = (|| {
         // An earlier complete copy of the label is never overwritten.
-        if dest.get(&format!("{label}/{RECORD}"), &scratch.join("probe")).is_ok() {
+        if dest
+            .get(&format!("{label}/{RECORD}"), &scratch.join("probe"))
+            .is_ok()
+        {
             return Err(format!("{label} already has a copy at the destination"));
         }
         let mut records = Vec::new();
@@ -258,7 +261,9 @@ pub fn copy(backup: &Path, dest: &dyn Destination) -> Result<String> {
             for k in &put {
                 let _ = dest.delete(k);
             }
-            Err(format!("off-host copy of {label} failed: {e}. The copy was removed"))
+            Err(format!(
+                "off-host copy of {label} failed: {e}. The copy was removed"
+            ))
         }
     }
 }
@@ -268,8 +273,16 @@ pub fn copy(backup: &Path, dest: &dyn Destination) -> Result<String> {
 /// failure.
 pub fn fetch(dest: &dyn Destination, label: &str, into: &Path) -> Result<()> {
     check_label(label)?;
-    if into.exists() && fs::read_dir(into).map_err(|e| format!("read {}: {e}", into.display()))?.next().is_some() {
-        return Err(format!("{} already exists and is not empty", into.display()));
+    if into.exists()
+        && fs::read_dir(into)
+            .map_err(|e| format!("read {}: {e}", into.display()))?
+            .next()
+            .is_some()
+    {
+        return Err(format!(
+            "{} already exists and is not empty",
+            into.display()
+        ));
     }
     let parent = into
         .parent()
@@ -283,10 +296,9 @@ pub fn fetch(dest: &dyn Destination, label: &str, into: &Path) -> Result<()> {
         let rec_path = stage.join(".record");
         dest.get(&format!("{label}/{RECORD}"), &rec_path)
             .map_err(|e| format!("{label} has no complete copy: {e}"))?;
-        let record: Record = serde_json::from_slice(
-            &fs::read(&rec_path).map_err(|e| format!("read record: {e}"))?,
-        )
-        .map_err(|e| format!("the record of {label} is not valid: {e}"))?;
+        let record: Record =
+            serde_json::from_slice(&fs::read(&rec_path).map_err(|e| format!("read record: {e}"))?)
+                .map_err(|e| format!("the record of {label} is not valid: {e}"))?;
         let _ = fs::remove_file(&rec_path);
         if record.label != label {
             return Err(format!("the record names {}, not {label}", record.label));
@@ -342,7 +354,9 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<()> {
             println!("off-host fetch complete: {label} verified by sha256 in {into}");
             Ok(())
         }
-        ("backup-copy", _) => Err("usage: superfield-platform backup-copy <backup-dir> dir:<path>".into()),
+        ("backup-copy", _) => {
+            Err("usage: superfield-platform backup-copy <backup-dir> dir:<path>".into())
+        }
         _ => Err("usage: superfield-platform backup-fetch dir:<path> <label> <new-dir>".into()),
     }
 }
@@ -369,7 +383,11 @@ pub(crate) mod fixture {
             }
             check_key(key)?;
             let mut bytes = fs::read(from).map_err(|e| e.to_string())?;
-            if self.corrupt_on_put.as_deref().is_some_and(|s| key.ends_with(s)) {
+            if self
+                .corrupt_on_put
+                .as_deref()
+                .is_some_and(|s| key.ends_with(s))
+            {
                 bytes[0] ^= 0xff;
             }
             self.objects.lock().unwrap().insert(key.to_string(), bytes);
@@ -410,7 +428,10 @@ mod tests {
         let back = root.join("fetched");
         fetch(&dest, "backup-0000000000001", &back).unwrap();
         for rel in ["manifest.json", "manifest.sig", "repos/acme/app.bundle"] {
-            assert_eq!(fs::read(b.join(rel)).unwrap(), fs::read(back.join(rel)).unwrap());
+            assert_eq!(
+                fs::read(b.join(rel)).unwrap(),
+                fs::read(back.join(rel)).unwrap()
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -420,7 +441,11 @@ mod tests {
         let (root, b) = backup_dir("remote");
         let remote = Remote::default();
         copy(&b, &remote).unwrap();
-        assert!(remote.objects.lock().unwrap().contains_key("backup-0000000000001/offhost.json"));
+        assert!(remote
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key("backup-0000000000001/offhost.json"));
         fetch(&remote, "backup-0000000000001", &root.join("fetched")).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -434,7 +459,10 @@ mod tests {
         };
         let e = copy(&b, &remote).unwrap_err();
         assert!(e.contains("does not match its source"), "{e}");
-        assert!(remote.objects.lock().unwrap().is_empty(), "a failed copy left files");
+        assert!(
+            remote.objects.lock().unwrap().is_empty(),
+            "a failed copy left files"
+        );
         assert!(fetch(&remote, "backup-0000000000001", &root.join("f")).is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -446,7 +474,9 @@ mod tests {
             refuse: true,
             ..Remote::default()
         };
-        assert!(copy(&b, &remote).unwrap_err().contains("remote unreachable"));
+        assert!(copy(&b, &remote)
+            .unwrap_err()
+            .contains("remote unreachable"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -479,7 +509,10 @@ mod tests {
 
     #[test]
     fn a_scheme_destination_is_refused_by_name() {
-        assert!(open("s3://bucket/x").map(|_| ()).unwrap_err().contains("not built"));
+        assert!(open("s3://bucket/x")
+            .map(|_| ())
+            .unwrap_err()
+            .contains("not built"));
         assert!(open("dir:").map(|_| ()).is_err());
     }
 

@@ -122,7 +122,9 @@ pub fn run_once(root: &Path, cfg: &Config, audit: Option<&AuditLog>) -> Result<S
             Err(e) => json!({ "outcome": "failed", "error": e }),
         });
         if let Err(e) = copied {
-            result = Err(format!("backup {label} was taken but not copied off-host: {e}"));
+            result = Err(format!(
+                "backup {label} was taken but not copied off-host: {e}"
+            ));
         }
     }
     let (outcome, detail) = match &result {
@@ -291,7 +293,10 @@ mod tests {
         assert!(e.contains("not copied off-host"), "{e}");
         let line = last_line(&dir);
         assert_eq!(line["offhost"]["outcome"], "failed");
-        assert!(line["error"].as_str().unwrap().contains("remote unreachable"));
+        assert!(line["error"]
+            .as_str()
+            .unwrap()
+            .contains("remote unreachable"));
         let label = line["label"].as_str().unwrap();
         assert!(dir.join(label).join(crate::backup::MANIFEST).is_file());
         fs::remove_dir_all(base).unwrap();

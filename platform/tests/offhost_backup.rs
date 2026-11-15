@@ -129,17 +129,25 @@ fn defeat_corrupted_copied_bytes_are_refused_and_no_restore_follows() {
     let dest = format!("dir:{}", tmp.0.join("offsite").display());
     must_succeed(copy_cmd("backup-copy", &[s(&backup), &dest]));
 
-    let bundle = tmp.0.join("offsite/backup-0000000000002/repos/acme/app.bundle");
+    let bundle = tmp
+        .0
+        .join("offsite/backup-0000000000002/repos/acme/app.bundle");
     let mut bytes = std::fs::read(&bundle).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0x01;
     std::fs::write(&bundle, bytes).unwrap();
 
     let fetched = tmp.0.join("fetched");
-    let out = copy_cmd("backup-fetch", &[&dest, "backup-0000000000002", s(&fetched)]);
+    let out = copy_cmd(
+        "backup-fetch",
+        &[&dest, "backup-0000000000002", s(&fetched)],
+    );
     assert!(!out.status.success(), "a damaged copy was accepted");
     let t = text(&out);
-    assert!(t.contains("is damaged") && t.contains("Nothing was placed"), "{t}");
+    assert!(
+        t.contains("is damaged") && t.contains("Nothing was placed"),
+        "{t}"
+    );
     assert!(!fetched.exists(), "a refused fetch placed a directory");
 }
 
