@@ -177,6 +177,9 @@ pub const OUTCOME_ALLOWED_WEAK_PATH: u16 = 2;
 /// Allowed by a quorum of software approvers (ADR 0001). A hardware-backed
 /// approval would be a distinct outcome. None exists, so none is claimed.
 pub const OUTCOME_ALLOWED_SOFTWARE_APPROVERS: u16 = 3;
+/// A crypto-erase journaled but did not finish: the seal revoke was not
+/// confirmed or a secret file stayed (ADR 0019). No erase receipt was issued.
+pub const OUTCOME_ERASE_INCOMPLETE: u16 = 4;
 pub const OUTCOME_DENIED_BASE: u16 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
