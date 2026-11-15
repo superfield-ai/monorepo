@@ -129,9 +129,21 @@ test-defeat-app-jwt-check = []
 # string, not a key) into `ccsd-provider-broker` and `provider_broker`. No
 # default build has it, so the shipped binary has no signer.
 test-fixture-app-signer = []
+# Test-only. Links a fixture rotation adapter (a TCP line client of a fixture
+# provider) into `ccsd-provider-broker`, enabled by `--rotation-fixture-addr`.
+# No default build has it, so the shipped binary has no such flag.
+test-fixture-rotation-adapter = []
+# Test-only. Adds `runtime::Config::defeat_rotation_policy` and the `ccsd` flag
+# `--test-defeat-rotation-policy`: `rotation_start` skips the administrator and
+# `Rotate` policy check, for the defeat run of `tests/rotation_process.rs`.
+test-defeat-rotation-policy = []
+# Test-only. Adds the `ccsd-provider-broker` flag `--test-defeat-ambiguous-report`:
+# a lost connection is reported as `Failed`, for the second defeat run of
+# `tests/rotation_process.rs`.
+test-defeat-ambiguous-report = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-ambiguous-report"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
