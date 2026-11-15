@@ -141,6 +141,13 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The ledger name of the provider that answered. Set by the provider, which is the router's pick after a
+    /// failover, so the usage event names who served the reply.
+    pub provider: String,
+    /// The model ID that answered.
+    pub model_id: String,
+    /// How many providers were asked, counting the one that answered. 1 when the first answered.
+    pub attempts: u32,
 }
 
 /// A model provider. The first and only implementation speaks the OpenAI-compatible API, which the
@@ -193,6 +200,12 @@ pub fn parse_completion(doc: &Value) -> Result<Completion, String> {
     if !message.is_object() {
         return Err("the provider answered without a message".into());
     }
+    // A refusal is a failure: the router asks the next provider. The text is the provider's, so it is not echoed.
+    if message["refusal"].as_str().is_some_and(|r| !r.is_empty())
+        || doc["choices"][0]["finish_reason"].as_str() == Some("content_filter")
+    {
+        return Err("the provider refused the request".into());
+    }
     let text = message["content"].as_str().unwrap_or("").to_string();
     let tool_calls = message["tool_calls"]
         .as_array()
@@ -224,6 +237,9 @@ pub fn parse_completion(doc: &Value) -> Result<Completion, String> {
         tool_calls,
         input_tokens,
         output_tokens,
+        provider: String::new(),
+        model_id: String::new(),
+        attempts: 1,
     })
 }
 
@@ -267,7 +283,55 @@ impl ModelProvider for OpenAiCompatible {
         let doc: Value = serde_json::from_reader(res.into_reader().take(1 << 20))
             .map_err(|_| "the provider's answer is not JSON".to_string())?;
         check_fingerprint(&doc, self.fingerprint.as_deref())?;
-        parse_completion(&doc)
+        let mut done = parse_completion(&doc)?;
+        done.provider = self.name.clone();
+        done.model_id = self.model.clone();
+        Ok(done)
+    }
+}
+
+/// The error text of [`RoutedProvider`] when every listed provider failed. The handler answers it with its own
+/// named error, `model_providers_exhausted`.
+pub const EXHAUSTED: &str = "every listed provider failed";
+
+/// Providers in configured order. A failure (error, timeout, refusal, an answer without token counts) goes to
+/// the next one. When the list is spent the error is [`EXHAUSTED`]. The router meters nothing: the one usage
+/// event is written by the caller after a reply, from the [`Completion`] of the provider that answered.
+pub struct RoutedProvider {
+    providers: Vec<Box<dyn ModelProvider>>,
+}
+
+impl RoutedProvider {
+    /// None for an empty list.
+    pub fn new(providers: Vec<Box<dyn ModelProvider>>) -> Option<RoutedProvider> {
+        (!providers.is_empty()).then_some(RoutedProvider { providers })
+    }
+}
+
+impl ModelProvider for RoutedProvider {
+    /// The first listed provider, which a new conversation reports.
+    fn name(&self) -> &str {
+        self.providers[0].name()
+    }
+
+    fn model_id(&self) -> &str {
+        self.providers[0].model_id()
+    }
+
+    fn complete(&self, chat: &Chat) -> Result<Completion, String> {
+        let mut failures = Vec::new();
+        for (i, p) in self.providers.iter().enumerate() {
+            match p.complete(chat) {
+                Ok(mut done) => {
+                    done.provider = p.name().to_string();
+                    done.model_id = p.model_id().to_string();
+                    done.attempts = i as u32 + 1;
+                    return Ok(done);
+                }
+                Err(e) => failures.push(format!("{}: {e}", p.name())),
+            }
+        }
+        Err(format!("{EXHAUSTED} ({})", failures.join("; ")))
     }
 }
 
@@ -393,6 +457,62 @@ impl EngineConfig {
         .map(Some)
     }
 
+    /// The provider list from the JSON file `PLATFORM_DAVE_PROVIDERS_FILE` names, in routing order:
+    /// `{"providers":[{"provider":"..","base_url":"..","model":"..","api_key_file":".."}]}`. Each entry is checked
+    /// like `PLATFORM_DAVE_*`. Names are unique, because the ledger records them. 1 to 8 entries, and no field
+    /// this reader does not know. Adding, removing or reordering a provider is an edit of this file.
+    pub fn list_from_file(path: &Path) -> Result<Vec<EngineConfig>, String> {
+        let what = "PLATFORM_DAVE_PROVIDERS_FILE";
+        let host = melt_core::mount::host_path_env(path);
+        let text = std::fs::read_to_string(&host)
+            .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+        EngineConfig::list_from_json(&text, what)
+    }
+
+    fn list_from_json(text: &str, what: &str) -> Result<Vec<EngineConfig>, String> {
+        let doc: Value =
+            serde_json::from_str(text).map_err(|e| format!("{what} is not JSON: {e}"))?;
+        let obj = doc.as_object().filter(|o| o.len() == 1);
+        let Some(entries) = obj
+            .and_then(|o| o.get("providers"))
+            .and_then(Value::as_array)
+        else {
+            return Err(format!("{what} holds one object with a providers list"));
+        };
+        if entries.is_empty() || entries.len() > 8 {
+            return Err(format!("{what} lists 1 to 8 providers"));
+        }
+        let mut out: Vec<EngineConfig> = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            let at = format!("{what} provider {}", i + 1);
+            let fields = e.as_object().ok_or(format!("{at} is not an object"))?;
+            if let Some(k) = fields
+                .keys()
+                .find(|k| !["provider", "base_url", "model", "api_key_file"].contains(&k.as_str()))
+            {
+                return Err(format!("{at} has an unknown field {k}"));
+            }
+            let text = |k: &str| fields.get(k).and_then(Value::as_str).map(str::to_string);
+            let (Some(provider), Some(base_url), Some(model)) =
+                (text("provider"), text("base_url"), text("model"))
+            else {
+                return Err(format!("{at} needs provider, base_url and model"));
+            };
+            let cfg = EngineConfig {
+                provider,
+                base_url,
+                model,
+                api_key_file: text("api_key_file"),
+            }
+            .checked(&at)?;
+            if out.iter().any(|o| o.provider == cfg.provider) {
+                return Err(format!("{at} repeats the provider name {}", cfg.provider));
+            }
+            out.push(cfg);
+        }
+        Ok(out)
+    }
+
     /// The provider that serves this engine. `fingerprint`, when set, is the `system_fingerprint` every answer
     /// must carry: a promoted Blueprint engine answers with its pinned index, and any other answer is a failure.
     pub fn provider(
@@ -436,11 +556,15 @@ impl Dave {
     /// - `PLATFORM_DAVE_RETENTION_DAYS`: the window a tenant keeps messages before it sets one, 1 to 90 days, default 30.
     ///   A value outside it is an error (`conversation_retention.rs`).
     ///
+    /// - `PLATFORM_DAVE_PROVIDERS_FILE`: instead of the four settings above, a JSON list of providers in routing
+    ///   order ([`EngineConfig::list_from_file`]). A reply that fails on one goes to the next. When every one
+    ///   fails the answer is 502 `model_providers_exhausted`. It cannot be set with the single engine or a
+    ///   promotion record.
+    ///
     /// None set means Dave is off, and the conversation routes answer 503. Some but not all, or a bad value,
     /// is an error, so a misconfigured server refuses to start. A promotion record that fails its gates, or
     /// names another prior engine, is an error too: Dave never falls back on his own.
     pub fn from_env() -> Result<Option<Dave>, String> {
-        let configured = EngineConfig::from_env()?;
         let promotion = env("PLATFORM_DAVE_PROMOTION_FILE");
         let timeout = match env("PLATFORM_DAVE_TIMEOUT_SECS") {
             None => 60,
@@ -452,6 +576,31 @@ impl Dave {
             },
         };
         let timeout = Duration::from_secs(timeout);
+        if let Some(list) = env("PLATFORM_DAVE_PROVIDERS_FILE") {
+            // The list replaces the single engine. Both at once would leave two answers to "which provider".
+            let single = [
+                "PLATFORM_DAVE_PROVIDER",
+                "PLATFORM_DAVE_BASE_URL",
+                "PLATFORM_DAVE_MODEL",
+                "PLATFORM_DAVE_API_KEY_FILE",
+                "PLATFORM_DAVE_PROMOTION_FILE",
+            ];
+            if let Some(n) = single.iter().find(|n| env(n).is_some()) {
+                return Err(format!(
+                    "PLATFORM_DAVE_PROVIDERS_FILE replaces the single engine: unset {n}"
+                ));
+            }
+            let mut providers: Vec<Box<dyn ModelProvider>> = Vec::new();
+            for engine in EngineConfig::list_from_file(Path::new(&list))? {
+                providers.push(Box::new(engine.provider(timeout, None)?));
+            }
+            let routed = RoutedProvider::new(providers).ok_or("no providers")?;
+            return Ok(Some(Dave {
+                provider: Box::new(routed),
+                retention_days: crate::conversation_retention::window_from_env()?,
+            }));
+        }
+        let configured = EngineConfig::from_env()?;
         let Some(configured) = configured else {
             if promotion.is_some() {
                 return Err(
@@ -1515,7 +1664,11 @@ async fn reply_after_admission(
             .map_err(|_| fail(500, "internal"))?
             .map_err(|e| {
                 eprintln!("dave: {e}");
-                fail(502, "model_provider_unavailable")
+                if e.starts_with(EXHAUSTED) {
+                    fail(502, "model_providers_exhausted")
+                } else {
+                    fail(502, "model_provider_unavailable")
+                }
             })?
     };
 
@@ -1539,8 +1692,8 @@ async fn reply_after_admission(
     // 6. Record the turn and bill it, together.
     let reply_text: String = completion.text.chars().take(MAX_REPLY_CHARS).collect();
     let usage = ModelUsage {
-        provider: dave.provider.name().to_string(),
-        model_id: dave.provider.model_id().to_string(),
+        provider: completion.provider.clone(),
+        model_id: completion.model_id.clone(),
         input_tokens: completion.input_tokens,
         output_tokens: completion.output_tokens,
     };
@@ -1571,9 +1724,18 @@ async fn reply_after_admission(
     };
     let (pool, id2, key2, text2) = (pool.clone(), id.clone(), key.clone(), text.clone());
     let (stored, reservation) = (doc.clone(), reservation.to_string());
+    let attempts = completion.attempts;
     let recorded = blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(pg)?;
-        record_turn(&mut c, &id2, &key2, &text2, &stored, &event, &reservation)
+        record_turn(
+            &mut c,
+            &id2,
+            &key2,
+            &text2,
+            &stored,
+            (&event, attempts),
+            &reservation,
+        )
     })
     .await?;
     match recorded {
@@ -1605,9 +1767,10 @@ fn record_turn(
     key: &str,
     text: &str,
     doc: &Value,
-    event: &UsageEvent,
+    metered: (&UsageEvent, u32),
     reservation: &str,
 ) -> Result<Turn, Answer> {
+    let (event, attempts) = metered;
     c.batch_execute("begin").map_err(pg)?;
     let outcome = (|| {
         let inserted = c
@@ -1628,6 +1791,14 @@ fn record_turn(
             Ok(Recorded::New(entry)) | Ok(Recorded::Replayed(entry)) => entry,
             Err(e) => return Err(pg(e)),
         };
+        // Defeat run: meter every provider asked, not the one reply, so a failover meters twice.
+        if crate::defeat::on(crate::defeat::Hook::MeterEveryAttempt) {
+            for n in 2..=attempts {
+                let mut extra = event.clone();
+                extra.idempotency_key = format!("{}:attempt{n}", event.idempotency_key);
+                billing::record(c, &extra).map_err(pg)?;
+            }
+        }
         payments::settle(c, reservation).map_err(pg)?;
         Ok(Some(entry))
     })();
@@ -1692,6 +1863,109 @@ fn may_create(scopes: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider that answers, or fails, as scripted. It records that it was asked.
+    struct Stub {
+        name: &'static str,
+        ok: bool,
+        asked: std::sync::atomic::AtomicU32,
+    }
+
+    impl Stub {
+        fn boxed(name: &'static str, ok: bool) -> Box<dyn ModelProvider> {
+            Box::new(Stub {
+                name,
+                ok,
+                asked: 0.into(),
+            })
+        }
+    }
+
+    impl ModelProvider for Stub {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn model_id(&self) -> &str {
+            "m"
+        }
+        fn complete(&self, _: &Chat) -> Result<Completion, String> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.ok {
+                return Err("down".into());
+            }
+            parse_completion(&json!({
+                "choices": [{ "message": { "content": "hi" } }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1 },
+            }))
+        }
+    }
+
+    fn chat() -> Chat {
+        Chat {
+            messages: vec![],
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn the_router_tries_providers_in_listed_order_and_names_who_answered() {
+        let r = RoutedProvider::new(vec![
+            Stub::boxed("one", false),
+            Stub::boxed("two", true),
+            Stub::boxed("three", true),
+        ])
+        .unwrap();
+        let done = r.complete(&chat()).unwrap();
+        assert_eq!((done.provider.as_str(), done.attempts), ("two", 2));
+        let first = RoutedProvider::new(vec![Stub::boxed("one", true)]).unwrap();
+        assert_eq!(first.complete(&chat()).unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn the_router_answers_the_named_error_when_the_list_is_spent() {
+        let r = RoutedProvider::new(vec![Stub::boxed("one", false), Stub::boxed("two", false)])
+            .unwrap();
+        let e = r.complete(&chat()).unwrap_err();
+        assert!(
+            e.starts_with(EXHAUSTED) && e.contains("one") && e.contains("two"),
+            "{e}"
+        );
+        assert!(RoutedProvider::new(vec![]).is_none());
+    }
+
+    #[test]
+    fn a_refusal_is_a_provider_failure() {
+        let refused = json!({
+            "choices": [{ "message": { "content": "", "refusal": "no" } }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 },
+        });
+        assert!(parse_completion(&refused).is_err());
+        let filtered = json!({
+            "choices": [{ "message": { "content": "" }, "finish_reason": "content_filter" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 },
+        });
+        assert!(parse_completion(&filtered).is_err());
+    }
+
+    #[test]
+    fn the_provider_list_is_configuration_checked_like_the_single_engine() {
+        let ok = r#"{"providers":[
+            {"provider":"a","base_url":"http://127.0.0.1:1/v1","model":"m"},
+            {"provider":"b","base_url":"https://b.example/v1/","model":"m","api_key_file":"/k"}]}"#;
+        let list = EngineConfig::list_from_json(ok, "T").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].base_url, "https://b.example/v1");
+        for bad in [
+            r#"{"providers":[]}"#,
+            r#"{"providers":[],"x":1}"#,
+            r#"{"providers":[{"provider":"a","base_url":"http://127.0.0.1:1","model":"m","k":1}]}"#,
+            r#"{"providers":[{"provider":"a","base_url":"http://h.example","model":"m"}]}"#,
+            r#"{"providers":[{"provider":"a","base_url":"http://127.0.0.1:1","model":"m"},{"provider":"a","base_url":"http://127.0.0.1:2","model":"m"}]}"#,
+            "[]",
+        ] {
+            assert!(EngineConfig::list_from_json(bad, "T").is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn secrets_are_found_and_prose_passes() {

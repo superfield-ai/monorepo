@@ -78,7 +78,9 @@ fn build_into(out: &Path) {
         .expect("bun must be on PATH to build the web bundle");
     assert!(
         output.status.success(),
-        "the web build failed:\n{}\n{}",
+        "the web build failed. A hand run outside the CI image needs the bundle's package installed first: \
+             `(cd melt/examples/web-reference/web && bun install --frozen-lockfile)`. The CI image provides it \
+             through NODE_PATH.\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
