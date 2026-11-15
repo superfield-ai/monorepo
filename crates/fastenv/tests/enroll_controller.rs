@@ -61,6 +61,7 @@ fn grant() -> Grant {
 
 fn record() -> Record {
     Record {
+        volumes: BTreeMap::new(),
         watchers: BTreeSet::new(),
         controllers: BTreeMap::from([(WORKER.to_owned(), grant()), (OTHER.to_owned(), grant())]),
         jobs: BTreeMap::new(),

@@ -23,8 +23,10 @@
 //! it also holds the leak monitor of ADR 0006: the source contract and the
 //! privileged raw-spool adapter in [`log_source`], the worker loop in
 //! [`monitor`], and the durable incident store, cursor and reports on the
-//! runtime. That is a library too: no wire message reaches it and the `ccsd`
-//! binary starts no monitor process. Hardened sealing, Tier 2 custody,
+//! runtime. Since 15 November 2026 the `ccsd` binary starts that monitor as a
+//! process (`--monitor`, `ccsd-monitor`, [`monitor_supervisor`]) under the
+//! monitor UID, and it talks to core only over the socket (message types 92 to
+//! 97, served by [`monitor_wire`]). Hardened sealing, Tier 2 custody,
 //! approval, and any real provider adapter are not implemented. Since 30
 //! October 2026 [`binding`] holds the lifecycle watcher, the activation
 //! receipt and the liveness reconciliation (`ccsd-bind-session-to-container`),

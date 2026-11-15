@@ -349,6 +349,31 @@ fn the_monitor_calls_are_refused_to_every_uid_that_is_not_a_monitor() {
 }
 
 #[test]
+fn a_gap_kind_this_build_does_not_know_is_named_to_a_monitor_and_hidden_from_the_rest() {
+    let e = env();
+    let rt = e.runtime();
+    let m = || Message::MonitorRecordGap {
+        gap: ccsd_protocol::monitor_wire::MonitorGapWire {
+            source: SOURCE.into(),
+            generation: 1,
+            segment: 0,
+            offset: 1,
+            bytes_lost: 4,
+            kind: 250,
+        },
+    };
+    // The monitor learns what was wrong with its request, not that it lacks
+    // the right (it has it).
+    let named = Err(Refusal::Monitor(MonitorFault::UnknownGapKind));
+    assert_eq!(ask(&rt, MONITOR, m()), named);
+    assert_eq!(Refusal::Monitor(MonitorFault::UnknownGapKind).code(), 62);
+    // Any other UID is refused as before and learns nothing about kinds.
+    for uid in [RESPONDER, ADMIN, APP, READER] {
+        assert_eq!(ask(&rt, uid, m()), Err(Refusal::Unauthorized), "UID {uid}");
+    }
+}
+
+#[test]
 fn a_monitor_over_cores_wire_resumes_from_cores_cursor_and_stores_the_leak_once() {
     let e = env();
     let rt = e.runtime();
