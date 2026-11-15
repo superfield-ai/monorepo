@@ -10,6 +10,7 @@
 use super::super::schedule_step::coverage_gate;
 use super::super::{RotationSchedule, ScheduleAction as A, ScheduleFault};
 use super::*;
+use std::time::Duration;
 
 const ANCHOR: u64 = 2_000;
 const INTERVAL: u64 = 3_600;
@@ -587,4 +588,149 @@ fn a_restart_after_a_completed_rotation_does_not_rotate_again_in_the_window() {
     assert_eq!(tick(&rt), Ok(A::Complete { job }));
     assert_eq!(jobs(&rt).len(), 1);
     assert_eq!(fake.calls(), ["stage", "canary", "retire-old"]);
+}
+
+// ---- the view, the audit of a tick's own refusal, and the daemon's timer -------
+
+/// Every audit record of a scheduler-only refusal, read from the journal.
+fn schedule_audits(e: &Env) -> Vec<crate::audit::AuditRecord> {
+    let mut out = Vec::new();
+    crate::journal::replay_readonly(&e.cfg().dir.join("journal.log"), |_, a| {
+        if let Some(sa) = a {
+            let r = crate::audit::AuditRecord::decode(&sa.bytes).unwrap();
+            if r.action == AuditAction::ScheduleRefused as u8 {
+                out.push(r);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn views(rt: &Runtime) -> Vec<super::super::ScheduleView> {
+    rt.rotation_schedules(ADMIN).unwrap()
+}
+
+#[test]
+fn the_view_shows_next_due_the_last_result_and_the_refusal_a_tick_returned() {
+    let e = env();
+    let mut bad = sched("/app/noadapter", 1);
+    bad.id = "no-adapter".into();
+    let rt = stocked_with(cfg_with(&e, vec![sched(KEY, 1), bad]), &e);
+    let fake = Fake::new();
+    // Before any tick nothing is shown as done.
+    at(&e, ANCHOR - 10);
+    let v = views(&rt);
+    assert_eq!(v.len(), 2);
+    assert_eq!(
+        (v[0].id.as_str(), v[1].id.as_str()),
+        ("nightly", "no-adapter")
+    );
+    assert!(v.iter().all(|r| r.last.is_none() && r.last_tick == 0));
+    assert_eq!(v[0].next_due, ANCHOR);
+    // A tick: the first schedule starts, the second is refused by name.
+    at(&e, ANCHOR + 5);
+    let out = rt.scheduled_rotation_tick().unwrap();
+    let job = started(out[0].action.clone());
+    let v = views(&rt);
+    assert_eq!(v[0].last, Some(Ok(A::Started { job })));
+    assert_eq!(v[0].last_tick, ANCHOR + 5);
+    assert_eq!(
+        v[1].last,
+        Some(Err(Refusal::Schedule(ScheduleFault::UnsupportedAdapter)))
+    );
+    // The window has a job: the next one is due an interval after its start.
+    assert_eq!(v[0].next_due, ANCHOR + INTERVAL);
+    // The wire form carries the result name, the job and the refusal code.
+    let w = crate::rotation_wire::schedule_to_wire(&v[0]);
+    assert_eq!(
+        (w.last_result.as_str(), w.last_job, w.refusal),
+        ("started", job, 0)
+    );
+    let w = crate::rotation_wire::schedule_to_wire(&v[1]);
+    assert_eq!((w.last_result.as_str(), w.refusal), ("refused", 140));
+    // A caller that is neither administrator, responder nor monitor sees nothing.
+    assert_eq!(rt.rotation_schedules(APP), Err(Refusal::Unauthorized));
+    // The view is not state: a restart shows no last result, and a tick still
+    // starts no second job because the journal holds the first.
+    drop(rt);
+    let rt = reopen_with(cfg_with(&e, vec![sched(KEY, 1)]));
+    assert!(views(&rt)[0].last.is_none());
+    assert_eq!(
+        tick(&rt),
+        Ok(A::Ordered {
+            job,
+            step: RotationStep::Stage
+        })
+    );
+    assert_eq!(jobs(&rt).len(), 1);
+    let _ = fake;
+}
+
+#[test]
+fn a_refusal_only_the_tick_returns_is_audited_once_not_once_per_tick() {
+    let e = env();
+    let rt = stocked_with(cfg_with(&e, vec![sched("/app/noadapter", 1)]), &e);
+    at(&e, ANCHOR);
+    for _ in 0..5 {
+        assert_eq!(
+            tick(&rt),
+            Err(Refusal::Schedule(ScheduleFault::UnsupportedAdapter))
+        );
+    }
+    let a = schedule_audits(&e);
+    assert_eq!(a.len(), 1, "a standing refusal fills the journal");
+    assert_eq!(a[0].principal_uid, ADMIN);
+    assert_eq!(a[0].outcome, crate::audit::OUTCOME_DENIED_BASE + 140);
+    assert_ne!(a[0].session_id, [0; 16]);
+    // A restart shows the refusal again and audits it once more.
+    drop(rt);
+    let rt = reopen_with(cfg_with(&e, vec![sched("/app/noadapter", 1)]));
+    let _ = tick(&rt);
+    let _ = tick(&rt);
+    assert_eq!(schedule_audits(&e).len(), 2);
+}
+
+#[test]
+fn the_timer_ticks_on_its_period_from_the_injected_clock_and_starts_one_job() {
+    let e = env();
+    let rt = Arc::new(stocked_with(cfg_with(&e, vec![sched(KEY, 1)]), &e));
+    at(&e, ANCHOR - 1);
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let mut timer = crate::rotation_timer::RotationTimer::start(
+        Arc::clone(&rt),
+        Duration::from_millis(50),
+        Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string())),
+    )
+    .unwrap();
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(std::time::Instant::now() < until, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("a first tick", &|| !lines.lock().unwrap().is_empty());
+    assert!(jobs(&rt).is_empty(), "nothing is due before the anchor");
+    at(&e, ANCHOR);
+    wait("a job", &|| !jobs(&rt).is_empty());
+    // Many more ticks: still one job, and the unchanged result is not logged
+    // again each tick.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(jobs(&rt).len(), 1);
+    let n = lines.lock().unwrap().len();
+    assert!(
+        n <= 4,
+        "one line per change, got {n}: {:?}",
+        lines.lock().unwrap()
+    );
+    timer.stop();
+    // The timer let go of the runtime: the store can close.
+    drop(timer);
+    let Ok(rt) = Arc::try_unwrap(rt) else {
+        panic!("the timer kept the runtime")
+    };
+    rt.shutdown_clean().unwrap();
 }

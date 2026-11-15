@@ -88,6 +88,14 @@ impl ProviderClient {
         }
     }
 
+    /// Every scheduled rotation with its next due time and last tick result.
+    pub fn rotation_schedules(&self) -> Result<Vec<w::RotationScheduleWire>, WireError> {
+        match self.call(Message::RotationSchedulesRequest)? {
+            Message::RotationSchedules { schedules } => Ok(schedules),
+            _ => Err(WireError::Unexpected),
+        }
+    }
+
     /// The broker's orders.
     pub fn rotation_orders(&self) -> Result<Vec<w::RotationOrderWire>, WireError> {
         match self.call(Message::RotationOrdersRequest)? {
@@ -367,6 +375,49 @@ pub fn display_job(j: &w::RotationJobWire) -> String {
         j.deadline,
         j.issued_version,
         j.old_retiring,
+    )
+}
+
+/// A refusal code as a word. The schedule codes (140 to 144) have names, any
+/// other code is shown as its number.
+pub fn refusal_word(code: u16) -> String {
+    match code {
+        0 => "none".into(),
+        140 => "unsupported_adapter (140)".into(),
+        141 => "no_retirement (141)".into(),
+        142 => "tier2_needs_quorum (142)".into(),
+        143 => "bad_schedule (143)".into(),
+        144 => "no_such_secret (144)".into(),
+        n => format!("code {n}"),
+    }
+}
+
+/// One scheduled rotation for `ccsd-ctl rotation schedules`: next due time,
+/// the last tick's result and the refusal it returned. Times are seconds
+/// since the epoch. `last_tick 0` means no tick has run since the daemon
+/// started. No secret or handle is in it.
+pub fn display_schedule(r: &w::RotationScheduleWire) -> String {
+    let result = if r.last_result.is_empty() {
+        "none"
+    } else {
+        &r.last_result
+    };
+    let job = if r.last_job == [0; 16] {
+        "none".to_string()
+    } else {
+        hex(&r.last_job)
+    };
+    format!(
+        "schedule {}\npath {}\nactor_uid {}\ninterval_secs {}\nwindow_secs {}\nnext_due {}\n\
+         last_tick {}\nlast_result {result}\nlast_job {job}\nrefusal {}",
+        r.id,
+        r.path,
+        r.actor_uid,
+        r.interval_secs,
+        r.window_secs,
+        r.next_due,
+        r.last_tick,
+        refusal_word(r.refusal),
     )
 }
 

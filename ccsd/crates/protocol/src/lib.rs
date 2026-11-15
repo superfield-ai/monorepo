@@ -95,6 +95,7 @@
 //! | 117, 118 | `TeamRosterRequest`, `TeamRoster` | administrator or approver → daemon, daemon → reader |
 //! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
+//! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -446,6 +447,9 @@ pub mod message_type {
     pub const MIGRATION_ACTIVATE: u64 = 148;
     pub const MIGRATION_ABORT: u64 = 149;
     pub const MIGRATION_STANDING: u64 = 150;
+    // 160 and 161: the scheduled-rotation view (`rotation_wire`).
+    pub const ROTATION_SCHEDULES_REQUEST: u64 = 160;
+    pub const ROTATION_SCHEDULES: u64 = 161;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -981,6 +985,12 @@ pub enum Message {
     /// A provider broker asks which rotation effects it must carry out;
     /// answered by `RotationOrders`.
     RotationOrdersRequest,
+    /// Asks for each scheduled rotation, with its next due time and last tick
+    /// result; answered by `RotationSchedules`.
+    RotationSchedulesRequest,
+    RotationSchedules {
+        schedules: Vec<rotation_wire::RotationScheduleWire>,
+    },
     RotationOrders {
         orders: Vec<rotation_wire::RotationOrderWire>,
     },
@@ -1212,6 +1222,8 @@ impl Message {
             Self::RotationJobs { .. } => message_type::ROTATION_JOBS,
             Self::RotationJob { .. } => message_type::ROTATION_JOB,
             Self::RotationOrdersRequest => message_type::ROTATION_ORDERS_REQUEST,
+            Self::RotationSchedulesRequest => message_type::ROTATION_SCHEDULES_REQUEST,
+            Self::RotationSchedules { .. } => message_type::ROTATION_SCHEDULES,
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
@@ -1909,6 +1921,7 @@ impl Frame {
                 Value::Array(vec![rotation_wire::opt_id_value(job)])
             }
             Message::RotationJobs { jobs } => rotation_wire::jobs_value(jobs),
+            Message::RotationSchedules { schedules } => rotation_wire::schedules_value(schedules),
             Message::RotationJob { job } => rotation_wire::job_body(job),
             Message::RotationOrders { orders } => rotation_wire::orders_value(orders),
             Message::RotationReport {
@@ -1939,6 +1952,7 @@ impl Frame {
             Message::TeamPending { items } => team_wire::pending_value(items),
             Message::TeamRosterRequest | Message::TeamPendingRequest => Value::Bytes(Vec::new()),
             Message::RotationOrdersRequest
+            | Message::RotationSchedulesRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
             | Message::IncidentReportRequest
@@ -2796,6 +2810,13 @@ impl Frame {
             message_type::ROTATION_ORDERS_REQUEST => match body {
                 Value::Bytes(b) if b.is_empty() => Message::RotationOrdersRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::ROTATION_SCHEDULES_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::RotationSchedulesRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::ROTATION_SCHEDULES => Message::RotationSchedules {
+                schedules: rotation_wire::schedules_of(body)?,
             },
             message_type::ROTATION_ORDERS => Message::RotationOrders {
                 orders: rotation_wire::orders_of(body)?,

@@ -113,6 +113,13 @@ pub enum Action {
     MigrationAbort = 43,
     MigrationReceive = 44,
     MigrationActivate = 45,
+    /// A scheduled rotation's tick was refused for a reason only the tick
+    /// produces ([`crate::runtime::ScheduleFault`], codes 140 to 144). The
+    /// principal is the schedule's administrator. `session_id` holds the first
+    /// 16 bytes of SHA-256 over a fixed domain and the schedule id. Audit
+    /// actions 46 to 49 belong to other features. A step's own refusal is
+    /// audited by the step.
+    ScheduleRefused = 50,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

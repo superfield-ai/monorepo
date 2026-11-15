@@ -35,8 +35,20 @@
 //!   rotated: [`ScheduleAction::Complete`] is returned only for a job whose
 //!   provider retirement was confirmed.
 //!
-//! Not proven by anything here: a real provider, a real clock, the daemon
-//! driving the tick (no process calls it), or the overlap cap's interaction.
+//! * The daemon drives the tick on a timer (`rotation_timer.rs`, feature
+//!   `ccsd-daemon-runs-scheduled-rotation`). The timer is a caller like any
+//!   other: it adds no authority and no state.
+//! * What the last tick did for each schedule is kept in memory only to be
+//!   shown ([`Runtime::rotation_schedules`], wire types 160 and 161,
+//!   `ccsd-ctl rotation schedules`). No decision reads it. A refusal that only
+//!   the tick can produce ([`Refusal::Schedule`]) is audited as
+//!   [`AuditAction::ScheduleRefused`] once per change of refusal, not once per
+//!   tick, so a standing refusal does not fill the journal. A restart audits
+//!   it once more. A refusal a step returns (policy, quorum, overlap) is
+//!   already audited by that step.
+//!
+//! Not proven by anything here: a real provider, a real clock, or the overlap
+//! cap's interaction.
 
 use std::collections::BTreeSet;
 
@@ -192,12 +204,70 @@ pub struct ScheduleOutcome {
     pub action: Result<ScheduleAction, Refusal>,
 }
 
+/// What the last tick did for one schedule. Shown, never read by a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LastTick {
+    pub time: u64,
+    pub action: Result<ScheduleAction, Refusal>,
+}
+
+/// One schedule as [`Runtime::rotation_schedules`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleView {
+    pub id: String,
+    pub path: String,
+    pub actor_uid: u32,
+    pub interval_secs: u64,
+    pub window_secs: u64,
+    /// The start of the next window that has no job yet, or now when the open
+    /// window has none.
+    pub next_due: u64,
+    /// 0 until a tick has run since this daemon started.
+    pub last_tick: u64,
+    pub last: Option<Result<ScheduleAction, Refusal>>,
+}
+
+impl ScheduleAction {
+    /// A short stable name for a view.
+    pub fn name(&self) -> String {
+        match self {
+            Self::NotDue => "not_due".into(),
+            Self::Missed => "missed".into(),
+            Self::Started { .. } => "started".into(),
+            Self::Ordered { step, .. } => format!("ordered_{}", format!("{step:?}").to_lowercase()),
+            Self::Activated { .. } => "activated".into(),
+            Self::Overlapping { .. } => "overlapping".into(),
+            Self::InFlight { .. } => "in_flight".into(),
+            Self::WindowClosed { .. } => "window_closed".into(),
+            Self::NeedsHuman { .. } => "needs_human".into(),
+            Self::Complete { .. } => "complete".into(),
+            Self::GaveUp { .. } => "gave_up".into(),
+        }
+    }
+
+    /// The job the action names, if any.
+    pub fn job(&self) -> Option<[u8; 16]> {
+        match self {
+            Self::Started { job }
+            | Self::Ordered { job, .. }
+            | Self::Activated { job }
+            | Self::Overlapping { job, .. }
+            | Self::InFlight { job }
+            | Self::WindowClosed { job }
+            | Self::NeedsHuman { job }
+            | Self::Complete { job } => Some(*job),
+            Self::NotDue | Self::Missed | Self::GaveUp { .. } => None,
+        }
+    }
+}
+
 fn sf(f: ScheduleFault) -> Refusal {
     Refusal::Schedule(f)
 }
 
 impl RotationSchedule {
-    fn validate(&self, admins: &BTreeSet<u32>) -> Result<(), Refusal> {
+    /// Checks the bounds of one schedule against the administrators.
+    pub fn validate(&self, admins: &BTreeSet<u32>) -> Result<(), Refusal> {
         let id_ok = !self.id.is_empty()
             && self.id.len() <= 64
             && self
@@ -264,6 +334,7 @@ impl Runtime {
             } else {
                 g.tick_one(s)
             };
+            g.note_tick(s, &action);
             out.push(ScheduleOutcome {
                 id: s.id.clone(),
                 path: s.path.clone(),
@@ -272,9 +343,82 @@ impl Runtime {
         }
         Ok(out)
     }
+
+    /// Each configured schedule with its next due time and what the last tick
+    /// did. For an administrator, a responder or a monitor.
+    pub fn rotation_schedules(&self, uid: u32) -> Result<Vec<ScheduleView>, Refusal> {
+        let g = self.guard()?;
+        if !g.may_see_fingerprints(uid) && !g.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        let now = g.now()?;
+        let mut schedules = g.cfg.rotation_schedules.clone();
+        schedules.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(schedules
+            .iter()
+            .take(MAX_SCHEDULES)
+            .map(|s| {
+                let last = g.schedule_last.get(&s.id);
+                ScheduleView {
+                    id: s.id.clone(),
+                    path: s.path.clone(),
+                    actor_uid: s.actor_uid,
+                    interval_secs: s.interval_secs,
+                    window_secs: s.window_secs,
+                    next_due: g.next_due(s, now),
+                    last_tick: last.map_or(0, |l| l.time),
+                    last: last.map(|l| l.action.clone()),
+                }
+            })
+            .collect())
+    }
 }
 
 impl Inner {
+    /// The start of the next window with no job for `s`, or `now` when the
+    /// open window has none. Read from the journaled jobs, like a tick.
+    fn next_due(&self, s: &RotationSchedule, now: u64) -> u64 {
+        if s.interval_secs == 0 || now < s.anchor {
+            return s.anchor;
+        }
+        let slot_start = s.anchor + (now - s.anchor) / s.interval_secs * s.interval_secs;
+        let served = self
+            .rotations
+            .values()
+            .any(|j| j.path == s.path && j.started >= slot_start);
+        if !served && now < slot_start.saturating_add(s.window_secs) {
+            now
+        } else {
+            slot_start.saturating_add(s.interval_secs)
+        }
+    }
+
+    /// Remembers what a tick did, to show it, and audits a refusal only the
+    /// tick can produce when it differs from the last one shown.
+    fn note_tick(&mut self, s: &RotationSchedule, action: &Result<ScheduleAction, Refusal>) {
+        let time = (self.cfg.clock)().max(self.high_water);
+        let repeat = match (action, self.schedule_last.get(&s.id).map(|l| &l.action)) {
+            (Err(a), Some(Err(b))) => a == b,
+            _ => false,
+        };
+        if let (Err(why @ Refusal::Schedule(_)), false) = (action, repeat) {
+            let mut h = Sha256::new();
+            h.update(b"ccsd-rotation-schedule-v1");
+            h.update(s.id.as_bytes());
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&h.finalize()[..16]);
+            let _: Result<(), Refusal> =
+                self.refuse(s.actor_uid, AuditAction::ScheduleRefused, id, why.clone());
+        }
+        self.schedule_last.insert(
+            s.id.clone(),
+            LastTick {
+                time,
+                action: action.clone(),
+            },
+        );
+    }
+
     /// Test-only: a finished-looking window reports `Complete` for a job
     /// that never completed.
     #[cfg(test)]
@@ -284,6 +428,19 @@ impl Inner {
 
     #[cfg(not(test))]
     fn defeat_schedule_done(&self) -> bool {
+        false
+    }
+
+    /// Test-only (feature `test-defeat-schedule-window`): the tick forgets
+    /// every job that is no longer live, so a window that already ran starts
+    /// again. The defeat run of `tests/rotation_schedule_process.rs` sets it.
+    #[cfg(feature = "test-defeat-schedule-window")]
+    fn defeat_schedule_window(&self) -> bool {
+        self.cfg.defeat_schedule_window
+    }
+
+    #[cfg(not(feature = "test-defeat-schedule-window"))]
+    fn defeat_schedule_window(&self) -> bool {
         false
     }
 
@@ -306,10 +463,11 @@ impl Inner {
         let slot_start = slot(now);
         let in_window = |t: u64| t < slot(t) + s.window_secs;
         // The newest job of this path, and how many started in this window.
+        let forget = self.defeat_schedule_window();
         let mut jobs: Vec<(u64, [u8; 16])> = self
             .rotations
             .iter()
-            .filter(|(_, j)| j.path == s.path)
+            .filter(|(_, j)| j.path == s.path && (!forget || j.live()))
             .map(|(id, j)| (j.started, *id))
             .collect();
         jobs.sort();

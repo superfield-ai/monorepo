@@ -1535,9 +1535,10 @@ mod retire_step;
 mod schedule_step;
 pub use reconcile_step::{inspect_report, reconcile_with_adapter, InspectAnswer};
 pub use retire_step::{OutstandingLease, OverlapShortfall};
+pub(crate) use schedule_step::LastTick;
 pub use schedule_step::{
     adapter_coverage, AdapterCoverage, RotationSchedule, ScheduleAction, ScheduleFault,
-    ScheduleOutcome, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
+    ScheduleOutcome, ScheduleView, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
     MIN_SCHEDULE_INTERVAL_SECS,
 };
 

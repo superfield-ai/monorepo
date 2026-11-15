@@ -1328,6 +1328,7 @@ async fn serve_connection(
             | Message::RotationAbort { .. }
             | Message::RotationReconcile { .. }
             | Message::RotationJobsRequest { .. }
+            | Message::RotationSchedulesRequest
             | Message::RotationOrdersRequest
             | Message::RotationCandidate { .. }
             | Message::RotationReport { .. }) => {
@@ -1656,6 +1657,7 @@ async fn serve_connection(
             | Message::ProviderRevokeOrders { .. }
             | Message::ProviderLeases { .. }
             | Message::RotationJobs { .. }
+            | Message::RotationSchedules { .. }
             | Message::RotationJob { .. }
             | Message::RotationOrders { .. }
             | Message::TeamRequestReply { .. }
