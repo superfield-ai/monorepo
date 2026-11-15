@@ -88,12 +88,16 @@ fn rotation_faults() -> Vec<RotationFault> {
         NotAbortable,
         NoCandidate,
         CandidateMissing,
+        LeasesOutstanding,
+        RetryExhausted,
+        RetryForbidden,
     ];
     for f in &all {
         match f {
             Unsupported | ConcurrentRotation | UnknownJob | UnknownLease | BadState
             | StepPending | UnexpectedReport | TierNotSupported | BadDeadline | TooManyJobs
-            | Late | NotAbortable | NoCandidate | CandidateMissing => {}
+            | Late | NotAbortable | NoCandidate | CandidateMissing | LeasesOutstanding
+            | RetryExhausted | RetryForbidden => {}
         }
     }
     all
@@ -306,7 +310,7 @@ fn the_family_counts_match_the_fault_enums() {
     );
     assert_eq!(app_jwt_faults().len() as u16, code_map::APP_JWT_COUNT);
     assert_eq!(
-        RotationFault::CandidateMissing as u16 + 1,
+        RotationFault::RetryForbidden as u16 + 1,
         code_map::ROTATION_COUNT,
         "RotationFault grew: raise ROTATION_COUNT and check the ranges"
     );
@@ -356,7 +360,7 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 20] = [
+    let pins: [(Refusal, u16); 23] = [
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
@@ -376,6 +380,9 @@ fn the_published_codes_are_pinned() {
         (Refusal::Rotation(RotationFault::NotAbortable), 91),
         (Refusal::Rotation(RotationFault::NoCandidate), 92),
         (Refusal::Rotation(RotationFault::CandidateMissing), 93),
+        (Refusal::Rotation(RotationFault::LeasesOutstanding), 94),
+        (Refusal::Rotation(RotationFault::RetryExhausted), 95),
+        (Refusal::Rotation(RotationFault::RetryForbidden), 96),
         (Refusal::Unavailable, 99),
     ];
     for (r, c) in pins {
