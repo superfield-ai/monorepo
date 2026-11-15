@@ -188,7 +188,14 @@ pub(super) fn open_seal(cfg: &Config) -> Result<DynSeal, SealError> {
     match &cfg.seal_service {
         Some(sock) => {
             let instance = operator_seal::load_instance(&cfg.dir, false)?;
-            Ok(Box::new(OperatorSeal::connect_unix(sock, instance)?))
+            match OperatorSeal::connect_unix(sock, instance) {
+                Ok(s) => Ok(Box::new(s)),
+                #[cfg(any(test, feature = "test-defeat-seal-fallback"))]
+                Err(_) if cfg.defeat_seal_fallback => {
+                    Ok(Box::new(SoftwareSeal::open(&cfg.kek_dir)?))
+                }
+                Err(e) => Err(e),
+            }
         }
         None => Ok(Box::new(SoftwareSeal::open(&cfg.kek_dir)?)),
     }
