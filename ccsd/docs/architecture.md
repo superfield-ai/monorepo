@@ -174,6 +174,20 @@ Not built: renewing a session `ccsd-ctl` bound (it lasts at most 60 seconds; pro
 
 Library only on 25 October 2026: `ccsd-core` had no wire message for any of this. On 27 October 2026 a prototype control wire (message types 32 to 57) and a proxy transport were added, served only when a `Runtime` is attached to the daemon. Since 6 November 2026 the shipped `ccsd` binary attaches one when it is started with `--store`, and none without (see "The daemon's runtime configuration" below). See the 27 October and 6 November notes in [plan.md](plan.md). Code is in `ccsd/crates/core/src/` (`policy.rs`, `journal.rs`, `latch.rs`, `audit.rs`, `runtime.rs`, for custody `seal.rs`, `vault.rs`, `custody.rs`, for the provider contract `provider.rs`, `provider_ops.rs`, for the execution proxy `proxy_ops.rs`, `broker.rs`, and for leak monitoring `log_source.rs`, `monitor.rs`, `monitor_ops.rs`, with the request parser in `ccsd/crates/protocol/src/request.rs` and the detector in `ccsd/crates/scanner/src/`). It is development-host evidence only. Nothing here is a P7/P9 hardened claim, and the ADR 0010 validation list is only partly covered (see the ADR's implementation status).
 
+**Refusal codes** (`RuntimeRefused.code`, 15 November 2026, feature `ccsd-refusal-wire-codes-are-unique`). A refusal code is a different number space from a wire message type: the static secret messages are types 58 to 60, and a refusal may carry 58 to 60 as a code. Every refusal has its own code, and the table is `code_map` in `ccsd/crates/core/src/runtime.rs`, whose const assertions fail the build when two ranges overlap. A family with one code for all its faults names the fault in the reason string.
+
+| Code | Refusal |
+|---|---|
+| 1 to 21 | `Unauthorized` 1, `State(_)` 2, `NoPolicy` 3, `Policy(_)` 4, `BadPolicy(_)` 5, `WrongStore` 6, `BindingMismatch` 7, `RenewTooEarly` 8, `NotRenewable` 9, `PolicyRegression` 10, `QuorumRequired` 11, `UnknownSession` 12, `Denied` 13, `Expired` 14, `Replay` 15, `StaleEpoch` 16, `StaleLiveness` 17, `IncarnationMismatch` 18, `ClockRollback` 19, `Vault(_)` 20, `DevelopmentOnly` 21 |
+| 30 to 34 | `Proxy(f)`: 30 plus the fault index (`NoAdapter` 30, `AdapterMismatch` 31, `UnknownRequest` 32, `UnknownSource` 33, `TooManyOpen` 34) |
+| 55, 56 | `SourcePaused` 55, `SourceFrozen` 56 |
+| 57 to 62 | `Monitor(f)`: 57 plus the fault index (`UnknownSource` 57, `NotDurable` 58, `CursorRegressed` 59, `StaleGeneration` 60, `TooManyIncidents` 61, `UnknownGapKind` 62) |
+| 63 | `Provider(_)`, every provider fault |
+| 99 | `Unavailable` |
+| 100 to 107 | the watcher's `BindFault`: `NotEnrolled` 100 to `PresentRefused` 107; a core refusal inside a bind keeps its own code |
+
+`Provider(_)` was 60 until 15 November 2026, the code `Monitor(StaleGeneration)` also had, so a client that read only the number could not tell them apart. It moved to 63. The protocol version stays 1: the control wire is a prototype, and no client in the repository matched on 60. No other code changed. `refusal_codes_tests.rs` lists every refusal and fails on a duplicate, and a new variant fails to compile until it is listed there.
+
 | Capability | State | Refusal or limit |
 |---|---|---|
 | Typed canonical policy (ADR 0004) | Implemented: deterministic CBOR arrays, canonical-or-refused decode, selector and constraint split, intersection, `constrain` rules, incompatible-pair rejection (pairwise) | No policy applied: `NoPolicy`. `Team` mode: `QuorumRequired`. Epoch not strictly higher or roster epoch lower: `PolicyRegression`. Rate budgets, monitoring and audit-limit fields, YAML compiler: not implemented |
