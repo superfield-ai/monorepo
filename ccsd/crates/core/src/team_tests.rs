@@ -1129,6 +1129,7 @@ fn restore_of(
                 manifest_hash: info.manifest_hash,
             },
             prior_latch: PriorLatch::Path(src.dir.path().join("denial.latch")),
+            prior_seal_instance: None,
         },
     )
     .unwrap();
@@ -1351,6 +1352,7 @@ fn a_backup_whose_sealed_team_anchor_is_invalid_is_not_restored() {
                 manifest_hash: hash,
             },
             prior_latch: PriorLatch::Unavailable,
+            prior_seal_instance: None,
         },
     )
     .map(|_| ())

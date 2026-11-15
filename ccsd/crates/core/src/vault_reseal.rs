@@ -29,7 +29,22 @@ impl Vault {
         old: &dyn SealBackend,
         new: &dyn SealBackend,
     ) -> Result<Vault, VaultFault> {
+        self.resealed_for(old, new, self.incarnation)
+    }
+
+    /// As [`Vault::resealed`], and the vault moves to `incarnation`: every key
+    /// is opened under the old backend at the old incarnation and wrapped
+    /// under the new backend at the new one. A restore under the operator seal
+    /// uses it (ADR 0029), because the old and the new store hold different
+    /// service instances.
+    pub(crate) fn resealed_for(
+        &self,
+        old: &dyn SealBackend,
+        new: &dyn SealBackend,
+        incarnation: u64,
+    ) -> Result<Vault, VaultFault> {
         let mut next = self.clone();
+        next.incarnation = incarnation;
         next.kek_epoch = new.epoch();
         next.counter += 1;
         for (src, dst) in self.entries.iter().zip(next.entries.iter_mut()) {
@@ -45,7 +60,7 @@ impl Vault {
                 .map_err(|_| VaultFault::Tampered)?;
             let binding = Binding {
                 store_id: self.store_id,
-                store_incarnation: self.incarnation,
+                store_incarnation: incarnation,
                 key_id: src.id,
                 epoch: new.epoch(),
                 config_digest: new.config_digest(),

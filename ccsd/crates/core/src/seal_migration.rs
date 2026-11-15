@@ -35,11 +35,14 @@
 //! M-of-N approvers, bound to the target, the current seal and the current
 //! vault manifest. A bundle executes once and is journaled before the step.
 //!
-//! Not built: a wire message and a `ccsd-ctl` command (the library API is the
-//! surface), migration away from the operator seal, a KEK rotation of the
-//! operator service itself, a hardware or real two-host backend, an
-//! off-host checkpoint acknowledgement before erase, and the restore path
-//! under the operator seal (`restore` still refuses `seal_service`).
+//! ADR 0029 adds the wire message (types 180 to 183), the `ccsd-ctl seal`
+//! commands, a quorum for the erase of the retired seal in team mode, and the
+//! restore path under the operator seal.
+//!
+//! Not built: migration away from the operator seal (refused by name,
+//! [`VaultFault::OperatorSealMigration`]), a KEK rotation of the operator
+//! service itself, a hardware or real two-host backend, and an off-host
+//! checkpoint acknowledgement before erase.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -59,6 +62,7 @@ use crate::vault::{self, VAULT_FILE, VAULT_NEW_FILE};
 
 const PAYLOAD_DOMAIN: &str = "ccsd-seal-migration-v1";
 const TARGET_NAME: &str = "seal-migration";
+const RETIRE_TARGET_NAME: &str = "seal-retire";
 
 /// Where the vault's keys go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,77 @@ impl SealTarget {
         }
     }
 }
+
+/// What the approvers sign for: a migration, or the erase of the retired seal.
+#[derive(Debug, Clone, Copy)]
+enum SealStep<'a> {
+    Migrate(&'a SealTarget),
+    Retire,
+}
+
+impl SealStep<'_> {
+    fn code(&self) -> u64 {
+        match self {
+            SealStep::Migrate(t) => t.code(),
+            SealStep::Retire => 3,
+        }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        match self {
+            SealStep::Migrate(t) => t.digest(),
+            SealStep::Retire => [0; 32],
+        }
+    }
+
+    fn action(&self) -> ApprovalAction {
+        match self {
+            SealStep::Migrate(_) => ApprovalAction::SealMigrate,
+            SealStep::Retire => ApprovalAction::SealRetire,
+        }
+    }
+
+    fn target_name(&self) -> &'static str {
+        match self {
+            SealStep::Migrate(_) => TARGET_NAME,
+            SealStep::Retire => RETIRE_TARGET_NAME,
+        }
+    }
+}
+
+/// What an approver reads of a seal step's payload (ADR 0029): the step, the
+/// target digest, the seal it moves from, and the exact vault state. A payload
+/// that is not core's schema is `BadPayload`, so an approver key is never put
+/// to bytes the approver cannot read.
+pub fn describe_seal_payload(payload: &[u8]) -> Result<String, ApprovalFault> {
+    let bad = |_| ApprovalFault::BadPayload;
+    let value = codec::decode_canonical(payload, MAX_SEAL_PAYLOAD).map_err(bad)?;
+    let mut f = codec::Fields::new(&value).map_err(bad)?;
+    if f.text(64).map_err(bad)? != PAYLOAD_DOMAIN {
+        return Err(ApprovalFault::BadPayload);
+    }
+    let code = f.u64().map_err(bad)?;
+    let target: [u8; 32] = f.fixed().map_err(bad)?;
+    let seal: [u8; 32] = f.fixed().map_err(bad)?;
+    let epoch = f.u64().map_err(bad)?;
+    let counter = f.u64().map_err(bad)?;
+    let hash: [u8; 32] = f.fixed().map_err(bad)?;
+    f.finish().map_err(bad)?;
+    let step = match code {
+        1 => "rotate the software KEK",
+        2 => "migrate to the operator seal service",
+        3 => "erase the retired seal material",
+        _ => return Err(ApprovalFault::BadPayload),
+    };
+    Ok(format!(
+        "seal step: {step}\ntarget_digest {}\ncurrent_seal_digest {}\ncurrent_epoch {epoch}\nvault_counter {counter}\nmanifest_hash {}\n",
+        hex::encode(target),
+        hex::encode(seal),
+        hex::encode(hash)
+    ))
+}
+
+const MAX_SEAL_PAYLOAD: usize = 1024;
 
 /// What a finished migration did. No key or secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +212,18 @@ fn a(f: ApprovalFault) -> Refusal {
 }
 
 impl Inner {
+    /// Test-only switch: the erase of the retired seal skips the quorum.
+    fn defeat_erase_quorum(&self) -> bool {
+        #[cfg(any(test, feature = "test-defeat-seal-erase-quorum"))]
+        {
+            self.cfg.defeat_seal_erase_quorum
+        }
+        #[cfg(not(any(test, feature = "test-defeat-seal-erase-quorum")))]
+        {
+            false
+        }
+    }
+
     fn is_team(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p.mode == Mode::Team)
             || self.vault.as_ref().is_some_and(|v| v.team.is_some())
@@ -151,13 +238,13 @@ impl Inner {
     }
 
     /// What the approvers sign: the target and the exact state it moves from.
-    fn seal_payload(&self, target: &SealTarget) -> Result<Vec<u8>, Refusal> {
+    fn seal_payload(&self, step: SealStep<'_>) -> Result<Vec<u8>, Refusal> {
         let seal = self.seal.as_ref().ok_or(vf(VaultFault::NotInitialized))?;
         let (counter, hash) = self.committed_manifest()?;
         Ok(codec::encode(&array(vec![
             text(PAYLOAD_DOMAIN),
-            uint(target.code()),
-            bytes(&target.digest()),
+            uint(step.code()),
+            bytes(&step.digest()),
             bytes(&seal.config_digest()),
             uint(seal.epoch()),
             uint(counter),
@@ -180,12 +267,26 @@ impl Inner {
         // Only the software seal migrates, and only one retained old key at a
         // time: erase the last one first.
         if self.cfg.seal_service.is_some() {
-            return Err(vf(VaultFault::Unsupported));
+            return Err(vf(VaultFault::OperatorSealMigration));
         }
         if SoftwareSeal::has_retired(&self.cfg.kek_dir) {
             return Err(vf(VaultFault::SealRetirePending));
         }
         Ok(())
+    }
+
+    /// What the approvers' request needs before it is made or spent.
+    fn seal_step_preconditions(&self, step: SealStep<'_>) -> Result<(), Refusal> {
+        match step {
+            SealStep::Migrate(_) => self.seal_migration_preconditions(),
+            SealStep::Retire => {
+                self.seal_state_ready()?;
+                if self.retired_material().is_none() {
+                    return Err(vf(VaultFault::NothingToRetire));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Runs the six steps of the module doc, up to and including promotion.
@@ -349,17 +450,17 @@ impl Inner {
     fn seal_quorum_request(
         &mut self,
         uid: u32,
-        target: &SealTarget,
+        step: SealStep<'_>,
         validity_secs: u64,
     ) -> Result<PendingRequest, Refusal> {
         self.require_admin(uid)?;
-        self.seal_migration_preconditions()?;
+        self.seal_step_preconditions(step)?;
         let now = self.now()?;
         if validity_secs == 0 || validity_secs > MAX_VALIDITY_SECS {
             return Err(a(ApprovalFault::BadWindow));
         }
         let roster = self.team.roster.clone().ok_or(a(ApprovalFault::NoRoster))?;
-        let payload = self.seal_payload(target)?;
+        let payload = self.seal_payload(step)?;
         let (counter, _) = self.committed_manifest()?;
         self.drop_expired_pending(now);
         if self.team.pending.len() >= crate::runtime::team_ops::MAX_PENDING_APPROVALS {
@@ -372,8 +473,8 @@ impl Inner {
             store_incarnation: self.incarnation,
             operation_id: random16()?,
             nonce,
-            action: ApprovalAction::SealMigrate,
-            target: TARGET_NAME.to_string(),
+            action: step.action(),
+            target: step.target_name().to_string(),
             target_version: counter,
             expected_base_hash: approval::hash(&payload),
             payload_hash: approval::hash(&payload),
@@ -419,7 +520,7 @@ impl Inner {
         &mut self,
         uid: u32,
         bundle_bytes: &[u8],
-        target: &SealTarget,
+        step: SealStep<'_>,
     ) -> Result<(), Refusal> {
         self.require_admin(uid)?;
         self.seal_state_ready()?;
@@ -432,7 +533,7 @@ impl Inner {
         if req.store_incarnation != self.incarnation {
             return Err(Refusal::IncarnationMismatch);
         }
-        if req.action != ApprovalAction::SealMigrate {
+        if req.action != step.action() {
             return Err(a(ApprovalFault::BadPayload));
         }
         let request_hash = approval::hash(&bundle.request);
@@ -456,11 +557,11 @@ impl Inner {
         {
             return Err(a(ApprovalFault::StalePrecondition));
         }
-        self.seal_migration_preconditions()?;
-        // The bundle names this target and this exact starting state.
-        let expected = self.seal_payload(target)?;
+        self.seal_step_preconditions(step)?;
+        // The bundle names this step and this exact starting state.
+        let expected = self.seal_payload(step)?;
         let (counter, _) = self.committed_manifest()?;
-        if bundle.payload != expected || req.target != TARGET_NAME {
+        if bundle.payload != expected || req.target != step.target_name() {
             return Err(a(ApprovalFault::BadPayload));
         }
         if req.target_version != counter || req.expected_base_hash != approval::hash(&expected) {
@@ -552,7 +653,7 @@ impl Runtime {
         validity_secs: u64,
     ) -> Result<PendingRequest, Refusal> {
         let mut g = self.guard()?;
-        match g.seal_quorum_request(uid, target, validity_secs) {
+        match g.seal_quorum_request(uid, SealStep::Migrate(target), validity_secs) {
             Ok(r) => Ok(r),
             Err(e) => g.refuse(uid, AuditAction::TeamApproval, [0; 16], e),
         }
@@ -567,7 +668,7 @@ impl Runtime {
         target: &SealTarget,
     ) -> Result<SealMigrationReport, Refusal> {
         let mut g = self.guard()?;
-        if let Err(e) = g.seal_quorum_consume(uid, bundle, target) {
+        if let Err(e) = g.seal_quorum_consume(uid, bundle, SealStep::Migrate(target)) {
             return g.refuse(uid, AuditAction::TeamApproval, bundle_op(bundle), e);
         }
         match g.migrate_seal(uid, target, OUTCOME_ALLOWED_SOFTWARE_APPROVERS) {
@@ -580,29 +681,76 @@ impl Runtime {
     /// the committed vault file back, opens it under the live seal, decrypts
     /// every entry, and requires that the old material opens none of them.
     /// Administrators only.
+    /// In team mode this is `QuorumRequired` (ADR 0029): use
+    /// [`Runtime::erase_retired_seal_approved`].
     pub fn erase_retired_seal(&self, uid: u32) -> Result<(), Refusal> {
         let mut g = self.guard()?;
-        let r = g.erase_retired(uid);
+        let r = (|| {
+            g.require_admin(uid)?;
+            if g.is_team() && !g.defeat_erase_quorum() {
+                return Err(Refusal::QuorumRequired);
+            }
+            g.erase_retired(uid, OUTCOME_ALLOWED)
+        })();
         match r {
             Ok(()) => Ok(()),
             Err(e) => g.refuse(uid, AuditAction::SealRetire, [0; 16], e),
         }
     }
+
+    /// Puts the erase of the retired seal in front of the approvers.
+    pub fn seal_retire_request(
+        &self,
+        uid: u32,
+        validity_secs: u64,
+    ) -> Result<PendingRequest, Refusal> {
+        let mut g = self.guard()?;
+        match g.seal_quorum_request(uid, SealStep::Retire, validity_secs) {
+            Ok(r) => Ok(r),
+            Err(e) => g.refuse(uid, AuditAction::TeamApproval, [0; 16], e),
+        }
+    }
+
+    /// Runs the erase a verified quorum bundle names. The bundle is spent even
+    /// if the erase is then refused (the drill failed): the approvers sign a
+    /// new request.
+    pub fn erase_retired_seal_approved(&self, uid: u32, bundle: &[u8]) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        if let Err(e) = g.seal_quorum_consume(uid, bundle, SealStep::Retire) {
+            return g.refuse(uid, AuditAction::TeamApproval, bundle_op(bundle), e);
+        }
+        match g.erase_retired(uid, OUTCOME_ALLOWED_SOFTWARE_APPROVERS) {
+            Ok(()) => Ok(()),
+            Err(e) => g.refuse(uid, AuditAction::SealRetire, bundle_op(bundle), e),
+        }
+    }
 }
 
 impl Inner {
-    fn erase_retired(&mut self, uid: u32) -> Result<(), Refusal> {
+    /// The old material a migration left: the retired KEK of a rotation (false),
+    /// or the software KEK a migration to the operator seal left behind (true).
+    fn retired_material(&self) -> Option<bool> {
+        let dir = &self.cfg.kek_dir;
+        match (SoftwareSeal::has_retired(dir), &self.cfg.seal_service) {
+            (true, None) => Some(false),
+            (false, Some(_)) if SoftwareSeal::exists(dir) => Some(true),
+            _ => None,
+        }
+    }
+
+    fn erase_retired(&mut self, uid: u32, outcome: u16) -> Result<(), Refusal> {
         self.require_admin(uid)?;
         self.require_normal()?;
         self.vault_ready()?;
         let now = self.now()?;
         let dir = self.cfg.kek_dir.clone();
-        // The old material: the retired KEK of a rotation, or the software
-        // KEK a migration to the operator seal left behind.
-        let (old, operator) = match (SoftwareSeal::has_retired(&dir), &self.cfg.seal_service) {
-            (true, None) => (SoftwareSeal::open_retired(&dir), false),
-            (false, Some(_)) if SoftwareSeal::exists(&dir) => (SoftwareSeal::open(&dir), true),
-            _ => return Err(vf(VaultFault::NothingToRetire)),
+        let operator = self
+            .retired_material()
+            .ok_or(vf(VaultFault::NothingToRetire))?;
+        let old = if operator {
+            SoftwareSeal::open(&dir)
+        } else {
+            SoftwareSeal::open_retired(&dir)
         };
         let old = old.map_err(|e| vf(VaultFault::Seal(e)))?;
         // The restore drill.
@@ -622,14 +770,8 @@ impl Inner {
             SoftwareSeal::erase_retired(&dir);
         }
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let meta = Meta::new(
-            uid,
-            AuditAction::SealRetire,
-            [0; 16],
-            epoch,
-            OUTCOME_ALLOWED,
-        )
-        .with_detail(hash);
+        let meta =
+            Meta::new(uid, AuditAction::SealRetire, [0; 16], epoch, outcome).with_detail(hash);
         self.commit(Event::AuditOnly { time: now }, Some(meta))
     }
 }

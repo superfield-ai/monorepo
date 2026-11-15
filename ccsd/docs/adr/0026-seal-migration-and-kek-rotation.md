@@ -1,6 +1,6 @@
 # ADR 0026: Seal migration and KEK rotation
 
-**Status:** Proposed. The library is built and unit tested, and a local two-process run exists. No wire message, no `ccsd-ctl` command, no real infrastructure.
+**Status:** Proposed. The library is built and unit tested, and a local two-process run exists. [ADR 0029](0029-seal-migration-wire-and-operator-restore.md) adds the wire message and the `ccsd-ctl` commands. No real infrastructure.
 **Date:** 2026-11-15
 **Scope:** [ADR 0005](0005-sealing-and-recovery.md) ("Failure, restore, and migration"), [ADR 0022](0022-operator-seal-service.md), [ADR 0001](0001-approval-protocol.md), feature `ccsd-m5-seal-migration-and-kek-rotation`. Not [ADR 0019](0019-shard-enrollment-and-migration.md), which moves a shard between stores.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/src/seal_migration_tests.rs` and `ccsd/crates/core/tests/seal_migration_process.rs`, advisory, local two-process, one UID.
@@ -17,7 +17,7 @@ ADR 0005 says a migration creates the new backend or key, rewraps every data key
 3. **Crash rule.** A start finds the old vault or the new one, decided by the journal's manifest hash, which `Vault::file_hash` computes from the file body with no seal. A leftover `vault.db.new` whose hash is the journaled one is rolled forward, any other is removed. A staged KEK is promoted only if the committed vault file names its epoch, otherwise it is erased. Every blob is bound to the backend's configuration digest and epoch, so the old backend cannot open the new file and the new backend cannot open the old one. A start names its backend by configuration (`seal_service` or the KEK directory), so exactly one configuration opens the vault. The other refuses to start and leaves the files intact. There is no fallback.
 4. **Team mode.** A plain administrator call is `QuorumRequired` when a team policy governs or the vault holds a roster. `seal_migration_request` and `seal_migrate_approved` take one approval bundle of the roster's M of N approvers: action `SealMigrate` (10) of ADR 0001, payload `[domain, target, target digest, current seal digest, current epoch, vault counter, manifest hash]`. A bundle for another target, from an older vault state, below the quorum or already used is refused. The consumption is journaled (`TeamApproval`) before the step, so a bundle is spent even if the migration then fails.
 5. **Numbers.** No wire type, no refusal code and no journal record type is added. Audit actions 70 and 71. Vault commit kind 9. Approval action 10. New `VaultFault` variants `SealRetirePending` and `NothingToRetire` share refusal code 20.
-6. **Restore.** Restore under `--seal-service` is still refused (ADR 0022). This feature does not lift it: the rewrap of a restore changes the incarnation and needs the service rebind, which is the restore feature's work.
+6. **Restore.** Restore under `--seal-service` was refused here (ADR 0022). [ADR 0029](0029-seal-migration-wire-and-operator-restore.md) lifts it. The same ADR adds the wire message, the `ccsd-ctl seal` commands and the quorum for the erase of the retired seal, and refuses migration away from the operator seal by name.
 
 ## Consequences and alternatives
 

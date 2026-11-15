@@ -71,6 +71,9 @@ pub enum ApprovalAction {
     /// Migrate the vault to another seal backend or rotate its KEK (ADR 0026).
     /// Executes through `seal_migration.rs`.
     SealMigrate = 10,
+    /// Erase the retired seal material after a migration (ADR 0029). Executes
+    /// through `seal_migration.rs`.
+    SealRetire = 11,
 }
 
 impl ApprovalAction {
@@ -86,6 +89,7 @@ impl ApprovalAction {
             8 => Self::KeyReplace,
             9 => Self::RotationStart,
             10 => Self::SealMigrate,
+            11 => Self::SealRetire,
             _ => return None,
         })
     }

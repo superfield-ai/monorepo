@@ -341,8 +341,9 @@ impl Replay {
                 }
             }
             // A seal migration approval only consumes the operation. The
-            // migration is its own vault commit record (ADR 0026).
-            Some(ApprovalAction::SealMigrate) => {}
+            // migration is its own vault commit record (ADR 0026). The erase of the
+            // retired seal (ADR 0029) is its own audit record.
+            Some(ApprovalAction::SealMigrate | ApprovalAction::SealRetire) => {}
             _ => return Err(corrupt("unknown approval action")),
         }
         self.team.consumed.insert(

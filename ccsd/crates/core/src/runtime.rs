@@ -105,8 +105,8 @@ pub use app_jwt::{
     APP_JWT_MAX_LIFETIME_SECS, APP_KEY_PROVIDER_PREFIX,
 };
 pub use custody::{
-    BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
-    RestoreRequest, SealMigrationReport, SealTarget,
+    describe_seal_payload, BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness,
+    PriorLatch, RestoreReport, RestoreRequest, SealMigrationReport, SealTarget,
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
@@ -421,6 +421,11 @@ pub struct Config {
     /// `test-defeat-fence-gate`, this crate's own dev-dependency).
     #[cfg(any(test, feature = "test-defeat-fence-gate"))]
     pub defeat_fence_gate: bool,
+    /// Test-only: in team mode the erase of the retired seal needs no quorum
+    /// bundle. The defeat run of `tests/seal_wire_process.rs` sets it (feature
+    /// `test-defeat-seal-erase-quorum`).
+    #[cfg(any(test, feature = "test-defeat-seal-erase-quorum"))]
+    pub defeat_seal_erase_quorum: bool,
 }
 
 impl Config {
@@ -529,6 +534,8 @@ impl Config {
             defeat_operator_admin: false,
             #[cfg(any(test, feature = "test-defeat-fence-gate"))]
             defeat_fence_gate: false,
+            #[cfg(any(test, feature = "test-defeat-seal-erase-quorum"))]
+            defeat_seal_erase_quorum: false,
         }
     }
 
