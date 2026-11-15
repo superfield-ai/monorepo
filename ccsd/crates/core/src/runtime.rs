@@ -115,8 +115,8 @@ pub use proxy_ops::{
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
 pub use rotation_ops::{
-    rotate_step_with_adapter, RotationAdvance, RotationFault, RotationJobView, RotationReport,
-    RotationState, RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS,
+    rotate_step_with_adapter, RotationAdvance, RotationFault, RotationJobView, RotationOrder,
+    RotationReport, RotationState, RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS,
     ROTATION_STEP_DEADLINE_SECS,
 };
 pub use scram_verifier::ReleasedVerifier;
@@ -193,6 +193,11 @@ pub struct Config {
     /// `test-defeat-provider-validator`, this crate's own dev-dependency).
     #[cfg(any(test, feature = "test-defeat-provider-validator"))]
     pub defeat_provider_validator: bool,
+    /// Test-only: `rotation_start` skips the administrator and `Rotate` policy
+    /// check. The defeat run of `tests/rotation_process.rs` sets it (feature
+    /// `test-defeat-rotation-policy`, this crate's own dev-dependency).
+    #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
+    pub defeat_rotation_policy: bool,
     /// Test-only: a rotation step changes the job in memory without its
     /// journal record, to show the crash test detects a lost transition.
     #[cfg(test)]
@@ -300,6 +305,8 @@ impl Config {
             defeat_provider_validator: false,
             #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
             defeat_app_jwt_check: false,
+            #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
+            defeat_rotation_policy: false,
             #[cfg(test)]
             defeat_rotation_journal: false,
             #[cfg(test)]

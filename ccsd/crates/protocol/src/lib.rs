@@ -69,6 +69,13 @@
 //! | 96      | `MonitorRecordGap` (answered by `ControlOk`) | monitor → daemon |
 //! | 97      | `MonitorAckCursor` (answered by `ControlOk`) | monitor → daemon |
 //! | 98, 99  | `AppJwtSign`, `AppJwtSignature` | provider broker → daemon, daemon → provider broker |
+//! | 102     | `RotationStart` (answered by `RotationJob`) | administrator → daemon |
+//! | 103     | `RotationAdvance` (stage, canary, activate or retire; answered by `RotationJob`) | administrator → daemon |
+//! | 104     | `RotationAbort` (answered by `RotationJob`) | administrator → daemon |
+//! | 105, 106 | `RotationJobsRequest`, `RotationJobs` | administrator, responder or monitor → daemon, daemon → reader |
+//! | 107     | `RotationJob` (one job view) | daemon → administrator or broker |
+//! | 108, 109 | `RotationOrdersRequest`, `RotationOrders` | provider broker → daemon, daemon → broker |
+//! | 110     | `RotationReport` (answered by `RotationJob`) | provider broker → daemon |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -81,6 +88,15 @@
 //! | 73, 74  | `PasswordHashRelease`, `PasswordHashReleased` | client → daemon, daemon → client |
 //! | 75      | `WatcherSessionBindScramVerifier` (answered by `ControlOk`) | client → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
+//!
+//! Rotation messages, added 16 November 2026 for the manual rotation job
+//! (`ccsd/docs/adr/0007-rotation-and-release.md`, bodies in [`rotation_wire`]).
+//! They are new type numbers in version 1 (types 102 to 125 were free), so the
+//! version stays 1. No body carries a secret or a provider handle. Core
+//! decides every caller from the connection's kernel peer UID: an
+//! administrator under a typed `Rotate` rule for 100 to 102, the job's
+//! provider broker UID for 106 to 108. A refusal is `RuntimeRefused` with a
+//! code 80 to 91 or the general codes.
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
 //! "passwords always come from credential managers. ccsd is our inhouse one"
@@ -378,6 +394,15 @@ pub mod message_type {
     pub const MONITOR_ACK_CURSOR: u64 = 97;
     pub const APP_JWT_SIGN: u64 = 98;
     pub const APP_JWT_SIGNATURE: u64 = 99;
+    pub const ROTATION_START: u64 = 102;
+    pub const ROTATION_ADVANCE: u64 = 103;
+    pub const ROTATION_ABORT: u64 = 104;
+    pub const ROTATION_JOBS_REQUEST: u64 = 105;
+    pub const ROTATION_JOBS: u64 = 106;
+    pub const ROTATION_JOB: u64 = 107;
+    pub const ROTATION_ORDERS_REQUEST: u64 = 108;
+    pub const ROTATION_ORDERS: u64 = 109;
+    pub const ROTATION_REPORT: u64 = 110;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -880,6 +905,49 @@ pub enum Message {
     RotationWork {
         items: Vec<monitor_wire::RotationItemWire>,
     },
+    /// An administrator starts the rotation job of the secret at `path`
+    /// (`lease` is the incident lease it answers); answered by `RotationJob`.
+    RotationStart {
+        path: String,
+        lease: Option<[u8; 16]>,
+        deadline_secs: u64,
+    },
+    /// An administrator asks for the next step (`ROTATION_STEP_*`); answered
+    /// by `RotationJob`.
+    RotationAdvance {
+        job_id: [u8; 16],
+        step: u8,
+    },
+    /// An administrator aborts a job that has not activated; answered by `RotationJob`.
+    RotationAbort {
+        job_id: [u8; 16],
+    },
+    /// Asks for one job or, with none, every job; answered by `RotationJobs`.
+    RotationJobsRequest {
+        job: Option<[u8; 16]>,
+    },
+    RotationJobs {
+        jobs: Vec<rotation_wire::RotationJobWire>,
+    },
+    RotationJob {
+        job: rotation_wire::RotationJobWire,
+    },
+    /// A provider broker asks which rotation effects it must carry out;
+    /// answered by `RotationOrders`.
+    RotationOrdersRequest,
+    RotationOrders {
+        orders: Vec<rotation_wire::RotationOrderWire>,
+    },
+    /// The broker's secret-free account of one effect (`ROTATION_REPORT_*`).
+    /// `candidate` is the digest of the staged handle, zeros otherwise.
+    /// `outcome` is a `PROVIDER_REVOKE_*` code for a retirement or cleanup.
+    /// Answered by `RotationJob`.
+    RotationReport {
+        job_id: [u8; 16],
+        kind: u8,
+        candidate: [u8; 32],
+        outcome: u8,
+    },
     /// Asks for the sources an unattributed incident froze; answered by `FrozenSources`.
     FrozenSourcesRequest,
     FrozenSources {
@@ -1017,6 +1085,15 @@ impl Message {
             Self::MonitorAckCursor { .. } => message_type::MONITOR_ACK_CURSOR,
             Self::AppJwtSign { .. } => message_type::APP_JWT_SIGN,
             Self::AppJwtSignature { .. } => message_type::APP_JWT_SIGNATURE,
+            Self::RotationStart { .. } => message_type::ROTATION_START,
+            Self::RotationAdvance { .. } => message_type::ROTATION_ADVANCE,
+            Self::RotationAbort { .. } => message_type::ROTATION_ABORT,
+            Self::RotationJobsRequest { .. } => message_type::ROTATION_JOBS_REQUEST,
+            Self::RotationJobs { .. } => message_type::ROTATION_JOBS,
+            Self::RotationJob { .. } => message_type::ROTATION_JOB,
+            Self::RotationOrdersRequest => message_type::ROTATION_ORDERS_REQUEST,
+            Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
+            Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1657,7 +1734,39 @@ impl Frame {
                 Value::Bool(*revoke_required),
                 Value::Integer((*exposure_until).into()),
             ]),
-            Message::ProviderRevokeOrdersRequest
+            Message::RotationStart {
+                path,
+                lease,
+                deadline_secs,
+            } => Value::Array(vec![
+                Value::Text(path.clone()),
+                rotation_wire::opt_id_value(lease),
+                Value::Integer((*deadline_secs).into()),
+            ]),
+            Message::RotationAdvance { job_id, step } => Value::Array(vec![
+                Value::Bytes(job_id.to_vec()),
+                Value::Integer((*step as u64).into()),
+            ]),
+            Message::RotationAbort { job_id } => Value::Array(vec![Value::Bytes(job_id.to_vec())]),
+            Message::RotationJobsRequest { job } => {
+                Value::Array(vec![rotation_wire::opt_id_value(job)])
+            }
+            Message::RotationJobs { jobs } => rotation_wire::jobs_value(jobs),
+            Message::RotationJob { job } => rotation_wire::job_body(job),
+            Message::RotationOrders { orders } => rotation_wire::orders_value(orders),
+            Message::RotationReport {
+                job_id,
+                kind,
+                candidate,
+                outcome,
+            } => Value::Array(vec![
+                Value::Bytes(job_id.to_vec()),
+                Value::Integer((*kind as u64).into()),
+                Value::Bytes(candidate.to_vec()),
+                Value::Integer((*outcome as u64).into()),
+            ]),
+            Message::RotationOrdersRequest
+            | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
             | Message::IncidentReportRequest
             | Message::RotationWorkRequest
@@ -2408,6 +2517,56 @@ impl Frame {
                     exposure_until: uint(&exp_v)?,
                 }
             }
+            message_type::ROTATION_START => {
+                let [path_v, lease_v, dl_v] = array_n(body)?;
+                Message::RotationStart {
+                    path: text_val(path_v)?,
+                    lease: rotation_wire::opt_id_of(lease_v)?,
+                    deadline_secs: as_u64(&dl_v)
+                        .ok_or(DecodeError::Shape("deadline is not a uint"))?,
+                }
+            }
+            message_type::ROTATION_ADVANCE => {
+                let [job_v, step_v] = array_n(body)?;
+                Message::RotationAdvance {
+                    job_id: fixed(job_v)?,
+                    step: u8_val(&step_v)?,
+                }
+            }
+            message_type::ROTATION_ABORT => {
+                let [job_v] = array_n(body)?;
+                Message::RotationAbort {
+                    job_id: fixed(job_v)?,
+                }
+            }
+            message_type::ROTATION_JOBS_REQUEST => {
+                let [job_v] = array_n(body)?;
+                Message::RotationJobsRequest {
+                    job: rotation_wire::opt_id_of(job_v)?,
+                }
+            }
+            message_type::ROTATION_JOBS => Message::RotationJobs {
+                jobs: rotation_wire::jobs_of(body)?,
+            },
+            message_type::ROTATION_JOB => Message::RotationJob {
+                job: rotation_wire::job_body_of(body)?,
+            },
+            message_type::ROTATION_ORDERS_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::RotationOrdersRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::ROTATION_ORDERS => Message::RotationOrders {
+                orders: rotation_wire::orders_of(body)?,
+            },
+            message_type::ROTATION_REPORT => {
+                let [job_v, kind_v, cand_v, out_v] = array_n(body)?;
+                Message::RotationReport {
+                    job_id: fixed(job_v)?,
+                    kind: u8_val(&kind_v)?,
+                    candidate: fixed(cand_v)?,
+                    outcome: u8_val(&out_v)?,
+                }
+            }
             message_type::PROVIDER_REVOKE_ORDERS_REQUEST => match body {
                 Value::Bytes(b) if b.is_empty() => Message::ProviderRevokeOrdersRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
@@ -3051,9 +3210,9 @@ mod tests {
         let err = Frame::decode_payload(&p).unwrap_err();
         assert_eq!(err, DecodeError::UnsupportedVersion(2));
         assert_eq!(err.code(), ErrorCode::UnsupportedVersion);
-        let p = payload(&frame_value(1, 100, Value::Bytes(vec![])));
+        let p = payload(&frame_value(1, 120, Value::Bytes(vec![])));
         let err = Frame::decode_payload(&p).unwrap_err();
-        assert_eq!(err, DecodeError::UnknownMessageType(100));
+        assert_eq!(err, DecodeError::UnknownMessageType(120));
         assert_eq!(err.code(), ErrorCode::UnknownMessageType);
     }
 
@@ -3994,3 +4153,4 @@ mod tests {
 pub mod binding;
 pub mod log_monitor;
 pub mod monitor_wire;
+pub mod rotation_wire;

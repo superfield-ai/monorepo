@@ -5,7 +5,7 @@
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
 //!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
-//!       [--proxy-workload FILE ...]
+//!       [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...]
 //!       [--proxy-bin PATH] [--fastenv FILE]
 //!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]
 //! ```
@@ -61,6 +61,14 @@
 //!   An optional `fastenv_service` names the fastenv service label the
 //!   workload runs as. Then only a `WatcherSessionBind` of that fastenv
 //!   service starts the broker, and it needs `--fastenv`.
+//! * `--rotation-provider PROVIDER` allows the manual rotation job (ADR 0007,
+//!   wire types 102 to 110) for secrets of that provider identity. It fills
+//!   `Config::rotation_providers`. Repeatable. PROVIDER must be the provider of
+//!   a `--pg-broker` or an `--http-adapter` UID, the broker that carries the
+//!   rotation's provider effects, or the daemon refuses to start. Without it
+//!   every rotation is refused `Unsupported`. Starting, advancing and
+//!   aborting a job also needs an `--admin` UID and a typed `Rotate` policy
+//!   rule. Only the provider's broker UID polls orders and reports.
 //! * `--pg-broker-bin PATH` is the broker program. The default is
 //!   `ccsd-pg-broker` next to this executable.
 //! * `--proxy-workload FILE` configures one workload whose `ccsd-proxy` this
@@ -147,7 +155,7 @@ use tokio::signal::unix::{signal, SignalKind};
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
 [--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
-[--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] \
+[--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]";
 
 /// Longest provider identity accepted on the command line.
@@ -172,6 +180,11 @@ struct StoreArgs {
     pg_brokers: BTreeMap<u32, String>,
     /// Static-key HTTP adapters, one per HTTP broker UID.
     http_adapters: Vec<HttpAdapter>,
+    /// Provider identities whose rotation job is allowed (ADR 0007).
+    rotation_providers: BTreeSet<String>,
+    /// Test-only: skip the administrator and `Rotate` check of `RotationStart`.
+    #[cfg(feature = "test-defeat-rotation-policy")]
+    defeat_rotation_policy: bool,
     /// Workloads whose broker this daemon starts and supervises.
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
@@ -333,6 +346,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut responders = BTreeSet::new();
     let mut pg_brokers = BTreeMap::new();
     let mut http_adapters: Vec<HttpAdapter> = Vec::new();
+    let mut rotation_providers: BTreeSet<String> = BTreeSet::new();
+    #[cfg(feature = "test-defeat-rotation-policy")]
+    let mut defeat_rotation_policy = false;
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
@@ -447,6 +463,24 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 http_adapters.push(a);
                 store_flags.push("--http-adapter");
+            }
+            "--rotation-provider" => {
+                let v = value()?;
+                if !valid_provider(&v) {
+                    return Err(format!(
+                        "--rotation-provider: invalid provider identity {v:?} \
+                         (1 to {MAX_PROVIDER_LEN} of A-Z a-z 0-9 - _ .)"
+                    ));
+                }
+                if !rotation_providers.insert(v.clone()) {
+                    return Err(format!("--rotation-provider {v:?} is given twice"));
+                }
+                store_flags.push("--rotation-provider");
+            }
+            #[cfg(feature = "test-defeat-rotation-policy")]
+            "--test-defeat-rotation-policy" => {
+                defeat_rotation_policy = true;
+                store_flags.push("--test-defeat-rotation-policy");
             }
             "--pg-workload" => {
                 let w = workload_from(&value()?)?;
@@ -603,6 +637,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     ));
                 }
             }
+            if let Some(p) = rotation_providers.iter().find(|p| {
+                !pg_brokers.values().any(|b| b == *p)
+                    && !http_adapters.iter().any(|a| &a.provider == *p)
+            }) {
+                return Err(format!(
+                    "--rotation-provider {p:?} is not the provider of any --pg-broker or \
+                     --http-adapter UID, so no broker could carry its rotation"
+                ));
+            }
             if let Some(w) = workloads
                 .iter()
                 .find(|w| !pg_brokers.contains_key(&w.broker_uid))
@@ -663,6 +706,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 responders,
                 pg_brokers,
                 http_adapters,
+                rotation_providers,
+                #[cfg(feature = "test-defeat-rotation-policy")]
+                defeat_rotation_policy,
                 workloads,
                 broker_bin,
                 proxy_workloads,
@@ -778,6 +824,11 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     cfg.admins = s.admins;
     cfg.responders = s.responders;
     fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
+    cfg.rotation_providers = s.rotation_providers;
+    #[cfg(feature = "test-defeat-rotation-policy")]
+    {
+        cfg.defeat_rotation_policy = s.defeat_rotation_policy;
+    }
     // A configured source is mandatory, and its UID is a monitor UID core
     // authorizes. No other path registers one from the binary.
     for m in &s.monitors {

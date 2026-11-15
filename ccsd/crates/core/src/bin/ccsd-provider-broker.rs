@@ -206,7 +206,103 @@ fn run_without_key_path(_cfg: BrokerConfig, _log: &dyn Fn(&str)) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// The fixture rotation mode: serves rotation orders against a fixture
+/// provider and mints nothing. Test builds only (feature
+/// `test-fixture-rotation-adapter`). Flags: `--core-socket PATH --broker-uid UID
+/// --rotation-fixture-addr IP:PORT [--poll-ms MS] [--core-timeout-ms MS]
+/// [--provider-timeout-ms MS] [--test-defeat-ambiguous-report]`.
+#[cfg(feature = "test-fixture-rotation-adapter")]
+fn fixture_rotation_mode(args: &[String]) -> ExitCode {
+    use ccsd_core::provider_broker::run_rotation_only;
+    use ccsd_core::provider_client::ProviderClient;
+    use ccsd_core::rotation_client::RotationCarrier;
+    use ccsd_core::rotation_fixture::FixtureRotationAdapter;
+    let usage = |e: String| {
+        eprintln!("ccsd-provider-broker: {e}\n{USAGE}");
+        ExitCode::from(2)
+    };
+    let (mut socket, mut uid, mut addr) = (None, None, None);
+    let mut poll = Duration::from_millis(100);
+    let mut core_timeout = Duration::from_secs(10);
+    let mut provider_timeout = Duration::from_secs(2);
+    let mut defeat = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        let r: Result<(), String> = (|| {
+            match arg.as_str() {
+                "--core-socket" => socket = Some(PathBuf::from(value()?)),
+                "--broker-uid" => {
+                    let v = value()?;
+                    uid = Some(v.parse::<u32>().map_err(|_| format!("invalid UID {v:?}"))?);
+                }
+                "--rotation-fixture-addr" => {
+                    let v = value()?;
+                    addr = Some(
+                        v.parse::<SocketAddr>()
+                            .map_err(|_| format!("bad address {v:?}"))?,
+                    );
+                }
+                "--poll-ms" => poll = millis("--poll-ms", &value()?)?,
+                "--core-timeout-ms" => core_timeout = millis("--core-timeout-ms", &value()?)?,
+                "--provider-timeout-ms" => {
+                    provider_timeout = millis("--provider-timeout-ms", &value()?)?
+                }
+                "--test-defeat-ambiguous-report" => defeat = true,
+                other => return Err(format!("unknown argument {other:?}")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            return usage(e);
+        }
+    }
+    let (Some(socket), Some(uid), Some(addr)) = (socket, uid, addr) else {
+        return usage(
+            "--core-socket, --broker-uid and --rotation-fixture-addr are required".into(),
+        );
+    };
+    if let Err(e) = check_identity(uid) {
+        eprintln!("ccsd-provider-broker: {e}");
+        return ExitCode::from(2);
+    }
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    let adapter = FixtureRotationAdapter {
+        addr,
+        timeout: provider_timeout,
+    };
+    let mut client = ProviderClient::new(&socket);
+    client.timeout = core_timeout;
+    #[allow(unused_mut)]
+    let mut carrier = RotationCarrier::new(&client, &adapter);
+    #[cfg(feature = "test-defeat-ambiguous-report")]
+    {
+        carrier.defeat_ambiguous_as_failed = defeat;
+    }
+    #[cfg(not(feature = "test-defeat-ambiguous-report"))]
+    let _ = defeat;
+    let log = |line: &str| eprintln!("ccsd-provider-broker: {line}");
+    run_rotation_only(&carrier, poll, &log, &STOP);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
+    #[cfg(feature = "test-fixture-rotation-adapter")]
+    {
+        let all: Vec<String> = std::env::args().skip(1).collect();
+        if all.iter().any(|a| a == "--rotation-fixture-addr") {
+            return fixture_rotation_mode(&all);
+        }
+    }
     let (broker_uid, cfg, app_key_path) = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {

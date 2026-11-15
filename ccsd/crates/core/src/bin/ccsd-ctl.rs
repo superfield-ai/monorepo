@@ -11,6 +11,10 @@
 //!     --tier N --provider NAME [--replace]
 //! ccsd-ctl --socket PATH provider leases
 //! ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
+//! ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N
+//! ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
+//! ccsd-ctl --socket PATH rotation abort JOB_HEX32
+//! ccsd-ctl --socket PATH rotation show [JOB_HEX32]
 //! ccsd-ctl receipt-key create FILE
 //! ```
 //!
@@ -55,6 +59,20 @@
 //!   expiry beside the local one, and `non_revocable_copy=true` where a copy
 //!   outlives revocation (wire types 84 and 85). `provider revoke ID` orders an
 //!   individual revocation (type 83). Neither prints a credential or a handle.
+//! * `rotation start|advance|abort|show` drives the manual rotation job of one
+//!   secret (ADR 0007, wire types 102 to 110). Core takes `start`, `advance`
+//!   and `abort` only from an `--admin` UID that a typed `Rotate` policy rule
+//!   names for that exact path, and refuses a Tier 2 path, a second job for a
+//!   path, and a provider not on the daemon's `--rotation-provider` list, each
+//!   by name. `advance` with `stage`, `canary` or `retire` journals the
+//!   intent: the provider broker polls it, calls the provider and reports.
+//!   Run `rotation show JOB` to read the outcome. `activate` is core's own
+//!   step. `show` without a job lists every job. Each job prints as `name
+//!   value` lines: `state`, `old_version`, `new_version`, `activated`,
+//!   `rotated`, `cleanup_unconfirmed` and `provider_status` are separate
+//!   fields and are never merged. The candidate is a digest prefix of eight
+//!   hex digits. No secret, provider handle or full digest is printed. The
+//!   caller is this process's kernel UID. Code: `ccsd_core::rotation_client`.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -122,6 +140,10 @@ const USAGE: &str = "usage:
       (the value is read once from standard input or a terminal prompt, never an argument)
   ccsd-ctl --socket PATH provider leases
   ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
+  ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N
+  ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
+  ccsd-ctl --socket PATH rotation abort JOB_HEX32
+  ccsd-ctl --socket PATH rotation show [JOB_HEX32]
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -176,6 +198,7 @@ enum KindName {
 enum ActionName {
     Authorize,
     Release,
+    Rotate,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -240,6 +263,7 @@ fn compile(text: &str) -> Result<Policy, String> {
                 actions: set(&id, "actions", r.actions, |a| match a {
                     ActionName::Authorize => Action::Authorize,
                     ActionName::Release => Action::Release,
+                    ActionName::Rotate => Action::Rotate,
                 })?,
                 uids: set(&id, "uids", r.uids, |u| u)?,
                 paths: set(&id, "paths", r.paths, |p| p)?,
@@ -673,6 +697,100 @@ fn receipt_key_create(file: &Path) -> Result<[u8; 65], Failure> {
     Ok(signer.public_key())
 }
 
+/// One `rotation` command. Core reads the caller from the socket.
+fn rotation(
+    socket: &Path,
+    verb: &str,
+    mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
+) -> Result<(), Failure> {
+    use ccsd_core::rotation_client::{display_job, step_code};
+    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let core = |what: &str, e: ccsd_core::provider_client::WireError| {
+        Failure::Core(match e {
+            ccsd_core::provider_client::WireError::Refused(reason) => {
+                format!("rotation {what}: refused: {reason}; nothing changed")
+            }
+            other => format!("rotation {what}: {other:?}"),
+        })
+    };
+    let usage = Failure::Usage;
+    let no_more = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>| match it.next() {
+        Some(extra) => Err(usage(format!("unexpected argument {extra:?}"))),
+        None => Ok(()),
+    };
+    let job_arg = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>| {
+        let v = it
+            .next()
+            .ok_or_else(|| usage("a JOB_HEX32 is required".into()))?;
+        hex16("job id", &v).map_err(usage)
+    };
+    match verb {
+        "start" => {
+            let path = it
+                .next()
+                .ok_or_else(|| usage("a secret PATH is required".into()))?;
+            let (mut lease, mut deadline) = (None, None);
+            while let Some(flag) = it.next() {
+                let mut value = || {
+                    it.next()
+                        .ok_or_else(|| usage(format!("{flag} needs a value")))
+                };
+                match flag.as_str() {
+                    "--lease" => lease = Some(hex16("--lease", &value()?).map_err(usage)?),
+                    "--deadline-secs" => {
+                        let v = value()?;
+                        deadline = Some(v.parse::<u64>().map_err(|_| {
+                            usage(format!("--deadline-secs must be a number, got {v:?}"))
+                        })?);
+                    }
+                    other => return Err(usage(format!("unexpected argument {other:?}"))),
+                }
+            }
+            let deadline =
+                deadline.ok_or_else(|| usage("--deadline-secs is required".into()))?;
+            let job = client
+                .rotation_start(&path, lease, deadline)
+                .map_err(|e| core("start", e))?;
+            println!("{}", display_job(&job));
+        }
+        "advance" => {
+            let id = job_arg(&mut it)?;
+            let word = it
+                .next()
+                .ok_or_else(|| usage("a step is required: stage, canary, activate or retire".into()))?;
+            let step = step_code(&word)
+                .ok_or_else(|| usage(format!("unknown step {word:?}")))?;
+            no_more(&mut it)?;
+            let job = client
+                .rotation_advance(id, step)
+                .map_err(|e| core("advance", e))?;
+            println!("{}", display_job(&job));
+        }
+        "abort" => {
+            let id = job_arg(&mut it)?;
+            no_more(&mut it)?;
+            let job = client.rotation_abort(id).map_err(|e| core("abort", e))?;
+            println!("{}", display_job(&job));
+        }
+        "show" => {
+            let id = match it.next() {
+                Some(v) => Some(hex16("job id", &v).map_err(usage)?),
+                None => None,
+            };
+            no_more(&mut it)?;
+            let jobs = client.rotation_jobs(id).map_err(|e| core("show", e))?;
+            for (i, j) in jobs.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                println!("{}", display_job(j));
+            }
+        }
+        other => return Err(usage(format!("unknown rotation command {other:?}"))),
+    }
+    Ok(())
+}
+
 fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut it = args.into_iter().peekable();
     let mut socket: Option<PathBuf> = None;
@@ -755,6 +873,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 .map_err(|e| Failure::Core(format!("provider revoke: {e:?}")))?;
             println!("revocation ordered");
             Ok(())
+        }
+        (Some("rotation"), Some(verb)) => {
+            let socket = need_socket(socket)?;
+            rotation(&socket, verb, it)
         }
         (Some("session"), Some("bind")) => {
             let socket = need_socket(socket)?;
