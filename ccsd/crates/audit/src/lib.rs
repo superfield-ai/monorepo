@@ -10,6 +10,7 @@
 //! sink and the receipt back to core. A real object-lock store is an adapter
 //! behind the sink trait and is not built.
 
+pub mod alarm_watch;
 pub mod checkpoint_service;
 pub mod shipper;
 pub mod sink;
