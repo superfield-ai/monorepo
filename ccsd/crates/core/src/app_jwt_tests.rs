@@ -370,10 +370,7 @@ fn an_expiry_beyond_ten_minutes_or_a_bad_time_gets_no_signature() {
         ("already expired", lifetime(NOW - 700, NOW - 100)),
         ("expiring now", lifetime(NOW - 60, NOW)),
         ("iat in the future", lifetime(NOW + 1, NOW + 500)),
-        (
-            "exp more than ten minutes ahead",
-            lifetime(NOW + 0, NOW + 601),
-        ),
+        ("exp more than ten minutes ahead", lifetime(NOW, NOW + 601)),
     ];
     for (name, input) in bad {
         assert_eq!(
