@@ -777,6 +777,57 @@ fn read_until(
     (text, gaps)
 }
 
+/// The load average the host reports, for a failure message that says whether
+/// the host was busy.
+fn load_average() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+/// The highest `line-N` the workload's output carries so far, or zero.
+fn highest_line(text: &str) -> u64 {
+    text.match_indices("line-")
+        .filter_map(|(i, _)| {
+            let digits: String = text[i + 5..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Read a log stream until it has carried `want`, a gap arrives or the stream
+/// ends. The wait is on progress and not on a wall-clock budget: the deadline
+/// moves out each time new bytes arrive, so a loaded host that serves the
+/// output slowly is waited for, and only `idle` without a single new byte, or
+/// `cap` in all, is a failure.
+fn read_until_progress(
+    s: &fastenv::backend::LogStream,
+    want: &str,
+    idle: Duration,
+    cap: Duration,
+) -> (String, Vec<String>) {
+    let hard = Instant::now() + cap;
+    let mut deadline = Instant::now() + idle;
+    let (mut text, mut gaps) = (String::new(), Vec::new());
+    while Instant::now() < deadline.min(hard) && !text.contains(want) {
+        let before = text.len();
+        let (items, g) = drain_logs(s, Duration::from_millis(200));
+        text.push_str(&text_of(&items));
+        gaps.extend(g);
+        if text.len() > before {
+            deadline = Instant::now() + idle;
+        }
+        if !gaps.is_empty() {
+            break;
+        }
+    }
+    (text, gaps)
+}
+
 // ---- the daemon, re-executed from this binary -------------------------------
 
 /// The daemon. It is not a test: it runs only when the harness above starts
@@ -1598,10 +1649,18 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
             },
         )
         .expect("open the second log stream");
-    let (text, gaps) = read_until(&logs, "line-990", Duration::from_secs(60));
+    let (text, gaps) = read_until_progress(
+        &logs,
+        "line-990",
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+    );
     assert!(
         text.contains("line-990"),
-        "the second reader completed while the first stalled (gaps {gaps:?})"
+        "the second reader completed while the first stalled (gaps {gaps:?}, \
+         reached line {}, load {})",
+        highest_line(&text),
+        load_average()
     );
     drop(logs);
 
@@ -1728,8 +1787,18 @@ fn a_stalled_reader_costs_no_processor_time_while_it_holds_its_stream() {
             },
         )
         .expect("open a draining log stream");
-    let (text, _) = read_until(&logs, "line-400", Duration::from_secs(30));
-    assert!(text.contains("line-400"), "there is output to stall on");
+    let (text, _) = read_until_progress(
+        &logs,
+        "line-400",
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+    );
+    assert!(
+        text.contains("line-400"),
+        "there is output to stall on (reached line {}, load {})",
+        highest_line(&text),
+        load_average()
+    );
     drop(logs);
 
     // Now one stream that is never read, over a window long enough that a busy
@@ -1955,6 +2024,10 @@ fn a_stream_is_refused_outside_the_principal_and_scope_its_grant_holds() {
 #[cfg(debug_assertions)]
 #[test]
 fn defeat_run_without_the_mid_flight_recheck_a_revoked_token_keeps_reading() {
+    // Lines past the last one served at revocation that prove new output is
+    // being served: more than the stream's buffer of 8, so it cannot be a
+    // queue left over from before the revocation.
+    const AFTER_REVOCATION_LINES: u64 = 20;
     let after_revocation = |defeat: &str| -> (bool, Option<StreamEnd>) {
         let f = Fixture::new(&format!("norecheck-{defeat}"));
         let d = f.daemon(&[
@@ -1977,19 +2050,35 @@ fn defeat_run_without_the_mid_flight_recheck_a_revoked_token_keeps_reading() {
                 },
             )
             .expect("open the log stream");
-        let (early, _) = read_until(&logs, "line-3", Duration::from_secs(15));
+        let (early, _) = read_until_progress(
+            &logs,
+            "line-3",
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        );
         assert!(
             early.contains("line-1"),
             "the stream was serving: {early:?}"
         );
+        // The last line the holder had been served when its token was revoked.
+        // The stream's buffer is 8 items, so a line this far past it was
+        // printed by the workload after the revocation and not queued before.
+        let served_at_revocation = highest_line(&early);
         d.revoke_out_of_band(CALLER);
-        // Read for long enough that the workload has printed many more lines.
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let target = served_at_revocation + AFTER_REVOCATION_LINES;
+        // Wait on the observable state, not on a clock: either the stream
+        // carries `target` (still being served), or it ends. The deadline
+        // moves out while new bytes arrive and is only a generous bound.
+        let hard = Instant::now() + Duration::from_secs(300);
+        let mut idle_until = Instant::now() + Duration::from_secs(60);
         let mut tail = String::new();
         let mut ended = None;
-        while Instant::now() < deadline {
+        while Instant::now() < idle_until.min(hard) && highest_line(&tail) < target {
             match logs.next(Duration::from_millis(100)) {
-                Next::Item(StreamItem::Item(ch)) => tail.push_str(&ch.text),
+                Next::Item(StreamItem::Item(ch)) => {
+                    tail.push_str(&ch.text);
+                    idle_until = Instant::now() + Duration::from_secs(60);
+                }
                 Next::Item(_) => {}
                 Next::Idle => {}
                 Next::End(e) => {
@@ -1998,8 +2087,15 @@ fn defeat_run_without_the_mid_flight_recheck_a_revoked_token_keeps_reading() {
                 }
             }
         }
-        // A line only the workload could have printed after the revocation.
-        let late = tail.contains("line-30");
+        let late = highest_line(&tail) >= target;
+        if defeat == "no-recheck" && !late && ended.is_none() {
+            eprintln!(
+                "defeated holder stopped being served: reached line {} of {target} \
+                 (revoked at line {served_at_revocation}), load {}",
+                highest_line(&tail),
+                load_average()
+            );
+        }
         d.kill();
         (late, ended)
     };
@@ -2007,7 +2103,9 @@ fn defeat_run_without_the_mid_flight_recheck_a_revoked_token_keeps_reading() {
     let (late, ended) = after_revocation("no-recheck");
     assert!(
         late,
-        "defeated, the revoked holder must still be being served new output"
+        "defeated, the revoked holder must still be being served new output \
+         (load {})",
+        load_average()
     );
     assert_ne!(
         ended,
