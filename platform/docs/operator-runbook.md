@@ -155,7 +155,15 @@ Evidence: `platform/tests/db_backup_sweep.rs` runs the real Platform binary over
 
 **Not proven:** a run on a real host under a real timer or service manager, the sweep against a volume of production size, and a real native provider. That test serves the provider as the fixture (`melt_runtime::native_job_fixture`) and an operator thread runs each `pg_dump`, `pg_restore` and `psql` tool job as a plain process of the pinned Postgres image against a test cluster, so no container, fastenv server or host was involved. `melt deploy backup $SPEC` from a host timer still works.
 
-**Not built:** a copy of either backup off the host. `melt/docs/design/deploy.md` ("Limits") says there is none, and no plan feature builds it. Until then a backup on the same host does not survive the loss of the host.
+5. Copy a backup off the host. The destination is a parameter. `dir:<path>` is built: a directory on another disk, or a mount of another host. The command copies the backup directory under its own name, reads every file back from the destination, and compares its SHA-256 with the source. Only then does it write the record `offhost.json`, last. A mismatch deletes what it copied and exits 1. A label that already has a copy is refused.
+
+```sh
+superfield-platform backup-copy $BACKUP_DIR dir:/mnt/offsite/backups
+```
+
+Evidence: the last line reads `off-host copy complete: ...`, and `/mnt/offsite/backups/<label>/offhost.json` lists every file with its SHA-256 and size. To copy each scheduled backup, set `PLATFORM_BACKUP_OFFHOST=dir:<path>` on the Platform API server with the settings of step 3. A bad destination stops the server at startup. Each run then copies the backup it just took. A failed copy leaves the local backup kept, writes `"offhost":{"outcome":"failed",...}` in the `backups.jsonl` line, writes the audit row with action `backup.offhost.failed`, and the server logs `scheduled backup failed: ...`. That backup is not copied again by a later run. `platform/tests/offhost_backup.rs` proves the copy to a second directory, the fetch, and a restore whose refs match a restore of the local backup, and the defeat run (one corrupted byte in the copy: the fetch is refused and places nothing). Unit tests in `platform/src/offhost_copy.rs` and `platform/src/scheduled_backup.rs` prove an in-memory fixture remote, a copy damaged in transit, an unreachable remote, and the failed-copy record.
+
+**Not built:** an object store or remote host destination. A spec such as `s3://...` is refused by name, and an adapter is one more implementation of the `Destination` trait in `platform/src/offhost_copy.rs`. No plan feature covers one. Retention at the destination is not built either: copies are never removed. Not proven: a copy to a real second host, and the copy of a `melt deploy backup` snapshot directory (the walk takes any directory of regular files, but only data volume backups are tested). A database snapshot stays on the host until that is tested.
 
 ## Restore
 
@@ -171,6 +179,12 @@ Evidence: exit 0, which means the database is back at the snapshot. `deployments
 
 ```sh
 PLATFORM_DATA_DIR=$RUNTIME_ROOT/volumes/platform/data PLATFORM_BACKUP_KEY=$BACKUP_KEY superfield-platform restore $BACKUP_DIR
+```
+
+If the host is lost, bring the copy back first. The fetch checks every digest again and places nothing on a failure. Restore the fetched directory with the command above.
+
+```sh
+superfield-platform backup-fetch dir:/mnt/offsite/backups <label> $BACKUP_DIR
 ```
 
 Evidence: the last line reads `restore complete: ...`. The restored refs match the manifest. `platform/tests/stage3_acceptance.rs` (`criterion_3_a_restore_from_backup_serves_the_refs_on_the_host_target`) proves it on a second edge of the host target.
