@@ -50,7 +50,8 @@ pub const MAX_APPROVERS: usize = 16;
 pub const MAX_BUNDLE_BYTES: usize = MAX_APPROVAL_PAYLOAD + 8 * 1024 + MAX_APPROVERS * 256;
 
 /// What an approved request authorizes. The numbers are the versioned wire
-/// enum. Only the first three execute in `ccsd-core` today.
+/// enum. Policy, roster and export execute through `team_ops.rs`. The rotation
+/// actions (6, 7 and 9) execute through `rotation_quorum.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ApprovalAction {
@@ -65,6 +66,8 @@ pub enum ApprovalAction {
     RotationActivate = 6,
     RotationRetire = 7,
     KeyReplace = 8,
+    /// Start the rotation job of a Tier 2 secret (ADR 0007).
+    RotationStart = 9,
 }
 
 impl ApprovalAction {
@@ -78,6 +81,7 @@ impl ApprovalAction {
             6 => Self::RotationActivate,
             7 => Self::RotationRetire,
             8 => Self::KeyReplace,
+            9 => Self::RotationStart,
             _ => return None,
         })
     }
