@@ -981,8 +981,30 @@ mod tests {
 
     #[test]
     fn an_eligible_customer_accepts_and_draws_down_the_advance() {
+        let p = Payments::mock().unwrap();
+        advance_journey("eligible", p.provider.as_ref(), &|sid| {
+            p.mock.confirm(sid).unwrap()
+        });
+    }
+
+    /// The same journey with the configured HTTP provider against the local fixture: the session is opened
+    /// over HTTP and the fixture signs the settlement notice. The settled payment closes the advance.
+    #[test]
+    fn the_advance_closes_when_the_fixture_provider_settles_the_payment() {
+        let fx = crate::payment_http::fixture::Fixture::start();
+        let provider = fx.provider();
+        advance_journey("eligible_http", &provider, &|sid| {
+            fx.notice(sid, 1501, "USD", crate::payments::unix_now())
+        });
+    }
+
+    fn advance_journey(
+        db: &str,
+        provider: &dyn payments::PaymentProvider,
+        settled: &dyn Fn(&str) -> String,
+    ) {
         let pg = melt_runtime::testpg::start();
-        let (mut c, store) = seeded(&pg, "eligible");
+        let (mut c, store) = seeded(&pg, db);
         let who = claimed(&mut c, true);
         let d = signals(&mut c, &store, &who, &key(), "install-aaaaaaaaaaaa");
         assert_eq!(
@@ -1086,11 +1108,10 @@ mod tests {
         assert!(pr.billing_url.starts_with(&format!("{ORIGIN}/billing/")));
 
         // One payment of 10.01 owed plus 5.00 is 15.01. It closes the advance.
-        let p = Payments::mock().unwrap();
-        let k = checkout(&mut c, p.provider.as_ref(), &who.tenant, 500).unwrap();
+        let k = checkout(&mut c, provider, &who.tenant, 500).unwrap();
         assert_eq!(k.amount_minor, 1501);
-        let notice = p.mock.confirm(&k.session.session_id).unwrap();
-        apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
+        let notice = settled(&k.session.session_id);
+        apply_settlement(&mut c, provider, &notice).unwrap();
         let l = ledger(&mut c, &who.tenant).unwrap();
         assert_eq!(
             (

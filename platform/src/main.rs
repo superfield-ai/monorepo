@@ -30,6 +30,7 @@ mod listen;
 mod live_traffic;
 mod moves;
 mod pairing;
+mod payment_http;
 mod payments;
 mod pki;
 mod projects;
@@ -329,8 +330,9 @@ async fn run_worker() -> BoxResult<()> {
                     Some(registry),
                     Some(challenges),
                     Some(ledger),
-                    // The owner chose a mock payment provider; the real one is still to be chosen.
-                    Some(Arc::new(payments::Payments::mock()?)),
+                    // The mock, unless the environment configures a provider (`payment_http`). The vendor is an
+                    // optional adapter the owner chooses at any time (`platform/docs/billing.md`).
+                    Some(Arc::new(payments::Payments::from_env()?)),
                     Some(audit),
                     dispatcher,
                 )
