@@ -161,4 +161,4 @@ pub fn leases_to_wire(leases: &[LeaseStatus]) -> p::Message {
 
 #[cfg(test)]
 #[path = "provider_wire_tests.rs"]
-mod provider_wire_tests;
+pub(crate) mod provider_wire_tests;
