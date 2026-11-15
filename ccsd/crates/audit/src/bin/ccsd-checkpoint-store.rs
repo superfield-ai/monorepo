@@ -33,12 +33,19 @@ fn main() {
         .expect("seed must be 64 hex digits");
     let signer = CheckpointSigner::from_seed(&seed).expect("seed");
     println!("key {}", hex(&signer.public_key()));
-    let svc = CheckpointService::new(
+    #[cfg_attr(not(feature = "test-defeat-checkpoint-head"), allow(unused_mut))]
+    let mut svc = CheckpointService::new(
         Box::new(RemoteSink::new(&PathBuf::from(get("--sink")))),
         signer,
         &PathBuf::from(get("--head-dir")),
     )
     .expect("head directory");
+    // Test-only (feature `test-defeat-checkpoint-head`): the live head is not
+    // compared, the defeat run of `ccsd/crates/core/tests/freshness_restore_process.rs`.
+    #[cfg(feature = "test-defeat-checkpoint-head")]
+    if m.contains_key("--test-defeat-head-check") {
+        svc.skip_head_check = true;
+    }
     let socket = get("--socket");
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind");

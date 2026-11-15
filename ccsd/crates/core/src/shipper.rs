@@ -253,6 +253,8 @@ pub struct AuditShipArgs {
     profile: Profile,
     #[cfg(feature = "test-defeat-receipt-trust")]
     defeat: bool,
+    #[cfg(feature = "test-defeat-receipt-trust")]
+    defeat_hash: bool,
 }
 
 impl AuditShipArgs {
@@ -263,6 +265,7 @@ impl AuditShipArgs {
                 | "--audit-shipper-bin"
                 | "--receipt-issuer-key"
                 | "--test-defeat-receipt-trust"
+                | "--test-defeat-receipt-hash-match"
         )
     }
 
@@ -310,6 +313,11 @@ impl AuditShipArgs {
             "--test-defeat-receipt-trust" => {
                 self.defeat = true;
                 Ok("--test-defeat-receipt-trust")
+            }
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            "--test-defeat-receipt-hash-match" => {
+                self.defeat_hash = true;
+                Ok("--test-defeat-receipt-hash-match")
             }
             other => Err(format!("unknown argument {other:?}")),
         }
@@ -370,6 +378,8 @@ impl AuditShipArgs {
             verifiers: s.verifier_uid.into_iter().collect(),
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_trust_unsigned_ack: self.defeat,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_skip_hash_match: self.defeat_hash,
         })
     }
 
