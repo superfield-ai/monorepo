@@ -4577,3 +4577,11 @@ The only way to stop the join is a job namespace owned by a kuid the invoking us
 **Decided 15 November 2026: the narrower boundary is accepted** (see "FastEnv same-uid job namespace boundary" in `docs/engineering-strategy.md` section 5). The first and third options above are taken in sequence: the boundary is accepted now, and `fastenv-job-namespace-from-subordinate-uid` owns the first option. `grant_host_a_same_uid_process_joining_a_job_namespace` stays failing on the grant host as the pin of the gap, and is the test that must pass when that feature lands.
 
 Held today and tested: `grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process` passes. Still failing, as the isolation gap: `grant_host_a_same_uid_process_joining_a_job_namespace`. The exec'd-twice and nested-scope variants were not added, because they cannot pass before the decision above.
+
+#### Subordinate-uid mode: what is built and what is not (15 November 2026)
+
+Feature `fastenv-job-namespace-from-subordinate-uid`. The launcher takes `fastenv-ns run --subordinate-uid ...`. The default one-to-one map is unchanged and runs when the flag is absent.
+
+Built and unit-tested (`crates/fastenv/src/ns/subid.rs`, called from `launcher_main` in `ns/mod.rs`): a probe for `newuidmap`, `newgidmap` and a non-empty subordinate range for the invoking user in the host subuid and subgid files. When any is absent the launcher refuses by name, lists every absent prerequisite, says the operator installs the uidmap package and adds a subuid and a subgid range, exits 4 and starts no job. The argument vectors for the two helpers are built and tested as strings. Tests inject a fake PATH and fake range files, with defeat runs.
+
+Not built: the namespace creation that runs the helpers. When the probe passes the launcher still refuses (exit 4, "not wired"), so the flag never starts a job. Nothing here is proven on a real host: this host has no `newuidmap` and no subordinate range, so the helpers were never run. The workspace ownership change (files the job writes are owned by a subordinate kuid, not the invoking user) is not yet implemented or documented from measurement. `grant_host_a_same_uid_process_joining_a_job_namespace` still fails by design here and stays the accepted failure until a host with `newuidmap` and subordinate ranges proves it flips.

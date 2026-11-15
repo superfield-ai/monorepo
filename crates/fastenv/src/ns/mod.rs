@@ -58,6 +58,7 @@ pub mod i5_run;
 pub mod landlock;
 pub mod nest;
 pub mod seccomp;
+pub mod subid;
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -2100,7 +2101,21 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             0
         }
         Some("run") => {
-            let parsed = nest::Policy::split_args(&args[1..])
+            let (subordinate, rest_args) = subid::take_flag(&args[1..]);
+            if subordinate {
+                // Refuse before any job starts. The default one-to-one mode never reaches here.
+                return match subid::probe(&subid::Env::host()) {
+                    Err(missing) => {
+                        eprintln!("{}", subid::refusal_message(&missing));
+                        subid::REFUSED_EXIT
+                    }
+                    Ok(s) => {
+                        eprintln!("{}", subid::not_wired_message(&s));
+                        subid::REFUSED_EXIT
+                    }
+                };
+            }
+            let parsed = nest::Policy::split_args(&rest_args)
                 .and_then(|(policy, rest)| RunSpec::parse(&rest).map(|spec| (policy, spec)));
             match parsed {
                 Ok((policy, spec)) => run_scope(&spec, status_fd, is_static, policy.as_ref()),
@@ -2111,7 +2126,7 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             }
         }
         _ => {
-            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--barrier] [--nest-* ...] [--cwd DIR] -- CMD...");
+            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--subordinate-uid] [--barrier] [--nest-* ...] [--cwd DIR] -- CMD...");
             2
         }
     }
@@ -2140,6 +2155,17 @@ pub fn parse_status_line(line: &str) -> Option<Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subordinate_uid_mode_never_starts_a_job_in_this_build() {
+        // Refused whether the host has the helpers (not wired) or lacks them (named refusal).
+        let args: Vec<std::ffi::OsString> =
+            ["run", "--root", "/", "--subordinate-uid", "--", "/bin/true"]
+                .iter()
+                .map(Into::into)
+                .collect();
+        assert_eq!(launcher_main(&args, true), subid::REFUSED_EXIT);
+    }
 
     #[test]
     fn every_step_round_trips_through_its_id() {
