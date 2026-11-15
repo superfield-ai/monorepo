@@ -234,6 +234,10 @@ struct StoreArgs {
     defeat_rotation_vault_flip: bool,
     #[cfg(feature = "test-defeat-rotation-log")]
     defeat_rotation_log: bool,
+    /// Writer fencing of a recovered store (ADR 0027).
+    fencing: Option<ccsd_core::runtime::FencingSetup>,
+    #[cfg(feature = "test-defeat-fence-gate")]
+    defeat_fence_gate: bool,
     /// Workloads whose broker this daemon starts and supervises.
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
@@ -436,6 +440,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut defeat_rotation_vault_flip = false;
     #[cfg(feature = "test-defeat-rotation-log")]
     let mut defeat_rotation_log = false;
+    let mut fencing_file: Option<PathBuf> = None;
+    #[cfg(feature = "test-defeat-fence-gate")]
+    let mut defeat_fence_gate = false;
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
@@ -616,6 +623,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-defeat-rotation-log" => {
                 defeat_rotation_log = true;
                 store_flags.push("--test-defeat-rotation-log");
+            }
+            "--fencing-config" => {
+                fencing_file = Some(PathBuf::from(value()?));
+                store_flags.push("--fencing-config");
+            }
+            #[cfg(feature = "test-defeat-fence-gate")]
+            "--test-defeat-fence-gate" => {
+                defeat_fence_gate = true;
+                store_flags.push("--test-defeat-fence-gate");
             }
             "--pg-workload" => {
                 let w = workload_from(&value()?)?;
@@ -872,6 +888,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 defeat_rotation_vault_flip,
                 #[cfg(feature = "test-defeat-rotation-log")]
                 defeat_rotation_log,
+                fencing: match &fencing_file {
+                    Some(p) => Some(ccsd_core::fencing_config::load(p, profile)?),
+                    None => None,
+                },
+                #[cfg(feature = "test-defeat-fence-gate")]
+                defeat_fence_gate,
                 workloads,
                 broker_bin,
                 proxy_workloads,
@@ -1009,6 +1031,11 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     #[cfg(feature = "test-defeat-rotation-log")]
     {
         cfg.defeat_rotation_log = s.defeat_rotation_log;
+    }
+    cfg.fencing = s.fencing;
+    #[cfg(feature = "test-defeat-fence-gate")]
+    {
+        cfg.defeat_fence_gate = s.defeat_fence_gate;
     }
     // A configured source is mandatory, and its UID is a monitor UID core
     // authorizes. No other path registers one from the binary.

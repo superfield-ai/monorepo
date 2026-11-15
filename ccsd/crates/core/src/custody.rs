@@ -44,6 +44,8 @@ use crate::vault::{self, EntryState, SecretInfo, VAULT_FILE, VAULT_NEW_FILE};
 
 /// Fencing evidence kind recorded in the journal for the development exception.
 pub const FENCING_DEVELOPMENT_UNFENCED: u8 = 1;
+/// Recorded when the new store was held fenced by the machine of ADR 0025.
+pub const FENCING_STATE_MACHINE: u8 = 2;
 
 fn vf(f: VaultFault) -> Refusal {
     Refusal::Vault(f)
@@ -116,12 +118,12 @@ pub enum FencingEvidence {
     /// The explicit development exception. The residual dual-writer window is
     /// recorded in the audit chain. There is no hardened-mode equivalent.
     DevelopmentUnfenced,
-    /// A signed termination record from trusted infrastructure. Restore does
-    /// not take it yet: the machine that checks it is [`crate::fencing`]
-    /// (ADR 0025), a library restore does not call.
+    /// A signed termination record from trusted infrastructure, to be
+    /// submitted to the fence the restore opens (ADR 0027). Accepted only with
+    /// `Config::fencing` set. The machine that checks it is [`crate::fencing`].
     TrustedInfrastructure,
-    /// A quorum-signed manual attestation. Checked by [`crate::fencing`]
-    /// (ADR 0025), which restore does not call yet.
+    /// A quorum-signed manual attestation, submitted the same way. Accepted
+    /// only with `Config::fencing` set.
     ManualAttestation,
 }
 
@@ -745,17 +747,24 @@ impl Runtime {
             cfg.latch_path(),
             cfg.dir.join(VAULT_FILE),
             cfg.dir.join(VAULT_NEW_FILE),
+            cfg.dir.join(crate::fencing::LOG_FILE),
         ];
         if occupied.iter().any(|p| p.exists()) {
             return Err(vf(VaultFault::TargetNotEmpty));
         }
         // fenced
-        match req.evidence {
-            FencingEvidence::None => return Err(vf(VaultFault::FencingRequired)),
-            FencingEvidence::TrustedInfrastructure | FencingEvidence::ManualAttestation => {
+        // With writer fencing configured (ADR 0027) the new store is held
+        // fenced by `fence.log` until evidence activates it. The development
+        // exception is refused there: it is the old way to skip the machine.
+        match (req.evidence, &cfg.fencing) {
+            (FencingEvidence::None, _) => return Err(vf(VaultFault::FencingRequired)),
+            (FencingEvidence::DevelopmentUnfenced, Some(_)) => {
+                return Err(vf(VaultFault::FencingRequired))
+            }
+            (FencingEvidence::TrustedInfrastructure | FencingEvidence::ManualAttestation, None) => {
                 return Err(vf(VaultFault::Unsupported))
             }
-            FencingEvidence::DevelopmentUnfenced => {}
+            _ => {}
         }
         // verified
         // A restore rewraps every key under the next incarnation. The operator
@@ -832,6 +841,16 @@ impl Runtime {
         } else {
             carried_team
         };
+        // The recovery is requested and B confirms it serves nothing before the
+        // new store exists. Evidence is submitted to it after the restore.
+        if let Some(setup) = &cfg.fencing {
+            let now = (cfg.clock)();
+            let nonce = random16()?;
+            let r = super::fence_ops::restore_request(&cfg, setup, new_inc, nonce);
+            let mut f = crate::fencing::Fence::request(&cfg.dir, setup.config.clone(), r, now)
+                .map_err(|_| Refusal::Unavailable)?;
+            f.fence(now).map_err(|_| Refusal::Unavailable)?;
+        }
         // activated
         let rt = Runtime::bootstrap_with(cfg.clone(), new_inc)?;
         let (carried, torn) = {
@@ -898,7 +917,11 @@ impl Runtime {
                     from_counter: old.counter,
                     from_hash: old_hash,
                     freshness_proven: u8::from(proven),
-                    evidence: FENCING_DEVELOPMENT_UNFENCED,
+                    evidence: if cfg.fencing.is_some() {
+                        FENCING_STATE_MACHINE
+                    } else {
+                        FENCING_DEVELOPMENT_UNFENCED
+                    },
                 },
                 Some(meta),
             )?;

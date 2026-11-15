@@ -74,6 +74,8 @@ mod custody;
 mod db_ops;
 #[path = "env_release.rs"]
 mod env_release;
+#[path = "fence_ops.rs"]
+mod fence_ops;
 #[path = "mcp_ops.rs"]
 mod mcp_ops;
 #[path = "migration.rs"]
@@ -106,6 +108,7 @@ pub use custody::{
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
+pub use fence_ops::{FenceFault, FenceStep, FenceView, FencingSetup};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
     MAX_INCIDENTS,
@@ -195,6 +198,11 @@ pub struct Config {
     /// KEK: it wraps and unwraps through the service and never falls back to a
     /// local key.
     pub seal_service: Option<PathBuf>,
+    /// Writer fencing (ADR 0025, ADR 0027). With it, a restore starts the new
+    /// store fenced and the store serves nothing until fencing evidence
+    /// activates it. A store directory that holds a fence log refuses to open
+    /// without it.
+    pub fencing: Option<FencingSetup>,
     /// Configured bounds per provider identity (ADR 0002). Core does not talk
     /// to a provider, so an identity with no entry cannot be minted for.
     pub providers: BTreeMap<String, crate::provider::ProviderCapabilities>,
@@ -402,6 +410,11 @@ pub struct Config {
     /// only this crate's own dev-dependency turns on.
     #[cfg(any(test, feature = "test-defeat-operator-admin"))]
     pub defeat_operator_admin: bool,
+    /// Test-only: a store that is not activated serves anyway. The defeat run
+    /// of `tests/fence_wire_process.rs` sets it (feature
+    /// `test-defeat-fence-gate`, this crate's own dev-dependency).
+    #[cfg(any(test, feature = "test-defeat-fence-gate"))]
+    pub defeat_fence_gate: bool,
 }
 
 impl Config {
@@ -415,6 +428,7 @@ impl Config {
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
             seal_service: None,
+            fencing: None,
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
             pg_providers: BTreeSet::new(),
@@ -506,6 +520,8 @@ impl Config {
             defeat_db_broker_uid: false,
             #[cfg(any(test, feature = "test-defeat-operator-admin"))]
             defeat_operator_admin: false,
+            #[cfg(any(test, feature = "test-defeat-fence-gate"))]
+            defeat_fence_gate: false,
         }
     }
 
@@ -587,6 +603,8 @@ pub enum Refusal {
     AppJwt(AppJwtFault),
     /// A team approval was refused. See [`ApprovalFault`].
     Approval(ApprovalFault),
+    /// The writer fence refused a call. See [`FenceFault`].
+    Fence(FenceFault),
     /// A development-only weak path (ADR 0008: environment delivery or a
     /// socket release of a static secret's plaintext) asked for under a
     /// policy whose mode is not `Development`: a production profile never
@@ -632,6 +650,10 @@ pub(crate) mod code_map {
     /// free.
     pub const APPROVAL_BASE: u16 = 35;
     pub const APPROVAL_COUNT: u16 = crate::approval::ApprovalFault::COUNT;
+    /// `FenceFault` as `FENCE_BASE + index` (ADR 0027). The range 120 to 139
+    /// was free.
+    pub const FENCE_BASE: u16 = 120;
+    pub const FENCE_COUNT: u16 = crate::runtime::FenceFault::COUNT;
     pub const UNAVAILABLE: u16 = 99;
     /// `BindFault` codes, 100 to 107.
     pub const WATCHER_BASE: u16 = 100;
@@ -648,7 +670,8 @@ pub(crate) mod code_map {
         assert!(OVERLAP_SHORT < ROTATION_BASE);
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
-        assert!(WATCHER_BASE + 8 <= SCHEDULE_BASE);
+        assert!(WATCHER_BASE + 8 <= FENCE_BASE);
+        assert!(FENCE_BASE + FENCE_COUNT <= SCHEDULE_BASE);
         assert!(SCHEDULE_BASE + SCHEDULE_COUNT <= 200);
         // The fixed codes 1 to 21 stay below the proxy range.
         assert!(21 < PROXY_BASE);
@@ -692,6 +715,7 @@ impl Refusal {
             Self::Schedule(f) => code_map::SCHEDULE_BASE + (*f as u16),
             Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
             Self::Approval(f) => code_map::APPROVAL_BASE + (*f as u16),
+            Self::Fence(f) => code_map::FENCE_BASE + f.index(),
             Self::Unavailable => code_map::UNAVAILABLE,
         }
     }
@@ -886,6 +910,8 @@ struct Inner {
     team: team_ops::TeamState,
     /// The shard migration this store is part of (ADR 0019), from the journal.
     migration: migration::MigState,
+    /// The writer fence of a recovered store (ADR 0027), from `fence.log`.
+    fence: Option<crate::fencing::Fence>,
 }
 
 pub struct Runtime {
@@ -1262,6 +1288,7 @@ impl Runtime {
                 schedule_last: BTreeMap::new(),
                 team: team_ops::TeamState::default(),
                 migration: migration::MigState::None,
+                fence: None,
             }),
         })
     }
@@ -1277,6 +1304,7 @@ impl Runtime {
         replay.settle_leases();
         replay.settle_rotations();
         let incarnation = replay.incarnation;
+        let fence = fence_ops::open_fence(&cfg, incarnation)?;
         let latch = Latch::open(&cfg.latch_path(), cfg.store_id, incarnation)
             .ok()
             .and_then(|l| l.read().ok().map(|c| (l, c)));
@@ -1378,6 +1406,7 @@ impl Runtime {
             schedule_last: BTreeMap::new(),
             team: replay.team,
             migration: replay.migration,
+            fence,
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -2094,6 +2123,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::AppJwt(f) => 90 + *f as u16,
             Refusal::Approval(f) => 120 + *f as u16,
             Refusal::Schedule(f) => 140 + *f as u16,
+            Refusal::Fence(f) => 160 + f.index(),
             Refusal::Proxy(f) => 70 + *f as u16,
             _ => 0,
         }
@@ -2115,6 +2145,7 @@ impl Inner {
     }
 
     fn require_normal(&self) -> Result<(), Refusal> {
+        self.require_unfenced()?;
         self.migration.require_serving(&self.cfg)?;
         if self.state == State::Normal {
             Ok(())

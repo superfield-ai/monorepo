@@ -29,7 +29,7 @@ ADR 0010 says recovery onto host B proceeds `requested`, `fenced`, `verified`, `
 
 ## Consequences and alternatives
 
-The machine can be driven and proven without a second host. Restore, the runtime gates and the daemon do not call it yet, so a restored store is not yet held fenced by this state. Rejected: a timed activation, trusting the caller to say item 1 happened, and putting the state in the runtime journal (it would add journal types in a hot file for no gain in this slice).
+The machine can be driven and proven without a second host. Restore, the runtime gates and the daemon did not call it at first. [ADR 0027](0027-fencing-wired-into-daemon-and-restore.md) wires them (wire types 176 to 178 of the reserved 170 to 179, because 170 to 175 went to audit shipping). Rejected: a timed activation, trusting the caller to say item 1 happened, and putting the state in the runtime journal (it would add journal types in a hot file for no gain in this slice).
 
 ## Validation
 

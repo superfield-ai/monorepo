@@ -524,6 +524,11 @@ impl Inner {
         if req.store_id != self.cfg.store_id {
             return Err(Refusal::WrongStore);
         }
+        self.admit_incarnation(
+            uid,
+            crate::fencing::Carrier::Approval,
+            req.store_incarnation,
+        )?;
         if req.store_incarnation != self.incarnation {
             return Err(Refusal::IncarnationMismatch);
         }

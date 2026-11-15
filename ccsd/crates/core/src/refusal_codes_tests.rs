@@ -13,8 +13,8 @@ use crate::binding::BindFault;
 use crate::policy::{Denial, PolicyError};
 use crate::runtime::code_map;
 use crate::runtime::{
-    AppJwtFault, MonitorFault, OverlapShortfall, ProviderFault, ProxyFault, Refusal, RotationFault,
-    ScheduleFault, State,
+    AppJwtFault, FenceFault, MonitorFault, OverlapShortfall, ProviderFault, ProxyFault, Refusal,
+    RotationFault, ScheduleFault, State,
 };
 use crate::vault::VaultFault;
 
@@ -193,6 +193,35 @@ fn provider_faults() -> Vec<ProviderFault> {
     all
 }
 
+fn fence_faults() -> Vec<FenceFault> {
+    use FenceFault::*;
+    let all = vec![
+        Fenced,
+        OldIncarnation,
+        Blocked,
+        Evidence(crate::fencing::EvidenceRefusal::BadSignature),
+        HardenedRefusesUnfenced,
+        Backend,
+        Corrupt,
+        NotConfigured,
+        BadEvidence,
+    ];
+    for f in &all {
+        match f {
+            Fenced
+            | OldIncarnation
+            | Blocked
+            | Evidence(_)
+            | HardenedRefusesUnfenced
+            | Backend
+            | Corrupt
+            | NotConfigured
+            | BadEvidence => {}
+        }
+    }
+    all
+}
+
 /// Every refusal core can send, one value per code the variant can take.
 fn every_refusal() -> Vec<Refusal> {
     let mut v = vec![
@@ -235,6 +264,7 @@ fn every_refusal() -> Vec<Refusal> {
     }));
     v.extend(approval_faults().into_iter().map(Refusal::Approval));
     v.extend(schedule_faults().into_iter().map(Refusal::Schedule));
+    v.extend(fence_faults().into_iter().map(Refusal::Fence));
     // Exhaustive: a new variant is a compile error here until it is listed.
     for r in &v {
         match r {
@@ -268,6 +298,7 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::Schedule(_)
             | Refusal::OverlapShort(_)
             | Refusal::Approval(_)
+            | Refusal::Fence(_)
             | Refusal::DevelopmentOnly
             | Refusal::Unavailable => {}
         }
@@ -369,6 +400,11 @@ fn the_family_counts_match_the_fault_enums() {
             (code_map::APPROVAL_BASE..code_map::APPROVAL_BASE + code_map::APPROVAL_COUNT)
                 .contains(&c)
         );
+    }
+    assert_eq!(fence_faults().len() as u16, code_map::FENCE_COUNT);
+    for f in fence_faults() {
+        let c = Refusal::Fence(f).code();
+        assert!((code_map::FENCE_BASE..code_map::FENCE_BASE + code_map::FENCE_COUNT).contains(&c));
     }
     assert_eq!(proxy_faults().len() as u16, code_map::PROXY_COUNT);
     assert_eq!(monitor_faults().len() as u16, code_map::MONITOR_COUNT);

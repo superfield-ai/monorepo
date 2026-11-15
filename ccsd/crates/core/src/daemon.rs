@@ -1330,6 +1330,22 @@ async fn serve_connection(
                     .await
                     .map_err(DaemonOutcomeError::Refusal)
             }
+            m @ (Message::FenceStatusRequest | Message::FenceSubmit { .. }) => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let uid = peer.uid;
+                off_worker(rt, move |rt| crate::fence_wire::serve(rt, uid, m))
+                    .await
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             m @ (Message::RotationStart { .. }
             | Message::RotationAdvance { .. }
             | Message::RotationAbort { .. }
@@ -1666,6 +1682,7 @@ async fn serve_connection(
             | Message::ProviderLeases { .. }
             | Message::RotationJobs { .. }
             | Message::RotationSchedules { .. }
+            | Message::FenceStatus { .. }
             | Message::RotationJob { .. }
             | Message::RotationOrders { .. }
             | Message::TeamRequestReply { .. }
