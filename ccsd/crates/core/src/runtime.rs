@@ -118,9 +118,9 @@ pub use proxy_ops::{
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
 pub use rotation_ops::{
-    rotate_step_with_adapter, RotationAdvance, RotationFault, RotationJobView, RotationOrder,
-    RotationReport, RotationState, RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS,
-    ROTATION_STEP_DEADLINE_SECS,
+    inspect_report, reconcile_with_adapter, rotate_step_with_adapter, InspectAnswer,
+    RotationAdvance, RotationFault, RotationJobView, RotationOrder, RotationReport, RotationState,
+    RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS, ROTATION_STEP_DEADLINE_SECS,
 };
 pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{

@@ -347,6 +347,19 @@ pub trait ProviderAdapter {
         InspectOutcome::Unsupported
     }
 
+    /// Optional (ADR 0007): after an `inspect` found the candidate a lost
+    /// stage created, return its bytes so core can seal them as the staged
+    /// candidate. `handle` is what `inspect` returned. The default returns
+    /// none, and core then fails the job and has the broker retire the
+    /// candidate, because core never holds bytes it did not receive.
+    fn candidate_secret(
+        &self,
+        _order: &RotationCall,
+        _handle: &[u8],
+    ) -> Option<ccsd_protocol::SecretBytes> {
+        None
+    }
+
     /// Optional (ADR 0007): create the candidate root `order.new_version` at
     /// the provider while `order.old_version` stays the active one. The
     /// candidate's secret returns once, with the digest of its handle, to the

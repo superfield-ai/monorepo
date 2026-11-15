@@ -77,7 +77,12 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|v| v.has(path, new, EntryState::Candidate));
         let want = match to {
-            RotationState::Staged if rec.intent == 0 => true,
+            // An inspect that returns a canary to `staged` seals nothing: the
+            // vault already holds the candidate.
+            RotationState::Staged if rec.intent == 0 => !self
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.has(path, new, EntryState::Candidate)),
             RotationState::Active if prev.state == RotationState::CanaryPassed => true,
             RotationState::Complete => self
                 .vault

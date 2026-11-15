@@ -14,6 +14,7 @@
 //! ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N
 //! ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
 //! ccsd-ctl --socket PATH rotation abort JOB_HEX32
+//! ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
 //! ccsd-ctl --socket PATH rotation show [JOB_HEX32]
 //! ccsd-ctl receipt-key create FILE
 //! ```
@@ -59,7 +60,7 @@
 //!   expiry beside the local one, and `non_revocable_copy=true` where a copy
 //!   outlives revocation (wire types 84 and 85). `provider revoke ID` orders an
 //!   individual revocation (type 83). Neither prints a credential or a handle.
-//! * `rotation start|advance|abort|show` drives the manual rotation job of one
+//! * `rotation start|advance|abort|reconcile|show` drives the manual rotation job of one
 //!   secret (ADR 0007, wire types 102 to 110). Core takes `start`, `advance`
 //!   and `abort` only from an `--admin` UID that a typed `Rotate` policy rule
 //!   names for that exact path, and refuses a Tier 2 path, a second job for a
@@ -72,7 +73,13 @@
 //!   `rotated`, `cleanup_unconfirmed` and `provider_status` are separate
 //!   fields and are never merged. The candidate is a digest prefix of eight
 //!   hex digits. No secret, provider handle or full digest is printed. The
-//!   caller is this process's kernel UID. Code: `ccsd_core::rotation_client`.
+//!   caller is this process's kernel UID. `reconcile JOB` (wire type 112)
+//!   clears a job in `outcome_unknown` without a retry: core journals an
+//!   inspect, the broker asks the provider what the unknown effect left
+//!   (`in_flight inspect` until it answers), and core moves the job to the
+//!   state the answer proves or leaves it `outcome_unknown` when the inspect
+//!   learned nothing. Run `rotation show JOB` to read the result. Code:
+//!   `ccsd_core::rotation_client`.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -143,6 +150,7 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N
   ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
   ccsd-ctl --socket PATH rotation abort JOB_HEX32
+  ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
   ccsd-ctl --socket PATH rotation show [JOB_HEX32]
   ccsd-ctl receipt-key create FILE";
 
@@ -768,6 +776,14 @@ fn rotation(
             let id = job_arg(&mut it)?;
             no_more(&mut it)?;
             let job = client.rotation_abort(id).map_err(|e| core("abort", e))?;
+            println!("{}", display_job(&job));
+        }
+        "reconcile" => {
+            let id = job_arg(&mut it)?;
+            no_more(&mut it)?;
+            let job = client
+                .rotation_reconcile(id)
+                .map_err(|e| core("reconcile", e))?;
             println!("{}", display_job(&job));
         }
         "show" => {

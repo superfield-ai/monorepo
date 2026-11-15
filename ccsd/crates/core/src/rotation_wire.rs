@@ -67,9 +67,11 @@ pub fn order_to_wire(o: &RotationOrder) -> w::RotationOrderWire {
         job_id: o.call.job_id,
         operation_id: o.call.operation_id,
         step: o.step as u8,
-        target: match o.call.target {
-            RetireTarget::Old => w::ROTATION_TARGET_OLD,
-            RetireTarget::Candidate => w::ROTATION_TARGET_CANDIDATE,
+        // An inspect order's `target` is the unknown effect's step code.
+        target: match (o.step, o.inspect_of, o.call.target) {
+            (RotationStep::Inspect, Some(effect), _) => effect as u8,
+            (_, _, RetireTarget::Old) => w::ROTATION_TARGET_OLD,
+            (_, _, RetireTarget::Candidate) => w::ROTATION_TARGET_CANDIDATE,
         },
         identity: o.call.identity.clone(),
         path: o.call.path.clone(),
@@ -100,6 +102,11 @@ pub fn report_from_wire(kind: u8, candidate: [u8; 32], outcome: u8) -> Result<Wi
         w::ROTATION_REPORT_FAILED => WireReport::Step(RotationReport::Failed),
         w::ROTATION_REPORT_AMBIGUOUS => WireReport::Step(RotationReport::Ambiguous),
         w::ROTATION_REPORT_CLEANUP => WireReport::Cleanup(revoke_from_wire(outcome)?),
+        w::ROTATION_REPORT_INSPECT_FOUND => {
+            WireReport::Step(RotationReport::InspectFound { candidate })
+        }
+        w::ROTATION_REPORT_INSPECT_NOT_FOUND => WireReport::Step(RotationReport::InspectNotFound),
+        w::ROTATION_REPORT_INSPECT_UNKNOWN => WireReport::Step(RotationReport::InspectUnknown),
         _ => return Err(bad()),
     })
 }
@@ -125,6 +132,7 @@ pub fn serve(rt: &Runtime, uid: u32, m: p::Message) -> Result<p::Message, Refusa
             }
         }
         M::RotationAbort { job_id } => rt.rotation_abort(uid, job_id).map(one),
+        M::RotationReconcile { job_id } => rt.rotation_reconcile(uid, job_id).map(one),
         M::RotationJobsRequest { job: None } => rt.rotation_jobs(uid).map(|v| M::RotationJobs {
             jobs: v.iter().map(job_to_wire).collect(),
         }),
