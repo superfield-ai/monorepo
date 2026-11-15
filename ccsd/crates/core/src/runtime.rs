@@ -104,7 +104,7 @@ pub use app_jwt::{
 };
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
-    RestoreRequest,
+    RestoreRequest, SealMigrationReport, SealTarget,
 };
 pub use db_ops::{db_connect_hash, DbConnect, DbGrant, ReauthPhases};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
@@ -1098,7 +1098,10 @@ impl Replay {
                     (journal::VAULT_INIT, None) => *counter == 0,
                     (journal::VAULT_RESTORE, None) => *counter > 0,
                     (
-                        journal::VAULT_IMPORT | journal::VAULT_RETIRE | journal::VAULT_TEAM,
+                        journal::VAULT_IMPORT
+                        | journal::VAULT_RETIRE
+                        | journal::VAULT_TEAM
+                        | journal::VAULT_SEAL_MIGRATE,
                         Some((prev, _)),
                     ) => *counter == prev + 1,
                     _ => false,

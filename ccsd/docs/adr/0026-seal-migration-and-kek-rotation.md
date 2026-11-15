@@ -1,0 +1,32 @@
+# ADR 0026: Seal migration and KEK rotation
+
+**Status:** Proposed. The library is built and unit tested, and a local two-process run exists. No wire message, no `ccsd-ctl` command, no real infrastructure.
+**Date:** 2026-11-15
+**Scope:** [ADR 0005](0005-sealing-and-recovery.md) ("Failure, restore, and migration"), [ADR 0022](0022-operator-seal-service.md), [ADR 0001](0001-approval-protocol.md), feature `ccsd-m5-seal-migration-and-kek-rotation`. Not [ADR 0019](0019-shard-enrollment-and-migration.md), which moves a shard between stores.
+**Reviewers / acceptance evidence:** `ccsd/crates/core/src/seal_migration_tests.rs` and `ccsd/crates/core/tests/seal_migration_process.rs`, advisory, local two-process, one UID.
+**Supersedes / superseded by:** None. It builds the migration paragraph of ADR 0005 that was listed as not covered.
+
+## Context
+
+ADR 0005 says a migration creates the new backend or key, rewraps every data key, verifies by opening fixtures, activates the new manifest atomically and keeps the old sealed material for a recovery window. Nothing built it. The software KEK could not be rotated and a software-sealed vault could not move to the operator seal service of ADR 0022.
+
+## Decision
+
+1. **Two targets, one path.** `Runtime::seal_migrate(uid, SealTarget)`. `RotateKek` gives the software seal a new random KEK of the next epoch. `Operator { socket }` moves a software-sealed vault to the operator seal service. Moving away from the operator seal, and rotating the service's own KEK, are not built.
+2. **Steps.** (1) Create the new key: a staged `software.kek.next`, or the operator instance registered for this store and incarnation. (2) Rewrap every backend-sealed data key inside `Vault::resealed`: open under the old backend, wrap under the new binding. No plaintext leaves the vault code. Data ciphertext and Tier 2 keys (sealed to the quorum key) are untouched. (3) Verify: decode the new file under the new backend and decrypt every entry (`Vault::verify_opens`). (4) Activate: one `VaultCommit` journal record (vault commit kind 9, audit action 70) carrying the new manifest hash. The new file is written and synced first and renamed in after the record. (5) Promote the staged KEK. The old KEK becomes `software.kek.retired`. After a migration to the operator seal the old KEK stays as `software.kek`. (6) `Runtime::erase_retired_seal` erases the old material after a restore drill: the committed file read back from disk decodes under the live seal, every entry decrypts, and the old material opens none of them. A second migration is refused (`SealRetirePending`) until the erase.
+3. **Crash rule.** A start finds the old vault or the new one, decided by the journal's manifest hash, which `Vault::file_hash` computes from the file body with no seal. A leftover `vault.db.new` whose hash is the journaled one is rolled forward, any other is removed. A staged KEK is promoted only if the committed vault file names its epoch, otherwise it is erased. Every blob is bound to the backend's configuration digest and epoch, so the old backend cannot open the new file and the new backend cannot open the old one. A start names its backend by configuration (`seal_service` or the KEK directory), so exactly one configuration opens the vault. The other refuses to start and leaves the files intact. There is no fallback.
+4. **Team mode.** A plain administrator call is `QuorumRequired` when a team policy governs or the vault holds a roster. `seal_migration_request` and `seal_migrate_approved` take one approval bundle of the roster's M of N approvers: action `SealMigrate` (10) of ADR 0001, payload `[domain, target, target digest, current seal digest, current epoch, vault counter, manifest hash]`. A bundle for another target, from an older vault state, below the quorum or already used is refused. The consumption is journaled (`TeamApproval`) before the step, so a bundle is spent even if the migration then fails.
+5. **Numbers.** No wire type, no refusal code and no journal record type is added. Audit actions 70 and 71. Vault commit kind 9. Approval action 10. New `VaultFault` variants `SealRetirePending` and `NothingToRetire` share refusal code 20.
+6. **Restore.** Restore under `--seal-service` is still refused (ADR 0022). This feature does not lift it: the rewrap of a restore changes the incarnation and needs the service rebind, which is the restore feature's work.
+
+## Consequences and alternatives
+
+An operator moves a vault and rotates a KEK with the old material kept until a drill. The retained old KEK is a copy of key material that could open an older backup, so the window is a cost: the erase is the end of it. Old backups keep their old exposure (ADR 0005). Alternatives rejected: rewrapping in place with no staged file (a crash then loses the vault), and a start that tries every backend until one opens (a silent fallback).
+
+## Validation
+
+`seal_migration_tests.rs`: rotation and operator migration with every entry read back, the old KEK and the old vault file opening nothing, a crash at each of five points (new key created, rewrap half written, before the activation record, after the record before the file install, after the install before the old-key erase) for both targets with exactly one valid configuration after each, team mode refusing a plain call and a quorum (two of three) migrating once, a stale, a wrong-target and a replayed bundle refused, the erase refused when the old material still opens the vault. Defeat runs: with the test-only switch that installs the new file with no activation record, the same crash check finds no valid vault for the operator target and an unreadable vault for the rotation. `tests/seal_migration_process.rs`: the real `ccsd-seal-service` process, a migration, the service killed and restarted, a release through the migrated vault. Tier: local two-process, one UID, advisory. Not proven: a real two-host network, a real hardware seal, separate machines, a second user, a crash by process kill or power cut inside the migration (the matrix uses failpoints in one process), an off-host checkpoint acknowledgement before the erase, restore under the operator seal, and a wire or CLI surface.
+
+## References
+
+[ADR 0005](0005-sealing-and-recovery.md), [ADR 0001](0001-approval-protocol.md), [ADR 0022](0022-operator-seal-service.md), `docs/engineering-strategy.md` section 4 "Optional external items".

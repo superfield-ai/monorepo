@@ -134,6 +134,23 @@ pub enum Action {
     /// The principal is 0: no peer caused it. `detail` binds the head and the
     /// acknowledged sequence.
     ReceiptAlert = 54,
+    // Audit actions 60 to 63: writer fencing (ADR 0025). 55 to 59 belong to
+    // other features (54 is the retention alert).
+    /// A step of the writer fencing state machine, or accepted evidence.
+    /// `detail` binds the step tag, never a key or a signature.
+    FenceStep = 60,
+    /// Fencing evidence refused. The outcome is 180 plus the reason.
+    FenceRefused = 61,
+    /// `unfenced_activation`: a residual dual-writer window opened. Outcome 1.
+    /// `detail` is the digest of the exception's end condition.
+    UnfencedActivation = 62,
+    /// Something carrying the old incarnation was refused after activation.
+    OldIncarnationRejected = 63,
+    /// A seal migration or KEK rotation committed, or its refusal (ADR 0026).
+    /// `detail` is the new vault manifest hash. Audit actions 70 and 71.
+    SealMigrate = 70,
+    /// The retired seal material was erased after a restore drill (ADR 0026).
+    SealRetire = 71,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
