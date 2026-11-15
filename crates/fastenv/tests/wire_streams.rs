@@ -831,6 +831,7 @@ fn wire_streams_daemon_helper() {
             // to the capture frontier and never claims complete coverage.
             monitoring: Monitoring::Declared,
             redactor: Redactor::new(f),
+            spool_dir: None,
         });
     }
     #[cfg(debug_assertions)]

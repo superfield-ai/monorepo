@@ -360,6 +360,20 @@ impl NsHold {
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null());
+        // One pipe carries the job's stdout and stderr. The launcher gives the job the write end as
+        // descriptors 1 and 2, and the daemon keeps the read end as `Held::output`: it is the only reader.
+        let (out_r, out_w) = capture_pipe()?;
+        // Defeat run (debug builds only): the launcher as it was, with the job on the daemon's own
+        // stdout and stderr and no capture pipe. The capture tests must fail under it.
+        let defeat_no_pipe = cfg!(debug_assertions)
+            && std::env::var("FASTENV_DEFEAT_NS_NO_CAPTURE_PIPE").as_deref() == Ok("1");
+        let out_r = if defeat_no_pipe {
+            None
+        } else {
+            cmd.stdout(Stdio::from(out_w.try_clone()?))
+                .stderr(Stdio::from(out_w));
+            Some(out_r)
+        };
         // SAFETY: only fcntl, dup2 and close_range between fork and exec, on numbers prepared above.
         unsafe {
             cmd.pre_exec(move || {
@@ -395,7 +409,11 @@ impl NsHold {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn()?;
+        let spawned = cmd.spawn();
+        // The command owns the write ends. Dropping it leaves the launcher and its job the only
+        // writers, so the read end reaches EOF when the job's tree is gone.
+        drop(cmd);
+        let mut child = spawned?;
         drop(status_w);
         drop(barrier);
         // The launcher has the job's ends. The daemon holds none, so only the agent does.
@@ -422,13 +440,24 @@ impl NsHold {
             pid: job,
             status,
             wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
-            // fastenv-ns leaves the job the descriptors it inherited, so there is no capture pipe.
-            output: None,
+            output: out_r,
             // The relay agent is a child of the job's own PID 1, which the kernel reaps with the
             // namespace (`ns::start_relay_agent`).
             relay_agent: None,
         })
     }
+}
+
+/// A pipe whose read end is close-on-exec and whose write end is owned. `Stdio` clears close-on-exec on
+/// the copy it dups onto 1 and 2, so the job gets the write end and never the read end.
+fn capture_pipe() -> io::Result<(File, std::os::fd::OwnedFd)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid two-int buffer.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 returned two descriptors nobody else owns.
+    Ok(unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 impl HoldLauncher for NsHold {

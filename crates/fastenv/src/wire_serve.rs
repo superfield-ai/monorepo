@@ -53,6 +53,11 @@ pub struct OperatorConfig {
     pub images: Option<ImagesConfig>,
     #[serde(default)]
     pub volumes: Option<VolumesConfig>,
+    /// The job output capture (feature `fastenv-ns-job-output-capture`): the bounded spool every job's
+    /// stdout and stderr goes to, and what the version 1 `logs` stream serves. Absent: job output is
+    /// drained and discarded and `logs` is not advertised.
+    #[serde(default)]
+    pub capture: Option<CaptureConfig>,
     /// The replica ceiling per worker type.
     #[serde(default)]
     pub worker_max: BTreeMap<String, u64>,
@@ -247,6 +252,20 @@ pub struct ImagesConfig {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// The spool directory, owner-only. Default: `<state_dir>/state/logs`.
+    #[serde(default)]
+    pub spool_dir: Option<PathBuf>,
+    /// The most raw bytes one job's spool retains. Output past it is dropped with a counted gap record
+    /// and the job is neither killed nor blocked.
+    pub max_raw_bytes: u64,
+    /// The most redacted bytes one job's public stream retains. Default: `max_raw_bytes`.
+    #[serde(default)]
+    pub max_public_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct VolumesConfig {
     /// The volume registry directory. A name that is not in it is refused `unknown-volume`.
     pub dir: PathBuf,
@@ -302,6 +321,14 @@ impl OperatorConfig {
             }
             if b.target == Path::new("/") || b.target == Path::new("/workspace") {
                 return refuse("operator config: host_binds.target cannot be / or /workspace");
+            }
+        }
+        if let Some(c) = &self.capture {
+            if let Some(d) = &c.spool_dir {
+                abs("capture.spool_dir", d)?;
+            }
+            if c.max_raw_bytes == 0 || c.max_public_bytes == Some(0) {
+                return refuse("operator config: capture needs max_raw_bytes above zero");
             }
         }
         if let Some(i) = &self.images {
@@ -532,6 +559,32 @@ pub fn delegated_placement_named(name: &str) -> Result<CgroupPlacement, OpenRefu
 }
 
 /// The `Config` the operator's file describes, with the integrations it names and no others.
+/// The capture the operator's `capture` section asks for. No monitor is enrolled by `serve`, so the only
+/// honest setting is the profile that declares the unmonitored-output gap: it publishes to the capture
+/// frontier, drops over the bound with a counted gap record, and never reports complete coverage. The
+/// redaction key is fresh per daemon start and registers no secret: CCSD's adapter supplies leases.
+fn capture_for(
+    cap: &CaptureConfig,
+    grant_node: &str,
+) -> Result<crate::wire_server::LogCapture, OpenRefusal> {
+    use std::io::Read;
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .map_err(|e| OpenRefusal(format!("capture: no redaction key: {e}")))?;
+    let mut settings = crate::log_pipeline::Settings::new(grant_node);
+    settings.max_raw_bytes = cap.max_raw_bytes;
+    settings.max_public_bytes = cap.max_public_bytes.unwrap_or(cap.max_raw_bytes);
+    Ok(crate::wire_server::LogCapture {
+        settings,
+        monitoring: crate::log_pipeline::Monitoring::Declared,
+        redactor: crate::log_pipeline::detect::Redactor::new(
+            crate::log_pipeline::detect::Fingerprints::new(key),
+        ),
+        spool_dir: cap.spool_dir.clone(),
+    })
+}
+
 pub fn server_config(
     cfg: &OperatorConfig,
     boot_id: &str,
@@ -572,6 +625,9 @@ pub fn server_config(
         let volumes =
             Volumes::open(&v.dir).map_err(|e| OpenRefusal(format!("volumes.dir: {e}")))?;
         c.volumes = Some(Arc::new(volumes));
+    }
+    if let Some(cap) = &cfg.capture {
+        c.capture = Some(capture_for(cap, &c.grant_node)?);
     }
     if let Some(r) = &cfg.relay {
         let table = crate::relay::Declarations::load(r.clone())
@@ -715,6 +771,33 @@ mod tests {
         };
         let s = server_config(&c, "boot", &p).unwrap();
         assert!(s.images.is_none() && s.volumes.is_none());
+    }
+
+    #[test]
+    fn a_capture_section_wires_the_log_capture_and_none_keeps_it_off() {
+        let none = OperatorConfig::parse(&base()).unwrap();
+        let p = CgroupPlacement {
+            root: "/cg".into(),
+            reported: "/r".into(),
+        };
+        assert!(server_config(&none, "boot", &p).unwrap().capture.is_none());
+        let some = OperatorConfig::parse(
+            r#"{"state_dir":"/s","capture":{"spool_dir":"/spool","max_raw_bytes":4096}}"#,
+        )
+        .unwrap();
+        let c = server_config(&some, "boot", &p).unwrap().capture.unwrap();
+        assert_eq!(c.settings.max_raw_bytes, 4096);
+        assert_eq!(c.settings.max_public_bytes, 4096);
+        assert_eq!(c.spool_dir, Some("/spool".into()));
+        for bad in [
+            r#"{"state_dir":"/s","capture":{"max_raw_bytes":0}}"#,
+            r#"{"state_dir":"/s","capture":{"spool_dir":"rel","max_raw_bytes":1}}"#,
+            r#"{"state_dir":"/s","capture":{}}"#,
+            r#"{"state_dir":"/s","capture":{"max_raw_bytes":1,"max_bytes":2}}"#,
+        ] {
+            let e = OperatorConfig::parse(bad).and_then(|c| c.check());
+            assert!(e.is_err(), "{bad} was accepted");
+        }
     }
 
     fn ccsd(extra: &str) -> String {
