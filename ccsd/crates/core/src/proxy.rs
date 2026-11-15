@@ -18,7 +18,9 @@ use ccsd_protocol::request::{
     MAX_HEAD_BYTES,
 };
 use ccsd_protocol::{check_length, Frame, Message, LENGTH_PREFIX_LEN};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, SanType,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -43,8 +45,7 @@ pub struct PerRunCa {
 impl PerRunCa {
     /// Generates a fresh in-memory self-signed CA.
     pub fn generate() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let params = Self::ca_params();
         let key = KeyPair::generate()?;
         let cert = params.self_signed(&key)?;
         let cert_der = cert.der().to_vec();
@@ -55,6 +56,17 @@ impl PerRunCa {
             cert_der,
             cert_pem,
         })
+    }
+
+    /// The CA's parameters. Its name is fixed so the issuer built from them matches the
+    /// certificate `generate` signed.
+    fn ca_params() -> CertificateParams {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "ccsd per-run CA");
+        params.distinguished_name = dn;
+        params
     }
 
     pub fn cert_der(&self) -> &[u8] {
@@ -73,11 +85,15 @@ impl PerRunCa {
         (CertificateDer<'static>, PrivateKeyDer<'static>),
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        let mut ca_params = CertificateParams::default();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_params = Self::ca_params();
         let ca_key = KeyPair::from_pem(&self.ca_key_pem)?;
         let issuer = Issuer::new(ca_params, ca_key);
         let mut params = CertificateParams::new(vec![host.to_string()])?;
+        // The leaf's name differs from the CA's: an OpenSSL client takes a leaf whose
+        // subject equals its issuer for a self-signed certificate and refuses the chain.
+        let mut leaf_dn = DistinguishedName::new();
+        leaf_dn.push(DnType::CommonName, host);
+        params.distinguished_name = leaf_dn;
         params.subject_alt_names = vec![SanType::DnsName(host.try_into()?)];
         let leaf_key = KeyPair::generate()?;
         let leaf_cert = params.signed_by(&leaf_key, &issuer)?;

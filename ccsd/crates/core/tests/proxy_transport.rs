@@ -2366,3 +2366,331 @@ async fn test_defeat_run_the_transcript_scan_detects_a_credential_in_the_child_i
         "the scan must see a credential placed in the child's environment"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The launcher's relay as the isolated child's one route to ccsd-proxy
+// (`ccsd-m2-launcher-relay-only-route-to-proxy`).
+//
+// REAL: the installed `fastenv-ns` launcher (fresh network namespace, loopback
+// only), fastenv's own relay (`fastenv::relay`, setup-time socketpairs, the
+// relay agent forked by the launcher inside the job's namespace and the host
+// half serving), the real `ccsd-proxy` process with its TLS interception and
+// per-run CA, core's socket and a planted TLS upstream.
+// NOT PROVEN: the relay carries bytes for a `database`-class declaration here
+// (fastenv has no class for an HTTP proxy port, and `vendor_connect` is limited
+// to fastenv's own vendor host list), so the class is a stand-in label for plain
+// TCP to one declared address. No supervised proxy per session (installer
+// feature), no real provider, no real SDK, and no run in the CI lane.
+// ---------------------------------------------------------------------------
+
+/// The port inside the job where the relay agent listens. Free because the job's
+/// network namespace is its own.
+const RELAY_JOB_PORT: u16 = 15_700;
+
+/// The relay table with one endpoint to `proxy`, and its opened pairs.
+fn relay_to(proxy: SocketAddr, slots: u32) -> fastenv::relay::Pairs {
+    use fastenv::relay::{Class, Declarations, Declared, Setup, SystemResolver, Target};
+    let clock: Arc<dyn fastenv::journal::Clock> = Arc::new(fastenv::journal::SystemClock);
+    let decls = vec![Declared {
+        name: "ccsd-proxy".to_owned(),
+        class: Class::Database,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(RELAY_JOB_PORT),
+        to: Target::Addr {
+            addr: proxy.ip(),
+            port: proxy.port(),
+        },
+        slots,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    }];
+    let pairs = Setup {
+        incarnation: "inc-ccsd-proxy-relay".to_owned(),
+        declarations: Arc::new(Declarations::load(decls).expect("the relay table")),
+        granted: vec!["ccsd-proxy".to_owned()],
+        health: false,
+        expires_unix_ms: clock.now_ms() + 300_000,
+        clock,
+        resolver: Arc::new(SystemResolver),
+        ledger: None,
+        defeat: fastenv::relay::Defeat::None,
+    }
+    .open()
+    .expect("relay setup");
+    pairs.relay.start().expect("relay serve");
+    pairs
+}
+
+/// Runs the python `script` as the child in the launcher's namespace, with the
+/// relay's job ends installed when `pairs` is given. `ca_dir` is bound read-only
+/// at /ca. Returns (stdout, stderr).
+fn run_child_with_relay(
+    pairs: Option<&fastenv::relay::Pairs>,
+    ca_dir: &std::path::Path,
+    script: &str,
+    env: &[(&str, &str)],
+    argv_extra: &[&str],
+) -> (String, String) {
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut c = Command::new(launcher());
+    c.args(["run", "--root"]).arg(root.path());
+    for d in ["/usr", "/bin", "/lib", "/lib64"] {
+        if std::path::Path::new(d).exists() {
+            c.args(["--bind", d, d, "ro"]);
+        }
+    }
+    c.arg("--bind").arg(ca_dir).arg("/ca").arg("ro");
+    if let Some(p) = pairs {
+        c.arg("--relay").arg(p.agent.to_arg());
+    }
+    c.args(["--cwd", "/", "--", "/usr/bin/python3", "-c", script])
+        .args(argv_extra)
+        .env_clear()
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    if let Some(p) = pairs {
+        let raws: Vec<RawFd> = p.job_ends.iter().map(AsRawFd::as_raw_fd).collect();
+        // SAFETY: the hook only duplicates descriptors prepared above onto the
+        // launcher's relay slots and so clears their close-on-exec flag.
+        unsafe {
+            c.pre_exec(move || {
+                let mut high = Vec::with_capacity(raws.len());
+                for fd in &raws {
+                    let h = libc::fcntl(*fd, libc::F_DUPFD, 64);
+                    if h < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    high.push(h);
+                }
+                for (i, h) in high.iter().enumerate() {
+                    if libc::dup2(*h, fastenv::relay::RELAY_FD_BASE + i as RawFd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    let out = c.output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The child: sends one request to the destination through the proxy named by
+/// the HTTPS_PROXY variable (CONNECT, then TLS verified against the CA file in
+/// SSL_CERT_FILE), then tries every way out directly.
+const PROXY_CHILD: &str = r#"
+import os, socket, ssl, sys, urllib.parse
+proxy = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+dest, observer, elsewhere, real_proxy, core = sys.argv[1:6]
+req = b"POST /v1/chat HTTP/1.1\r\nHost: " + dest.encode() + b"\r\nContent-Length: 2\r\n\r\nhi"
+try:
+    s = socket.create_connection((proxy.hostname, proxy.port), timeout=15)
+    s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (dest, dest)).encode())
+    head = s.recv(256)
+    print("CONNECT", head.split(b"\r\n")[0].decode())
+    ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    t = ctx.wrap_socket(s, server_hostname="api.example.test")
+    print("TLS-VERIFIED", t.version() is not None)
+    t.sendall(req)
+    t.settimeout(15)
+    got = b""
+    try:
+        while b"\r\n" not in got:
+            d = t.recv(4096)
+            if not d:
+                break
+            got += d
+    except Exception:
+        pass
+    print("RESPONSE", got.split(b"\r\n")[0].decode())
+except Exception as e:
+    print("FAILED proxy-route", type(e).__name__, e)
+for spec in (observer, elsewhere, real_proxy):
+    host, port = spec.rsplit(":", 1)
+    x = socket.socket(); x.settimeout(2)
+    try:
+        x.connect((host, int(port))); print("CONNECTED", spec)
+    except Exception as e:
+        print("FAILED", spec, type(e).__name__)
+u = socket.socket(socket.AF_UNIX)
+try:
+    u.connect(core); print("CONNECTED core-socket")
+except Exception as e:
+    print("FAILED core-socket", type(e).__name__)
+try:
+    os.listdir(os.path.dirname(core)); print("READ vault-dir")
+except Exception as e:
+    print("FAILED vault-dir", type(e).__name__)
+print("ENV", sorted(os.environ.items()))
+print("ARGV", sys.argv)
+"#;
+
+struct RelayRun {
+    out: String,
+    err: String,
+    upstream: PlantedUpstream,
+    observer_hits: usize,
+    proxy_leaks: bool,
+    ca_missing: bool,
+}
+
+/// One isolated child against a real proxy process. `relay` omits the relay
+/// (defeat), `no_ca` gives the child no CA to trust (defeat).
+async fn relay_case(relay: bool, no_ca: bool) -> RelayRun {
+    let harness = TestHarness::setup_at(false, real_now()).await;
+    let (upstream, ca) = tls_upstream().await;
+    let p = start_proxy_process(&harness, upstream.addr, &ca);
+    let (obs, hits) = observer().await;
+    let ca_dir = tempfile::tempdir().unwrap();
+    if !no_ca {
+        std::fs::write(ca_dir.path().join("child-ca.pem"), &p.ca_pem).unwrap();
+    } else {
+        // A CA that is not the proxy's: the interception cannot be verified.
+        let other = PerRunCa::generate().unwrap();
+        std::fs::write(ca_dir.path().join("child-ca.pem"), other.cert_pem()).unwrap();
+    }
+    let pairs = relay.then(|| relay_to(p.addr, 4));
+    let proxy_url = format!("http://127.0.0.1:{RELAY_JOB_PORT}");
+    let core = harness.core_socket.to_string_lossy().into_owned();
+    let (observer_s, real_proxy) = (obs.to_string(), p.addr.to_string());
+    let (out, err) = tokio::task::spawn_blocking({
+        let ca_path = ca_dir.path().to_owned();
+        move || {
+            let r = run_child_with_relay(
+                pairs.as_ref(),
+                &ca_path,
+                PROXY_CHILD,
+                &[
+                    ("PATH", "/usr/bin:/bin"),
+                    ("HTTPS_PROXY", &proxy_url),
+                    ("SSL_CERT_FILE", "/ca/child-ca.pem"),
+                    ("CCSD_HANDLE", "HANDLE-opaque-run-handle-4f1c"),
+                ],
+                &[DEST_8443, &observer_s, "203.0.113.9:80", &real_proxy, &core],
+            );
+            if let Some(p) = &pairs {
+                p.relay.close();
+            }
+            r
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let proxy_leaks = process_leaks(p.child.id(), TEST_SECRET);
+    RelayRun {
+        out,
+        err,
+        upstream,
+        observer_hits: hits.load(Ordering::SeqCst),
+        proxy_leaks,
+        ca_missing: no_ca,
+    }
+}
+
+#[tokio::test]
+async fn test_e04_the_isolated_child_reaches_the_proxy_only_through_the_launchers_relay() {
+    let r = relay_case(true, false).await;
+    let (out, err) = (&r.out, &r.err);
+    // The one route: proxy variable, relay, ccsd-proxy, TLS interception with the per-run CA.
+    assert!(
+        out.contains("CONNECT HTTP/1.1 200 Connection Established"),
+        "{out}{err}"
+    );
+    assert!(out.contains("TLS-VERIFIED True"), "{out}{err}");
+    assert!(out.contains("RESPONSE HTTP/1.1 200 OK"), "{out}{err}");
+    let seen = r.upstream.received.lock().unwrap();
+    assert_eq!(seen.len(), 1, "the upstream saw the request once");
+    assert!(
+        contains(&seen[0], TEST_SECRET),
+        "the proxy injected the credential"
+    );
+    // Nothing else is reachable directly: not the observer, another address, the
+    // proxy's own host address, core's socket or the vault directory.
+    assert!(!out.contains("CONNECTED"), "{out}{err}");
+    assert!(!out.contains("READ "), "{out}{err}");
+    assert_eq!(out.matches("FAILED ").count(), 5, "{out}{err}");
+    assert_eq!(r.observer_hits, 0, "the observer was reached");
+    // The credential is in no child input or output, and not in the proxy's argv or environment.
+    for text in [out, err] {
+        assert!(!text.contains("SYNTHETIC-TOKEN"), "{text}");
+        assert!(!contains(text.as_bytes(), TEST_SECRET));
+    }
+    assert!(!r.proxy_leaks);
+}
+
+#[tokio::test]
+async fn test_defeat_run_without_the_relay_the_child_cannot_reach_the_proxy() {
+    // The same child and proxy, with the relay left out: the route is gone, so
+    // the E-04 relay test's first assertions would fail.
+    let r = relay_case(false, false).await;
+    assert!(r.out.contains("FAILED proxy-route"), "{}{}", r.out, r.err);
+    assert!(!r.out.contains("RESPONSE"), "{}", r.out);
+    assert!(!r.out.contains("CONNECTED"), "{}", r.out);
+    assert_eq!(r.upstream.received.lock().unwrap().len(), 0);
+    assert_eq!(r.observer_hits, 0);
+}
+
+#[tokio::test]
+async fn test_defeat_run_a_child_that_does_not_trust_the_per_run_ca_gets_no_interception() {
+    // The relay works and the proxy answers, yet TLS does not verify without the
+    // per-run CA, so no request is sent and the credential is never delivered.
+    let r = relay_case(true, true).await;
+    assert!(r.ca_missing);
+    assert!(
+        r.out
+            .contains("CONNECT HTTP/1.1 200 Connection Established"),
+        "{}{}",
+        r.out,
+        r.err
+    );
+    assert!(
+        r.out
+            .contains("FAILED proxy-route SSLCertVerificationError"),
+        "{}{}",
+        r.out,
+        r.err
+    );
+    assert!(!r.out.contains("RESPONSE"), "{}", r.out);
+    assert_eq!(r.upstream.received.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_defeat_run_without_isolation_the_child_reaches_the_proxy_and_observer_directly() {
+    // The control for "only through the relay": with no namespace the same child
+    // reaches the observer and the proxy's host address directly, so the isolated
+    // run's FAILED lines are the namespace's doing.
+    let harness = TestHarness::setup_at(false, real_now()).await;
+    let (upstream, ca) = tls_upstream().await;
+    let p = start_proxy_process(&harness, upstream.addr, &ca);
+    let (obs, hits) = observer().await;
+    let (observer_s, real_proxy) = (obs.to_string(), p.addr.to_string());
+    let out = tokio::task::spawn_blocking(move || {
+        run_child(
+            false,
+            r#"
+import socket, sys
+for spec in sys.argv[1:]:
+    host, port = spec.rsplit(":", 1)
+    x = socket.socket(); x.settimeout(2)
+    try:
+        x.connect((host, int(port))); print("CONNECTED", spec)
+    except Exception as e:
+        print("FAILED", spec, type(e).__name__)
+"#,
+            &[("PATH", "/usr/bin:/bin")],
+            &[&observer_s, &real_proxy],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(out.contains(&format!("CONNECTED {obs}")), "{out}");
+    assert!(out.contains(&format!("CONNECTED {}", p.addr)), "{out}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
