@@ -4,7 +4,8 @@
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
-//!       [--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE]]
+//!       [--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE]
+//!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]
 //! ```
 //!
 //! At least one `--allow-uid` is required; there is no default peer. The
@@ -47,6 +48,21 @@
 //!   service starts the broker, and it needs `--fastenv`.
 //! * `--pg-broker-bin PATH` is the broker program. The default is
 //!   `ccsd-pg-broker` next to this executable.
+//! * `--monitor FILE` registers one mandatory monitored source and has this
+//!   daemon start and supervise its `ccsd-monitor` process under the monitor
+//!   UID (ADR 0006; `ccsd_core::monitor_supervisor`). FILE is a JSON document:
+//!   `source`, `uid`, optional `gid`, `kind` (`file` or `spool`), `path`,
+//!   `fingerprint_key_file`, and optional `known_secrets_file` and `poll_ms`.
+//!   Its `uid` becomes a monitor UID core authorizes and must be an
+//!   `--allow-uid`. The source is mandatory: until its monitor has reported
+//!   healthy, and whenever the monitor is down, a new activation is refused.
+//!   A monitor that exits is started again after `--monitor-restart-ms`
+//!   (default 250, doubling to 10000), and the daemon reports the source
+//!   unavailable the moment it sees the exit. The daemon starts the monitor
+//!   as that UID only when it runs as it or holds `CAP_SETUID` and
+//!   `CAP_SETGID` (and `gid` is given); otherwise it refuses to start.
+//! * `--monitor-bin PATH` is the monitor program. The default is
+//!   `ccsd-monitor` next to this executable.
 //! * `--fastenv FILE` enrolls fastenv's socket, the watcher's token and the
 //!   receipt issuer key (`ccsd_core::fastenv_watch`, feature
 //!   `ccsd-daemon-renews-from-fastenv`). FILE is a JSON document with
@@ -64,8 +80,9 @@
 //!
 //! No flag has a default that grants anything. A new store has no policy, no
 //! vault and no secret, and every grant needs a policy an `--admin` applied.
-//! There is no HTTP provider, adapter or monitor configuration here, so those
-//! paths authorize nothing. A role UID must also be an `--allow-uid`. Every
+//! There is no HTTP provider or adapter configuration here, so those paths
+//! authorize nothing. Without `--monitor` no source is registered and no monitor
+//! runs. A role UID must also be an `--allow-uid`. Every
 //! refusal to start names the flag it is about and exits with status 2.
 //!
 //! On SIGINT or SIGTERM the daemon stops accepting, ends its connections and
@@ -83,6 +100,10 @@ use ccsd_core::binding::BindingIntent;
 use ccsd_core::broker_supervisor::{launch_path, valid_workload_name, Supervisor, WorkloadBroker};
 use ccsd_core::daemon::{BoundSession, Config, Daemon, DEFAULT_FRAME_DEADLINE};
 use ccsd_core::fastenv_watch;
+use ccsd_core::monitor_supervisor::{
+    launch_path as monitor_launch_path, spec_from_file, MonitorSpec, MonitorSupervisor,
+    RESTART_BACKOFF_MIN,
+};
 use ccsd_core::runtime::{
     system_clock, Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
 };
@@ -92,7 +113,8 @@ use tokio::signal::unix::{signal, SignalKind};
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
 [--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
-[--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE]]";
+[--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE] \
+[--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -120,6 +142,12 @@ struct StoreArgs {
     broker_bin: Option<PathBuf>,
     /// The fastenv enrollment file.
     fastenv: Option<PathBuf>,
+    /// Mandatory sources this daemon runs a monitor for.
+    monitors: Vec<MonitorSpec>,
+    /// The monitor program, when not the default.
+    monitor_bin: Option<PathBuf>,
+    /// First wait before a monitor that exited is started again.
+    monitor_restart: Duration,
 }
 
 /// One `--pg-workload` file.
@@ -267,6 +295,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut fastenv = None;
+    let mut monitors: Vec<MonitorSpec> = Vec::new();
+    let mut monitor_bin = None;
+    let mut monitor_restart = RESTART_BACKOFF_MIN;
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
     while let Some(arg) = args.next() {
@@ -394,6 +425,32 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 fastenv = Some(PathBuf::from(v));
                 store_flags.push("--fastenv");
             }
+            "--monitor" => {
+                let m = spec_from_file(&value()?)?;
+                if monitors.iter().any(|o| o.source == m.source) {
+                    return Err(format!("--monitor: source {:?} is given twice", m.source));
+                }
+                monitors.push(m);
+                store_flags.push("--monitor");
+            }
+            "--monitor-bin" => {
+                if monitor_bin.is_some() {
+                    return Err("--monitor-bin is given twice".into());
+                }
+                let v = value()?;
+                if v.is_empty() {
+                    return Err("--monitor-bin needs a path".into());
+                }
+                monitor_bin = Some(PathBuf::from(v));
+                store_flags.push("--monitor-bin");
+            }
+            "--monitor-restart-ms" => {
+                monitor_restart = match value()?.parse::<u64>() {
+                    Ok(ms) if ms > 0 => Duration::from_millis(ms),
+                    _ => return Err("--monitor-restart-ms must be a positive number".into()),
+                };
+                store_flags.push("--monitor-restart-ms");
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -440,6 +497,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     w.workload, w.broker_uid
                 ));
             }
+            if let Some(m) = monitors.iter().find(|m| !allowed_uids.contains(&m.uid)) {
+                return Err(format!(
+                    "--monitor {:?}: uid {} is not an --allow-uid",
+                    m.source, m.uid
+                ));
+            }
+            if monitors.is_empty() && monitor_bin.is_some() {
+                return Err("--monitor-bin needs a --monitor".into());
+            }
             if fastenv.is_none() {
                 if let Some(w) = workloads.iter().find(|w| w.fastenv_service.is_some()) {
                     return Err(format!(
@@ -458,6 +524,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 workloads,
                 broker_bin,
                 fastenv,
+                monitors,
+                monitor_bin,
+                monitor_restart,
             })
         }
     };
@@ -550,6 +619,12 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     cfg.responders = s.responders;
     cfg.pg_providers = s.pg_brokers.values().cloned().collect();
     cfg.brokers = s.pg_brokers;
+    // A configured source is mandatory, and its UID is a monitor UID core
+    // authorizes. No other path registers one from the binary.
+    for m in &s.monitors {
+        cfg.monitors.insert(m.uid);
+        cfg.mandatory_sources.insert(m.source.clone());
+    }
     let journal = s.dir.join("journal.log");
     if create {
         if journal.exists() {
@@ -626,6 +701,20 @@ fn default_broker_bin() -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// `ccsd-monitor` next to this executable.
+fn default_monitor_bin() -> Result<PathBuf, String> {
+    let me = std::env::current_exe()
+        .map_err(|e| format!("--monitor-bin: cannot find this executable: {e}"))?;
+    let p = me.with_file_name("ccsd-monitor");
+    if !p.is_file() {
+        return Err(format!(
+            "--monitor-bin: no monitor program at {}; name one",
+            p.display()
+        ));
+    }
+    Ok(p)
+}
+
 /// Serves until a signal or an accept error. Returns whether it ended on a signal.
 async fn serve(daemon: Daemon) -> bool {
     let (mut sigint, mut sigterm) = match (
@@ -669,6 +758,23 @@ fn main() -> ExitCode {
         }
         match s.broker_bin.clone().map_or_else(default_broker_bin, Ok) {
             Ok(p) => program = Some(p),
+            Err(e) => {
+                eprintln!("ccsd: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    // Every supervised monitor must be startable before the store is touched.
+    let mut monitor_plan: Option<(Vec<MonitorSpec>, PathBuf, Duration)> = None;
+    if let Some(s) = args.store.as_ref().filter(|s| !s.monitors.is_empty()) {
+        for m in &s.monitors {
+            if let Err(why) = monitor_launch_path(m.uid, m.gid) {
+                eprintln!("ccsd: --monitor {:?}: {why}", m.source);
+                return ExitCode::from(2);
+            }
+        }
+        match s.monitor_bin.clone().map_or_else(default_monitor_bin, Ok) {
+            Ok(p) => monitor_plan = Some((s.monitors.clone(), p, s.monitor_restart)),
             Err(e) => {
                 eprintln!("ccsd: {e}");
                 return ExitCode::from(2);
@@ -793,6 +899,41 @@ fn main() -> ExitCode {
         }
         None => daemon,
     };
+    // A monitor that is gone is a source that is unavailable: the daemon says
+    // so to core as the monitor's own UID, which pauses activation at once.
+    let monitor_sup = match (monitor_plan, &runtime) {
+        (Some((specs, program, restart)), Some(rt)) => {
+            let rt = Arc::clone(rt);
+            let core_socket = std::path::absolute(&socket_path).unwrap_or(socket_path.clone());
+            match MonitorSupervisor::start(
+                core_socket,
+                program,
+                specs,
+                restart,
+                Arc::new(move |m: &MonitorSpec| {
+                    match rt.report_source_health(m.uid, &m.source, false) {
+                        Ok(()) => eprintln!(
+                            "ccsd: monitor {:?} is down: source reported unavailable",
+                            m.source
+                        ),
+                        Err(r) => eprintln!(
+                            "ccsd: monitor {:?} is down, and core refused the report: {r:?}",
+                            m.source
+                        ),
+                    }
+                }),
+                Arc::new(|l: &str| eprintln!("ccsd: {l}")),
+            ) {
+                Ok(s) => Some(s),
+                Err((name, why)) => {
+                    eprintln!("ccsd: --monitor {name:?}: {why}");
+                    let _ = std::fs::remove_file(&socket_path);
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => None,
+    };
     eprintln!(
         "ccsd: listening on {}{}{}",
         socket_path.display(),
@@ -811,6 +952,12 @@ fn main() -> ExitCode {
     if let Some(sup) = &supervisor {
         // Every broker ends before the store closes.
         sup.stop();
+    }
+    if let Some(sup) = monitor_sup {
+        // Every monitor ends before the store closes, and the hook's runtime
+        // reference goes with the supervisor.
+        sup.stop();
+        drop(sup);
     }
     if let Some(w) = &watch {
         // No renewal after this point. The renewer lets go of the store.

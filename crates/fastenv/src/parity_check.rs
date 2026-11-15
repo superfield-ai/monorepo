@@ -161,6 +161,18 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "watcher_token::request_grant_job — asks the operator socket of serve --wire-config for a token that names exactly one job, for an enrolled controller, within the job prefix and ttl cap its controllers record names (docs/service-seam.md, The job grant, as implemented)",
         },
         CommandParityEntry {
+            command: "register-volume",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request_register_volume — asks the operator socket of serve --wire-config to register a volume on the server's live registry for an enrolled controller, within the id prefixes and budget ceilings its controllers record names (docs/service-seam.md, The volume registration, as implemented)",
+        },
+        CommandParityEntry {
+            command: "unregister-volume",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request_unregister_volume — asks the operator socket of serve --wire-config to delete a registered volume, its data and its reservation (docs/service-seam.md, The volume registration, as implemented)",
+        },
+        CommandParityEntry {
             command: "doctor",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,

@@ -103,6 +103,16 @@ pub struct ControllerGrant {
     /// The most seconds one job token may live. Required with `job_prefix`, at most 3600.
     #[serde(default)]
     pub job_max_ttl_secs: Option<u64>,
+    /// The prefixes of every volume id `register-volume` may make for this principal, such as `src-` and
+    /// `out-`. Without them the principal registers no volume.
+    #[serde(default)]
+    pub volume_prefixes: Vec<String>,
+    /// The most bytes one registered volume may be budgeted. Required with `volume_prefixes`.
+    #[serde(default)]
+    pub volume_max_bytes: Option<u64>,
+    /// The most inodes one registered volume may be budgeted. Required with `volume_prefixes`.
+    #[serde(default)]
+    pub volume_max_inodes: Option<u64>,
 }
 
 impl ControllerGrant {
@@ -359,6 +369,34 @@ impl OperatorConfig {
                     ));
                 }
             }
+            let vol_fields = [
+                !grant.volume_prefixes.is_empty(),
+                grant.volume_max_bytes.is_some(),
+                grant.volume_max_inodes.is_some(),
+            ];
+            if vol_fields.iter().any(|b| *b) && !vol_fields.iter().all(|b| *b) {
+                return refuse(format!(
+                    "operator config: controllers.{principal} needs volume_prefixes, volume_max_bytes and volume_max_inodes together"
+                ));
+            }
+            if grant.volume_prefixes.iter().any(|p| {
+                p.is_empty()
+                    || p.len() > 64
+                    || !p
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+            }) || grant.volume_max_bytes == Some(0)
+                || grant.volume_max_inodes == Some(0)
+            {
+                return refuse(format!(
+                    "operator config: controllers.{principal}.volume_prefixes must be label prefixes and the ceilings above zero"
+                ));
+            }
+            if !grant.volume_prefixes.is_empty() && self.volumes.is_none() {
+                return refuse(format!(
+                    "operator config: controllers.{principal} records volume_prefixes but the file has no volumes section"
+                ));
+            }
             if self
                 .ccsd
                 .as_ref()
@@ -390,6 +428,24 @@ impl OperatorConfig {
                     crate::watcher_token::JobPolicy {
                         prefix: g.job_prefix.clone()?,
                         max_ttl_secs: g.job_max_ttl_secs?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// The volume policy of each recorded controller that names `volume_prefixes`.
+    pub fn volume_policies(&self) -> BTreeMap<String, crate::watcher_token::VolumePolicy> {
+        self.controllers
+            .iter()
+            .filter(|(_, g)| !g.volume_prefixes.is_empty())
+            .filter_map(|(p, g)| {
+                Some((
+                    p.clone(),
+                    crate::watcher_token::VolumePolicy {
+                        prefixes: g.volume_prefixes.clone(),
+                        max_bytes: g.volume_max_bytes?,
+                        max_inodes: g.volume_max_inodes?,
                     },
                 ))
             })

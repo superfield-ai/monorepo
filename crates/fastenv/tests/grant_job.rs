@@ -18,6 +18,7 @@
 // - `each_refusal_names_its_reason_and_issues_nothing`
 // - `a_second_job_token_leaves_the_first_valid_and_revoking_one_leaves_the_other`
 // - `a_job_token_ends_at_its_deadline`
+// - `revoke_job_ends_one_jobs_token_by_name_and_leaves_every_other`
 // - `defeat_run_granting_the_recorded_name_list_lets_a_token_start_another_job`
 // - `the_fastenv_command_writes_the_job_token_private_and_names_its_refusals`
 // - `the_shipped_serve_grants_one_job_and_denies_another`
@@ -99,6 +100,7 @@ fn grant(services: &[&str]) -> Grant {
 
 fn record(recorded_services: &[&str]) -> Record {
     Record {
+        volumes: BTreeMap::new(),
         watchers: BTreeSet::new(),
         controllers: BTreeMap::from([
             (WORKER.to_owned(), grant(recorded_services)),
@@ -425,6 +427,39 @@ fn a_second_job_token_leaves_the_first_valid_and_revoking_one_leaves_the_other()
 }
 
 #[test]
+fn revoke_job_ends_one_jobs_token_by_name_and_leaves_every_other() {
+    let r = rig("revoke", record(&[]));
+    let (a, b) = (op(1), op(2));
+    let ta = r.grant(WORKER, &a, 30).unwrap();
+    let tb = r.grant(WORKER, &b, 30).unwrap();
+    assert_eq!(r.snap(ta.token.expose(), &a)["ok"], json!(true));
+    // The wire verb revokes the named job's token. A is refused by name at once. B is untouched.
+    let n = watcher_token::request_revoke_job(&r.operator, WORKER, &a).unwrap();
+    assert_eq!(n, 1);
+    let gone = r.snap(ta.token.expose(), &a);
+    assert!(text(&gone).contains("grant-revoked"), "{gone}");
+    assert_eq!(r.snap(tb.token.expose(), &b)["ok"], json!(true));
+    // Revoking again is no error. A name with no token at all revokes nothing. The name stays spent.
+    assert!(watcher_token::request_revoke_job(&r.operator, WORKER, &a).is_ok());
+    assert_eq!(
+        watcher_token::request_revoke_job(&r.operator, WORKER, &op(9)).unwrap(),
+        0
+    );
+    let dup = r.grant(WORKER, &a, 30).unwrap_err();
+    assert!(dup.contains(watcher_token::JOB_ALREADY_GRANTED), "{dup}");
+    // The name is held to the shape `grant-job` accepts: a pattern reaches no job. An unrecorded principal
+    // and another principal's prefix are refused by name.
+    let e = watcher_token::request_revoke_job(&r.operator, WORKER, "op-*").unwrap_err();
+    assert!(e.contains(watcher_token::JOB_NAME_MALFORMED), "{e}");
+    let e = watcher_token::request_revoke_job(&r.operator, "nobody", &b).unwrap_err();
+    assert!(e.contains(watcher_token::CONTROLLER_NOT_RECORDED), "{e}");
+    let e = watcher_token::request_revoke_job(&r.operator, OTHER, &b).unwrap_err();
+    assert!(e.contains(watcher_token::JOB_PREFIX_MISMATCH), "{e}");
+    // B is still valid after every refusal.
+    assert_eq!(r.snap(tb.token.expose(), &b)["ok"], json!(true));
+}
+
+#[test]
 fn a_job_token_ends_at_its_deadline() {
     let r = rig("ttl", record(&[]));
     let a = op(1);
@@ -459,6 +494,7 @@ fn defeat_run_granting_the_recorded_name_list_lets_a_token_start_another_job() {
         principal: WORKER.into(),
         job: a.clone(),
         ttl_secs: 30,
+        volumes: vec![],
     };
     // With the protection: one name, B is scope-denied even though the record lists B.
     let ok = watcher_token::grant_job(&r.server, &rec, &req).unwrap();
