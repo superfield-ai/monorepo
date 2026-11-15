@@ -169,6 +169,22 @@ pub struct GrantJobRequest {
 /// The verb name of [`GrantJobRequest`].
 pub const GRANT_JOB: &str = "grant-job";
 
+/// The fourth request the operator socket answers: revoke every token of one job of a controller. The
+/// job ended, was cancelled or passed its deadline. Revoking twice is not an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeJobRequest {
+    /// Always `revoke-job`.
+    pub verb: String,
+    /// The controller principal the job's tokens were issued to.
+    pub principal: String,
+    /// The job, in the shape `grant-job` accepts.
+    pub job: String,
+}
+
+/// The verb name of [`RevokeJobRequest`].
+pub const REVOKE_JOB: &str = "revoke-job";
+
 /// What a principal's job tokens may name, written by the operator (`job_prefix` and `job_max_ttl_secs`
 /// of its `controllers` entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -840,6 +856,37 @@ pub fn unregister_volume(
     Ok(req.id.clone())
 }
 
+/// Revoke every token of exactly `req.job` issued to the recorded controller `req.principal`, and return
+/// how many were revoked. The name is held to the shape `grant-job` accepts, so a pattern never reaches
+/// another job. The principal need not be enrolled now: a worker that restarted still ends its jobs.
+pub fn revoke_job(
+    server: &Server,
+    record: &Record,
+    req: &RevokeJobRequest,
+) -> Result<usize, Refusal> {
+    if req.verb != REVOKE_JOB {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    if !(valid_principal(&req.principal) && record.controllers.contains_key(&req.principal)) {
+        return Err(refuse("principal", CONTROLLER_NOT_RECORDED));
+    }
+    let policy = record
+        .jobs
+        .get(&req.principal)
+        .ok_or_else(|| refuse("principal", JOB_POLICY_NOT_RECORDED))?;
+    if !req.job.starts_with(&policy.prefix) {
+        return Err(refuse("job", JOB_PREFIX_MISMATCH));
+    }
+    if !job_shape_ok(&req.job, &policy.prefix) {
+        return Err(refuse("job", JOB_NAME_MALFORMED));
+    }
+    let n = server
+        .authority()
+        .end_job_of(&req.principal, &req.job, "job ended")?;
+    tracing::info!(principal = %req.principal, job = %req.job, revoked = n, "revoked a job's tokens");
+    Ok(n)
+}
+
 fn refusal_value(r: &Refusal) -> Value {
     json!({"ok": false, "error": {"kind": "refused", "field": r.field, "reason": r.reason}})
 }
@@ -883,6 +930,15 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
                     let malformed = || refusal_value(&refuse("request", REQUEST_MALFORMED));
                     match serde_json::from_str::<Value>(line.trim_end()) {
                         Err(_) => malformed(),
+                        Ok(v) if v.get("verb").and_then(Value::as_str) == Some(REVOKE_JOB) => {
+                            match serde_json::from_value::<RevokeJobRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match revoke_job(server, record, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(n) => json!({"ok": true, "revoked": n}),
+                                },
+                            }
+                        }
                         Ok(v) if v.get("verb").and_then(Value::as_str) == Some(GRANT_JOB) => {
                             match serde_json::from_value::<GrantJobRequest>(v) {
                                 Err(_) => malformed(),
@@ -1103,7 +1159,7 @@ pub fn request_register_volume(
         byte_budget,
         inode_budget,
     };
-    let v = send_value(
+    let v = send_raw(
         socket,
         &serde_json::to_string(&req).map_err(|e| e.to_string())?,
     )?;
@@ -1128,15 +1184,33 @@ pub fn request_unregister_volume(socket: &Path, principal: &str, id: &str) -> Re
         principal: principal.to_owned(),
         id: id.to_owned(),
     };
-    send_value(
+    send_raw(
         socket,
         &serde_json::to_string(&req).map_err(|e| e.to_string())?,
     )
     .map(|_| ())
 }
 
+/// Ask the operator socket at `socket` to revoke every token of `job` issued to `principal`. The reply
+/// is how many were revoked. A refusal comes back as its reason.
+pub fn request_revoke_job(socket: &Path, principal: &str, job: &str) -> Result<usize, String> {
+    let req = RevokeJobRequest {
+        verb: REVOKE_JOB.to_owned(),
+        principal: principal.to_owned(),
+        job: job.to_owned(),
+    };
+    let v = send_raw(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+    )?;
+    v["revoked"]
+        .as_u64()
+        .map(|n| n as usize)
+        .ok_or_else(|| "the operator socket's reply is incomplete".to_owned())
+}
+
 fn send(socket: &Path, line: &str) -> Result<IssuedToken, String> {
-    let v = send_value(socket, line)?;
+    let v = send_raw(socket, line)?;
     match (
         v["token"].as_str(),
         v["token_id"].as_str(),
@@ -1151,7 +1225,7 @@ fn send(socket: &Path, line: &str) -> Result<IssuedToken, String> {
     }
 }
 
-fn send_value(socket: &Path, line: &str) -> Result<Value, String> {
+fn send_raw(socket: &Path, line: &str) -> Result<Value, String> {
     let s = UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     s.set_read_timeout(Some(IO_TIMEOUT))
         .and_then(|()| s.set_write_timeout(Some(IO_TIMEOUT)))
