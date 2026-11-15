@@ -86,11 +86,9 @@ the development convenience mode"
 hardened target"
                 .into(),
         ),
-        Host::Linux => Err(
-            "--profile hardened is not implemented yet: there is no operator \
-seal backend or validated isolation installer; run the default development profile"
-                .into(),
-        ),
+        // Linux serves it only if every isolation control holds. The daemon
+        // runs `install::enforce` before it touches anything (ADR 0030).
+        Host::Linux => Ok(()),
     }
 }
 
@@ -211,9 +209,8 @@ mod tests {
     }
 
     #[test]
-    fn the_hardened_profile_is_not_implemented_on_linux_either() {
-        let e = check_profile(Host::Linux, Profile::Hardened).unwrap_err();
-        assert!(e.contains("not implemented"), "{e}");
+    fn the_hardened_profile_passes_the_platform_check_on_linux_and_the_installer_decides() {
+        assert!(check_profile(Host::Linux, Profile::Hardened).is_ok());
     }
 
     #[test]

@@ -32,6 +32,7 @@ These records are **proposed implementation decisions**, not evidence of impleme
 | [0027](0027-fencing-wired-into-daemon-and-restore.md) | Writer fencing wired into the daemon and restore: restore starts fenced, the daemon serves nothing until evidence activates it, wire types 176 to 178, ccsd-ctl fence commands, old incarnation rejected after activation | Proposed | M5 |
 | [0028](0028-reproducible-artifacts-and-signed-manifest.md) | Reproducible artifacts: two builds in two directories match byte for byte, an Ed25519-signed manifest and a CycloneDX SBOM, `ccsd-ctl verify-artifacts` refuses by name, no real trust root | Proposed | M5 |
 | [0029](0029-seal-migration-wire-and-operator-restore.md) | Seal migration wire and ccsd-ctl, erase of the retired seal needs a quorum, restore under the operator seal with a new service instance, migration away from the operator seal refused by name | Proposed | M5 |
+| [0030](0030-isolation-install-and-hardened-startup.md) | Isolation install plan and check by control name, hardened startup aborts when one fails and never runs as development. |
 
 | [0032](0032-complete-audit-deadline-gates-and-restart-shipping.md) | Complete audit deadline gates and restart shipping: renewal, secret release, provider mint, key and typed signing refused with code 22 after 60 s, an enumeration test, earlier epochs shipped from the sink's retained head, the verifier asks core for each epoch's key, wire types 210 to 212, audit actions 110 and 111 | Proposed | M5 |
 

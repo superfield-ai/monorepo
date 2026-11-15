@@ -39,7 +39,7 @@ Enrolled approvers are assumed independent, their clients display the bytes actu
 
 ## Local process isolation
 
-Linux is the first hardened target. The installer must establish core and service UIDs, core-owned socket/store directories, no capabilities for guards, restricted mounts, no writable executable locations, and allowlisted network paths. Syscall profiles are derived from tested behavior. Failing to establish a required control aborts hardened startup; the program must not silently continue in development mode. Do not silently change global host sysctls; report and document prerequisites.
+Linux is the first hardened target. The installer must establish core and service UIDs, core-owned socket/store directories, no capabilities for guards, restricted mounts, no writable executable locations, and allowlisted network paths. Syscall profiles are derived from tested behavior. Failing to establish a required control aborts hardened startup; the program must not silently continue in development mode. Do not silently change global host sysctls; report and document prerequisites. [ADR 0030](adr/0030-isolation-install-and-hardened-startup.md) implements the check, the plan and the hardened start gate, with its limits.
 
 Executable hashing must read the pinned executable object through a readable descriptor, not hash a pathname or attempt to read an O_PATH descriptor. Even a correct hash is only attribution evidence absent enforced anti-injection controls. Linux-specific mechanisms require runtime capability checks, not assumptions based only on a kernel version string.
 
