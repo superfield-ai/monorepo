@@ -4442,4 +4442,6 @@ The only way to stop the join is a job namespace owned by a kuid the invoking us
 - Or an LSM rule from the grant profile that denies `ptrace (readby)` on the job's confined processes. The code comment in `ns/mod.rs` and G-6 record that `profile_tracee_perm` skips unconfined tracers, so this is not expected to bind the same-uid host process.
 - Or accept the narrower boundary: a same-uid host process can reach a job namespace, and G-6 and risk are changed to say so, by the owner by name in the engineering strategy owner decisions.
 
+**Decided 15 November 2026: the narrower boundary is accepted** (see "FastEnv same-uid job namespace boundary" in `docs/engineering-strategy.md` section 5). The first and third options above are taken in sequence: the boundary is accepted now, and `fastenv-job-namespace-from-subordinate-uid` owns the first option. `grant_host_a_same_uid_process_joining_a_job_namespace` stays failing on the grant host as the pin of the gap, and is the test that must pass when that feature lands.
+
 Held today and tested: `grant_host_the_launcher_and_its_pid1_are_unreachable_to_a_same_uid_process` passes. Still failing, as the isolation gap: `grant_host_a_same_uid_process_joining_a_job_namespace`. The exec'd-twice and nested-scope variants were not added, because they cannot pass before the decision above.
