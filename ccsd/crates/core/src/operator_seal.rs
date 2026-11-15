@@ -974,6 +974,27 @@ impl OperatorSeal {
         self.rpc(OP_REVOKE, vec![]).map(|_| ())
     }
 
+    /// Reads the registry state back through a probe seal. `true` only when
+    /// the service refuses this instance as revoked or unknown
+    /// (`AuthorizationDenied`). A live instance answers a probe bound to a
+    /// store it does not hold with `InvalidBinding`, and a service that does
+    /// not check answers `Ok`: both are `false`. A service that cannot be
+    /// reached is an error, never `true` (ADR 0019).
+    pub fn confirm_revoked(&self) -> Result<bool, SealError> {
+        let probe = Binding {
+            store_id: [0xEE; 16],
+            store_incarnation: u64::MAX,
+            key_id: [0xEE; 16],
+            epoch: self.epoch,
+            config_digest: self.digest,
+        };
+        match self.seal(b"revoke-probe", &probe) {
+            Err(SealError::AuthorizationDenied) => Ok(true),
+            Ok(_) | Err(SealError::InvalidBinding) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Sends one request. Returns the decoded response when its status is 0.
     fn rpc(&self, op: u8, args: Vec<Value>) -> Result<Value, SealError> {
         let mut req = vec![codec::uint(u64::from(op)), codec::bytes(&self.instance)];

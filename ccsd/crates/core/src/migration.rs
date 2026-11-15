@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::audit::OUTCOME_ALLOWED_DEVELOPMENT_RESET;
+use crate::audit::{OUTCOME_ALLOWED_DEVELOPMENT_RESET, OUTCOME_ERASE_INCOMPLETE};
 use crate::codec;
 use crate::journal::{
     MIGRATION_ABORTED, MIGRATION_ACTIVATED, MIGRATION_BEGUN, MIGRATION_ERASED, MIGRATION_EXPORTED,
@@ -123,21 +123,38 @@ impl Replay {
     }
 }
 
+/// Why a crypto-erase did not finish. The journal's `ERASED` stands, the store
+/// stays erased, and no erase receipt is issued until a retry completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EraseIncomplete {
+    /// The seal service did not confirm the revoke: it was down, it refused,
+    /// or a probe seal under this instance was not refused.
+    SealRevoke,
+    /// The vault or the software KEK file is still on disk.
+    Unlink,
+}
+
 /// Removes what a crypto-erase removes. Idempotent: the journal's `ERASED`
-/// comes first, and every start finishes an erase a crash interrupted.
-pub(super) fn finish_erase(cfg: &Config) {
-    let _ = fs::remove_file(cfg.dir.join(VAULT_FILE));
-    let _ = fs::remove_file(cfg.dir.join(VAULT_NEW_FILE));
+/// comes first, and every start finishes an erase a crash interrupted. Under
+/// the operator seal service it reports success only after reading the
+/// registry state back (ADR 0019). The software KEK path reports a file that
+/// stayed.
+pub(super) fn finish_erase(cfg: &Config) -> Result<(), EraseIncomplete> {
+    let mut out = Ok(());
+    for name in [VAULT_FILE, VAULT_NEW_FILE] {
+        let p = cfg.dir.join(name);
+        if fs::remove_file(&p).is_err() && p.exists() {
+            out = Err(EraseIncomplete::Unlink);
+        }
+    }
     #[cfg(test)]
     if cfg.migration_crash == Some("erase_after_vault") {
-        return;
+        return out;
     }
     // Under the operator seal service the KEK is not here: revoke this
     // instance at the service, so the vault can never be unwrapped again.
-    if cfg.seal_service.is_some() {
-        if let Some(seal) = super::custody::open_seal_for_erase(cfg) {
-            let _ = seal.revoke();
-        }
+    if cfg.seal_service.is_some() && !revoke_confirmed(cfg) {
+        out = Err(EraseIncomplete::SealRevoke);
     }
     let kek = cfg.kek_dir.join(KEK_FILE);
     if let Ok(meta) = fs::metadata(&kek) {
@@ -146,10 +163,40 @@ pub(super) fn finish_erase(cfg: &Config) {
             let _ = f.write_all(&vec![0u8; meta.len() as usize]);
             let _ = f.sync_all();
         }
-        let _ = fs::remove_file(&kek);
+        if fs::remove_file(&kek).is_err() && kek.exists() {
+            out = out.and(Err(EraseIncomplete::Unlink));
+        }
     }
     if let Ok(d) = fs::File::open(&cfg.dir) {
         let _ = d.sync_all();
+    }
+    out
+}
+
+/// Revokes this instance at the service and reads the registry state back.
+fn revoke_confirmed(cfg: &Config) -> bool {
+    #[cfg(test)]
+    if cfg.defeat_erase_ignores_revoke {
+        return true;
+    }
+    let Some(seal) = super::custody::open_seal_for_erase(cfg) else {
+        return false;
+    };
+    // An unknown instance answers the revoke with a refusal: the probe below
+    // decides, because an unknown instance unwraps nothing either.
+    let _ = seal.revoke();
+    matches!(seal.confirm_revoked(), Ok(true))
+}
+
+impl Inner {
+    /// Records an erase that did not finish, or the retry that finished it.
+    /// The record is best effort: the refusal is what the caller sees.
+    fn audit_erase(&mut self, uid: u32, outcome: u16, digest: [u8; 32]) {
+        let Ok(now) = self.now() else { return };
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(uid, AuditAction::MigrationErase, [0; 16], epoch, outcome)
+            .with_detail(digest);
+        let _ = self.commit(Event::AuditOnly { time: now }, Some(meta));
     }
 }
 
@@ -534,7 +581,7 @@ impl Runtime {
                 now,
             )?;
             g.migration = MigState::Erased(id, vault.content_digest());
-            finish_erase(&g.cfg);
+            let _ = finish_erase(&g.cfg);
             g.vault = None;
             g.seal = None;
         }
@@ -574,8 +621,12 @@ impl Runtime {
         g.vault = None;
         g.seal = None;
         g.crash_at("erase_after_journal")?;
-        finish_erase(&g.cfg);
+        let erased = finish_erase(&g.cfg);
         g.crash_at("erase_after_vault")?;
+        if erased.is_err() {
+            g.audit_erase(uid, OUTCOME_ERASE_INCOMPLETE, digest);
+            return Err(vf(VaultFault::EraseIncomplete));
+        }
         Ok(signed(
             &mac,
             DOMAIN_ERASED,
@@ -590,7 +641,7 @@ impl Runtime {
         uid: u32,
         activation_receipt: &[u8],
     ) -> Result<Vec<u8>, Refusal> {
-        let g = self.guard()?;
+        let mut g = self.guard()?;
         g.require_admin(uid)?;
         let MigState::Erased(id, digest) = g.migration else {
             return Err(mismatch());
@@ -599,6 +650,12 @@ impl Runtime {
         let (d, inc, n) = open_receipt(&mac, DOMAIN_RECEIVED, &id, activation_receipt)?;
         if d != digest {
             return Err(mismatch());
+        }
+        // The receipt says the old secrets are gone: retry what a failed erase
+        // left, and issue it only when the revoke is observed.
+        if finish_erase(&g.cfg).is_err() {
+            g.audit_erase(uid, OUTCOME_ERASE_INCOMPLETE, digest);
+            return Err(vf(VaultFault::EraseIncomplete));
         }
         Ok(signed(
             &mac,
@@ -811,3 +868,7 @@ impl Runtime {
 #[cfg(test)]
 #[path = "migration_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "migration_erase_tests.rs"]
+mod erase_tests;
