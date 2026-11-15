@@ -328,7 +328,7 @@ fn each_refusal_names_its_reason_and_issues_nothing() {
     let r = rig("refuse", record(&[]));
     let good = op(1);
     let reason = |res: Result<watcher_token::IssuedToken, String>| -> String {
-        res.err().expect("a token was granted that must be refused")
+        res.expect_err("a token was granted that must be refused")
     };
     let before = r.server.authority().usable_tokens_of_job(&good).len();
 
