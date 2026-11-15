@@ -405,6 +405,7 @@ fn run_journeys(contract: &Contract, surface: &Surface) -> JourneyFailures {
         chord_dir: contract.chord_dir.clone(),
         schema_json: contract.schema_json.clone(),
         capabilities_json: contract.capabilities_json.clone(),
+        allowed_origins: Vec::new(),
     }));
     let session = "vamp";
     let mut author = Actor::new(&state, "vamp-author");
