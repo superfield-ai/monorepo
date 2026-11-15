@@ -8,10 +8,14 @@
 //! detection, and public redaction") of the runtime architecture.
 //!
 //! What runs here, and what does not. ADR 0006 puts the adapters in a separate
-//! monitor process; this type is what that process runs. It is a library: no
-//! wire message starts it, the `ccsd` binary does not, and source registration
-//! is operator configuration (`Config::monitors` and
-//! `Config::mandatory_sources`), not the signed policy the ADR asks for.
+//! monitor process; this type is what that process runs. The `ccsd-monitor`
+//! binary runs it over a [`MonitorCore`] that is core's socket
+//! ([`crate::monitor_core::MonitorWire`], message types 92 to 97), and the
+//! daemon starts and supervises that process
+//! ([`crate::monitor_supervisor`]). The library and its tests run it over a
+//! `Runtime` in the same process. Source registration is operator
+//! configuration (`Config::monitors` and `Config::mandatory_sources`), not the
+//! signed policy the ADR asks for.
 //!
 //! The order of one pass is the whole point, and nothing may reorder it:
 //!
@@ -49,9 +53,8 @@ use ccsd_scanner::{Attribution, Detector, Finding};
 use crate::log_source::{
     Acked, Batch, Cursor, LogSource, Position, Receipt, SourceFault, SourceHealth, MAX_BATCH_BYTES,
 };
-use crate::runtime::{
-    CursorRecord, DenialAck, GapRecord, Incident, IncidentOutcome, Refusal, Runtime,
-};
+pub use crate::monitor_core::MonitorCore;
+use crate::runtime::{CursorRecord, DenialAck, GapRecord, Incident, IncidentOutcome, Refusal};
 
 pub use crate::log_source::Defeat;
 
@@ -81,6 +84,9 @@ pub enum MonitorError {
     Source(SourceFault),
     /// Core refused. Nothing was acknowledged.
     Core(Refusal),
+    /// Core's socket refused or could not be reached. Nothing was
+    /// acknowledged. The text is core's own refusal, or "transport".
+    Wire(String),
 }
 
 impl std::fmt::Display for MonitorError {
@@ -88,6 +94,7 @@ impl std::fmt::Display for MonitorError {
         match self {
             MonitorError::Source(s) => write!(f, "source: {s}"),
             MonitorError::Core(r) => write!(f, "core: {r:?}"),
+            MonitorError::Wire(r) => write!(f, "core socket: {r}"),
         }
     }
 }
@@ -134,7 +141,7 @@ pub struct Pass {
 
 /// The monitor worker over one source.
 pub struct Monitor<'a, S: LogSource> {
-    runtime: &'a Runtime,
+    runtime: &'a dyn MonitorCore,
     detector: Detector,
     source: S,
     uid: u32,
@@ -144,7 +151,12 @@ pub struct Monitor<'a, S: LogSource> {
 }
 
 impl<'a, S: LogSource> Monitor<'a, S> {
-    pub fn new(runtime: &'a Runtime, detector: Detector, source: S, monitor_uid: u32) -> Self {
+    pub fn new(
+        runtime: &'a dyn MonitorCore,
+        detector: Detector,
+        source: S,
+        monitor_uid: u32,
+    ) -> Self {
         Monitor {
             runtime,
             detector,
@@ -307,7 +319,6 @@ impl<'a, S: LogSource> Monitor<'a, S> {
     pub fn report(&self, health: &SourceHealth) -> Result<(), MonitorError> {
         self.runtime
             .report_source_health(self.uid, self.source.source_id(), health.is_healthy())
-            .map_err(MonitorError::Core)
     }
 
     /// Reads the source's health and reports it without reading any bytes.

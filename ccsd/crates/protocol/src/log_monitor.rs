@@ -9,9 +9,7 @@ use std::num::NonZeroU64;
 // Status: still a proposed *wire* shape. Since 29 October 2026 the behaviour exists as a
 // library in `ccsd-core` (`log_source.rs`, `monitor.rs`, `monitor_ops.rs`) and `ccsd-scanner`:
 // raw-spool access, scanning, durable incident and cursor records, attributable local denial
-// and the source freeze are implemented and tested there. Nothing here reaches them. No
-// message type in `message_type` carries a monitor source, batch, receipt or incident, the
-// shipped `ccsd` binary starts no monitor process, and source registration is operator
+// and the source freeze are implemented and tested there. Since 15 November 2026 message types 86 to 97 (`monitor_wire`) carry the incident reads and the monitor's cursor, incident, gap and health calls, and the `ccsd` binary starts a `ccsd-monitor` process. No message carries a source batch or receipt, and source registration is operator
 // configuration rather than the signed policy ADR 0006 asks for. The types below are the
 // shapes a later wire feature would encode, kept so the protocol crate records the intent;
 // they are not the library's own API, which is in `ccsd_core::log_source`.
