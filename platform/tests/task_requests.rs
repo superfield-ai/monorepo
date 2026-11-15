@@ -1389,6 +1389,37 @@ fn fastenv_bin() -> PathBuf {
 
 const REAL_PRINCIPAL: &str = "platform-worker";
 
+/// A spawned helper that is killed and reaped when this guard drops, so a start that fails leaves no process.
+/// `take` defuses it once a `RealFastenv` owns the process.
+struct Reaped(Option<Child>);
+
+impl Reaped {
+    fn new(c: Child) -> Reaped {
+        SPAWNED.with(|s| s.borrow_mut().push(c.id()));
+        Reaped(Some(c))
+    }
+    fn get(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+    fn take(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+thread_local! {
+    /// The pids `RealFastenv::start_waiting` spawned on this thread, for the test that checks a failed start leaves none.
+    static SPAWNED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A real `fastenv serve` with the installed launcher, its domain watchdog, the operator socket, the pinned image
 /// from a local authorized registry stand-in, and (when `capture` is set) the `capture` section.
 struct RealFastenv {
@@ -1417,6 +1448,12 @@ impl RealFastenv {
     /// `None` where this host delegates no cgroup subtree (the caller names that as not run).
     #[allow(clippy::zombie_processes)]
     fn start(tag: &str, capture: Option<u64>) -> Option<RealFastenv> {
+        Self::start_waiting(tag, capture, Duration::from_secs(30))
+    }
+
+    /// As `start`, with `wait` as the time the sockets have to appear (zero forces the no-sockets failure).
+    #[allow(clippy::zombie_processes)]
+    fn start_waiting(tag: &str, capture: Option<u64>, wait: Duration) -> Option<RealFastenv> {
         let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
         std::fs::create_dir_all(&base).unwrap();
         let dir = base.join(format!(
@@ -1462,33 +1499,38 @@ impl RealFastenv {
         }
         let cfg = dir.join("operator.json");
         std::fs::write(&cfg, config.to_string()).unwrap();
-        let watchdog = Command::new(fastenv_bin())
-            .arg("watchdog")
-            .arg("--wire-config")
-            .arg(&cfg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        // Each process is guarded right after its spawn: every early exit below kills and reaps it.
+        let watchdog = Reaped::new(
+            Command::new(fastenv_bin())
+                .arg("watchdog")
+                .arg("--wire-config")
+                .arg(&cfg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let v1 = dir.join("v1.sock");
         let operator = dir.join("op").join("operator").join("operator.sock");
-        let mut child = Command::new(fastenv_bin())
-            .arg("serve")
-            .arg("--wire-config")
-            .arg(&cfg)
-            .arg("--wire-socket")
-            .arg(&v1)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut child = Reaped::new(
+            Command::new(fastenv_bin())
+                .arg("serve")
+                .arg("--wire-config")
+                .arg(&cfg)
+                .arg("--wire-socket")
+                .arg(&v1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let until = std::time::Instant::now() + wait;
         while !(operator.exists() && v1.exists()) {
-            if let Some(st) = child.try_wait().unwrap() {
+            if let Some(st) = child.get().try_wait().unwrap() {
                 let mut err = String::new();
-                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                let _ = child.get().stderr.take().unwrap().read_to_string(&mut err);
                 if err.contains("delegated") {
                     eprintln!(
                         "not run: a real fastenv serve needs a delegated cgroup subtree: {err}"
@@ -1499,9 +1541,9 @@ impl RealFastenv {
                 panic!("fastenv serve exited {st}: {err}");
             }
             if std::time::Instant::now() >= until {
-                let _ = child.kill();
+                let _ = child.get().kill();
                 let mut err = String::new();
-                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                let _ = child.get().stderr.take().unwrap().read_to_string(&mut err);
                 panic!("fastenv serve opened no sockets: {err}");
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1522,8 +1564,8 @@ impl RealFastenv {
         let volumes = dir.join("vols");
         std::fs::create_dir_all(&volumes).unwrap();
         Some(RealFastenv {
-            child,
-            watchdog,
+            child: child.take(),
+            watchdog: watchdog.take(),
             dir,
             v1,
             operator,
@@ -1648,4 +1690,26 @@ fn defeat_run_real_fastenv_with_no_capture_section_the_public_task_log_holds_no_
         "{:?}",
         r.log
     );
+}
+
+#[test]
+fn a_real_fastenv_start_that_fails_leaves_no_watchdog_or_serve_process() {
+    if std::env::var_os("FASTENV_HOST_GRANT").is_none() {
+        eprintln!("not run: FASTENV_HOST_GRANT is not set");
+        return;
+    }
+    SPAWNED.with(|s| s.borrow_mut().clear());
+    let r = std::panic::catch_unwind(|| {
+        RealFastenv::start_waiting("leak", Some(1 << 20), Duration::ZERO).is_some()
+    });
+    assert!(r.is_err(), "the forced failure must fail the start: {r:?}");
+    let pids = SPAWNED.with(|s| s.borrow().clone());
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    for pid in pids {
+        // kill -0 on the exact pid: a reaped child has no /proc entry.
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "pid {pid} is still alive"
+        );
+    }
 }
