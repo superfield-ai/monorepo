@@ -77,23 +77,10 @@ impl Config {
                 _ => return Err(format!("{KEEP_ENV} must be a whole number from 1 to 1000")),
             },
         };
-        let offhost_keep = match std::env::var(OFFHOST_KEEP_ENV) {
-            Err(_) => None,
-            Ok(v) => match v.parse::<usize>() {
-                Ok(n) if (1..=1000).contains(&n) => Some(n),
-                _ => {
-                    return Err(format!(
-                        "{OFFHOST_KEEP_ENV} must be a whole number from 1 to 1000"
-                    ))
-                }
-            },
-        };
-        if offhost_keep.is_some() && std::env::var_os(crate::offhost_copy::DEST_ENV).is_none() {
-            return Err(format!(
-                "{OFFHOST_KEEP_ENV} is set but {} is not",
-                crate::offhost_copy::DEST_ENV
-            ));
-        }
+        let offhost_keep = parse_offhost_keep(
+            std::env::var(OFFHOST_KEEP_ENV).ok().as_deref(),
+            std::env::var_os(crate::offhost_copy::DEST_ENV).is_some(),
+        )?;
         let key_path = std::env::var_os(crate::backup::KEY_ENV)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -121,6 +108,28 @@ impl Config {
             offhost_keep,
         }))
     }
+}
+
+/// Check `PLATFORM_BACKUP_OFFHOST_KEEP` whole. Unset is `None`. It needs an off-host destination to act on.
+fn parse_offhost_keep(raw: Option<&str>, has_destination: bool) -> Result<Option<usize>, String> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    let n = match v.parse::<usize>() {
+        Ok(n) if (1..=1000).contains(&n) => n,
+        _ => {
+            return Err(format!(
+                "{OFFHOST_KEEP_ENV} must be a whole number from 1 to 1000"
+            ))
+        }
+    };
+    if !has_destination {
+        return Err(format!(
+            "{OFFHOST_KEEP_ENV} is set but {} is not",
+            crate::offhost_copy::DEST_ENV
+        ));
+    }
+    Ok(Some(n))
 }
 
 fn now_ms() -> u128 {
@@ -766,25 +775,15 @@ mod tests {
 
     #[test]
     fn a_bad_offhost_keep_stops_startup() {
-        // This is the only test that reads these variables.
-        let base = std::env::temp_dir().join(format!("platform-keepenv-{}", std::process::id()));
-        std::env::set_var(INTERVAL_ENV, "60");
-        std::env::set_var(DIR_ENV, &base);
+        // from_env returns this error with `?`, so a bad value stops the server at startup.
         for bad in ["0", "1001", "x", "-1", ""] {
-            std::env::set_var(OFFHOST_KEEP_ENV, bad);
-            match Config::from_env() {
-                Err(e) => assert!(e.contains(OFFHOST_KEEP_ENV), "{bad}: {e}"),
-                Ok(_) => panic!("{bad:?} was accepted"),
-            }
+            let e = parse_offhost_keep(Some(bad), true).unwrap_err();
+            assert!(e.contains(OFFHOST_KEEP_ENV), "{bad}: {e}");
         }
-        std::env::remove_var(crate::offhost_copy::DEST_ENV);
-        std::env::set_var(OFFHOST_KEEP_ENV, "3");
-        match Config::from_env() {
-            Err(e) => assert!(e.contains(crate::offhost_copy::DEST_ENV), "{e}"),
-            Ok(_) => panic!("a keep with no destination was accepted"),
-        }
-        std::env::remove_var(OFFHOST_KEEP_ENV);
-        std::env::remove_var(INTERVAL_ENV);
-        std::env::remove_var(DIR_ENV);
+        let e = parse_offhost_keep(Some("3"), false).unwrap_err();
+        assert!(e.contains(crate::offhost_copy::DEST_ENV), "{e}");
+        assert_eq!(parse_offhost_keep(None, true), Ok(None));
+        assert_eq!(parse_offhost_keep(Some("1"), true), Ok(Some(1)));
+        assert_eq!(parse_offhost_keep(Some("1000"), true), Ok(Some(1000)));
     }
 }
