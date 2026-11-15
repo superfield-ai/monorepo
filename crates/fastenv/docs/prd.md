@@ -77,7 +77,7 @@ isolation here" motivation is refuted for the joiner path), but the decision
 stands: the grant still buys fastenv a controlled, hardened, auditable launcher
 (`fastenv-ns`, static, AppArmor-pinned, non-dumpable from before the `uid_map`
 write, and unattachable by a job payload or by a process that is not an
-ancestor, G-6 as narrowed by the 28 October 2026 grant-host run) instead of
+ancestor, G-6 as narrowed by the 28 October 2026 grant-host run, and not a barrier against a same-uid host process that joins a job payload's user namespace, accepted 15 November 2026, see G-6) instead of
 this ad-hoc route, and OD-5 was never recorded as resting on that premise
 alone. N-6 (no weaker tier) and the 25 October 2026 trusted-tier rejection are
 unaffected: the joiner route is a HOST property available to any same-uid
