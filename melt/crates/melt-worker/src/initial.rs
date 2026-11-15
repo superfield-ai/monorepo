@@ -101,7 +101,6 @@ impl InitialTask {
     pub fn from_config(c: &Config) -> Result<Option<InitialTask>, InitialTaskError> {
         match c.require(ENV_INITIAL_TASK) {
             Err(_) => Ok(None),
-            Ok(v) if v.is_empty() => Ok(None),
             Ok(v) => InitialTask::parse(v).map(Some),
         }
     }

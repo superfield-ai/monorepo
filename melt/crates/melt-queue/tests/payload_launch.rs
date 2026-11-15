@@ -364,6 +364,7 @@ use melt_queue::payload::{PayloadSource, StoredPayload};
 /// One payload per task id, made from a seed. `declared` overrides the SHA-256 it declares, and `hook` runs once at
 /// `hook_at` bytes of the body (to expire a lease mid-stream).
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 struct MemSource {
     entries: Mutex<std::collections::HashMap<String, (u64, u64, Option<String>)>>,
     hook: Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>>,

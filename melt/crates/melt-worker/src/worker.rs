@@ -883,7 +883,6 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         self.payload_retry,
                     );
                     let defeat = self.defeat_handler_trace;
-                    let first_payload = first_payload;
                     std::thread::spawn(move || {
                         // Dropped last: the claim stays in the activity report until the permit is back.
                         let _permit = permit;
@@ -1342,6 +1341,7 @@ fn process_with<A: Api, H: Handler>(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_task<A: Api, H: Handler>(
     api: &A,
     handler: &H,

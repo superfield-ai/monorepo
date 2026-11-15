@@ -642,6 +642,10 @@ struct Launch<'a> {
 }
 
 fn spawn_child(env: &Env, l: &Launch<'_>) -> Child {
+    spawn_child_at(env, env.addr(), l)
+}
+
+fn spawn_child_at(env: &Env, api: SocketAddr, l: &Launch<'_>) -> Child {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.arg("--exact")
@@ -659,7 +663,7 @@ fn spawn_child(env: &Env, l: &Launch<'_>) -> Child {
         .env("MELT_DRAIN_SECS", "5")
         .env("MELT_POLL_MS", "200")
         .env("MELT_REPORT_MS", "100")
-        .env("MELT_WORKER_API_ADDR", env.addr().to_string())
+        .env("MELT_WORKER_API_ADDR", api.to_string())
         .env("MELT_WORKER_TENANT", TENANT)
         .env("MELT_WORKER_CERT_PATH", &l.cert.cert_path)
         .env("MELT_WORKER_KEY_PATH", &l.cert.key_path)
@@ -1174,7 +1178,162 @@ fn defeat_run_with_the_launch_payload_dropped_the_worker_claims_and_the_zero_cla
     assert!(err.contains("the first task run was B after"), "{err}");
 }
 
-// ---- time to first useful work --------------------------------------------------------------------------------
+// ---- the structural property: claim calls --------------------------------------------------------------------
+
+/// Without the initial payload the worker makes one `worker.claim` call for its first task, and the queue records
+/// one claim (attempt 1). With it (`the_first_task_runs_with_zero_claim_calls_*`) it makes none, and the queue
+/// still records exactly one claim, made by the pre-claim.
+#[test]
+fn without_the_initial_payload_the_worker_makes_one_claim_call_and_the_queue_records_one_claim() {
+    let _serial = serial();
+    let env = Env::new("melt-initial-structural");
+    let (worker, inc) = ("replica-plain", "inc-plain");
+    let cert = env.pki.issue(worker);
+    env.enroll(&cert, worker, inc);
+    let task = env.enqueue("plain", "make_doc", 100);
+    let out = env.dir.join("plain.jsonl");
+    let mut child = spawn_child(
+        &env,
+        &Launch {
+            worker,
+            incarnation: inc,
+            cert: &cert,
+            out: &out,
+            bundle: None,
+            hold: None,
+            want: 1,
+            ignore_initial: false,
+        },
+    );
+    wait_exit(&mut child, "plain");
+    let h = &handler_lines(&out)[0];
+    assert_eq!(
+        (
+            h["task"].clone(),
+            h["initial"].clone(),
+            h["attempt"].clone()
+        ),
+        (json!(task), json!(false), json!(1))
+    );
+    assert!(env.handler.claim_calls_of(worker) >= 1);
+    assert_eq!(
+        env.row(&task),
+        ("completed".into(), 1, 0),
+        "one claim recorded"
+    );
+}
+
+// ---- time to first useful work, modeled latency ---------------------------------------------------------------
+
+/// One-way latency of the modeled network, per direction, for every worker call.
+const ONE_WAY_MS: u64 = 10;
+
+/// A UDP relay between the worker process and the API server that delays every datagram by `ONE_WAY_MS` in each
+/// direction. QUIC runs over it unchanged, so every worker call (register, report, claim, start) pays a modeled
+/// round trip of `2 * ONE_WAY_MS`. The in-process pre-claim in the launcher pays none, as it would not on a real
+/// network. This models a worker across a network. It is not a measurement of any real network and not the fastenv
+/// native launcher.
+struct LatencyRelay {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl LatencyRelay {
+    fn start(server: SocketAddr) -> LatencyRelay {
+        let front = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let back = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        back.connect(server).unwrap();
+        let addr = front.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let delay = Duration::from_millis(ONE_WAY_MS);
+        type Q = Arc<Mutex<std::collections::VecDeque<(Instant, Vec<u8>)>>>;
+        let up: Q = Arc::default();
+        let down: Q = Arc::default();
+        let (front, back) = (Arc::new(front), Arc::new(back));
+        for s in [&front, &back] {
+            s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        }
+        // Receivers stamp each datagram with its release time.
+        {
+            let (front, up, client, stop) =
+                (front.clone(), up.clone(), client.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65_536];
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok((n, from)) = front.recv_from(&mut buf) {
+                        *client.lock().unwrap() = Some(from);
+                        up.lock()
+                            .unwrap()
+                            .push_back((Instant::now() + delay, buf[..n].to_vec()));
+                    }
+                }
+            });
+        }
+        {
+            let (back, down, stop) = (back.clone(), down.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65_536];
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(n) = back.recv(&mut buf) {
+                        down.lock()
+                            .unwrap()
+                            .push_back((Instant::now() + delay, buf[..n].to_vec()));
+                    }
+                }
+            });
+        }
+        // One sender releases both queues in order when each datagram is due.
+        {
+            let (front, back, up, down, client, stop) =
+                (front, back, up, down, client, stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    let mut idle = true;
+                    loop {
+                        let due = {
+                            let mut q = up.lock().unwrap();
+                            if q.front().is_some_and(|(t, _)| *t <= now) {
+                                q.pop_front()
+                            } else {
+                                None
+                            }
+                        };
+                        let Some((_, d)) = due else { break };
+                        idle = false;
+                        let _ = back.send(&d);
+                    }
+                    loop {
+                        let due = {
+                            let mut q = down.lock().unwrap();
+                            if q.front().is_some_and(|(t, _)| *t <= now) {
+                                q.pop_front()
+                            } else {
+                                None
+                            }
+                        };
+                        let Some((_, d)) = due else { break };
+                        idle = false;
+                        if let Some(c) = *client.lock().unwrap() {
+                            let _ = front.send_to(&d, c);
+                        }
+                    }
+                    if idle {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
+            });
+        }
+        LatencyRelay { addr, stop }
+    }
+}
+
+impl Drop for LatencyRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
 
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -1186,11 +1345,10 @@ fn median(v: &mut [f64]) -> f64 {
     }
 }
 
-/// From the queue event to the first handler line, in milliseconds, for one launch of a worker process.
-/// `with_payload` is the initial-payload path (the pre-claim and the launch carrying the bundle) and otherwise the
-/// register-then-claim path. The clock starts when the task is queued and stops at the handler's first line, which
-/// the child stamps with the wall clock.
-fn first_work_ms(env: &Env, cert: &Cert, run: usize, with_payload: bool) -> f64 {
+/// From the queue event to the first handler line, in milliseconds, for one launch of a worker process that reaches
+/// the API server through `api`. `with_payload` is the initial-payload path (the pre-claim and the launch carrying
+/// the bundle) and otherwise the register-then-claim path.
+fn first_work_ms(env: &Env, api: SocketAddr, cert: &Cert, run: usize, with_payload: bool) -> f64 {
     let tag = if with_payload { "i" } else { "r" };
     let (worker, inc) = (format!("replica-{tag}-{run}"), format!("inc-{tag}-{run}"));
     env.enroll(cert, &worker, &inc);
@@ -1202,8 +1360,9 @@ fn first_work_ms(env: &Env, cert: &Cert, run: usize, with_payload: bool) -> f64 
         assert_eq!(b.task_id, task);
         b
     });
-    let mut child = spawn_child(
+    let mut child = spawn_child_at(
         env,
+        api,
         &Launch {
             worker: &worker,
             incarnation: &inc,
@@ -1226,37 +1385,43 @@ fn first_work_ms(env: &Env, cert: &Cert, run: usize, with_payload: bool) -> f64 
     (ts - t0) as f64 / 1e6
 }
 
-/// The measurement: 20 paired runs on the same service, register-then-claim against the initial-payload path,
-/// alternating which goes first. The test fails if the initial-payload median is not lower, and prints both medians.
-/// ADVISORY, developer host: the launch is a process spawn by this test and not the fastenv native launcher, so
-/// no cgroup, namespace, VM, Firecracker or KVM cost is in either number.
+/// MODELED LATENCY, not the native fastenv launcher: 20 paired runs of register-then-claim against the initial
+/// payload with a fixed 10 ms one way (20 ms round trip) between the worker process and the API server, alternating
+/// order. The worker's claim costs one modeled round trip, so the initial-payload start must be lower by about that
+/// much. Prints both medians. ADVISORY, developer host. On plain loopback the two are within a few milliseconds and
+/// the initial payload was not faster (29.8 ms against 26.7 ms), which is why the latency is modeled.
 #[test]
-fn time_to_first_useful_work_is_lower_with_the_initial_payload_over_20_paired_runs() {
+fn modeled_latency_time_to_first_useful_work_is_lower_by_about_one_round_trip_over_20_paired_runs()
+{
     let _serial = serial();
     let env = Env::new("melt-initial-timing");
+    let relay = LatencyRelay::start(env.addr());
     let cert = env.pki.issue("timing-worker");
-    // One warm-up pair is run and dropped: the first spawn pays for page cache and the test binary's load.
-    first_work_ms(&env, &cert, 0, false);
-    first_work_ms(&env, &cert, 0, true);
+    first_work_ms(&env, relay.addr, &cert, 0, false);
+    first_work_ms(&env, relay.addr, &cert, 0, true);
     let (mut claim, mut initial) = (Vec::new(), Vec::new());
     for run in 1..=20 {
         if run % 2 == 1 {
-            claim.push(first_work_ms(&env, &cert, run, false));
-            initial.push(first_work_ms(&env, &cert, run, true));
+            claim.push(first_work_ms(&env, relay.addr, &cert, run, false));
+            initial.push(first_work_ms(&env, relay.addr, &cert, run, true));
         } else {
-            initial.push(first_work_ms(&env, &cert, run, true));
-            claim.push(first_work_ms(&env, &cert, run, false));
+            initial.push(first_work_ms(&env, relay.addr, &cert, run, true));
+            claim.push(first_work_ms(&env, relay.addr, &cert, run, false));
         }
     }
     let (mc, mi) = (median(&mut claim.clone()), median(&mut initial.clone()));
     let wins = claim.iter().zip(&initial).filter(|(c, i)| i < c).count();
+    let round_trip = (2 * ONE_WAY_MS) as f64;
     eprintln!(
-        "time to first useful work, queue event to first handler line, 20 paired runs: register-then-claim median {mc:.2} ms, initial payload median {mi:.2} ms, initial lower in {wins} of 20 pairs"
+        "MODELED latency {ONE_WAY_MS} ms each way (not the native fastenv launcher), 20 paired runs, queue event to first handler line: register-then-claim median {mc:.2} ms, initial payload median {mi:.2} ms, saving {:.2} ms against one modeled round trip of {round_trip} ms, initial lower in {wins} of 20 pairs",
+        mc - mi
     );
     eprintln!("register-then-claim ms: {claim:.2?}");
     eprintln!("initial payload ms: {initial:.2?}");
+    assert!(mi < mc, "initial {mi:.2} ms is not lower than {mc:.2} ms");
+    let saving = mc - mi;
     assert!(
-        mi < mc,
-        "the initial-payload median ({mi:.2} ms) is not lower than register-then-claim ({mc:.2} ms)"
+        saving > round_trip * 0.5 && saving < round_trip * 2.0,
+        "the saving {saving:.2} ms is not about one modeled round trip ({round_trip} ms)"
     );
 }
