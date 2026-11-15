@@ -305,6 +305,17 @@ pub enum Event {
         recipient: [u8; 32],
         payload: Vec<u8>,
     },
+    /// A restore carried the team state of the prior incarnation into this
+    /// one (ADR 0005). `roster` is the canonical roster. `policy` is the
+    /// canonical team policy that governed, or empty when no team policy did.
+    /// Journal type 26. Replay rebuilds the roster and the team mode, so a
+    /// restored team store stays a team store.
+    TeamCarried {
+        time: u64,
+        prior_incarnation: u64,
+        roster: Vec<u8>,
+        policy: Vec<u8>,
+    },
 }
 
 /// A hit on a known lease's fingerprint: it denies.
@@ -345,6 +356,8 @@ pub const VAULT_ROTATION_STAGE: u8 = 5;
 pub const VAULT_ROTATION_ACTIVATE: u8 = 6;
 /// A rotation erased a candidate or a retiring version.
 pub const VAULT_ROTATION_ERASE: u8 = 7;
+/// A team roster or team policy change re-stamped the vault's team anchor.
+pub const VAULT_TEAM: u8 = 8;
 
 impl Event {
     pub fn time(&self) -> u64 {
@@ -371,7 +384,8 @@ impl Event {
             | Event::MonitorCursor { time, .. }
             | Event::MonitorGap { time, .. }
             | Event::RotationStep { time, .. }
-            | Event::TeamApproval { time, .. } => *time,
+            | Event::TeamApproval { time, .. }
+            | Event::TeamCarried { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -700,6 +714,18 @@ impl Event {
                 bytes(recipient),
                 bytes(payload),
             ]),
+            Event::TeamCarried {
+                time,
+                prior_incarnation,
+                roster,
+                policy,
+            } => array(vec![
+                uint(26),
+                uint(*time),
+                uint(*prior_incarnation),
+                bytes(roster),
+                bytes(policy),
+            ]),
         }
     }
 
@@ -901,6 +927,12 @@ impl Event {
                 signers: f.u8()?,
                 recipient: f.fixed()?,
                 payload: f.blob(crate::approval::MAX_APPROVAL_PAYLOAD)?.to_vec(),
+            },
+            26 => Event::TeamCarried {
+                time: f.u64()?,
+                prior_incarnation: f.u64()?,
+                roster: f.blob(crate::approval::MAX_APPROVAL_PAYLOAD)?.to_vec(),
+                policy: f.blob(crate::policy::MAX_POLICY_BYTES)?.to_vec(),
             },
             _ => return Err(CodecError::Shape),
         };
