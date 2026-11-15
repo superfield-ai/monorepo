@@ -271,6 +271,10 @@ pub struct WorkerApiHandler {
     payload: PayloadState,
     app_ops: RwLock<HashMap<String, AppOp>>,
     telemetry: TelemetryState,
+    /// Calls received per operation name, and `worker.claim` calls per bound worker id. A test reads them to show a
+    /// worker ran its first task with no claim round trip ([`WorkerApiHandler::op_calls`]).
+    op_calls: Mutex<HashMap<String, u64>>,
+    claims_by_worker: Mutex<HashMap<String, u64>>,
 }
 
 /// The `worker.telemetry` side of the handler.
@@ -417,7 +421,29 @@ impl WorkerApiHandler {
             payload: PayloadState::default(),
             app_ops: RwLock::new(HashMap::new()),
             telemetry: TelemetryState::default(),
+            op_calls: Mutex::new(HashMap::new()),
+            claims_by_worker: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How many calls of operation `op` (such as [`OP_CLAIM`]) this handler has received, whatever their outcome.
+    pub fn op_calls(&self, op: &str) -> u64 {
+        self.op_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(op)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// How many `worker.claim` calls the bound worker `worker_id` has made (after its caller binding passed).
+    pub fn claim_calls_of(&self, worker_id: &str) -> u64 {
+        self.claims_by_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(worker_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Install the sink `worker.telemetry` writes into: normally `melt_telemetry::exporter::Exporter` over the
@@ -913,6 +939,12 @@ impl WorkerApiHandler {
         };
         // The target of a controller or enrollment op. A worker op never reads it: its scope is the certificate's.
         let scope = body_scope(&req);
+        *self
+            .op_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(head.op.clone())
+            .or_insert(0) += 1;
 
         match head.op.as_str() {
             OP_REGISTER => self.handle_register(&peer, &req),
@@ -1134,6 +1166,12 @@ impl WorkerApiHandler {
             Ok(b) => b,
             Err(resp) => return resp,
         };
+        *self
+            .claims_by_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(bound.worker_id.clone())
+            .or_insert(0) += 1;
         let Some(claim_secs) = req
             .get("claim_secs")
             .and_then(Value::as_u64)
@@ -2067,6 +2105,12 @@ impl WorkerApiHandler {
     /// Serve one `worker.payload_read` call. See the module documentation and `crate::payload`. Every refusal is a
     /// JSON reply sent before any payload byte. A failure after the first byte resets the stream.
     pub fn handle_payload_read(&self, peer: Peer, body: &[u8], reply: &mut ReplyStream) {
+        *self
+            .op_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(OP_PAYLOAD_READ.to_owned())
+            .or_insert(0) += 1;
         match self.open_payload_read(peer, body) {
             Err((status, resp)) => {
                 let _ = reply.respond(status, &resp);
@@ -2417,6 +2461,196 @@ fn valid_app_op_name(s: &str) -> bool {
         && b.iter().all(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
         })
+}
+
+/// The most bytes of payload a launch carries inline in `MELT_INITIAL_TASK`: 64 KiB. Linux caps one environment
+/// string at 128 KiB (`MAX_ARG_STRLEN`), and 64 KiB of payload is about 87 KiB after base64, which leaves room for
+/// the task id, the token, the name and the task's row payload. A larger payload is not inlined: the bundle names it
+/// and the worker reads it with `worker.payload_read`.
+pub const INITIAL_PAYLOAD_INLINE_MAX: usize = 65_536;
+
+/// The most bytes the whole `MELT_INITIAL_TASK` value may hold. It equals `fastenv::backend::LAUNCH_ENV_VALUE_MAX`
+/// (a test in melt-runtime pins the two together), so a bundle this server builds is one the provider admits.
+pub const LAUNCH_BUNDLE_MAX: usize = 120 * 1024;
+
+/// Why a launch carries no initial task. The task is never silently dropped or replaced: the launch continues as
+/// the default register-then-claim path, and the refusal is named in the launch outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    /// The bytes the source gave do not have the SHA-256 (or the length) it declared.
+    HashMismatch,
+    /// The payload (or the whole bundle) is over a bound: the server's payload bound, or the environment string.
+    OverBound,
+    /// This API server has no payload source, or the source holds no payload under the configured name.
+    NoSource,
+    /// No pending task was runnable, the one seen was taken first, or the worker id is registered already.
+    NoTask,
+}
+
+impl LaunchRefusal {
+    pub fn name(self) -> &'static str {
+        match self {
+            LaunchRefusal::HashMismatch => "hash_mismatch",
+            LaunchRefusal::OverBound => "over_bound",
+            LaunchRefusal::NoSource => "no_source",
+            LaunchRefusal::NoTask => "no_task",
+        }
+    }
+}
+
+/// What a launch carries to a worker: the pre-claimed task, its claim token and its payload, as the one string the
+/// worker reads from `MELT_INITIAL_TASK`. `value` holds the claim token and the inline bytes, so it is never
+/// printed ([`Debug`] redacts it) and never stored in the task row or a journal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchBundle {
+    pub task_id: String,
+    /// The `MELT_INITIAL_TASK` value: a JSON object, `{"v":1,"task":{...},"payload":{...}}`.
+    pub value: String,
+    /// SHA-256 of the payload the source declared, hex.
+    pub sha256: String,
+    /// True when the payload bytes ride in `value`. False when the worker must read them with `worker.payload_read`.
+    pub inline: bool,
+}
+
+impl std::fmt::Debug for LaunchBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchBundle")
+            .field("task_id", &self.task_id)
+            .field("value", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .field("inline", &self.inline)
+            .finish()
+    }
+}
+
+impl WorkerApiHandler {
+    /// Pre-claim the oldest runnable task of `agent_type` for the replica `worker_id`, resolve its payload `name`
+    /// through the [`PayloadSource`], and return the bundle a launch hands the worker
+    /// (`melt-initial-task-payload-at-launch`). It runs in process: the launcher asks the API server, and no wire op
+    /// is added.
+    ///
+    /// The order keeps a refusal from costing a task. The oldest task is only read first, its payload is opened and
+    /// checked (declared SHA-256 against the bytes, declared length against the bound), and only then does the
+    /// guarded claim of [`Queue::preclaim`] run, so a refused payload leaves the task pending. The pre-claim is the
+    /// same update a claim runs: the token, lease and attempt count are a claimed task's, and `worker.heartbeat`,
+    /// `complete`, `fail` and every claim proof keep their codes. A launch that is retried finds the pre-claim
+    /// the replica already holds and returns the same bundle, never a second task. A worker that dies before its
+    /// first heartbeat lets the lease expire and the sweep return the task once (one failure).
+    pub fn preclaim_for_launch(
+        &self,
+        tenant: &str,
+        agent_type: &str,
+        worker_id: &str,
+        name: &str,
+        lease_secs: u32,
+    ) -> Result<LaunchBundle, LaunchRefusal> {
+        if !valid_payload_name(name) {
+            return Err(LaunchRefusal::NoSource);
+        }
+        let source = self
+            .payload
+            .source
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or(LaunchRefusal::NoSource)?;
+        let peeked = self
+            .queue
+            .peek_runnable(agent_type, worker_id)
+            .map_err(|_| LaunchRefusal::NoTask)?
+            .ok_or(LaunchRefusal::NoTask)?;
+        let (task_id, row_payload_bytes) = (peeked.id.clone(), peeked.payload_bytes);
+        let key = PayloadKey {
+            tenant: tenant.to_owned(),
+            agent_type: agent_type.to_owned(),
+            task_id: task_id.clone(),
+            name: name.to_owned(),
+        };
+        let stored = match source.open(&key) {
+            Ok(Some(stored)) => stored,
+            Ok(None) | Err(_) => return Err(LaunchRefusal::NoSource),
+        };
+        if !is_sha256_hex(&stored.sha256) {
+            return Err(LaunchRefusal::HashMismatch);
+        }
+        let limits = self.payload_limits();
+        if self.payload.bound_check_on() && stored.length > limits.max_bytes {
+            return Err(LaunchRefusal::OverBound);
+        }
+        let inline = usize::try_from(stored.length).is_ok_and(|n| n <= INITIAL_PAYLOAD_INLINE_MAX);
+        let bytes = if inline {
+            use std::io::Read as _;
+            let mut got = Vec::new();
+            let mut body = stored.body.take(INITIAL_PAYLOAD_INLINE_MAX as u64 + 1);
+            if body.read_to_end(&mut got).is_err()
+                || got.len() as u64 != stored.length
+                || hex_sha256(&got) != stored.sha256
+            {
+                return Err(LaunchRefusal::HashMismatch);
+            }
+            Some(got)
+        } else {
+            None
+        };
+        // The bundle must fit the environment string before anything is claimed. The token is a 36 character uuid.
+        let overhead = 1024 + row_payload_bytes;
+        let carried = bytes.as_ref().map_or(0, |b| b.len().div_ceil(3) * 4);
+        if overhead + carried > LAUNCH_BUNDLE_MAX {
+            return Err(LaunchRefusal::OverBound);
+        }
+        let claimed = if peeked.held {
+            // A retried launch: the replica's live pre-claim, with the token it already has.
+            match self.queue.held_preclaim(agent_type, worker_id) {
+                Ok(Some(c)) if c.id == task_id => c,
+                _ => return Err(LaunchRefusal::NoTask),
+            }
+        } else {
+            match self
+                .queue
+                .preclaim(agent_type, worker_id, &task_id, lease_secs)
+            {
+                Ok(Some(c)) => c,
+                Ok(None) | Err(_) => return Err(LaunchRefusal::NoTask),
+            }
+        };
+        let mut payload = json!({ "name": name, "length": stored.length, "sha256": stored.sha256 });
+        if let Some(b) = &bytes {
+            use base64::Engine as _;
+            payload["inline"] = Value::String(base64::engine::general_purpose::STANDARD.encode(b));
+        }
+        let value = json!({
+            "v": 1,
+            "task": {
+                "id": claimed.id,
+                "job_type": claimed.job_type,
+                "payload": claimed.payload,
+                "idempotency_key": claimed.idempotency_key,
+                "attempt": claimed.attempt,
+                "max_attempts": claimed.max_attempts,
+                "token": claimed.token,
+                "traceparent": claimed.traceparent,
+            },
+            "payload": payload,
+        })
+        .to_string();
+        if value.len() > LAUNCH_BUNDLE_MAX {
+            // Only reachable when the estimate above was wrong. The pre-claim stands: the lease returns the task.
+            return Err(LaunchRefusal::OverBound);
+        }
+        Ok(LaunchBundle {
+            task_id: claimed.id,
+            value,
+            sha256: stored.sha256,
+            inline,
+        })
+    }
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn is_sha256_hex(s: &str) -> bool {

@@ -38,7 +38,8 @@ use melt_runtime::scheduler_controller::{
     TriggerConfig, WorkerReg, WorkerView,
 };
 use melt_runtime::scheduler_launcher::{
-    NativeLauncher, NativeLauncherConfig, OrphanFinding, OrphanPolicy, ReservationsAuthority,
+    InitialRefusal, InitialTask, InitialTaskOption, InitialTaskSource, NativeLauncher,
+    NativeLauncherConfig, OrphanFinding, OrphanPolicy, ReservationsAuthority,
 };
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::transport::{QuicControllerClient, WorkerRow, WorkerScope};
@@ -255,6 +256,57 @@ pub struct WireConfig {
     pub fingerprint: String,
 }
 
+/// The initial-task source over an API server in this process (`melt-initial-task-payload-at-launch`): a launch
+/// asks the [`melt_queue::api::WorkerApiHandler`] to pre-claim the oldest runnable task for the replica and
+/// resolve its payload through the handler's payload source. No wire op is involved. Only a process that holds the
+/// handler can build it, which is why melt-cli (the one place that links melt-runtime and melt-queue) owns it.
+// No production caller yet: `melt deploy scheduler` runs the scheduler in a process that holds no API server
+// handler, so only a process that embeds the API server builds this (the tests do).
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct InProcessInitialTasks {
+    handler: Arc<melt_queue::api::WorkerApiHandler>,
+    tenant: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl InProcessInitialTasks {
+    pub fn new(
+        handler: Arc<melt_queue::api::WorkerApiHandler>,
+        tenant: &str,
+    ) -> InProcessInitialTasks {
+        InProcessInitialTasks {
+            handler,
+            tenant: tenant.to_owned(),
+        }
+    }
+}
+
+impl InitialTaskSource for InProcessInitialTasks {
+    fn preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        payload: &str,
+        lease_secs: u32,
+    ) -> Result<InitialTask, InitialRefusal> {
+        use melt_queue::api::LaunchRefusal;
+        self.handler
+            .preclaim_for_launch(&self.tenant, agent_type, worker_id, payload, lease_secs)
+            .map(|b| InitialTask {
+                task_id: b.task_id,
+                env_value: b.value,
+                sha256: b.sha256,
+                inline: b.inline,
+            })
+            .map_err(|why| match why {
+                LaunchRefusal::HashMismatch => InitialRefusal::HashMismatch,
+                LaunchRefusal::OverBound => InitialRefusal::OverBound,
+                LaunchRefusal::NoSource => InitialRefusal::NoSource,
+                LaunchRefusal::NoTask => InitialRefusal::NoTask,
+            })
+    }
+}
+
 pub type NativeScheduler = Scheduler<FastenvController, QuicQueueApi, Arc<NativeLauncher>>;
 
 pub struct Wired {
@@ -275,6 +327,21 @@ pub fn wire(
     queue: QuicControllerClient,
     clock: Arc<dyn Clock>,
     credentials: Option<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>>,
+) -> Result<Wired, String> {
+    wire_with_initial_task(cfg, authority, backend, queue, clock, credentials, None)
+}
+
+/// [`wire`] with the initial task on for this worker type: each launch pre-claims the oldest runnable task for
+/// the replica through the source and carries it in `MELT_INITIAL_TASK`. `None` is [`wire`] exactly: off by
+/// default, the prepare request and every launch outcome unchanged.
+pub fn wire_with_initial_task(
+    cfg: WireConfig,
+    authority: Arc<Reservations>,
+    backend: Arc<dyn Backend>,
+    queue: QuicControllerClient,
+    clock: Arc<dyn Clock>,
+    credentials: Option<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>>,
+    initial: Option<(InitialTaskOption, Arc<dyn InitialTaskSource>)>,
 ) -> Result<Wired, String> {
     match &cfg.selection {
         Selection::Native { .. } => {}
@@ -305,8 +372,12 @@ pub fn wire(
             op_wait: Duration::from_millis(cfg.scale.budgets.ready_ms.max(1_000)),
         },
     )?;
-    let launcher = Arc::new(match credentials {
+    let launcher = match credentials {
         Some(c) => launcher.with_credentials(c)?,
+        None => launcher,
+    };
+    let launcher = Arc::new(match initial {
+        Some((option, source)) => launcher.with_initial_task(option, source)?,
         None => launcher,
     });
     let controller = FastenvController::new(
@@ -1418,6 +1489,7 @@ pub(crate) mod tests {
                 bounds: Bounds::default(),
                 incarnation_env: true,
                 incarnation_root_pid: true,
+                launch_env: false,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -3726,6 +3798,44 @@ mod real_queue_tests {
             }
             other => panic!("an unenrolled replica's first call must be refused: {other:?}"),
         }
+    }
+}
+
+/// The in-process initial-task source over a real handler, with no payload source installed and no database
+/// reached: it refuses by name (`no_source`), which the launcher records. The cases that touch Postgres are in
+/// `melt-queue/tests/payload_launch.rs`.
+#[cfg(test)]
+mod initial_task_source {
+    use super::*;
+    use melt_core::Redacted;
+    use melt_pg::{ConnectOptions, Pool};
+
+    #[test]
+    fn an_api_server_with_no_payload_source_refuses_the_launch_by_name() {
+        let queue = Arc::new(melt_queue::Queue::new(Pool::new(
+            ConnectOptions {
+                host: "127.0.0.1".into(),
+                port: 1,
+                user: "nobody".into(),
+                password: Redacted::new("pw".into()),
+                database: "none".into(),
+                timeout: Some(Duration::from_millis(50)),
+                statement_timeout: None,
+            },
+            1,
+        )));
+        let source =
+            InProcessInitialTasks::new(melt_queue::api::WorkerApiHandler::new(queue), "tenant_a");
+        assert_eq!(
+            source.preclaim("render", "replica/shop/render/1", "document", 60),
+            Err(InitialRefusal::NoSource)
+        );
+        // The option is validated before a launch ever asks.
+        let bad = InitialTaskOption {
+            payload: "Bad Name".into(),
+            lease_secs: 60,
+        };
+        assert!(bad.check().is_err());
     }
 }
 
