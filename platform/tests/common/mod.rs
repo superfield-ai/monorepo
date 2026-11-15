@@ -14,6 +14,7 @@ pub mod browser;
 pub mod ccsd;
 pub mod chromium;
 pub mod defeat;
+pub mod provider;
 pub mod recovery;
 pub mod release;
 

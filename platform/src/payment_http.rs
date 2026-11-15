@@ -10,6 +10,10 @@
 //!
 //! - `POST <endpoint>/sessions` with `{"payment_id", "amount_minor", "currency"}`. The answer is `200` with
 //!   `{"session_id", "pay_url"}`. `pay_url` is the `http` or `https` page where the payer pays.
+//! - `POST <endpoint>/instruments/verify` with `{"token"}`. The answer is `200` with `{"verified": true,
+//!   "instrument_id"}` for a token the provider has verified, where `instrument_id` is its stable ID for the
+//!   card or account behind it, or `{"verified": false}`. `404` or `422` also mean the token is not verified.
+//!   Any other status, no answer, or a malformed answer is an outage (`PaymentError::Unavailable`, `503`).
 //! - Later the provider delivers a settlement notice to `POST /v1/payments/notify`, as
 //!   `base64url(payload).base64url(signature)`. The signature is ECDSA P-256 in the low-S form, over the payload
 //!   bytes, by the key whose public half Platform holds. The payload is JSON with `provider` (the configured
@@ -37,7 +41,9 @@ use base64::Engine as _;
 use p256::ecdsa::VerifyingKey;
 use serde_json::{json, Value};
 
-use crate::payments::{verify_notice, PaymentError, PaymentProvider, Session, Settlement};
+use crate::payments::{
+    verify_notice, Instrument, PaymentError, PaymentProvider, Session, Settlement,
+};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// The most a provider's answer to "open a session" may hold, in bytes.
@@ -122,10 +128,22 @@ impl HttpProvider {
     }
 }
 
+/// The provider could not be reached or answered badly. It is an outage, so it answers `503`, never a `400`.
 fn unavailable(why: &str) -> PaymentError {
-    PaymentError::Invalid(format!(
-        "the payment provider could not open a session: {why}"
-    ))
+    PaymentError::Unavailable(format!("the payment provider failed: {why}"))
+}
+
+/// Read a provider's JSON answer, at most [`MAX_ANSWER_BYTES`].
+fn read_json(res: ureq::Response) -> Result<Value, PaymentError> {
+    let mut body = Vec::new();
+    res.into_reader()
+        .take(MAX_ANSWER_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| unavailable("its answer was cut off"))?;
+    if body.len() as u64 > MAX_ANSWER_BYTES {
+        return Err(unavailable("its answer is too large"));
+    }
+    serde_json::from_slice(&body).map_err(|_| unavailable("its answer is not JSON"))
 }
 
 impl PaymentProvider for HttpProvider {
@@ -155,16 +173,7 @@ impl PaymentProvider for HttpProvider {
                 ureq::Error::Status(code, _) => unavailable(&format!("it answered {code}")),
                 ureq::Error::Transport(_) => unavailable("it did not answer"),
             })?;
-        let mut body = Vec::new();
-        res.into_reader()
-            .take(MAX_ANSWER_BYTES + 1)
-            .read_to_end(&mut body)
-            .map_err(|_| unavailable("its answer was cut off"))?;
-        if body.len() as u64 > MAX_ANSWER_BYTES {
-            return Err(unavailable("its answer is too large"));
-        }
-        let doc: Value =
-            serde_json::from_slice(&body).map_err(|_| unavailable("its answer is not JSON"))?;
+        let doc = read_json(res)?;
         let text = |k: &str| doc[k].as_str().filter(|s| !s.is_empty());
         let (Some(session_id), Some(pay_url)) = (text("session_id"), text("pay_url")) else {
             return Err(unavailable("its answer lacks a session or a pay URL"));
@@ -182,6 +191,33 @@ impl PaymentProvider for HttpProvider {
 
     fn verify_settlement(&self, notice: &str) -> Result<Settlement, PaymentError> {
         verify_notice(&self.key, self.name, notice)
+    }
+
+    fn verify_instrument(&self, token: &str) -> Result<Instrument, PaymentError> {
+        if token.is_empty() || token.len() > 512 {
+            return Err(PaymentError::Forged);
+        }
+        let res = self
+            .client
+            .post(&format!("{}/instruments/verify", self.endpoint))
+            .set("content-type", "application/json")
+            .send_string(&json!({ "token": token }).to_string())
+            .map_err(|e| match e {
+                // The provider says it does not know this token: the caller's refusal, not an outage.
+                ureq::Error::Status(404 | 422, _) => PaymentError::Forged,
+                ureq::Error::Status(code, _) => unavailable(&format!("it answered {code}")),
+                ureq::Error::Transport(_) => unavailable("it did not answer"),
+            })?;
+        let doc = read_json(res)?;
+        if doc["verified"] != true {
+            return Err(PaymentError::Forged);
+        }
+        match doc["instrument_id"].as_str() {
+            Some(id) if !id.is_empty() && id.len() <= 128 => Ok(Instrument {
+                instrument_id: id.to_string(),
+            }),
+            _ => Err(unavailable("its answer names no instrument")),
+        }
     }
 }
 
@@ -208,6 +244,8 @@ pub(crate) mod fixture {
         pub requests: Arc<Mutex<Vec<Value>>>,
         /// While true the fixture answers `503`.
         pub down: Arc<AtomicBool>,
+        /// The instrument tokens the fixture has verified, with their instrument IDs.
+        pub instruments: Arc<Mutex<std::collections::HashMap<String, String>>>,
     }
 
     impl Fixture {
@@ -217,10 +255,11 @@ pub(crate) mod fixture {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
             let down = Arc::new(AtomicBool::new(false));
-            let (r, d) = (requests.clone(), down.clone());
+            let instruments = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let (r, d, i) = (requests.clone(), down.clone(), instruments.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    serve(stream, &r, &d);
+                    serve(stream, &r, &d, &i);
                 }
             });
             Fixture {
@@ -228,7 +267,16 @@ pub(crate) mod fixture {
                 url,
                 requests,
                 down,
+                instruments,
             }
+        }
+
+        /// The payer's instrument is verified: `token` now verifies as `instrument_id`.
+        pub fn verify_token(&self, token: &str, instrument_id: &str) {
+            self.instruments
+                .lock()
+                .unwrap()
+                .insert(token.into(), instrument_id.into());
         }
 
         /// The provider Platform configures: the fixture's endpoint and the public half of its key.
@@ -272,7 +320,12 @@ pub(crate) mod fixture {
         }
     }
 
-    fn serve(stream: TcpStream, requests: &Mutex<Vec<Value>>, down: &AtomicBool) {
+    fn serve(
+        stream: TcpStream,
+        requests: &Mutex<Vec<Value>>,
+        down: &AtomicBool,
+        instruments: &Mutex<std::collections::HashMap<String, String>>,
+    ) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() {
@@ -303,6 +356,19 @@ pub(crate) mod fixture {
                 "200 OK",
                 json!({"session_id": id, "pay_url": format!("https://pay.invalid/{id}")})
                     .to_string(),
+            )
+        } else if route.starts_with("POST /instruments/verify ") {
+            let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let found = doc["token"]
+                .as_str()
+                .and_then(|t| instruments.lock().unwrap().get(t).cloned());
+            (
+                "200 OK",
+                match found {
+                    Some(id) => json!({"verified": true, "instrument_id": id}),
+                    None => json!({"verified": false}),
+                }
+                .to_string(),
             )
         } else {
             ("404 Not Found", String::new())
@@ -346,7 +412,7 @@ mod tests {
         f.down.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(matches!(
             p.open_session("pay-2", 1, "USD"),
-            Err(PaymentError::Invalid(_))
+            Err(PaymentError::Unavailable(_))
         ));
         // Nothing listens on the port any more.
         let gone = {
@@ -356,7 +422,39 @@ mod tests {
         let q = HttpProvider::new("fixture", &gone, &key_of(&f), Duration::from_secs(2)).unwrap();
         assert!(matches!(
             q.open_session("pay-3", 1, "USD"),
-            Err(PaymentError::Invalid(_))
+            Err(PaymentError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn an_instrument_is_verified_by_the_provider_and_an_outage_is_not_a_refusal() {
+        let f = Fixture::start();
+        let p = f.provider();
+        f.verify_token("tok-good", "card-1");
+        assert_eq!(
+            p.verify_instrument("tok-good").unwrap().instrument_id,
+            "card-1"
+        );
+        // A token the provider does not know, or an empty one, is refused as unverified.
+        assert!(matches!(
+            p.verify_instrument("tok-other"),
+            Err(PaymentError::Forged)
+        ));
+        assert!(matches!(p.verify_instrument(""), Err(PaymentError::Forged)));
+        // An outage is not a refusal: Platform does not know, so it is `Unavailable`.
+        f.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            p.verify_instrument("tok-good"),
+            Err(PaymentError::Unavailable(_))
+        ));
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let q = HttpProvider::new("fixture", &gone, &key_of(&f), Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            q.verify_instrument("tok-good"),
+            Err(PaymentError::Unavailable(_))
         ));
     }
 
