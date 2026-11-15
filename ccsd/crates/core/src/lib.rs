@@ -81,5 +81,6 @@ pub mod runtime;
 pub mod seal;
 pub mod team_client;
 pub mod team_wire;
+pub mod typed_sign;
 pub mod vault;
 pub mod watcher;

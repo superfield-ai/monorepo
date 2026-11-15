@@ -96,6 +96,7 @@ use std::time::Duration;
 use crate::binding::{ActivationReceipt, BindFault, BindingIntent};
 use crate::keys::{KeyError, KeyStore};
 use crate::runtime::{Refusal, Runtime};
+use crate::typed_sign::{TypedRequest, TypedSigner};
 use ccsd_peercred::{peer_credentials, PeerCredentials};
 use ccsd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -175,6 +176,7 @@ pub struct Daemon {
     log: LogSink,
     bind_hook: Option<BindHook>,
     watcher: Watchers,
+    typed: Option<Arc<TypedSigner>>,
 }
 
 impl Daemon {
@@ -189,6 +191,7 @@ impl Daemon {
             log: Arc::new(log),
             bind_hook: None,
             watcher: Watchers::default(),
+            typed: None,
         })
     }
 
@@ -201,6 +204,13 @@ impl Daemon {
     /// Attaches a [`Runtime`] to handle policy, custody, vault, and proxy control wire frames.
     pub fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    /// Serves `KeySignTyped` through `signer` (ADR 0018). Without it the
+    /// message is answered `Unavailable`.
+    pub fn with_typed_signer(mut self, signer: Arc<TypedSigner>) -> Self {
+        self.typed = Some(signer);
         self
     }
 
@@ -240,8 +250,9 @@ impl Daemon {
             let log = Arc::clone(&self.log);
             let hook = self.bind_hook.clone();
             let watcher = self.watcher.clone();
+            let typed = self.typed.clone();
             tokio::spawn(serve_connection(
-                stream, config, keys, runtime, log, hook, watcher,
+                stream, config, keys, runtime, log, hook, watcher, typed,
             ));
         }
     }
@@ -317,6 +328,7 @@ async fn serve_connection(
     log: LogSink,
     bind_hook: Option<BindHook>,
     watcher: Watchers,
+    typed: Option<Arc<TypedSigner>>,
 ) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
@@ -393,6 +405,54 @@ async fn serve_connection(
                 .sign(peer.uid, &key_id, &message)
                 .map(Message::Signature)
                 .map_err(DaemonOutcomeError::Key),
+            Message::KeySignTyped {
+                key_id,
+                format,
+                nonce,
+                approved_digest,
+                payload,
+            } => {
+                let Some(signer) = typed.clone() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let (keys, uid) = (Arc::clone(&keys), peer.uid);
+                // The ledger fsyncs, so it runs off the async workers.
+                let done = tokio::task::spawn_blocking(move || {
+                    signer.sign(
+                        &keys,
+                        uid,
+                        &TypedRequest {
+                            key_id,
+                            format,
+                            nonce,
+                            approved_digest,
+                            payload: &payload,
+                        },
+                    )
+                })
+                .await;
+                match done {
+                    Ok(Ok(sig)) => Ok(Message::Signature(sig)),
+                    Ok(Err(fault)) => {
+                        log(format_args!(
+                            "refused typed signing from {}: {fault:?}",
+                            describe(&peer)
+                        ));
+                        Ok(Message::RuntimeRefused {
+                            code: fault.code(),
+                            reason: format!("{fault:?}"),
+                        })
+                    }
+                    Err(_) => Err(DaemonOutcomeError::Key(KeyError::Unavailable)),
+                }
+            }
             Message::KeyDelete(key_id) => keys
                 .delete(peer.uid, &key_id)
                 .map(|()| Message::ControlOk)
