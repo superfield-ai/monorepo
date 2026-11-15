@@ -334,6 +334,8 @@ step "run-time skip gate"
 # Without it libtest discards a passing test's stderr and a whole class of tests
 # can stop running inside a green gate.
 check bash ci/skips-selftest.sh
+# The not-run rows must name real tests (#[tokio::test] included). This ran only in `ci` and missed a tokio row on main.
+check bash ci/not-run-in-ci-selftest.sh
 # The flake audit grading runner (`ci-flake-audit-and-recheck-log`): it runs a test alone and in its suite on fixed
 # trees and records every outcome, with a build failure recorded as infrastructure, never as a pass or a failure.
 check python3 ci/flake-grade.py --selftest

@@ -68,6 +68,13 @@ pub const DEADLINE_GRACE_SECS: u64 = 10;
 /// The grace the provider gives a stopping job before it kills it.
 const STOP_GRACE_SECS: u64 = 5;
 const MAX_DEADLINE_SECS: u64 = 3600;
+/// The bounds fastenv admission requires of every workload (`workload_request` in
+/// crates/fastenv/src/quota/admission.rs): memory, cpus, pids and disk, each above zero. A catalog entry that
+/// omits cpus, pids or disk_bytes gets these. Each is overridable per task. `memory_bytes` has no default.
+pub const DEFAULT_TASK_CPUS: f64 = 1.0;
+pub const DEFAULT_TASK_PIDS: u64 = 256;
+/// 1 GiB of writable disk.
+pub const DEFAULT_TASK_DISK_BYTES: u64 = 1 << 30;
 /// Seconds a job's token outlives its deadline and grace, to read the end of the job.
 const GRANT_SLACK_SECS: u64 = 60;
 
@@ -86,10 +93,15 @@ pub struct TaskDef {
     #[serde(default)]
     pub egress: Vec<String>,
     pub memory_bytes: u64,
-    #[serde(default)]
-    pub cpus: Option<f64>,
-    #[serde(default)]
-    pub pids: Option<u64>,
+    /// CPUs, above zero. Default `DEFAULT_TASK_CPUS`.
+    #[serde(default = "default_cpus")]
+    pub cpus: f64,
+    /// Process limit, above zero. Default `DEFAULT_TASK_PIDS`.
+    #[serde(default = "default_pids")]
+    pub pids: u64,
+    /// Writable disk bytes, above zero. Default `DEFAULT_TASK_DISK_BYTES`.
+    #[serde(default = "default_disk_bytes")]
+    pub disk_bytes: u64,
     pub deadline_secs: u64,
     /// Mount the retained snapshot read-only at this path.
     #[serde(default)]
@@ -97,6 +109,18 @@ pub struct TaskDef {
     /// Mount a fresh writable volume at this path and collect the files the task leaves in it.
     #[serde(default)]
     pub output_mount: Option<String>,
+}
+
+fn default_cpus() -> f64 {
+    DEFAULT_TASK_CPUS
+}
+
+fn default_pids() -> u64 {
+    DEFAULT_TASK_PIDS
+}
+
+fn default_disk_bytes() -> u64 {
+    DEFAULT_TASK_DISK_BYTES
 }
 
 fn none_mode() -> String {
@@ -139,6 +163,15 @@ impl Catalog {
             }
             if d.memory_bytes == 0 {
                 return Err(at("memory_bytes must be set"));
+            }
+            if !(d.cpus.is_finite() && d.cpus > 0.0) {
+                return Err(at("cpus must be above zero"));
+            }
+            if d.pids == 0 {
+                return Err(at("pids must be above zero"));
+            }
+            if d.disk_bytes == 0 {
+                return Err(at("disk_bytes must be above zero"));
             }
             if !matches!(d.credentials_mode.as_str(), "none" | "file" | "ccsd-proxy") {
                 return Err(at("credentials_mode must be none, file or ccsd-proxy"));
@@ -466,10 +499,10 @@ impl TaskExecutor {
             credentials_mode: def.credentials_mode.clone(),
             egress: def.egress.clone(),
             memory_bytes: def.memory_bytes,
-            cpus: def.cpus,
-            pids: def.pids,
-            // The task catalog declares no disk bound yet, so none is sent, as before.
-            disk_bytes: None,
+            // Every bound fastenv admission requires is sent, so the server never refuses `unbounded-limit`.
+            cpus: Some(def.cpus),
+            pids: Some(def.pids),
+            disk_bytes: Some(def.disk_bytes),
             wall_clock_secs: def.deadline_secs,
             source_mount: match (&def.source_mount, &r.source_volume) {
                 (Some(p), Some(v)) => Some(SourceMount {

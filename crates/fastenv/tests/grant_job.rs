@@ -100,6 +100,7 @@ fn grant(services: &[&str]) -> Grant {
 
 fn record(recorded_services: &[&str]) -> Record {
     Record {
+        volumes: BTreeMap::new(),
         watchers: BTreeSet::new(),
         controllers: BTreeMap::from([
             (WORKER.to_owned(), grant(recorded_services)),
@@ -493,6 +494,7 @@ fn defeat_run_granting_the_recorded_name_list_lets_a_token_start_another_job() {
         principal: WORKER.into(),
         job: a.clone(),
         ttl_secs: 30,
+        volumes: vec![],
     };
     // With the protection: one name, B is scope-denied even though the record lists B.
     let ok = watcher_token::grant_job(&r.server, &rec, &req).unwrap();
