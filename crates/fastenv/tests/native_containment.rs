@@ -1804,7 +1804,11 @@ fn fixture_record() -> RecordedRun {
             evidence: EvidenceTier::Fixture,
             backend_version: 1,
             protected: false,
-            host: HostInfo::observe(),
+            // A fixture run is by definition not on the grant host: do not read the operator env.
+            host: HostInfo {
+                host_grant: false,
+                ..HostInfo::observe()
+            },
         },
         results,
         observed_processes: observed,
@@ -1939,6 +1943,10 @@ impl Drop for CgGuard {
     }
 }
 
+/// One counter for the whole test process: every rig draws its cgroup names from it, so two rigs on
+/// parallel test threads never create the same `fastenv-nest-<pid>-<n>` under the shared cgroup root.
+static NEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
 struct Rig {
     _tmp: tempfile::TempDir,
     t: PathBuf,
@@ -1946,7 +1954,6 @@ struct Rig {
     exe_dir: PathBuf,
     cg_root: PathBuf,
     listener: std::net::TcpListener,
-    seq: AtomicUsize,
 }
 
 fn nest_grant_host(test: &str) -> Option<Rig> {
@@ -2023,7 +2030,6 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
         exe_dir,
         cg_root,
         listener,
-        seq: AtomicUsize::new(0),
     })
 }
 
@@ -2298,7 +2304,7 @@ impl Rig {
 
     fn start_root(&self, tree: &ScopeTree, id: &str) -> (Live, Child, Policy) {
         self.write_script(id);
-        let n = self.seq.fetch_add(1, Ordering::SeqCst);
+        let n = NEST_SEQ.fetch_add(1, Ordering::SeqCst);
         let name = format!("fastenv-nest-{}-{n}", std::process::id());
         let cg = cgroups::create_scope(&self.cg_root, &name, &B1).unwrap();
         let guard = CgGuard(cg.aggregate.clone());
@@ -3232,7 +3238,7 @@ fn grant_host_nest_ancestor_ceiling_holds_for_an_oversized_child() {
     let Some(rig) = nest_grant_host(name) else {
         return;
     };
-    let n_id = rig.seq.fetch_add(1, Ordering::SeqCst);
+    let n_id = NEST_SEQ.fetch_add(1, Ordering::SeqCst);
     let parent = cgroups::create_scope(
         &rig.cg_root,
         &format!("fastenv-nest-ceiling-{}-{n_id}", std::process::id()),

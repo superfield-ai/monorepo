@@ -677,7 +677,8 @@ fn one_controller_at_a_time_and_a_successor_fences_the_predecessor() {
     let f = Fixture::new("one");
     let d = f.daemon(&[
         ("FASTENV_CR_MAX", &MAX.to_string()),
-        ("FASTENV_CR_LEASE_MS", "900"),
+        // Far longer than the steps that must land inside it, even on a loaded host.
+        ("FASTENV_CR_LEASE_MS", "6000"),
     ]);
     let mut first = d.client();
     assert_eq!(create(&mut first, 2001, &f.job), 1);
@@ -740,8 +741,27 @@ fn one_controller_at_a_time_and_a_successor_fences_the_predecessor() {
 
     // The lease runs out. The successor takes a strictly greater epoch and
     // inherits the outstanding reservation it must account for.
-    std::thread::sleep(Duration::from_millis(1_100));
-    let next = loser.ok(acquire(loser_session, 2007));
+    // Wait for the real expiry by retrying the acquire until the daemon grants it, never a
+    // fixed sleep: the lease is much longer than the steps above, and the wait is bounded.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut attempt = 0u64;
+    let next = loop {
+        let r = loser.call(acquire(loser_session, 2007 + attempt * 100));
+        if r["ok"] == json!(true) {
+            break r["result"].clone();
+        }
+        let reason = r["error"]["refusal"]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("controller-held"),
+            "until expiry the lease is held, nothing else: {r}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lease never expired: {r}"
+        );
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(200));
+    };
     assert_eq!(next["epoch"], json!(2), "epochs only ever increase");
     assert_eq!(
         next["replicas"].as_array().map(Vec::len),
