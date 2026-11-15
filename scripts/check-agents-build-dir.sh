@@ -10,3 +10,4 @@ if grep -q 'private `CARGO_TARGET_DIR`' "$f" && ! grep -q 'trap .*rm -rf' "$f"; 
 fi
 grep -q 'trap .*rm -rf' "$f" || { echo "check-agents-build-dir: FAIL: no trap release in $f" >&2; exit 1; }
 grep -q 'monorepo-ci-user/\$(basename "\$PWD")' "$f" || { echo "check-agents-build-dir: FAIL: target dir not derived from worktree in $f" >&2; exit 1; }
+grep -Eq 'docker run .*--init( |$)' "$f" || { echo "check-agents-build-dir: FAIL: the docker run recipe has no --init in $f" >&2; exit 1; }
