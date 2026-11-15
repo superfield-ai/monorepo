@@ -22,6 +22,9 @@
 //! ccsd-ctl --socket PATH team pending --out-dir DIR
 //! ccsd-ctl --socket PATH team execute BUNDLE_FILE
 //! ccsd-ctl --socket PATH team roster [--out FILE]
+//! ccsd-ctl --socket PATH fence status
+//! ccsd-ctl --socket PATH fence item1|expiry-wait|activate
+//! ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
 //! ccsd-ctl receipt-key create FILE
 //! ccsd-ctl release-key create FILE
 //! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
@@ -115,6 +118,18 @@
 //!   to `--out`. Core takes every team call only from an `--admin` UID. The
 //!   approvers sign with `ccsd-approver` and never connect to the socket
 //!   here. `policy apply` refuses a `"mode": "team"` file by name.
+//! * `fence status|item1|expiry-wait|activate|infrastructure|manual|unfenced`
+//!   drives the writer fence of a recovered store (ADR 0025, ADR 0027, wire
+//!   types 176 to 178, `ccsd_core::fence_client`). A store restored into a new
+//!   incarnation serves nothing until `fence activate` succeeds. `status`
+//!   prints the state, the missing parts, and the store, instances,
+//!   incarnation and nonce a signer's evidence must name. `item1` makes core
+//!   perform item 1 (the seal binding revoked, providers disabled, gateway
+//!   removed, the new incarnation recorded). `infrastructure`, `manual` and
+//!   `unfenced` submit an evidence file the signers made elsewhere. `unfenced`
+//!   is the quorum exception: core refuses it in the hardened profile. A
+//!   refusal prints core's reason, then the fence status so the missing parts
+//!   show. Core takes every fence call only from an `--admin` UID.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -196,6 +211,9 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH team pending --out-dir DIR
   ccsd-ctl --socket PATH team execute BUNDLE_FILE
   ccsd-ctl --socket PATH team roster [--out FILE]
+  ccsd-ctl --socket PATH fence status
+  ccsd-ctl --socket PATH fence item1|expiry-wait|activate
+  ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -890,6 +908,59 @@ fn rotation(
 
 /// One `team` command. Core reads the caller from the socket, and the
 /// message has no requester field.
+/// `fence status` and the steps that change the fence (ADR 0027).
+fn fence(
+    socket: &Path,
+    verb: &str,
+    mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
+) -> Result<(), Failure> {
+    use ccsd_core::fence_client::{display_status, submit_kind, takes_evidence};
+    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    if verb == "status" {
+        if let Some(extra) = it.next() {
+            return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+        }
+        let s = client
+            .fence_status()
+            .map_err(|e| Failure::Core(ccsd_core::team_client::wire_text("fence status", e)))?;
+        println!("{}", display_status(&s));
+        return Ok(());
+    }
+    let kind = submit_kind(verb)
+        .ok_or_else(|| Failure::Usage(format!("unknown fence command {verb:?}")))?;
+    let evidence = if takes_evidence(kind) {
+        let file = it
+            .next()
+            .ok_or_else(|| Failure::Usage("an EVIDENCE_FILE is required".into()))?;
+        let bytes =
+            std::fs::read(&file).map_err(|e| Failure::Usage(format!("cannot read {file}: {e}")))?;
+        if bytes.len() > ccsd_protocol::fence_wire::MAX_FENCE_EVIDENCE {
+            return Err(Failure::Usage(format!("{file} is too large")));
+        }
+        bytes
+    } else {
+        Vec::new()
+    };
+    if let Some(extra) = it.next() {
+        return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+    }
+    match client.fence_submit(kind, evidence) {
+        Ok(s) => {
+            println!("{}", display_status(&s));
+            Ok(())
+        }
+        Err(e) => {
+            // A refusal shows the fence too, so the missing parts are in view.
+            let mut text = ccsd_core::team_client::wire_text(&format!("fence {verb}"), e);
+            if let Ok(s) = client.fence_status() {
+                text.push('\n');
+                text.push_str(&display_status(&s));
+            }
+            Err(Failure::Core(text))
+        }
+    }
+}
+
 fn team(
     socket: &Path,
     verb: &str,
@@ -1177,6 +1248,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         (Some("rotation"), Some(verb)) => {
             let socket = need_socket(socket)?;
             rotation(&socket, verb, it)
+        }
+        (Some("fence"), Some(verb)) => {
+            let socket = need_socket(socket)?;
+            fence(&socket, verb, it)
         }
         (Some("team"), Some(verb)) => {
             let socket = need_socket(socket)?;
