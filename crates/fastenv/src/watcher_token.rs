@@ -122,6 +122,9 @@ pub enum Defeat {
     SkipScopeCheck,
     /// `enroll-controller` enrolls a pid inside the job cgroup root.
     SkipCgroupCheck,
+    /// `grant-job` issues the principal's whole recorded `services` list (a pattern of names) instead
+    /// of exactly the one job.
+    GrantRecordedServices,
 }
 
 /// The one other request the operator socket answers: enroll a recorded controller principal.
@@ -142,12 +145,52 @@ pub struct EnrollRequest {
 /// The verb name of [`EnrollRequest`].
 pub const ENROLL_CONTROLLER: &str = "enroll-controller";
 
+/// The third request the operator socket answers: a token for one job of an enrolled controller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantJobRequest {
+    /// Always `grant-job`.
+    pub verb: String,
+    /// The enrolled controller principal.
+    pub principal: String,
+    /// The one job the token names. Never a pattern: `<prefix><36 chars of [0-9a-f-]>`.
+    pub job: String,
+    /// The lifetime in seconds, and so the job's deadline. Required, at most the principal's cap.
+    pub ttl_secs: u64,
+}
+
+/// The verb name of [`GrantJobRequest`].
+pub const GRANT_JOB: &str = "grant-job";
+
+/// What a principal's job tokens may name, written by the operator (`job_prefix` and `job_max_ttl_secs`
+/// of its `controllers` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobPolicy {
+    /// The name prefix every job of this principal starts with, such as `op-`.
+    pub prefix: String,
+    /// The most seconds one job token may live.
+    pub max_ttl_secs: u64,
+}
+
+/// The principal has no `job_prefix` in its record.
+pub const JOB_POLICY_NOT_RECORDED: &str = "job-policy-not-recorded";
+/// The job name does not start with the principal's recorded prefix.
+pub const JOB_PREFIX_MISMATCH: &str = "job-prefix-mismatch";
+/// The job name is not the prefix and 36 characters of `[0-9a-f-]`: a pattern, a list or anything else.
+pub const JOB_NAME_MALFORMED: &str = "job-name-malformed";
+/// A token was already issued for this job name.
+pub const JOB_ALREADY_GRANTED: &str = "job-already-granted";
+/// The lifetime is above the principal's recorded cap.
+pub const TTL_ABOVE_CAP: &str = "ttl-above-cap";
+
 /// What the operator socket may do, written by the operator: the watcher principals and the controller
-/// principals with the grant each one's token carries.
+/// principals with the grant each one's token carries, and the job policy of each controller that may
+/// be granted job tokens.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
     pub watchers: BTreeSet<String>,
     pub controllers: BTreeMap<String, socket_grant::Grant>,
+    pub jobs: BTreeMap<String, JobPolicy>,
 }
 
 fn refuse(field: &str, reason: &str) -> Refusal {
@@ -400,6 +443,117 @@ fn enroll_controller_impl(
     })
 }
 
+/// Issue a token for exactly one job to the enrolled controller `req.principal`. Each check in order,
+/// the first that fails is the refusal and nothing is issued. The principal's enrollment is not touched,
+/// so every other job's token stays as it was. The grant is the principal's recorded grant with
+/// `services` replaced by `[job]`.
+pub fn grant_job(
+    server: &Server,
+    record: &Record,
+    req: &GrantJobRequest,
+) -> Result<IssuedToken, Refusal> {
+    #[cfg(debug_assertions)]
+    {
+        grant_job_with_defeat(server, record, req, Defeat::None)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        grant_job_impl(server, record, req)
+    }
+}
+
+/// [`grant_job`] with one protection turned off. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn grant_job_with_defeat(
+    server: &Server,
+    record: &Record,
+    req: &GrantJobRequest,
+    defeat: Defeat,
+) -> Result<IssuedToken, Refusal> {
+    grant_job_impl(server, record, req, defeat)
+}
+
+/// Serializes the duplicate check with the issue, so two requests for one name cannot both pass.
+static GRANT_JOB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether `job` is `prefix` and then 36 characters of `[0-9a-f-]`, the shape Platform mints.
+fn job_shape_ok(job: &str, prefix: &str) -> bool {
+    job.strip_prefix(prefix).is_some_and(|rest| {
+        rest.len() == 36
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+    })
+}
+
+fn grant_job_impl(
+    server: &Server,
+    record: &Record,
+    req: &GrantJobRequest,
+    #[cfg(debug_assertions)] defeat: Defeat,
+) -> Result<IssuedToken, Refusal> {
+    if req.verb != GRANT_JOB {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    let mut grant = match record.controllers.get(&req.principal) {
+        Some(g) if valid_principal(&req.principal) => g.clone(),
+        _ => return Err(refuse("principal", CONTROLLER_NOT_RECORDED)),
+    };
+    let auth = server.authority();
+    if !auth.is_enrolled(&req.principal) {
+        return Err(refuse("principal", socket_grant::NOT_ENROLLED));
+    }
+    let policy = record
+        .jobs
+        .get(&req.principal)
+        .ok_or_else(|| refuse("principal", JOB_POLICY_NOT_RECORDED))?;
+    if !req.job.starts_with(&policy.prefix) {
+        return Err(refuse("job", JOB_PREFIX_MISMATCH));
+    }
+    if !job_shape_ok(&req.job, &policy.prefix) {
+        return Err(refuse("job", JOB_NAME_MALFORMED));
+    }
+    if req.ttl_secs == 0 {
+        return Err(refuse("ttl", socket_grant::TTL_INVALID));
+    }
+    if req.ttl_secs > policy.max_ttl_secs {
+        return Err(refuse("ttl", TTL_ABOVE_CAP));
+    }
+    let ttl_ms = req
+        .ttl_secs
+        .checked_mul(1000)
+        .ok_or_else(|| refuse("ttl", socket_grant::TTL_INVALID))?;
+    // The one native tier. A job's spec names its tier and the gate refuses a tier the grant lacks, so a
+    // token that starts a job must hold it. `trusted` is never granted.
+    grant.tiers = BTreeSet::from(["grant".to_owned()]);
+    #[cfg(debug_assertions)]
+    let keep_recorded = defeat == Defeat::GrantRecordedServices;
+    #[cfg(not(debug_assertions))]
+    let keep_recorded = false;
+    if keep_recorded {
+        grant.services.insert(req.job.clone());
+    } else {
+        grant.services = BTreeSet::from([req.job.clone()]);
+    }
+    let _one = GRANT_JOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if auth.job_has_tokens(&req.job) {
+        return Err(refuse("job", JOB_ALREADY_GRANTED));
+    }
+    // The token expires at the job's deadline: the lifetime is the deadline, and nothing renews it.
+    let issued = auth.issue_root(&req.principal, &req.job, grant, Some(ttl_ms), None)?;
+    tracing::info!(
+        principal = %req.principal,
+        job = %req.job,
+        token_id = %issued.token_id,
+        "granted a job token"
+    );
+    Ok(IssuedToken {
+        token: issued.token,
+        token_id: issued.token_id,
+        expires_ms: issued.expires_ms,
+    })
+}
+
 fn refusal_value(r: &Refusal) -> Value {
     json!({"ok": false, "error": {"kind": "refused", "field": r.field, "reason": r.reason}})
 }
@@ -411,6 +565,7 @@ pub fn answer(server: &Server, watchers: &BTreeSet<String>, stream: UnixStream) 
         &Record {
             watchers: watchers.clone(),
             controllers: BTreeMap::new(),
+            jobs: BTreeMap::new(),
         },
         stream,
     )
@@ -441,6 +596,15 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
                     let malformed = || refusal_value(&refuse("request", REQUEST_MALFORMED));
                     match serde_json::from_str::<Value>(line.trim_end()) {
                         Err(_) => malformed(),
+                        Ok(v) if v.get("verb").and_then(Value::as_str) == Some(GRANT_JOB) => {
+                            match serde_json::from_value::<GrantJobRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match grant_job(server, record, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(t) => token_reply(t),
+                                },
+                            }
+                        }
                         Ok(v) if v.get("verb").is_some() => {
                             match serde_json::from_value::<EnrollRequest>(v) {
                                 Err(_) => malformed(),
@@ -520,6 +684,7 @@ pub fn serve(
         Record {
             watchers,
             controllers: BTreeMap::new(),
+            jobs: BTreeMap::new(),
         },
     )
 }
@@ -561,6 +726,25 @@ pub fn request_enroll(
         verb: ENROLL_CONTROLLER.to_owned(),
         principal: principal.to_owned(),
         pid,
+        ttl_secs,
+    };
+    send(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Ask the operator socket at `socket` for a token naming exactly `job`, for the enrolled `principal`.
+pub fn request_grant_job(
+    socket: &Path,
+    principal: &str,
+    job: &str,
+    ttl_secs: u64,
+) -> Result<IssuedToken, String> {
+    let req = GrantJobRequest {
+        verb: GRANT_JOB.to_owned(),
+        principal: principal.to_owned(),
+        job: job.to_owned(),
         ttl_secs,
     };
     send(

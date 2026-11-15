@@ -96,6 +96,13 @@ pub struct ControllerGrant {
     pub ceilings: BTreeMap<String, u64>,
     #[serde(default)]
     pub mutation_budget: Option<u64>,
+    /// The prefix of every job name `grant-job` may issue to this principal, such as `op-`. Without it
+    /// the principal is granted no job token.
+    #[serde(default)]
+    pub job_prefix: Option<String>,
+    /// The most seconds one job token may live. Required with `job_prefix`, at most 3600.
+    #[serde(default)]
+    pub job_max_ttl_secs: Option<u64>,
 }
 
 impl ControllerGrant {
@@ -330,6 +337,28 @@ impl OperatorConfig {
                     "operator config: controllers.{principal} grants no operation"
                 ));
             }
+            if grant.job_prefix.is_some() != grant.job_max_ttl_secs.is_some() {
+                return refuse(format!(
+                    "operator config: controllers.{principal} needs job_prefix and job_max_ttl_secs together"
+                ));
+            }
+            if let (Some(prefix), Some(ttl)) = (&grant.job_prefix, grant.job_max_ttl_secs) {
+                if prefix.is_empty()
+                    || prefix.len() > 64
+                    || !prefix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return refuse(format!(
+                        "operator config: controllers.{principal}.job_prefix is not a label prefix"
+                    ));
+                }
+                if ttl == 0 || ttl > 3600 {
+                    return refuse(format!(
+                        "operator config: controllers.{principal}.job_max_ttl_secs must be 1 to 3600"
+                    ));
+                }
+            }
             if self
                 .ccsd
                 .as_ref()
@@ -348,6 +377,22 @@ impl OperatorConfig {
         self.controllers
             .iter()
             .map(|(p, g)| (p.clone(), g.grant()))
+            .collect()
+    }
+
+    /// The job policy of each recorded controller that names a `job_prefix`.
+    pub fn job_policies(&self) -> BTreeMap<String, crate::watcher_token::JobPolicy> {
+        self.controllers
+            .iter()
+            .filter_map(|(p, g)| {
+                Some((
+                    p.clone(),
+                    crate::watcher_token::JobPolicy {
+                        prefix: g.job_prefix.clone()?,
+                        max_ttl_secs: g.job_max_ttl_secs?,
+                    },
+                ))
+            })
             .collect()
     }
 

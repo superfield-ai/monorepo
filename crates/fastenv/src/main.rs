@@ -193,6 +193,30 @@ enum Commands {
         #[arg(long)]
         ttl_secs: Option<u64>,
     },
+    /// Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`.
+    ///
+    /// The principal must already be enrolled (`enroll-controller`) and have `job_prefix` and
+    /// `job_max_ttl_secs` in the file's `controllers`. JOB must be that prefix and 36 characters of
+    /// `[0-9a-f-]`, never a pattern, and not granted before. The token names only JOB and ends at TTL_SECS.
+    /// It is written to OUT with mode 0600. Prints the token ID and expiry, never the token. See "The job
+    /// grant, as implemented" in crates/fastenv/docs/service-seam.md.
+    GrantJob {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        /// The enrolled controller principal.
+        #[arg(long)]
+        principal: String,
+        /// The one job name the token grants.
+        #[arg(long)]
+        job: String,
+        /// The lifetime in seconds, which is the job deadline.
+        #[arg(long)]
+        ttl_secs: u64,
+        /// The file the token is written to (mode 0600). An earlier token file is replaced.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Check the fastenv host grant and the layers a job gets.
     ///
     /// Installs the Landlock ruleset and the seccomp filter a job gets, then
@@ -542,6 +566,7 @@ fn main() -> Result<()> {
                             .map(|c| c.watchers())
                             .unwrap_or_default(),
                         controllers: operator.controller_grants(),
+                        jobs: operator.job_policies(),
                     };
                     std::thread::spawn(move || {
                         if let Err(e) =
@@ -635,6 +660,29 @@ fn main() -> Result<()> {
             match fastenv::watcher_token::request_enroll(&socket, &principal, pid, ttl_secs) {
                 Err(why) => {
                     eprintln!("fastenv: enroll-controller: {why}");
+                    std::process::exit(1);
+                }
+                Ok(t) => {
+                    fastenv::watcher_token::write_token_file(&out, &t.token)
+                        .with_context(|| format!("cannot write {}", out.display()))?;
+                    println!("token_id {} expires_ms {}", t.token_id, t.expires_ms);
+                }
+            }
+        }
+        Commands::GrantJob {
+            wire_config,
+            principal,
+            job,
+            ttl_secs,
+            out,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request_grant_job(&socket, &principal, &job, ttl_secs) {
+                Err(why) => {
+                    eprintln!("fastenv: grant-job: {why}");
                     std::process::exit(1);
                 }
                 Ok(t) => {
