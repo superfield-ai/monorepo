@@ -27,7 +27,8 @@
 //!   and the job `failed`. The broker then retires the candidate, and the
 //!   result is recorded with [`Runtime::rotation_record_cleanup`].
 //!
-//! Not implemented: any wire message for these calls, an `inspect`
+//! The wire (types 102 to 110) is `rotation_wire.rs`, `rotation_client.rs`
+//! and `ccsd-ctl rotation`. Not implemented: an `inspect`
 //! reconciliation of an unknown outcome, redirecting issuance to the new
 //! version in the vault (the new secret's bytes never reach core here, so the
 //! job state is the only record that the new version is active), the overlap
@@ -151,6 +152,15 @@ pub enum RotationReport {
     Failed,
     /// A timeout or a cut connection.
     Ambiguous,
+}
+
+/// One provider effect for the broker to carry out. For
+/// [`RetireTarget::Candidate`] the step is `Retire` and the broker reports it
+/// as the cleanup of a failed job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationOrder {
+    pub step: RotationStep,
+    pub call: RotationCall,
 }
 
 /// What [`Runtime::rotation_advance`] decided.
@@ -528,6 +538,18 @@ impl Inner {
         false
     }
 
+    /// Test-only: `rotation_start` skips the administrator and `Rotate`
+    /// policy check, for the defeat run of `tests/rotation_process.rs`.
+    #[cfg(any(test, feature = "test-defeat-rotation-policy"))]
+    fn defeat_rotation_policy(&self) -> bool {
+        self.cfg.defeat_rotation_policy
+    }
+
+    #[cfg(not(any(test, feature = "test-defeat-rotation-policy")))]
+    fn defeat_rotation_policy(&self) -> bool {
+        false
+    }
+
     #[cfg(test)]
     fn defeat_rotation_canary(&self) -> bool {
         self.cfg.defeat_rotation_canary
@@ -640,7 +662,11 @@ impl Runtime {
             }
             return g.refuse(actor_uid, AuditAction::RotationStep, job_id, r);
         };
-        let epoch = g.authorize_rotation(actor_uid, job_id, path, tier)?;
+        let epoch = if g.defeat_rotation_policy() {
+            g.policy.as_ref().map_or(0, |p| p.policy_epoch)
+        } else {
+            g.authorize_rotation(actor_uid, job_id, path, tier)?
+        };
         let action = AuditAction::RotationStep;
         if !g.cfg.rotation_providers.contains(&identity) {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::Unsupported));
@@ -1009,6 +1035,56 @@ impl Runtime {
             .get(&job_id)
             .map(|j| j.view(job_id))
             .ok_or(rf(RotationFault::UnknownJob))
+    }
+
+    /// The provider effects the broker at `broker_uid` must carry out: every
+    /// job of its provider identity with an effect whose intent is journaled
+    /// and not settled, and every failed job whose candidate was never
+    /// retired (the cleanup after a failed canary or an abort). Digests and
+    /// versions only. A broker that is not the configured broker of any
+    /// provider is refused.
+    pub fn rotation_orders(&self, broker_uid: u32) -> Result<Vec<RotationOrder>, Refusal> {
+        let g = self.guard()?;
+        let Some(identity) = g.cfg.brokers.get(&broker_uid) else {
+            return Err(Refusal::Unauthorized);
+        };
+        let mut out: Vec<(u64, RotationOrder)> = Vec::new();
+        for (id, j) in g.rotations.iter().filter(|(_, j)| &j.identity == identity) {
+            let call = |op: [u8; 16], deadline: u64, target: RetireTarget| RotationCall {
+                job_id: *id,
+                operation_id: op,
+                identity: j.identity.clone(),
+                path: j.path.clone(),
+                old_version: j.old_version,
+                new_version: j.new_version,
+                candidate: j.candidate,
+                target,
+                deadline,
+            };
+            if let Some((step, op, deadline)) = j.pending {
+                out.push((
+                    j.started,
+                    RotationOrder {
+                        step,
+                        call: call(op, deadline, RetireTarget::Old),
+                    },
+                ));
+            } else if j.state == RotationState::Failed
+                && !j.activated
+                && j.candidate != [0; 32]
+                && j.provider_status == 0
+            {
+                out.push((
+                    j.started,
+                    RotationOrder {
+                        step: RotationStep::Retire,
+                        call: call([0; 16], j.deadline, RetireTarget::Candidate),
+                    },
+                ));
+            }
+        }
+        out.sort_by_key(|(t, o)| (*t, o.call.job_id));
+        Ok(out.into_iter().map(|(_, o)| o).collect())
     }
 
     /// The job that answers `lease`, the newest if there were several.

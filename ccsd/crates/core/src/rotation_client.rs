@@ -1,0 +1,349 @@
+//! The clients of core's rotation messages (ADR 0007, wire types 102 to 110).
+//!
+//! Two callers use them.
+//!
+//! * `ccsd-ctl rotation ...` is the administrator's command. It sends
+//!   [`ProviderClient::rotation_start`] and the calls beside it as the
+//!   caller's own kernel UID, and prints [`display_job`].
+//! * The provider broker polls its orders and reports with
+//!   [`RotationCarrier::carry_out`]. The broker calls the adapter's
+//!   `stage_rotation`, `canary` or `retire` and sends a secret-free
+//!   [`p::Message::RotationReport`]. A cut connection or a timeout at the
+//!   provider is an `Ambiguous` outcome, never `Failed`: the adapter's own
+//!   answer is carried as it is, and a broker that cannot reach core reports
+//!   nothing, so core settles the job `outcome_unknown` at its deadline.
+//!
+//! Nothing here holds a secret or a provider handle. A candidate is shown as
+//! a short digest prefix and never in full.
+
+use ccsd_protocol::{self as p, rotation_wire as w, Message};
+
+use crate::provider::{
+    CanaryOutcome, ProviderAdapter, RetireTarget, RevokeOutcome, RotationCall, StageOutcome,
+};
+use crate::provider_client::{ProviderClient, WireError};
+
+fn revoke_code(o: RevokeOutcome) -> u8 {
+    match o {
+        RevokeOutcome::Confirmed => p::PROVIDER_REVOKE_CONFIRMED,
+        RevokeOutcome::Pending => p::PROVIDER_REVOKE_PENDING,
+        RevokeOutcome::Unsupported => p::PROVIDER_REVOKE_UNSUPPORTED,
+        RevokeOutcome::Failed => p::PROVIDER_REVOKE_FAILED,
+    }
+}
+
+fn job_of(reply: Message) -> Result<w::RotationJobWire, WireError> {
+    match reply {
+        Message::RotationJob { job } => Ok(job),
+        _ => Err(WireError::Unexpected),
+    }
+}
+
+/// The administrator's calls. Core decides from the socket's kernel peer UID.
+impl ProviderClient {
+    pub fn rotation_start(
+        &self,
+        path: &str,
+        lease: Option<[u8; 16]>,
+        deadline_secs: u64,
+    ) -> Result<w::RotationJobWire, WireError> {
+        job_of(self.call(Message::RotationStart {
+            path: path.to_string(),
+            lease,
+            deadline_secs,
+        })?)
+    }
+
+    pub fn rotation_advance(
+        &self,
+        job_id: [u8; 16],
+        step: u8,
+    ) -> Result<w::RotationJobWire, WireError> {
+        job_of(self.call(Message::RotationAdvance { job_id, step })?)
+    }
+
+    pub fn rotation_abort(&self, job_id: [u8; 16]) -> Result<w::RotationJobWire, WireError> {
+        job_of(self.call(Message::RotationAbort { job_id })?)
+    }
+
+    /// One job, or every job when `job` is none.
+    pub fn rotation_jobs(
+        &self,
+        job: Option<[u8; 16]>,
+    ) -> Result<Vec<w::RotationJobWire>, WireError> {
+        match self.call(Message::RotationJobsRequest { job })? {
+            Message::RotationJobs { jobs } => Ok(jobs),
+            _ => Err(WireError::Unexpected),
+        }
+    }
+
+    /// The broker's orders.
+    pub fn rotation_orders(&self) -> Result<Vec<w::RotationOrderWire>, WireError> {
+        match self.call(Message::RotationOrdersRequest)? {
+            Message::RotationOrders { orders } => Ok(orders),
+            _ => Err(WireError::Unexpected),
+        }
+    }
+
+    pub fn rotation_report(
+        &self,
+        job_id: [u8; 16],
+        kind: u8,
+        candidate: [u8; 32],
+        outcome: u8,
+    ) -> Result<w::RotationJobWire, WireError> {
+        job_of(self.call(Message::RotationReport {
+            job_id,
+            kind,
+            candidate,
+            outcome,
+        })?)
+    }
+}
+
+/// What the broker reports for one order: the report kind, the candidate
+/// digest and the revoke code.
+type Verdict = (u8, [u8; 32], u8);
+
+/// Polls core for the broker's rotation orders and carries each out.
+pub struct RotationCarrier<'a> {
+    pub client: &'a ProviderClient,
+    pub adapter: &'a dyn ProviderAdapter,
+    /// Test-only: report a lost connection as `Failed`, to show the
+    /// ambiguous-outcome test detects it. Feature `test-defeat-ambiguous-report`.
+    #[cfg(any(test, feature = "test-defeat-ambiguous-report"))]
+    pub defeat_ambiguous_as_failed: bool,
+}
+
+impl<'a> RotationCarrier<'a> {
+    pub fn new(client: &'a ProviderClient, adapter: &'a dyn ProviderAdapter) -> Self {
+        Self {
+            client,
+            adapter,
+            #[cfg(any(test, feature = "test-defeat-ambiguous-report"))]
+            defeat_ambiguous_as_failed: false,
+        }
+    }
+
+    fn call_of(o: &w::RotationOrderWire) -> RotationCall {
+        RotationCall {
+            job_id: o.job_id,
+            operation_id: o.operation_id,
+            identity: o.identity.clone(),
+            path: o.path.clone(),
+            old_version: o.old_version,
+            new_version: o.new_version,
+            candidate: o.candidate,
+            target: if o.target == w::ROTATION_TARGET_CANDIDATE {
+                RetireTarget::Candidate
+            } else {
+                RetireTarget::Old
+            },
+            deadline: o.deadline,
+        }
+    }
+
+    /// The verdict for one order, from the adapter's own answer.
+    fn verdict(&self, o: &w::RotationOrderWire) -> Verdict {
+        let call = Self::call_of(o);
+        let none = [0u8; 32];
+        let ambiguous = (w::ROTATION_REPORT_AMBIGUOUS, none, 0);
+        let v: Verdict = match (o.step, call.target) {
+            (w::ROTATION_STEP_STAGE, _) => match self.adapter.stage_rotation(&call) {
+                StageOutcome::Staged { candidate } => (w::ROTATION_REPORT_STAGED, candidate, 0),
+                StageOutcome::Unsupported => (w::ROTATION_REPORT_UNSUPPORTED, none, 0),
+                StageOutcome::Failed => (w::ROTATION_REPORT_FAILED, none, 0),
+                StageOutcome::Ambiguous => ambiguous,
+            },
+            (w::ROTATION_STEP_CANARY, _) => match self.adapter.canary(&call) {
+                CanaryOutcome::Passed => (w::ROTATION_REPORT_CANARY_PASSED, none, 0),
+                CanaryOutcome::Failed => (w::ROTATION_REPORT_CANARY_FAILED, none, 0),
+                CanaryOutcome::Unsupported => (w::ROTATION_REPORT_UNSUPPORTED, none, 0),
+                CanaryOutcome::Ambiguous => ambiguous,
+            },
+            (w::ROTATION_STEP_RETIRE, RetireTarget::Candidate) => (
+                w::ROTATION_REPORT_CLEANUP,
+                none,
+                revoke_code(self.adapter.retire(&call)),
+            ),
+            (w::ROTATION_STEP_RETIRE, RetireTarget::Old) => (
+                w::ROTATION_REPORT_RETIRED,
+                none,
+                revoke_code(self.adapter.retire(&call)),
+            ),
+            // Activation has no provider call, so core never orders it.
+            _ => (w::ROTATION_REPORT_UNSUPPORTED, none, 0),
+        };
+        #[cfg(any(test, feature = "test-defeat-ambiguous-report"))]
+        if self.defeat_ambiguous_as_failed && v.0 == w::ROTATION_REPORT_AMBIGUOUS {
+            return (w::ROTATION_REPORT_FAILED, none, 0);
+        }
+        v
+    }
+
+    /// Asks core for this broker's orders, carries out each and reports it.
+    /// Returns how many orders it reported. A refusal of one report (a late
+    /// report, say) does not stop the others.
+    pub fn carry_out(&self) -> Result<usize, WireError> {
+        let mut done = 0;
+        for o in self.client.rotation_orders()? {
+            let (kind, candidate, outcome) = self.verdict(&o);
+            match self
+                .client
+                .rotation_report(o.job_id, kind, candidate, outcome)
+            {
+                Ok(_) | Err(WireError::Refused(_)) => done += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+}
+
+// ---- what the operator reads --------------------------------------------------
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The job's state as the ADR names it.
+pub fn state_name(code: u8) -> &'static str {
+    match code {
+        1 => "requested",
+        2 => "staged",
+        3 => "canary_passed",
+        4 => "active",
+        5 => "retiring",
+        6 => "complete",
+        7 => "failed",
+        8 => "outcome_unknown",
+        _ => "?",
+    }
+}
+
+fn step_name(code: u8) -> &'static str {
+    match code {
+        0 => "none",
+        w::ROTATION_STEP_STAGE => "stage",
+        w::ROTATION_STEP_CANARY => "canary",
+        w::ROTATION_STEP_ACTIVATE => "activate",
+        w::ROTATION_STEP_RETIRE => "retire",
+        _ => "?",
+    }
+}
+
+fn provider_status_name(code: u8) -> &'static str {
+    match code {
+        0 => "none",
+        1 => "confirmed",
+        2 => "pending",
+        3 => "unsupported",
+        4 => "failed",
+        _ => "?",
+    }
+}
+
+/// The candidate digest as an operator reads it: eight hex digits, never the
+/// whole digest. All zeros is `none`.
+pub fn short_digest(d: &[u8; 32]) -> String {
+    if *d == [0; 32] {
+        "none".into()
+    } else {
+        format!("{}...", hex(&d[..4]))
+    }
+}
+
+/// One job as `name value` lines. State, versions, `activated`, `rotated`,
+/// `cleanup_unconfirmed` and the provider's status are separate fields and
+/// are never merged. No secret, handle or full candidate digest is in it.
+pub fn display_job(j: &w::RotationJobWire) -> String {
+    let lease = j.lease.map_or("none".to_string(), |l| hex(&l));
+    let failed_from = if j.failed_from == 0 {
+        "none"
+    } else {
+        state_name(j.failed_from)
+    };
+    format!(
+        "job {}\npath {}\nprovider {}\nlease {lease}\nstate {}\nold_version {}\nnew_version {}\n\
+         activated {}\nrotated {}\ncleanup_unconfirmed {}\nprovider_status {}\nin_flight {}\n\
+         failed_from {failed_from}\ncandidate {}\ndeadline {}",
+        hex(&j.job_id),
+        j.path,
+        j.identity,
+        state_name(j.state),
+        j.old_version,
+        j.new_version,
+        j.activated,
+        j.rotated,
+        j.cleanup_unconfirmed,
+        provider_status_name(j.provider_status),
+        step_name(j.in_flight),
+        short_digest(&j.candidate),
+        j.deadline,
+    )
+}
+
+/// The step a `rotation advance` word names.
+pub fn step_code(word: &str) -> Option<u8> {
+    match word {
+        "stage" => Some(w::ROTATION_STEP_STAGE),
+        "canary" => Some(w::ROTATION_STEP_CANARY),
+        "activate" => Some(w::ROTATION_STEP_ACTIVATE),
+        "retire" => Some(w::ROTATION_STEP_RETIRE),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> w::RotationJobWire {
+        w::RotationJobWire {
+            job_id: [0xab; 16],
+            path: "/db/app".into(),
+            identity: "prov-a".into(),
+            lease: None,
+            state: 7,
+            old_version: 1,
+            new_version: 2,
+            activated: false,
+            rotated: false,
+            candidate: [0x5c; 32],
+            provider_status: 0,
+            cleanup_unconfirmed: true,
+            in_flight: 0,
+            failed_from: 2,
+            actor_uid: 1,
+            policy_epoch: 1,
+            started: 1,
+            deadline: 5,
+        }
+    }
+
+    #[test]
+    fn a_job_shows_separate_fields_and_never_the_whole_candidate_digest() {
+        let text = display_job(&job());
+        for field in [
+            "state failed",
+            "old_version 1",
+            "new_version 2",
+            "activated false",
+            "rotated false",
+            "cleanup_unconfirmed true",
+            "provider_status none",
+            "failed_from staged",
+            "candidate 5c5c5c5c...",
+        ] {
+            assert!(text.contains(field), "{field} missing from {text}");
+        }
+        assert!(!text.contains(&hex(&[0x5c; 8])), "{text}");
+    }
+
+    #[test]
+    fn the_step_words_are_the_four_steps() {
+        assert_eq!(step_code("stage"), Some(1));
+        assert_eq!(step_code("retire"), Some(4));
+        assert_eq!(step_code("rotate"), None);
+    }
+}

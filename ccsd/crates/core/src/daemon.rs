@@ -1222,6 +1222,27 @@ async fn serve_connection(
                 };
                 crate::monitor_wire::serve(rt, peer.uid, m).map_err(DaemonOutcomeError::Refusal)
             }
+            m @ (Message::RotationStart { .. }
+            | Message::RotationAdvance { .. }
+            | Message::RotationAbort { .. }
+            | Message::RotationJobsRequest { .. }
+            | Message::RotationOrdersRequest
+            | Message::RotationReport { .. }) => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let uid = peer.uid;
+                off_worker(rt, move |rt| crate::rotation_wire::serve(rt, uid, m))
+                    .await
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::ProviderLeasesRequest => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
@@ -1531,6 +1552,9 @@ async fn serve_connection(
             | Message::ProviderInspectVerdict { .. }
             | Message::ProviderRevokeOrders { .. }
             | Message::ProviderLeases { .. }
+            | Message::RotationJobs { .. }
+            | Message::RotationJob { .. }
+            | Message::RotationOrders { .. }
             | Message::IncidentReport { .. }
             | Message::RotationWork { .. }
             | Message::FrozenSources { .. }

@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 use crate::provider::RevokeOutcome;
 use crate::provider_client::{ProviderClient, WireIssue, WireMint};
 use crate::provider_github::{AppJwtSigner, GithubApp, TlsTransport};
+use crate::rotation_client::RotationCarrier;
 
 /// Everything the broker needs, none of it a secret.
 pub struct BrokerConfig {
@@ -158,6 +159,13 @@ pub fn run<S: AppJwtSigner>(
                     Ok(n) => log(&format!("carried out {n} revocation order(s)")),
                     Err(e) => log(&format!("revocation poll failed: {e:?}")),
                 }
+                // The GitHub App adapter implements no rotation operation, so
+                // an order for it is reported `Unsupported` and the job fails.
+                match RotationCarrier::new(&client, &gh).carry_out() {
+                    Ok(0) => {}
+                    Ok(n) => log(&format!("carried out {n} rotation order(s)")),
+                    Err(e) => log(&format!("rotation poll failed: {e:?}")),
+                }
                 std::thread::sleep(cfg.poll);
             }
             Outcome::Stopped
@@ -207,6 +215,26 @@ pub fn run<S: AppJwtSigner>(
             log(&format!("core call failed: {e:?}"));
             Outcome::NotIssued
         }
+    }
+}
+
+/// Serves the orders of `carrier` only, until `stop` is set. It mints
+/// nothing. Used by the fixture rotation mode of `ccsd-provider-broker`
+/// (feature `test-fixture-rotation-adapter`) and by any adapter that
+/// implements the rotation operations. `log` gets secret-free lines only.
+pub fn run_rotation_only(
+    carrier: &RotationCarrier<'_>,
+    poll: Duration,
+    log: &dyn Fn(&str),
+    stop: &AtomicBool,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match carrier.carry_out() {
+            Ok(0) => {}
+            Ok(n) => log(&format!("carried out {n} rotation order(s)")),
+            Err(e) => log(&format!("rotation poll failed: {e:?}")),
+        }
+        std::thread::sleep(poll);
     }
 }
 
