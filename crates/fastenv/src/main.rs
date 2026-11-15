@@ -216,6 +216,46 @@ enum Commands {
         /// The file the token is written to (mode 0600). An earlier token file is replaced.
         #[arg(long)]
         out: PathBuf,
+        /// A registered volume of the principal the token may mount, by exact name. Repeatable.
+        #[arg(long = "volume")]
+        volumes: Vec<String>,
+    },
+    /// Register a volume on the live registry of `serve --wire-config FILE`, for an enrolled controller.
+    ///
+    /// The principal must be enrolled and have `volume_prefixes`, `volume_max_bytes` and
+    /// `volume_max_inodes` in the file's `controllers`. ID must start with one of those prefixes. The
+    /// server makes the record, the ledger reservation and the data directory, and prints the
+    /// directory. See "The volume registration, as implemented" in crates/fastenv/docs/service-seam.md.
+    RegisterVolume {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        #[arg(long)]
+        principal: String,
+        #[arg(long)]
+        id: String,
+        /// The service scope that may write it, `<deployment>/<service>`.
+        #[arg(long)]
+        scope: String,
+        /// Other scopes of the owner may attach it read-only.
+        #[arg(long)]
+        shared_readonly: bool,
+        #[arg(long)]
+        byte_budget: u64,
+        #[arg(long)]
+        inode_budget: u64,
+    },
+    /// Delete a registered volume, its data and its reservation, from `serve --wire-config FILE`.
+    ///
+    /// Refused by name when the volume is attached, owned by another principal or not delete-on-request.
+    UnregisterVolume {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        #[arg(long)]
+        principal: String,
+        #[arg(long)]
+        id: String,
     },
     /// Check the fastenv host grant and the layers a job gets.
     ///
@@ -567,6 +607,7 @@ fn main() -> Result<()> {
                             .unwrap_or_default(),
                         controllers: operator.controller_grants(),
                         jobs: operator.job_policies(),
+                        volumes: operator.volume_policies(),
                     };
                     std::thread::spawn(move || {
                         if let Err(e) =
@@ -675,12 +716,15 @@ fn main() -> Result<()> {
             job,
             ttl_secs,
             out,
+            volumes,
         } => {
             let text = std::fs::read_to_string(&wire_config)
                 .with_context(|| format!("cannot read {}", wire_config.display()))?;
             let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
             let socket = fastenv::wire_serve::operator_socket(&operator);
-            match fastenv::watcher_token::request_grant_job(&socket, &principal, &job, ttl_secs) {
+            match fastenv::watcher_token::request_grant_job_with_volumes(
+                &socket, &principal, &job, ttl_secs, &volumes,
+            ) {
                 Err(why) => {
                     eprintln!("fastenv: grant-job: {why}");
                     std::process::exit(1);
@@ -690,6 +734,57 @@ fn main() -> Result<()> {
                         .with_context(|| format!("cannot write {}", out.display()))?;
                     println!("token_id {} expires_ms {}", t.token_id, t.expires_ms);
                 }
+            }
+        }
+        Commands::RegisterVolume {
+            wire_config,
+            principal,
+            id,
+            scope,
+            shared_readonly,
+            byte_budget,
+            inode_budget,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request_register_volume(
+                &socket,
+                &principal,
+                &id,
+                &scope,
+                shared_readonly,
+                byte_budget,
+                inode_budget,
+            ) {
+                Err(why) => {
+                    eprintln!("fastenv: register-volume: {why}");
+                    std::process::exit(1);
+                }
+                Ok(v) => println!(
+                    "volume {} data_dir {} created {}",
+                    v.id,
+                    v.data_dir.display(),
+                    v.created
+                ),
+            }
+        }
+        Commands::UnregisterVolume {
+            wire_config,
+            principal,
+            id,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request_unregister_volume(&socket, &principal, &id) {
+                Err(why) => {
+                    eprintln!("fastenv: unregister-volume: {why}");
+                    std::process::exit(1);
+                }
+                Ok(()) => println!("unregistered {id}"),
             }
         }
         Commands::Probe => {
@@ -941,6 +1036,11 @@ mod tests {
             "watchdog",
             // CCSD watcher token from the operator socket (docs/service-seam.md).
             "issue-watcher-token",
+            // The operator verbs of the same socket (docs/service-seam.md).
+            "enroll-controller",
+            "grant-job",
+            "register-volume",
+            "unregister-volume",
         ];
         let expected: Vec<&str> = gated.iter().chain(always.iter()).copied().collect();
         for name in &expected {

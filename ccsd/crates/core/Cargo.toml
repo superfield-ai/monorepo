@@ -19,6 +19,10 @@ path = "src/bin/ccsd-pg-broker.rs"
 # The execution proxy as its own process under the broker UID (ADR 0008,
 # ADR 0009). The credential reaches it from core over core's socket.
 [[bin]]
+name = "ccsd-monitor"
+path = "src/bin/ccsd-monitor.rs"
+
+[[bin]]
 name = "ccsd-proxy"
 path = "src/bin/ccsd-proxy.rs"
 

@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,6 +125,9 @@ pub enum Defeat {
     /// `grant-job` issues the principal's whole recorded `services` list (a pattern of names) instead
     /// of exactly the one job.
     GrantRecordedServices,
+    /// `register-volume` writes the record into `volumes.json` and makes the data directory itself,
+    /// as a verb that reopened the file would, instead of acting on the server's live registry.
+    RegisterThroughTheFile,
 }
 
 /// The one other request the operator socket answers: enroll a recorded controller principal.
@@ -157,6 +160,10 @@ pub struct GrantJobRequest {
     pub job: String,
     /// The lifetime in seconds, and so the job's deadline. Required, at most the principal's cap.
     pub ttl_secs: u64,
+    /// The registered volumes the token may mount, by exact name. Each must be on the server's live
+    /// registry and owned by `principal`. The token holds these and the recorded `mounts`, never a pattern.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
 }
 
 /// The verb name of [`GrantJobRequest`].
@@ -198,15 +205,78 @@ pub const JOB_NAME_MALFORMED: &str = "job-name-malformed";
 pub const JOB_ALREADY_GRANTED: &str = "job-already-granted";
 /// The lifetime is above the principal's recorded cap.
 pub const TTL_ABOVE_CAP: &str = "ttl-above-cap";
+/// A volume the token was asked to mount is not on the live registry, or is another principal's.
+pub const VOLUME_NOT_GRANTABLE: &str = "volume-not-grantable";
+
+/// The fourth request the operator socket answers: register a volume on the server's live registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterVolumeRequest {
+    /// Always `register-volume`.
+    pub verb: String,
+    /// The enrolled controller principal, which owns the volume.
+    pub principal: String,
+    /// The volume id: one of the principal's recorded prefixes and then a label.
+    pub id: String,
+    /// The service scope that may write it, `<deployment>/<service>`.
+    pub scope: String,
+    /// Whether other scopes of the owner may attach it read-only. Registered once, never twice.
+    #[serde(default)]
+    pub shared_readonly: bool,
+    pub byte_budget: u64,
+    pub inode_budget: u64,
+}
+
+/// The verb name of [`RegisterVolumeRequest`].
+pub const REGISTER_VOLUME: &str = "register-volume";
+
+/// The fifth request: delete a registered volume, its data and its reservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnregisterVolumeRequest {
+    /// Always `unregister-volume`.
+    pub verb: String,
+    pub principal: String,
+    pub id: String,
+}
+
+/// The verb name of [`UnregisterVolumeRequest`].
+pub const UNREGISTER_VOLUME: &str = "unregister-volume";
+
+/// What a principal's volumes may be, written by the operator (`volume_prefixes`, `volume_max_bytes`
+/// and `volume_max_inodes` of its `controllers` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumePolicy {
+    /// Every volume id of this principal starts with one of these, such as `src-` or `out-`.
+    pub prefixes: Vec<String>,
+    /// The most bytes one volume may be budgeted.
+    pub max_bytes: u64,
+    /// The most inodes one volume may be budgeted.
+    pub max_inodes: u64,
+}
+
+/// The principal has no `volume_prefixes` in its record.
+pub const VOLUME_POLICY_NOT_RECORDED: &str = "volume-policy-not-recorded";
+/// The volume id starts with none of the principal's recorded prefixes.
+pub const VOLUME_PREFIX_MISMATCH: &str = "volume-prefix-mismatch";
+/// The volume id is not a prefix and a label of letters, digits and `. _ - :`.
+pub const VOLUME_ID_MALFORMED: &str = "volume-id-malformed";
+/// The byte budget is above the principal's recorded ceiling.
+pub const VOLUME_BYTES_ABOVE_CEILING: &str = "volume-bytes-above-ceiling";
+/// The inode budget is above the principal's recorded ceiling.
+pub const VOLUME_INODES_ABOVE_CEILING: &str = "volume-inodes-above-ceiling";
+/// The server was opened with no operator volumes.
+pub const VOLUMES_NOT_SERVED: &str = "volumes-not-served";
 
 /// What the operator socket may do, written by the operator: the watcher principals and the controller
-/// principals with the grant each one's token carries, and the job policy of each controller that may
-/// be granted job tokens.
+/// principals with the grant each one's token carries, the job policy of each controller that may
+/// be granted job tokens, and the volume policy of each that may register volumes.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
     pub watchers: BTreeSet<String>,
     pub controllers: BTreeMap<String, socket_grant::Grant>,
     pub jobs: BTreeMap<String, JobPolicy>,
+    pub volumes: BTreeMap<String, VolumePolicy>,
 }
 
 fn refuse(field: &str, reason: &str) -> Refusal {
@@ -542,6 +612,20 @@ fn grant_job_impl(
     // The one native tier. A job's spec names its tier and the gate refuses a tier the grant lacks, so a
     // token that starts a job must hold it. `trusted` is never granted.
     grant.tiers = BTreeSet::from(["grant".to_owned()]);
+    // The volumes the job may mount, each registered and owned by the principal, by exact name.
+    if !req.volumes.is_empty() {
+        let Some(volumes) = &server.config().volumes else {
+            return Err(refuse("volumes", VOLUMES_NOT_SERVED));
+        };
+        for v in &req.volumes {
+            match volumes.get(v) {
+                Some(rec) if rec.owner == req.principal => {
+                    grant.mounts.insert(v.clone());
+                }
+                _ => return Err(refuse("volumes", VOLUME_NOT_GRANTABLE)),
+            }
+        }
+    }
     #[cfg(debug_assertions)]
     let keep_recorded = defeat == Defeat::GrantRecordedServices;
     #[cfg(not(debug_assertions))]
@@ -568,6 +652,208 @@ fn grant_job_impl(
         token_id: issued.token_id,
         expires_ms: issued.expires_ms,
     })
+}
+
+/// The shared checks of both volume verbs: the principal is recorded and enrolled, has a volume policy,
+/// and `id` is one of its prefixes and a label. Returns the policy.
+fn volume_policy_for<'a>(
+    server: &Server,
+    record: &'a Record,
+    principal: &str,
+    id: &str,
+) -> Result<&'a VolumePolicy, Refusal> {
+    if !valid_principal(principal) || !record.controllers.contains_key(principal) {
+        return Err(refuse("principal", CONTROLLER_NOT_RECORDED));
+    }
+    if !server.authority().is_enrolled(principal) {
+        return Err(refuse("principal", socket_grant::NOT_ENROLLED));
+    }
+    let policy = record
+        .volumes
+        .get(principal)
+        .ok_or_else(|| refuse("principal", VOLUME_POLICY_NOT_RECORDED))?;
+    if !policy.prefixes.iter().any(|p| id.starts_with(p.as_str())) {
+        return Err(refuse("volume", VOLUME_PREFIX_MISMATCH));
+    }
+    let label = id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        && id != "."
+        && id != "..";
+    if !label {
+        return Err(refuse("volume", VOLUME_ID_MALFORMED));
+    }
+    Ok(policy)
+}
+
+/// What a successful `register-volume` returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub id: String,
+    /// The directory a job mounts and a controller populates.
+    pub data_dir: PathBuf,
+    /// False when an identical shared read-only record was already registered: nothing was reserved.
+    pub created: bool,
+}
+
+/// Register a volume on the server's live registry (`Config::volumes`, the one `Arc<Volumes>` the
+/// server attaches from): the record, the ledger reservation and the data directory, all through
+/// `Volumes::create`. Each check in order, the first that fails is the refusal and nothing is made.
+pub fn register_volume(
+    server: &Server,
+    record: &Record,
+    req: &RegisterVolumeRequest,
+) -> Result<Registered, Refusal> {
+    #[cfg(debug_assertions)]
+    {
+        register_volume_with_defeat(server, record, req, Defeat::None)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        register_volume_impl(server, record, req)
+    }
+}
+
+/// [`register_volume`] with one protection turned off. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn register_volume_with_defeat(
+    server: &Server,
+    record: &Record,
+    req: &RegisterVolumeRequest,
+    defeat: Defeat,
+) -> Result<Registered, Refusal> {
+    register_volume_impl(server, record, req, defeat)
+}
+
+fn register_volume_impl(
+    server: &Server,
+    record: &Record,
+    req: &RegisterVolumeRequest,
+    #[cfg(debug_assertions)] defeat: Defeat,
+) -> Result<Registered, Refusal> {
+    use crate::quota::admission::{DiskGuarantee, StorageCapability};
+    use crate::quota::volume::{NewVolume, Retain, VolumeError};
+    if req.verb != REGISTER_VOLUME {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    let policy = volume_policy_for(server, record, &req.principal, &req.id)?;
+    let Some(volumes) = &server.config().volumes else {
+        return Err(refuse("volumes", VOLUMES_NOT_SERVED));
+    };
+    if req.byte_budget > policy.max_bytes {
+        return Err(refuse("byte_budget", VOLUME_BYTES_ABOVE_CEILING));
+    }
+    if req.inode_budget > policy.max_inodes {
+        return Err(refuse("inode_budget", VOLUME_INODES_ABOVE_CEILING));
+    }
+    // Deleted on the owner's request, so `unregister-volume` can remove it. Observed, because this host
+    // proves no hard disk bound.
+    let new = NewVolume {
+        id: req.id.clone(),
+        owner: req.principal.clone(),
+        scope: req.scope.clone(),
+        byte_budget: req.byte_budget,
+        inode_budget: req.inode_budget,
+        retain: Retain::DeleteOnRequest,
+        shared_readonly: req.shared_readonly,
+        guarantee: DiskGuarantee::Observed,
+    };
+    #[cfg(debug_assertions)]
+    if defeat == Defeat::RegisterThroughTheFile {
+        register_through_the_file(volumes, &new).map_err(|e| e.refusal())?;
+        return Ok(Registered {
+            id: new.id.clone(),
+            data_dir: volumes.data_dir(&new.id),
+            created: true,
+        });
+    }
+    let existing = |v: &crate::quota::volume::VolumeRecord| {
+        v.owner == new.owner
+            && v.scope == new.scope
+            && v.byte_budget == new.byte_budget
+            && v.inode_budget == new.inode_budget
+            && v.retain == new.retain
+            && v.shared_readonly
+            && new.shared_readonly
+    };
+    match volumes.create(
+        new.clone(),
+        server.ledger(),
+        &server.config().grant_node,
+        StorageCapability::PROVEN_TODAY,
+    ) {
+        Ok(rec) => {
+            tracing::info!(principal = %req.principal, volume = %rec.id, "registered a volume");
+            Ok(Registered {
+                id: rec.id.clone(),
+                data_dir: volumes.data_dir(&rec.id),
+                created: true,
+            })
+        }
+        // An identical shared read-only record is the same registration again: accepted, and nothing
+        // is reserved a second time. Anything else under the id is `already-exists`.
+        Err(VolumeError::Exists(id)) => match volumes.get(&id) {
+            Some(v) if existing(&v) => Ok(Registered {
+                id: id.clone(),
+                data_dir: volumes.data_dir(&id),
+                created: false,
+            }),
+            _ => Err(VolumeError::Exists(id).refusal()),
+        },
+        Err(e) => Err(e.refusal()),
+    }
+}
+
+/// The defeat: what a verb that reopened the registry file would do. The record goes into
+/// `volumes.json` and the data directory is made, and the server's in-memory registry never hears of it.
+#[cfg(debug_assertions)]
+fn register_through_the_file(
+    volumes: &crate::quota::volume::Volumes,
+    new: &crate::quota::volume::NewVolume,
+) -> Result<(), crate::quota::volume::VolumeError> {
+    use crate::quota::volume::VolumeError;
+    let io = |e: &dyn std::fmt::Display| VolumeError::PersistenceFailed(e.to_string());
+    let data = volumes.data_dir(&new.id);
+    let dir = data
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| VolumeError::Invalid("no registry dir".to_owned()))?
+        .to_path_buf();
+    let file = dir.join("volumes.json");
+    let mut state: Value =
+        serde_json::from_slice(&std::fs::read(&file).map_err(|e| io(&e))?).map_err(|e| io(&e))?;
+    state["volumes"][&new.id] = json!({
+        "id": new.id, "owner": new.owner, "scope": new.scope,
+        "byte_budget": new.byte_budget, "inode_budget": new.inode_budget,
+        "retain": "delete-on-request", "shared_readonly": new.shared_readonly,
+        "generation": 0, "attachments": [],
+    });
+    std::fs::write(&file, state.to_string()).map_err(|e| io(&e))?;
+    std::fs::create_dir(&data).map_err(|e| io(&e))?;
+    Ok(())
+}
+
+/// Delete a registered volume through `Volumes::delete`: the record, the data and the reservation.
+/// A volume that is attached, owned by another principal or not delete-on-request is refused by name
+/// and nothing is removed.
+pub fn unregister_volume(
+    server: &Server,
+    record: &Record,
+    req: &UnregisterVolumeRequest,
+) -> Result<String, Refusal> {
+    if req.verb != UNREGISTER_VOLUME {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    volume_policy_for(server, record, &req.principal, &req.id)?;
+    let Some(volumes) = &server.config().volumes else {
+        return Err(refuse("volumes", VOLUMES_NOT_SERVED));
+    };
+    volumes
+        .delete(&req.principal, &req.id, server.ledger())
+        .map_err(|e| e.refusal())?;
+    tracing::info!(principal = %req.principal, volume = %req.id, "unregistered a volume");
+    Ok(req.id.clone())
 }
 
 /// Revoke every token of exactly `req.job` issued to the recorded controller `req.principal`, and return
@@ -613,6 +899,7 @@ pub fn answer(server: &Server, watchers: &BTreeSet<String>, stream: UnixStream) 
             watchers: watchers.clone(),
             controllers: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            volumes: BTreeMap::new(),
         },
         stream,
     )
@@ -658,6 +945,29 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
                                 Ok(req) => match grant_job(server, record, &req) {
                                     Err(r) => refusal_value(&r),
                                     Ok(t) => token_reply(t),
+                                },
+                            }
+                        }
+                        Ok(v) if v.get("verb").and_then(Value::as_str) == Some(REGISTER_VOLUME) => {
+                            match serde_json::from_value::<RegisterVolumeRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match register_volume(server, record, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(g) => json!({
+                                        "ok": true, "volume": g.id,
+                                        "data_dir": g.data_dir, "created": g.created,
+                                    }),
+                                },
+                            }
+                        }
+                        Ok(v)
+                            if v.get("verb").and_then(Value::as_str) == Some(UNREGISTER_VOLUME) =>
+                        {
+                            match serde_json::from_value::<UnregisterVolumeRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match unregister_volume(server, record, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(id) => json!({"ok": true, "unregistered": id}),
                                 },
                             }
                         }
@@ -741,6 +1051,7 @@ pub fn serve(
             watchers,
             controllers: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            volumes: BTreeMap::new(),
         },
     )
 }
@@ -797,16 +1108,87 @@ pub fn request_grant_job(
     job: &str,
     ttl_secs: u64,
 ) -> Result<IssuedToken, String> {
+    request_grant_job_with_volumes(socket, principal, job, ttl_secs, &[])
+}
+
+/// [`request_grant_job`] for a token that may also mount the named registered `volumes`.
+pub fn request_grant_job_with_volumes(
+    socket: &Path,
+    principal: &str,
+    job: &str,
+    ttl_secs: u64,
+    volumes: &[String],
+) -> Result<IssuedToken, String> {
     let req = GrantJobRequest {
         verb: GRANT_JOB.to_owned(),
         principal: principal.to_owned(),
         job: job.to_owned(),
         ttl_secs,
+        volumes: volumes.to_vec(),
     };
     send(
         socket,
         &serde_json::to_string(&req).map_err(|e| e.to_string())?,
     )
+}
+
+/// What the operator socket says of a registered volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredVolume {
+    pub id: String,
+    pub data_dir: PathBuf,
+    pub created: bool,
+}
+
+/// Ask the operator socket at `socket` to register a volume for the enrolled `principal`.
+pub fn request_register_volume(
+    socket: &Path,
+    principal: &str,
+    id: &str,
+    scope: &str,
+    shared_readonly: bool,
+    byte_budget: u64,
+    inode_budget: u64,
+) -> Result<RegisteredVolume, String> {
+    let req = RegisterVolumeRequest {
+        verb: REGISTER_VOLUME.to_owned(),
+        principal: principal.to_owned(),
+        id: id.to_owned(),
+        scope: scope.to_owned(),
+        shared_readonly,
+        byte_budget,
+        inode_budget,
+    };
+    let v = send_raw(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+    )?;
+    match (
+        v["volume"].as_str(),
+        v["data_dir"].as_str(),
+        v["created"].as_bool(),
+    ) {
+        (Some(id), Some(dir), Some(created)) => Ok(RegisteredVolume {
+            id: id.to_owned(),
+            data_dir: PathBuf::from(dir),
+            created,
+        }),
+        _ => Err("the operator socket's reply is incomplete".to_owned()),
+    }
+}
+
+/// Ask the operator socket at `socket` to unregister the volume `id` of the enrolled `principal`.
+pub fn request_unregister_volume(socket: &Path, principal: &str, id: &str) -> Result<(), String> {
+    let req = UnregisterVolumeRequest {
+        verb: UNREGISTER_VOLUME.to_owned(),
+        principal: principal.to_owned(),
+        id: id.to_owned(),
+    };
+    send_raw(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+    )
+    .map(|_| ())
 }
 
 /// Ask the operator socket at `socket` to revoke every token of `job` issued to `principal`. The reply
