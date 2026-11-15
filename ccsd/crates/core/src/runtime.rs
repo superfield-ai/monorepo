@@ -171,9 +171,11 @@ pub struct Config {
     /// `source_paused`). Operator configuration here, signed policy in the ADR.
     pub mandatory_sources: BTreeSet<String>,
     pub clock: Clock,
-    /// Test-only: skip the provider response validator.
-    #[cfg(test)]
-    pub(crate) defeat_provider_validator: bool,
+    /// Test-only: skip the provider response validator. The defeat run of
+    /// `tests/provider_broker_process.rs` sets it (feature
+    /// `test-defeat-provider-validator`, this crate's own dev-dependency).
+    #[cfg(any(test, feature = "test-defeat-provider-validator"))]
+    pub defeat_provider_validator: bool,
     /// Test-only: skip every restart safeguard, to show what they prevent.
     #[cfg(test)]
     pub(crate) defeat_recovery: bool,
@@ -262,7 +264,7 @@ impl Config {
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             clock: system_clock(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-defeat-provider-validator"))]
             defeat_provider_validator: false,
             #[cfg(test)]
             defeat_recovery: false,

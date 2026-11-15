@@ -186,17 +186,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 
 /// Refuses a process that is not exactly the configured broker UID.
 fn check_identity(broker_uid: u32) -> Result<(), String> {
-    // SAFETY: getuid and geteuid have no preconditions.
-    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-    if uid == 0 || euid == 0 {
-        return Err("refusing to run as root: run as the configured broker UID".into());
-    }
-    if uid != broker_uid || euid != broker_uid {
-        return Err(format!(
-            "running as uid {uid} (effective {euid}), not the configured broker UID {broker_uid}"
-        ));
-    }
-    Ok(())
+    ccsd_core::broker_identity::check_own_identity(broker_uid).map_err(|e| e.to_string())
 }
 
 #[tokio::main]

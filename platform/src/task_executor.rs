@@ -35,6 +35,17 @@
 //!   `<data>/tasks/grants/<operation id>.token` (mode 0600) before the job starts. A restart reuses it,
 //!   because the server refuses a second grant for a name it has issued (`job-already-granted`). A restart
 //!   that finds no file asks again. A name whose token was lost is refused by name and never re-issued.
+//! - **Staged volumes.** Against the real server the operator's registry is the only place a volume exists: the
+//!   server mounts a name only if it is on its live registry (`unknown-volume` otherwise), and `Volumes::create`
+//!   fails when the data directory is already there. So Platform registers before it populates
+//!   (`VolumeRegistry`, the operator socket's `register-volume`): `out-<operation id>` writable, with the
+//!   catalog's disk budget, and `src-<hash>` shared read-only, registered once and shared by every operation
+//!   with the same pinned source. A refused registration fails the request by name (`task_volume_refused`) and
+//!   nothing starts. The job's token names these volumes by exact name (`grant-job` with `volumes`). After the
+//!   output is collected behind the fence the output volume is unregistered, and the source volume only when no
+//!   other live operation record holds it. `PLATFORM_TASK_VOLUME_ROOT` must be the registry directory plus
+//!   `/data`: each registration's answer is checked against it before anything is written. An unregister that
+//!   is refused or cannot be sent keeps the operation's volumes pending and a later lookup tries again.
 //! - **Recovery.** The operation record is written before the provider is called and again after each step. The
 //!   provider request IDs derive from the persisted session and the operation ID, so a restart or a lost reply
 //!   resends the same requests and the provider starts nothing twice. A record that has no incarnation yet
@@ -61,6 +72,7 @@ use sha2::{Digest, Sha256};
 use crate::executor::{
     Artifact, Configured, Executor, Inventory, Lookup, Operation, Report, Submit,
 };
+use crate::requests::SnapshotManifest;
 
 /// The seconds after the deadline that the job may live before this module stops it itself. The provider
 /// enforces the deadline first. This is the backstop that leaves no child behind a provider that did not.
@@ -77,6 +89,12 @@ pub const DEFAULT_TASK_PIDS: u64 = 256;
 pub const DEFAULT_TASK_DISK_BYTES: u64 = 1 << 30;
 /// Seconds a job's token outlives its deadline and grace, to read the end of the job.
 const GRANT_SLACK_SECS: u64 = 60;
+/// The service scope that owns every shared read-only source volume. A job mounts it from its own scope.
+const SOURCE_SERVICE: &str = "platform-task-source";
+/// The inodes a staged volume is budgeted. Registration refuses a budget of zero.
+const VOLUME_INODES: u64 = 65_536;
+/// The least bytes a source volume is budgeted, so a tiny snapshot still registers.
+const MIN_SOURCE_VOLUME_BYTES: u64 = 1 << 20;
 
 // ---- The catalog ----
 
@@ -223,8 +241,42 @@ struct Record {
     source_volume: Option<String>,
     #[serde(default)]
     output_volume: Option<String>,
-    /// The terminal report. Once set, the record never changes.
+    /// The retained snapshot the source volume is populated from, so a restart can populate it again.
+    #[serde(default)]
+    snapshot_id: Option<String>,
+    /// Where the staged volumes stand with the operator registry.
+    #[serde(default)]
+    vol: VolState,
+    /// The volumes the registry has answered for, written after each answer so a restart between the two
+    /// registrations asks for the second only.
+    #[serde(default)]
+    registered: Vec<String>,
+    /// The terminal report. Once set, only `vol` changes.
     finished: Option<Report>,
+}
+
+/// Where an operation's staged volumes stand with the operator registry. It is written before each step, so a
+/// restart in the middle finishes the step and never repeats an earlier one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VolState {
+    /// No registry: the directories are Platform's own (the fixture provider, which authorises nothing).
+    #[default]
+    Unregistered,
+    /// Named in the record and not yet known to be registered. Registration may or may not have reached the
+    /// server, so a release asks the server and takes an unknown volume as gone.
+    Planned,
+    /// Both volumes are on the server's registry.
+    Registered,
+    /// Both volumes are unregistered (the shared source only if nothing else held it). Nothing is pending.
+    Released,
+}
+
+impl VolState {
+    /// A release is still owed to the registry.
+    fn owes_release(self) -> bool {
+        matches!(self, VolState::Planned | VolState::Registered)
+    }
 }
 
 impl Record {
@@ -240,11 +292,41 @@ enum Hosts {
     Granted(Arc<dyn JobGrants>),
 }
 
-/// One grant per job. `host` asks for the grant naming exactly `job` if none is held and returns the host that
-/// uses only that token. `revoke` ends the grant. Neither ever falls back to another token.
+/// One grant per job. `host` asks for the grant naming exactly `job` (and the registered `volumes` it may mount,
+/// by exact name) if none is held and returns the host that uses only that token. `revoke` ends the grant.
+/// Neither ever falls back to another token.
 pub trait JobGrants: Send + Sync {
-    fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError>;
+    fn host(
+        &self,
+        job: &str,
+        ttl_secs: u64,
+        volumes: &[String],
+    ) -> Result<Arc<dyn JobHost>, JobError>;
     fn revoke(&self, job: &str) -> Result<(), String>;
+}
+
+/// What the operator's registry answered to a registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    /// The directory the volume's data lives in. Platform populates it and the job mounts it.
+    pub data_dir: PathBuf,
+    /// False when an identical shared read-only record was already registered: nothing was made.
+    pub created: bool,
+}
+
+/// The operator's volume registry: the only place a volume the server mounts is made. `register` makes the volume
+/// and its data directory (and fails if one exists), `unregister` removes its record, data and reservation.
+/// `service` is the service scope that owns the volume (the job's name for an output, a fixed source scope).
+pub trait VolumeRegistry: Send + Sync {
+    fn register(
+        &self,
+        id: &str,
+        service: &str,
+        shared_readonly: bool,
+        byte_budget: u64,
+        inode_budget: u64,
+    ) -> Result<Registered, GrantError>;
+    fn unregister(&self, id: &str) -> Result<(), GrantError>;
 }
 
 /// The operator-socket grants of the real server (`grant-job`, `revoke-job`).
@@ -293,8 +375,37 @@ impl OperatorGrants {
     }
 }
 
+/// The operator socket's volume verbs, over the one client the grants use.
+impl VolumeRegistry for OperatorGrants {
+    fn register(
+        &self,
+        id: &str,
+        service: &str,
+        shared_readonly: bool,
+        byte_budget: u64,
+        inode_budget: u64,
+    ) -> Result<Registered, GrantError> {
+        let scope = format!("{}/{service}", self.deployment);
+        self.client
+            .register_volume(id, &scope, shared_readonly, byte_budget, inode_budget)
+            .map(|v| Registered {
+                data_dir: v.data_dir,
+                created: v.created,
+            })
+    }
+
+    fn unregister(&self, id: &str) -> Result<(), GrantError> {
+        self.client.unregister_volume(id)
+    }
+}
+
 impl JobGrants for OperatorGrants {
-    fn host(&self, job: &str, ttl_secs: u64) -> Result<Arc<dyn JobHost>, JobError> {
+    fn host(
+        &self,
+        job: &str,
+        ttl_secs: u64,
+        volumes: &[String],
+    ) -> Result<Arc<dyn JobHost>, JobError> {
         if !safe_id(job) {
             return Err(JobError::Failed("invalid_operation_id".into()));
         }
@@ -308,7 +419,7 @@ impl JobGrants for OperatorGrants {
             fs::create_dir_all(&self.dir)
                 .map_err(|e| JobError::Unavailable(format!("task_store: {e}")))?;
             self.client
-                .grant(job, ttl_secs, &file)
+                .grant_with_volumes(job, ttl_secs, volumes, &file)
                 .map_err(|e| match e {
                     GrantError::Refused(why) => {
                         JobError::Failed(format!("task_grant_refused: {why}"))
@@ -359,6 +470,23 @@ pub struct TaskExecutor {
     lock: Mutex<()>,
     /// Where the native server keeps its operator volumes (`<root>/<volume>`). Set when a catalog entry mounts one.
     volume_root: Option<PathBuf>,
+    /// The operator's registry. With it every staged volume is registered before it is populated and unregistered
+    /// after collection. Without it the directories are Platform's own, as for a provider that authorises nothing.
+    registry: Option<Arc<dyn VolumeRegistry>>,
+    #[cfg(test)]
+    defeat: TestDefeat,
+}
+
+/// Gates a test breaks on purpose to show the check it guards is load-bearing. Unit-test builds only.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TestDefeat {
+    #[default]
+    None,
+    /// Make the directories without registering them, as Platform did before this feature.
+    SkipRegistration,
+    /// Unregister before the output is collected.
+    UnregisterBeforeCollect,
 }
 
 /// The most files, bytes per file and total bytes one task's output may publish.
@@ -390,7 +518,22 @@ impl TaskExecutor {
             grace: DEADLINE_GRACE_SECS,
             lock: Mutex::new(()),
             volume_root: None,
+            registry: None,
+            #[cfg(test)]
+            defeat: TestDefeat::None,
         }
+    }
+
+    /// Register every staged volume with the operator's registry (see [`VolumeRegistry`]).
+    pub fn with_volume_registry(mut self, registry: Arc<dyn VolumeRegistry>) -> TaskExecutor {
+        self.registry = Some(registry);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_test_defeat(mut self, d: TestDefeat) -> TaskExecutor {
+        self.defeat = d;
+        self
     }
 
     /// The host that carries this job's requests. Under grants this asks for the grant first, so no request of the
@@ -402,7 +545,25 @@ impl TaskExecutor {
             Hosts::Granted(g) => g.host(
                 &r.operation_id,
                 r.deadline_secs + self.grace + GRANT_SLACK_SECS,
+                &self.granted_volumes(r),
             ),
+        }
+    }
+
+    /// The registered volumes the job's token may mount, by exact name. None before they are registered.
+    fn granted_volumes(&self, r: &Record) -> Vec<String> {
+        #[cfg(test)]
+        if self.defeat == TestDefeat::SkipRegistration {
+            return Vec::new();
+        }
+        if self.registry.is_some() && r.vol == VolState::Registered {
+            [&r.source_volume, &r.output_volume]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -590,6 +751,11 @@ impl TaskExecutor {
         logs: String,
         children: Option<Vec<Value>>,
     ) -> Result<Report, String> {
+        // DEFEAT (unit-test build only): unregister before the files are read, which removes them.
+        #[cfg(test)]
+        if self.defeat == TestDefeat::UnregisterBeforeCollect {
+            self.release_volumes(r);
+        }
         // Output files are read only once the provider shows the incarnation ended, and only for a task that ran.
         let mut output = Output::default();
         let (status, error) = match (status, exit, &r.output_volume) {
@@ -629,22 +795,128 @@ impl TaskExecutor {
             }),
             receipt: None,
         };
-        self.end_grant(r);
+        // The files are in the report and the report is durable before any volume is given back, so a restart
+        // after this point loses no artifact.
         r.finished = Some(report.clone());
         self.save(r)?;
-        self.release_volumes(r);
+        self.settle(r);
         Ok(report)
     }
 
-    /// Remove the volumes staged for this operation. The job has ended, so nothing holds them.
-    fn release_volumes(&self, r: &Record) {
-        if let Some(root) = &self.volume_root {
-            for v in [&r.source_volume, &r.output_volume].into_iter().flatten() {
-                if !v.contains('/') && !v.starts_with('.') {
-                    let _ = fs::remove_dir_all(root.join(v));
+    /// Give back what the finished operation holds: its volumes first (a stop needs the job's token), then its
+    /// grant. A volume that cannot be given back now keeps the grant and the pending state, and a later lookup
+    /// of the finished record tries again.
+    fn settle(&self, r: &mut Record) {
+        if self.release_volumes(r) {
+            self.end_grant(r);
+        }
+    }
+
+    /// Give back the volumes staged for this operation. True when none is owed any more.
+    ///
+    /// With the operator's registry each volume is unregistered, and only after the output was collected: the
+    /// unregister removes the data. The output volume always goes. The shared source volume goes only when no
+    /// other live operation record names it (the persisted records are the count). A volume the server no longer
+    /// knows is gone, which is what a restart after the unregister finds. A volume still attached is stopped
+    /// once by the exact incarnation and asked again. Any other refusal keeps the release pending, named in the
+    /// log, and nothing is deleted by Platform. Without a registry the job has ended and nothing holds the
+    /// directories, so Platform removes them itself.
+    fn release_volumes(&self, r: &mut Record) -> bool {
+        let Some(reg) = self
+            .registry
+            .clone()
+            .filter(|_| r.vol != VolState::Unregistered)
+        else {
+            if let Some(root) = &self.volume_root {
+                for v in [&r.source_volume, &r.output_volume].into_iter().flatten() {
+                    if !v.contains('/') && !v.starts_with('.') {
+                        let _ = fs::remove_dir_all(root.join(v));
+                    }
+                }
+            }
+            return true;
+        };
+        if !r.vol.owes_release() {
+            return true;
+        }
+        let mut done = true;
+        let mut gone = Vec::new();
+        if let Some(out) = r.output_volume.clone() {
+            if self.unregister_one(&*reg, r, &out) {
+                gone.push(out);
+            } else {
+                done = false;
+            }
+        }
+        if let Some(src) = r.source_volume.clone() {
+            // Another operation that is not finished still reads this source: it stays registered for that one.
+            if !self.held_by_another(&src, &r.operation_id) {
+                if self.unregister_one(&*reg, r, &src) {
+                    gone.push(src);
+                } else {
+                    done = false;
                 }
             }
         }
+        // What the registry no longer holds is not "registered" any more, so a record that goes on (a release
+        // that was only part of a rollback) registers it again instead of trusting a volume that is gone.
+        let before = r.registered.len();
+        r.registered.retain(|v| !gone.contains(v));
+        if done {
+            r.vol = VolState::Released;
+        }
+        if done || r.registered.len() != before {
+            if let Err(e) = self.save(r) {
+                eprintln!("platform task: {e}");
+            }
+        }
+        done
+    }
+
+    fn unregister_one(&self, reg: &dyn VolumeRegistry, r: &Record, id: &str) -> bool {
+        let gone =
+            |e: &GrantError| matches!(e, GrantError::Refused(w) if w.contains("unknown-volume"));
+        let mut res = reg.unregister(id);
+        if matches!(&res, Err(GrantError::Refused(w)) if w.contains("attached")) {
+            // The server detaches a volume when it proves the job over. A job it has not shown ended is stopped by
+            // its exact incarnation, then the unregister is asked again.
+            let _ = self.stop_exact(r);
+            res = reg.unregister(id);
+        }
+        match res {
+            Ok(()) => true,
+            Err(e) if gone(&e) => true,
+            Err(e) => {
+                eprintln!("platform task: unregister {id} pending: {e}");
+                false
+            }
+        }
+    }
+
+    /// True when a persisted operation record other than `except` names `volume` and is not finished. A record
+    /// that cannot be read counts as holding it: the volume stays until an operator removes it.
+    fn held_by_another(&self, volume: &str, except: &str) -> bool {
+        let Ok(dir) = fs::read_dir(self.root.join("tasks")) else {
+            return false;
+        };
+        dir.flatten().any(|e| {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || !name.ends_with(".json") {
+                return false;
+            }
+            match fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+            {
+                Some(o) => {
+                    o.operation_id != except
+                        && o.finished.is_none()
+                        && o.source_volume.as_deref() == Some(volume)
+                }
+                None => true,
+            }
+        })
     }
 
     /// Read the output volume. The fence: only regular files (a symlink, device or socket is refused), bounded in
@@ -707,8 +979,42 @@ impl TaskExecutor {
         Ok(out)
     }
 
+    /// The name of the shared source volume: content-addressed by tenant, project and manifest, so no volume is
+    /// another tenant's.
+    fn source_volume_name(r: &Record) -> String {
+        let tag = hex::encode(Sha256::digest(
+            format!("{}:{}:{}", r.tenant_id, r.project_id, r.manifest_digest).as_bytes(),
+        ));
+        format!("src-{}", &tag[..24])
+    }
+
+    /// Hard-link (or copy) the snapshot's files into `tmp`. One copy of the bytes: the staged file shares the
+    /// retained snapshot's inode and its executable bit. Another filesystem cannot link, so only then copy.
+    fn link_tree(
+        files_dir: &Path,
+        files: &[crate::requests::SnapshotFile],
+        tmp: &Path,
+    ) -> Result<(), String> {
+        let _ = fs::remove_dir_all(tmp);
+        for f in files {
+            if f.path.starts_with('/') || f.path.split('/').any(|c| c == ".." || c.is_empty()) {
+                let _ = fs::remove_dir_all(tmp);
+                return Err(format!("unsafe snapshot path {:?}", f.path));
+            }
+            let to = tmp.join(&f.path);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let from = files_dir.join(&f.path);
+            if fs::hard_link(&from, &to).is_err() {
+                fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::create_dir_all(tmp).map_err(|e| e.to_string())
+    }
+
     /// Stage the pinned source as a read-only volume and make the empty output volume, before the provider hears
-    /// of the job. Content-addressed by tenant, project and manifest, so no volume is another tenant's.
+    /// of the job, when there is no operator registry: the directories are Platform's own.
     fn stage(
         &self,
         r: &mut Record,
@@ -723,33 +1029,11 @@ impl TaskExecutor {
             return Err("PLATFORM_TASK_VOLUME_ROOT is not set".into());
         };
         if def.source_mount.is_some() {
-            let tag = hex::encode(Sha256::digest(
-                format!("{}:{}:{}", r.tenant_id, r.project_id, r.manifest_digest).as_bytes(),
-            ));
-            let name = format!("src-{}", &tag[..24]);
+            let name = Self::source_volume_name(r);
             let dest = root.join(&name);
             if !dest.is_dir() {
                 let tmp = root.join(format!(".{name}.{}", r.operation_id));
-                let _ = fs::remove_dir_all(&tmp);
-                for f in files {
-                    if f.path.starts_with('/')
-                        || f.path.split('/').any(|c| c == ".." || c.is_empty())
-                    {
-                        let _ = fs::remove_dir_all(&tmp);
-                        return Err(format!("unsafe snapshot path {:?}", f.path));
-                    }
-                    let to = tmp.join(&f.path);
-                    if let Some(parent) = to.parent() {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    // One copy of the bytes: the staged file is a hard link to the retained snapshot's file, so it
-                    // shares the inode and the executable bit. Another filesystem cannot link, so only then copy.
-                    let from = files_dir.join(&f.path);
-                    if fs::hard_link(&from, &to).is_err() {
-                        fs::copy(&from, &to).map_err(|e| e.to_string())?;
-                    }
-                }
-                fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                Self::link_tree(files_dir, files, &tmp)?;
                 fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
             }
             r.source_volume = Some(name);
@@ -762,6 +1046,156 @@ impl TaskExecutor {
             r.output_volume = Some(name);
         }
         Ok(())
+    }
+
+    /// Name the volumes this operation will use and record that registration is owed, before any is made.
+    fn plan_volumes(r: &mut Record, def: &TaskDef) {
+        if def.source_mount.is_some() {
+            r.source_volume = Some(Self::source_volume_name(r));
+        }
+        if def.output_mount.is_some() {
+            r.output_volume = Some(format!("out-{}", r.operation_id));
+        }
+        r.vol = VolState::Planned;
+    }
+
+    /// The retained snapshot's manifest and files, for populating the source volume again after a restart.
+    fn load_snapshot(&self, r: &Record) -> Result<(SnapshotManifest, PathBuf), String> {
+        let snap = r
+            .snapshot_id
+            .as_deref()
+            .ok_or("the record names no snapshot")?;
+        if !safe_id(snap) || !safe_id(&r.tenant_id) {
+            return Err("the record names no valid snapshot".into());
+        }
+        let dir = self.root.join("snapshots").join(&r.tenant_id).join(snap);
+        let m: SnapshotManifest = serde_json::from_slice(
+            &fs::read(dir.join("manifest.json")).map_err(|_| "snapshot manifest missing")?,
+        )
+        .map_err(|_| "snapshot manifest malformed")?;
+        if m.manifest_digest != r.manifest_digest {
+            return Err("snapshot manifest does not name the pinned source".into());
+        }
+        Ok((m, dir.join("files")))
+    }
+
+    /// Register what is owed, then populate. Each step is safe to run again, so a restart in the middle runs the
+    /// step it was in and none before it: a record that is `Registered` asks the server for nothing.
+    fn ensure_staged(&self, r: &mut Record, def: &TaskDef) -> Result<(), StageError> {
+        let (Some(reg), Some(root)) = (self.registry.clone(), self.volume_root.clone()) else {
+            return Ok(());
+        };
+        if r.vol == VolState::Planned {
+            let manifest = if r.source_volume.is_some() {
+                Some(self.load_snapshot(r).map_err(StageError::Refused)?)
+            } else {
+                None
+            };
+            #[cfg(test)]
+            let skip = self.defeat == TestDefeat::SkipRegistration;
+            #[cfg(not(test))]
+            let skip = false;
+            if let (Some(src), Some((m, _))) = (r.source_volume.clone(), &manifest) {
+                if !r.registered.contains(&src) {
+                    let bytes = m.size_bytes.max(MIN_SOURCE_VOLUME_BYTES);
+                    if skip {
+                        fs::create_dir_all(root.join(&src))
+                            .map_err(|e| StageError::Refused(e.to_string()))?;
+                    } else {
+                        Self::register_one(&*reg, &root, &src, SOURCE_SERVICE, true, bytes, false)?;
+                    }
+                    r.registered.push(src);
+                    self.save(r).map_err(StageError::Unavailable)?;
+                }
+            }
+            if let Some(out) = r.output_volume.clone() {
+                if !r.registered.contains(&out) {
+                    if skip {
+                        fs::create_dir_all(root.join(&out))
+                            .map_err(|e| StageError::Refused(e.to_string()))?;
+                    } else {
+                        // The output is this operation's alone, so a repeat of its registration (the record
+                        // was not saved after the first) finds it already made.
+                        Self::register_one(
+                            &*reg,
+                            &root,
+                            &out,
+                            &r.operation_id,
+                            false,
+                            def.disk_bytes,
+                            true,
+                        )?;
+                    }
+                    r.registered.push(out);
+                    self.save(r).map_err(StageError::Unavailable)?;
+                }
+            }
+            r.vol = VolState::Registered;
+            self.save(r).map_err(StageError::Unavailable)?;
+        }
+        if r.vol == VolState::Registered && def.source_mount.is_some() {
+            self.populate_source(r, &root)
+                .map_err(StageError::Refused)?;
+        }
+        Ok(())
+    }
+
+    fn register_one(
+        reg: &dyn VolumeRegistry,
+        root: &Path,
+        id: &str,
+        service: &str,
+        shared: bool,
+        bytes: u64,
+        own: bool,
+    ) -> Result<(), StageError> {
+        match reg.register(id, service, shared, bytes, VOLUME_INODES) {
+            Ok(a) => {
+                // The server's data directory is where Platform populates and collects. Anywhere else the job
+                // would mount a directory Platform never wrote.
+                if a.data_dir != root.join(id) {
+                    return Err(StageError::Refused(format!(
+                        "task_volume_root_mismatch: the registry put {id} at {} but PLATFORM_TASK_VOLUME_ROOT is {} (it must be the registry directory plus /data)",
+                        a.data_dir.display(),
+                        root.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(GrantError::Refused(w)) if own && w.contains("already-exists") => Ok(()),
+            Err(GrantError::Refused(w)) => Err(StageError::Refused(w)),
+            Err(GrantError::Unavailable(w)) => Err(StageError::Unavailable(w)),
+        }
+    }
+
+    /// Put the snapshot's files in the registered source directory, once. The tree is built beside it and renamed
+    /// onto the empty registered directory, so a crash leaves it empty or whole and never half full. A directory
+    /// that already has files was populated by an earlier operation with the same source: nothing is written.
+    fn populate_source(&self, r: &Record, root: &Path) -> Result<(), String> {
+        let Some(name) = &r.source_volume else {
+            return Ok(());
+        };
+        let dest = root.join(name);
+        let empty = fs::read_dir(&dest)
+            .map_err(|e| format!("{name}: {e}"))?
+            .next()
+            .is_none();
+        if !empty {
+            return Ok(());
+        }
+        let (m, files_dir) = self.load_snapshot(r)?;
+        if m.files.is_empty() {
+            return Ok(());
+        }
+        let tmp = root.join(format!(".{name}.{}", r.operation_id));
+        Self::link_tree(&files_dir, &m.files, &tmp)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The mode the registry made the directory with.
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, &dest).map_err(|e| format!("{name}: {e}"))
     }
 
     fn running(
@@ -817,11 +1251,42 @@ impl TaskExecutor {
     }
 
     fn reconcile(&self, r: &mut Record) -> Result<Report, String> {
-        if let Some(done) = &r.finished {
-            return Ok(done.clone());
+        if let Some(done) = r.finished.clone() {
+            // The report is final. What a crash left owed to the registry is given back now.
+            if r.vol.owes_release() {
+                self.settle(r);
+            }
+            return Ok(done);
         }
-        // A start that was never confirmed is asked again with the same request IDs.
+        // A start that was never confirmed is asked again with the same request IDs. Volumes the record still owes
+        // the registry (or the populate) are made ready first, and only what is not done yet.
         if r.incarnation.is_none() {
+            if r.vol.owes_release() {
+                let def = self.def_for(r).cloned();
+                if let Ok(def) = def {
+                    match self.ensure_staged(r, &def) {
+                        Ok(()) => {}
+                        Err(StageError::Unavailable(_)) => {
+                            return Ok(self.running(r, "queued", None, None));
+                        }
+                        Err(StageError::Refused(why)) => {
+                            let status = if r.cancel_requested {
+                                "canceled"
+                            } else {
+                                "failed"
+                            };
+                            return self.finish(
+                                r,
+                                status,
+                                Some(format!("task_volume_refused: {why}")),
+                                None,
+                                String::new(),
+                                Some(Vec::new()),
+                            );
+                        }
+                    }
+                }
+            }
             match self.start(r) {
                 Ok(()) => {}
                 Err(JobError::Unknown(_) | JobError::Unavailable(_)) => {
@@ -971,6 +1436,14 @@ impl TaskExecutor {
     }
 }
 
+/// Why the staged volumes could not be made ready.
+enum StageError {
+    /// The registry or the setup refused, by name. Nothing starts.
+    Refused(String),
+    /// The registry could not be reached or the record could not be kept. Nothing was refused.
+    Unavailable(String),
+}
+
 /// The files collected from the output volume.
 #[derive(Default)]
 struct Output {
@@ -1070,10 +1543,42 @@ impl Executor for TaskExecutor {
             deadline_stopped: false,
             source_volume: None,
             output_volume: None,
+            snapshot_id: Some(op.snapshot_id.clone()),
+            vol: VolState::Unregistered,
+            registered: Vec::new(),
             finished: None,
         };
-        if let Err(e) = self.stage(&mut rec, def, &files_dir, &manifest.files) {
-            self.release_volumes(&rec);
+        let mounts = def.source_mount.is_some() || def.output_mount.is_some();
+        if mounts && self.registry.is_some() {
+            if self.volume_root.is_none() {
+                return refuse(
+                    422,
+                    "task_unsupported_by_provider: volumes: PLATFORM_TASK_VOLUME_ROOT is not set (missing job-root-and-volume-mounts)",
+                );
+            }
+            // The volumes are named in the record before the registry hears of them, so a crash after a
+            // registration still finds what to give back. Then register, and only then populate.
+            Self::plan_volumes(&mut rec, def);
+            if let Err(e) = self.save(&rec) {
+                return Submit::Unknown { detail: e };
+            }
+            if let Err(e) = self.ensure_staged(&mut rec, def) {
+                // Give back whatever was registered. A refusal is final once nothing is owed.
+                let done = self.release_volumes(&mut rec);
+                if done {
+                    self.remove(&op.operation_id);
+                }
+                return match e {
+                    StageError::Refused(why) if done => {
+                        refuse(422, &format!("task_volume_refused: {why}"))
+                    }
+                    StageError::Refused(why) | StageError::Unavailable(why) => Submit::Unknown {
+                        detail: format!("volume_registry: {why}"),
+                    },
+                };
+            }
+        } else if let Err(e) = self.stage(&mut rec, def, &files_dir, &manifest.files) {
+            self.release_volumes(&mut rec);
             return refuse(
                 422,
                 &format!("task_unsupported_by_provider: volumes: {e} (missing job-root-and-volume-mounts)"),
@@ -1091,9 +1596,16 @@ impl Executor for TaskExecutor {
                 reason,
                 missing,
             }) => {
+                // Nothing started. The volumes go back, and the record goes only once they have.
+                if !self.release_volumes(&mut rec) {
+                    return Submit::Unknown {
+                        detail: format!(
+                            "task_unsupported_by_provider: {field}: {reason}; volumes pending"
+                        ),
+                    };
+                }
                 self.remove(&op.operation_id);
                 self.end_grant(&rec);
-                self.release_volumes(&rec);
                 refuse(
                     422,
                     &format!(
@@ -1105,8 +1617,9 @@ impl Executor for TaskExecutor {
                 )
             }
             Err(JobError::Unavailable(m)) => {
-                self.remove(&op.operation_id);
-                self.release_volumes(&rec);
+                if self.release_volumes(&mut rec) {
+                    self.remove(&op.operation_id);
+                }
                 Submit::Unknown {
                     detail: format!("provider_unavailable: {m}"),
                 }
@@ -1272,7 +1785,10 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
             );
             #[cfg(debug_assertions)]
             let grants = grants.with_defeats(defeats);
-            TaskExecutor::granted(Arc::new(grants), root.to_path_buf(), catalog)
+            // One client for both: the grants and the volume verbs go over the same operator socket.
+            let grants = Arc::new(grants);
+            TaskExecutor::granted(grants.clone(), root.to_path_buf(), catalog)
+                .with_volume_registry(grants)
         }
         (None, Some(token)) => {
             let host =

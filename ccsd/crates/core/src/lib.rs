@@ -35,6 +35,7 @@
 pub mod audit;
 pub mod binding;
 pub mod broker;
+pub mod broker_identity;
 pub mod broker_supervisor;
 pub mod codec;
 pub mod daemon;
@@ -54,6 +55,7 @@ pub mod operator_import;
 pub mod pg_broker;
 pub mod policy;
 pub mod provider;
+pub mod provider_broker;
 pub mod provider_client;
 pub mod provider_github;
 pub mod provider_wire;
