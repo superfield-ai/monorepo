@@ -109,6 +109,11 @@ pub enum VaultFault {
     /// A migration call out of sequence, or a bundle or receipt that does not
     /// match the migration it names.
     MigrationMismatch,
+    /// A seal migration left old key material that has not been erased yet
+    /// (ADR 0026). Erase it after the restore drill before the next one.
+    SealRetirePending,
+    /// There is no retired seal material to erase.
+    NothingToRetire,
 }
 
 impl From<SealError> for VaultFault {
@@ -727,6 +732,9 @@ mod rotation;
 
 #[path = "vault_migration.rs"]
 mod migration;
+
+#[path = "vault_reseal.rs"]
+mod reseal;
 pub use migration::MigrationHeader;
 
 #[path = "vault_quorum.rs"]

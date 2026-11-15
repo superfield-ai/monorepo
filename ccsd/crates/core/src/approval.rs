@@ -68,6 +68,9 @@ pub enum ApprovalAction {
     KeyReplace = 8,
     /// Start the rotation job of a Tier 2 secret (ADR 0007).
     RotationStart = 9,
+    /// Migrate the vault to another seal backend or rotate its KEK (ADR 0026).
+    /// Executes through `seal_migration.rs`.
+    SealMigrate = 10,
 }
 
 impl ApprovalAction {
@@ -82,6 +85,7 @@ impl ApprovalAction {
             7 => Self::RotationRetire,
             8 => Self::KeyReplace,
             9 => Self::RotationStart,
+            10 => Self::SealMigrate,
             _ => return None,
         })
     }

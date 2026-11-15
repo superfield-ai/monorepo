@@ -129,6 +129,11 @@ pub enum Action {
     /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
     /// is the development trust of the shipper's own acknowledgement.
     ReceiptTrust = 53,
+    /// A seal migration or KEK rotation committed, or its refusal (ADR 0026).
+    /// `detail` is the new vault manifest hash. Audit actions 60 and 61.
+    SealMigrate = 60,
+    /// The retired seal material was erased after a restore drill (ADR 0026).
+    SealRetire = 61,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

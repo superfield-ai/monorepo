@@ -340,6 +340,9 @@ impl Replay {
                     self.team.rotation_tiers.insert(job, outcome.tier);
                 }
             }
+            // A seal migration approval only consumes the operation. The
+            // migration is its own vault commit record (ADR 0026).
+            Some(ApprovalAction::SealMigrate) => {}
             _ => return Err(corrupt("unknown approval action")),
         }
         self.team.consumed.insert(
