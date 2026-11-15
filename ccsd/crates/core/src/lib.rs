@@ -74,5 +74,7 @@ pub mod rotation_fixture;
 pub mod rotation_wire;
 pub mod runtime;
 pub mod seal;
+pub mod team_client;
+pub mod team_wire;
 pub mod vault;
 pub mod watcher;

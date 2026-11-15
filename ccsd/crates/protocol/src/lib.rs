@@ -90,6 +90,10 @@
 //! | 72      | `WatcherSessionBindEnv` (answered by `ControlOk`) | client → daemon |
 //! | 73, 74  | `PasswordHashRelease`, `PasswordHashReleased` | client → daemon, daemon → client |
 //! | 75      | `WatcherSessionBindScramVerifier` (answered by `ControlOk`) | client → daemon |
+//! | 113, 114 | `TeamRequest` (no requester field), `TeamRequestReply` | administrator → daemon, daemon → administrator |
+//! | 115, 116 | `TeamExecute` (a signed bundle), `TeamOutcome` | administrator → daemon, daemon → administrator |
+//! | 117, 118 | `TeamRosterRequest`, `TeamRoster` | administrator or approver → daemon, daemon → reader |
+//! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -413,6 +417,14 @@ pub mod message_type {
     pub const ROTATION_REPORT: u64 = 110;
     pub const ROTATION_CANDIDATE: u64 = 111;
     pub const ROTATION_RECONCILE: u64 = 112;
+    pub const TEAM_REQUEST: u64 = 113;
+    pub const TEAM_REQUEST_REPLY: u64 = 114;
+    pub const TEAM_EXECUTE: u64 = 115;
+    pub const TEAM_OUTCOME: u64 = 116;
+    pub const TEAM_ROSTER_REQUEST: u64 = 117;
+    pub const TEAM_ROSTER: u64 = 118;
+    pub const TEAM_PENDING_REQUEST: u64 = 119;
+    pub const TEAM_PENDING: u64 = 120;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -975,6 +987,34 @@ pub enum Message {
     RotationReconcile {
         job_id: [u8; 16],
     },
+    /// An administrator asks core to put an operation before the approvers
+    /// (ADR 0001); answered by `TeamRequestReply`. There is no requester
+    /// field: core takes it from the connection's kernel peer UID.
+    TeamRequest {
+        request: team_wire::TeamRequestWire,
+    },
+    /// The canonical request bytes the approvers sign.
+    TeamRequestReply {
+        request: Vec<u8>,
+    },
+    /// An administrator submits a signed bundle; answered by `TeamOutcome`.
+    TeamExecute {
+        bundle: Vec<u8>,
+    },
+    TeamOutcome {
+        outcome: team_wire::TeamOutcomeWire,
+    },
+    /// Asks for the enrolled roster; answered by `TeamRoster` (empty bytes
+    /// when none is enrolled).
+    TeamRosterRequest,
+    TeamRoster {
+        roster: Vec<u8>,
+    },
+    /// Asks for the pending requests; answered by `TeamPending`.
+    TeamPendingRequest,
+    TeamPending {
+        items: Vec<team_wire::TeamPendingWire>,
+    },
     /// Asks for the sources an unattributed incident froze; answered by `FrozenSources`.
     FrozenSourcesRequest,
     FrozenSources {
@@ -1141,6 +1181,14 @@ impl Message {
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
             Self::RotationReconcile { .. } => message_type::ROTATION_RECONCILE,
+            Self::TeamRequest { .. } => message_type::TEAM_REQUEST,
+            Self::TeamRequestReply { .. } => message_type::TEAM_REQUEST_REPLY,
+            Self::TeamExecute { .. } => message_type::TEAM_EXECUTE,
+            Self::TeamOutcome { .. } => message_type::TEAM_OUTCOME,
+            Self::TeamRosterRequest => message_type::TEAM_ROSTER_REQUEST,
+            Self::TeamRoster { .. } => message_type::TEAM_ROSTER,
+            Self::TeamPendingRequest => message_type::TEAM_PENDING_REQUEST,
+            Self::TeamPending { .. } => message_type::TEAM_PENDING,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1832,6 +1880,13 @@ impl Frame {
                 Value::Bytes(handle.to_vec()),
                 Value::Bytes(secret.expose().to_vec()),
             ]),
+            Message::TeamRequest { request } => team_wire::request_value(request),
+            Message::TeamRequestReply { request } => team_wire::blob_value(request),
+            Message::TeamExecute { bundle } => team_wire::blob_value(bundle),
+            Message::TeamOutcome { outcome } => team_wire::outcome_value(outcome),
+            Message::TeamRoster { roster } => team_wire::blob_value(roster),
+            Message::TeamPending { items } => team_wire::pending_value(items),
+            Message::TeamRosterRequest | Message::TeamPendingRequest => Value::Bytes(Vec::new()),
             Message::RotationOrdersRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
@@ -2624,6 +2679,32 @@ impl Frame {
                     job_id: fixed(job_v)?,
                 }
             }
+            message_type::TEAM_REQUEST => Message::TeamRequest {
+                request: team_wire::request_of(body)?,
+            },
+            message_type::TEAM_REQUEST_REPLY => Message::TeamRequestReply {
+                request: team_wire::blob_of(body)?,
+            },
+            message_type::TEAM_EXECUTE => Message::TeamExecute {
+                bundle: team_wire::blob_of(body)?,
+            },
+            message_type::TEAM_OUTCOME => Message::TeamOutcome {
+                outcome: team_wire::outcome_of(body)?,
+            },
+            message_type::TEAM_ROSTER => Message::TeamRoster {
+                roster: team_wire::blob_of(body)?,
+            },
+            message_type::TEAM_PENDING => Message::TeamPending {
+                items: team_wire::pending_of(body)?,
+            },
+            message_type::TEAM_ROSTER_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::TeamRosterRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::TEAM_PENDING_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::TeamPendingRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
             message_type::ROTATION_RECONCILE => {
                 let [job_v] = array_n(body)?;
                 Message::RotationReconcile {
@@ -3327,9 +3408,9 @@ mod tests {
         let err = Frame::decode_payload(&p).unwrap_err();
         assert_eq!(err, DecodeError::UnsupportedVersion(2));
         assert_eq!(err.code(), ErrorCode::UnsupportedVersion);
-        let p = payload(&frame_value(1, 120, Value::Bytes(vec![])));
+        let p = payload(&frame_value(1, 125, Value::Bytes(vec![])));
         let err = Frame::decode_payload(&p).unwrap_err();
-        assert_eq!(err, DecodeError::UnknownMessageType(120));
+        assert_eq!(err, DecodeError::UnknownMessageType(125));
         assert_eq!(err.code(), ErrorCode::UnknownMessageType);
     }
 
@@ -4302,3 +4383,4 @@ pub mod binding;
 pub mod log_monitor;
 pub mod monitor_wire;
 pub mod rotation_wire;
+pub mod team_wire;

@@ -16,6 +16,11 @@
 //! ccsd-ctl --socket PATH rotation abort JOB_HEX32
 //! ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
 //! ccsd-ctl --socket PATH rotation show [JOB_HEX32]
+//! ccsd-ctl --socket PATH team request policy FILE --out-dir DIR [--validity-secs N]
+//! ccsd-ctl --socket PATH team request roster FILE --out-dir DIR [--validity-secs N]
+//! ccsd-ctl --socket PATH team pending --out-dir DIR
+//! ccsd-ctl --socket PATH team execute BUNDLE_FILE
+//! ccsd-ctl --socket PATH team roster [--out FILE]
 //! ccsd-ctl receipt-key create FILE
 //! ```
 //!
@@ -80,6 +85,24 @@
 //!   state the answer proves or leaves it `outcome_unknown` when the inspect
 //!   learned nothing. Run `rotation show JOB` to read the result. Code:
 //!   `ccsd_core::rotation_client`.
+//! * `team request|pending|execute|roster` drive team authorization (ADR 0001,
+//!   wire types 113 to 120, `ccsd_core::team_client`). `team request policy
+//!   FILE` compiles a policy authoring file whose `"mode"` is `"team"` and
+//!   asks core to put it before the approvers. `team request roster FILE`
+//!   sends a canonical roster built by `ccsd-approver roster`. Core replies
+//!   with the canonical request, and the command writes `OPID.request` and
+//!   `OPID.payload` (mode 0600, never overwriting) into `--out-dir` for the
+//!   approvers. The requester is NOT a flag and NOT a field of the message:
+//!   core binds `uid:<UID>` from this process's kernel identity (shown as
+//!   `requester`), so an approver enrolled under that id cannot approve it.
+//!   `team pending` writes every still-valid pending request the same way
+//!   (a request rebuilt after a daemon restart has an empty payload file: the
+//!   requester supplies it again). `team execute BUNDLE` submits the joined
+//!   signatures and prints the outcome lines, or core's refusal by name.
+//!   `team roster` prints the enrolled roster, and writes the canonical bytes
+//!   to `--out`. Core takes every team call only from an `--admin` UID. The
+//!   approvers sign with `ccsd-approver` and never connect to the socket
+//!   here. `policy apply` refuses a `"mode": "team"` file by name.
 //! * `receipt-key create FILE` makes a new receipt issuer key from the OS
 //!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
 //!   prints `public_key HEX130`, the uncompressed P-256 point the operator
@@ -152,6 +175,10 @@ const USAGE: &str = "usage:
   ccsd-ctl --socket PATH rotation abort JOB_HEX32
   ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
   ccsd-ctl --socket PATH rotation show [JOB_HEX32]
+  ccsd-ctl --socket PATH team request policy|roster FILE --out-dir DIR [--validity-secs N]
+  ccsd-ctl --socket PATH team pending --out-dir DIR
+  ccsd-ctl --socket PATH team execute BUNDLE_FILE
+  ccsd-ctl --socket PATH team roster [--out FILE]
   ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
@@ -164,6 +191,9 @@ const MAX_NAME_LEN: usize = ccsd_core::broker_supervisor::MAX_WORKLOAD_NAME_LEN;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
+    /// `"development"` (the default) or `"team"`.
+    #[serde(default)]
+    mode: Option<String>,
     store_id: String,
     policy_epoch: u64,
     roster_epoch: u64,
@@ -304,7 +334,11 @@ fn compile(text: &str) -> Result<Policy, String> {
         store_id,
         policy_epoch: file.policy_epoch,
         roster_epoch: file.roster_epoch,
-        mode: Mode::Development,
+        mode: match file.mode.as_deref() {
+            None | Some("development") => Mode::Development,
+            Some("team") => Mode::Team,
+            Some(other) => return Err(format!("mode must be development or team, got {other:?}")),
+        },
         rules,
         sources: Default::default(),
     };
@@ -546,6 +580,13 @@ fn refused(socket: &Path, reply: Message) -> Failure {
 
 fn policy_apply(socket: &Path, file: &Path) -> Result<(), Failure> {
     let policy = read_policy(file).map_err(Failure::Usage)?;
+    if policy.mode == Mode::Team {
+        return Err(Failure::Usage(
+            "policy apply takes a development policy: a \"team\" policy goes through \
+             `team request policy` and a quorum bundle"
+                .into(),
+        ));
+    }
     let reply = call(
         socket,
         Message::PolicyApply {
@@ -805,6 +846,137 @@ fn rotation(
     Ok(())
 }
 
+/// One `team` command. Core reads the caller from the socket, and the
+/// message has no requester field.
+fn team(
+    socket: &Path,
+    verb: &str,
+    mut it: std::iter::Peekable<std::vec::IntoIter<String>>,
+) -> Result<(), Failure> {
+    use ccsd_core::team_client::{
+        display_outcome, display_roster, wire_text, write_new, write_request_files,
+    };
+    use ccsd_protocol::team_wire::TeamRequestWire;
+    let client = ccsd_core::provider_client::ProviderClient::new(socket);
+    let usage = Failure::Usage;
+    let core = |what: &str, e| Failure::Core(wire_text(what, e));
+    // `--flag value` pairs after the positional arguments.
+    let flags = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+                 known: &[&str]|
+     -> Result<Vec<(String, String)>, Failure> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        while let Some(flag) = it.next() {
+            if !known.contains(&flag.as_str()) || out.iter().any(|(f, _)| *f == flag) {
+                return Err(usage(format!("unexpected argument {flag:?}")));
+            }
+            let v = it
+                .next()
+                .ok_or_else(|| usage(format!("{flag} needs a value")))?;
+            out.push((flag, v));
+        }
+        Ok(out)
+    };
+    let get = |f: &[(String, String)], name: &str| {
+        f.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    };
+    match verb {
+        "request" => {
+            let kind = it
+                .next()
+                .ok_or_else(|| usage("policy or roster is required".into()))?;
+            let file = it
+                .next()
+                .ok_or_else(|| usage("a FILE is required".into()))?;
+            let f = flags(&mut it, &["--out-dir", "--validity-secs"])?;
+            let dir = get(&f, "--out-dir").ok_or_else(|| usage("--out-dir is required".into()))?;
+            let validity_secs = match get(&f, "--validity-secs") {
+                Some(v) => v
+                    .parse::<u64>()
+                    .map_err(|_| usage(format!("--validity-secs must be a number, got {v:?}")))?,
+                None => 300,
+            };
+            let (action, payload) = match kind.as_str() {
+                "policy" => {
+                    let p = read_policy(Path::new(&file)).map_err(usage)?;
+                    if p.mode != Mode::Team {
+                        return Err(usage("a team policy file needs \"mode\": \"team\"".into()));
+                    }
+                    (ccsd_core::approval::ApprovalAction::PolicyApply, p.encode())
+                }
+                "roster" => {
+                    let bytes = std::fs::read(&file)
+                        .map_err(|e| usage(format!("cannot read {file}: {e}")))?;
+                    ccsd_core::approval::Roster::decode(&bytes)
+                        .map_err(|e| usage(format!("{file} is not a canonical roster: {e:?}")))?;
+                    (ccsd_core::approval::ApprovalAction::RosterChange, bytes)
+                }
+                other => return Err(usage(format!("unknown request kind {other:?}"))),
+            };
+            let request = client
+                .team_request(TeamRequestWire {
+                    action: action as u8,
+                    target: String::new(),
+                    payload: payload.clone(),
+                    recipient_key_hash: None,
+                    validity_secs,
+                })
+                .map_err(|e| core("team request", e))?;
+            for line in
+                write_request_files(Path::new(&dir), &request, &payload).map_err(Failure::Core)?
+            {
+                println!("{line}");
+            }
+        }
+        "pending" => {
+            let f = flags(&mut it, &["--out-dir"])?;
+            let dir = get(&f, "--out-dir").ok_or_else(|| usage("--out-dir is required".into()))?;
+            let items = client.team_pending().map_err(|e| core("team pending", e))?;
+            for (i, p) in items.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                for line in write_request_files(Path::new(&dir), &p.request, &p.payload)
+                    .map_err(Failure::Core)?
+                {
+                    println!("{line}");
+                }
+            }
+            println!("pending {}", items.len());
+        }
+        "execute" => {
+            let file = it
+                .next()
+                .ok_or_else(|| usage("a BUNDLE_FILE is required".into()))?;
+            if let Some(extra) = it.next() {
+                return Err(usage(format!("unexpected argument {extra:?}")));
+            }
+            let bundle =
+                std::fs::read(&file).map_err(|e| usage(format!("cannot read {file}: {e}")))?;
+            let o = client
+                .team_execute(bundle)
+                .map_err(|e| core("team execute", e))?;
+            print!("{}", display_outcome(&o));
+        }
+        "roster" => {
+            let f = flags(&mut it, &["--out"])?;
+            match client.team_roster().map_err(|e| core("team roster", e))? {
+                None => println!("no roster is enrolled"),
+                Some(bytes) => {
+                    let r = ccsd_core::approval::Roster::decode(&bytes).map_err(|e| {
+                        Failure::Core(format!("team roster: core sent a bad roster: {e:?}"))
+                    })?;
+                    print!("{}", display_roster(&r));
+                    if let Some(out) = get(&f, "--out") {
+                        write_new(Path::new(&out), &bytes).map_err(Failure::Core)?;
+                    }
+                }
+            }
+        }
+        other => return Err(usage(format!("unknown team command {other:?}"))),
+    }
+    Ok(())
+}
+
 fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut it = args.into_iter().peekable();
     let mut socket: Option<PathBuf> = None;
@@ -891,6 +1063,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         (Some("rotation"), Some(verb)) => {
             let socket = need_socket(socket)?;
             rotation(&socket, verb, it)
+        }
+        (Some("team"), Some(verb)) => {
+            let socket = need_socket(socket)?;
+            team(&socket, verb, it)
         }
         (Some("session"), Some("bind")) => {
             let socket = need_socket(socket)?;
