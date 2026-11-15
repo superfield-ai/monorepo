@@ -94,6 +94,7 @@ struct TestHarness {
     time: Arc<AtomicU64>,
     session_id: [u8; 16],
     incarnation_id: [u8; 16],
+    daemon_task: tokio::task::AbortHandle,
 }
 
 impl TestHarness {
@@ -227,7 +228,7 @@ impl TestHarness {
         let daemon = Daemon::bind(daemon_cfg)
             .unwrap()
             .with_runtime(Arc::clone(&rt));
-        tokio::spawn(daemon.run());
+        let daemon_task = tokio::spawn(daemon.run()).abort_handle();
 
         // Wait for socket to bind
         let started = std::time::Instant::now();
@@ -245,7 +246,14 @@ impl TestHarness {
             time,
             session_id,
             incarnation_id,
+            daemon_task,
         }
+    }
+
+    /// A core outage: the daemon stops accepting, so the socket refuses.
+    async fn stop_core(&self) {
+        self.daemon_task.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     fn clock(&self) -> ccsd_core::runtime::Clock {
@@ -379,6 +387,9 @@ async fn test_e01_permitted_request_with_tls_and_core_authorization() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -464,6 +475,9 @@ async fn test_framing_ambiguity_rejected_and_not_forwarded() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -547,6 +561,9 @@ async fn test_defeat_run_framing_ambiguity_received_by_evil_observer() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -625,6 +642,9 @@ async fn test_destination_enforcement_and_defeat_run() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -677,6 +697,9 @@ async fn test_destination_enforcement_and_defeat_run() {
         defeat_destination: true, // Defeat destination check!
         clock: Some(harness_defeat.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -760,6 +783,9 @@ async fn test_stale_monitoring_source_pauses_authorization() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -874,6 +900,9 @@ async fn test_denied_session_is_refused() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -965,6 +994,9 @@ async fn test_e09_tls_trust_failure_fails_closed() {
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline: Duration::from_secs(5),
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: false,
     };
 
@@ -1176,9 +1208,30 @@ async fn start_proxy_for(
     plaintext_for_test: bool,
     read_deadline: Duration,
 ) -> (SocketAddr, String) {
+    start_proxy_with(
+        harness,
+        dest,
+        upstream_addr,
+        upstream_roots,
+        plaintext_for_test,
+        read_deadline,
+        |_| {},
+    )
+    .await
+}
+
+async fn start_proxy_with(
+    harness: &TestHarness,
+    dest: &str,
+    upstream_addr: SocketAddr,
+    upstream_roots: rustls::RootCertStore,
+    plaintext_for_test: bool,
+    read_deadline: Duration,
+    tweak: impl FnOnce(&mut ProxyConfig),
+) -> (SocketAddr, String) {
     let per_run_ca = PerRunCa::generate().unwrap();
     let ca_pem = per_run_ca.cert_pem().to_string();
-    let proxy_cfg = ProxyConfig {
+    let mut proxy_cfg = ProxyConfig {
         core_socket: harness.core_socket.clone(),
         session_id: harness.session_id,
         vault_path: "/app/key".into(),
@@ -1194,8 +1247,12 @@ async fn start_proxy_for(
         defeat_destination: false,
         clock: Some(harness.clock()),
         read_deadline,
+        resolver: None,
+        defeat_address: false,
+        defeat_reflection: false,
         plaintext_upstream_for_test: plaintext_for_test,
     };
+    tweak(&mut proxy_cfg);
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
         .await
         .unwrap();
@@ -1643,4 +1700,227 @@ async fn test_oversized_head_is_refused_with_400() {
         .unwrap()
         .starts_with("HTTP/1.1 400 Bad Request"));
     assert_eq!(evil.received.lock().unwrap().len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// M2 egress guards against fixture providers: address validation, reflection
+// and core outage (E-04, E-08, E-09). Developer-host, advisory evidence.
+// ---------------------------------------------------------------------------
+
+struct FixedResolver(Vec<std::net::IpAddr>);
+
+impl ccsd_core::broker::Resolver for FixedResolver {
+    fn resolve(
+        &self,
+        _host: &str,
+    ) -> Result<Vec<std::net::IpAddr>, ccsd_core::broker::ResolveError> {
+        if self.0.is_empty() {
+            Err(ccsd_core::broker::ResolveError)
+        } else {
+            Ok(self.0.clone())
+        }
+    }
+}
+
+fn resolver_of(ips: &[&str]) -> Option<Arc<dyn ccsd_core::broker::Resolver + Send + Sync>> {
+    Some(Arc::new(FixedResolver(
+        ips.iter().map(|i| i.parse().unwrap()).collect(),
+    )))
+}
+
+const GOOD_REQ: &[u8] =
+    b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi";
+
+/// One request through a plaintext-test proxy, answered to EOF or a short wait.
+async fn one_request(proxy_addr: SocketAddr, ca_pem: &str) -> String {
+    let mut tls = tls_over_tunnel(proxy_addr, ca_pem, DEST_8443).await;
+    tls.write_all(GOOD_REQ).await.unwrap();
+    let mut all = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_millis(1500), tls.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => all.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+async fn egress_case(answers: &[&str], defeat: bool) -> (String, usize) {
+    let harness = TestHarness::setup(false).await;
+    let planted = PlantedUpstream::start_plain().await;
+    let r = resolver_of(answers);
+    let (proxy_addr, ca_pem) = start_proxy_with(
+        &harness,
+        DEST_8443,
+        planted.addr,
+        rustls::RootCertStore::empty(),
+        true,
+        Duration::from_secs(5),
+        |c| {
+            c.resolver = r;
+            c.defeat_address = defeat;
+        },
+    )
+    .await;
+    let resp = one_request(proxy_addr, &ca_pem).await;
+    let seen = planted.received.lock().unwrap().len();
+    assert!(!resp.contains("SYNTHETIC-TOKEN"), "credential in the reply");
+    (resp, seen)
+}
+
+#[tokio::test]
+async fn test_e04_private_metadata_and_mixed_answers_never_reach_the_upstream() {
+    for answers in [
+        &["10.0.0.5"][..],
+        &["127.0.0.1"],
+        &["169.254.169.254"],
+        &["::ffff:169.254.169.254"],
+        &["8.8.8.8", "169.254.169.254"],
+        &["fd00::1"],
+    ] {
+        let (resp, seen) = egress_case(answers, false).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "{answers:?}: {resp}"
+        );
+        assert!(resp.contains("not public"), "{answers:?}: {resp}");
+        assert_eq!(seen, 0, "{answers:?} reached the upstream");
+    }
+}
+
+#[tokio::test]
+async fn test_e04_resolution_failure_sends_nothing() {
+    let (resp, seen) = egress_case(&[], false).await;
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+    assert_eq!(seen, 0);
+}
+
+#[tokio::test]
+async fn test_e04_public_answers_reach_the_upstream_once() {
+    let (resp, seen) = egress_case(&["8.8.8.8", "2606:4700::1111"], false).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert_eq!(seen, 1);
+}
+
+#[tokio::test]
+async fn test_defeat_run_without_address_validation_the_metadata_address_is_reached() {
+    let (resp, seen) = egress_case(&["8.8.8.8", "169.254.169.254"], true).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert_eq!(seen, 1, "the defeated check must let the request through");
+}
+
+/// A plaintext upstream that reflects the request's credential in the reply,
+/// in one write or split in two.
+async fn start_reflector(split: bool) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = &buf[..n];
+                let at = req
+                    .windows(TEST_SECRET.len())
+                    .position(|w| w == TEST_SECRET)
+                    .expect("credential injected");
+                let body = format!(
+                    "echo:{}",
+                    String::from_utf8_lossy(&req[at..at + TEST_SECRET.len()])
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let bytes = reply.as_bytes();
+                if split {
+                    let cut = reply.find("echo:").unwrap() + 5 + 10;
+                    let _ = s.write_all(&bytes[..cut]).await;
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = s.write_all(&bytes[cut..]).await;
+                } else {
+                    let _ = s.write_all(bytes).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn reflect_case(split: bool, defeat: bool) -> String {
+    let harness = TestHarness::setup(false).await;
+    let addr = start_reflector(split).await;
+    let (proxy_addr, ca_pem) = start_proxy_with(
+        &harness,
+        DEST_8443,
+        addr,
+        rustls::RootCertStore::empty(),
+        true,
+        Duration::from_secs(5),
+        |c| c.defeat_reflection = defeat,
+    )
+    .await;
+    one_request(proxy_addr, &ca_pem).await
+}
+
+#[tokio::test]
+async fn test_e09_a_reflected_credential_is_never_delivered_whole_or_split() {
+    for split in [false, true] {
+        let resp = reflect_case(split, false).await;
+        assert!(
+            !resp.contains("SYNTHETIC-TOKEN"),
+            "split={split}: credential delivered: {resp}"
+        );
+        assert!(
+            !resp.contains(&String::from_utf8_lossy(&TEST_SECRET[..12]).into_owned()),
+            "split={split}: a credential prefix was delivered"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_defeat_run_without_the_reflection_guard_the_credential_is_delivered() {
+    for split in [false, true] {
+        let resp = reflect_case(split, true).await;
+        assert!(
+            resp.contains(std::str::from_utf8(TEST_SECRET).unwrap()),
+            "split={split}: the defeated guard must deliver it: {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_e08_a_core_outage_stops_new_proxy_requests() {
+    let harness = TestHarness::setup(false).await;
+    let planted = PlantedUpstream::start_plain().await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        planted.addr,
+        rustls::RootCertStore::empty(),
+        true,
+        Duration::from_secs(5),
+    )
+    .await;
+    // Core up: the request goes through, so the outage is what changes it.
+    let resp = one_request(proxy_addr, &ca_pem).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert_eq!(planted.received.lock().unwrap().len(), 1);
+
+    harness.stop_core().await;
+    let resp = one_request(proxy_addr, &ca_pem).await;
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+    assert!(resp.contains("cannot connect to core socket"), "{resp}");
+    assert_eq!(
+        planted.received.lock().unwrap().len(),
+        1,
+        "a request was forwarded with core down"
+    );
+    assert!(!resp.contains("SYNTHETIC-TOKEN"));
 }
