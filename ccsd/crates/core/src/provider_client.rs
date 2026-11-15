@@ -24,6 +24,9 @@ use crate::provider::{
     ProviderAdapter, ProviderError, ProviderGrant, RevokeOutcome, ScopeAssurance,
 };
 
+/// Finds the provider handle of a lease by its operation id.
+pub type HandleLookup<'a> = &'a dyn Fn(&[u8; 16]) -> Option<Zeroizing<Vec<u8>>>;
+
 /// Why a call to core did not produce what the broker asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
@@ -238,7 +241,7 @@ impl ProviderClient {
     pub fn carry_out_revocations(
         &self,
         adapter: &dyn ProviderAdapter,
-        handle_of: &dyn Fn(&[u8; 16]) -> Option<Zeroizing<Vec<u8>>>,
+        handle_of: HandleLookup<'_>,
     ) -> Result<usize, WireError> {
         let Message::ProviderRevokeOrders { orders } =
             self.call(Message::ProviderRevokeOrdersRequest)?
