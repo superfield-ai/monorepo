@@ -25,6 +25,7 @@ impl Vault {
     /// The vault with `value` sealed as the candidate `new_version` of `path`.
     /// The active version must be exactly `old_version`, and the path must have
     /// no candidate. Owner, tier and provider are those of the active version.
+    #[cfg(test)]
     pub(crate) fn with_candidate(
         &self,
         seal: &dyn SealBackend,
@@ -34,6 +35,23 @@ impl Vault {
         value: &[u8],
         now: u64,
     ) -> Result<Vault, VaultFault> {
+        self.candidate_with(seal, path, old_version, new_version, value, now, None)
+    }
+
+    /// As [`Vault::with_candidate`]. A Tier 2 path needs the quorum key: the
+    /// candidate's key is sealed to it, never to `seal`, and the entry carries
+    /// the approver tier of that key.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn candidate_with(
+        &self,
+        seal: &dyn SealBackend,
+        path: &str,
+        old_version: u64,
+        new_version: u64,
+        value: &[u8],
+        now: u64,
+        quorum: Option<&QuorumKey>,
+    ) -> Result<Vault, VaultFault> {
         if value.is_empty() || value.len() > MAX_SECRET_LEN {
             return Err(VaultFault::TooLarge);
         }
@@ -41,6 +59,9 @@ impl Vault {
             .latest_active(path)
             .filter(|e| e.version == old_version)
             .ok_or(VaultFault::NoSuchSecret)?;
+        if active.tier >= 2 && quorum.is_none() {
+            return Err(VaultFault::UnsupportedTier);
+        }
         if self.candidate_of(path).is_some() {
             return Err(VaultFault::AlreadyImported);
         }
@@ -67,6 +88,9 @@ impl Vault {
             provider: active.provider.clone(),
             state: EntryState::Candidate,
             created: now,
+            approver_tier: quorum
+                .filter(|_| active.tier == 2)
+                .map_or(0, |q| q.approver_tier),
             wrapped_dek: Vec::new(),
             nonce: [0; AEAD_NONCE_LEN],
             ciphertext: Vec::new(),
@@ -74,7 +98,10 @@ impl Vault {
         let (nonce, ct) = seal::aead_encrypt(&dek, &entry.data_aad(&self.store_id), value)?;
         entry.nonce = nonce;
         entry.ciphertext = ct;
-        entry.wrapped_dek = seal.seal(&dek[..], &next.binding(seal, entry.id))?;
+        entry.wrapped_dek = match quorum.filter(|_| entry.tier == 2) {
+            Some(q) => quorum::wrap(q, &dek, &entry.data_aad(&self.store_id))?,
+            None => seal.seal(&dek[..], &next.binding(seal, entry.id))?,
+        };
         next.entries.push(entry);
         next.counter += 1;
         Ok(next)

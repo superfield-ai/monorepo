@@ -118,9 +118,10 @@ pub use proxy_ops::{
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
 pub use rotation_ops::{
-    inspect_report, reconcile_with_adapter, rotate_step_with_adapter, InspectAnswer,
-    RotationAdvance, RotationFault, RotationJobView, RotationOrder, RotationReport, RotationState,
-    RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS, ROTATION_STEP_DEADLINE_SECS,
+    inspect_report, reconcile_with_adapter, rotate_step_with_adapter, InspectAnswer, QuorumStep,
+    RotationAdvance, RotationApprovalSpec, RotationFault, RotationJobView, RotationOrder,
+    RotationReport, RotationState, RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS,
+    ROTATION_STEP_DEADLINE_SECS,
 };
 pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{
@@ -194,6 +195,13 @@ pub struct Config {
     /// operations (ADR 0007). A secret held for any other identity is refused
     /// by `rotation_start`.
     pub rotation_providers: BTreeSet<String>,
+    /// The public key the quorum holds the private half of, and how its
+    /// approvers hold their keys. With a roster it configures the Tier 2
+    /// ceremony: Tier 2 secrets are sealed to it, never to the software KEK,
+    /// and a Tier 2 rotation needs a quorum bundle for each of its start,
+    /// activation and retirement (`rotation_quorum.rs`). Without it every
+    /// Tier 2 path is refused with `TierNotSupported`.
+    pub tier2_quorum_key: Option<crate::vault::QuorumKey>,
     pub clock: Clock,
     /// Test-only: skip the provider response validator. The defeat run of
     /// `tests/provider_broker_process.rs` sets it (feature
@@ -209,6 +217,14 @@ pub struct Config {
     /// threshold. The defeat run of the missing-share test sets it.
     #[cfg(test)]
     pub defeat_approval_quorum: bool,
+    /// Test-only: a Tier 2 rotation start and its later steps need only one
+    /// administrator, not a quorum bundle.
+    #[cfg(test)]
+    pub(crate) defeat_tier2_single_admin: bool,
+    /// Test-only: a Tier 2 rotation bundle may be used again and for another
+    /// step: the consumed-operation and step checks are skipped.
+    #[cfg(test)]
+    pub(crate) defeat_tier2_replay: bool,
     /// Test-only: a restore drops the team roster and policy the backup
     /// carries, as it did before `ccsd-m3-restore-keeps-team-mode`. The defeat
     /// run of the restore tests sets it.
@@ -335,6 +351,7 @@ impl Config {
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             rotation_providers: BTreeSet::new(),
+            tier2_quorum_key: None,
             clock: system_clock(),
             #[cfg(any(test, feature = "test-defeat-provider-validator"))]
             defeat_provider_validator: false,
@@ -344,6 +361,10 @@ impl Config {
             defeat_rotation_policy: false,
             #[cfg(test)]
             defeat_approval_quorum: false,
+            #[cfg(test)]
+            defeat_tier2_single_admin: false,
+            #[cfg(test)]
+            defeat_tier2_replay: false,
             #[cfg(test)]
             defeat_approval_stale_check: false,
             #[cfg(test)]
@@ -497,7 +518,7 @@ pub(crate) mod code_map {
     pub const PROVIDER: u16 = 63;
     /// `RotationFault` as `ROTATION_BASE + index`.
     pub const ROTATION_BASE: u16 = 80;
-    pub const ROTATION_COUNT: u16 = 14;
+    pub const ROTATION_COUNT: u16 = 16;
     /// `AppJwtFault` as `APP_JWT_BASE + index`.
     pub const APP_JWT_BASE: u16 = 64;
     pub const APP_JWT_COUNT: u16 = 6;

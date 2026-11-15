@@ -106,7 +106,7 @@
 //! decides every caller from the connection's kernel peer UID: an
 //! administrator under a typed `Rotate` rule for 100 to 102, the job's
 //! provider broker UID for 106 to 108. A refusal is `RuntimeRefused` with a
-//! code 80 to 93 or the general codes.
+//! code 80 to 95 or the general codes.
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
 //! "passwords always come from credential managers. ccsd is our inhouse one"
