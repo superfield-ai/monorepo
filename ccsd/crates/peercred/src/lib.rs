@@ -7,6 +7,14 @@
 //! (`SO_PEERPIDFD` on Linux 6.5+) is not implemented yet. See
 //! `ccsd/docs/architecture.md`, section 3.
 //!
+//! On macOS the same shape is read with `LOCAL_PEERCRED` (the UID and the first
+//! group, from the `xucred` the kernel recorded at `connect()`) and
+//! `LOCAL_PEERPID` (advisory). That path is development convenience only
+//! (`ccsd/docs/DESIGN.md`, "Local process isolation"): there is no pidfd and no
+//! Linux isolation claim. The decoding is [`decode_xucred`], pure and compiled
+//! everywhere, so a fake credential source proves it on Linux. The `getsockopt`
+//! call itself is compiled only for macOS and has not been run on a Mac.
+//!
 //! Other platforms return [`std::io::ErrorKind::Unsupported`], so callers that
 //! require credentials refuse every peer there.
 
@@ -67,15 +75,168 @@ pub fn peer_credentials<Fd: AsFd>(socket: Fd) -> io::Result<PeerCredentials> {
     })
 }
 
+/// `XUCRED_VERSION` of `<sys/ucred.h>`: the only layout this crate decodes.
+pub const XUCRED_VERSION: u32 = 0;
+
+/// Longest group list in a macOS `xucred` (`XU_NGROUPS`).
+pub const XU_NGROUPS: usize = 16;
+
+/// The fields of a macOS `xucred` that [`decode_xucred`] reads.
+///
+/// A plain copy of the kernel's struct, so a test can build one without a Mac.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Xucred {
+    /// `cr_version`: must be [`XUCRED_VERSION`].
+    pub version: u32,
+    /// `cr_uid`: the effective UID at `connect()` time.
+    pub uid: u32,
+    /// `cr_ngroups`: how many of `groups` are valid.
+    pub ngroups: i16,
+    /// `cr_groups`: the first entry is the effective GID.
+    pub groups: [u32; XU_NGROUPS],
+}
+
+/// Turns what `LOCAL_PEERCRED` and `LOCAL_PEERPID` returned into credentials.
+///
+/// Fails closed: an unknown layout version or a group count outside `0..=16`
+/// is an error, never a guess. With no group, the GID is `u32::MAX`, which no
+/// policy names. `pid` is advisory, as on Linux.
+pub fn decode_xucred(cred: &Xucred, pid: i32) -> io::Result<PeerCredentials> {
+    if cred.version != XUCRED_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LOCAL_PEERCRED returned an xucred of an unknown version",
+        ));
+    }
+    if cred.ngroups < 0 || cred.ngroups as usize > XU_NGROUPS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LOCAL_PEERCRED returned a group count out of range",
+        ));
+    }
+    let gid = if cred.ngroups == 0 {
+        u32::MAX
+    } else {
+        cred.groups[0]
+    };
+    Ok(PeerCredentials {
+        uid: cred.uid,
+        gid,
+        advisory_pid: pid,
+    })
+}
+
+/// Reads the peer credentials of a connected Unix stream socket on macOS.
+///
+/// Development convenience only. Compiled for macOS and not run on a Mac by
+/// this repository's CI.
+#[cfg(target_os = "macos")]
+pub fn peer_credentials<Fd: AsFd>(socket: Fd) -> io::Result<PeerCredentials> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: both out-parameters are valid for writes of the stated length,
+    // and the descriptor is borrowed for the duration of each call.
+    unsafe {
+        let fd = socket.as_fd().as_raw_fd();
+        let mut x: libc::xucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&mut x as *mut libc::xucred).cast(),
+            &mut len,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if len as usize != std::mem::size_of::<libc::xucred>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LOCAL_PEERCRED returned a short xucred",
+            ));
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut plen = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut plen,
+        ) != 0
+        {
+            pid = 0;
+        }
+        let mut groups = [0u32; XU_NGROUPS];
+        groups.copy_from_slice(&x.cr_groups[..XU_NGROUPS]);
+        decode_xucred(
+            &Xucred {
+                version: x.cr_version,
+                uid: x.cr_uid,
+                ngroups: x.cr_ngroups,
+                groups,
+            },
+            pid,
+        )
+    }
+}
+
 /// Reads the peer credentials of a connected Unix stream socket.
 ///
 /// Not implemented on this platform; always fails closed.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn peer_credentials<Fd: AsFd>(_socket: Fd) -> io::Result<PeerCredentials> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "peer credentials are only implemented on Linux",
     ))
+}
+
+#[cfg(test)]
+mod xucred_tests {
+    use super::*;
+
+    fn x(version: u32, uid: u32, ngroups: i16, first: u32) -> Xucred {
+        let mut groups = [7u32; XU_NGROUPS];
+        groups[0] = first;
+        Xucred {
+            version,
+            uid,
+            ngroups,
+            groups,
+        }
+    }
+
+    #[test]
+    fn decodes_uid_first_group_and_advisory_pid() {
+        let c = decode_xucred(&x(0, 501, 3, 20), 4242).unwrap();
+        assert_eq!((c.uid, c.gid, c.advisory_pid), (501, 20, 4242));
+    }
+
+    #[test]
+    fn no_group_is_a_gid_no_policy_names() {
+        assert_eq!(decode_xucred(&x(0, 501, 0, 20), 0).unwrap().gid, u32::MAX);
+    }
+
+    #[test]
+    fn an_unknown_version_or_bad_count_fails_closed() {
+        for bad in [x(1, 501, 1, 20), x(0, 501, -1, 20), x(0, 501, 17, 20)] {
+            let e = decode_xucred(&bad, 1).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// The Linux path is untouched: this build still reads `SO_PEERCRED`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_still_uses_so_peercred() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(
+            peer_credentials(&a).unwrap().advisory_pid,
+            std::process::id() as i32
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
