@@ -50,7 +50,22 @@ use support::*;
 fn wait_gone(pid: &str) {
     let end = Instant::now() + Duration::from_secs(20);
     while std::path::Path::new(&format!("/proc/{pid}")).exists() {
-        assert!(Instant::now() < end, "process {pid} did not die");
+        if Instant::now() >= end {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .ok()
+                .and_then(|t| {
+                    t.lines()
+                        .find(|l| l.starts_with("State:"))
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let hint = if state.contains('Z') {
+                " It is a zombie: nothing reaped it. A container with no init needs `docker run --init` (AGENTS.md recipe)."
+            } else {
+                ""
+            };
+            panic!("process {pid} did not die ({state}).{hint}");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }

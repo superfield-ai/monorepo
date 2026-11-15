@@ -578,6 +578,16 @@ impl Authority {
         self.lock().enrollments.remove(principal);
     }
 
+    /// Whether `principal` holds an enrollment now.
+    pub fn is_enrolled(&self, principal: &str) -> bool {
+        self.lock().enrollments.contains_key(principal)
+    }
+
+    /// Whether any token, live or revoked, was ever issued for `job` by this service generation.
+    pub fn job_has_tokens(&self, job: &str) -> bool {
+        self.lock().tokens.values().any(|t| t.claims.job == job)
+    }
+
     // ---- issuing -------------------------------------------------------------
 
     /// The operator issues a root token to an enrolled principal. `job_deadline_ms`

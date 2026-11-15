@@ -155,6 +155,12 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "watcher_token::request_enroll — asks the operator socket of serve --wire-config to enroll a recorded controller principal as one running pid, with the grant the controllers record names (docs/service-seam.md, The controller enrollment, as implemented)",
         },
         CommandParityEntry {
+            command: "grant-job",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request_grant_job — asks the operator socket of serve --wire-config for a token that names exactly one job, for an enrolled controller, within the job prefix and ttl cap its controllers record names (docs/service-seam.md, The job grant, as implemented)",
+        },
+        CommandParityEntry {
             command: "doctor",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,

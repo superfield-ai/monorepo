@@ -102,6 +102,15 @@ pub enum GapKind {
     IdentityChanged = 3,
     /// A restart found the spool shorter than the cursor.
     Restart = 4,
+    /// A bounded event queue dropped its oldest unread bytes because the
+    /// reader was slower than the writer (`crate::proxy_source`).
+    Overflow = 5,
+    /// Records of an event stream that do not decode as the typed format.
+    /// Their bytes are still served and scanned.
+    MalformedRecord = 6,
+    /// Records longer than the format's bound. Their bytes are still served
+    /// and scanned.
+    OversizeRecord = 7,
 }
 
 impl GapKind {
@@ -115,6 +124,9 @@ impl GapKind {
             2 => GapKind::SegmentLost,
             3 => GapKind::IdentityChanged,
             4 => GapKind::Restart,
+            5 => GapKind::Overflow,
+            6 => GapKind::MalformedRecord,
+            7 => GapKind::OversizeRecord,
             _ => return None,
         })
     }
@@ -125,6 +137,9 @@ impl GapKind {
             GapKind::SegmentLost => "segment-lost",
             GapKind::IdentityChanged => "identity-changed",
             GapKind::Restart => "restart",
+            GapKind::Overflow => "overflow",
+            GapKind::MalformedRecord => "malformed-record",
+            GapKind::OversizeRecord => "oversize-record",
         }
     }
 }
@@ -311,6 +326,9 @@ pub enum Defeat {
     /// Let a file source skip its truncation and rewrite check, the way a
     /// reader that trusts the offset and the pathname would.
     SkipFileGapCheck,
+    /// Let an event-stream source lose bytes and records without recording
+    /// them, the way a queue that drops silently would.
+    DropSilently,
 }
 
 /// The source contract of ADR 0006. An adapter is a compiled-in module, never
