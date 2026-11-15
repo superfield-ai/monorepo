@@ -218,7 +218,11 @@ impl TestHarness {
             nonce: [2u8; 16],
             service_id: [1u8; 16],
             digest: [3u8; 32],
-            observed_at: if start > 1_000_000_000 { real_now() } else { start },
+            observed_at: if start > 1_000_000_000 {
+                real_now()
+            } else {
+                start
+            },
         };
         // Activation needs every mandatory source healthy (ADR 0006). Bind
         // under a healthy report and then take the report away again: core
