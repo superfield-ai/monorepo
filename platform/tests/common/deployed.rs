@@ -1284,6 +1284,7 @@ impl Brokers {
                 role: role.into(),
                 scopes: std::collections::BTreeSet::from([support_ccsd::SCOPE.to_string()]),
                 handshake_timeout: std::time::Duration::from_secs(30),
+                login_from_secret: false,
             },
             authority,
         )

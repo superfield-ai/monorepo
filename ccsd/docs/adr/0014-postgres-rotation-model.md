@@ -56,6 +56,10 @@ All three run in `ccsd-pg-broker`, on a separate thread with a blocking poll of 
 
 `inspect(operation_id)` reads both roles' tags and answers `Issued` when a tag names that operation (a stage or a retire), `NotIssued` when none does, `Unknown` when Postgres cannot be reached. `candidate_secret` returns none: the password of a lost stage cannot be recovered. Core then fails the job and the broker retires the candidate, as ADR 0007 already decides for a candidate with no bytes. A reconcile never repeats an effect.
 
+### 4a. The broker's session bounds the admin credential
+
+The admin credential is released against the broker's own bound session (ADR 0013). A session lasts at most 60 seconds and core refuses it as unknown after a core restart. Then the admin call is refused (refusal 13) and an adapter call answers `Failed`, `Ambiguous`, `Pending` or `Unknown` by its rules, never a success. The broker supervisor must bind a new session and start a new broker. The test does that after each kill. A new broker has lost any in-memory candidate, so a canary after a restart fails safe.
+
 ### 5. Crash behaviour
 
 At every step either the old or the new password logs in:

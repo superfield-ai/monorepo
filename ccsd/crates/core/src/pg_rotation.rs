@@ -658,9 +658,7 @@ impl PgRotationAdapter {
         pg.query(&format!(
             "ALTER ROLE {r} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {r} IS {t};",
             r = ident(&name),
-            t = lit(&format!("ccsd v{version} {what} {op}")
-                .trim_end()
-                .to_string()),
+            t = lit(format!("ccsd v{version} {what} {op}").trim_end()),
         ))
         .await?;
         // Read the server's own state back: the role must no longer log in.

@@ -1290,24 +1290,23 @@ fn no_password_is_in_argv_environment_files_logs_journal_or_audit() {
         .spawn()
         .unwrap();
     let pids = [("argv", argv_child.id()), ("env", env_child.id())];
-    // /proc shows the parent's argv until the child has exec'd.
-    for (_, pid) in pids {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.starts_with(b"sleep"))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the child did not start: {:?}",
-                std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .map(|c| String::from_utf8_lossy(&c).into_owned())
-            );
-            std::thread::sleep(Duration::from_millis(5));
+    // /proc shows the parent's argv and environment until the child has
+    // exec'd, so ask until both children show the planted value.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let found = loop {
+        let f = holders_of(&[], &[], &pids, planted.as_bytes());
+        if f.len() == 2 || Instant::now() > deadline {
+            break f;
         }
-    }
-    let found = holders_of(&[], &[], &pids, planted.as_bytes());
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let _ = (argv_child.kill(), env_child.kill());
     let _ = (argv_child.wait(), env_child.wait());
-    assert_eq!(found, ["argv cmdline", "env environ"]);
+    assert_eq!(
+        found,
+        ["argv cmdline", "env environ"],
+        "planted-value control"
+    );
     // The journal and the audit are files under the store: they were scanned.
     assert!(w.store.path().join("s/journal.log").exists());
 }
