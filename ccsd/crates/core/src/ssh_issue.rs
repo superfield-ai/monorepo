@@ -1,4 +1,4 @@
-//! The typed SSH issuance adapter (ADR 0016, feature `ccsd-m6-ssh-adapter`).
+//! The typed SSH issuance adapter (ADR 0017, feature `ccsd-m6-ssh-adapter`).
 //!
 //! [`SshIssueAdapter`] is a [`ProviderAdapter`] that issues an ephemeral
 //! Ed25519 key and a short-lived OpenSSH user certificate for exactly one

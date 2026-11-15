@@ -1,4 +1,4 @@
-//! A session CCSD itself owns (ADR 0016, section 3).
+//! A session CCSD itself owns (ADR 0017, section 3).
 //!
 //! CCSD starts the `ssh` client, so it can kill and reap that one process.
 //! That is a local close. It is never a claim about the server: OpenSSH keeps

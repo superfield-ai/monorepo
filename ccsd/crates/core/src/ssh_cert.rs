@@ -1,5 +1,5 @@
 //! OpenSSH user certificates, private key files and key revocation lists
-//! (ADR 0016). Pure byte formats over `ring` Ed25519. No process is run here.
+//! (ADR 0017). Pure byte formats over `ring` Ed25519. No process is run here.
 //!
 //! The formats are PROTOCOL.certkeys (`ssh-ed25519-cert-v01@openssh.com`),
 //! the `openssh-key-v1` private key container and PROTOCOL.krl. The tests of

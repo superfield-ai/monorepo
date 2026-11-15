@@ -1,4 +1,4 @@
-# ADR 0016: SSH issuance and session termination
+# ADR 0017: SSH issuance and session termination
 
 **Status:** Proposed. Written before any adapter code, as testing-design.md "Before enabling the relevant capability" requires. Evidence is two local OpenSSH servers and a fixture CA, and no real credential, host or provider (owner direction of 14 November 2026).
 **Date:** 2026-11-15

@@ -1,5 +1,5 @@
 //! The typed SSH issuance adapter against two real local OpenSSH servers
-//! (ADR 0016, feature `ccsd-m6-ssh-adapter`, testing design C-SSH-01, C-SSH-02,
+//! (ADR 0017, feature `ccsd-m6-ssh-adapter`, testing design C-SSH-01, C-SSH-02,
 //! C-SSH-04 and C-SSH-05).
 //!
 //! HONEST SCOPE. Two `sshd` processes run as the invoking user on loopback:

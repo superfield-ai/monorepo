@@ -50,6 +50,7 @@ pub mod journal;
 pub mod keys;
 pub mod latch;
 pub mod log_source;
+pub mod mcp;
 pub mod monitor;
 pub mod monitor_core;
 pub mod monitor_supervisor;
