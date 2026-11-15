@@ -11,6 +11,13 @@
 //!
 //! The shipper keeps no durable state: it resumes from the acknowledged
 //! sequence core reports, because core sends only unacknowledged records.
+//!
+//! A restart of core opens a new stream epoch. Before it ships the current
+//! epoch the shipper ships every earlier epoch of the incarnation (ADR 0032):
+//! it asks core for the epochs, asks the sink which sequences of each it
+//! already retains, and pulls the rest from core's journal. It resumes at the
+//! sink's retained head, so a killed shipper or a second restart repeats
+//! nothing that matters. Receipts stay for the current epoch only.
 
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -54,6 +61,9 @@ pub struct Shipper {
     #[cfg(feature = "test-lying-shipper")]
     pub lie: bool,
     ids: AtomicU64,
+    /// The current epoch for which every earlier epoch is known to be
+    /// retained. Zero means none yet. The shipper asks again when it changes.
+    history_done_for: AtomicU64,
 }
 
 impl Shipper {
@@ -69,7 +79,73 @@ impl Shipper {
             #[cfg(feature = "test-lying-shipper")]
             lie: false,
             ids: AtomicU64::new(1),
+            history_done_for: AtomicU64::new(0),
         }
+    }
+
+    /// Ships every earlier epoch than `current` that the sink does not yet
+    /// hold in full. Returns the records appended.
+    fn ship_history(&self, current: u64) -> Result<usize, ShipError> {
+        if self.history_done_for.load(Ordering::Relaxed) == current {
+            return Ok(0);
+        }
+        let Message::AuditEpochs { epochs } = self.call(Message::AuditEpochsRequest)? else {
+            return Err(ShipError::Core("not an audit epochs reply".into()));
+        };
+        let mut shipped = 0;
+        for e in epochs.iter().filter(|e| e.epoch < current && e.records > 0) {
+            let stream = StreamId {
+                store_id: e.store_id,
+                incarnation: e.incarnation,
+                epoch: e.epoch,
+            };
+            // The sink's retained head: the longest run from 1.
+            let have = self.sink.sequences(stream).map_err(ShipError::Sink)?;
+            let mut after = 0;
+            for s in have {
+                if s == after + 1 {
+                    after = s;
+                } else if s > after + 1 {
+                    break;
+                }
+            }
+            while after < e.records {
+                let Message::AuditBatch { batch } = self.call(Message::AuditHistoryPull {
+                    epoch: e.epoch,
+                    after,
+                    max: 256,
+                })?
+                else {
+                    return Err(ShipError::Core("not an audit batch".into()));
+                };
+                if batch.records.is_empty() {
+                    return Err(ShipError::Core(format!(
+                        "core has no records of epoch {} above {after}",
+                        e.epoch
+                    )));
+                }
+                for r in &batch.records {
+                    let signed = SignedAudit {
+                        bytes: r.bytes.clone(),
+                        signature: r.signature,
+                    };
+                    let rec = AuditRecord::decode(&signed.bytes)
+                        .map_err(|_| ShipError::Core("core sent an undecodable record".into()))?;
+                    if rec.stream_epoch != e.epoch || rec.sequence != after + 1 {
+                        return Err(ShipError::Core(
+                            "core sent a record out of order or of another epoch".into(),
+                        ));
+                    }
+                    self.sink
+                        .append(stream, rec.sequence, &object_bytes(&signed))
+                        .map_err(ShipError::Sink)?;
+                    after = rec.sequence;
+                    shipped += 1;
+                }
+            }
+        }
+        self.history_done_for.store(current, Ordering::Relaxed);
+        Ok(shipped)
     }
 
     fn call(&self, message: Message) -> Result<Message, ShipError> {
@@ -109,6 +185,13 @@ impl Shipper {
             epoch: batch.epoch,
         };
         let mut pass = Pass::default();
+        #[cfg(feature = "test-lying-shipper")]
+        let ship_earlier = !self.lie;
+        #[cfg(not(feature = "test-lying-shipper"))]
+        let ship_earlier = true;
+        if ship_earlier && batch.epoch > 1 {
+            pass.shipped += self.ship_history(batch.epoch)?;
+        }
         let mut last = None;
         for r in &batch.records {
             let signed = SignedAudit {

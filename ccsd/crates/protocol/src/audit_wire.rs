@@ -1,4 +1,4 @@
-//! Wire shapes of audit shipping (ADR 0024, message types 170 to 175).
+//! Wire shapes of audit shipping (ADR 0024, message types 170 to 175; ADR 0032, 210 to 212).
 //!
 //! The audit shipper runs under its own UID and reaches core only over core's
 //! socket. It reads signed audit records of the current stream epoch with
@@ -60,6 +60,80 @@ pub struct AuditStatusWire {
     pub head: u64,
     pub health: u8,
     pub trust: u8,
+}
+
+/// Most epochs one reply carries.
+pub const MAX_AUDIT_EPOCHS: usize = 2048;
+
+/// One stream epoch of this incarnation, as core's journal holds it
+/// (ADR 0032). `audit_key` is the uncompressed P-256 key the epoch's records
+/// are signed under. `prev_head` is the genesis binding: the hash of the newest
+/// record of any earlier epoch, zeros before the first. `records` is the
+/// epoch's record count and `head_hash` the hash of its last record (zeros when
+/// it has none). For the current epoch both are what the journal held at the
+/// call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEpochWire {
+    pub store_id: [u8; 16],
+    pub incarnation: u64,
+    pub epoch: u64,
+    pub audit_key: [u8; 65],
+    pub prev_head: [u8; 32],
+    pub records: u64,
+    pub head_hash: [u8; 32],
+}
+
+pub(crate) fn history_pull_value(epoch: u64, after: u64, max: u32) -> Value {
+    Value::Array(vec![uint(epoch), uint(after), uint(u64::from(max))])
+}
+
+pub(crate) fn history_pull_of(body: Value) -> Result<(u64, u64, u32), DecodeError> {
+    let [e, a, m] = array_n(body)?;
+    let max = u32::try_from(num(&m)?).map_err(|_| DecodeError::Shape("uint overflows u32"))?;
+    Ok((num(&e)?, num(&a)?, max))
+}
+
+pub(crate) fn epochs_value(epochs: &[AuditEpochWire]) -> Value {
+    Value::Array(
+        epochs
+            .iter()
+            .map(|e| {
+                Value::Array(vec![
+                    Value::Bytes(e.store_id.to_vec()),
+                    uint(e.incarnation),
+                    uint(e.epoch),
+                    Value::Bytes(e.audit_key.to_vec()),
+                    Value::Bytes(e.prev_head.to_vec()),
+                    uint(e.records),
+                    Value::Bytes(e.head_hash.to_vec()),
+                ])
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn epochs_of(body: Value) -> Result<Vec<AuditEpochWire>, DecodeError> {
+    let Value::Array(items) = body else {
+        return Err(DecodeError::Shape("epochs is not an array"));
+    };
+    if items.len() > MAX_AUDIT_EPOCHS {
+        return Err(DecodeError::Shape("too many epochs"));
+    }
+    items
+        .into_iter()
+        .map(|v| {
+            let [store, inc, epoch, key, prev, records, head] = array_n(v)?;
+            Ok(AuditEpochWire {
+                store_id: fixed(store)?,
+                incarnation: num(&inc)?,
+                epoch: num(&epoch)?,
+                audit_key: fixed(key)?,
+                prev_head: fixed(prev)?,
+                records: num(&records)?,
+                head_hash: fixed(head)?,
+            })
+        })
+        .collect()
 }
 
 fn uint(n: u64) -> Value {
@@ -207,6 +281,23 @@ mod tests {
         });
         round(Message::ShipperAck { sequence: 12 });
         round(Message::AuditStatusRequest);
+        round(Message::AuditEpochsRequest);
+        round(Message::AuditHistoryPull {
+            epoch: 2,
+            after: 5,
+            max: 64,
+        });
+        round(Message::AuditEpochs {
+            epochs: vec![AuditEpochWire {
+                store_id: [1; 16],
+                incarnation: 2,
+                epoch: 3,
+                audit_key: [4; 65],
+                prev_head: [5; 32],
+                records: 7,
+                head_hash: [6; 32],
+            }],
+        });
         round(Message::AuditStatus {
             status: AuditStatusWire {
                 acknowledged: 3,

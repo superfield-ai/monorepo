@@ -52,6 +52,10 @@ pub struct ReceiptSetup {
     pub profile: crate::platform::Profile,
     /// UIDs that may pull records and return receipts.
     pub shippers: BTreeSet<u32>,
+    /// UIDs that may read the stream epochs and their keys (ADR 0032): the
+    /// independent verifier, which learns each epoch's audit key from core's
+    /// socket and so from core's kernel peer identity, not from a file.
+    pub verifiers: BTreeSet<u32>,
     /// Test-only: believe an unsigned or shipper-only acknowledgement.
     #[cfg(feature = "test-defeat-receipt-trust")]
     pub defeat_trust_unsigned_ack: bool,
@@ -96,6 +100,7 @@ impl RecordLog for Pending {
 pub(super) struct Receipts {
     tracker: ReceiptTracker,
     shippers: BTreeSet<u32>,
+    pub(super) verifiers: BTreeSet<u32>,
     pending: Pending,
     head: u64,
     alerted: bool,
@@ -128,6 +133,7 @@ impl Receipts {
         Ok(Self {
             tracker,
             shippers: setup.shippers.clone(),
+            verifiers: setup.verifiers.clone(),
             pending: Pending {
                 base: 1,
                 records: VecDeque::new(),
@@ -240,7 +246,7 @@ impl Inner {
         }
     }
 
-    fn receipt_shipper(&self, uid: u32) -> Result<(), Refusal> {
+    pub(super) fn receipt_shipper(&self, uid: u32) -> Result<(), Refusal> {
         match &self.receipts {
             Some(r) if r.shippers.contains(&uid) => Ok(()),
             _ => Err(Refusal::Unauthorized),
@@ -370,6 +376,18 @@ impl Runtime {
         let mut g = self.guard()?;
         g.receipt_watch();
         Ok(())
+    }
+
+    /// The deadline gate for an operation the daemon runs outside the
+    /// runtime (key signing, typed signing). Refuses with code 22 once 60 s
+    /// pass without a valid receipt, and audits the refusal as `action`
+    /// (ADR 0032).
+    pub fn audit_gate_for(&self, uid: u32, action: AuditAction) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        match g.audit_gate() {
+            Ok(()) => Ok(()),
+            Err(r) => g.refuse(uid, action, [0; 16], r),
+        }
     }
 
     /// Whether this runtime verifies retention at all.

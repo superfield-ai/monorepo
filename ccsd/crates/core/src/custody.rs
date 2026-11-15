@@ -139,8 +139,13 @@ pub enum Freshness {
         manifest_hash: [u8; 32],
     },
     /// No checkpoint. Development may reset explicitly as a new lineage
-    /// (ADR 0005). The report says freshness is unproven.
+    /// (ADR 0005). The report says freshness is unproven. A hardened store
+    /// refuses it.
     DevelopmentReset,
+    /// Read the newest checkpoint from `Config::checkpoint` (ADR 0031). The
+    /// store, not the caller, says how new the backup must be. No reachable
+    /// checkpoint refuses the restore.
+    External,
 }
 
 /// Where the old store's denial latch is.
@@ -370,8 +375,31 @@ impl Inner {
             self.vault_poisoned = true;
             return Err(Refusal::Unavailable);
         }
+        self.publish_checkpoint(&next, hash);
         self.vault = Some(next);
         Ok(())
+    }
+
+    /// Publishes the checkpoint of the vault just committed (ADR 0031). The
+    /// commit stands if the store cannot be reached: the lag is recorded, the
+    /// next backup retries, and a restore from this store's backup is never
+    /// proven fresher than the newest checkpoint that did reach the sink.
+    pub(super) fn publish_checkpoint(&mut self, v: &Vault, hash: [u8; 32]) {
+        let Some(setup) = &self.cfg.checkpoint else {
+            return;
+        };
+        let policy = self.policy.as_ref().map(|p| p.encode());
+        let body = crate::checkpoint::CheckpointBody {
+            store_id: self.cfg.store_id,
+            incarnation: self.incarnation,
+            vault_counter: v.counter,
+            manifest_hash: hash,
+            policy_hash: crate::checkpoint::hash_or_zero(policy.as_deref()),
+            roster_hash: crate::checkpoint::hash_or_zero(v.team.as_ref().map(|t| &t.roster[..])),
+            audit_seq: self.audit.seq,
+            audit_head: self.audit.head,
+        };
+        self.checkpoint_lag = setup.store.publish(&body).is_err();
     }
 }
 
@@ -613,6 +641,10 @@ impl Runtime {
     ) -> Result<BrokerSecret, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
+        // No secret leaves the vault while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse(broker_uid, AuditAction::VaultRelease, session_id, r);
+        }
         let Some(provider) = g.cfg.brokers.get(&broker_uid).cloned() else {
             return Err(Refusal::Unauthorized);
         };
@@ -733,6 +765,12 @@ impl Runtime {
             g.vault_poisoned = true;
             return Err(vf(VaultFault::Tampered));
         }
+        if g.checkpoint_lag {
+            g.publish_checkpoint(&v, hash);
+            if g.checkpoint_lag {
+                return Err(vf(VaultFault::CheckpointUnpublished));
+            }
+        }
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -839,7 +877,34 @@ impl Runtime {
         if old.store_id != cfg.store_id {
             return Err(vf(VaultFault::WrongStore));
         }
-        let proven = match req.freshness {
+        let hardened = cfg.checkpoint.as_ref().is_some_and(|c| c.hardened);
+        let freshness = match req.freshness {
+            Freshness::External => {
+                // The checkpoint comes from the store. Nothing the caller
+                // says counts, and nothing reachable means no restore.
+                let setup = cfg
+                    .checkpoint
+                    .as_ref()
+                    .ok_or(vf(VaultFault::CheckpointUnavailable))?;
+                let newest = setup
+                    .newest_verified(cfg.store_id)
+                    .map_err(|_| vf(VaultFault::CheckpointUnavailable))?
+                    .ok_or(vf(VaultFault::CheckpointUnavailable))?;
+                Freshness::Checkpoint {
+                    counter: newest.body.vault_counter,
+                    manifest_hash: newest.body.manifest_hash,
+                }
+            }
+            other => {
+                // A hardened store takes freshness from the store only.
+                if hardened {
+                    return Err(vf(VaultFault::FreshnessRequired));
+                }
+                other
+            }
+        };
+        let proven = match freshness {
+            Freshness::External => unreachable!("replaced above"),
             Freshness::Checkpoint {
                 counter,
                 manifest_hash,

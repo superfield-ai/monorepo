@@ -236,8 +236,12 @@ impl Runtime {
             return Err(Refusal::Unauthorized);
         };
         g.require_normal()?;
-        g.vault_ready()?;
         let digest: [u8; 32] = Sha256::digest(signing_input).into();
+        // No signature with a held key while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse_app_jwt(peer_uid, digest, r);
+        }
+        g.vault_ready()?;
         let now = match g.now() {
             Ok(t) => t,
             Err(r) => return g.refuse_app_jwt(peer_uid, digest, r),

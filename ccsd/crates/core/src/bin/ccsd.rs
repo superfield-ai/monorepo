@@ -42,6 +42,10 @@
 //!   (ADR 0005, step 1), and prints the ID. It refuses when a store exists.
 //!   Opening and creating are never implied, so a wrong path never becomes a
 //!   fresh store with no denials (ADR 0010).
+//! * `--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-hardened]`
+//!   publishes a signed checkpoint to the external `ccsd-checkpoint-store`
+//!   after every vault commit (ADR 0031). The key is the verifier's public
+//!   key. A backup is refused while the last commit is unpublished.
 //! * `--seal-service SOCKET` keeps the KEK in the separate `ccsd-seal-service`
 //!   process (ADR 0022, profile `operator-seal-local`, not hardened). Core then
 //!   holds no KEK and never falls back to a local key. Restore and migration
@@ -202,6 +206,7 @@ const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID 
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
 [--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
 [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] \
+[--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-hardened]] \
 [--mcp-peer UID ...]] [--typed-sign FILE]";
 
 /// Longest provider identity accepted on the command line.
@@ -247,6 +252,9 @@ struct StoreArgs {
     defeat_rotation_log: bool,
     /// Writer fencing of a recovered store (ADR 0027).
     fencing: Option<ccsd_core::runtime::FencingSetup>,
+    /// The external checkpoint store socket, the verifier's public key and
+    /// whether a restore takes freshness from the store only (ADR 0031).
+    checkpoint: Option<(PathBuf, [u8; 32], bool)>,
     #[cfg(feature = "test-defeat-fence-gate")]
     defeat_fence_gate: bool,
     #[cfg(feature = "test-defeat-seal-erase-quorum")]
@@ -448,6 +456,18 @@ fn hex16(flag: &str, v: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
+fn hex32(flag: &str, v: &str) -> Result<[u8; 32], String> {
+    let bad = || format!("{flag} must be 64 hex digits");
+    if v.len() != 64 || !v.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -486,6 +506,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     #[cfg(feature = "test-defeat-rotation-log")]
     let mut defeat_rotation_log = false;
     let mut fencing_file: Option<PathBuf> = None;
+    let mut checkpoint_socket: Option<PathBuf> = None;
+    let mut checkpoint_key: Option<[u8; 32]> = None;
+    let mut checkpoint_hardened = false;
     #[cfg(feature = "test-defeat-fence-gate")]
     let mut defeat_fence_gate = false;
     #[cfg(feature = "test-defeat-seal-erase-quorum")]
@@ -675,6 +698,18 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-defeat-rotation-log" => {
                 defeat_rotation_log = true;
                 store_flags.push("--test-defeat-rotation-log");
+            }
+            "--checkpoint-socket" => {
+                checkpoint_socket = Some(PathBuf::from(value()?));
+                store_flags.push("--checkpoint-socket");
+            }
+            "--checkpoint-key" => {
+                checkpoint_key = Some(hex32("--checkpoint-key", &value()?)?);
+                store_flags.push("--checkpoint-key");
+            }
+            "--checkpoint-hardened" => {
+                checkpoint_hardened = true;
+                store_flags.push("--checkpoint-hardened");
             }
             "--fencing-config" => {
                 fencing_file = Some(PathBuf::from(value()?));
@@ -956,6 +991,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     Some(p) => Some(ccsd_core::fencing_config::load(p, profile)?),
                     None => None,
                 },
+                checkpoint: match (checkpoint_socket, checkpoint_key) {
+                    (Some(s), Some(k)) => Some((s, k, checkpoint_hardened)),
+                    (None, None) if !checkpoint_hardened => None,
+                    _ => {
+                        return Err("--checkpoint-socket and --checkpoint-key go together, and \
+                             --checkpoint-hardened needs both"
+                            .into())
+                    }
+                },
                 #[cfg(feature = "test-defeat-fence-gate")]
                 defeat_fence_gate,
                 #[cfg(feature = "test-defeat-seal-erase-quorum")]
@@ -1064,6 +1108,16 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
         cfg.defeat_rotation_log = s.defeat_rotation_log;
     }
     cfg.fencing = s.fencing;
+    cfg.checkpoint =
+        s.checkpoint.map(
+            |(sock, key, hardened)| ccsd_core::checkpoint::CheckpointSetup {
+                store: std::sync::Arc::new(ccsd_core::checkpoint::RemoteCheckpointStore::new(
+                    &sock,
+                )),
+                verifier_key: key,
+                hardened,
+            },
+        );
     #[cfg(feature = "test-defeat-fence-gate")]
     {
         cfg.defeat_fence_gate = s.defeat_fence_gate;

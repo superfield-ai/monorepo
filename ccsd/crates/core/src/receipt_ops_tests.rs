@@ -47,6 +47,7 @@ impl Env {
             trust,
             profile,
             shippers: BTreeSet::from([SHIPPER]),
+            verifiers: BTreeSet::new(),
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_trust_unsigned_ack: false,
         });
@@ -416,4 +417,169 @@ fn defeat_run_with_the_switch_a_lying_shipper_advances_and_the_deadline_never_fi
     assert_eq!(rt.shipper_ack(SHIPPER, again.head), Ok(again.head));
     e.advance(500);
     assert!(rt.prepare_session(APP, ids(1), req()).is_ok());
+}
+
+const BROKER: u32 = 7;
+
+/// Every runtime operation that grants authority or releases a secret, called
+/// with arguments no check past the gate would accept. Each answer is the
+/// refusal, or `None` if the call went through.
+fn gated_calls(rt: &Runtime, id: [u8; 16], now: u64) -> Vec<(&'static str, Option<Refusal>)> {
+    let live = Liveness {
+        incarnation_id: [101; 16],
+        observed_at: now,
+    };
+    let seen = Presence {
+        incarnation_id: [101; 16],
+        service_id: [1; 16],
+        digest: [8; 32],
+        observed_at: now,
+    };
+    let breq = || custody::BrokerRequest {
+        path: "/app/x".into(),
+        destination: None,
+        scopes: BTreeSet::new(),
+    };
+    let mreq = || provider_ops::MintRequest {
+        path: "/app/x".into(),
+        scopes: BTreeSet::new(),
+        destination: None,
+        upstream_lifetime_secs: 60,
+    };
+    vec![
+        ("prepare", rt.prepare_session(APP, ids(9), req()).err()),
+        ("renew", rt.renew_session(APP, id, seen).err()),
+        ("use", rt.authorize_use(APP, id, live.clone()).err()),
+        (
+            "secret release",
+            rt.release_static_secret(APP, "/app/x").err(),
+        ),
+        (
+            "secret release to env",
+            rt.release_static_secret_env(APP, id, "X", "/app/x").err(),
+        ),
+        (
+            "password hash release",
+            rt.release_password_hash(APP, "/app/x").err(),
+        ),
+        (
+            "scram verifier release",
+            rt.release_scram_verifier(APP, "/app/x").err(),
+        ),
+        (
+            "scram verifier release to env",
+            rt.release_scram_verifier_env(APP, id, "X", "/app/x").err(),
+        ),
+        (
+            "broker release",
+            rt.release_to_broker(BROKER, id, breq(), live.clone()).err(),
+        ),
+        (
+            "provider mint",
+            rt.begin_mint(BROKER, id, mreq(), live).err(),
+        ),
+        ("app jwt", rt.sign_app_jwt(BROKER, "/app/k", b"a.b").err()),
+        (
+            "key signing and typed signing",
+            rt.audit_gate_for(APP, AuditAction::KeySign).err(),
+        ),
+    ]
+}
+
+#[test]
+fn every_authority_operation_is_refused_after_the_deadline_and_resumes_after_a_receipt() {
+    let e = env();
+    let mut cfg = e.cfg(Trust::Receipts, Profile::Development);
+    cfg.brokers.insert(BROKER, "github".into());
+    let rt = Runtime::bootstrap(cfg).unwrap();
+    rt.apply_policy(ADMIN, &std_policy().encode()).unwrap();
+    // A bound session, made before the deadline.
+    let id = rt.prepare_session(APP, ids(1), req()).unwrap();
+    let ev = Evidence {
+        incarnation_id: [101; 16],
+        nonce: [51; 16],
+        service_id: [1; 16],
+        digest: [8; 32],
+        observed_at: e.now(),
+    };
+    rt.bind_session(APP, id, ev).unwrap();
+    // Within the deadline nothing is refused with the deadline code.
+    e.advance(30);
+    for (name, r) in gated_calls(&rt, id, e.now()) {
+        assert_ne!(
+            r,
+            Some(Refusal::AuditDeadline),
+            "{name} before the deadline"
+        );
+    }
+    // Past it, every one is.
+    e.advance(40);
+    for (name, r) in gated_calls(&rt, id, e.now()) {
+        assert_eq!(r, Some(Refusal::AuditDeadline), "{name} after the deadline");
+    }
+    // A valid receipt lifts every one.
+    let b = pull(&rt);
+    assert_eq!(submit(&rt, &e.receipt(&b, b.head)), Ok(b.head));
+    for (name, r) in gated_calls(&rt, id, e.now()) {
+        assert_ne!(r, Some(Refusal::AuditDeadline), "{name} after a receipt");
+    }
+}
+
+#[test]
+fn a_refused_signing_is_audited_as_a_denial_with_code_22() {
+    let e = env();
+    let rt = e.rt();
+    e.advance(70);
+    assert_eq!(
+        rt.audit_gate_for(APP, AuditAction::KeySign),
+        Err(Refusal::AuditDeadline)
+    );
+    assert_eq!(
+        rt.audit_gate_for(APP, AuditAction::TypedSign),
+        Err(Refusal::AuditDeadline)
+    );
+    let r = e.records();
+    assert!(r.contains(&(AuditAction::KeySign as u8, 122)));
+    assert!(r.contains(&(AuditAction::TypedSign as u8, 122)));
+}
+
+#[test]
+fn the_epochs_and_the_history_of_earlier_epochs_come_from_the_journal() {
+    let e = env();
+    let rt = e.rt();
+    for n in 1..=3u8 {
+        let _ = rt.prepare_session(APP, ids(n), req());
+    }
+    let first = pull(&rt);
+    drop(rt);
+    let (rt, _) = Runtime::open(e.cfg(Trust::Receipts, Profile::Development)).unwrap();
+    let _ = rt.prepare_session(APP, ids(4), req());
+    let eps = rt.audit_epochs(SHIPPER).unwrap();
+    assert_eq!(eps.len(), 2);
+    assert_eq!(eps[0].epoch, first.epoch);
+    assert_eq!(eps[0].records, first.head);
+    assert_eq!(eps[0].prev_head, [0; 32]);
+    assert_eq!(eps[0].head_hash, first.records.last().unwrap().hash());
+    // The second epoch's genesis binds the head of the first.
+    assert_eq!(eps[1].prev_head, eps[0].head_hash);
+    assert_ne!(eps[0].audit_key, eps[1].audit_key);
+    // The first epoch's records, from the journal, byte for byte.
+    let h = rt.audit_history(SHIPPER, first.epoch, 0, 256).unwrap();
+    assert_eq!(h.records.len() as u64, first.head);
+    assert_eq!(
+        h.records.iter().map(SignedAudit::hash).collect::<Vec<_>>(),
+        first
+            .records
+            .iter()
+            .map(SignedAudit::hash)
+            .collect::<Vec<_>>()
+    );
+    let tail = rt.audit_history(SHIPPER, first.epoch, 2, 256).unwrap();
+    assert_eq!(tail.records.len() as u64, first.head - 2);
+    // Only the shipper reads the records. A verifier UID reads the epochs only.
+    assert_eq!(
+        rt.audit_history(APP, first.epoch, 0, 1).unwrap_err(),
+        Refusal::Unauthorized
+    );
+    assert_eq!(rt.audit_epochs(APP).unwrap_err(), Refusal::Unauthorized);
 }
