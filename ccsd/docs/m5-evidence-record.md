@@ -1,0 +1,113 @@
+# CCSD M5 completion evidence record
+
+**Tier: local two-process.** Advisory evidence. Separate processes on one host, one UID, disjoint 0700 directories and keys, software seal, fixtures for everything external. Feature `ccsd-m5-completion-evidence-record`, plan row [M5](plan.md). This record states what ran and what did not. It does not claim hardened deployment.
+
+## How to run it
+
+```sh
+export PATH=~/.local/bin:~/.bun/bin:$PATH
+bash ccsd/scripts/m5-suite.sh [LOG_DIR]       # from the repository root, no root needed
+ONLY="fencing install" bash ccsd/scripts/m5-suite.sh    # a subset by step name
+RETRY=1 bash ccsd/scripts/m5-suite.sh         # rerun a failed step once, label a pass FLAKY
+```
+
+The script runs 29 steps in order with `cargo test`, each against the real `ccsd`, `ccsd-seal-service`, `ccsd-audit-*`, `ccsd-ctl` and broker binaries, prints one line per step (result, seconds, test count) and a final `RESULT` line, and exits non-zero if any step fails or runs no tests. It writes `LOG_DIR/record.txt` and one log per step. It is a hand-run advisory lane: no CI job runs the script, and the CI lane runs the same test files one by one through `ci/select-packages.sh` (none of them is in `ci/not-run-in-ci.tsv`). The two-build reproducibility check `ci/ccsd-repro-check.sh` is also hand-run.
+
+## Result
+
+Run on 15 November 2026 from commit `719fa23d1` (main). After the verifier persisted-heights feature merged (`c097285de`), the steps `verifier-alarm` (now 5 tests), `audit-sink-verifier` and `audit-ship` were rerun on the merged tree and passed; the other 26 steps were not rerun after that merge in a clean worktree with a new `CARGO_TARGET_DIR`, as UID 1003, one host, while other workers shared the machine.
+
+**RESULT: PASS, 29 steps, 388 s total, tier local two-process.** 0 failed, 0 flaky, 0 steps that ran no tests. Test counts below are the `cargo test` passed counts per step (the `lib` step runs 186 ccsd-core unit tests selected by M5 module name). Every step is tier local two-process, one UID.
+
+```text
+PASS   operator-seal        28s    3 tests  ccsd-core::operator_seal_process
+PASS   seal-wire             6s    3 tests  ccsd-core::seal_wire_process
+PASS   seal-migration        1s    2 tests  ccsd-core::seal_migration_process
+PASS   audit-sink-verifier    8s    9 tests  ccsd-audit::verifier
+PASS   audit-epochs          0s    5 tests  ccsd-audit::epochs
+PASS   audit-two-process     1s    1 tests  ccsd-audit::two_process
+PASS   audit-ship           60s    6 tests  ccsd-audit::ship_process
+PASS   audit-shipper-wire    5s    4 tests  ccsd-core::audit_shipper_process
+PASS   sink-failure         61s    5 tests  ccsd-core::sink_failure_process
+PASS   verifier-alarm        6s    3 tests  ccsd-audit::alarm_process
+PASS   checkpoint-lib        1s    5 tests  ccsd-audit::checkpoint
+PASS   checkpoint-process    0s    2 tests  ccsd-audit::checkpoint_process
+PASS   checkpoint-daemon     1s    3 tests  ccsd-core::checkpoint_daemon_process
+PASS   freshness-restore     3s    3 tests  ccsd-core::freshness_restore_process
+PASS   fencing               6s    1 tests  ccsd-core::fencing_process
+PASS   fence-wire            4s    5 tests  ccsd-core::fence_wire_process
+PASS   fencing-partition     7s    5 tests  ccsd-core::fencing_partition_process
+PASS   install               5s    6 tests  ccsd-core::install_process
+PASS   release-artifacts    18s    2 tests  ccsd-core::release_artifacts
+PASS   shard-access          2s    9 tests  ccsd-core::shard_access_enrollment_process
+PASS   shard-recovery       61s    7 tests  ccsd-core::shard_recovery_process
+PASS   identity-gateway      3s   12 tests  ccsd-core::identity_gateway_process
+PASS   key-rotation         64s    8 tests  ccsd-core::key_rotation_failure_process
+PASS   core-lib-m5          18s  186 tests  ccsd-core::lib
+PASS   p5-approval           1s    4 tests  ccsd-core::team_process
+PASS   p5-approver-cli       1s    1 tests  ccsd-core::approver_cli
+PASS   p6-monitor            3s    5 tests  ccsd-core::monitor_process
+PASS   p3-provider           1s   12 tests  ccsd-core::provider_broker_process
+PASS   p2-proxy             13s   34 tests  ccsd-core::proxy_transport
+```
+
+Defeat run: `assert!(false)` added to `a_software_vault_migrates_to_a_service_process_and_survives_its_restart` (`seal_migration_process.rs`), then `ONLY=seal-migration bash ccsd/scripts/m5-suite.sh`: the step printed `FAIL`, named the failing test, the final line was `RESULT: FAIL` and the exit status was 1. The change was reverted.
+
+Isolated-child cases in `proxy_transport.rs` (five tests, the fastenv host grant is missing) are skipped by name in the `p2-proxy` step and are not proven.
+
+## Probes on this host
+
+One UID (1003). `unshare -Ur` fails (no unprivileged user namespace). `newuidmap` is absent. `sudo -n -u nobody true` succeeds, so a second user exists through sudo, but running a daemon as another user needs root, so no test uses it: every run is one UID. The test `the_second_user_probe_is_recorded` (`identity_gateway_process.rs:406`) records the sudo probe in its output.
+
+## Criteria, tests and what each proves
+
+Completion evidence of plan row M5: all applicable P1 to P10 checks, two-host shard access, enrollment and recovery tests, sink, identity and key rotation failures, external freshness restore, independent security review, complete release evidence in CI policy. Paths are in `ccsd/crates`. Defeat runs are named where a test has one.
+
+| Criterion | Test (file:line) | What it proves at this tier | Code under test |
+| --- | --- | --- | --- |
+| Operator seal backend (M5 deliverable) | `core/tests/operator_seal_process.rs:322` vault works through the service and core fails closed when it dies; `:427` a revoked instance cannot read; defeat `binding check skipped` | The KEK lives only in a separate seal-service process. Core holds none and does not fall back. A revoked instance reads nothing | `core/src/operator_seal.rs:123` |
+| Seal migration and KEK rotation | `core/tests/seal_migration_process.rs:202`, `core/tests/seal_wire_process.rs:283` | A software vault moves to the service and survives a restart. A rotate, migrate, restart and backup restore cycle serves | `core/src/seal_migration.rs`, `core/src/vault_reseal.rs` |
+| Sink and verifier, verified receipts (ADR 0011) | `audit/tests/verifier.rs:63` sink refuses overwrite, truncate, delete by on-disk mode; `:155` no receipt for a fork; `audit/tests/two_process.rs` | The sink appends only. The verifier signs a receipt only for a retained, chained record. Core accepts only that receipt | `core/src/receipt.rs:393`, `audit/src/sink.rs`, `audit/src/verifier.rs` |
+| Sink failure | `core/tests/sink_failure_process.rs:359` every bad receipt leaves acknowledgement unchanged; `:438` lies then silence denies grants; defeat `hash match removed` | A lying or silent sink or a compromised verifier key never advances acknowledgement. Grants are denied after the deadline and a valid receipt lifts the denial | `core/src/receipt_ops.rs:248`, `core/src/shipper.rs:44` |
+| Shipper | `audit/tests/ship_process.rs` (killed shipper restarted, no record lost); `core/tests/audit_shipper_process.rs:267`; defeat `test switch` | A killed shipper is restarted with no loss. A lying shipper does not advance acknowledgement. Only the shipper UID uses the audit messages | `core/src/shipper.rs:44`, `audit/src/shipper.rs` |
+| Verifier alarm | `audit/tests/alarm_process.rs:179`; defeats `never scans` and `resets its heights` | A running verifier alarms when an old incarnation advances. Frozen heights persist across a verifier restart, a restarted verifier alarms for records retained while it was down, and a damaged heights file refuses receipts by name | `audit/src/alarm_watch.rs:56` |
+| Writer fencing (ADR 0010, 0025, 0027) | `core/tests/fencing_process.rs:235`; `core/tests/fence_wire_process.rs:576`, defeat `:749`; `core/tests/fencing_partition_process.rs:957` defeat | An old running writer is fenced out. A restored store activates only with evidence (infrastructure, attestation, expiry wait or the audited exception). A daemon that serves before activation is detected | `core/src/fencing.rs:910`, `core/src/fence_ops.rs` |
+| External freshness restore | `core/tests/freshness_restore_process.rs:447`; defeat `:459`; `audit/tests/checkpoint_process.rs`, `audit/tests/checkpoint.rs:78`; `core/tests/checkpoint_daemon_process.rs` | An old backup and a stale sink snapshot are refused. A lost sink is refused in hardened and reported unproven in development. The daemon publishes a checkpoint per commit | `core/src/checkpoint.rs`, `core/src/restore_cli.rs:84`, `audit/src/checkpoint_service.rs` |
+| Isolation installation | `core/tests/install_process.rs:81` store mode 0755 aborts by name; `:151` each control reported from real facts; defeat `store directory check skipped` | Hardened startup aborts by name when a control fails and never falls back to development. `install plan` changes nothing | `core/src/install.rs:106`, `:244`, `:293` |
+| Verified, reproducible artifacts | `core/tests/release_artifacts.rs:92`, defeat `:wrong key`; `ccsd/scripts/repro-build.sh`, `ci/ccsd-repro-check.sh` (by hand) | A genuine signed manifest passes and each defect is refused by name. Two builds in two directories compared by digest when the script is run by hand | `core/src/artifacts.rs:123` |
+| Remote identity gateway (fixture) | `core/tests/identity_gateway_process.rs:180` reports disabled; `:274` expiry stops the next request; `:333` forged envelope refused; defeat binding skipped | The fixture gateway: wrong trust domain, expiry, bundle removal, forged and replayed envelopes and trust removal are refused. Without a gateway remote access stays disabled | `core/src/identity_gateway.rs` |
+| Key rotation failure (D-06) | `core/tests/key_rotation_failure_process.rs:763` receipt key, `:1079` KEK, `:1154` kill during KEK rotation, `:1350` roster; defeat `retired receipt key` | Each key rotates alone, the retired one is refused, a kill leaves one valid vault. Not built: seal service KEK rotation, audit key rotation without a restart, a workload key across a restart (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`) | `core/src/vault_reseal.rs` |
+| Shard access and enrollment (D-01, D-02, D-04, D-08) | `core/tests/shard_access_enrollment_process.rs:556`, `:853`, `:967`, `:1149`, `:1173`; defeats same-identity and no-expiry | Two live shards with separate keys: cross-shard reuse fails. A cloned volume cannot unseal under a new identity. An expired or reused enrollment token is refused. Wrong shard, socket or audit destination is rejected | `core/src/operator_ops.rs`, `core/src/runtime.rs` |
+| Shard recovery (D-05, D-09) | `core/tests/shard_recovery_process.rs:695`, `:813`, `:1012`, `:1260`; defeat fallback key | A provisioning crash reconciles with no second writer. A replaced host activates only after fencing evidence. A lost seal backend, corrupt store, lost quorum or silent sink fails closed on that shard while the other continues | `core/src/fencing.rs`, `core/src/seal_client.rs` |
+| Independent security review | none | Not covered by a test. Tracked in `ccsd-m5-independent-security-review` | none |
+| Complete release evidence in CI policy | `ci/ccsd-repro-check.sh` (hand-run) | The hook exists and the artifact test runs with the ccsd-core tests. No CI job runs the two-build check. Tracked in `ccsd-m5-ci-release-evidence-job` | `ci/ccsd-repro-check.sh` |
+
+## P1 to P10 mapping
+
+| Check | Applicable | Test (file:line) | Status |
+| --- | --- | --- | --- |
+| P1 separate core and guard | yes | `operator_seal_process.rs:322` (KEK in another process, core fails closed), `install_process.rs:81` (store mode and owner abort hardened start) | Partly proven. The guard under a user namespace reading the store is not proven here: no `newuidmap`, no user namespaces. The `proxy_transport.rs` isolated-child cases need the fastenv host grant and the suite skips them by name |
+| P2 wire injection | yes | `proxy_transport.rs:378` (credential injected by the proxy over TLS, not in child inputs), `:1800` (private and metadata addresses never reached) | Proven with a fixture upstream. Bypass under the Linux isolation profile is not proven (host grant) |
+| P3 bounded leases | yes | `provider_broker_process.rs:696` broader scope rejected and token revoked, `:701` longer expiry rejected, `proxy_transport.rs:905` revoked session refused | Proven against a fixture provider. A real provider's TTL and revocation are not proven (`ccsd-m2-working-execution-path`) |
+| P4 attribution and audit | yes | `sink_failure_process.rs:359`, `verifier.rs:155`, `checkpoint.rs:78`, `freshness_restore_process.rs:447` | Proven with a local file sink. Real object-lock retention is not proven |
+| P5 approval | yes | `team_process.rs:319` full ceremony, `:450` self-approval refused, `approver_cli.rs:118`, `key_rotation_failure_process.rs:1350` stale roster epoch | Proven with software approvers. Hardware approvers are not proven (`ccsd-m3-hardware-approver-ceremony-optional`) |
+| P6 leak response | yes | `monitor_process.rs:536` attributable leak denies its lease, `:637` defeat, `:437` monitor kill pauses new sessions | Proven with fixture captures on a spool directory |
+| P7 recovery | yes | `fencing_process.rs:235`, `fencing_partition_process.rs:957`, `freshness_restore_process.rs:447`, `seal_wire_process.rs:283`, `shard_recovery_process.rs:813` | Proven locally including the partitioned old writer (SIGSTOP, not a cut network). Real power-cut and full-disk runs are not proven |
+| P8 operational transparency | yes | `install_process.rs:151` per-control report, `identity_gateway_process.rs:180` remote identity disabled reason, `install_process.rs:81` (no promotion to hardened on a failed control) | Partly proven. A single status report of sealing mode, provider expiry, shipping lag and fallback delivery is not asserted as one output |
+| P9 independent shards | yes | `shard_access_enrollment_process.rs:556`, `:853`, `:967`, `:1173`, `shard_recovery_process.rs:1260` | Proven on one host with separate processes and keys. Host-bound recovery on separate hosts is not proven, and D-02 shows a host reader sees both shards |
+| P10 agent command secrecy | yes | `proxy_transport.rs:378` only a handle reaches the child, the proxy injects the credential | Partly proven. No real agent sandbox, no transcript or model-request capture. The ccsd-mcp tests are outside this suite |
+
+No check is marked not applicable. Every check that depends on a real isolation boundary, a real provider or real hardware carries a Not proven entry below.
+
+## Not proven
+
+- One UID on this host. No `newuidmap`, no unprivileged user namespaces, so a guard under a user namespace and the fastenv isolated-child egress tests did not run here. A second user exists only through sudo and no test uses it.
+- Software seal only. No hardware or host seal (TPM, HSM, cloud KMS).
+- No real two-host network and no separate machines: partitions are SIGSTOP or a killed process, not a cut link.
+- No real object-lock sink and no separate administrative domain for the sink.
+- No real SPIFFE workload API, no real CI issuer, no real provider, no hardware approvers.
+- No independent security review (`ccsd-m5-independent-security-review`).
+- No CI job runs the two-build reproducibility check (`ccsd-m5-ci-release-evidence-job`).
+- Open limits in key rotation (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`).
+
+Real two-host, hardware and object-lock evidence is the optional follow-up `ccsd-m5-two-host-evidence-optional`. It never gates M5 (owner decision of 15 November 2026, `docs/engineering-strategy.md` section 4, "Optional external items").

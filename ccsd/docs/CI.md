@@ -38,3 +38,7 @@ Team Tier 2 additionally requires qualified hardware signing/share protection, r
 Hardened releases additionally require a tested seal backend, independent immutable audit sink/verifier, signed policy/roster deployment, real isolation tests, two reproducible unsigned payload builds, and independent security review with no unresolved release-blocking findings. Optional remote mode needs the complete SPIFFE lifecycle tests. Operator documentation must identify key custody, retention period, recovery checkpoints, shutdown/failure behavior, and incident response.
 
 Release signing identity/custody, build workflow files, chosen toolchain/dependency versions, and actual CI runs are M1/M5 implementation work. [ADR 0007](adr/0007-rotation-and-releases.md) specifies the release trust approach. Do not publish a hardened support claim on documentation review alone.
+
+## M5 release evidence lane
+
+The M5 suite `ccsd/scripts/m5-suite.sh` and the two-build check `ci/ccsd-repro-check.sh` are hand-run advisory evidence at the tier local two-process. No CI job runs either one. The M5 process tests also run one by one in the ordinary `ccsd-core` and `ccsd-audit` test selection, and none is in `ci/not-run-in-ci.tsv`. A pass is not a hardened release claim. The record is [m5-evidence-record.md](m5-evidence-record.md). A CI lane for both is the plan feature `ccsd-m5-ci-release-evidence-job`.
