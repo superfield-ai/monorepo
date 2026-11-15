@@ -12,6 +12,7 @@
 
 pub mod alarm_watch;
 pub mod checkpoint_service;
+pub mod frozen_store;
 pub mod shipper;
 pub mod sink;
 pub mod verifier;
