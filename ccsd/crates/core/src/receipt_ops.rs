@@ -29,8 +29,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::receipt::{
-    Health, PinnedKey, ReceiptConfig, ReceiptEvent, ReceiptTracker, RecordLog, SignedReceipt,
-    Trust,
+    Health, PinnedKey, ReceiptConfig, ReceiptEvent, ReceiptTracker, RecordLog, SignedReceipt, Trust,
 };
 
 /// Most unacknowledged signed records core keeps for the shipper.

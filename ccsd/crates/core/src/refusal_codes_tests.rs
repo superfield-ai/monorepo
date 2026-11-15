@@ -413,7 +413,10 @@ fn the_published_codes_are_pinned() {
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::AuditDeadline, 22),
-        (Refusal::Receipt(crate::receipt::Rejection::HashMismatch), 23),
+        (
+            Refusal::Receipt(crate::receipt::Rejection::HashMismatch),
+            23,
+        ),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
         (Refusal::Proxy(ProxyFault::TooManyOpen), 34),
         (Refusal::Approval(ApprovalFault::Malformed), 35),

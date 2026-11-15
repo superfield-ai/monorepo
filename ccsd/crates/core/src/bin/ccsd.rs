@@ -186,11 +186,11 @@ use ccsd_core::rotation_timer::{
     rotation_adapter_arg, rotation_schedules_from, rotation_tick_arg, RotationTimer,
     DEFAULT_TICK_PERIOD,
 };
-use ccsd_core::shipper::{sibling_bin, AuditShipArgs, ShipperSupervisor};
 use ccsd_core::runtime::{
     system_clock, Config as RuntimeConfig, Refusal, RotationSchedule, Runtime, State,
     STATIC_RELEASE_PROVIDER,
 };
+use ccsd_core::shipper::{sibling_bin, AuditShipArgs, ShipperSupervisor};
 use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -1446,6 +1446,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn parse(a: &[&str]) -> Result<Args, String> {
         parse_args(a.iter().map(|s| s.to_string()))

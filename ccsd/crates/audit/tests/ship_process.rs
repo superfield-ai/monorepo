@@ -129,7 +129,12 @@ fn start_sink(root: &Path, sock: &Path) -> Proc {
     let dir = root.join("sink");
     private(&dir);
     let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"));
-    c.args(["--dir", dir.to_str().unwrap(), "--socket", sock.to_str().unwrap()]);
+    c.args([
+        "--dir",
+        dir.to_str().unwrap(),
+        "--socket",
+        sock.to_str().unwrap(),
+    ]);
     spawn_ready(c)
 }
 
@@ -444,7 +449,10 @@ fn a_lying_shipper_does_not_advance_acknowledgement_and_retains_nothing() {
     let (ack, head, ..) = s.status();
     assert_eq!(ack, 0, "the lie did not advance it");
     assert!(head >= 3);
-    assert!(s.retained().is_empty(), "the lying shipper retained nothing");
+    assert!(
+        s.retained().is_empty(),
+        "the lying shipper retained nothing"
+    );
 }
 
 #[test]
@@ -455,11 +463,15 @@ fn a_daemon_with_a_dead_sink_refuses_a_grant_after_the_deadline() {
     assert_eq!(s.prepare(), 3);
     assert_eq!(s.status().2, HEALTH_OK);
     // The 10 s alert.
-    wait_for("the alert", 30, || (s.status().2 == HEALTH_ALERT).then_some(()));
+    wait_for("the alert", 30, || {
+        (s.status().2 == HEALTH_ALERT).then_some(())
+    });
     assert!(started.elapsed() >= Duration::from_secs(9));
     assert_eq!(s.prepare(), 3, "still granted before the deadline");
     // The 60 s denial.
-    wait_for("the denial", 70, || (s.status().2 == HEALTH_DENY).then_some(()));
+    wait_for("the denial", 70, || {
+        (s.status().2 == HEALTH_DENY).then_some(())
+    });
     assert!(started.elapsed() >= Duration::from_secs(59));
     assert_eq!(s.prepare(), 22, "a new grant is refused after the deadline");
     // Both transitions were audited, once each (the tick runs every second).

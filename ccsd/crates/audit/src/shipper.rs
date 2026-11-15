@@ -29,7 +29,10 @@ pub enum ShipError {
     /// Core's socket or core's answer.
     Core(String),
     /// Core refused with a code and a reason.
-    Refused { code: u16, reason: String },
+    Refused {
+        code: u16,
+        reason: String,
+    },
     Sink(SinkError),
     Verifier(String),
 }

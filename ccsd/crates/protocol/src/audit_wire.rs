@@ -160,9 +160,8 @@ pub(crate) fn status_value(s: &AuditStatusWire) -> Value {
 
 pub(crate) fn status_of(body: Value) -> Result<AuditStatusWire, DecodeError> {
     let [a, h, health, trust] = array_n(body)?;
-    let byte = |v: &Value| {
-        u8::try_from(num(v)?).map_err(|_| DecodeError::Shape("uint overflows u8"))
-    };
+    let byte =
+        |v: &Value| u8::try_from(num(v)?).map_err(|_| DecodeError::Shape("uint overflows u8"));
     Ok(AuditStatusWire {
         acknowledged: num(&a)?,
         head: num(&h)?,

@@ -189,14 +189,11 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 /// `ccsd-audit-shipper` or another program next to this executable.
 pub fn sibling_bin(name: &str, flag: &str) -> Result<PathBuf, String> {
-    let me = std::env::current_exe()
-        .map_err(|e| format!("{flag}: cannot find this executable: {e}"))?;
+    let me =
+        std::env::current_exe().map_err(|e| format!("{flag}: cannot find this executable: {e}"))?;
     let p = me.with_file_name(name);
     if !p.is_file() {
-        return Err(format!(
-            "{flag}: no program at {}; name one",
-            p.display()
-        ));
+        return Err(format!("{flag}: no program at {}; name one", p.display()));
     }
     Ok(p)
 }
@@ -273,11 +270,7 @@ impl AuditShipArgs {
     }
 
     /// Checks the flags against each other and the profile.
-    pub fn check(
-        &mut self,
-        allowed_uids: &BTreeSet<u32>,
-        profile: Profile,
-    ) -> Result<(), String> {
+    pub fn check(&mut self, allowed_uids: &BTreeSet<u32>, profile: Profile) -> Result<(), String> {
         self.profile = profile;
         match &self.spec {
             None => {
@@ -507,5 +500,85 @@ fn supervise(s: &Shared) {
         }
         nap(s, backoff);
         backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take(a: &mut AuditShipArgs, flag: &str, v: &str) -> Result<&'static str, String> {
+        let v = v.to_string();
+        a.take(flag, &mut || Ok(v.clone()))
+    }
+
+    fn spec_file(body: &str) -> (tempfile::TempDir, String) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.json");
+        std::fs::write(&p, body).unwrap();
+        let s = p.display().to_string();
+        (d, s)
+    }
+
+    const KEY: &str = "00000000000000000000000000000001:\
+        0000000000000000000000000000000000000000000000000000000000000002";
+
+    #[test]
+    fn a_spec_file_is_checked() {
+        let ok = r#"{"uid":1000,"sink_socket":"/s"}"#;
+        let (_d, f) = spec_file(ok);
+        let s = spec_from_file(&f).unwrap();
+        assert_eq!((s.uid, s.poll_ms, s.verifier_socket), (1000, 200, None));
+        for bad in [
+            r#"{"uid":0,"sink_socket":"/s"}"#,
+            r#"{"uid":1,"sink_socket":"rel"}"#,
+            r#"{"uid":1,"sink_socket":"/s","poll_ms":0}"#,
+            r#"{"uid":1,"sink_socket":"/s","extra":1}"#,
+        ] {
+            let (_d, f) = spec_file(bad);
+            assert!(spec_from_file(&f).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_flags_are_checked_against_each_other_and_the_profile() {
+        let uids = BTreeSet::from([1000]);
+        let (_d, f) = spec_file(r#"{"uid":1000,"sink_socket":"/s"}"#);
+        let mut a = AuditShipArgs::default();
+        take(&mut a, "--receipt-issuer-key", KEY).unwrap();
+        assert!(
+            a.check(&uids, Profile::Development).is_err(),
+            "key needs a shipper"
+        );
+        assert!(
+            take(&mut a, "--receipt-issuer-key", KEY).is_err(),
+            "duplicate key id"
+        );
+        assert!(take(&mut a, "--receipt-issuer-key", "zz").is_err());
+
+        let mut a = AuditShipArgs::default();
+        take(&mut a, "--audit-shipper", &f).unwrap();
+        assert!(take(&mut a, "--audit-shipper", &f).is_err());
+        assert!(
+            a.check(&BTreeSet::new(), Profile::Development).is_err(),
+            "uid not allowed"
+        );
+        assert!(
+            a.check(&uids, Profile::Hardened).is_err(),
+            "hardened needs a key"
+        );
+        a.check(&uids, Profile::Development).unwrap();
+        assert_eq!(
+            a.receipt_setup().unwrap().trust,
+            Trust::DevelopmentShipperAck
+        );
+        take(&mut a, "--receipt-issuer-key", KEY).unwrap();
+        a.check(&uids, Profile::Hardened).unwrap();
+        assert_eq!(a.receipt_setup().unwrap().trust, Trust::Receipts);
+
+        let mut none = AuditShipArgs::default();
+        assert!(none.check(&uids, Profile::Hardened).is_err());
+        none.check(&uids, Profile::Development).unwrap();
+        assert!(none.receipt_setup().is_none());
     }
 }

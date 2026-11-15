@@ -5,15 +5,13 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::receipt_ops::REJECTION_AUDIT_BURST;
 use super::*;
+use crate::audit::OUTCOME_ALLOWED_DEVELOPMENT_RESET;
 use crate::platform::Profile;
 use crate::policy::tests::{policy, request, rule};
 use crate::policy::{Constraints, DeliveryMode, RuleKind};
-use crate::receipt::{
-    Health, PinnedKey, Receipt, ReceiptIssuer, Rejection, SignedReceipt, Trust,
-};
-use super::receipt_ops::REJECTION_AUDIT_BURST;
-use crate::audit::OUTCOME_ALLOWED_DEVELOPMENT_RESET;
+use crate::receipt::{Health, PinnedKey, Receipt, ReceiptIssuer, Rejection, SignedReceipt, Trust};
 
 const STORE: [u8; 16] = [9; 16];
 const APP: u32 = 1000;
@@ -173,7 +171,10 @@ fn only_the_shipper_uid_reads_records_and_submits() {
     let e = env();
     let rt = e.rt();
     assert_eq!(rt.audit_pull(APP, 0, 8).unwrap_err(), Refusal::Unauthorized);
-    assert_eq!(rt.audit_pull(ADMIN, 0, 8).unwrap_err(), Refusal::Unauthorized);
+    assert_eq!(
+        rt.audit_pull(ADMIN, 0, 8).unwrap_err(),
+        Refusal::Unauthorized
+    );
     let b = pull(&rt);
     let s = e.receipt(&b, b.head);
     assert_eq!(
@@ -330,7 +331,10 @@ fn no_receipt_setup_means_no_shipping_and_no_gate() {
     e.advance(10_000);
     assert!(rt.prepare_session(APP, ids(1), req()).is_ok());
     assert!(!rt.ships_audit());
-    assert_eq!(rt.audit_pull(SHIPPER, 0, 8).unwrap_err(), Refusal::Unauthorized);
+    assert_eq!(
+        rt.audit_pull(SHIPPER, 0, 8).unwrap_err(),
+        Refusal::Unauthorized
+    );
 }
 
 #[test]
@@ -341,7 +345,10 @@ fn the_development_trust_takes_the_shippers_ack_and_declares_itself() {
     // The declaration is the first audit record.
     assert_eq!(
         e.records()[0],
-        (AuditAction::ReceiptTrust as u8, OUTCOME_ALLOWED_DEVELOPMENT_RESET)
+        (
+            AuditAction::ReceiptTrust as u8,
+            OUTCOME_ALLOWED_DEVELOPMENT_RESET
+        )
     );
     let b = pull(&rt);
     assert_eq!(rt.shipper_ack(SHIPPER, b.head), Ok(b.head));

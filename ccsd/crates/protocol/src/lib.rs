@@ -1980,7 +1980,9 @@ impl Frame {
             Message::ReceiptSubmit { receipt, signature } => {
                 audit_wire::receipt_value(receipt, signature)
             }
-            Message::ShipperAck { sequence } => Value::Array(vec![Value::Integer((*sequence).into())]),
+            Message::ShipperAck { sequence } => {
+                Value::Array(vec![Value::Integer((*sequence).into())])
+            }
             Message::AuditStatus { status } => audit_wire::status_value(status),
             Message::RotationJob { job } => rotation_wire::job_body(job),
             Message::RotationOrders { orders } => rotation_wire::orders_value(orders),

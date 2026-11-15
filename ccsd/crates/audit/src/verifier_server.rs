@@ -125,7 +125,10 @@ impl RemoteVerifier {
         let mut body = vec![0u8; len];
         c.read_exact(&mut body).map_err(|e| format!("read: {e}"))?;
         if head[0] != 0 {
-            return Err(format!("verifier refused: {}", String::from_utf8_lossy(&body)));
+            return Err(format!(
+                "verifier refused: {}",
+                String::from_utf8_lossy(&body)
+            ));
         }
         let at = body.len().checked_sub(64).ok_or("short receipt")?;
         Ok(SignedReceipt {

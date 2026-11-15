@@ -34,9 +34,7 @@ use std::time::{Duration, Instant};
 use ccsd_core::audit::{Action, AuditRecord, SignedAudit};
 use ccsd_core::journal::replay_readonly;
 use ccsd_core::receipt::{Receipt, ReceiptIssuer};
-use ccsd_protocol::audit_wire::{
-    AuditBatchWire, TRUST_DEVELOPMENT_SHIPPER_ACK, TRUST_RECEIPTS,
-};
+use ccsd_protocol::audit_wire::{AuditBatchWire, TRUST_DEVELOPMENT_SHIPPER_ACK, TRUST_RECEIPTS};
 use ccsd_protocol::{read_frame, write_frame, Frame, Message};
 
 const KEY_ID: [u8; 16] = [4; 16];
@@ -174,7 +172,10 @@ impl Ccsd {
             destination: None,
             delivery_mode: 0,
         });
-        assert!(matches!(r, Message::RuntimeRefused { code: 3, .. }), "{r:?}");
+        assert!(
+            matches!(r, Message::RuntimeRefused { code: 3, .. }),
+            "{r:?}"
+        );
     }
 
     fn pull(&self) -> AuditBatchWire {
@@ -308,7 +309,10 @@ fn defeat_run_with_the_test_switch_the_lying_shipper_advances() {
     let b = c.pull();
     // With the switch the shipper's word alone is believed, so the assertion
     // of the test above, that nothing advanced, would fail.
-    assert_eq!(c.call(Message::ShipperAck { sequence: b.head }), Message::ControlOk);
+    assert_eq!(
+        c.call(Message::ShipperAck { sequence: b.head }),
+        Message::ControlOk
+    );
     assert_eq!(c.status().0, b.head);
     let mut forged = receipt(&b, b.head + 1, [0; 32], 9, [8; 16]);
     if let Message::ReceiptSubmit { signature, .. } = &mut forged {
@@ -326,7 +330,10 @@ fn without_an_issuer_key_the_development_trust_is_declared_and_believes_the_ship
     assert_eq!(trust, TRUST_DEVELOPMENT_SHIPPER_ACK);
     // The first audit record declares the trust.
     assert_eq!(c.audit_actions()[0].0, Action::ReceiptTrust as u8);
-    assert_eq!(c.call(Message::ShipperAck { sequence: b.head }), Message::ControlOk);
+    assert_eq!(
+        c.call(Message::ShipperAck { sequence: b.head }),
+        Message::ControlOk
+    );
     wait_for("the acknowledgement", 5, || {
         (c.status().0 == b.head).then_some(())
     });
@@ -367,7 +374,10 @@ fn only_the_shipper_uid_may_use_the_audit_messages() {
         )
         .unwrap();
         let r = read_frame(&mut s).unwrap().message;
-        assert!(matches!(r, Message::RuntimeRefused { code: 1, .. }), "{r:?}");
+        assert!(
+            matches!(r, Message::RuntimeRefused { code: 1, .. }),
+            "{r:?}"
+        );
     }
     let _ = child.kill();
     let _ = child.wait();
