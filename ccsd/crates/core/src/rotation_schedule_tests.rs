@@ -14,6 +14,7 @@ use super::*;
 const ANCHOR: u64 = 2_000;
 const INTERVAL: u64 = 3_600;
 const WINDOW: u64 = 600;
+const OVERLAP: u64 = 300;
 
 fn sched(path: &str, retries: u8) -> RotationSchedule {
     RotationSchedule {
@@ -25,6 +26,7 @@ fn sched(path: &str, retries: u8) -> RotationSchedule {
         window_secs: WINDOW,
         max_retries: retries,
         job_deadline_secs: 3_000,
+        overlap_secs: OVERLAP,
     }
 }
 
@@ -107,6 +109,13 @@ fn broker(rt: &Runtime, a: &Fake) {
     }
 }
 
+fn old_is_retiring(rt: &Runtime) -> bool {
+    rt.inspect_secret(ADMIN, KEY)
+        .unwrap()
+        .iter()
+        .any(|i| i.version == 1 && i.state == crate::vault::EntryState::Retiring)
+}
+
 fn tick(rt: &Runtime) -> Result<A, Refusal> {
     let mut v = rt.scheduled_rotation_tick().unwrap();
     assert_eq!(v.len(), 1);
@@ -124,10 +133,14 @@ fn started(a: Result<A, Refusal>) -> [u8; 16] {
     }
 }
 
-/// Ticks and runs the broker until the tick has nothing new to order.
-fn run_to_rest(rt: &Runtime, fake: &Fake) -> Result<A, Refusal> {
+/// Ticks and runs the broker until the tick has nothing new to order. An
+/// overlap that has not ended is waited out by moving the test clock.
+fn run_to_rest(e: &Env, rt: &Runtime, fake: &Fake) -> Result<A, Refusal> {
     let mut last = tick(rt);
-    for _ in 0..12 {
+    for _ in 0..16 {
+        if let Ok(A::Overlapping { until, .. }) = last {
+            at(e, until);
+        }
         broker(rt, fake);
         let next = tick(rt);
         let same = next == last;
@@ -175,6 +188,11 @@ fn a_due_schedule_rotates_once_through_every_step_and_only_then_says_complete() 
     );
     broker(&rt, &fake);
     assert_eq!(tick(&rt), Ok(A::Activated { job }));
+    // The old version stays until the overlap cap ends.
+    let until = rt.rotation_job(ADMIN, job).unwrap().started.max(ANCHOR) + OVERLAP;
+    assert_eq!(tick(&rt), Ok(A::Overlapping { job, until }));
+    assert!(old_is_retiring(&rt));
+    at(&e, until);
     assert_eq!(
         tick(&rt),
         Ok(A::Ordered {
@@ -190,7 +208,7 @@ fn a_due_schedule_rotates_once_through_every_step_and_only_then_says_complete() 
     let v = rt.rotation_job(ADMIN, job).unwrap();
     assert!(v.rotated && v.activated);
     // Every later tick in the window and after it is a no-op: one job.
-    at(&e, ANCHOR + 5);
+    at(&e, ANCHOR + OVERLAP + 5);
     assert_eq!(tick(&rt), Ok(A::Complete { job }));
     at(&e, ANCHOR + WINDOW + 50);
     assert_eq!(tick(&rt), Ok(A::Complete { job }));
@@ -260,7 +278,7 @@ fn failed_stage_walk(defeat_done: bool) -> Result<(), String> {
     let fake = Fake::new();
     *fake.stage.lock().unwrap() = StageOutcome::Failed;
     at(&e, ANCHOR);
-    let last = run_to_rest(&rt, &fake);
+    let last = run_to_rest(&e, &rt, &fake);
     match last {
         Ok(A::GaveUp { attempts: 2 }) => {}
         other => return Err(format!("the tick said {other:?}, want GaveUp")),
@@ -303,7 +321,7 @@ fn a_canary_failure_fails_the_job_cleans_up_the_candidate_and_keeps_the_old_cred
     let fake = Fake::new();
     *fake.canary.lock().unwrap() = CanaryOutcome::Failed;
     at(&e, ANCHOR);
-    let last = run_to_rest(&rt, &fake);
+    let last = run_to_rest(&e, &rt, &fake);
     assert_eq!(last, Ok(A::GaveUp { attempts: 1 }));
     let v = &jobs(&rt)[0];
     assert!(!v.rotated && !v.activated && v.state == RotationState::Failed);
@@ -318,7 +336,7 @@ fn a_failed_retire_is_retried_within_the_bound_then_waits_for_a_human() {
     let fake = Fake::new();
     *fake.retire_old.lock().unwrap() = RevokeOutcome::Failed;
     at(&e, ANCHOR);
-    let last = run_to_rest(&rt, &fake);
+    let last = run_to_rest(&e, &rt, &fake);
     let job = jobs(&rt)[0].clone();
     assert_eq!(last, Ok(A::NeedsHuman { job: job.job_id }));
     assert_eq!(job.state, RotationState::Retiring);
@@ -329,7 +347,7 @@ fn a_failed_retire_is_retried_within_the_bound_then_waits_for_a_human() {
         fake.calls().iter().filter(|c| **c == "retire-old").count(),
         2
     );
-    at(&e, ANCHOR + 10);
+    at(&e, ANCHOR + OVERLAP + 10);
     assert_eq!(tick(&rt), Ok(A::NeedsHuman { job: job.job_id }));
     broker(&rt, &fake);
     assert_eq!(
@@ -559,13 +577,13 @@ fn a_restart_after_a_completed_rotation_does_not_rotate_again_in_the_window() {
     let rt = stocked_with(c(), &e);
     let fake = Fake::new();
     at(&e, ANCHOR);
-    let last = run_to_rest(&rt, &fake);
+    let last = run_to_rest(&e, &rt, &fake);
     let Ok(A::Complete { job }) = last else {
         panic!("{last:?}")
     };
     drop(rt);
     let rt = reopen_with(c());
-    at(&e, ANCHOR + 30);
+    at(&e, ANCHOR + OVERLAP + 30);
     assert_eq!(tick(&rt), Ok(A::Complete { job }));
     assert_eq!(jobs(&rt).len(), 1);
     assert_eq!(fake.calls(), ["stage", "canary", "retire-old"]);

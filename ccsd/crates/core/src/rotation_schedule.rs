@@ -20,6 +20,10 @@
 //!   window is derived from the journaled jobs, so a restart cannot start a
 //!   second rotation: a job in flight, an unknown outcome and a completed job
 //!   all stay visible after replay.
+//! * The old version is retired only after the job's overlap cap ends
+//!   ([`ScheduleAction::Overlapping`]), and activation is refused by core when
+//!   a derivative of the old version outlives the cap (`OverlapShort`). A tick
+//!   does not retry that refusal on its own authority: it returns it again.
 //! * A step is carried out by the provider's broker, never by core. A tick
 //!   only journals the next intent ([`ScheduleAction::Ordered`]) and the
 //!   broker polls it like a manual order.
@@ -106,6 +110,10 @@ pub struct RotationSchedule {
     pub max_retries: u8,
     /// The job deadline each started job carries.
     pub job_deadline_secs: u64,
+    /// The overlap cap each started job carries (ADR 0007): the old version
+    /// is retired only after it, and core's own bound and the `Rotate` rule's
+    /// smaller one still apply at the start.
+    pub overlap_secs: u64,
 }
 
 /// Why a schedule was refused. Never a default: each has its own code.
@@ -147,6 +155,12 @@ pub enum ScheduleAction {
     },
     Activated {
         job: [u8; 16],
+    },
+    /// The job is active and the overlap cap has not ended: the old version
+    /// is retired at `until`, never before.
+    Overlapping {
+        job: [u8; 16],
+        until: u64,
     },
     /// An effect awaits its broker's report.
     InFlight {
@@ -199,6 +213,7 @@ impl RotationSchedule {
             && self.window_secs <= self.interval_secs
             && self.max_retries <= MAX_SCHEDULE_RETRIES
             && self.job_deadline_secs >= 1
+            && self.overlap_secs >= 1
             && self.job_deadline_secs <= MAX_ROTATION_JOB_SECS
             && admins.contains(&self.actor_uid);
         if ok {
@@ -326,6 +341,7 @@ impl Inner {
                     &s.path,
                     None,
                     s.job_deadline_secs,
+                    s.overlap_secs,
                     job_id,
                     false,
                 )?;
@@ -350,7 +366,13 @@ impl Inner {
             RotationState::Requested => RotationStep::Stage,
             RotationState::Staged => RotationStep::Canary,
             RotationState::CanaryPassed => RotationStep::Activate,
-            RotationState::Active => RotationStep::Retire,
+            RotationState::Active => {
+                let until = job.activated_at.saturating_add(job.overlap_secs);
+                if now < until {
+                    return Ok(ScheduleAction::Overlapping { job: id, until });
+                }
+                RotationStep::Retire
+            }
             RotationState::Retiring => {
                 // A retry only of a retire that definitely did not finish, and
                 // only within the bound. Leases, an unsupported retire and the

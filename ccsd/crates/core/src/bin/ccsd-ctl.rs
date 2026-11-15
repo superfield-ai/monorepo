@@ -11,7 +11,7 @@
 //!     --tier N --provider NAME [--replace]
 //! ccsd-ctl --socket PATH provider leases
 //! ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
-//! ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N
+//! ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
 //! ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
 //! ccsd-ctl --socket PATH rotation abort JOB_HEX32
 //! ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
@@ -170,7 +170,7 @@ const USAGE: &str = "usage:
       (the value is read once from standard input or a terminal prompt, never an argument)
   ccsd-ctl --socket PATH provider leases
   ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
-  ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N
+  ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
   ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
   ccsd-ctl --socket PATH rotation abort JOB_HEX32
   ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
@@ -213,6 +213,8 @@ struct RuleFile {
     max_local_lifetime_secs: Option<u64>,
     #[serde(default)]
     max_upstream_lifetime_secs: Option<u64>,
+    #[serde(default)]
+    max_rotation_overlap_secs: Option<u64>,
     #[serde(default)]
     scopes: Option<Vec<String>>,
     #[serde(default)]
@@ -310,6 +312,7 @@ fn compile(text: &str) -> Result<Policy, String> {
             constraints: Constraints {
                 max_local_lifetime_secs: r.max_local_lifetime_secs,
                 max_upstream_lifetime_secs: r.max_upstream_lifetime_secs,
+                max_rotation_overlap_secs: r.max_rotation_overlap_secs,
                 scopes: opt_set("scopes", r.scopes)?,
                 destinations: opt_set("destinations", r.destinations)?,
                 delivery_modes: r
@@ -778,7 +781,7 @@ fn rotation(
             let path = it
                 .next()
                 .ok_or_else(|| usage("a secret PATH is required".into()))?;
-            let (mut lease, mut deadline) = (None, None);
+            let (mut lease, mut deadline, mut overlap) = (None, None, None);
             while let Some(flag) = it.next() {
                 let mut value = || {
                     it.next()
@@ -792,12 +795,19 @@ fn rotation(
                             usage(format!("--deadline-secs must be a number, got {v:?}"))
                         })?);
                     }
+                    "--overlap-secs" => {
+                        let v = value()?;
+                        overlap = Some(v.parse::<u64>().map_err(|_| {
+                            usage(format!("--overlap-secs must be a number, got {v:?}"))
+                        })?);
+                    }
                     other => return Err(usage(format!("unexpected argument {other:?}"))),
                 }
             }
             let deadline = deadline.ok_or_else(|| usage("--deadline-secs is required".into()))?;
+            let overlap = overlap.ok_or_else(|| usage("--overlap-secs is required".into()))?;
             let job = client
-                .rotation_start(&path, lease, deadline)
+                .rotation_start(&path, lease, deadline, overlap)
                 .map_err(|e| core("start", e))?;
             println!("{}", display_job(&job));
         }

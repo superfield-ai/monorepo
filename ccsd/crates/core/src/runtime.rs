@@ -130,7 +130,7 @@ pub use rotation_ops::{
     RotationReport, RotationState, RotationStep, MAX_RETIRE_ATTEMPTS, MAX_ROTATION_JOBS,
     MAX_ROTATION_JOB_SECS, ROTATION_STEP_DEADLINE_SECS,
 };
-pub use rotation_ops::{OutstandingLease, RetireStatus};
+pub use rotation_ops::{OutstandingLease, OverlapShortfall, RetireStatus};
 pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{
     release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
@@ -143,6 +143,8 @@ pub use team_ops::{
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
 /// and says provider policy and job deadline cap it further. This subset also
 /// treats it as the ceiling, because no source allows more.
+/// The default longest overlap cap a rotation start may carry (ADR 0007).
+pub const DEFAULT_MAX_ROTATION_OVERLAP_SECS: u64 = 7 * 86_400;
 pub const SESSION_MAX_LIFETIME_SECS: u64 = 60;
 /// Shortest time between two extensions of one session. Chapter 7 says
 /// "normally every 20 seconds". The canon sets no floor, so this subset treats
@@ -214,6 +216,10 @@ pub struct Config {
     /// Scheduled rotations (ADR 0007, `rotation_schedule.rs`). A tick drives
     /// each as the administrator it names, under typed policy.
     pub rotation_schedules: Vec<crate::runtime::RotationSchedule>,
+    /// The longest overlap cap a rotation start may carry, in seconds (ADR
+    /// 0007). A `Rotate` rule may set a smaller one. Default
+    /// [`crate::runtime::DEFAULT_MAX_ROTATION_OVERLAP_SECS`].
+    pub max_rotation_overlap_secs: u64,
     /// The public key the quorum holds the private half of, and how its
     /// approvers hold their keys. With a roster it configures the Tier 2
     /// ceremony: Tier 2 secrets are sealed to it, never to the software KEK,
@@ -276,6 +282,13 @@ pub struct Config {
     /// Test-only: a tick reports `Complete` for a job that did not complete.
     #[cfg(test)]
     pub(crate) defeat_schedule_done: bool,
+    /// Test-only: activation skips the residual-lifetime check against the
+    /// overlap cap.
+    #[cfg(test)]
+    pub(crate) defeat_rotation_overlap: bool,
+    /// Test-only: the overlap ending retires the old version by itself.
+    #[cfg(test)]
+    pub(crate) defeat_rotation_auto_retire: bool,
     /// Test-only: activation skips the vault flip (the job still goes
     /// `active`). The defeat run of `tests/rotation_process.rs` sets it
     /// (feature `test-defeat-rotation-vault-flip`).
@@ -390,6 +403,7 @@ impl Config {
             defeat_schedule_coverage: false,
             #[cfg(test)]
             defeat_schedule_done: false,
+            max_rotation_overlap_secs: DEFAULT_MAX_ROTATION_OVERLAP_SECS,
             tier2_quorum_key: None,
             clock: system_clock(),
             #[cfg(any(test, feature = "test-defeat-provider-validator"))]
@@ -416,6 +430,10 @@ impl Config {
             defeat_rotation_canary: false,
             #[cfg(test)]
             defeat_rotation_outstanding: false,
+            #[cfg(test)]
+            defeat_rotation_overlap: false,
+            #[cfg(test)]
+            defeat_rotation_auto_retire: false,
             #[cfg(any(test, feature = "test-defeat-rotation-vault-flip"))]
             defeat_rotation_vault_flip: false,
             #[cfg(feature = "test-defeat-rotation-log")]
@@ -530,6 +548,9 @@ pub enum Refusal {
     Rotation(RotationFault),
     /// A scheduled rotation was refused. See [`ScheduleFault`].
     Schedule(ScheduleFault),
+    /// Activation refused: a derivative of the old version outlives the
+    /// overlap cap (ADR 0007). Names the lease and the shortfall.
+    OverlapShort(OverlapShortfall),
     /// An App JWT signature was refused. See [`AppJwtFault`].
     AppJwt(AppJwtFault),
     /// A team approval was refused. See [`ApprovalFault`].
@@ -567,6 +588,11 @@ pub(crate) mod code_map {
     /// `ScheduleFault` as `SCHEDULE_BASE + index`.
     pub const SCHEDULE_BASE: u16 = 140;
     pub const SCHEDULE_COUNT: u16 = crate::runtime::ScheduleFault::COUNT;
+    /// The overlap cap faults (`RotationFault` index 19 and up), then
+    /// `Refusal::OverlapShort`. The range 70 to 79 was free.
+    pub const ROTATION_OVERLAP_BASE: u16 = 70;
+    pub const ROTATION_OVERLAP_COUNT: u16 = 2;
+    pub const OVERLAP_SHORT: u16 = 72;
     /// `AppJwtFault` as `APP_JWT_BASE + index`.
     pub const APP_JWT_BASE: u16 = 64;
     pub const APP_JWT_COUNT: u16 = 6;
@@ -585,7 +611,9 @@ pub(crate) mod code_map {
         assert!(SOURCE_FROZEN < MONITOR_BASE);
         assert!(MONITOR_BASE + MONITOR_COUNT <= PROVIDER);
         assert!(PROVIDER < APP_JWT_BASE);
-        assert!(APP_JWT_BASE + APP_JWT_COUNT <= ROTATION_BASE);
+        assert!(APP_JWT_BASE + APP_JWT_COUNT <= ROTATION_OVERLAP_BASE);
+        assert!(OVERLAP_SHORT == ROTATION_OVERLAP_BASE + ROTATION_OVERLAP_COUNT);
+        assert!(OVERLAP_SHORT < ROTATION_BASE);
         assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
         assert!(WATCHER_BASE + 8 <= SCHEDULE_BASE);
@@ -624,7 +652,11 @@ impl Refusal {
             Self::SourceFrozen => code_map::SOURCE_FROZEN,
             Self::Monitor(f) => code_map::MONITOR_BASE + (*f as u16),
             Self::Provider(_) => code_map::PROVIDER,
-            Self::Rotation(f) => code_map::ROTATION_BASE + (*f as u16),
+            Self::Rotation(f) => match *f as u16 {
+                i if i < code_map::ROTATION_COUNT => code_map::ROTATION_BASE + i,
+                i => code_map::ROTATION_OVERLAP_BASE + (i - code_map::ROTATION_COUNT),
+            },
+            Self::OverlapShort(_) => code_map::OVERLAP_SHORT,
             Self::Schedule(f) => code_map::SCHEDULE_BASE + (*f as u16),
             Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
             Self::Approval(f) => code_map::APPROVAL_BASE + (*f as u16),

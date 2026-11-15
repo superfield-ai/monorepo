@@ -106,6 +106,7 @@ impl Inner {
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
             vault: None,
+            overlap_secs: job.overlap_secs,
         }
     }
 }

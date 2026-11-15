@@ -43,8 +43,9 @@
 //!   erased when its job fails or is aborted.
 //!
 //! The wire (types 102 to 111) is `rotation_wire.rs`, `rotation_client.rs`
-//! and `ccsd-ctl rotation`. Not implemented: the overlap cap and derivative
-//! accounting of ADR 0007, the Tier 2 quorum's wire and ctl commands, and any
+//! and `ccsd-ctl rotation`. The overlap cap is `rotation_retire.rs`
+//! (`overlap_shortfall`): a start carries it, activation refuses a lease
+//! that outlives it, and core never retires on a timer. Not implemented: the Tier 2 quorum's wire and ctl commands, and any
 //! real provider adapter.
 
 use ccsd_protocol::SecretBytes;
@@ -107,6 +108,11 @@ pub enum RotationFault {
     WrongStep,
     /// A quorum rotation was asked for a secret that is not Tier 2.
     NotTier2,
+    /// A start with no overlap cap (zero seconds).
+    OverlapCapMissing,
+    /// A start whose overlap cap is over the configured maximum or the
+    /// `Rotate` rule's smaller one.
+    OverlapCapTooLarge,
 }
 
 /// The ADR 0007 job states. The numbers are the journal's.
@@ -261,6 +267,8 @@ pub struct RotationJobView {
     pub policy_epoch: u64,
     pub started: u64,
     pub deadline: u64,
+    /// The overlap cap of ADR 0007 in seconds. Zero for a job journaled before it.
+    pub overlap_secs: u64,
 }
 
 /// The provider's side of the old version's retirement, as the job reports it.
@@ -298,6 +306,8 @@ pub(super) struct StepRec {
     pub(super) candidate: [u8; 32],
     /// The vault commit in this record: kind, counter, manifest hash.
     pub(super) vault: Option<(u8, u64, [u8; 32])>,
+    /// The job's overlap cap in seconds. Zero for a job journaled before the cap.
+    pub(super) overlap_secs: u64,
 }
 
 impl StepRec {
@@ -319,6 +329,7 @@ impl StepRec {
             lease: self.lease,
             candidate: self.candidate,
             vault: self.vault,
+            overlap_secs: self.overlap_secs,
         }
     }
 
@@ -337,6 +348,12 @@ impl StepRec {
             h.update([kind]);
             h.update(counter.to_be_bytes());
             h.update(hash);
+        }
+        // The cap is in the digest only when one was set, so a record
+        // journaled before it keeps its digest.
+        if self.overlap_secs != 0 {
+            h.update(b"overlap\0");
+            h.update(self.overlap_secs.to_be_bytes());
         }
         h.finalize().into()
     }
@@ -368,6 +385,8 @@ pub(super) struct Job {
     activated_at: u64,
     /// Retire effects ordered, counted from the journaled intents.
     retire_attempts: u8,
+    /// The overlap cap in seconds, from the start record (ADR 0007).
+    overlap_secs: u64,
 }
 
 const BAD: &str = "illegal rotation transition";
@@ -593,6 +612,7 @@ impl Job {
             policy_epoch: self.policy_epoch,
             started: self.started,
             deadline: self.deadline,
+            overlap_secs: self.overlap_secs,
         }
     }
 }
@@ -629,6 +649,7 @@ impl Replay {
             lease,
             candidate,
             vault,
+            overlap_secs,
         } = event
         else {
             return Ok(());
@@ -665,6 +686,7 @@ impl Replay {
             lease: *lease,
             candidate: *candidate,
             vault: *vault,
+            overlap_secs: *overlap_secs,
         };
         match self.rotations.get_mut(job_id) {
             Some(job) => job.apply(&rec).map_err(corrupt)?,
@@ -719,6 +741,7 @@ fn new_job(r: &StepRec) -> Job {
         unknown: None,
         activated_at: 0,
         retire_attempts: 0,
+        overlap_secs: r.overlap_secs,
     }
 }
 
@@ -761,6 +784,33 @@ impl Inner {
 
     /// An administrator, undenied, whom typed policy lets rotate `path`.
     /// Returns the policy epoch. The refusal is audited.
+    fn rotation_request(uid: u32, path: &str, tier: u8) -> policy::Request {
+        policy::Request {
+            action: policy::Action::Rotate,
+            uid,
+            path: path.to_string(),
+            tier,
+            assurance: 0,
+            local_lifetime_secs: 1,
+            upstream_lifetime_secs: None,
+            scopes: Default::default(),
+            destination: None,
+            delivery_mode: DeliveryMode::CcsdProxy,
+        }
+    }
+
+    /// The longest overlap cap a start for `path` may carry: the operator's
+    /// maximum, or the smaller cap a `Rotate` rule sets.
+    fn overlap_bound(&self, uid: u32, path: &str, tier: u8) -> u64 {
+        let rule = self
+            .policy
+            .as_ref()
+            .and_then(|p| p.rotation_overlap_cap(&Self::rotation_request(uid, path, tier)));
+        rule.map_or(self.cfg.max_rotation_overlap_secs, |r| {
+            r.min(self.cfg.max_rotation_overlap_secs)
+        })
+    }
+
     fn authorize_rotation(
         &mut self,
         uid: u32,
@@ -783,18 +833,7 @@ impl Inner {
         let Some(policy) = self.policy.as_ref() else {
             return self.refuse(uid, action, job, Refusal::NoPolicy);
         };
-        let request = policy::Request {
-            action: policy::Action::Rotate,
-            uid,
-            path: path.to_string(),
-            tier,
-            assurance: 0,
-            local_lifetime_secs: 1,
-            upstream_lifetime_secs: None,
-            scopes: Default::default(),
-            destination: None,
-            delivery_mode: DeliveryMode::CcsdProxy,
-        };
+        let request = Self::rotation_request(uid, path, tier);
         let epoch = policy.policy_epoch;
         if let Err(d) = policy.evaluate(&request) {
             return self.refuse(uid, action, job, Refusal::Policy(d));
@@ -806,29 +845,42 @@ impl Inner {
 impl Runtime {
     /// Starts the rotation job of the secret at `path`. `lease` names the
     /// incident lease the job answers, which must be on the rotation queue.
-    /// `deadline_secs` bounds the whole job.
+    /// `deadline_secs` bounds the whole job. `overlap_secs` is the overlap cap
+    /// (ADR 0007): at most `Config::max_rotation_overlap_secs`, and at most the
+    /// smaller cap a `Rotate` rule sets. Zero or over the bound is refused.
     pub fn rotation_start(
         &self,
         actor_uid: u32,
         path: &str,
         lease: Option<[u8; 16]>,
         deadline_secs: u64,
+        overlap_secs: u64,
     ) -> Result<RotationJobView, Refusal> {
         let mut g = self.guard()?;
         let job_id = random16()?;
-        g.start_locked(actor_uid, path, lease, deadline_secs, job_id, false)
+        g.start_locked(
+            actor_uid,
+            path,
+            lease,
+            deadline_secs,
+            overlap_secs,
+            job_id,
+            false,
+        )
     }
 }
 
 impl Inner {
     /// The body of `rotation_start`. `quorum_ok` is set only by a verified
     /// quorum bundle for this start (`rotation_quorum.rs`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_locked(
         &mut self,
         actor_uid: u32,
         path: &str,
         lease: Option<[u8; 16]>,
         deadline_secs: u64,
+        overlap_secs: u64,
         job_id: [u8; 16],
         quorum_ok: bool,
     ) -> Result<RotationJobView, Refusal> {
@@ -876,6 +928,22 @@ impl Inner {
         if deadline_secs == 0 || deadline_secs > MAX_ROTATION_JOB_SECS {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::BadDeadline));
         }
+        if overlap_secs == 0 {
+            return g.refuse(
+                actor_uid,
+                action,
+                job_id,
+                rf(RotationFault::OverlapCapMissing),
+            );
+        }
+        if overlap_secs > g.overlap_bound(actor_uid, path, tier) {
+            return g.refuse(
+                actor_uid,
+                action,
+                job_id,
+                rf(RotationFault::OverlapCapTooLarge),
+            );
+        }
         if let Some(l) = lease {
             if !g.incidents.values().any(|i| i.lease == Some(l)) {
                 return g.refuse(actor_uid, action, job_id, rf(RotationFault::UnknownLease));
@@ -909,6 +977,7 @@ impl Inner {
             lease: lease.unwrap_or([0; 16]),
             candidate: [0; 32],
             vault: None,
+            overlap_secs,
         };
         let job = g.commit_rotation(actor_uid, rec, None)?;
         Ok(job.view(job_id))
@@ -1007,8 +1076,12 @@ impl Inner {
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
             vault: None,
+            overlap_secs: job.overlap_secs,
         };
         if step == RotationStep::Activate {
+            if let Some(short) = g.overlap_shortfall(&job, now) {
+                return g.refuse(actor_uid, action, job_id, Refusal::OverlapShort(short));
+            }
             rec.intent = 0;
             rec.operation_id = [0; 16];
             rec.state = RotationState::Active as u8;
@@ -1229,6 +1302,7 @@ impl Runtime {
             lease: job.lease.unwrap_or([0; 16]),
             candidate,
             vault: None,
+            overlap_secs: job.overlap_secs,
         };
         let next = g.commit_rotation_with(broker_uid, rec, Some(job), secret.as_ref())?;
         if late {
@@ -1278,6 +1352,7 @@ impl Runtime {
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
             vault: None,
+            overlap_secs: job.overlap_secs,
         };
         let next = g.commit_rotation(broker_uid, rec, Some(job))?;
         Ok(next.view(job_id))
@@ -1336,6 +1411,7 @@ impl Runtime {
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
             vault: None,
+            overlap_secs: job.overlap_secs,
         };
         let next = g.commit_rotation(actor_uid, rec, Some(job))?;
         Ok(next.view(job_id))
@@ -1353,9 +1429,24 @@ impl Runtime {
     }
 
     pub fn rotation_job(&self, uid: u32, job_id: [u8; 16]) -> Result<RotationJobView, Refusal> {
-        let g = self.guard()?;
+        #[allow(unused_mut)]
+        let mut g = self.guard()?;
         if !g.may_see_fingerprints(uid) && !g.cfg.admins.contains(&uid) {
             return Err(Refusal::Unauthorized);
+        }
+        // Test-only defeat: the overlap ending retires the old version by
+        // itself. Core has no such path outside tests: only an operator's
+        // retire moves an active job on.
+        #[cfg(test)]
+        if g.cfg.defeat_rotation_auto_retire {
+            let ended = g.rotations.get(&job_id).is_some_and(|j| {
+                j.state == RotationState::Active
+                    && g.now().is_ok_and(|n| n >= j.activated_at + j.overlap_secs)
+            });
+            if ended {
+                let actor = g.rotations[&job_id].actor;
+                let _ = g.advance_locked(actor, job_id, RotationStep::Retire, false);
+            }
         }
         g.rotations
             .get(&job_id)
@@ -1443,7 +1534,7 @@ mod retire_step;
 #[path = "rotation_schedule.rs"]
 mod schedule_step;
 pub use reconcile_step::{inspect_report, reconcile_with_adapter, InspectAnswer};
-pub use retire_step::OutstandingLease;
+pub use retire_step::{OutstandingLease, OverlapShortfall};
 pub use schedule_step::{
     adapter_coverage, AdapterCoverage, RotationSchedule, ScheduleAction, ScheduleFault,
     ScheduleOutcome, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,

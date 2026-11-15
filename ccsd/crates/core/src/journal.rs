@@ -285,6 +285,11 @@ pub enum Event {
         /// (a `VAULT_ROTATION_*` constant), counter and manifest hash. The
         /// record is journal type 25. A step with no vault change is type 23.
         vault: Option<(u8, u64, [u8; 32])>,
+        /// The job's overlap cap in seconds (ADR 0007), carried by every step
+        /// of a job started with one. Journal types 28 (no vault) and 29
+        /// (vault) carry it. Zero is the type 23 and 25 encoding, which
+        /// predates the cap.
+        overlap_secs: u64,
     },
     /// One approved team operation (ADR 0001), consumed and applied in this
     /// one record. `kind` is an `ApprovalAction`. For a policy apply or a
@@ -673,9 +678,15 @@ impl Event {
                 lease,
                 candidate,
                 vault,
+                overlap_secs,
             } => {
                 let mut v = vec![
-                    uint(if vault.is_some() { 25 } else { 23 }),
+                    uint(match (vault.is_some(), *overlap_secs != 0) {
+                        (false, false) => 23,
+                        (true, false) => 25,
+                        (false, true) => 28,
+                        (true, true) => 29,
+                    }),
                     uint(*time),
                     bytes(job_id),
                     bytes(operation_id),
@@ -696,6 +707,9 @@ impl Event {
                     v.push(uint(u64::from(*kind)));
                     v.push(uint(*counter));
                     v.push(bytes(hash));
+                }
+                if *overlap_secs != 0 {
+                    v.push(uint(*overlap_secs));
                 }
                 array(v)
             }
@@ -916,7 +930,7 @@ impl Event {
                 bytes_lost: f.u64()?,
                 kind: f.u8()?,
             },
-            t @ (23 | 25) => Event::RotationStep {
+            t @ (23 | 25 | 28 | 29) => Event::RotationStep {
                 time: f.u64()?,
                 job_id: f.fixed()?,
                 operation_id: f.fixed()?,
@@ -932,11 +946,12 @@ impl Event {
                 provider_status: f.u8()?,
                 lease: f.fixed()?,
                 candidate: f.fixed()?,
-                vault: if t == 25 {
+                vault: if t == 25 || t == 29 {
                     Some((f.u8()?, f.u64()?, f.fixed()?))
                 } else {
                     None
                 },
+                overlap_secs: if t >= 28 { f.u64()? } else { 0 },
             },
             24 => Event::TeamApproval {
                 time: f.u64()?,
