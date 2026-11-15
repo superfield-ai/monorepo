@@ -32,6 +32,8 @@ pub const OP_WAKE: &str = "worker.wake";
 pub const OP_PENDING: &str = "scheduler.pending";
 pub const OP_WORKERS: &str = "scheduler.workers";
 pub const OP_IDLE: &str = "scheduler.idle";
+/// Controller pre-claim of a replica's first task (melt-queue `OP_PRECLAIM`).
+pub const OP_PRECLAIM: &str = "scheduler.preclaim";
 pub const OP_START: &str = "worker.start";
 pub const OP_HEARTBEAT: &str = "worker.heartbeat";
 pub const OP_SUBMITTING: &str = "worker.submitting";
@@ -66,6 +68,27 @@ pub struct WorkerScope {
 pub struct DrainReply {
     pub state: String,
     pub owned_claims: Vec<String>,
+}
+
+/// The first task the API server pre-claimed for a replica about to launch. `value` holds the claim token and the
+/// inline payload bytes, so it is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchPreclaim {
+    pub task_id: String,
+    /// The `MELT_INITIAL_TASK` value.
+    pub value: String,
+    pub sha256: String,
+    pub inline: bool,
+}
+
+impl std::fmt::Debug for LaunchPreclaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPreclaim")
+            .field("task_id", &self.task_id)
+            .field("sha256", &self.sha256)
+            .field("inline", &self.inline)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,8 +661,8 @@ impl Api for QuicWorkerApi {
     }
 }
 
-/// Scheduler controller client for `worker.drain`, `worker.finish`, `worker.enroll`, `worker.revoke` and the
-/// `scheduler.*` reads over mutual-TLS QUIC.
+/// Scheduler controller client for `worker.drain`, `worker.finish`, `worker.enroll`, `worker.revoke`, the
+/// `scheduler.preclaim` call and the `scheduler.*` reads over mutual-TLS QUIC.
 pub struct QuicControllerClient {
     tenant: String,
     rpc: BlockingClient,
@@ -716,6 +739,43 @@ impl QuicControllerClient {
     pub fn revoke_worker(&self, scope: &WorkerScope, fingerprint: &str) -> Result<bool, ApiError> {
         let v = self.call_json(OP_REVOKE, Self::fingerprint_body(scope, fingerprint))?;
         Ok(v.get("revoked").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    /// Ask the API server to pre-claim the oldest runnable task of `agent_type` for the replica `worker_id` and
+    /// return its launch bundle. `Ok(Err(name))` is a refusal the server named (`hash_mismatch`, `over_bound`,
+    /// `no_source`, `no_task`): nothing was claimed, or a retried launch got the claim it already held.
+    pub fn preclaim_for_launch(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        payload: &str,
+        lease_secs: u32,
+    ) -> Result<Result<LaunchPreclaim, String>, ApiError> {
+        let v = self.call_json(
+            OP_PRECLAIM,
+            json!({
+                "tenant": self.tenant,
+                "agent_type": agent_type,
+                "worker_id": worker_id,
+                "payload": payload,
+                "lease_secs": lease_secs,
+            }),
+        )?;
+        if let Some(name) = v.get("refused").and_then(Value::as_str) {
+            return Ok(Err(name.to_string()));
+        }
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| ApiError::Rejected(format!("scheduler.preclaim: missing {k}")))
+        };
+        Ok(Ok(LaunchPreclaim {
+            task_id: s("task_id")?,
+            value: s("value")?,
+            sha256: s("sha256")?,
+            inline: v.get("inline").and_then(Value::as_bool).unwrap_or(false),
+        }))
     }
 
     fn fingerprint_body(scope: &WorkerScope, fingerprint: &str) -> Value {

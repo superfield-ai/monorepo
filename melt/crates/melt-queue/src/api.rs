@@ -99,6 +99,10 @@ pub const OP_TELEMETRY: &str = "worker.telemetry";
 /// starts, and revokes it once that incarnation is stopped. See `docs/design/scheduler.md`, "Replica credentials".
 pub const OP_ENROLL: &str = "worker.enroll";
 pub const OP_REVOKE: &str = "worker.revoke";
+/// Controller call: pre-claim the oldest runnable task of the type for one named replica and return its launch
+/// bundle (`melt-deploy-manifest-initial-task-key`). It is [`WorkerApiHandler::preclaim_for_launch`] over the wire,
+/// for a scheduler process that holds no handler. See `docs/design/scheduler.md`, "Initial task payload at launch".
+pub const OP_PRECLAIM: &str = "scheduler.preclaim";
 
 /// Every built-in op. An app op may not take one of these names.
 pub const BUILT_IN_OPS: &[&str] = &[
@@ -123,6 +127,7 @@ pub const BUILT_IN_OPS: &[&str] = &[
     OP_TELEMETRY,
     OP_ENROLL,
     OP_REVOKE,
+    OP_PRECLAIM,
 ];
 
 /// Name prefixes kept for Melt's own ops, present and future. An app op may not start with one.
@@ -667,7 +672,14 @@ impl WorkerApiHandler {
         }
         let controller_op = matches!(
             op,
-            OP_PENDING | OP_WORKERS | OP_IDLE | OP_ENROLL | OP_REVOKE | OP_DRAIN | OP_FINISH
+            OP_PENDING
+                | OP_WORKERS
+                | OP_IDLE
+                | OP_ENROLL
+                | OP_REVOKE
+                | OP_DRAIN
+                | OP_FINISH
+                | OP_PRECLAIM
         );
         Err(if controller_op {
             self.reject(
@@ -966,6 +978,7 @@ impl WorkerApiHandler {
             OP_TELEMETRY => self.handle_telemetry(&peer, &req),
             OP_ENROLL => self.handle_enroll(&peer, &scope, &req),
             OP_REVOKE => self.handle_revoke(&peer, &scope, &req),
+            OP_PRECLAIM => self.handle_preclaim(&peer, &scope, &req),
             OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
                 400,
                 json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
@@ -1298,6 +1311,40 @@ impl WorkerApiHandler {
         match self.queue.pending_count(&scope.agent_type) {
             Ok(n) => json_response(200, json!({ "pending": n })),
             Err(e) => map_queue_error(e),
+        }
+    }
+
+    /// `scheduler.preclaim`: a controller of the tenant asks for the first task of a replica it is about to launch.
+    /// A refusal of the launch ([`LaunchRefusal`]) is a `200` with `{"refused": <name>}`, because the launch goes on
+    /// as register-then-claim and the scheduler records the name. A malformed request is a `400` before any read.
+    fn handle_preclaim(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        if scope.worker_id.is_empty() || scope.worker_id.len() > 256 {
+            return self.reject(400, "invalid_worker_id", "bad worker id");
+        }
+        let Some(lease) = req
+            .get("lease_secs")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| (5..=3600).contains(v))
+        else {
+            return self.reject(400, "invalid", "lease_secs must be 5 to 3600");
+        };
+        let name = str_field(req, "payload");
+        match self.preclaim_for_launch(
+            &scope.tenant,
+            &scope.agent_type,
+            &scope.worker_id,
+            &name,
+            lease,
+        ) {
+            Ok(b) => json_response(
+                200,
+                json!({ "task_id": b.task_id, "value": b.value, "sha256": b.sha256, "inline": b.inline }),
+            ),
+            Err(why) => json_response(200, json!({ "refused": why.name() })),
         }
     }
 
