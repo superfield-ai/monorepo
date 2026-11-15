@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ccsd-monitor --core-socket PATH --monitor-uid UID --source ID
-//!     --kind file|spool|proxy --path PATH --fingerprint-key-file FILE
+//!     --kind file|spool|proxy|container|ci|terminal --path PATH --fingerprint-key-file FILE
 //!     [--known-secrets-file FILE] [--poll-ms MS] [--proxy-uid UID]
 //! ```
 //!
@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ccsd_core::capture_source::{CiLogSource, ContainerStdoutSource, TerminalCaptureSource};
 use ccsd_core::file_source::FileSource;
 use ccsd_core::log_source::{SourceFault, SourceHealth, SpoolSource};
 use ccsd_core::monitor::Pass;
@@ -52,7 +53,7 @@ use serde::Deserialize;
 use zeroize::Zeroize;
 
 const USAGE: &str = "usage: ccsd-monitor --core-socket PATH --monitor-uid UID --source ID \
---kind file|spool|proxy --path PATH --fingerprint-key-file FILE \
+--kind file|spool|proxy|container|ci|terminal --path PATH --fingerprint-key-file FILE \
 [--known-secrets-file FILE] [--poll-ms MS] [--proxy-uid UID]";
 
 /// Bytes an unacknowledged backlog may hold before the source reports stale.
@@ -63,6 +64,9 @@ enum Kind {
     File,
     Spool,
     Proxy,
+    Container,
+    Ci,
+    Terminal,
 }
 
 struct Args {
@@ -99,7 +103,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                     "file" => Kind::File,
                     "spool" => Kind::Spool,
                     "proxy" => Kind::Proxy,
-                    v => return Err(format!("--kind must be file, spool or proxy, got {v:?}")),
+                    "container" => Kind::Container,
+                    "ci" => Kind::Ci,
+                    "terminal" => Kind::Terminal,
+                    v => {
+                        return Err(format!(
+                        "--kind must be file, spool, proxy, container, ci or terminal, got {v:?}"
+                    ))
+                    }
                 })
             }
             "--path" => path = Some(PathBuf::from(value()?)),
@@ -309,6 +320,9 @@ fn main() -> ExitCode {
             Kind::File => "file",
             Kind::Spool => "spool",
             Kind::Proxy => "proxy",
+            Kind::Container => "container",
+            Kind::Ci => "ci",
+            Kind::Terminal => "terminal",
         },
         a.path.display()
     ));
@@ -318,6 +332,18 @@ fn main() -> ExitCode {
             run(&a, &core, det, src, |_, _| Ok(()))
         }
         Kind::Proxy => run_proxy(&a, &core, det),
+        Kind::Container => {
+            let src = ContainerStdoutSource::new(&a.source, &a.path, now_secs(), HELD_LIMIT);
+            run(&a, &core, det, src, |_, _| Ok(()))
+        }
+        Kind::Ci => {
+            let src = CiLogSource::new(&a.source, &a.path, now_secs(), HELD_LIMIT);
+            run(&a, &core, det, src, |_, _| Ok(()))
+        }
+        Kind::Terminal => {
+            let src = TerminalCaptureSource::new(&a.source, &a.path, now_secs(), HELD_LIMIT);
+            run(&a, &core, det, src, |_, _| Ok(()))
+        }
         Kind::Spool => {
             // The spool directory must exist and be owner-only before the
             // first byte is read. Until it is, the source is unavailable.
