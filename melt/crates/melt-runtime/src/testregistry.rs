@@ -4,4 +4,6 @@
 //! stand-in instead of Platform linking it. The stand-in serves one layer built from files already on the
 //! host over the authorized descriptor transport. It is a test stand-in, not ctl's registry.
 
-pub use fastenv::conformance::registry_stand_in::{job_root_layer, RegistryStandIn};
+pub use fastenv::conformance::registry_stand_in::{
+    job_root_layer, job_root_layer_with, RegistryStandIn,
+};
