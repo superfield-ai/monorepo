@@ -771,6 +771,22 @@ impl Authority {
         Ok(ids.len())
     }
 
+    /// The job ended or was cancelled: revoke every token of the job that was issued to `principal`.
+    /// A token another principal holds for the same name is left alone.
+    pub fn end_job_of(&self, principal: &str, job: &str, reason: &str) -> Result<usize, Refusal> {
+        let ids: Vec<String> = self
+            .lock()
+            .tokens
+            .iter()
+            .filter(|(_, t)| t.claims.job == job && t.claims.aud_principal == principal)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.revoke(id, reason)?;
+        }
+        Ok(ids.len())
+    }
+
     /// The incarnation is retired: revoke every token bound to it.
     pub fn retire_incarnation(&self, inc: &IncarnationId, reason: &str) -> Result<usize, Refusal> {
         let ids: Vec<String> = self
