@@ -169,6 +169,9 @@ pub struct RotationItem {
     pub first_seen: u64,
     pub local_denied: bool,
     pub provider: ProviderStatus,
+    /// The newest manual rotation job that answers this lease (ADR 0007), if
+    /// a human started one.
+    pub job: Option<[u8; 16]>,
 }
 
 impl Replay {
@@ -318,7 +321,7 @@ impl Inner {
     }
 
     /// A monitor or a listed responder. Only these see fingerprint material.
-    fn may_see_fingerprints(&self, uid: u32) -> bool {
+    pub(super) fn may_see_fingerprints(&self, uid: u32) -> bool {
         self.cfg.monitors.contains(&uid) || self.cfg.responders.contains(&uid)
     }
 }
@@ -616,6 +619,7 @@ impl Runtime {
                 local_denied: g.is_denied(&Scope::Lease(lease))
                     || g.is_denied(&Scope::Session(lease)),
                 provider: g.provider_status(&lease, now),
+                job: Runtime::job_for_lease(&g, &lease),
             });
             item.sources.insert(source.clone());
             item.incidents += 1;

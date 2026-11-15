@@ -257,6 +257,31 @@ pub enum Event {
         /// See `log_source::GapKind`.
         kind: u8,
     },
+    /// One step of a manual rotation job (ADR 0007). With `intent` 0 it
+    /// settles the job to `state`. With a non-zero `intent` it is the intent of
+    /// that provider effect, journaled before the broker is asked, and `state`
+    /// is the state the job holds while the effect is in flight. An intent
+    /// with no settling record is an outcome nobody knows.
+    RotationStep {
+        time: u64,
+        job_id: [u8; 16],
+        operation_id: [u8; 16],
+        identity: String,
+        path: String,
+        actor_uid: u32,
+        intent: u8,
+        state: u8,
+        old_version: u64,
+        new_version: u64,
+        policy_epoch: u64,
+        deadline: u64,
+        /// A `REVOKE_*` code for the candidate or old retirement, else 0.
+        provider_status: u8,
+        /// The incident lease the job answers, or zeros.
+        lease: [u8; 16],
+        /// Digest of the candidate's handle, or zeros. Never the handle.
+        candidate: [u8; 32],
+    },
 }
 
 /// A hit on a known lease's fingerprint: it denies.
@@ -315,7 +340,8 @@ impl Event {
             | Event::ProxyIntent { time, .. }
             | Event::LeakIncident { time, .. }
             | Event::MonitorCursor { time, .. }
-            | Event::MonitorGap { time, .. } => *time,
+            | Event::MonitorGap { time, .. }
+            | Event::RotationStep { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -571,6 +597,40 @@ impl Event {
                 uint(*bytes_lost),
                 uint(u64::from(*kind)),
             ]),
+            Event::RotationStep {
+                time,
+                job_id,
+                operation_id,
+                identity,
+                path,
+                actor_uid,
+                intent,
+                state,
+                old_version,
+                new_version,
+                policy_epoch,
+                deadline,
+                provider_status,
+                lease,
+                candidate,
+            } => array(vec![
+                uint(23),
+                uint(*time),
+                bytes(job_id),
+                bytes(operation_id),
+                codec::text(identity),
+                codec::text(path),
+                uint(u64::from(*actor_uid)),
+                uint(u64::from(*intent)),
+                uint(u64::from(*state)),
+                uint(*old_version),
+                uint(*new_version),
+                uint(*policy_epoch),
+                uint(*deadline),
+                uint(u64::from(*provider_status)),
+                bytes(lease),
+                bytes(candidate),
+            ]),
         }
     }
 
@@ -735,6 +795,23 @@ impl Event {
                 offset: f.u64()?,
                 bytes_lost: f.u64()?,
                 kind: f.u8()?,
+            },
+            23 => Event::RotationStep {
+                time: f.u64()?,
+                job_id: f.fixed()?,
+                operation_id: f.fixed()?,
+                identity: f.text(MAX_SOURCE_ID)?.to_string(),
+                path: f.text(2200)?.to_string(),
+                actor_uid: f.u32()?,
+                intent: f.u8()?,
+                state: f.u8()?,
+                old_version: f.u64()?,
+                new_version: f.u64()?,
+                policy_epoch: f.u64()?,
+                deadline: f.u64()?,
+                provider_status: f.u8()?,
+                lease: f.fixed()?,
+                candidate: f.fixed()?,
             },
             _ => return Err(CodecError::Shape),
         };

@@ -1154,6 +1154,65 @@ enum Fault {
     EnrollRefused,
 }
 
+/// A reserved cgroup root of this one server, under this user's delegated subtree. `fastenv serve` and
+/// `fastenv watchdog` default to one shared root, and a server's recovery at open kills the members of any
+/// `inc-` child that is not in its own journal, so two servers started at once would kill each other's
+/// prepared jobs. Each server therefore gets its own `cgroup_root`, removed when this guard drops.
+struct CgroupRoot {
+    name: String,
+    dir: Option<PathBuf>,
+}
+
+impl CgroupRoot {
+    fn new(tag: &str) -> CgroupRoot {
+        let name = format!(
+            "tg-{tag}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        // The delegated subtree is the `user@UID.service` prefix of this process's own cgroup.
+        let mine = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let path = mine.trim().rsplit(':').next().unwrap_or("").to_owned();
+        let mut dir = PathBuf::from("/sys/fs/cgroup");
+        let mut found = false;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            dir.push(seg);
+            if seg.starts_with("user@") && seg.ends_with(".service") {
+                found = true;
+                break;
+            }
+        }
+        CgroupRoot {
+            dir: found.then(|| dir.join(&name)),
+            name,
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn remove_tree(dir: &Path) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    Self::remove_tree(&e.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+impl Drop for CgroupRoot {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            // Only this server's own uniquely named root: kill what is left in it, then remove it.
+            let _ = fs::write(dir.join("cgroup.kill"), "1");
+            Self::remove_tree(dir);
+        }
+    }
+}
+
 /// A real `fastenv serve --wire-config` with the operator socket and one recorded controller. `None` where this
 /// host delegates no cgroup subtree, which the test then names as not run.
 struct RealServer {
@@ -1169,6 +1228,8 @@ struct RealServer {
     /// The digest the registry serves, and one it does not (both are in the controller's allowed images).
     served: String,
     unserved: String,
+    /// Declared last: it drops after the processes are killed.
+    _cgroup: CgroupRoot,
 }
 
 impl RealServer {
@@ -1216,6 +1277,7 @@ impl RealServer {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         }
+        let cgroup = CgroupRoot::new(tag);
         let unserved = format!("sha256:{}", "ab".repeat(32));
         let mut served = unserved.clone();
         let mut registry = None;
@@ -1247,6 +1309,7 @@ impl RealServer {
         let cfg = dir.join("operator.json");
         let mut config = json!({
             "state_dir": dir.join("op"),
+            "cgroup_root": cgroup.name(),
             "volumes": {"dir": dir.join("volumes")},
             "controllers": {PRINCIPAL: {
                 "ops": ["create","prepare","activate","stop","remove","status","operation","capabilities","events","logs"],
@@ -1357,6 +1420,7 @@ impl RealServer {
             registry,
             served,
             unserved,
+            _cgroup: cgroup,
         })
     }
 

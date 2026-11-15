@@ -1,6 +1,6 @@
 # ADR 0007: Rotation lifecycle and verified releases
 
-**Status:** Proposed — later automation and release gates, not implemented.
+**Status:** Proposed. The manual rotation job is implemented as a library against a fixture provider (16 November 2026, see architecture.md). Automation, quorum and the release gates are not implemented.
 **Date:** 2026-09-28
 **Scope:** [PRD P3/P7/P8](../prd.md), review findings 9 and 10.
 
