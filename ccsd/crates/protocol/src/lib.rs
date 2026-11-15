@@ -97,6 +97,7 @@
 //! | 123 | `SignatureRecoverable` | daemon → client | 65 bytes `r \|\| s \|\| v`, `v` the recovery id 0 or 1, low S (ADR 0020) |
 //! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
+//! | 176, 177, 178 | `FenceStatusRequest`, `FenceStatus`, `FenceSubmit` (writer fencing, ADR 0027; 170 to 175 are audit shipping) | administrator → daemon, daemon → administrator |
 //! | 160, 161 | `RotationSchedulesRequest`, `RotationSchedules` (the scheduled-rotation view) | administrator, responder or monitor → daemon, daemon → reader |
 //! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
 //! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
@@ -467,6 +468,10 @@ pub mod message_type {
     pub const SHIPPER_ACK: u64 = 173;
     pub const AUDIT_STATUS_REQUEST: u64 = 174;
     pub const AUDIT_STATUS: u64 = 175;
+    // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
+    pub const FENCE_STATUS_REQUEST: u64 = 176;
+    pub const FENCE_STATUS: u64 = 177;
+    pub const FENCE_SUBMIT: u64 = 178;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -1035,6 +1040,17 @@ pub enum Message {
     AuditStatus {
         status: audit_wire::AuditStatusWire,
     },
+    /// An administrator asks for the writer fence; answered by `FenceStatus`.
+    FenceStatusRequest,
+    FenceStatus {
+        status: fence_wire::FenceStatusWire,
+    },
+    /// An administrator submits one fencing step or piece of evidence
+    /// (`FENCE_SUBMIT_*`); answered by `FenceStatus` or `RuntimeRefused`.
+    FenceSubmit {
+        kind: u8,
+        evidence: Vec<u8>,
+    },
     RotationOrders {
         orders: Vec<rotation_wire::RotationOrderWire>,
     },
@@ -1276,6 +1292,9 @@ impl Message {
             Self::ShipperAck { .. } => message_type::SHIPPER_ACK,
             Self::AuditStatusRequest => message_type::AUDIT_STATUS_REQUEST,
             Self::AuditStatus { .. } => message_type::AUDIT_STATUS,
+            Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
+            Self::FenceStatus { .. } => message_type::FENCE_STATUS,
+            Self::FenceSubmit { .. } => message_type::FENCE_SUBMIT,
             Self::RotationOrders { .. } => message_type::ROTATION_ORDERS,
             Self::RotationReport { .. } => message_type::ROTATION_REPORT,
             Self::RotationCandidate { .. } => message_type::ROTATION_CANDIDATE,
@@ -1984,6 +2003,8 @@ impl Frame {
                 Value::Array(vec![Value::Integer((*sequence).into())])
             }
             Message::AuditStatus { status } => audit_wire::status_value(status),
+            Message::FenceStatus { status } => fence_wire::status_value(status),
+            Message::FenceSubmit { kind, evidence } => fence_wire::submit_value(*kind, evidence),
             Message::RotationJob { job } => rotation_wire::job_body(job),
             Message::RotationOrders { orders } => rotation_wire::orders_value(orders),
             Message::RotationReport {
@@ -2016,6 +2037,7 @@ impl Frame {
             Message::RotationOrdersRequest
             | Message::RotationSchedulesRequest
             | Message::AuditStatusRequest
+            | Message::FenceStatusRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
             | Message::IncidentReportRequest
@@ -2907,6 +2929,17 @@ impl Frame {
             message_type::AUDIT_STATUS => Message::AuditStatus {
                 status: audit_wire::status_of(body)?,
             },
+            message_type::FENCE_STATUS_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::FenceStatusRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::FENCE_STATUS => Message::FenceStatus {
+                status: fence_wire::status_of(body)?,
+            },
+            message_type::FENCE_SUBMIT => {
+                let (kind, evidence) = fence_wire::submit_of(body)?;
+                Message::FenceSubmit { kind, evidence }
+            }
             message_type::ROTATION_SCHEDULES => Message::RotationSchedules {
                 schedules: rotation_wire::schedules_of(body)?,
             },
@@ -4573,6 +4606,7 @@ mod tests {
 // Proposal modules are inert; no production registration.
 pub mod audit_wire;
 pub mod binding;
+pub mod fence_wire;
 pub mod log_monitor;
 pub mod monitor_wire;
 pub mod rotation_wire;
