@@ -193,6 +193,18 @@ fn check_label(label: &str) -> Result<()> {
     check_key(label)
 }
 
+/// True when `dest` holds the record of a complete copy of `label`. A missing or unreadable record is false.
+pub fn has_complete_copy(dest: &dyn Destination, label: &str) -> bool {
+    let Ok(scratch) = scratch_dir("probe") else {
+        return false;
+    };
+    let found = dest
+        .get(&format!("{label}/{RECORD}"), &scratch.join("probe"))
+        .is_ok();
+    let _ = fs::remove_dir_all(&scratch);
+    found
+}
+
 /// Copy `backup` to `dest` under its own directory name, check every file by reading it back from the
 /// destination, then write the record. Returns the label. On any failure the copied files are deleted and the
 /// error says the copy is not usable. A directory with no files, or one that already has a copy, is refused.
