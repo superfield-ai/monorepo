@@ -20,9 +20,11 @@
 //! What is not implemented: any real provider wire adapter (the GitHub App
 //! installation token path of ADR 0002 is built in `provider_github.rs`, with
 //! its App JWT signed by core in `app_jwt.rs`, and proven against a fixture
-//! only), `inspect` reconciliation of an ambiguous mint, and the
-//! optional `stage_rotation`, `canary` and `retire` operations. Those report
-//! `Unsupported` and nothing claims them.
+//! only) and `inspect` reconciliation of an ambiguous mint. The optional
+//! `stage_rotation`, `canary` and `retire` operations (ADR 0007) have a
+//! default body that reports `Unsupported`: an adapter that does not implement
+//! them cannot rotate, and core refuses its rotation by name. No real adapter
+//! implements them yet.
 
 use std::collections::BTreeSet;
 
@@ -270,6 +272,78 @@ pub trait ProviderAdapter {
     fn capabilities(&self, identity: &str) -> Option<ProviderCapabilities>;
     fn mint(&self, intent: &MintIntent) -> Result<ProviderGrant, ProviderError>;
     fn revoke(&self, handle: &[u8], operation_id: &[u8; 16]) -> RevokeOutcome;
+
+    /// Optional (ADR 0007): create the candidate root `order.new_version` at
+    /// the provider while `order.old_version` stays the active one. The
+    /// candidate's secret stays in the adapter. Only a digest of its handle
+    /// returns. The default reports [`StageOutcome::Unsupported`].
+    fn stage_rotation(&self, _order: &RotationCall) -> StageOutcome {
+        StageOutcome::Unsupported
+    }
+
+    /// Optional (ADR 0007): a bounded, non-destructive check that the staged
+    /// candidate works, specified by reviewed adapter code and never by an
+    /// arbitrary command. The default reports [`CanaryOutcome::Unsupported`].
+    fn canary(&self, _order: &RotationCall) -> CanaryOutcome {
+        CanaryOutcome::Unsupported
+    }
+
+    /// Optional (ADR 0007): retire `order.old_version` (after activation), or
+    /// quarantine or revoke the candidate `order.new_version` (after a failed
+    /// canary), as `order.target` says. The default reports
+    /// [`RevokeOutcome::Unsupported`].
+    fn retire(&self, _order: &RotationCall) -> RevokeOutcome {
+        RevokeOutcome::Unsupported
+    }
+}
+
+/// Which root a [`ProviderAdapter::retire`] call is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireTarget {
+    /// The previous root, after the new one is active.
+    Old,
+    /// The candidate, after its canary failed or the job was aborted.
+    Candidate,
+}
+
+/// What core ordered for one rotation step. Holds versions and a digest, never
+/// a secret or a handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationCall {
+    pub job_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub identity: String,
+    pub path: String,
+    pub old_version: u64,
+    pub new_version: u64,
+    /// Digest of the staged candidate's handle, zeros before staging.
+    pub candidate: [u8; 32],
+    pub target: RetireTarget,
+    pub deadline: u64,
+}
+
+/// A provider's answer to [`ProviderAdapter::stage_rotation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageOutcome {
+    Staged {
+        candidate: [u8; 32],
+    },
+    /// The adapter does not implement rotation.
+    Unsupported,
+    /// Definitely nothing was staged.
+    Failed,
+    /// A timeout or a cut connection. A candidate may exist.
+    Ambiguous,
+}
+
+/// A provider's answer to [`ProviderAdapter::canary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanaryOutcome {
+    Passed,
+    /// The candidate was checked and does not work.
+    Failed,
+    Unsupported,
+    Ambiguous,
 }
 
 /// A credential delivered to the broker after core accepted the report. Never

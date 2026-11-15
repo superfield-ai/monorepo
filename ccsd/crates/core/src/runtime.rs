@@ -83,6 +83,8 @@ mod password_hash;
 mod provider_ops;
 #[path = "proxy_ops.rs"]
 mod proxy_ops;
+#[path = "rotation_ops.rs"]
+mod rotation_ops;
 #[path = "scram_verifier.rs"]
 mod scram_verifier;
 #[path = "static_secret.rs"]
@@ -111,6 +113,11 @@ pub use provider_ops::{
 pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
+};
+pub use rotation_ops::{
+    rotate_step_with_adapter, RotationAdvance, RotationFault, RotationJobView, RotationReport,
+    RotationState, RotationStep, MAX_ROTATION_JOBS, MAX_ROTATION_JOB_SECS,
+    ROTATION_STEP_DEADLINE_SECS,
 };
 pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{
@@ -176,12 +183,24 @@ pub struct Config {
     /// Sources that must be healthy for any proxy authorization (ADR 0006
     /// `source_paused`). Operator configuration here, signed policy in the ADR.
     pub mandatory_sources: BTreeSet<String>,
+    /// Provider identities whose adapter implements the optional rotation
+    /// operations (ADR 0007). A secret held for any other identity is refused
+    /// by `rotation_start`.
+    pub rotation_providers: BTreeSet<String>,
     pub clock: Clock,
     /// Test-only: skip the provider response validator. The defeat run of
     /// `tests/provider_broker_process.rs` sets it (feature
     /// `test-defeat-provider-validator`, this crate's own dev-dependency).
     #[cfg(any(test, feature = "test-defeat-provider-validator"))]
     pub defeat_provider_validator: bool,
+    /// Test-only: a rotation step changes the job in memory without its
+    /// journal record, to show the crash test detects a lost transition.
+    #[cfg(test)]
+    pub(crate) defeat_rotation_journal: bool,
+    /// Test-only: a failed canary is treated as a pass, to show the defeat of
+    /// the old-version-stays-active rule.
+    #[cfg(test)]
+    pub(crate) defeat_rotation_canary: bool,
     /// Test-only: skip the App JWT checks of [`Runtime::sign_app_jwt`] (shape,
     /// `iss` and lifetime), so core signs any bytes a broker sends. The defeat
     /// run of `tests/app_jwt_signer_process.rs` sets it (feature
@@ -275,11 +294,16 @@ impl Config {
             pg_providers: BTreeSet::new(),
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
+            rotation_providers: BTreeSet::new(),
             clock: system_clock(),
             #[cfg(any(test, feature = "test-defeat-provider-validator"))]
             defeat_provider_validator: false,
             #[cfg(any(test, feature = "test-defeat-app-jwt-check"))]
             defeat_app_jwt_check: false,
+            #[cfg(test)]
+            defeat_rotation_journal: false,
+            #[cfg(test)]
+            defeat_rotation_canary: false,
             #[cfg(test)]
             defeat_recovery: false,
             #[cfg(test)]
@@ -384,6 +408,8 @@ pub enum Refusal {
     Monitor(MonitorFault),
     /// A provider call was refused. See [`ProviderFault`].
     Provider(ProviderFault),
+    /// A rotation call was refused. See [`RotationFault`].
+    Rotation(RotationFault),
     /// An App JWT signature was refused. See [`AppJwtFault`].
     AppJwt(AppJwtFault),
     /// A development-only weak path (ADR 0008: environment delivery or a
@@ -413,6 +439,9 @@ pub(crate) mod code_map {
     /// Every `ProviderFault` shares it, the reason names the fault. It was 60,
     /// which `Monitor(StaleGeneration)` also used.
     pub const PROVIDER: u16 = 63;
+    /// `RotationFault` as `ROTATION_BASE + index`.
+    pub const ROTATION_BASE: u16 = 80;
+    pub const ROTATION_COUNT: u16 = 12;
     /// `AppJwtFault` as `APP_JWT_BASE + index`.
     pub const APP_JWT_BASE: u16 = 64;
     pub const APP_JWT_COUNT: u16 = 6;
@@ -426,7 +455,8 @@ pub(crate) mod code_map {
         assert!(SOURCE_FROZEN < MONITOR_BASE);
         assert!(MONITOR_BASE + MONITOR_COUNT <= PROVIDER);
         assert!(PROVIDER < APP_JWT_BASE);
-        assert!(APP_JWT_BASE + APP_JWT_COUNT <= UNAVAILABLE);
+        assert!(APP_JWT_BASE + APP_JWT_COUNT <= ROTATION_BASE);
+        assert!(ROTATION_BASE + ROTATION_COUNT <= UNAVAILABLE);
         assert!(UNAVAILABLE < WATCHER_BASE);
         // The fixed codes 1 to 21 stay below the proxy range.
         assert!(21 < PROXY_BASE);
@@ -462,6 +492,7 @@ impl Refusal {
             Self::SourceFrozen => code_map::SOURCE_FROZEN,
             Self::Monitor(f) => code_map::MONITOR_BASE + (*f as u16),
             Self::Provider(_) => code_map::PROVIDER,
+            Self::Rotation(f) => code_map::ROTATION_BASE + (*f as u16),
             Self::AppJwt(f) => code_map::APP_JWT_BASE + (*f as u16),
             Self::Unavailable => code_map::UNAVAILABLE,
         }
@@ -648,6 +679,8 @@ struct Inner {
     gaps: Vec<GapRecord>,
     /// Sources an unattributed incident froze. Never lifted here.
     frozen_sources: BTreeSet<String>,
+    /// Manual rotation jobs (ADR 0007), one in flight per secret path.
+    rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
 }
 
 pub struct Runtime {
@@ -746,6 +779,7 @@ struct Replay {
     cursors: BTreeMap<String, CursorRecord>,
     gaps: Vec<GapRecord>,
     frozen_sources: BTreeSet<String>,
+    rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -774,6 +808,7 @@ impl Replay {
             cursors: BTreeMap::new(),
             gaps: Vec::new(),
             frozen_sources: BTreeSet::new(),
+            rotations: BTreeMap::new(),
         }
     }
 
@@ -812,6 +847,7 @@ impl Replay {
             Event::LeakIncident { .. } | Event::MonitorCursor { .. } | Event::MonitorGap { .. } => {
                 self.apply_monitor(event)?
             }
+            Event::RotationStep { .. } => self.apply_rotation(event)?,
             Event::CleanShutdown { .. }
             | Event::AuditOnly { .. }
             | Event::SecretReleased { .. }
@@ -999,6 +1035,7 @@ impl Runtime {
                 cursors: BTreeMap::new(),
                 gaps: Vec::new(),
                 frozen_sources: BTreeSet::new(),
+                rotations: BTreeMap::new(),
             }),
         })
     }
@@ -1012,6 +1049,7 @@ impl Runtime {
             return Err(Refusal::WrongStore);
         }
         replay.settle_leases();
+        replay.settle_rotations();
         let incarnation = replay.incarnation;
         let latch = Latch::open(&cfg.latch_path(), cfg.store_id, incarnation)
             .ok()
@@ -1103,6 +1141,7 @@ impl Runtime {
             cursors: replay.cursors,
             gaps: replay.gaps,
             frozen_sources: replay.frozen_sources,
+            rotations: replay.rotations,
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -1809,6 +1848,7 @@ pub(crate) fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Vault(_) => 40,
             Refusal::Unauthorized => 41,
             Refusal::Provider(f) => 50 + *f as u16,
+            Refusal::Rotation(f) => 100 + *f as u16,
             Refusal::SourcePaused => 69,
             Refusal::SourceFrozen => 80,
             Refusal::Monitor(f) => 81 + *f as u16,

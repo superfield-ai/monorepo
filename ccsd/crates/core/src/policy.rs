@@ -73,6 +73,9 @@ pub enum Action {
     /// Release a stored static secret's plaintext to the consuming peer
     /// (ADR 0012). A separate selector, so no `Authorize` rule ever grants it.
     Release = 2,
+    /// Start, advance or abort a manual rotation job of the secret (ADR 0007).
+    /// A separate selector, so no `Authorize` or `Release` rule grants it.
+    Rotate = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -709,6 +712,7 @@ fn decode_selectors(r: &mut Fields<'_>) -> Result<Selectors, PolicyError> {
     let actions = dec_set(&mut s, |v| match codec::value_u64(v)? {
         1 => Ok(Action::Authorize),
         2 => Ok(Action::Release),
+        3 => Ok(Action::Rotate),
         _ => Err(PolicyError::UnknownTag),
     })?;
     let uids = dec_set(&mut s, |v| {
