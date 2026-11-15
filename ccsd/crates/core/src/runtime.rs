@@ -433,6 +433,12 @@ pub struct Config {
     /// `test-defeat-seal-erase-quorum`).
     #[cfg(any(test, feature = "test-defeat-seal-erase-quorum"))]
     pub defeat_seal_erase_quorum: bool,
+    /// Test-only: a start whose seal service is down falls back to a local
+    /// software KEK in `kek_dir`. The defeat run of
+    /// `tests/shard_recovery_process.rs` sets it (feature
+    /// `test-defeat-seal-fallback`).
+    #[cfg(any(test, feature = "test-defeat-seal-fallback"))]
+    pub defeat_seal_fallback: bool,
 }
 
 impl Config {
@@ -544,6 +550,8 @@ impl Config {
             defeat_fence_gate: false,
             #[cfg(any(test, feature = "test-defeat-seal-erase-quorum"))]
             defeat_seal_erase_quorum: false,
+            #[cfg(any(test, feature = "test-defeat-seal-fallback"))]
+            defeat_seal_fallback: false,
         }
     }
 
