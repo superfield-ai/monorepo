@@ -282,6 +282,25 @@ pub enum Event {
         /// Digest of the candidate's handle, or zeros. Never the handle.
         candidate: [u8; 32],
     },
+    /// One approved team operation (ADR 0001), consumed and applied in this
+    /// one record. `kind` is an `ApprovalAction`. For a policy apply or a
+    /// roster change `payload` is the new canonical policy or roster, so replay
+    /// rebuilds the state. `tier` is an `ApproverTier`: always software here.
+    TeamApproval {
+        time: u64,
+        actor_uid: u32,
+        kind: u8,
+        operation_id: [u8; 16],
+        request_hash: [u8; 32],
+        target_version: u64,
+        expected_base_hash: [u8; 32],
+        policy_epoch: u64,
+        roster_epoch: u64,
+        tier: u8,
+        signers: u8,
+        recipient: [u8; 32],
+        payload: Vec<u8>,
+    },
 }
 
 /// A hit on a known lease's fingerprint: it denies.
@@ -341,7 +360,8 @@ impl Event {
             | Event::LeakIncident { time, .. }
             | Event::MonitorCursor { time, .. }
             | Event::MonitorGap { time, .. }
-            | Event::RotationStep { time, .. } => *time,
+            | Event::RotationStep { time, .. }
+            | Event::TeamApproval { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -631,6 +651,36 @@ impl Event {
                 bytes(lease),
                 bytes(candidate),
             ]),
+            Event::TeamApproval {
+                time,
+                actor_uid,
+                kind,
+                operation_id,
+                request_hash,
+                target_version,
+                expected_base_hash,
+                policy_epoch,
+                roster_epoch,
+                tier,
+                signers,
+                recipient,
+                payload,
+            } => array(vec![
+                uint(24),
+                uint(*time),
+                uint(u64::from(*actor_uid)),
+                uint(u64::from(*kind)),
+                bytes(operation_id),
+                bytes(request_hash),
+                uint(*target_version),
+                bytes(expected_base_hash),
+                uint(*policy_epoch),
+                uint(*roster_epoch),
+                uint(u64::from(*tier)),
+                uint(u64::from(*signers)),
+                bytes(recipient),
+                bytes(payload),
+            ]),
         }
     }
 
@@ -812,6 +862,21 @@ impl Event {
                 provider_status: f.u8()?,
                 lease: f.fixed()?,
                 candidate: f.fixed()?,
+            },
+            24 => Event::TeamApproval {
+                time: f.u64()?,
+                actor_uid: f.u32()?,
+                kind: f.u8()?,
+                operation_id: f.fixed()?,
+                request_hash: f.fixed()?,
+                target_version: f.u64()?,
+                expected_base_hash: f.fixed()?,
+                policy_epoch: f.u64()?,
+                roster_epoch: f.u64()?,
+                tier: f.u8()?,
+                signers: f.u8()?,
+                recipient: f.fixed()?,
+                payload: f.blob(crate::approval::MAX_APPROVAL_PAYLOAD)?.to_vec(),
             },
             _ => return Err(CodecError::Shape),
         };
