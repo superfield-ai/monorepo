@@ -19,7 +19,12 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ccsd-repro.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 epoch=$(git -C "$root" log -1 --format=%ct HEAD)
-bins=$(grep -A1 '^\[\[bin\]\]' "$root/ccsd/crates/core/Cargo.toml" | sed -n 's/^name = "\(.*\)"/\1/p')
+# The release set is every [[bin]] that builds without a cargo feature. A bin with required-features
+# (the identity gateway test fixture) is not built by `--bins` here and is not shipped.
+bins=$(awk '/^\[\[bin\]\]/ {inbin = 1; name = ""; next} /^\[/ {inbin = 0}
+  inbin && /^name = / {gsub(/name = "|"/, ""); name = $0; list[++n] = name}
+  inbin && /^required-features/ {skip[name] = 1}
+  END {for (i = 1; i <= n; i++) if (!(list[i] in skip)) print list[i]}' "$root/ccsd/crates/core/Cargo.toml")
 
 build() { # build NAME: copy the tracked tree to $work/NAME/src and build there
   local src="$work/$1/src" cargo_home=${CARGO_HOME:-$HOME/.cargo}

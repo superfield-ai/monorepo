@@ -11,7 +11,7 @@ ONLY="fencing install" bash ccsd/scripts/m5-suite.sh    # a subset by step name
 RETRY=1 bash ccsd/scripts/m5-suite.sh         # rerun a failed step once, label a pass FLAKY
 ```
 
-The script runs 29 steps in order with `cargo test`, each against the real `ccsd`, `ccsd-seal-service`, `ccsd-audit-*`, `ccsd-ctl` and broker binaries, prints one line per step (result, seconds, test count) and a final `RESULT` line, and exits non-zero if any step fails or runs no tests. It writes `LOG_DIR/record.txt` and one log per step. It is a hand-run advisory lane: no CI job runs the script, and the CI lane runs the same test files one by one through `ci/select-packages.sh` (none of them is in `ci/not-run-in-ci.tsv`). The two-build reproducibility check `ci/ccsd-repro-check.sh` is also hand-run.
+The script runs 29 steps in order with `cargo test`, each against the real `ccsd`, `ccsd-seal-service`, `ccsd-audit-*`, `ccsd-ctl` and broker binaries, prints one line per step (result, seconds, test count) and a final `RESULT` line, and exits non-zero if any step fails or runs no tests. It writes `LOG_DIR/record.txt` and one log per step. The advisory lane `bash scripts/ci-gates.sh ccsd-evidence` runs this script and the two-build check `ci/ccsd-repro-check.sh` and keeps both records (see [CI.md](CI.md), "M5 release evidence lane"). It is opt-in and in no merge gate. The ordinary CI lane also runs the same test files one by one through `ci/select-packages.sh` (none of them is in `ci/not-run-in-ci.tsv`).
 
 ## Result
 
@@ -81,7 +81,7 @@ Completion evidence of plan row M5: all applicable P1 to P10 checks, two-host sh
 | Shard access and enrollment (D-01, D-02, D-04, D-08) | `core/tests/shard_access_enrollment_process.rs:556`, `:853`, `:967`, `:1149`, `:1173`; defeats same-identity and no-expiry | Two live shards with separate keys: cross-shard reuse fails. A cloned volume cannot unseal under a new identity. An expired or reused enrollment token is refused. Wrong shard, socket or audit destination is rejected | `core/src/operator_ops.rs`, `core/src/runtime.rs` |
 | Shard recovery (D-05, D-09) | `core/tests/shard_recovery_process.rs:695`, `:813`, `:1012`, `:1260`; defeat fallback key | A provisioning crash reconciles with no second writer. A replaced host activates only after fencing evidence. A lost seal backend, corrupt store, lost quorum or silent sink fails closed on that shard while the other continues | `core/src/fencing.rs`, `core/src/seal_client.rs` |
 | Independent security review | `audit/tests/checkpoint.rs`, `audit/tests/sink_stall.rs`, `audit/tests/verifier.rs` (the review's reproduced findings) | An agent review, not a human audit, of commit `676103703`: [code-reviews/2026-11-15-m5-independent-security-review.md](code-reviews/2026-11-15-m5-independent-security-review.md). Three findings fixed, seven filed, one blocks M5 (`ccsd-m5-seal-client-authenticates-service`) | `core/src/operator_seal.rs`, `audit/src/checkpoint_service.rs` |
-| Complete release evidence in CI policy | `ci/ccsd-repro-check.sh` (hand-run) | The hook exists and the artifact test runs with the ccsd-core tests. No CI job runs the two-build check. Tracked in `ccsd-m5-ci-release-evidence-job` | `ci/ccsd-repro-check.sh` |
+| Complete release evidence in CI policy | `scripts/ci-gates.sh` mode `ccsd-evidence`; `ci/ccsd-repro-check.sh`; `ccsd/scripts/m5-suite.sh`; [CI.md](CI.md) | A named advisory lane runs the two-build check and the 29-step suite, keeps both records, and exits non-zero if either fails. It is opt-in, not scheduled and in no merge gate (the repository has no scheduler). The lane's run is in "The CI lane run" below | `scripts/ci-gates.sh`, `ccsd/scripts/repro-build.sh` |
 
 ## P1 to P10 mapping
 
@@ -100,6 +100,17 @@ Completion evidence of plan row M5: all applicable P1 to P10 checks, two-host sh
 
 No check is marked not applicable. Every check that depends on a real isolation boundary, a real provider or real hardware carries a Not proven entry below.
 
+## The CI lane run
+
+`bash scripts/ci-gates.sh ccsd-evidence` ran on 15 November 2026 from `main` at `214584c1f` plus this feature's change, in the `monorepo-ci` image as UID 1003 (`--network none`, the image the repository's documented `docker run` uses, with its rustc cache mounts). The image has no Docker daemon, and this lane needs none. Two runs, both on a warm build directory:
+
+- **First run, RED, as designed.** The two-build check failed in 80 s: `sha256sum` could not find `ccsd-idgw-fixture`. `ccsd/scripts/repro-build.sh` took every `[[bin]]` of `ccsd-core`, but that fixture needs the feature `test-fixture-identity-gateway` and is never built by `--bins`. The check had not passed since the fixture was added. The suite on the same run passed (29 steps, 457 s). The lane exited 1 and printed that it is advisory. This is the lane doing its job. `repro-build.sh` now skips bins with `required-features`.
+- **Second run, GREEN.** The two-build check passed in 49 s: nine binaries (`ccsd`, `ccsd-pg-broker`, `ccsd-monitor`, `ccsd-proxy`, `ccsd-provider-broker`, `ccsd-mcp`, `ccsd-seal-service`, `ccsd-ctl`, `ccsd-approver`) matched by sha256 across two directories, then the signed set of 11 files verified. The suite passed: `RESULT: PASS, 29 steps, 377s total`. The lane printed `ci-gates (ccsd-evidence): OK` and exited 0.
+
+**Defeat run.** An assertion that cannot pass was added to `a_software_vault_migrates_to_a_service_process_and_survives_its_restart` (`seal_migration_process.rs`), and the lane ran with `ONLY=seal-migration`. The two-build check passed (48 s). The suite printed `FAIL seal-migration`, named the failing test, and printed `RESULT: FAIL, 1 steps`. The lane printed `ccsd-evidence: FAIL (advisory evidence, not a merge gate)` and exited 1. The change was reverted. The first run above is a second, unplanned defeat: a broken reproducibility check turned the lane red.
+
+Not run: the cold-build cost (the build directory was warm, so 49 s is a lower bound), a run in a freshly built `monorepo-ci` image (the existing `monorepo-ci:latest` was used), and any scheduled or merge-triggered run (none exists).
+
 ## Not proven
 
 - One UID on this host. No `newuidmap`, no unprivileged user namespaces, so a guard under a user namespace and the fastenv isolated-child egress tests did not run here. A second user exists only through sudo and no test uses it.
@@ -108,7 +119,7 @@ No check is marked not applicable. Every check that depends on a real isolation 
 - No real object-lock sink and no separate administrative domain for the sink.
 - No real SPIFFE workload API, no real CI issuer, no real provider, no hardware approvers.
 - No human security review. The agent review of 15 November 2026 ([record](code-reviews/2026-11-15-m5-independent-security-review.md)) names what it did not read. Open findings: `ccsd-m5-seal-client-authenticates-service` (blocks M5), `ccsd-m5-erase-confirms-seal-revoke`, `ccsd-m5-checkpoint-publisher-authentication`, `ccsd-m5-review-low-findings`.
-- No CI job runs the two-build reproducibility check (`ccsd-m5-ci-release-evidence-job`).
+- The release evidence lane is opt-in and advisory. Nothing starts it on a schedule or on a merge, so a person must run it. The isolated-child cases the suite skips by name did not run in it either.
 - Open limits in key rotation (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`).
 
 Real two-host, hardware and object-lock evidence is the optional follow-up `ccsd-m5-two-host-evidence-optional`. It never gates M5 (owner decision of 15 November 2026, `docs/engineering-strategy.md` section 4, "Optional external items").

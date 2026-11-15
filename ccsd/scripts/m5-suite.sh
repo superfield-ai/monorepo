@@ -2,7 +2,8 @@
 # The M5 completion suite (feature ccsd-m5-completion-evidence-record).
 # One command runs every M5 process test, in order, against the real ccsd binaries,
 # then prints a record. The record names its tier: "local two-process". It is
-# hand-run, advisory evidence. It is not a CI lane and it never gates a release.
+# advisory evidence, run by hand or by the opt-in lane `scripts/ci-gates.sh ccsd-evidence`.
+# It is in no merge gate and it never gates a release.
 #
 #   ccsd/scripts/m5-suite.sh [LOG_DIR]
 #
