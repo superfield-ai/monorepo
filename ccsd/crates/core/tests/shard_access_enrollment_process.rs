@@ -16,8 +16,8 @@
 //! NOT PROVEN: a real two-host network, a real hardware seal, separate
 //! machines, a second UID, protection from a host root, the real audit shipper
 //! and sink binaries (`crates/audit/tests/ship_process.rs` has them; here the
-//! test plays the shipper), an enrollment token with an expiry (none exists in
-//! core: see the D-04 test), and the shard migration steps on the wire (ADR
+//! test plays the shipper), an enrollment token carried over a wire (the
+//! expiry is tested in library calls with an injected clock), and the shard migration steps on the wire (ADR
 //! 0019 steps are library calls on `Runtime`, so D-04 drives them in this
 //! test process against real service processes only for the cloned volume).
 //!
@@ -1007,8 +1007,9 @@ fn defeat_run_with_the_same_seal_identity_the_cloned_volume_wrongly_unseals() {
 
 mod tokens {
     //! The enrollment "token" of ADR 0019 is the begin receipt plus the
-    //! target's one-time key. Core has no signed, expiring token object, so
-    //! "expired" is not tested: there is nothing to expire (see ADR 0019).
+    //! target's one-time key. Its expiry rides in the begin receipt and in the
+    //! MAC covered bundle header (ADR 0019). An expired token is refused by
+    //! name and leaves the target empty.
     use std::collections::BTreeSet;
 
     use ccsd_core::runtime::TargetSession;
@@ -1031,6 +1032,45 @@ mod tokens {
             Err(Refusal::Vault(f)) => f,
             other => panic!("expected a vault refusal, got {other:?}"),
         }
+    }
+
+    /// An expired token on a target whose clock is past the expiry. With
+    /// `defeat` the expiry check is skipped. Returns the receive result and
+    /// every byte the target wrote (names and contents) for the secret scan.
+    pub fn expired(defeat: bool) -> (Result<(), Refusal>, String) {
+        let tag = if defeat { "tok-xd" } else { "tok-x" };
+        let src = super::private_dir(&format!("{tag}-src"));
+        let rt = Runtime::bootstrap(cfg(src.path())).unwrap();
+        rt.init_vault(ADMIN).unwrap();
+        rt.import_secret(
+            ADMIN,
+            5,
+            "/app/k",
+            1,
+            "p",
+            Zeroizing::new(super::PW_A.to_vec()),
+        )
+        .unwrap();
+        let begin = rt.migrate_begin(ADMIN).unwrap();
+        let session = TargetSession::new().unwrap();
+        let bundle = rt.migrate_export(ADMIN, session.public()).unwrap();
+        let d = super::private_dir(&format!("{tag}-t"));
+        let mut c = cfg(d.path());
+        c.kek_dir = d.path().join("kek");
+        SoftwareSeal::create(&c.kek_dir).unwrap();
+        let later = begin.expires_at + 1;
+        c.clock = std::sync::Arc::new(move || later);
+        c.defeat_enrollment_expiry = defeat;
+        let r = Runtime::migrate_receive(c, ADMIN, &bundle, session, &begin).map(|_| ());
+        let mut seen = format!("{r:?} {begin:?}");
+        for e in std::fs::read_dir(d.path()).unwrap() {
+            let e = e.unwrap();
+            seen.push_str(&e.file_name().to_string_lossy());
+            if e.path().is_file() {
+                seen.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()));
+            }
+        }
+        (r, seen)
     }
 
     pub fn run() {
@@ -1101,11 +1141,30 @@ mod tokens {
 
 #[test]
 fn d04_a_reused_or_wrong_manifest_enrollment_token_is_refused() {
-    eprintln!(
-        "evidence tier: advisory, local two-process, ONE UID. Expired token: \
-         NOT built in core, so not tested (ADR 0019)."
-    );
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
     tokens::run();
+}
+
+#[test]
+fn d04_an_expired_enrollment_token_is_refused_with_no_secret_in_the_output() {
+    eprintln!("evidence tier: advisory, local two-process, ONE UID");
+    let (r, seen) = tokens::expired(false);
+    assert_eq!(
+        r,
+        Err(ccsd_core::runtime::Refusal::Vault(
+            ccsd_core::vault::VaultFault::EnrollmentTokenExpired
+        )),
+        "{seen}"
+    );
+    let secret = String::from_utf8_lossy(PW_A).to_string();
+    assert!(!seen.contains(&secret), "a secret reached the output");
+}
+
+#[test]
+fn defeat_run_without_the_expiry_check_the_expired_token_is_accepted() {
+    let (r, _) = tokens::expired(true);
+    // The assertion of the test above, that the expired token is refused, fails here.
+    assert_eq!(r, Ok(()), "the defeat did not accept the expired token");
 }
 
 // ---- D-08 -----------------------------------------------------------------

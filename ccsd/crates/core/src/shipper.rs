@@ -255,6 +255,8 @@ pub struct AuditShipArgs {
     defeat: bool,
     #[cfg(feature = "test-defeat-receipt-trust")]
     defeat_hash: bool,
+    #[cfg(feature = "test-defeat-receipt-trust")]
+    defeat_keep: Vec<PinnedKey>,
 }
 
 impl AuditShipArgs {
@@ -266,6 +268,7 @@ impl AuditShipArgs {
                 | "--receipt-issuer-key"
                 | "--test-defeat-receipt-trust"
                 | "--test-defeat-receipt-hash-match"
+                | "--test-defeat-retired-receipt-key"
         )
     }
 
@@ -318,6 +321,21 @@ impl AuditShipArgs {
             "--test-defeat-receipt-hash-match" => {
                 self.defeat_hash = true;
                 Ok("--test-defeat-receipt-hash-match")
+            }
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            "--test-defeat-retired-receipt-key" => {
+                let v = value()?;
+                let pin = v
+                    .split_once(':')
+                    .and_then(|(id, k)| {
+                        Some(PinnedKey {
+                            key_id: unhex(id)?,
+                            public_key: unhex(k)?,
+                        })
+                    })
+                    .ok_or_else(|| format!("--test-defeat-retired-receipt-key: bad value {v:?}"))?;
+                self.defeat_keep.push(pin);
+                Ok("--test-defeat-retired-receipt-key")
             }
             other => Err(format!("unknown argument {other:?}")),
         }
@@ -380,6 +398,8 @@ impl AuditShipArgs {
             defeat_trust_unsigned_ack: self.defeat,
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_skip_hash_match: self.defeat_hash,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_keep_pins: self.defeat_keep.clone(),
         })
     }
 
