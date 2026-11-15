@@ -136,6 +136,9 @@ pub enum PaymentError {
     Mismatch(String),
     /// The browser does not hold the billing role for this principal.
     Forbidden,
+    /// The payment provider could not be reached or answered badly. Nothing was applied. This is an outage on
+    /// Platform's side of the seam, never the caller's fault, so it answers `503` and not a `400` refusal.
+    Unavailable(String),
 }
 
 impl fmt::Display for PaymentError {
@@ -150,6 +153,7 @@ impl fmt::Display for PaymentError {
             PaymentError::Forbidden => {
                 write!(f, "this browser holds no billing role for this page")
             }
+            PaymentError::Unavailable(m) => write!(f, "the payment provider is unavailable: {m}"),
         }
     }
 }
@@ -191,6 +195,15 @@ pub struct Settlement {
     pub issued_at: u64,
 }
 
+/// A payment instrument the provider verified: a card or a bank account, as the provider knows it. Platform
+/// never sees the instrument itself, only the provider's stable ID for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instrument {
+    /// The provider's stable ID for the underlying instrument. The same card gives the same ID, whichever
+    /// token presented it. Platform binds a hash of it, with the provider's name, to one tenant.
+    pub instrument_id: String,
+}
+
 /// How long a settlement notice stays acceptable, in seconds. A provider that retries delivery for longer must
 /// re-issue the notice.
 pub const NOTICE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -215,6 +228,10 @@ pub trait PaymentProvider: Send + Sync {
     /// Verify a settlement notice and say what it settles. A forged or altered notice is refused with
     /// [`PaymentError::Forged`]. The adapter does not judge age, duplicates, or the amount: Platform does.
     fn verify_settlement(&self, notice: &str) -> Result<Settlement>;
+    /// Ask the provider whether `token` stands for a payment instrument it has verified, and which one. A token
+    /// the provider does not recognise or has not verified is refused with [`PaymentError::Forged`]. A provider
+    /// that cannot be reached is [`PaymentError::Unavailable`]: no advance is offered while the answer is unknown.
+    fn verify_instrument(&self, token: &str) -> Result<Instrument>;
 }
 
 /// The mock payment provider: local, deterministic, no network. It remembers its sessions in memory. Its
@@ -223,6 +240,10 @@ pub trait PaymentProvider: Send + Sync {
 pub struct MockProvider {
     key: SigningKey,
     sessions: Mutex<HashMap<String, (u64, String)>>,
+    /// Instrument tokens the mock has been told are verified, with their instrument IDs. Only code in this
+    /// process can add one ([`MockProvider::verify_token`]): no route does. So a deployment on the mock verifies
+    /// no instrument and offers no advance, which is the owner decision until a real provider exists.
+    instruments: Mutex<HashMap<String, String>>,
 }
 
 impl MockProvider {
@@ -230,7 +251,18 @@ impl MockProvider {
         MockProvider {
             key,
             sessions: Mutex::new(HashMap::new()),
+            instruments: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Stand in for a payer whose instrument the provider verified: `token` now verifies as `instrument_id`.
+    /// Only a test or a process that owns the mock can call this.
+    #[cfg(test)]
+    pub fn verify_token(&self, token: &str, instrument_id: &str) {
+        self.instruments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(token.to_string(), instrument_id.to_string());
     }
 
     /// The amount and currency of an open session.
@@ -299,6 +331,17 @@ impl PaymentProvider for MockProvider {
 
     fn verify_settlement(&self, notice: &str) -> Result<Settlement> {
         verify_notice(self.key.verifying_key(), self.name(), notice)
+    }
+
+    fn verify_instrument(&self, token: &str) -> Result<Instrument> {
+        self.instruments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(token)
+            .map(|id| Instrument {
+                instrument_id: id.clone(),
+            })
+            .ok_or(PaymentError::Forged)
     }
 }
 
@@ -1090,6 +1133,16 @@ pub fn handle(
         }),
         _ => Err(PaymentError::Invalid("unknown operation".into())),
     };
+    answer(result)
+}
+
+/// The status and body a result answers with. A refusal is `{"error", "message"}`. A provider outage is `503`,
+/// never a `400` refusal: the caller did nothing wrong.
+fn answer(result: Result<(u16, String)>) -> (u16, String) {
+    let refused = |status: u16, error: &str, message: &str| {
+        let doc = serde_json::json!({ "error": error, "message": message });
+        (status, doc.to_string())
+    };
     match result {
         Ok(answer) => answer,
         Err(PaymentError::Invalid(m)) => refused(400, "refused", &m),
@@ -1099,6 +1152,7 @@ pub fn handle(
             refused(401, "refused", "the settlement notice does not verify")
         }
         Err(PaymentError::Expired) => refused(401, "refused", "the settlement notice has expired"),
+        Err(PaymentError::Unavailable(m)) => refused(503, "payment_provider_unavailable", &m),
         Err(PaymentError::Mismatch(m)) => refused(409, "refused", &m),
         Err(PaymentError::Billing(BillingError::NotPriced { service, unit })) => {
             refused(400, "refused", &format!("no price for {service}/{unit}"))
@@ -1692,6 +1746,9 @@ mod tests {
                 pay_url: format!("https://pay.invalid/{payment_id}"),
             })
         }
+        fn verify_instrument(&self, _token: &str) -> Result<Instrument> {
+            Err(PaymentError::Forged)
+        }
         fn verify_settlement(&self, notice: &str) -> Result<Settlement> {
             let (body, tag) = notice.rsplit_once('|').ok_or(PaymentError::Forged)?;
             if Self::tag(&self.secret, body) != tag {
@@ -1940,7 +1997,13 @@ mod tests {
         rig.fixture
             .down
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(checkout(&mut c, rig.provider(), "agent-a", 500).is_err());
+        let err = checkout(&mut c, rig.provider(), "agent-a", 500).unwrap_err();
+        // An outage is not the customer's fault: it is `Unavailable` and answers 503, not a 400 refusal.
+        assert!(matches!(err, PaymentError::Unavailable(_)), "{err:?}");
+        let (status, body) = answer(Err(err));
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("payment_provider_unavailable"), "{body}");
+        assert_eq!(answer(Err(PaymentError::Invalid("x".into()))).0, 400);
         assert_eq!(credits(&mut c), "0");
     }
 
