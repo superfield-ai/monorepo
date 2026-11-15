@@ -236,6 +236,39 @@ fn no_writable_exec(f: &dyn HostFacts, s: &Spec) -> Result<(), String> {
         if a.uid != 0 && a.uid != s.core_uid {
             return Err(format!("{} is owned by uid {}", p.display(), a.uid));
         }
+        // Core's own UID must not be able to rewrite the program or its
+        // directories: a core compromise would persist (review finding L2).
+        if a.uid == s.core_uid && a.mode & 0o200 != 0 {
+            return Err(format!(
+                "{} is owned by the core uid and owner writable (mode {:04o}), it must belong to root",
+                p.display(),
+                a.mode & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The egress launcher must be found, owned by root, and not writable by
+/// group or other, nor may its directory be (review finding L1).
+fn egress_launcher_ok(f: &dyn HostFacts) -> Result<(), String> {
+    let p = f.egress_launcher().ok_or_else(|| {
+        "fastenv-ns is not installed or not executable (searched PATH and \
+/usr/local/libexec/fastenv)"
+            .to_string()
+    })?;
+    for q in [Some(p.as_path()), p.parent()].into_iter().flatten() {
+        let a = f
+            .stat(q)
+            .ok_or_else(|| format!("{} could not be inspected", q.display()))?;
+        if a.uid != 0 || a.mode & 0o022 != 0 {
+            return Err(format!(
+                "{} must be owned by root and not group or other writable (uid {}, mode {:04o})",
+                q.display(),
+                a.uid,
+                a.mode & 0o7777
+            ));
+        }
     }
     Ok(())
 }
@@ -253,14 +286,7 @@ pub fn check(s: &Spec, f: &dyn HostFacts) -> Vec<Outcome> {
         res(CONTROLS[7], mounts(f, s)),
         res(CONTROLS[8], no_writable_exec(f, s)),
     ];
-    v.push(res(
-        EGRESS,
-        f.egress_launcher().map(|_| ()).ok_or_else(|| {
-            "fastenv-ns is not installed or not executable (searched PATH and \
-/usr/local/libexec/fastenv)"
-                .to_string()
-        }),
-    ));
+    v.push(res(EGRESS, egress_launcher_ok(f)));
     // Test-only. `CCSD_TEST_SKIP_INSTALL_CHECK=<control name>` skips that
     // control, to show hardened startup then proceeds (defeat run of the
     // process test). Without the feature the variable is not read.

@@ -1170,7 +1170,7 @@ fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
             std::fs::write(flag("--out")?, out).map_err(|e| c(e.to_string()))
         }
         ["artifacts", "sign"] => {
-            let key = std::fs::read_to_string(flag("--key")?).map_err(|e| c(e.to_string()))?;
+            let key = art::read_secret_file(Path::new(&flag("--key")?)).map_err(c)?;
             let n = art::sign(Path::new(&flag("--dir")?), &key).map_err(c)?;
             println!("signed {n} files");
             Ok(())

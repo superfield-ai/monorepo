@@ -197,6 +197,7 @@ fn a_hardened_service_needs_the_core_uid_and_the_pinned_key() {
     let root = scratch("auth-hardened");
     let seed = root.join("seed");
     std::fs::write(&seed, "03".repeat(32)).unwrap();
+    std::fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let run = |extra: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_ccsd-checkpoint-store"))
             .args(["--sink", "/nonexistent", "--head-dir"])
