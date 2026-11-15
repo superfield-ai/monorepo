@@ -1,6 +1,6 @@
 # ADR 0033: ccsd-ctl restore with external freshness
 
-**Status:** Proposed. Built and run as real `ccsd-audit-sink`, `ccsd-checkpoint-store`, `ccsd` and `ccsd-ctl` processes on one machine and one UID. No real infrastructure.
+**Status:** Proposed. Fencing and the hardened profile added by ADR 0039. Built and run as real `ccsd-audit-sink`, `ccsd-checkpoint-store`, `ccsd` and `ccsd-ctl` processes on one machine and one UID. No real infrastructure.
 **Date:** 2026-11-15
 **Scope:** [ADR 0005](0005-sealing-and-recovery.md) (restore drill), [ADR 0031](0031-external-checkpoint-store.md), [ADR 0027](0027-fencing-wired-into-daemon-and-restore.md), feature `ccsd-m5-external-freshness-restore-evidence`.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/tests/freshness_restore_process.rs` and `ccsd/crates/core/src/restore_cli.rs`, advisory, local two-process, one UID.
@@ -15,7 +15,7 @@ ADR 0031 built the external checkpoint and proved the restore refusals with libr
 1. **An offline command, not a wire message.** `ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] --checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-hardened] [--development-reset]` runs `Runtime::restore` as the invoking user. The new store does not exist yet, so no daemon can serve it and no socket carries the request. The invoker becomes the new store's administrator. Code: `ccsd_core::restore_cli`.
 2. **Freshness comes from the store.** By default the freshness is `External`: the newest checkpoint decides. `--development-reset` selects the explicit development exception, which a `--checkpoint-hardened` restore refuses (`FreshnessRequired`).
 3. **The report names the result.** It prints the old and new incarnation, the counters, whether freshness is proven, and the runtime state (`ReconcileRequired`). A refusal prints `restore refused: <Refusal>` and exits 1.
-4. **Evidence is the development exception.** Writer fencing and the operator seal are not configured by this command, so a restore under either stays a library call (ADR 0027, ADR 0029).
+4. **Evidence.** Superseded in part by [ADR 0039](0039-ctl-restore-fencing-and-hardened-profile.md): the command now takes `--fencing-config`, `--seal-socket` and `--profile hardened`, and refuses without a fencing config unless `--development-unfenced`. Original text: the evidence was the development exception.
 5. **Numbers.** No wire type, refusal code, audit action or journal record type. Test-only: the `ccsd-checkpoint-store` flag `--test-defeat-head-check`, present only in a build with feature `test-defeat-checkpoint-head`.
 
 ## Alternatives
@@ -28,7 +28,7 @@ A wire message through the daemon: rejected, the target store has no daemon. A `
 
 Tier: local two-process, one UID (a second user needs sudo, which is root, and was not used), advisory.
 
-Not proven: a real two-host network, a real object-lock store, a hardware seal, separate machines, a second user, a writer that can change both the sink and the head directory (the head file is unsigned), restore with fencing or the operator seal from ctl, a daemon serving the restored store, a backup by wire message.
+Not proven: a real two-host network, a real object-lock store, a hardware seal, separate machines, a second user, a writer that can change both the sink and the head directory (the head file is unsigned), a daemon serving the restored store, a backup by wire message.
 
 ## Related
 

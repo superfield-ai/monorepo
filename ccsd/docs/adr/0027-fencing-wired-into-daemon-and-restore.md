@@ -1,6 +1,6 @@
 # ADR 0027: Writer fencing wired into the daemon and restore
 
-**Status:** Proposed. Built and run as three real binaries on one machine and one UID. No real infrastructure.
+**Status:** Proposed. `ccsd-ctl restore` takes the fencing config since ADR 0039 (it no longer hard-codes the development exception). Built and run as three real binaries on one machine and one UID. No real infrastructure.
 **Date:** 2026-11-15
 **Scope:** [ADR 0025](0025-writer-fencing-state-machine.md) (the machine), [ADR 0010](0010-denial-durability-and-fencing.md), [ADR 0022](0022-operator-seal-service.md), [ADR 0019](0019-shard-enrollment-and-migration.md), adversarial finding AR-06, feature `ccsd-m5-fencing-wired-into-daemon-and-restore`.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/tests/fence_wire_process.rs` (real `ccsd`, `ccsd-seal-service` and `ccsd-ctl`) and `ccsd/crates/core/src/fence_ops_tests.rs`, advisory, local two-process, one UID.
