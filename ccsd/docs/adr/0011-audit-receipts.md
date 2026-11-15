@@ -1,6 +1,6 @@
 # ADR 0011: Audit shipping receipts
 
-**Status:** Proposed — sink and verifier integration pending.
+**Status:** Proposed — sink and verifier integration pending. Core's receipt check and deadlines exist as a library with unit tests ([ADR 0021](0021-receipt-verification-in-core.md)). Not wired into the runtime, no wire, no issuer process.
 **Date:** 2026-10-02
 **Scope:** [PRD P4/P8](../prd.md), [architecture §1 and §5](../architecture.md), [DESIGN.md](../DESIGN.md), adversarial finding [AR-07](../code-reviews/2026-09-28-adversarial-design-review.md).
 **Reviewers / acceptance evidence:** Pending
