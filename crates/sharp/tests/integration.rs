@@ -175,6 +175,8 @@ fn main() {
         workspace_root: dir.path().to_path_buf(),
         rust_analyzer_path: Some(rust_analyzer),
         ra_timeout_ms: 90_000,
+        // Trusted fixtures: the host check, not the sandbox (`tests/merge_runs_no_build_script.rs` holds the sandbox tests).
+        check: std::sync::Arc::new(sharp::cargo_check::HostCheck),
     };
 
     let result = semantic_merge_rust(&base, &ours, &theirs, &opts)
@@ -338,6 +340,8 @@ async fn semantic_merge_refuses_non_compiling_output() {
         workspace_root: dir.path().to_path_buf(),
         rust_analyzer_path: Some(rust_analyzer),
         ra_timeout_ms: 90_000,
+        // Trusted fixtures: the host check, not the sandbox (`tests/merge_runs_no_build_script.rs` holds the sandbox tests).
+        check: std::sync::Arc::new(sharp::cargo_check::HostCheck),
     };
 
     let result = semantic_merge_rust(&base, &ours, &theirs, &opts).await;

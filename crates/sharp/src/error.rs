@@ -91,6 +91,11 @@ pub enum SharpError {
     #[error("cargo check process error: {0}")]
     CargoCheckProcess(String),
 
+    /// The merge gate needs a sandbox to run the merged tree's `cargo check`
+    /// and none is available. The check is not run on the host instead.
+    #[error("sandbox unavailable: {0}")]
+    SandboxUnavailable(String),
+
     /// A merge was refused because it would produce non-compiling output.
     #[error("merge refused: non-compiling result detected\n{diagnostics}")]
     MergeRefused { diagnostics: String },
@@ -143,6 +148,7 @@ impl SharpError {
             SharpError::Timeout { .. } => "timeout",
             SharpError::CargoCheckFailed(_) => "cargo_check_failed",
             SharpError::CargoCheckProcess(_) => "cargo_check_process",
+            SharpError::SandboxUnavailable(_) => "sandbox_unavailable",
             SharpError::MergeRefused { .. } => "merge_refused",
             SharpError::HookVeto { .. } => "hook_veto",
             SharpError::Io(_) => "io",
