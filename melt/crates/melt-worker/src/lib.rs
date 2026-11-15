@@ -21,7 +21,8 @@ pub use telemetry::{
     HandlerSpan, TaskTelemetry, TelemetryBatch, TelemetryReceipt, WorkerLog, WorkerSpan,
 };
 pub use transport::{
-    DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerRow, WorkerScope,
+    DrainReply, FinishDrainReply, LaunchPreclaim, QuicControllerClient, QuicWorkerApi, WorkerRow,
+    WorkerScope,
 };
 pub use worker::{
     current_trace, ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel,

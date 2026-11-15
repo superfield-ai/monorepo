@@ -103,3 +103,93 @@ fn the_refusal_names_are_the_same_in_the_queue_and_the_launcher() {
         assert_eq!(q.name(), r.name());
     }
 }
+
+// ---- the manifest key (feature `melt-deploy-manifest-initial-task-key`) ----------------------------------------
+
+#[test]
+fn the_manifest_key_is_built_and_recorded_in_the_three_documents() {
+    let s = doc("docs/design/scheduler.md");
+    assert!(
+        !s.contains("Not built: a key in the deploy manifest"),
+        "scheduler.md still says the key is not built"
+    );
+    assert!(
+        !s.contains("can use it today"),
+        "scheduler.md still says only an embedding process can use the option"
+    );
+    for needle in [
+        "scale.initial_task",
+        "scheduler.preclaim",
+        "QuicInitialTasks",
+        "WireConfig::initial_task",
+        "ScaleDeps::initial_task_source",
+        "cannot supply an initial task source",
+        "initial task carried to",
+        "initial task refused for",
+        "What is not proven",
+    ] {
+        assert!(s.contains(needle), "scheduler.md does not name {needle}");
+    }
+
+    let d = doc("docs/design/deploy.md");
+    let row = d
+        .lines()
+        .find(|l| l.starts_with("| `scale.initial_task`"))
+        .expect("the scale field table has a scale.initial_task row");
+    assert!(row.contains("InitialTaskOption"), "{row}");
+    let idle = d.find("| `scale.idle_after_secs`").expect("idle row");
+    let init = d.find("| `scale.initial_task`").unwrap();
+    assert!(
+        idle < init && init - idle < 400,
+        "the row sits beside scale.idle_after_secs"
+    );
+    for needle in [
+        "services.<name>.scale.initial_task",
+        "[a-z0-9][a-z0-9_.-]{0,63}",
+        "5 to 3600",
+        "unknown sub-key",
+        "no `scale`",
+        "InitialTaskOption::check",
+        "scheduler.preclaim",
+        "register-then-claim",
+    ] {
+        assert!(d.contains(needle), "deploy.md does not name {needle}");
+    }
+
+    let dec = doc("docs/decisions.md");
+    let head =
+        "## 2026-11-15: the deploy manifest turns the initial task on with `scale.initial_task`";
+    let start = dec
+        .find(head)
+        .expect("the manifest key decision entry exists");
+    let rest = &dec[start + head.len()..];
+    let e = &dec[start..start + head.len() + rest.find("\n## ").unwrap_or(rest.len())];
+    for needle in [
+        "scheduler.preclaim",
+        "OP_PRECLAIM",
+        "QuicInitialTasks",
+        "WorkerApiHandler",
+        "preclaim_for_launch",
+        "Alternatives",
+        "Not proven",
+        "controller",
+    ] {
+        assert!(
+            e.contains(needle),
+            "the manifest key entry does not name {needle}"
+        );
+    }
+    assert!(start < dec.find("## 2026-11-15: a launch may carry").unwrap());
+}
+
+/// The op name the scheduler calls is the one the API server serves, and the API server counts it as a controller
+/// op and a built-in, so an app op cannot shadow it.
+#[test]
+fn the_preclaim_op_name_agrees_between_the_server_and_the_client() {
+    assert_eq!(melt_queue::api::OP_PRECLAIM, "scheduler.preclaim");
+    assert_eq!(
+        melt_queue::api::OP_PRECLAIM,
+        melt_worker::transport::OP_PRECLAIM
+    );
+    assert!(melt_queue::api::BUILT_IN_OPS.contains(&melt_queue::api::OP_PRECLAIM));
+}

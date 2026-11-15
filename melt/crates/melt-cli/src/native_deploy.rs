@@ -933,6 +933,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The initial-task option of one scaled service, from `scale.initial_task`. `None` without the key, which leaves
+/// every launch, prepare request and spec digest as they were.
+fn initial_task_of(w: &Workload) -> Option<melt_runtime::scheduler_launcher::InitialTaskOption> {
+    // Defeat run only: the key is dropped between the parse and the WireConfig.
+    #[cfg(test)]
+    if DEFEAT_DROP_INITIAL_TASK.with(|d| d.get()) {
+        return None;
+    }
+    w.native.scale.as_ref()?.initial_task.clone()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Defeat runs only: drop `scale.initial_task` between the parse and the [`WireConfig`].
+    pub(crate) static DEFEAT_DROP_INITIAL_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The scheduler wiring of every scaled service of a native spec. Every refusal is returned at once.
 pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
     let selection = melt_runtime::native::select(spec.provider.as_deref(), spec.tier.as_deref())
@@ -1019,6 +1036,7 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
                     state_dir: scheduler_dir(spec, &w.name),
                     secrets: w.secrets.clone(),
                     fingerprint: hex(&h.finalize()),
+                    initial_task: initial_task_of(w),
                 })
             }
             Err(mut e) => refusals.append(&mut e),
