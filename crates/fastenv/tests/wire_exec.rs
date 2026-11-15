@@ -40,6 +40,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "support/launcher.rs"]
+mod launcher_rule;
+
 use fastenv::backend::{
     Backend, BackendError, Credentials, DeploymentId, Envelope, Generation, ImageRef,
     IncarnationId, Limits, Mutation, NetworkSpec, Operation, OperationState, RequestId, Scope,
@@ -739,17 +742,7 @@ fn parent() -> PathBuf {
 }
 
 fn launcher() -> Launcher {
-    match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    }
+    launcher_rule::launcher()
 }
 
 fn native(what: &str) -> Option<NativeHarness> {
