@@ -50,6 +50,7 @@ pub mod pg_broker;
 pub mod policy;
 pub mod provider;
 pub mod provider_client;
+pub mod provider_github;
 pub mod provider_wire;
 pub mod proxy;
 pub mod runtime;
