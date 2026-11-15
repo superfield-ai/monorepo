@@ -337,6 +337,16 @@ impl SoftwareSeal {
         dir.join(KEK_NEXT_FILE).exists()
     }
 
+    /// A staged KEK file that is not whole. `create_named` makes the file and
+    /// then writes and syncs it, and the rewrap starts only after that sync,
+    /// so a file of the wrong size was cut by a crash before any commit could
+    /// have used it.
+    pub(crate) fn next_is_partial(dir: &Path) -> bool {
+        fs::metadata(dir.join(KEK_NEXT_FILE))
+            .map(|m| m.len() != (8 + 8 + KEY_LEN) as u64)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn has_retired(dir: &Path) -> bool {
         dir.join(KEK_RETIRED_FILE).exists()
     }
