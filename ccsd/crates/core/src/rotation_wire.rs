@@ -20,7 +20,7 @@ use crate::provider::RetireTarget;
 use crate::provider_wire::revoke_from_wire;
 use crate::runtime::{
     ProviderFault, Refusal, RotationAdvance, RotationJobView, RotationOrder, RotationReport,
-    RotationState, RotationStep, Runtime,
+    RotationState, RotationStep, Runtime, ScheduleView,
 };
 
 fn bad() -> Refusal {
@@ -49,6 +49,27 @@ pub fn job_to_wire(v: &RotationJobView) -> w::RotationJobWire {
         deadline: v.deadline,
         issued_version: v.issued_version,
         old_retiring: v.old_retiring,
+    }
+}
+
+/// One schedule view as the wire carries it.
+pub fn schedule_to_wire(v: &ScheduleView) -> w::RotationScheduleWire {
+    let (last_result, last_job, refusal) = match &v.last {
+        None => (String::new(), [0; 16], 0),
+        Some(Ok(a)) => (a.name(), a.job().unwrap_or([0; 16]), 0),
+        Some(Err(r)) => ("refused".to_string(), [0; 16], r.code()),
+    };
+    w::RotationScheduleWire {
+        id: v.id.clone(),
+        path: v.path.clone(),
+        actor_uid: v.actor_uid,
+        interval_secs: v.interval_secs,
+        window_secs: v.window_secs,
+        next_due: v.next_due,
+        last_tick: v.last_tick,
+        last_result,
+        last_job,
+        refusal,
     }
 }
 
@@ -144,6 +165,9 @@ pub fn serve(rt: &Runtime, uid: u32, m: p::Message) -> Result<p::Message, Refusa
                 jobs: vec![job_to_wire(&v)],
             })
         }
+        M::RotationSchedulesRequest => rt.rotation_schedules(uid).map(|v| M::RotationSchedules {
+            schedules: v.iter().map(schedule_to_wire).collect(),
+        }),
         M::RotationOrdersRequest => rt.rotation_orders(uid).map(|o| M::RotationOrders {
             orders: o
                 .iter()

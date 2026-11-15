@@ -123,7 +123,7 @@ pub use proxy_ops::{
 };
 pub use rotation_ops::{
     adapter_coverage, AdapterCoverage, RotationSchedule, ScheduleAction, ScheduleFault,
-    ScheduleOutcome, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
+    ScheduleOutcome, ScheduleView, MAX_SCHEDULES, MAX_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_RETRIES,
     MIN_SCHEDULE_INTERVAL_SECS,
 };
 pub use rotation_ops::{
@@ -297,6 +297,10 @@ pub struct Config {
     /// Test-only: a tick reports `Complete` for a job that did not complete.
     #[cfg(test)]
     pub(crate) defeat_schedule_done: bool,
+    /// Test-only: a tick forgets every job that is not live, so a window that
+    /// already ran starts again (feature `test-defeat-schedule-window`).
+    #[cfg(feature = "test-defeat-schedule-window")]
+    pub defeat_schedule_window: bool,
     /// Test-only: activation skips the residual-lifetime check against the
     /// overlap cap.
     #[cfg(test)]
@@ -418,6 +422,8 @@ impl Config {
             defeat_schedule_coverage: false,
             #[cfg(test)]
             defeat_schedule_done: false,
+            #[cfg(feature = "test-defeat-schedule-window")]
+            defeat_schedule_window: false,
             max_rotation_overlap_secs: DEFAULT_MAX_ROTATION_OVERLAP_SECS,
             tier2_quorum_key: None,
             clock: system_clock(),
@@ -868,6 +874,9 @@ struct Inner {
     frozen_sources: BTreeSet<String>,
     /// Manual rotation jobs (ADR 0007), one in flight per secret path.
     rotations: BTreeMap<[u8; 16], rotation_ops::Job>,
+    /// What the last tick did for each schedule, by schedule id. In memory,
+    /// shown and never read by a decision (`rotation_schedule.rs`).
+    schedule_last: BTreeMap<String, rotation_ops::LastTick>,
     /// The team roster and consumed approvals (ADR 0001).
     team: team_ops::TeamState,
     /// The shard migration this store is part of (ADR 0019), from the journal.
@@ -1245,6 +1254,7 @@ impl Runtime {
                 gaps: Vec::new(),
                 frozen_sources: BTreeSet::new(),
                 rotations: BTreeMap::new(),
+                schedule_last: BTreeMap::new(),
                 team: team_ops::TeamState::default(),
                 migration: migration::MigState::None,
             }),
@@ -1360,6 +1370,7 @@ impl Runtime {
             gaps: replay.gaps,
             frozen_sources: replay.frozen_sources,
             rotations: replay.rotations,
+            schedule_last: BTreeMap::new(),
             team: replay.team,
             migration: replay.migration,
         };

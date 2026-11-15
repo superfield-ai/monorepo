@@ -38,7 +38,7 @@ A signed transaction stays valid on chain after a lease ends, an approval expire
 
 ## Consequences
 
-* Keys are P-256 (ES256), the ADR 0001 profile. No secp256k1 or keccak dependency was added. A signature from this operation therefore verifies under the fixture and under the public key, and it is not a signature a real EVM node accepts. A chain adapter needs a reviewed secp256k1 dependency ("Buy versus build") and is not built here.
+* Keys are P-256 (ES256), the ADR 0001 profile. No secp256k1 or keccak dependency was added. A signature from this operation therefore verifies under the fixture and under the public key, and it is not a signature a real EVM node accepts. [ADR 0020](0020-secp256k1-typed-signing.md) adds secp256k1 keys and a recoverable signature a real chain recovers. The P-256 path stays as written here.
 * Keys are in memory and a restart loses them (see `keys.rs`). The ledger is keyed by key ID, so it stays correct when the sealed key store arrives.
 * The ledger has no compaction or file lock. One daemon owns it.
 * Tier 2 quorum approval, broadcast reconciliation (A-SIGN-05) and the other shard check (A-SIGN-04) are not built.

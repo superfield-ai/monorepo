@@ -113,6 +113,7 @@ pub enum Action {
     MigrationAbort = 43,
     MigrationReceive = 44,
     MigrationActivate = 45,
+<<<<<<< HEAD
     /// A retention receipt was ignored, or the acknowledged sequence advanced
     /// (ADR 0011). `detail` binds the event kind and the sequence.
     ReceiptRejected = 46,
@@ -121,6 +122,15 @@ pub enum Action {
     /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
     /// is the development trust of the shipper's own acknowledgement.
     ReceiptTrust = 48,
+=======
+    /// A scheduled rotation's tick was refused for a reason only the tick
+    /// produces ([`crate::runtime::ScheduleFault`], codes 140 to 144). The
+    /// principal is the schedule's administrator. `session_id` holds the first
+    /// 16 bytes of SHA-256 over a fixed domain and the schedule id. Audit
+    /// actions 46 to 49 belong to other features. A step's own refusal is
+    /// audited by the step.
+    ScheduleRefused = 50,
+>>>>>>> main
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

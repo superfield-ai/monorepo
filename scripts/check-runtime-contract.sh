@@ -111,8 +111,8 @@ for op in Ping KeyCreate KeyInspect KeySign KeyDelete; do
   assert_match "seam lists $op" "\`$op\`" "$SEAM"
   assert_match "ccsd plan lists $op" "\`$op\`" "$CCSD_PLAN"
 done
-# `KeySignTyped` (ADR 0018) is a narrow typed signing message, not a key operation the seam reuses.
-extra=$(grep -oE '^    Key[A-Za-z]+' "$CCSD_LIB" | tr -d ' ' | sort -u | grep -vE '^(KeyCreate|KeyInspect|KeySign|KeyInfo|KeyDelete|KeySignTyped)$' || true)
+# `KeySignTyped` (ADR 0018) and `KeyCreateSecp256k1` (ADR 0020) are narrow typed signing messages, not a key operation the seam reuses.
+extra=$(grep -oE '^    Key[A-Za-z]+' "$CCSD_LIB" | tr -d ' ' | sort -u | grep -vE '^(KeyCreate|KeyInspect|KeySign|KeyInfo|KeyDelete|KeySignTyped|KeyCreateSecp)$' || true)
 if [ -n "$extra" ]; then
   note_fail "protocol defines operations the documents do not list: $(echo $extra)"
 else
