@@ -7,8 +7,13 @@
 //!     --listen IP:PORT --ca-out PEM_FILE --upstream-ca PEM_FILE
 //!     --path VAULT_PATH --adapter NAME --auth-header NAME [--auth-prefix TEXT]
 //!     --method METHOD ... --allow-destination HOST:PORT ... [--scope SCOPE ...]
-//!     [--max-body BYTES] [--read-deadline-ms MS]
+//!     [--max-body BYTES] [--read-deadline-ms MS] [--monitor-socket PATH]
 //! ```
+//!
+//! `--monitor-socket` is the path (not a secret) of the Unix stream socket the
+//! monitor listens on. The proxy then reports one `ProxyEvent` per request
+//! (`ccsd_core::proxy_emit`). Emission never blocks or fails a request, and
+//! an event it cannot send is counted and reported once the monitor is back.
 //!
 //! Run it as the broker UID core is configured with for this provider
 //! identity. It refuses to start as root or as any other UID. The credential
@@ -31,6 +36,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ccsd_core::proxy::{PerRunCa, ProxyConfig, ProxyServer, SecretSource};
+use ccsd_core::proxy_emit::EventEmitter;
+use ccsd_core::proxy_events::EventSink;
 use ccsd_protocol::request::AdapterSpec;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -38,13 +45,16 @@ const USAGE: &str = "usage: ccsd-proxy --core-socket PATH --broker-uid UID \
 --session-id HEX32 --incarnation-id HEX32 --listen IP:PORT --ca-out PEM_FILE \
 --upstream-ca PEM_FILE --path VAULT_PATH --adapter NAME --auth-header NAME \
 [--auth-prefix TEXT] --method METHOD ... --allow-destination HOST:PORT ... \
-[--scope SCOPE ...] [--max-body BYTES] [--read-deadline-ms MS]";
+[--scope SCOPE ...] [--max-body BYTES] [--read-deadline-ms MS] [--monitor-socket PATH]";
 
 struct Args {
     broker_uid: u32,
     listen: SocketAddr,
     ca_out: PathBuf,
     config: ProxyConfig,
+    monitor_socket: Option<PathBuf>,
+    defeat_skip_drop_counter: bool,
+    defeat_leak_request_line: bool,
 }
 
 fn hex16(name: &str, v: &str) -> Result<[u8; 16], String> {
@@ -86,6 +96,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut methods, mut dests, mut scopes) = (Vec::new(), BTreeSet::new(), Vec::new());
     let mut max_body = 65_536usize;
     let mut read_deadline = Duration::from_secs(10);
+    let mut monitor_socket: Option<PathBuf> = None;
+    let (mut defeat_skip_drop_counter, mut defeat_leak_request_line) = (false, false);
     #[cfg(feature = "test-plaintext-upstream")]
     let mut pin: Option<SocketAddr> = None;
     while let Some(arg) = args.next() {
@@ -127,6 +139,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("invalid --read-deadline-ms {v:?}"))?;
                 read_deadline = Duration::from_millis(ms.max(1));
             }
+            "--monitor-socket" => monitor_socket = Some(PathBuf::from(value()?)),
+            // Test builds only: defeat runs of the event transport.
+            #[cfg(feature = "test-plaintext-upstream")]
+            "--test-defeat-skip-drop-counter" => defeat_skip_drop_counter = true,
+            #[cfg(feature = "test-plaintext-upstream")]
+            "--test-defeat-leak-request-line" => defeat_leak_request_line = true,
             // Test builds only: pins the upstream address, which skips the
             // public-address check. The flag does not exist in a release build.
             #[cfg(feature = "test-plaintext-upstream")]
@@ -190,6 +208,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         listen: listen.ok_or_else(|| need("--listen"))?,
         ca_out: ca_out.ok_or_else(|| need("--ca-out"))?,
         config,
+        monitor_socket,
+        defeat_skip_drop_counter,
+        defeat_leak_request_line,
     })
 }
 
@@ -234,12 +255,32 @@ async fn main() -> ExitCode {
         eprintln!("ccsd-proxy: cannot write {}: {e}", args.ca_out.display());
         return ExitCode::FAILURE;
     }
+    let (monitor_socket, skip, leak) = (
+        args.monitor_socket.clone(),
+        args.defeat_skip_drop_counter,
+        args.defeat_leak_request_line,
+    );
     let server = match ProxyServer::bind(args.listen, args.config, ca).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("ccsd-proxy: cannot bind {}: {e}", args.listen);
             return ExitCode::FAILURE;
         }
+    };
+    let emitter = monitor_socket.map(|p| {
+        #[cfg(feature = "test-plaintext-upstream")]
+        if skip {
+            return std::sync::Arc::new(EventEmitter::connect_defeat_skip_drop_counter(p));
+        }
+        std::sync::Arc::new(EventEmitter::connect(p))
+    });
+    let _ = skip;
+    let server = match &emitter {
+        Some(e) => server.with_events(EventSink {
+            emitter: std::sync::Arc::clone(e),
+            defeat_leak_request_line: leak,
+        }),
+        None => server,
     };
     let (mut sigint, mut sigterm) = match (
         signal(SignalKind::interrupt()),
@@ -264,6 +305,10 @@ async fn main() -> ExitCode {
         _ = sigint.recv() => Ok(()),
         _ = sigterm.recv() => Ok(()),
     };
+    if let Some(e) = &emitter {
+        // Tells the monitor this end is clean, so quiet is not a fault.
+        e.shutdown();
+    }
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

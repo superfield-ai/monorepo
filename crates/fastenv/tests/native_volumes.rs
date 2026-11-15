@@ -17,6 +17,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "support/launcher.rs"]
+mod launcher_rule;
+
 use fastenv::conformance::native::{NativeHarness, NativeOptions};
 use fastenv::conformance::{run_profile, Harness, Outcome, ProviderKind, Report, Workload};
 use fastenv::quota::volume::VolumeDefeat;
@@ -35,17 +38,7 @@ fn parent() -> PathBuf {
 }
 
 fn launcher() -> Launcher {
-    match std::env::var_os("FASTENV_THROWAWAY_NS") {
-        Some(p) => Launcher::Named(PathBuf::from(p)),
-        None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .unwrap()
-                .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
-        },
-    }
+    launcher_rule::launcher()
 }
 
 fn volumes_dir(name: &str) -> PathBuf {

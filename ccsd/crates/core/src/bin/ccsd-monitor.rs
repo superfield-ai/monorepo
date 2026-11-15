@@ -2,9 +2,17 @@
 //!
 //! ```text
 //! ccsd-monitor --core-socket PATH --monitor-uid UID --source ID
-//!     --kind file|spool --path PATH --fingerprint-key-file FILE
-//!     [--known-secrets-file FILE] [--poll-ms MS]
+//!     --kind file|spool|proxy --path PATH --fingerprint-key-file FILE
+//!     [--known-secrets-file FILE] [--poll-ms MS] [--proxy-uid UID]
 //! ```
+//!
+//! `--kind proxy` makes `--path` a Unix stream socket the monitor binds (mode 0600,
+//! `ccsd_core::proxy_receiver`). `ccsd-proxy --monitor-socket` connects to it, and
+//! the received lines are the source `ProxySource` scans. Only a peer whose kernel
+//! UID is `--proxy-uid` (default: `--monitor-uid`) is served. When the proxy
+//! connection ends without its clean-shutdown line, the source is reported
+//! unavailable until a proxy connects again. The queue is in this process's
+//! memory: a restarted monitor starts a new generation.
 //!
 //! The daemon starts it under the configured monitor UID (`ccsd --monitor`,
 //! `ccsd_core::monitor_supervisor`). It refuses to start when its real or
@@ -34,15 +42,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ccsd_core::file_source::FileSource;
 use ccsd_core::log_source::{SourceFault, SourceHealth, SpoolSource};
+use ccsd_core::monitor::Pass;
 use ccsd_core::monitor::{Monitor, MonitorError};
 use ccsd_core::monitor_core::{MonitorCore, MonitorWire};
+use ccsd_core::proxy_receiver;
+use ccsd_core::proxy_source::{ProxySource, ProxyStream};
 use ccsd_scanner::{Detector, Fingerprints};
 use serde::Deserialize;
 use zeroize::Zeroize;
 
 const USAGE: &str = "usage: ccsd-monitor --core-socket PATH --monitor-uid UID --source ID \
---kind file|spool --path PATH --fingerprint-key-file FILE \
-[--known-secrets-file FILE] [--poll-ms MS]";
+--kind file|spool|proxy --path PATH --fingerprint-key-file FILE \
+[--known-secrets-file FILE] [--poll-ms MS] [--proxy-uid UID]";
 
 /// Bytes an unacknowledged backlog may hold before the source reports stale.
 const HELD_LIMIT: u64 = 8 << 20;
@@ -51,6 +62,7 @@ const HELD_LIMIT: u64 = 8 << 20;
 enum Kind {
     File,
     Spool,
+    Proxy,
 }
 
 struct Args {
@@ -62,12 +74,14 @@ struct Args {
     key_file: PathBuf,
     known: Option<PathBuf>,
     poll: Duration,
+    proxy_uid: Option<u32>,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut core, mut uid, mut source, mut kind) = (None, None, None, None);
     let (mut path, mut key, mut known) = (None, None, None);
     let mut poll = Duration::from_millis(500);
+    let mut proxy_uid = None;
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -84,12 +98,20 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 kind = Some(match value()?.as_str() {
                     "file" => Kind::File,
                     "spool" => Kind::Spool,
-                    v => return Err(format!("--kind must be file or spool, got {v:?}")),
+                    "proxy" => Kind::Proxy,
+                    v => return Err(format!("--kind must be file, spool or proxy, got {v:?}")),
                 })
             }
             "--path" => path = Some(PathBuf::from(value()?)),
             "--fingerprint-key-file" => key = Some(PathBuf::from(value()?)),
             "--known-secrets-file" => known = Some(PathBuf::from(value()?)),
+            "--proxy-uid" => {
+                proxy_uid = Some(
+                    value()?
+                        .parse::<u32>()
+                        .map_err(|_| "--proxy-uid must be a number".to_string())?,
+                )
+            }
             "--poll-ms" => {
                 poll = match value()?.parse::<u64>() {
                     Ok(ms) if ms > 0 => Duration::from_millis(ms),
@@ -109,6 +131,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         key_file: key.ok_or_else(|| need("--fingerprint-key-file"))?,
         known,
         poll,
+        proxy_uid,
     })
 }
 
@@ -188,6 +211,7 @@ fn run<S: ccsd_core::log_source::LogSource>(
     core: &MonitorWire,
     detector: Detector,
     source: S,
+    mut after_pass: impl FnMut(&mut Monitor<'_, S>, &Pass) -> Result<(), MonitorError>,
 ) -> ExitCode {
     let mut m = Monitor::new(core, detector, source, a.uid);
     let mut opened = false;
@@ -227,6 +251,10 @@ fn run<S: ccsd_core::log_source::LogSource>(
                         pass.denied.len(),
                         pass.frozen.len()
                     ));
+                }
+                if let Err(e) = after_pass(&mut m, &pass) {
+                    log(&format!("cannot report: {e}"));
+                    return ExitCode::FAILURE;
                 }
                 if pass.bytes == 0 {
                     std::thread::sleep(a.poll);
@@ -277,24 +305,25 @@ fn main() -> ExitCode {
     log(&format!(
         "monitoring {:?} ({}) {}",
         a.source,
-        if a.kind == Kind::File {
-            "file"
-        } else {
-            "spool"
+        match a.kind {
+            Kind::File => "file",
+            Kind::Spool => "spool",
+            Kind::Proxy => "proxy",
         },
         a.path.display()
     ));
     match a.kind {
         Kind::File => {
             let src = FileSource::new(&a.source, &a.path, now_secs(), HELD_LIMIT);
-            run(&a, &core, det, src)
+            run(&a, &core, det, src, |_, _| Ok(()))
         }
+        Kind::Proxy => run_proxy(&a, &core, det),
         Kind::Spool => {
             // The spool directory must exist and be owner-only before the
             // first byte is read. Until it is, the source is unavailable.
             loop {
                 match SpoolSource::open_dir(&a.source, &a.path, now_secs(), HELD_LIMIT) {
-                    Ok(src) => return run(&a, &core, det, src),
+                    Ok(src) => return run(&a, &core, det, src, |_, _| Ok(())),
                     Err(f) => {
                         log(&format!("spool {} cannot be opened: {f}", a.path.display()));
                         let _ = core
@@ -306,4 +335,56 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Bytes the proxy event queue holds before the oldest go (a counted gap).
+const PROXY_QUEUE_BYTES: usize = 1 << 20;
+
+/// The proxy event source: binds the socket, scans what the proxy sends, and
+/// reports the source unavailable while the proxy's connection is down.
+fn run_proxy(a: &Args, core: &MonitorWire, det: Detector) -> ExitCode {
+    let stream = ProxyStream::new(PROXY_QUEUE_BYTES);
+    let link = match proxy_receiver::spawn(&a.path, a.proxy_uid.unwrap_or(a.uid), stream.clone()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ccsd-monitor: cannot listen on {}: {e}", a.path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let src = ProxySource::new(&a.source, stream, now_secs(), HELD_LIMIT);
+    let mut was_down = false;
+    run(a, core, det, src, |m, pass| {
+        // Events that decoded, and only when this pass found no credential:
+        // a hit means a destination could carry one, and it is not echoed.
+        if pass.findings == 0 {
+            for e in m.source().last_events() {
+                log(&format!(
+                    "proxy event: id={} status={} request_bytes={} response_bytes={} destination={}",
+                    e.request_id, e.status, e.request_bytes, e.response_bytes, e.destination
+                ));
+            }
+        }
+        if !pass.gaps.is_empty() {
+            let c = m.source().coverage();
+            log(&format!(
+                "proxy coverage: dropped_events={} dropped_bytes={} malformed={} complete={}",
+                c.dropped_events, c.dropped_bytes, c.malformed_records, c.complete
+            ));
+        }
+        let down = link.is_down();
+        if down != was_down {
+            was_down = down;
+            log(if down {
+                "proxy transport down without a clean shutdown: source unavailable until a proxy connects"
+            } else {
+                "proxy transport connected: source reporting normally"
+            });
+        }
+        if down {
+            m.report(&SourceHealth::Unavailable {
+                reason: SourceFault::Unreadable,
+            })?;
+        }
+        Ok(())
+    })
 }
