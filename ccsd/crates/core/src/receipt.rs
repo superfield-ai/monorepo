@@ -175,6 +175,10 @@ pub struct ReceiptConfig {
     /// Test-only: believe an unsigned or shipper-only acknowledgement.
     #[cfg(feature = "test-defeat-receipt-trust")]
     pub defeat_trust_unsigned_ack: bool,
+    /// Test-only: do not compare the receipt's record hash with core's own
+    /// record. A receipt for an object the store never retained then advances.
+    #[cfg(feature = "test-defeat-receipt-trust")]
+    pub defeat_skip_hash_match: bool,
 }
 
 impl ReceiptConfig {
@@ -195,6 +199,8 @@ impl ReceiptConfig {
             profile,
             #[cfg(feature = "test-defeat-receipt-trust")]
             defeat_trust_unsigned_ack: false,
+            #[cfg(feature = "test-defeat-receipt-trust")]
+            defeat_skip_hash_match: false,
         }
     }
 }
@@ -425,7 +431,9 @@ impl ReceiptTracker {
         }
         match log.record_hash(seq) {
             None => return Err(self.reject(Rejection::UnknownSequence, seq)),
-            Some(h) if h != r.record_hash => return Err(self.reject(Rejection::HashMismatch, seq)),
+            Some(h) if h != r.record_hash && !self.skip_hash_match() => {
+                return Err(self.reject(Rejection::HashMismatch, seq))
+            }
             Some(_) => {}
         }
         if r.retained_at.abs_diff(now) > self.cfg.skew_secs {
@@ -433,6 +441,13 @@ impl ReceiptTracker {
         }
         self.advance(seq, now);
         Ok(seq)
+    }
+
+    fn skip_hash_match(&self) -> bool {
+        #[cfg(feature = "test-defeat-receipt-trust")]
+        return self.cfg.defeat_skip_hash_match;
+        #[cfg(not(feature = "test-defeat-receipt-trust"))]
+        false
     }
 
     /// The shipper's own acknowledgement. Only the development trust takes
