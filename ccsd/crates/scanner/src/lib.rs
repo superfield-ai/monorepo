@@ -394,6 +394,9 @@ pub struct Detector {
     /// plaintext either, so a benign-list review does not create a new place
     /// a secret could sit.
     allow: BTreeSet<Fingerprint>,
+    /// False only in a defeat run: the decoders and the whitespace split are
+    /// off, so only bytes the workload printed raw can match.
+    normalize: bool,
 }
 
 impl Detector {
@@ -405,7 +408,16 @@ impl Detector {
             patterns: Vec::new(),
             entropy: None,
             allow: BTreeSet::new(),
+            normalize: true,
         }
+    }
+
+    /// Test-only: switches normalization off, the way a scanner that reads
+    /// raw bytes only would behave. It shows what normalization prevents. No
+    /// shipped path calls this.
+    pub fn without_normalization(mut self) -> Detector {
+        self.normalize = false;
+        self
     }
 
     /// Adds the reviewed vendor shapes of [`VENDOR_PATTERNS`].
@@ -458,7 +470,12 @@ impl Detector {
 
         let raw = View::identity(input);
         self.scan_view(&raw, &oversize_records, &mut budget, &mut out);
-        if let Some(split) = View::despaced(input) {
+        let split = if self.normalize {
+            View::despaced(input)
+        } else {
+            None
+        };
+        if let Some(split) = split {
             self.scan_view(&split, &oversize_records, &mut budget, &mut out);
         }
         // Known limit: a JSON-escaped secret that contains a space or quote is not attributed (ADR 0006).
@@ -519,6 +536,9 @@ impl Detector {
             }
             if view.encoding == Encoding::Raw {
                 self.unattributed(view, c, out);
+            }
+            if !self.normalize {
+                continue;
             }
             for decoded in decodings(view, c, MIN_MATCH_BYTES, budget) {
                 self.match_windows(&decoded, decoded.encoding, out);

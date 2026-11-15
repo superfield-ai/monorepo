@@ -1125,6 +1125,35 @@ async fn serve_connection(
                 .map(|v| crate::provider_wire::verdict_to_wire(&v))
                 .map_err(DaemonOutcomeError::Refusal)
             }
+            Message::ProviderInspectReport {
+                operation_id,
+                outcome,
+                handle_digest,
+                provider_expires_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let broker_uid = peer.uid;
+                off_worker(rt, move |rt| {
+                    let report = crate::provider_wire::inspect_from_wire(
+                        outcome,
+                        handle_digest,
+                        provider_expires_at,
+                    )?;
+                    rt.record_inspect(broker_uid, operation_id, report)
+                })
+                .await
+                .map(|v| crate::provider_wire::inspect_verdict_to_wire(&v))
+                .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::ProviderRevokeOrdersRequest => {
                 let Some(rt) = runtime.as_ref() else {
                     let _ = send_error(
@@ -1520,6 +1549,7 @@ async fn serve_connection(
             | Message::DbConnectionAuthorized { .. }
             | Message::ProviderMintIntent { .. }
             | Message::ProviderMintVerdict { .. }
+            | Message::ProviderInspectVerdict { .. }
             | Message::ProviderRevokeOrders { .. }
             | Message::ProviderLeases { .. }
             | Message::RotationJobs { .. }

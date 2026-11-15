@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::policy::tests::{policy, request, rule};
 use crate::policy::{Constraints, RuleKind};
-use crate::provider::{MintReport, ProviderGrant, ScopeAssurance};
+use crate::provider::{InspectOutcome, InspectReport, MintReport, ProviderGrant, ScopeAssurance};
 
 const STORE: [u8; 16] = [9; 16];
 const APP: u32 = 1000;
@@ -197,6 +197,8 @@ enum Mode {
     Outage,
     /// Issues, then the answer is lost.
     Timeout,
+    /// The request is lost before it creates anything.
+    TimeoutBeforeCreate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -207,6 +209,7 @@ enum RevokeMode {
 }
 
 struct Token {
+    op: [u8; 16],
     secret: Vec<u8>,
     handle: Vec<u8>,
     expires: u64,
@@ -285,6 +288,9 @@ impl ProviderAdapter for Fake {
         if st.mode == Mode::Outage {
             return Err(ProviderError::NotIssued);
         }
+        if st.mode == Mode::TimeoutBeforeCreate {
+            return Err(ProviderError::Ambiguous);
+        }
         let n = st.tokens.len();
         let now = self.time.load(Ordering::SeqCst);
         let mut expires = now + intent.requested_upstream_secs;
@@ -301,6 +307,7 @@ impl ProviderAdapter for Fake {
             format!("FAKE-PROVIDER-HANDLE-{n}-SYNTHETIC-4c7e").into_bytes()
         };
         st.tokens.push(Token {
+            op: intent.operation_id,
             secret: secret.clone(),
             handle: handle.clone(),
             expires,
@@ -320,6 +327,17 @@ impl ProviderAdapter for Fake {
                 ScopeAssurance::Verified
             },
         })
+    }
+
+    fn inspect(&self, operation_id: &[u8; 16]) -> InspectOutcome {
+        let st = self.state.lock().unwrap();
+        match st.tokens.iter().find(|t| &t.op == operation_id) {
+            Some(t) => InspectOutcome::Issued {
+                handle: Zeroizing::new(t.handle.clone()),
+                provider_expires_at: t.expires,
+            },
+            None => InspectOutcome::NotIssued,
+        }
     }
 
     fn revoke(&self, handle: &[u8], _operation_id: &[u8; 16]) -> RevokeOutcome {
@@ -871,6 +889,236 @@ fn an_ambiguous_mint_blocks_blind_retry_until_its_exposure_ends() {
     // After the exposure window passes, it is reported as expired, not revoked.
     e.advance(301);
     assert!(revoked_by(&rt, ProviderStatus::Expired, id));
+}
+
+/// The id of the one lease an ambiguous mint left.
+fn only_lease(rt: &Runtime) -> [u8; 16] {
+    let l = rt.provider_leases().unwrap();
+    assert_eq!(l.len(), 1);
+    l[0].operation_id
+}
+
+#[test]
+fn inspect_finds_the_lost_credential_orders_its_revocation_and_unblocks_the_session() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Supported);
+    fake.mode(Mode::Timeout);
+    let id = session(&e, &rt, 1);
+    assert!(matches!(
+        issue(&e, &rt, &fake, id, 1, good(300)),
+        Err(IssueError::Unknown { .. })
+    ));
+    fake.mode(Mode::Honest);
+    let op = only_lease(&rt);
+    let secret = fake.all_tokens()[0].0.clone();
+    // Without inspect the token stays live and nobody holds it.
+    assert!(fake.usable(&secret));
+    assert!(rt.pending_revocations(BROKER).unwrap().is_empty());
+
+    let found = fake.inspect(&op);
+    let verdict = rt
+        .record_inspect(BROKER, op, found.report().unwrap())
+        .unwrap();
+    assert_eq!(
+        verdict,
+        InspectVerdict::Revoke {
+            exposure_until: e.now() + 300
+        }
+    );
+    // Core tracks it by digest and expiry, still unknown, and orders the revoke.
+    let l = &rt.provider_leases().unwrap()[0];
+    assert_eq!(l.state, LeaseState::Unknown);
+    assert_eq!(l.provider_expires_at, Some(e.now() + 300));
+    let orders = rt.pending_revocations(BROKER).unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].operation_id, op);
+    // The session stays blocked until the revocation is confirmed.
+    assert_eq!(
+        issue(&e, &rt, &fake, id, 1, good(300)).unwrap_err(),
+        IssueError::Refused(Refusal::Provider(ProviderFault::UnknownOutcomePending))
+    );
+    let InspectOutcome::Issued { handle, .. } = found else {
+        panic!("inspect must find the token")
+    };
+    assert_eq!(fake.revoke(&handle, &op), RevokeOutcome::Confirmed);
+    rt.record_revoke(BROKER, op, RevokeOutcome::Confirmed)
+        .unwrap();
+    assert!(!fake.usable(&secret), "the found token is revoked");
+    assert_eq!(
+        rt.provider_leases().unwrap()[0].revoke,
+        RevokeState::Confirmed
+    );
+    assert!(issue(&e, &rt, &fake, id, 1, good(300)).is_ok());
+    rt.verify_audit().unwrap();
+    // The record survives a crash: still tracked, revoke confirmed.
+    drop(rt);
+    let (rt, _) = e.reopen().unwrap();
+    let l = rt
+        .provider_leases()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.operation_id == op)
+        .unwrap();
+    assert_eq!(l.state, LeaseState::Unknown);
+    assert_eq!(l.revoke, RevokeState::Confirmed);
+    assert_eq!(l.provider_expires_at, Some(1_300));
+    rt.verify_audit().unwrap();
+    assert_no_marker_on_disk(&e, &fake);
+}
+
+#[test]
+fn inspect_closes_the_exposure_when_the_provider_never_created_a_credential() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Supported);
+    fake.mode(Mode::TimeoutBeforeCreate);
+    let id = session(&e, &rt, 1);
+    assert!(matches!(
+        issue(&e, &rt, &fake, id, 1, good(300)),
+        Err(IssueError::Unknown { .. })
+    ));
+    fake.mode(Mode::Honest);
+    let op = only_lease(&rt);
+    // Blocked until inspect answers.
+    assert!(issue(&e, &rt, &fake, id, 1, good(300)).is_err());
+    let verdict = rt
+        .record_inspect(BROKER, op, fake.inspect(&op).report().unwrap())
+        .unwrap();
+    assert_eq!(verdict, InspectVerdict::Closed);
+    let l = &rt.provider_leases().unwrap()[0];
+    assert_eq!(l.state, LeaseState::NotIssued);
+    assert_eq!(l.provider_expires_at, None);
+    assert!(issue(&e, &rt, &fake, id, 1, good(300)).is_ok());
+    // Restart keeps the closed lease and replays cleanly.
+    drop(rt);
+    let (rt, _) = e.reopen().unwrap();
+    assert_eq!(
+        rt.provider_leases()
+            .unwrap()
+            .iter()
+            .find(|l| l.operation_id == op)
+            .unwrap()
+            .state,
+        LeaseState::NotIssued
+    );
+    rt.verify_audit().unwrap();
+}
+
+#[test]
+fn an_inspect_that_learns_nothing_changes_nothing_and_the_exposure_runs_to_its_deadline() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Supported);
+    fake.mode(Mode::Timeout);
+    let id = session(&e, &rt, 1);
+    let _ = issue(&e, &rt, &fake, id, 1, good(300));
+    let op = only_lease(&rt);
+    // The adapter's answer for a failed inspect, and the default of an
+    // adapter that cannot inspect, carry no report.
+    assert!(InspectOutcome::Unknown.report().is_none());
+    assert!(InspectOutcome::Unsupported.report().is_none());
+    assert_eq!(
+        rt.record_inspect(BROKER, op, InspectReport::Unknown),
+        Ok(InspectVerdict::Unknown {
+            exposure_until: e.now() + 300
+        })
+    );
+    let l = &rt.provider_leases().unwrap()[0];
+    assert_eq!(l.state, LeaseState::Unknown);
+    assert_eq!(l.provider_expires_at, Some(e.now() + 300));
+    fake.mode(Mode::Honest);
+    assert!(issue(&e, &rt, &fake, id, 1, good(300)).is_err());
+    rt.deny(RESPONDER, Scope::Session(id)).unwrap();
+    assert!(revoked_by(&rt, ProviderStatus::Pending, id));
+    e.advance(301);
+    assert!(revoked_by(&rt, ProviderStatus::Expired, id));
+}
+
+#[test]
+fn inspect_reports_are_authority_checked_replay_refused_and_never_overwrite_a_credential() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Supported);
+    fake.mode(Mode::Timeout);
+    let id = session(&e, &rt, 1);
+    let _ = issue(&e, &rt, &fake, id, 1, good(300));
+    let op = only_lease(&rt);
+    let found = fake.inspect(&op).report().unwrap();
+    // Another broker, and an operation that does not exist.
+    assert_eq!(
+        rt.record_inspect(BROKER_NOREV, op, found),
+        Err(Refusal::Provider(ProviderFault::UnknownOperation))
+    );
+    assert_eq!(
+        rt.record_inspect(BROKER, [7; 16], found),
+        Err(Refusal::Provider(ProviderFault::UnknownOperation))
+    );
+    // A claimed credential with no digest is malformed.
+    assert_eq!(
+        rt.record_inspect(
+            BROKER,
+            op,
+            InspectReport::Issued {
+                handle_digest: [0; 32],
+                provider_expires_at: 2000
+            }
+        ),
+        Err(Refusal::Provider(ProviderFault::BadRequest))
+    );
+    assert!(rt.record_inspect(BROKER, op, found).is_ok());
+    // A second report cannot swap the handle or close a found credential.
+    assert_eq!(rt.record_inspect(BROKER, op, found), Err(Refusal::Replay));
+    assert_eq!(
+        rt.record_inspect(BROKER, op, InspectReport::NotIssued),
+        Err(Refusal::Replay)
+    );
+    // An accepted lease is not unknown, so inspect has nothing to settle.
+    fake.mode(Mode::Honest);
+    let id2 = session(&e, &rt, 2);
+    let _cred = issue(&e, &rt, &fake, id2, 2, good(300)).unwrap();
+    let accepted = rt
+        .provider_leases()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.state == LeaseState::Accepted)
+        .unwrap();
+    assert_eq!(
+        rt.record_inspect(BROKER, accepted.operation_id, InspectReport::NotIssued),
+        Err(Refusal::Replay)
+    );
+    rt.verify_audit().unwrap();
+}
+
+#[test]
+fn a_found_credential_at_a_provider_that_cannot_revoke_stays_unknown_and_labeled() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Unsupported);
+    fake.mode(Mode::Timeout);
+    let id = session(&e, &rt, 1);
+    let _ = issue_with_adapter(
+        &rt,
+        &fake,
+        BROKER_NOREV,
+        id,
+        mreq("/app/keyb", &["contents:read"], 300),
+        live(&e, 1),
+    );
+    let op = only_lease(&rt);
+    let verdict = rt
+        .record_inspect(BROKER_NOREV, op, fake.inspect(&op).report().unwrap())
+        .unwrap();
+    assert_eq!(
+        verdict,
+        InspectVerdict::Unknown {
+            exposure_until: e.now() + 300
+        }
+    );
+    let l = &rt.provider_leases().unwrap()[0];
+    assert!(l.non_revocable_copy);
+    assert_eq!(l.provider_expires_at, Some(e.now() + 300));
+    assert!(rt.pending_revocations(BROKER_NOREV).unwrap().is_empty());
 }
 
 #[test]

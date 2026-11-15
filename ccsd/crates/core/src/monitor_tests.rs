@@ -1048,3 +1048,9 @@ mod file_source;
 
 #[path = "proxy_source_monitor_tests.rs"]
 mod proxy_source;
+
+#[path = "lag_backpressure_monitor_tests.rs"]
+mod lag_backpressure;
+
+#[path = "encoding_monitor_tests.rs"]
+mod encoding;

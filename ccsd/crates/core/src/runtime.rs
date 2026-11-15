@@ -107,8 +107,8 @@ pub use password_hash::{
     ReleasedHash, HASH_LANES, HASH_MEMORY_KIB, HASH_PASSES, PASSWORD_HASH_PROVIDER,
 };
 pub use provider_ops::{
-    issue_with_adapter, IssueError, LeaseState, LeaseStatus, MintRequest, MintVerdict,
-    ProviderFault, RevokeOrder, RevokeState,
+    issue_with_adapter, InspectVerdict, IssueError, LeaseState, LeaseStatus, MintRequest,
+    MintVerdict, ProviderFault, RevokeOrder, RevokeState,
 };
 pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,

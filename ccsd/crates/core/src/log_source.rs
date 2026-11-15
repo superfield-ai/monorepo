@@ -329,6 +329,9 @@ pub enum Defeat {
     /// Let an event-stream source lose bytes and records without recording
     /// them, the way a queue that drops silently would.
     DropSilently,
+    /// Let a source report fresh while it lags past its threshold, the way a
+    /// monitor that never checks its own lag would.
+    IgnoreLag,
 }
 
 /// The source contract of ADR 0006. An adapter is a compiled-in module, never
@@ -992,7 +995,10 @@ impl LogSource for SpoolSource {
         }
         let lag_bytes = self.held_on_disk(self.cursor);
         let lag_secs = now.saturating_sub(self.last_progress_at);
-        if lag_bytes >= self.held_limit || (lag_bytes > 0 && lag_secs > self.lag_threshold_secs) {
+        if self.defeat != Defeat::IgnoreLag
+            && (lag_bytes >= self.held_limit
+                || (lag_bytes > 0 && lag_secs > self.lag_threshold_secs))
+        {
             return SourceHealth::Stale {
                 lag_bytes,
                 lag_secs,

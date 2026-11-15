@@ -221,6 +221,17 @@ impl ProxyEvent {
     }
 }
 
+/// The answer to [`ProxyStream::offer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Accepted,
+    /// The queue is full of unacknowledged bytes. Nothing was taken and
+    /// nothing was lost: the writer keeps its bytes and tries again.
+    Wait,
+    /// The bytes can never fit this queue.
+    TooLarge,
+}
+
 /// Unread bytes the queue dropped in one push, and the records they touched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DroppedRange {
@@ -262,6 +273,10 @@ struct Inner {
     last_dropped: Option<u8>,
     next_seq: u64,
     silent: bool,
+    /// A pausable queue refuses what does not fit and tells the writer to
+    /// wait. It never drops.
+    pausable: bool,
+    waits: u64,
 }
 
 /// The bounded queue between the proxy (writer) and the source (reader).
@@ -291,19 +306,73 @@ impl ProxyStream {
                 last_dropped: None,
                 next_seq: 0,
                 silent: false,
+                pausable: false,
+                waits: 0,
             })),
         }
+    }
+
+    /// A queue whose writer can be told to wait. [`ProxyStream::offer`]
+    /// refuses what does not fit and drops nothing. The proxy path is not
+    /// pausable: a proxy that waits stalls a workload request.
+    pub fn pausable(capacity: usize) -> ProxyStream {
+        let s = ProxyStream::new(capacity);
+        lock(&s.inner).pausable = true;
+        s
+    }
+
+    /// Offers bytes to the queue. On a pausable queue a full queue answers
+    /// [`Offer::Wait`] and takes nothing. Bytes the reader already
+    /// acknowledged are freed first, so a caught-up reader never makes the
+    /// writer wait. On an unpausable queue this is [`ProxyStream::push`].
+    pub fn offer(&self, bytes: &[u8]) -> Offer {
+        let mut g = lock(&self.inner);
+        if !g.pausable {
+            g.push_bounded(bytes);
+            return Offer::Accepted;
+        }
+        if bytes.len() > g.capacity {
+            return Offer::TooLarge;
+        }
+        if g.buf.len() + bytes.len() > g.capacity {
+            let free = (g.acked.saturating_sub(g.base) as usize).min(g.buf.len());
+            if free > 0 {
+                g.buf.drain(..free);
+                g.base += free as u64;
+            }
+        }
+        if g.buf.len() + bytes.len() > g.capacity {
+            g.waits += 1;
+            return Offer::Wait;
+        }
+        g.buf.extend_from_slice(bytes);
+        Offer::Accepted
+    }
+
+    /// How many times a pausable queue told its writer to wait.
+    pub fn writer_waits(&self) -> u64 {
+        lock(&self.inner).waits
+    }
+
+    /// Bytes held now. Never more than the capacity.
+    pub fn held_bytes(&self) -> usize {
+        lock(&self.inner).buf.len()
     }
 
     /// Appends bytes. Never blocks and never refuses: what does not fit
     /// pushes the oldest bytes out.
     pub fn push(&self, bytes: &[u8]) {
         let mut g = lock(&self.inner);
-        g.buf.extend_from_slice(bytes);
-        if g.buf.len() > g.capacity {
-            let n = g.buf.len() - g.capacity;
-            g.drop_front(n);
+        if g.pausable {
+            // A writer that ignores the wait is a bug in the writer. The
+            // refused bytes are counted, never silently lost.
+            drop(g);
+            if self.offer(bytes) != Offer::Accepted {
+                self.record_transport_loss(1);
+            }
+            return;
         }
+        g.push_bounded(bytes);
     }
 
     /// Appends one typed event.
@@ -352,6 +421,18 @@ impl ProxyStream {
 }
 
 impl Inner {
+    /// Appends in capacity-sized pieces, so a record larger than the queue
+    /// never makes the buffer larger than twice its capacity.
+    fn push_bounded(&mut self, bytes: &[u8]) {
+        for piece in bytes.chunks(self.capacity) {
+            self.buf.extend_from_slice(piece);
+            if self.buf.len() > self.capacity {
+                let n = self.buf.len() - self.capacity;
+                self.drop_front(n);
+            }
+        }
+    }
+
     fn seq(&mut self) -> u64 {
         let s = self.next_seq;
         self.next_seq += 1;
@@ -784,7 +865,10 @@ impl LogSource for ProxySource {
         }
         let lag_bytes = (g.base + g.buf.len() as u64).saturating_sub(self.cursor);
         let lag_secs = now.saturating_sub(self.last_progress_at);
-        if lag_bytes >= self.held_limit || (lag_bytes > 0 && lag_secs > self.lag_threshold_secs) {
+        if self.defeat != Defeat::IgnoreLag
+            && (lag_bytes >= self.held_limit
+                || (lag_bytes > 0 && lag_secs > self.lag_threshold_secs))
+        {
             return SourceHealth::Stale {
                 lag_bytes,
                 lag_secs,
