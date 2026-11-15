@@ -21,6 +21,12 @@
 //!   stops it.
 //! - `defeat_run_without_a_configured_proxy_workload_no_proxy_serves_the_bound_session`:
 //!   the same bind with no `--proxy-workload`: nothing listens.
+//! - `with_http_adapter_the_real_daemon_and_proxy_reach_the_upstream_with_the_credential`:
+//!   the daemon started with `--http-adapter` registers the adapter, and a
+//!   request through its proxy reaches the upstream with the credential in the
+//!   declared header and in no argument, environment variable or file. The
+//!   first test above is its defeat run: the same daemon with the broker as a
+//!   `--pg-broker` and no adapter ends in `NoAdapter` with nothing upstream.
 //! - `a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name`.
 
 use std::collections::BTreeSet;
@@ -237,7 +243,16 @@ fn proxy_file(conf: &Path, broker_uid: u32, listen: SocketAddr, upstream: Socket
 
 /// A created store whose ccsd has `extra` flags, a policy that lets this UID
 /// reach the destination through a broker, and the credential in the vault.
-fn deploy(upstream: SocketAddr, upstream_ca: &PerRunCa, with_proxy: bool) -> Deployment {
+///
+/// With `http_adapter` the broker is registered by `--http-adapter` as an HTTP
+/// broker with the `test-adapter` adapter. Without it the same UID is a
+/// `--pg-broker` of the same provider, which has no HTTP adapter.
+fn deploy(
+    upstream: SocketAddr,
+    upstream_ca: &PerRunCa,
+    with_proxy: bool,
+    http_adapter: bool,
+) -> Deployment {
     let store = private_dir();
     let sock = private_dir();
     let conf = private_dir();
@@ -254,9 +269,23 @@ fn deploy(upstream: SocketAddr, upstream_ca: &PerRunCa, with_proxy: bool) -> Dep
         uid.clone(),
         "--responder".into(),
         uid.clone(),
-        "--pg-broker".into(),
-        format!("{uid}={PROVIDER}"),
     ];
+    if http_adapter {
+        let f = conf.path().join("http-adapter.json");
+        let body = serde_json::json!({
+            "broker_uid": me(),
+            "provider": PROVIDER,
+            "name": "test-adapter",
+            "methods": ["GET", "POST"],
+            "auth_header": "authorization",
+            "auth_prefix": "Bearer ",
+            "max_body": 4096,
+        });
+        std::fs::write(&f, body.to_string()).unwrap();
+        args.extend(["--http-adapter".into(), f.display().to_string()]);
+    } else {
+        args.extend(["--pg-broker".into(), format!("{uid}={PROVIDER}")]);
+    }
     if with_proxy {
         let file = proxy_file(conf.path(), me(), listen, upstream);
         args.extend([
@@ -512,7 +541,7 @@ async fn the_daemon_starts_the_proxy_of_a_bound_workload_restarts_it_and_replace
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = PerRunCa::generate().unwrap();
     let upstream = start_upstream(&ca).await;
-    let d = deploy(upstream.addr, &ca, true);
+    let d = deploy(upstream.addr, &ca, true, false);
     let ca_path = d.conf.path().join("child-ca.pem");
 
     // No session, no proxy: a proxy serves one bound session.
@@ -542,10 +571,11 @@ async fn the_daemon_starts_the_proxy_of_a_bound_workload_restarts_it_and_replace
         contains(&cmdline, hex(&session).as_bytes()),
         "the proxy serves the bound session"
     );
-    // The shipped `ccsd` has no flag that registers an HTTP adapter for a
-    // broker, so core refuses the proxy's authorization (`NoAdapter`) and
-    // nothing reaches the upstream. The request path through a supervised
-    // proxy is proven against an in-process core below.
+    // This daemon registers the broker as a `--pg-broker` and no HTTP adapter,
+    // so core refuses the proxy's authorization (`NoAdapter`) and nothing
+    // reaches the upstream. The same request reaches the upstream when the
+    // daemon registers the adapter with `--http-adapter`: see
+    // `with_http_adapter_the_real_daemon_and_proxy_reach_the_upstream_with_the_credential`.
     let resp = request_through(d.listen, &ca_path).await;
     assert!(
         resp.starts_with("HTTP/1.1 403 Forbidden") && resp.contains("NoAdapter"),
@@ -637,7 +667,7 @@ async fn defeat_run_without_a_configured_proxy_workload_no_proxy_serves_the_boun
     // The same daemon, policy, credential and bind as above, without
     // `--proxy-workload`: nothing starts a proxy, so nothing listens. The
     // first test's request fails the same way if the supervisor skips the spawn.
-    let d = deploy(upstream.addr, &ca, false);
+    let d = deploy(upstream.addr, &ca, false, false);
     ctl_bind(&d.ccsd.socket);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(TcpStream::connect(d.listen).await.is_err());
@@ -703,6 +733,71 @@ fn a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name()
         std::fs::read_dir(store.path()).unwrap().next().is_none(),
         "the refused daemon created a store"
     );
+}
+
+/// The shipped `ccsd` registers the adapter from `--http-adapter`, starts the
+/// real `ccsd-proxy` on a bind, and a request through it reaches the fixture
+/// upstream with the credential in the declared header and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_http_adapter_the_real_daemon_and_proxy_reach_the_upstream_with_the_credential() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca = PerRunCa::generate().unwrap();
+    let upstream = start_upstream(&ca).await;
+    let d = deploy(upstream.addr, &ca, true, true);
+    let ca_path = d.conf.path().join("child-ca.pem");
+    ctl_bind(&d.ccsd.socket);
+    let proxy = supervised_pid(&d.ccsd, 1);
+    let resp = request_through(d.listen, &ca_path).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(
+        resp.contains("upstream-pong") && !resp.contains("NoAdapter"),
+        "{resp}"
+    );
+    {
+        let seen = upstream.received.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one request reached the upstream");
+        let head = String::from_utf8_lossy(&seen[0]).to_ascii_lowercase();
+        assert!(
+            head.lines()
+                .any(|l| l == format!("authorization: bearer {}", SECRET.to_ascii_lowercase())),
+            "the credential is in the declared header: {head}"
+        );
+    }
+    // The credential is in no response, argument, environment variable or file
+    // of the proxy, of ccsd or of the configuration, and in no ccsd log line.
+    assert!(!resp.contains(SECRET));
+    assert!(
+        !process_leaks(proxy),
+        "credential in the proxy's argv or environment"
+    );
+    assert!(
+        !process_leaks(d.ccsd.child.id()),
+        "credential in ccsd's argv or environment"
+    );
+    assert_eq!(
+        std::fs::read(format!("/proc/{proxy}/environ"))
+            .unwrap()
+            .len(),
+        0
+    );
+    for (path, bytes) in files_under(d.conf.path()) {
+        assert!(
+            !contains(&bytes, SECRET.as_bytes()),
+            "credential in {}",
+            path.display()
+        );
+    }
+    let ca_pem = std::fs::read_to_string(&ca_path).unwrap();
+    assert!(ca_pem.contains("BEGIN CERTIFICATE") && !ca_pem.contains("PRIVATE KEY"));
+    let out = d.ccsd.stop();
+    assert!(!contains(out.as_bytes(), SECRET.as_bytes()));
+    for (path, bytes) in files_under(d.store.path()) {
+        assert!(
+            !contains(&bytes, SECRET.as_bytes()),
+            "plaintext credential in {}",
+            path.display()
+        );
+    }
 }
 
 // ---- the request path through a supervised proxy, against an in-process core --
