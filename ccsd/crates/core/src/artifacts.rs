@@ -258,6 +258,9 @@ mod tests {
         let mut bins: Vec<&str> = toml
             .split("[[bin]]")
             .skip(1)
+            // A [[bin]] with required-features is a test-only fixture. It is
+            // never shipped, so it must not be in the release manifest.
+            .filter(|b| !b.lines().any(|l| l.starts_with("required-features")))
             .filter_map(|b| b.lines().find_map(|l| l.strip_prefix("name = \"")))
             .filter_map(|l| l.strip_suffix('"'))
             .collect();
