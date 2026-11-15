@@ -129,6 +129,18 @@ pub enum Action {
     /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
     /// is the development trust of the shipper's own acknowledgement.
     ReceiptTrust = 53,
+    // Audit actions 60 to 63: writer fencing (ADR 0025). 54 to 59 belong to
+    // other features.
+    /// A step of the writer fencing state machine, or accepted evidence.
+    /// `detail` binds the step tag, never a key or a signature.
+    FenceStep = 60,
+    /// Fencing evidence refused. The outcome is 180 plus the reason.
+    FenceRefused = 61,
+    /// `unfenced_activation`: a residual dual-writer window opened. Outcome 1.
+    /// `detail` is the digest of the exception's end condition.
+    UnfencedActivation = 62,
+    /// Something carrying the old incarnation was refused after activation.
+    OldIncarnationRejected = 63,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

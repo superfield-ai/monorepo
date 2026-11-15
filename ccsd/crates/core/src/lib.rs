@@ -44,6 +44,7 @@ pub mod daemon;
 pub mod fastenv_source;
 pub mod fastenv_token;
 pub mod fastenv_watch;
+pub mod fencing;
 pub mod file_source;
 pub mod http_adapter;
 pub mod journal;
