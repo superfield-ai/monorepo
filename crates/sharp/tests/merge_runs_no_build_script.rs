@@ -80,6 +80,7 @@ impl CheckRunner for FakeSandbox {
         Box::pin(async {
             Ok(CargoOutput {
                 success: true,
+                code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
             })
