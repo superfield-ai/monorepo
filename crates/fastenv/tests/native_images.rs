@@ -17,7 +17,7 @@
 //! Evidence tier: grant evidence from an unprotected developer host, advisory.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[path = "support/launcher.rs"]
 mod launcher_rule;
