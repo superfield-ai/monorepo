@@ -13,7 +13,8 @@ use crate::binding::BindFault;
 use crate::policy::{Denial, PolicyError};
 use crate::runtime::code_map;
 use crate::runtime::{
-    AppJwtFault, MonitorFault, ProviderFault, ProxyFault, Refusal, RotationFault, State,
+    AppJwtFault, MonitorFault, OverlapShortfall, ProviderFault, ProxyFault, Refusal, RotationFault,
+    State,
 };
 use crate::vault::VaultFault;
 
@@ -93,13 +94,16 @@ fn rotation_faults() -> Vec<RotationFault> {
         RetryForbidden,
         WrongStep,
         NotTier2,
+        OverlapCapMissing,
+        OverlapCapTooLarge,
     ];
     for f in &all {
         match f {
             Unsupported | ConcurrentRotation | UnknownJob | UnknownLease | BadState
             | StepPending | UnexpectedReport | TierNotSupported | BadDeadline | TooManyJobs
             | Late | NotAbortable | NoCandidate | CandidateMissing | LeasesOutstanding
-            | RetryExhausted | RetryForbidden | WrongStep | NotTier2 => {}
+            | RetryExhausted | RetryForbidden | WrongStep | NotTier2 | OverlapCapMissing
+            | OverlapCapTooLarge => {}
         }
     }
     all
@@ -205,6 +209,13 @@ fn every_refusal() -> Vec<Refusal> {
     v.extend(monitor_faults().into_iter().map(Refusal::Monitor));
     v.extend(app_jwt_faults().into_iter().map(Refusal::AppJwt));
     v.extend(rotation_faults().into_iter().map(Refusal::Rotation));
+    v.push(Refusal::OverlapShort(OverlapShortfall {
+        lease: [1; 16],
+        residual_secs: 9,
+        cap_secs: 3,
+        shortfall_secs: 6,
+        advice: "x",
+    }));
     v.extend(approval_faults().into_iter().map(Refusal::Approval));
     // Exhaustive: a new variant is a compile error here until it is listed.
     for r in &v {
@@ -236,6 +247,7 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::Provider(_)
             | Refusal::AppJwt(_)
             | Refusal::Rotation(_)
+            | Refusal::OverlapShort(_)
             | Refusal::Approval(_)
             | Refusal::DevelopmentOnly
             | Refusal::Unavailable => {}
@@ -316,7 +328,10 @@ fn the_family_counts_match_the_fault_enums() {
         code_map::ROTATION_COUNT,
         "RotationFault grew: raise ROTATION_COUNT and check the ranges"
     );
-    assert_eq!(rotation_faults().len() as u16, code_map::ROTATION_COUNT);
+    assert_eq!(
+        rotation_faults().len() as u16,
+        code_map::ROTATION_COUNT + code_map::ROTATION_OVERLAP_COUNT
+    );
     assert_eq!(
         ApprovalFault::PossessionMissing as u16 + 1,
         code_map::APPROVAL_COUNT,
@@ -338,6 +353,9 @@ fn the_family_counts_match_the_fault_enums() {
         assert!(
             (code_map::ROTATION_BASE..code_map::ROTATION_BASE + code_map::ROTATION_COUNT)
                 .contains(&c)
+                || (code_map::ROTATION_OVERLAP_BASE
+                    ..code_map::ROTATION_OVERLAP_BASE + code_map::ROTATION_OVERLAP_COUNT)
+                    .contains(&c)
         );
     }
     for f in proxy_faults() {
@@ -362,7 +380,7 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 25] = [
+    let pins: [(Refusal, u16); 27] = [
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
@@ -387,6 +405,8 @@ fn the_published_codes_are_pinned() {
         (Refusal::Rotation(RotationFault::RetryForbidden), 96),
         (Refusal::Rotation(RotationFault::WrongStep), 97),
         (Refusal::Rotation(RotationFault::NotTier2), 98),
+        (Refusal::Rotation(RotationFault::OverlapCapMissing), 70),
+        (Refusal::Rotation(RotationFault::OverlapCapTooLarge), 71),
         (Refusal::Unavailable, 99),
     ];
     for (r, c) in pins {

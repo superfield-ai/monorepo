@@ -300,11 +300,13 @@ mod tests {
                 path: "/db/app".into(),
                 lease: Some([9; 16]),
                 deadline_secs: 600,
+                overlap_secs: 300,
             },
             Message::RotationStart {
                 path: "/db/app".into(),
                 lease: None,
                 deadline_secs: 1,
+                overlap_secs: 1,
             },
             Message::RotationAdvance {
                 job_id: [3; 16],

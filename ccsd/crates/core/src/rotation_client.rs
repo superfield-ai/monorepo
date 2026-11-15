@@ -48,11 +48,13 @@ impl ProviderClient {
         path: &str,
         lease: Option<[u8; 16]>,
         deadline_secs: u64,
+        overlap_secs: u64,
     ) -> Result<w::RotationJobWire, WireError> {
         job_of(self.call(Message::RotationStart {
             path: path.to_string(),
             lease,
             deadline_secs,
+            overlap_secs,
         })?)
     }
 

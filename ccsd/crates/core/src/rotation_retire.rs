@@ -42,7 +42,49 @@ pub struct OutstandingLease {
     pub credential_known: bool,
 }
 
+/// What an activation refused for: the lease whose provider expiry outlives
+/// the overlap cap by the most. Core only reads the expiry from the lease
+/// record, it never shortens one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapShortfall {
+    /// The operation id of the lease or token.
+    pub lease: [u8; 16],
+    /// Seconds the provider may still honor it.
+    pub residual_secs: u64,
+    pub cap_secs: u64,
+    pub shortfall_secs: u64,
+    /// What the operator does next.
+    pub advice: &'static str,
+}
+
+pub const OVERLAP_ADVICE: &str =
+    "wait until the residual lifetime is within the overlap cap, or use the explicit emergency procedure";
+
 impl Inner {
+    /// The outstanding lease of the job's old version whose residual lifetime
+    /// exceeds the job's overlap cap by the most, or `None` when every
+    /// residual is within it.
+    pub(super) fn overlap_shortfall(&self, job: &Job, now: u64) -> Option<OverlapShortfall> {
+        #[cfg(test)]
+        if self.cfg.defeat_rotation_overlap {
+            return None;
+        }
+        self.leases
+            .iter()
+            .filter_map(|(op, l)| {
+                let residual = self.lease_outstanding(job, l, now)?.saturating_sub(now);
+                let shortfall = residual.checked_sub(job.overlap_secs).filter(|s| *s > 0)?;
+                Some(OverlapShortfall {
+                    lease: *op,
+                    residual_secs: residual,
+                    cap_secs: job.overlap_secs,
+                    shortfall_secs: shortfall,
+                    advice: OVERLAP_ADVICE,
+                })
+            })
+            .max_by_key(|o| (o.shortfall_secs, std::cmp::Reverse(o.lease)))
+    }
+
     /// Test-only: the outstanding-lease check is skipped.
     #[cfg(test)]
     fn defeat_rotation_outstanding(&self) -> bool {

@@ -614,7 +614,15 @@ impl World {
     }
 
     fn start_job(&self) -> (String, BTreeMap<String, String>) {
-        let o = self.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+        let o = self.ctl(&[
+            "rotation",
+            "start",
+            PATH,
+            "--deadline-secs",
+            "600",
+            "--overlap-secs",
+            "3600",
+        ]);
         let (out, err) = text(&o);
         assert!(o.status.success(), "rotation start: {out}{err}");
         let f = fields(&out);
@@ -980,7 +988,15 @@ fn unauthorized_actor(defeat: bool) -> Result<(), String> {
     o.broker = None;
     o.defeat_policy = defeat;
     let w = World::new(o);
-    let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+    let r = w.ctl(&[
+        "rotation",
+        "start",
+        PATH,
+        "--deadline-secs",
+        "600",
+        "--overlap-secs",
+        "3600",
+    ]);
     let (out, err) = text(&r);
     if r.status.success() {
         return Err(format!("a non-administrator started a job: {out}"));
@@ -1026,7 +1042,15 @@ fn an_authorize_only_policy_has_no_rotate_rule() {
     o.broker = None;
     let w = World::new(o);
     // This UID is an administrator. Policy has no Rotate rule for it.
-    let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+    let r = w.ctl(&[
+        "rotation",
+        "start",
+        PATH,
+        "--deadline-secs",
+        "600",
+        "--overlap-secs",
+        "3600",
+    ]);
     let (out, err) = text(&r);
     assert_eq!(r.status.code(), Some(1), "{out}{err}");
     assert!(
@@ -1048,7 +1072,15 @@ fn a_second_job_for_one_path_is_refused() {
     o.broker = None;
     let w = World::new(o);
     let (job, _) = w.start_job();
-    let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+    let r = w.ctl(&[
+        "rotation",
+        "start",
+        PATH,
+        "--deadline-secs",
+        "600",
+        "--overlap-secs",
+        "3600",
+    ]);
     assert_eq!(r.status.code(), Some(1));
     assert!(text(&r).1.contains("ConcurrentRotation"), "{:?}", text(&r));
     // One job, unchanged.
@@ -1105,7 +1137,15 @@ fn a_provider_that_is_not_on_the_rotation_flag_is_unsupported() {
     o.rotation_providers = &[OTHER_PROV];
     o.broker = None;
     let w = World::new(o);
-    let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+    let r = w.ctl(&[
+        "rotation",
+        "start",
+        PATH,
+        "--deadline-secs",
+        "600",
+        "--overlap-secs",
+        "3600",
+    ]);
     assert_eq!(r.status.code(), Some(1));
     assert!(
         text(&r).1.contains("Rotation(Unsupported)"),
@@ -1178,7 +1218,15 @@ fn a_tier_2_secret_cannot_exist_to_be_rotated() {
     o.broker = None;
     let w = World::new(o);
     assert!(w.import_err.contains("UnsupportedTier"), "{}", w.import_err);
-    let r = w.ctl(&["rotation", "start", PATH, "--deadline-secs", "600"]);
+    let r = w.ctl(&[
+        "rotation",
+        "start",
+        PATH,
+        "--deadline-secs",
+        "600",
+        "--overlap-secs",
+        "3600",
+    ]);
     assert_eq!(r.status.code(), Some(1));
     assert!(text(&r).1.contains("NoSuchSecret"), "{:?}", text(&r));
     assert!(w.journal_steps().is_empty());
@@ -1209,7 +1257,15 @@ fn an_administrator_aborts_a_job_before_activation() {
     assert_eq!(w.journal_steps().len(), 2);
     // A new job for the path may start now that the first is terminal.
     assert!(w
-        .ctl(&["rotation", "start", PATH, "--deadline-secs", "600"])
+        .ctl(&[
+            "rotation",
+            "start",
+            PATH,
+            "--deadline-secs",
+            "600",
+            "--overlap-secs",
+            "3600"
+        ])
         .status
         .success());
 }
