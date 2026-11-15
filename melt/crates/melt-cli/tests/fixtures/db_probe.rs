@@ -126,8 +126,11 @@ fn main() {
     let mut exit = 0;
     for prefix in std::iter::once("").chain(more.split(',').filter(|p| !p.is_empty())) {
         let want = std::env::var(format!("{prefix}MELT_DB_USER")).ok();
+        // `PROBE_ANY_USER` is set for a rotated credential: the endpoint's role is a logical name, and the server
+        // says which login of the pair it is (`melt-deploy-starts-pg-broker-in-rotation-mode`).
+        let any = std::env::var_os("PROBE_ANY_USER").is_some();
         let (result, code) = match query_user(prefix) {
-            Ok(u) if Some(u.as_str()) == want.as_deref() => (format!("user={u}"), 0),
+            Ok(u) if any || Some(u.as_str()) == want.as_deref() => (format!("user={u}"), 0),
             Ok(u) => (format!("user={u}"), 2),
             Err(e) => (format!("error={e}"), 3),
         };

@@ -44,6 +44,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) mod backup;
+pub(crate) mod pg_rotation;
 pub(crate) mod plan;
 pub(crate) mod snapshot;
 
@@ -674,6 +675,9 @@ pub struct Spec {
     pub telemetry: Option<TelemetrySpec>,
     /// A labeled database snapshot before the guarded jobs. Legacy launcher only.
     pub snapshot: Option<SnapshotSpec>,
+    /// ccsd-managed database credentials: a blue and green login pair CCSD rotates, which `melt deploy` provisions and
+    /// whose broker it starts in rotation mode. Empty is today's deploy.
+    pub pg_rotation: Vec<pg_rotation::PgRotationSpec>,
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
@@ -1733,6 +1737,10 @@ impl Spec {
         let jobs = list(f.get("jobs"), true)?;
         let services = list(f.get("services"), false)?;
         let snapshot = f.get("snapshot").map(parse_snapshot).transpose()?;
+        let pg_rotation = match f.get("pg_rotation") {
+            None => Vec::new(),
+            Some(v) => pg_rotation::parse_list(v)?,
+        };
         f.done()?;
         if services.is_empty() {
             return Err("deploy spec: at least one service is required".into());
@@ -1911,6 +1919,8 @@ impl Spec {
                 }
             }
         }
+        let all: Vec<&Workload> = jobs.iter().chain(&services).collect();
+        pg_rotation::check_against_workloads(&pg_rotation, &all)?;
         let spec = Spec {
             release,
             root,
@@ -1923,6 +1933,7 @@ impl Spec {
             queue_api,
             telemetry,
             snapshot,
+            pg_rotation,
         };
         spec.order()?;
         spec.check_snapshot()?;
@@ -3052,6 +3063,9 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         return crate::native_deploy::deploy(spec);
     }
     let mut lines: Vec<String> = Vec::new();
+    // The broker it starts is the one the workloads' own checks look for, so it runs first. A spec with no
+    // `pg_rotation:` is untouched.
+    lines.extend(pg_rotation::ensure(spec)?);
     let hold = open_runtime(spec, true)?;
     let rt = hold.rt();
     lines.push(format!("launcher tier: {}", rt.tier()));
@@ -3314,6 +3328,12 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 
 /// `melt deploy stop <spec>`: stop every service the spec names. Volumes, secrets, and records stay.
 pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
+    let mut lines = stop_workloads(spec)?;
+    lines.extend(pg_rotation::stop(spec));
+    Ok(lines)
+}
+
+fn stop_workloads(spec: &Spec) -> Result<Vec<String>, String> {
     if spec.provider.is_some() {
         return crate::native_deploy::stop(spec);
     }

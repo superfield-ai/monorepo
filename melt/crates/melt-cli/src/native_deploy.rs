@@ -1574,6 +1574,11 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     };
     // A snapshot's brokers and each workload's are checked before any change, so a deploy whose snapshot cannot be
     // taken or whose workload has no broker changes nothing.
+    // A declared rotation broker is started here, ahead of the check that looks for it.
+    let pg_rotation_lines = match crate::deploy::pg_rotation::ensure(spec) {
+        Ok(l) => l,
+        Err(e) => return Ok(refused(vec![e])),
+    };
     let mut brokers = snapshot::native_broker_refusals(spec);
     brokers.extend(database_broker_refusals(spec));
     brokers.extend(scram_verifier_socket_refusals(spec));
@@ -1612,6 +1617,7 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
             })
             .collect()
     };
+    lines.splice(0..0, pg_rotation_lines);
     if !want.services.is_empty() {
         // Refuse before the layouts are imported, so a refused spec sends nothing anywhere.
         match Deployer::new(&backend, path, options(spec)).preflight(&want, state.as_ref()) {

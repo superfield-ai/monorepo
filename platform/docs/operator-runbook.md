@@ -246,27 +246,39 @@ Evidence: the next `superfield-platform backup` signs a manifest that the new pu
 
 5. The database password, through CCSD. Feature `platform-database-password-rotation-through-ccsd`. Platform holds no database password (`architecture.md`, "The database password comes from CCSD"). CCSD holds it, and the CCSD Postgres broker logs in with it. A Postgres role has one password, so CCSD rotates a blue and green pair of login roles that share one group role (CCSD ADR 0014). Rotation changes which login is active and its password, and retires the other. Platform's connection settings do not change.
 
-Once, with the database owner's own tools (not part of any rotation). Do these in the application database, after the seed:
+`melt deploy` sets this up (feature `melt-deploy-starts-pg-broker-in-rotation-mode`, `melt/docs/design/deploy.md`, "Rotating a database password"). Before the first deploy, the operator does what only the operator can do:
 
-```sql
--- the administrator that rotation uses: CREATEROLE, never a superuser
-create role $ADMIN login createrole password '<password>';
--- the group holds every privilege Platform needs. The pair holds none of its own.
-create role $GROUP nologin in role platform_app;
-create role $BLUE login password '<password>' in role $GROUP;
-create role $GREEN nologin in role $GROUP;
-grant $BLUE, $GREEN, $GROUP to $ADMIN with admin option;
-comment on role $BLUE is 'ccsd v1 active';
--- the seed's role owns Platform's tables, so the group needs grants on them. Skip audit_log: platform_app keeps its own.
-grant select, insert, update, delete on <each public table except audit_log> to $GROUP;
-grant usage, select on <each public sequence except audit_log_id_seq> to $GROUP;
-```
-
-Import the active login and the administrator into CCSD on standard input, never as arguments. The entry for Platform is `<login>:<password>`. Apply a policy with a `rotate` rule for the operator's UID on `$PATH_DB` and an `authorize` rule for `/platform/**`. Start `ccsd` with `--rotation-provider` for the provider, and start the broker with the rotation flags (`--rotation-admin-path`, `--rotation-admin-role`, `--rotation-admin-owner-uid`, `--rotation-group`, `--rotation-blue`, `--rotation-green`; `ccsd/crates/core/src/bin/ccsd-pg-broker.rs`).
+- Starts `ccsd` with the deploying UID as `--admin`, `--pg-broker UID=PROVIDER` and `--rotation-provider PROVIDER`.
+- Applies a policy with a `rotate` rule for the workload's UID on `$PATH_DB`, and an `authorize` rule for `/platform/**` (the login's path, the administrator's path and the Postgres administrator's own path).
+- Imports the Postgres administrator's password into CCSD on standard input, and starts that administrator's broker on the application database. `melt init-host` reaches Postgres the same way.
 
 ```sh
-ccsd-ctl --socket $CCSD_SOCKET vault import --path $PATH_DB --owner-uid $UID --tier 1 --provider $PROVIDER
+ccsd-ctl --socket $CCSD_SOCKET vault import --path $PATH_PG_ADMIN --owner-uid $UID --tier 1 --provider $PROVIDER
 ```
+
+Then declare the rotation in the deploy spec, next to the `database` entry Platform names. `role` is the logical name Platform puts in its startup, not a Postgres role.
+
+```yaml
+pg_rotation:
+  - role: platform
+    database: superfield_app
+    broker: { endpoint: /var/lib/ccsd/platform/pg, socket: 5432 } # the endpoint of Platform's database entry
+    admin: { role: postgres, endpoint: /var/lib/ccsd/platform/pg-admin, socket: 5432 }
+    ccsd_socket: /run/ccsd/core.sock
+    upstream: '127.0.0.1:5432'
+    path: /platform/db # the active login, `<login>:<password>`
+    admin_path: /platform/db-admin
+    member_of: [platform_app] # the group holds every privilege Platform needs. The pair holds none of its own.
+    grant_tables: { except_tables: [audit_log], except_sequences: [audit_log_id_seq] }
+```
+
+```sh
+melt deploy $SPEC
+```
+
+The first deploy makes the rotation administrator (`CREATEROLE`, never a superuser), the group role and the blue and green logins in one transaction, as the Postgres administrator through its broker. It generates the active login's password and the administrator's, puts each in CCSD's vault, and gives Postgres only a SCRAM verifier. It then binds a CCSD session and starts `ccsd-pg-broker` with the rotation flags (`--rotation-admin-path`, `--rotation-admin-role`, `--rotation-admin-owner-uid`, `--rotation-group`, `--rotation-blue`, `--rotation-green`) on the declared endpoint. A later deploy finds the four roles and a listening broker, so it provisions nothing and resets no password. A part of the role set with the rest missing is refused by the name of the missing role. `melt deploy stop` ends the broker.
+
+Evidence: `melt deploy` prints `pg_rotation <role>: provisioned` and `started ccsd-pg-broker in rotation mode`. A second deploy prints `so nothing was provisioned` and `a broker already listens`.
 
 To rotate, run each step and wait for it. `rotation show` prints the job's `state`, `in_flight` and `provider_status`.
 
@@ -285,11 +297,11 @@ Evidence: after `stage`, `show` says `staged` with `in_flight none`. After `cana
 
 A rotation that fails leaves the old password active. A refused stage (the administrator cannot alter the pair) ends `failed` with no candidate. A failed canary ends `failed`, and the broker retires the candidate. A connection cut during stage ends `outcome_unknown`, so run `ccsd-ctl --socket $CCSD_SOCKET rotation reconcile $JOB`, which asks Postgres and never repeats the stage. In each case the credential CCSD issues still logs in, and Platform keeps serving. To stop a job before `activate`, run `ccsd-ctl --socket $CCSD_SOCKET rotation abort $JOB`.
 
-`platform/tests/db_password_rotation.rs` runs these commands with Platform's real API server and seed, a real Postgres, and the real `ccsd`, `ccsd-pg-broker` and `ccsd-ctl`. It shows the rotation, a second rotation back to the first login, a stage failure and a canary failure that each leave the old password active with Platform serving and a repository created through the API, and a scan that finds none of the old, administrator or new password in CCSD's store, its socket directory, Platform's data directory and log, the argv and environment of `ccsd`, the broker and Platform, or any `ccsd-ctl` output (with a positive control). Its defeat run skips `retire` and shows the old password still logs in. Evidence tier: advisory.
+`melt/crates/melt-cli/tests/deploy_pg_rotation.rs` runs the deploy of this step with a real Postgres, the real `ccsd`, `ccsd-pg-broker` and `ccsd-ctl`, and one rotation, with the app serving before and after. Its defeat run drops the role pair and shows the rotation fail with the old login still issued. `platform/tests/db_password_rotation.rs` runs the rotation commands below with Platform's real API server and seed, a real Postgres, and the real `ccsd`, `ccsd-pg-broker` and `ccsd-ctl`. It shows the rotation, a second rotation back to the first login, a stage failure and a canary failure that each leave the old password active with Platform serving and a repository created through the API, and a scan that finds none of the old, administrator or new password in CCSD's store, its socket directory, Platform's data directory and log, the argv and environment of `ccsd`, the broker and Platform, or any `ccsd-ctl` output (with a positive control). Its defeat run skips `retire` and shows the old password still logs in. Evidence tier: advisory.
 
 **Not proven:** one host UID is administrator, broker, workload and test. One Postgres version, and a plaintext loopback upstream (the TLS upstream is not run). Retire stops new logins as the old role. A session already open on it is not ended, so a connection Platform holds open keeps its old credential until it closes (CCSD ADR 0014, section 6). The test does not hold a Platform connection open across a retire, so the effect on one is not proven.
 
-**Not built:** `melt deploy` does not start the broker in rotation mode or provision the role pair and the administrator entry, so an operator or a supervisor does it as above. Scheduled rotation exists in CCSD (`ccsd-m6-scheduled-rotation`), and no daemon calls its tick yet, so rotation here is run by hand. This is a gap, and no plan feature covers it.
+**Not built:** a broker's CCSD session lasts 60 seconds unless CCSD's fastenv watcher renews it, and nothing renews a broker that `melt deploy` starts, so it serves for that long (CCSD ADR 0013, "Not implemented"). This is a gap, and no plan feature covers it. The CCSD daemon can tick a scheduled rotation (`--rotation-schedule`, `--rotation-adapter`, `--rotation-tick-ms`). `melt deploy` does not write a schedule, so the operator passes those flags to `ccsd`. The broker runs as the deploying UID, so a separate broker UID is not built.
 
 ## Probe the edge from outside
 
