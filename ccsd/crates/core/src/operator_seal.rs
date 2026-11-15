@@ -57,6 +57,7 @@ const OP_REVOKE: u8 = 4;
 const OP_SEAL: u8 = 5;
 const OP_UNSEAL: u8 = 6;
 const OP_PING: u8 = 7;
+const OP_REGISTER_RESTORE: u8 = 8;
 
 fn status_of(e: SealError) -> u8 {
     match e {
@@ -64,6 +65,7 @@ fn status_of(e: SealError) -> u8 {
         SealError::AuthorizationDenied => 2,
         SealError::InvalidBinding => 3,
         SealError::CorruptBlob => 4,
+        SealError::DuplicateEnrollment => 5,
     }
 }
 
@@ -72,6 +74,7 @@ fn error_of(status: u8) -> SealError {
         2 => SealError::AuthorizationDenied,
         3 => SealError::InvalidBinding,
         4 => SealError::CorruptBlob,
+        5 => SealError::DuplicateEnrollment,
         _ => SealError::Unavailable,
     }
 }
@@ -225,7 +228,14 @@ impl SealService {
                 let store: [u8; 16] = f.fixed().map_err(bad)?;
                 let inc = f.u64().map_err(bad)?;
                 f.finish().map_err(bad)?;
-                self.register(op == OP_REBIND, instance, store, inc)
+                self.register(op == OP_REBIND, instance, store, inc, None)
+            }
+            OP_REGISTER_RESTORE => {
+                let store: [u8; 16] = f.fixed().map_err(bad)?;
+                let inc = f.u64().map_err(bad)?;
+                let prior: [u8; 16] = f.fixed().map_err(bad)?;
+                f.finish().map_err(bad)?;
+                self.register(false, instance, store, inc, Some(prior))
             }
             OP_REVOKE => {
                 f.finish().map_err(bad)?;
@@ -252,12 +262,20 @@ impl SealService {
         }
     }
 
+    /// One unrevoked instance holds a store at an incarnation (ADR 0022 item 4).
+    /// A register or rebind is refused with `DuplicateEnrollment` while another
+    /// unrevoked instance holds the same store at an equal or later incarnation.
+    /// A restore (`prior` set) names the old store's instance, which must be
+    /// registered, unrevoked and bound to the same store at an earlier
+    /// incarnation. It revokes the abandoned instances of an earlier attempt at
+    /// the same incarnation, then registers, in one save (ADR 0029 item 5).
     fn register(
         &self,
         rebind: bool,
         instance: [u8; 16],
         store_id: [u8; 16],
         incarnation: u64,
+        prior: Option<[u8; 16]>,
     ) -> Result<Vec<Value>, SealError> {
         let mut reg = self.registry.lock().map_err(|_| SealError::Unavailable)?;
         let before = reg.get(&instance).copied();
@@ -277,6 +295,43 @@ impl SealService {
             }
             _ => {}
         }
+        let holders: Vec<([u8; 16], Registration)> = reg
+            .iter()
+            .filter(|(id, r)| {
+                **id != instance
+                    && !r.revoked
+                    && r.store_id == store_id
+                    && r.incarnation >= incarnation
+            })
+            .map(|(id, r)| (*id, *r))
+            .collect();
+        let mut abandoned = Vec::new();
+        if !self.defeat() && !holders.is_empty() {
+            let Some(prior) = prior else {
+                return Err(SealError::DuplicateEnrollment);
+            };
+            let opens = reg.get(&prior).is_some_and(|p| {
+                !p.revoked && p.store_id == store_id && p.incarnation < incarnation
+            });
+            if !opens {
+                return Err(SealError::DuplicateEnrollment);
+            }
+            // Only an earlier attempt at this very incarnation is replaced.
+            if holders.iter().any(|(_, r)| r.incarnation != incarnation) {
+                return Err(SealError::DuplicateEnrollment);
+            }
+            abandoned = holders;
+        }
+        let snapshot = reg.clone();
+        for (id, r) in &abandoned {
+            reg.insert(
+                *id,
+                Registration {
+                    revoked: true,
+                    ..*r
+                },
+            );
+        }
         reg.insert(
             instance,
             Registration {
@@ -286,10 +341,7 @@ impl SealService {
             },
         );
         if let Err(e) = self.save(&reg) {
-            match before {
-                Some(b) => reg.insert(instance, b),
-                None => reg.remove(&instance),
-            };
+            *reg = snapshot;
             return Err(e);
         }
         Ok(vec![])
@@ -556,6 +608,26 @@ impl OperatorSeal {
         self.rpc(
             OP_REGISTER,
             vec![codec::bytes(&store_id), codec::uint(incarnation)],
+        )
+        .map(|_| ())
+    }
+
+    /// Registers this instance for `store_id` at `incarnation` as a restore
+    /// from `prior`, the old store's instance. It replaces an earlier attempt's
+    /// instance at the same incarnation (ADR 0029).
+    pub fn register_restore(
+        &self,
+        store_id: [u8; 16],
+        incarnation: u64,
+        prior: [u8; 16],
+    ) -> Result<(), SealError> {
+        self.rpc(
+            OP_REGISTER_RESTORE,
+            vec![
+                codec::bytes(&store_id),
+                codec::uint(incarnation),
+                codec::bytes(&prior),
+            ],
         )
         .map(|_| ())
     }
