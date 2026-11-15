@@ -162,7 +162,7 @@ fn erase_outcomes(cfg: &Config) -> Vec<u16> {
 /// The old instance with its real binding: what a copy of the old vault needs.
 fn old_instance_seals(e: &Env) -> bool {
     let inst = operator_seal::load_instance(&e.store(), false).unwrap();
-    let seal = OperatorSeal::connect_unix(&e.socket(), inst).unwrap();
+    let seal = OperatorSeal::connect_unix(&e.socket(), inst, unsafe { libc::getuid() }).unwrap();
     let binding = Binding {
         store_id: STORE,
         store_incarnation: 1,
@@ -214,7 +214,7 @@ fn a_dead_seal_service_leaves_the_source_erased_with_no_receipt_until_the_revoke
     tgt.migrate_activate(ADMIN, &receipt).unwrap();
     assert!(!old_instance_seals(&e), "the old instance seals nothing");
     let inst = operator_seal::load_instance(&e.store(), false).unwrap();
-    let probe = OperatorSeal::connect_unix(&e.socket(), inst).unwrap();
+    let probe = OperatorSeal::connect_unix(&e.socket(), inst, unsafe { libc::getuid() }).unwrap();
     assert_eq!(probe.confirm_revoked(), Ok(true));
 }
 
