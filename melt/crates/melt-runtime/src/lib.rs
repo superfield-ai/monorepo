@@ -66,6 +66,7 @@ pub mod testchild;
 pub mod testmail;
 pub mod testpg;
 pub mod testreap;
+pub mod testregistry;
 
 pub use error::Error;
 pub use health::{Health, HealthCheck, Probe};
