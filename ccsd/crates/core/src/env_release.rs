@@ -212,8 +212,12 @@ impl Runtime {
     ) -> Result<EnvEntry, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
-        g.vault_ready()?;
         let digest = secret_name_digest(path);
+        // No secret leaves the vault while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse_env(uid, session_id, digest, r);
+        }
+        g.vault_ready()?;
         let now = g.check_session(uid, &session_id, AuditAction::SecretRelease)?;
         if g.sessions[&session_id].status != Status::Bound {
             // Only a session bound to the prepared incarnation names a workload.

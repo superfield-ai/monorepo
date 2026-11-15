@@ -151,6 +151,14 @@ pub enum Action {
     SealMigrate = 70,
     /// The retired seal material was erased after a restore drill (ADR 0026).
     SealRetire = 71,
+    // Audit actions 80 and up belong to other features; 110 and up are
+    // the deadline gates of ADR 0032.
+    /// A `KeySign` refused because the receipt deadline passed (ADR 0032).
+    /// Outcome 100 + refusal code 22. `detail` is zeros.
+    KeySign = 110,
+    /// A `KeySignTyped` refused because the receipt deadline passed
+    /// (ADR 0032).
+    TypedSign = 111,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

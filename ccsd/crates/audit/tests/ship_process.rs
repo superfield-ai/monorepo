@@ -21,10 +21,15 @@
 //!   process, the 10 s alert and the 60 s denial are audited, a grant is
 //!   refused with code 22, and starting the sink lifts it.
 //!
+//! * `every_authority_operation_is_refused_after_the_deadline_and_resumes_with_the_sink`
+//!   and `a_restart_ships_the_earlier_epoch_and_the_verifier_learns_the_new_key_from_core`
+//!   (ADR 0032): renewal, secret release, key and typed signing are gated, and
+//!   a core restart ships the earlier epoch while the verifier asks core for
+//!   the key (no key file).
+//!
 //! Not proven: two UIDs, two hosts, a real object-lock store, a hardware
-//! seal, restart of core (a new epoch is a new stream, and the verifier is
-//! given the new audit key by file), load. The daemon's `--profile hardened`
-//! is still refused on Linux, so "hardened" means receipts-only trust.
+//! seal, load. The daemon's `--profile hardened` is still refused on Linux,
+//! so "hardened" means receipts-only trust.
 
 mod common;
 use common::scratch;
@@ -115,7 +120,8 @@ struct Stack {
     sock: PathBuf,
     journal: PathBuf,
     log: Arc<Mutex<String>>,
-    key_file: PathBuf,
+    /// The `ccsd` arguments after `--create-store`, for a restart.
+    args: Vec<String>,
 }
 
 impl Drop for Stack {
@@ -149,8 +155,12 @@ fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
     let seed_file = ver_dir.join("seed");
     std::fs::write(&seed_file, hex(&SEED)).unwrap();
     std::fs::set_permissions(&seed_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let key_file = ver_dir.join("audit-key");
     let ver_sock = root.join("v.sock");
+    let store = root.join("store");
+    private(&store);
+    let sock = root.join("c.sock");
+    // The verifier learns every epoch's audit key from core's own socket and
+    // checks the kernel's answer for who runs core (ADR 0032). No key file.
     let mut v = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"));
     v.args([
         "--serve",
@@ -161,8 +171,10 @@ fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         seed_file.to_str().unwrap(),
         "--key-id",
         &hex(&KEY_ID),
-        "--audit-key-file",
-        key_file.to_str().unwrap(),
+        "--core-socket",
+        sock.to_str().unwrap(),
+        "--core-uid",
+        &me().to_string(),
     ]);
     let verifier = spawn_ready(v);
 
@@ -175,16 +187,14 @@ fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
     std::fs::write(
         &spec,
         format!(
-            r#"{{"uid":{},"sink_socket":"{}","verifier_socket":"{}","poll_ms":100}}"#,
+            r#"{{"uid":{},"verifier_uid":{},"sink_socket":"{}","verifier_socket":"{}","poll_ms":100}}"#,
+            me(),
             me(),
             sink_sock.display(),
             ver_sock.display()
         ),
     )
     .unwrap();
-    let store = root.join("store");
-    private(&store);
-    let sock = root.join("c.sock");
     let uid = me().to_string();
     let mut args: Vec<String> = vec![
         "--socket".into(),
@@ -193,7 +203,6 @@ fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         uid.clone(),
         "--store".into(),
         store.display().to_string(),
-        "--create-store".into(),
         "--admin".into(),
         uid,
         "--audit-shipper".into(),
@@ -206,34 +215,11 @@ fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         args.push("--receipt-issuer-key".into());
         args.push(format!("{}:{}", hex(&KEY_ID), hex(&issuer.public_key())));
     }
-    let mut ccsd = Command::new(ccsd_bin())
-        .args(&args)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start ccsd");
     let log = Arc::new(Mutex::new(String::new()));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut reader = BufReader::new(ccsd.stderr.take().unwrap());
-    let l2 = Arc::clone(&log);
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            l2.lock().unwrap().push_str(&line);
-            if line.contains("listening on") {
-                let _ = tx.send(());
-            }
-            line.clear();
-        }
-    });
-    assert!(
-        rx.recv_timeout(Duration::from_secs(30)).is_ok(),
-        "ccsd did not start: {}",
-        log.lock().unwrap()
-    );
-    let s = Stack {
+    let mut first = args.clone();
+    first.push("--create-store".into());
+    let ccsd = spawn_ccsd(&first, &log);
+    Stack {
         root,
         sink_sock,
         sink,
@@ -242,15 +228,65 @@ fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
         sock,
         journal: store.join("journal.log"),
         log,
-        key_file,
-    };
-    // The verifier pins the audit key of core's current epoch, read from the
-    // journal's start record.
-    std::fs::write(&s.key_file, hex(&s.audit_key())).unwrap();
-    s
+        args,
+    }
+}
+
+/// Starts `ccsd` and waits for it to listen. Its stderr goes to `log`.
+fn spawn_ccsd(args: &[String], log: &Arc<Mutex<String>>) -> Child {
+    let before = log.lock().unwrap().matches("listening on").count();
+    let mut ccsd = Command::new(ccsd_bin())
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start ccsd");
+    let mut reader = BufReader::new(ccsd.stderr.take().unwrap());
+    let l2 = Arc::clone(log);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            l2.lock().unwrap().push_str(&line);
+            line.clear();
+        }
+    });
+    let end = Instant::now() + Duration::from_secs(30);
+    while log.lock().unwrap().matches("listening on").count() <= before {
+        assert!(
+            Instant::now() < end,
+            "ccsd did not start: {}",
+            log.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ccsd
 }
 
 impl Stack {
+    /// Stops `ccsd` with SIGTERM (its exact PID, so the supervised shipper is
+    /// stopped with it) and starts it again on the same store. A new stream
+    /// epoch begins.
+    fn restart_core(&mut self) {
+        // SAFETY: SIGTERM to the exact pid of the child this test started.
+        assert_eq!(
+            unsafe { libc::kill(self.ccsd.id() as i32, libc::SIGTERM) },
+            0
+        );
+        let _ = self.ccsd.wait();
+        let _ = std::fs::remove_file(&self.sock);
+        let id = self
+            .log()
+            .split("with store id ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next().map(str::to_string))
+            .expect("the store id in ccsd's log");
+        let mut args = self.args.clone();
+        args.extend(["--store-id".to_string(), id]);
+        self.ccsd = spawn_ccsd(&args, &self.log);
+    }
+
     fn audit_key(&self) -> [u8; 65] {
         let mut key = None;
         replay_readonly(&self.journal, |e, _| {
@@ -491,4 +527,156 @@ fn a_daemon_with_a_dead_sink_refuses_a_grant_after_the_deadline() {
     s.sink = Some(start_sink(&s.root, &s.sink_sock));
     s.caught_up();
     assert_eq!(s.prepare(), 3, "granting resumes after a valid receipt");
+}
+
+/// The refusal code of a `RuntimeRefused`, if that is what came back.
+fn refused(m: &Message) -> Option<u16> {
+    match m {
+        Message::RuntimeRefused { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
+impl Stack {
+    /// One call of every operation of the wire that grants authority or
+    /// releases a secret and that a client of one UID can reach: renewal,
+    /// secret release, password hash release, key signing and typed signing.
+    /// (The grant, `prepare`, is `Stack::prepare`.) Provider mint, broker
+    /// release and the App JWT need a configured broker and are proven in
+    /// `receipt_ops_tests.rs`.
+    fn authority_calls(&self) -> Vec<(&'static str, Option<u16>)> {
+        let renew = self.call(Message::SessionRenew {
+            session_id: [1; 16],
+            incarnation_id: [2; 16],
+            service_id: [1; 16],
+            digest: [4; 32],
+            observed_at: 1,
+        });
+        let release = self.call(Message::SecretRelease {
+            path: "/app/x".into(),
+        });
+        let hash = self.call(Message::PasswordHashRelease {
+            path: "/app/x".into(),
+        });
+        let sign = self.call(Message::KeySign {
+            key_id: [9; 16],
+            message: b"m".to_vec(),
+        });
+        let typed = self.call(Message::KeySignTyped {
+            key_id: [9; 16],
+            format: 1,
+            nonce: 1,
+            approved_digest: [0; 32],
+            payload: vec![1],
+        });
+        vec![
+            ("prepare", Some(self.prepare())),
+            ("renew", refused(&renew)),
+            ("secret release", refused(&release)),
+            ("password hash release", refused(&hash)),
+            ("key signing", refused(&sign)),
+            ("typed signing", refused(&typed)),
+        ]
+    }
+
+    /// The audit records of one stream epoch the journal holds.
+    fn epoch_records(&self, epoch: u64) -> u64 {
+        let mut n = 0;
+        replay_readonly(&self.journal, |_, a| {
+            if let Some(a) = a {
+                if AuditRecord::decode(&a.bytes).unwrap().stream_epoch == epoch {
+                    n += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        n
+    }
+}
+
+#[test]
+fn every_authority_operation_is_refused_after_the_deadline_and_resumes_with_the_sink() {
+    // The verifier runs. The sink does not.
+    let mut s = stack("ship5", false, true, false);
+    // Before the deadline no operation is refused with code 22.
+    for (name, code) in s.authority_calls() {
+        assert_ne!(code, Some(22), "{name} before the deadline");
+    }
+    wait_for("the denial", 90, || {
+        (s.status().2 == HEALTH_DENY).then_some(())
+    });
+    // After it, every one is refused with the deadline code.
+    for (name, code) in s.authority_calls() {
+        assert_eq!(code, Some(22), "{name} after the deadline");
+    }
+    // The signing refusals are audited, outcome 100 + 22.
+    let acts = s.actions();
+    for a in [Action::KeySign, Action::TypedSign] {
+        assert!(acts.contains(&(a as u8, 122)), "no audit record of {a:?}");
+    }
+    // The sink returns. The backlog ships, the verifier signs, core
+    // acknowledges, and every operation is let through again.
+    s.sink = Some(start_sink(&s.root, &s.sink_sock));
+    s.caught_up();
+    for (name, code) in s.authority_calls() {
+        assert_ne!(code, Some(22), "{name} after a valid receipt");
+    }
+    assert!(!s.log().contains("panicked"));
+}
+
+#[test]
+fn a_restart_ships_the_earlier_epoch_and_the_verifier_learns_the_new_key_from_core() {
+    // The sink is down while epoch 1 makes its records, so none is retained
+    // when core restarts.
+    let mut s = stack("ship6", false, true, false);
+    for _ in 0..3 {
+        s.prepare();
+    }
+    let first = s.stream();
+    s.restart_core();
+    for _ in 0..2 {
+        s.prepare();
+    }
+    s.sink = Some(start_sink(&s.root, &s.sink_sock));
+    let (ack, head) = s.caught_up();
+    let second = s.stream();
+    assert_eq!(second.epoch, first.epoch + 1, "a restart is a new epoch");
+    assert_eq!(s.status().3, TRUST_RECEIPTS);
+    // The earlier epoch is in the sink in full, as the journal holds it.
+    let n1 = s.epoch_records(first.epoch);
+    assert!(n1 >= 3);
+    let sink = RemoteSink::new(&s.sink_sock);
+    wait_for("the earlier epoch to be retained", 30, || {
+        (sink.sequences(first).unwrap() == (1..=n1).collect::<Vec<_>>()).then_some(())
+    });
+    assert_eq!(s.retained(), (1..=ack).collect::<Vec<_>>());
+    assert!(head >= 2);
+    // The receipt that let core acknowledge the new epoch came from a
+    // verifier that was never handed a key file: it asked core.
+    // An independent in-process verifier does the same and confirms the chain
+    // across both epochs.
+    let epochs = ccsd_audit::verifier_server::fetch_epochs(&s.sock, me()).unwrap();
+    assert_eq!(epochs.len(), 2);
+    let mut v = Verifier::new(
+        Box::new(RemoteSink::new(&s.sink_sock)),
+        [0; 65],
+        [0; 32],
+        ReceiptIssuer::from_seed(&SEED, KEY_ID).unwrap(),
+    );
+    v.set_epochs(epochs).unwrap();
+    let last = sink.read(second, ack).unwrap();
+    let hash: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&last).into()
+    };
+    assert!(
+        v.request_receipt(second, ack, hash, 1).is_ok(),
+        "the chain verifies across the epochs"
+    );
+    // Only the kernel's answer for the peer is believed: a wrong core UID is
+    // refused before anything is asked.
+    let wrong = ccsd_audit::verifier_server::fetch_epochs(&s.sock, me() + 1);
+    assert!(wrong.unwrap_err().contains("not core's"));
+    assert!(!s.log().contains("panicked"));
 }

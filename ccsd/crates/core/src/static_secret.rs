@@ -200,8 +200,12 @@ impl Runtime {
     ) -> Result<ReleasedSecret, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
-        g.vault_ready()?;
         let digest = secret_name_digest(path);
+        // No secret leaves the vault while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse_release(peer_uid, digest, r);
+        }
+        g.vault_ready()?;
         let now = match g.now() {
             Ok(t) => t,
             Err(r) => return g.refuse_release(peer_uid, digest, r),
