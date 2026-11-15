@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 36;
+pub const SCHEMA_VERSION: i32 = 37;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -260,6 +260,17 @@ const AUDIT_ROLES_DDL: &[&str] = &[
     "grant platform_audit_owner to current_user",
 ];
 
+/// `melt init-host` creates the application's login, `app_rw`, before this seed runs. `platform_app` is this seed's
+/// role, so the membership is this seed's to grant. Without it the telemetry collector answers 503, `permission
+/// denied for schema episodes`, and stores nothing. A host that did not run init-host has no `app_rw`, and the
+/// statement then grants nothing.
+const APP_LOGIN_MEMBERSHIP_DDL: &[&str] = &["do $$
+    begin
+        if exists (select 1 from pg_roles where rolname = 'app_rw') then
+            grant platform_app to app_rw;
+        end if;
+    end $$"];
+
 /// The audit log keeps every row it is given (docs/architecture.md, "Git audit records"). Triggers refuse every
 /// update, delete, and truncate, whoever sends them. They are a second layer. The first is ownership: after this
 /// seed, the table belongs to a role the application cannot assume, so the application cannot drop a trigger.
@@ -338,6 +349,8 @@ pub fn seed() -> &'static Seed {
             // records every Git push and fetch (`git_audit`). It lives in the app database for now. Its owner is
             // a role the application cannot assume, and the application holds INSERT and SELECT only.
             .chain(AUDIT_ROLES_DDL)
+            // The login `melt init-host` made joins `platform_app`, so the collector can write the store below.
+            .chain(APP_LOGIN_MEMBERSHIP_DDL)
             // The telemetry store melt-telemetry owns, and the application's grants on it (`telemetry.rs`).
             .chain(melt_telemetry::store::EPISODES_DDL)
             .chain(crate::telemetry::EPISODES_GRANTS)

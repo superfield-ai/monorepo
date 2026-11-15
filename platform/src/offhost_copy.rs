@@ -568,6 +568,68 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A `melt deploy backup` snapshot directory: a PGDMP-headed `dump` and `snapshot.json`, nothing else.
+    fn snapshot_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let root = scratch_dir(tag).unwrap();
+        let b = root.join("r1-backup-20261115T000000Z");
+        fs::create_dir_all(&b).unwrap();
+        let mut dump = b"PGDMP".to_vec();
+        dump.extend((0..300_000u32).map(|i| (i % 251) as u8));
+        fs::write(b.join("dump"), &dump).unwrap();
+        fs::write(
+            b.join("snapshot.json"),
+            b"{\"kind\":\"backup\",\"dump_sha256\":\"x\"}",
+        )
+        .unwrap();
+        (root, b)
+    }
+
+    #[test]
+    fn a_database_snapshot_directory_copies_to_a_fixture_remote_and_fetches_back() {
+        let (root, b) = snapshot_dir("snap-remote");
+        let remote = Remote::default();
+        let label = copy(&b, &remote).unwrap();
+        assert_eq!(label, "r1-backup-20261115T000000Z");
+        let back = root.join("fetched").join(&label);
+        fetch(&remote, &label, &back).unwrap();
+        for rel in ["dump", "snapshot.json"] {
+            assert_eq!(
+                fs::read(b.join(rel)).unwrap(),
+                fs::read(back.join(rel)).unwrap()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn defeat_a_database_snapshot_damaged_at_rest_in_a_remote_is_refused_on_fetch() {
+        let (root, b) = snapshot_dir("snap-rest");
+        let remote = Remote::default();
+        let label = copy(&b, &remote).unwrap();
+        {
+            let mut objs = remote.objects.lock().unwrap();
+            let dump = objs.get_mut(&format!("{label}/dump")).unwrap();
+            let mid = dump.len() / 2;
+            dump[mid] ^= 1;
+        }
+        let into = root.join("fetched");
+        let e = fetch(&remote, &label, &into).unwrap_err();
+        assert!(e.contains("is damaged"), "{e}");
+        assert!(!into.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn defeat_a_snapshot_directory_with_a_non_regular_entry_is_refused_by_the_walk() {
+        let (root, b) = snapshot_dir("snap-link");
+        std::os::unix::fs::symlink("dump", b.join("extra")).unwrap();
+        let remote = Remote::default();
+        let e = copy(&b, &remote).unwrap_err();
+        assert!(e.contains("is not a regular file"), "{e}");
+        assert!(remote.objects.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_fixture_remote_copy_verifies_and_fetches() {
         let (root, b) = backup_dir("remote");

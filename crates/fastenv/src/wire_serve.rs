@@ -65,6 +65,55 @@ pub struct OperatorConfig {
     /// `attest`, `attest_snapshot` and `present_receipt` are refused, and no watcher token is issued.
     #[serde(default)]
     pub ccsd: Option<CcsdConfig>,
+    /// The operator-owned controllers record (feature `fastenv-operator-enroll-controller-by-pid`): the
+    /// host controller principals the operator socket may enroll by pid (`enroll-controller`), each with
+    /// the one grant its token carries. A principal outside it is refused `controller-not-recorded`. The
+    /// operator socket is bound when this record is not empty, as well as when `ccsd` is present.
+    #[serde(default)]
+    pub controllers: BTreeMap<String, ControllerGrant>,
+}
+
+/// What one recorded controller's token may do, written by the operator. Every field but `ops` may be left
+/// out and then grants nothing. There is no `tiers` field: the `trusted` tier is not supported and no
+/// controller token names a tier.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerGrant {
+    pub ops: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub deployments: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub services: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub images: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub endpoints: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub mounts: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub profiles: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub ceilings: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub mutation_budget: Option<u64>,
+}
+
+impl ControllerGrant {
+    /// The socket grant this record describes.
+    pub fn grant(&self) -> crate::socket_grant::Grant {
+        crate::socket_grant::Grant {
+            ops: self.ops.clone(),
+            deployments: self.deployments.clone(),
+            services: self.services.clone(),
+            images: self.images.clone(),
+            endpoints: self.endpoints.clone(),
+            mounts: self.mounts.clone(),
+            tiers: Default::default(),
+            profiles: self.profiles.clone(),
+            ceilings: self.ceilings.clone(),
+            mutation_budget: self.mutation_budget,
+        }
+    }
 }
 
 /// The `ccsd` section: what `Config::activation` holds, written by the operator, and the principals
@@ -150,8 +199,8 @@ impl CcsdConfig {
 }
 
 /// The operator socket under a state directory: `<state_dir>/operator/operator.sock`, mode 0600 in a
-/// 0700 directory. It is served only when the `ccsd` section is present, and it answers only the
-/// watcher token request (`watcher_token.rs`).
+/// 0700 directory. It is served only when the `ccsd` section is present or the `controllers` record is
+/// not empty. It answers the watcher token request and `enroll-controller` (`watcher_token.rs`).
 pub fn operator_socket(cfg: &OperatorConfig) -> PathBuf {
     cfg.state_dir.join("operator").join("operator.sock")
 }
@@ -270,7 +319,41 @@ impl OperatorConfig {
                 );
             }
         }
+        for (principal, grant) in &self.controllers {
+            if !crate::watcher_token::valid_principal(principal) {
+                return refuse(
+                    "operator config: controllers names a principal that is not a label",
+                );
+            }
+            if grant.ops.is_empty() {
+                return refuse(format!(
+                    "operator config: controllers.{principal} grants no operation"
+                ));
+            }
+            if self
+                .ccsd
+                .as_ref()
+                .is_some_and(|c| c.watchers.contains(principal))
+            {
+                return refuse(format!(
+                    "operator config: {principal} is in both ccsd.watchers and controllers"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The grant each recorded controller's token carries.
+    pub fn controller_grants(&self) -> BTreeMap<String, crate::socket_grant::Grant> {
+        self.controllers
+            .iter()
+            .map(|(p, g)| (p.clone(), g.grant()))
+            .collect()
+    }
+
+    /// Whether the operator socket is served: a `ccsd` section or a controllers record.
+    pub fn serves_operator_socket(&self) -> bool {
+        self.ccsd.is_some() || !self.controllers.is_empty()
     }
 
     pub fn workspace(&self) -> PathBuf {
@@ -556,6 +639,44 @@ mod tests {
         );
         // Absent, no receipt issuer is enrolled.
         assert!(OperatorConfig::parse(&base()).unwrap().ccsd.is_none());
+    }
+
+    #[test]
+    fn a_controllers_record_binds_the_operator_socket_and_names_each_grant() {
+        let c = OperatorConfig::parse(
+            r#"{"state_dir":"/s","controllers":{"platform-worker":{"ops":["exec","status"],"deployments":["d"]}}}"#,
+        )
+        .unwrap();
+        assert!(c.ccsd.is_none() && c.serves_operator_socket());
+        let g = &c.controller_grants()["platform-worker"];
+        assert_eq!(g.ops.len(), 2);
+        assert!(g.tiers.is_empty() && g.services.is_empty());
+        // No record and no ccsd: no operator socket.
+        assert!(!OperatorConfig::parse(&base())
+            .unwrap()
+            .serves_operator_socket());
+    }
+
+    #[test]
+    fn a_bad_controllers_record_is_refused_by_field() {
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","controllers":{"two words":{"ops":["exec"]}}}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("controllers"), "{e}");
+        let e = OperatorConfig::parse(r#"{"state_dir":"/s","controllers":{"w":{"ops":[]}}}"#)
+            .unwrap_err();
+        assert!(e.0.contains("controllers.w"), "{e}");
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","controllers":{"w":{"ops":["exec"],"tiers":["trusted"]}}}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("tiers"), "{e}");
+        let mut both = ccsd("");
+        both.pop();
+        both.push_str(r#","controllers":{"ccsd-watcher":{"ops":["exec"]}}}"#);
+        let e = OperatorConfig::parse(&both).unwrap_err();
+        assert!(e.0.contains("both ccsd.watchers and controllers"), "{e}");
     }
 
     #[test]

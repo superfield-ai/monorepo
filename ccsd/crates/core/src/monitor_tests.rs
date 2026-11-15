@@ -1045,3 +1045,6 @@ fn an_optional_source_only_reports_degraded_health() {
 
 #[path = "file_source_monitor_tests.rs"]
 mod file_source;
+
+#[path = "proxy_source_monitor_tests.rs"]
+mod proxy_source;
