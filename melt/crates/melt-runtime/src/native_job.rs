@@ -383,15 +383,63 @@ impl JobGrantClient {
         ttl_secs: u64,
         token_file: &std::path::Path,
     ) -> Result<(), GrantError> {
-        let t = fastenv::watcher_token::request_grant_job(
+        self.grant_with_volumes(job, ttl_secs, &[], token_file)
+    }
+
+    /// [`Self::grant`] for a token that may also mount the named registered `volumes`, by exact name. Each must
+    /// be on the server's live registry and owned by this principal, or the operator refuses
+    /// (`volume-not-grantable`) and nothing is issued.
+    pub fn grant_with_volumes(
+        &self,
+        job: &str,
+        ttl_secs: u64,
+        volumes: &[String],
+        token_file: &std::path::Path,
+    ) -> Result<(), GrantError> {
+        let t = fastenv::watcher_token::request_grant_job_with_volumes(
             &self.operator_socket,
             &self.principal,
             job,
             ttl_secs,
+            volumes,
         )
         .map_err(Self::classify)?;
         fastenv::watcher_token::write_token_file(token_file, &t.token)
             .map_err(|e| GrantError::Unavailable(format!("{}: {e}", token_file.display())))
+    }
+
+    /// Register a volume on the server's live registry for this principal (`register-volume`). The reply names the
+    /// directory the controller populates and the job mounts, and whether this call made it (`created`: false is
+    /// an identical shared read-only record that already existed). A refusal is named and nothing is made.
+    pub fn register_volume(
+        &self,
+        id: &str,
+        scope: &str,
+        shared_readonly: bool,
+        byte_budget: u64,
+        inode_budget: u64,
+    ) -> Result<fastenv::watcher_token::RegisteredVolume, GrantError> {
+        fastenv::watcher_token::request_register_volume(
+            &self.operator_socket,
+            &self.principal,
+            id,
+            scope,
+            shared_readonly,
+            byte_budget,
+            inode_budget,
+        )
+        .map_err(Self::classify)
+    }
+
+    /// Delete a registered volume, its data and its reservation (`unregister-volume`). A volume still attached is
+    /// refused `attached` and nothing is removed.
+    pub fn unregister_volume(&self, id: &str) -> Result<(), GrantError> {
+        fastenv::watcher_token::request_unregister_volume(
+            &self.operator_socket,
+            &self.principal,
+            id,
+        )
+        .map_err(Self::classify)
     }
 
     /// Revoke every token of `job`. Revoking a job with none is not an error.
