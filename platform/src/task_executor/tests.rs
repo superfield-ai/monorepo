@@ -49,6 +49,9 @@ fn catalog_with(d: &str) -> Catalog {
                      "command":["/bin/sh","-c","read l < /workspace/a.txt; echo \"$l\" > /out/result.txt; echo SAW-SOURCE-$l; if echo x > /workspace/new.txt; then echo SOURCE-WRITABLE; else echo SOURCE-READONLY; fi; exit 0"],
                      "memory_bytes":268435456,"pids":64,"deadline_secs":30,
                      "source_mount":"/workspace","output_mount":"/out"}},
+            "real_spin": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
+                     "command":["/bin/sh","-c","while :; do :; done"],
+                     "memory_bytes":268435456,"pids":64,"deadline_secs":3}},
             "both": {{"image_repository":"r/t","image_digest":"sha256:{d}","profile":"native-worker",
                      "command":["/task","write","result.txt","hello-out"],"memory_bytes":268435456,
                      "deadline_secs":30,"source_mount":"/workspace","output_mount":"/out"}},
@@ -2886,6 +2889,230 @@ fn real_server_a_task_with_both_mounts_really_runs_and_its_output_is_collected_b
     assert_eq!(tap.calls("unregister:").len(), 2, "{l:?}");
     assert!(s.registered_ids().is_empty(), "{:?}", s.registered_ids());
     assert!(s.data_entries().is_empty(), "{:?}", s.data_entries());
+}
+
+// ---- the Stage 4 exit on the real server: expiry, and no reach into another project (fastenv-isolated-task-on-hosted-platform) ----
+
+#[test]
+fn real_server_a_task_past_its_expiry_is_stopped_and_its_grant_is_revoked() {
+    let Some(s) = RealServer::start_imaged("expiry", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-expiry");
+    let spy = Arc::new(Spy {
+        inner: s.grants(SESSION, &e.root),
+        dir: s.dir.clone(),
+        copies: StdMutex::default(),
+    });
+    // A task that never ends by itself, with a 3 second deadline the real server's watchdog enforces.
+    let exec = TaskExecutor::granted(
+        spy.clone(),
+        e.root.clone(),
+        catalog_with(s.served.strip_prefix("sha256:").unwrap()),
+    )
+    .with_grace(2);
+    let id = real_job(81);
+    assert_eq!(exec.submit(&op(&e, &id, "real_spin")), Submit::Accepted);
+    // Before its expiry the job is alive and its grant works: the contrast the expiry test needs.
+    let (job, token) = spy.copies.lock().unwrap()[0].clone();
+    assert_eq!(job, id);
+    assert_eq!(answer_under(&s, &token, &id), "ok", "the grant is live");
+    let r = report_of(&exec, &id);
+    assert_eq!(r.status, "running", "{r:?}");
+    // Past the expiry the task is stopped.
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let mut r = r;
+    while r.status == "running" && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(250));
+        r = report_of(&exec, &id);
+    }
+    assert_eq!(r.status, "failed", "{r:?}");
+    assert_eq!(r.error.as_deref(), Some("task_deadline_exceeded"), "{r:?}");
+    assert!(
+        clean(&r),
+        "the stopped task left nothing running or mounted: {r:?}"
+    );
+    // Its grant is revoked: the token Platform used is refused afterwards, by name, and the file is gone.
+    let after = answer_under(&s, &token, &id);
+    assert!(after.contains("grant-revoked"), "{after}");
+    assert!(!spy.inner.token_file(&id).exists());
+}
+
+/// Register a source volume and an output volume the way Platform does and answer their data directories.
+fn stage_for(
+    g: &OperatorGrants,
+    src: &str,
+    out: &str,
+    job: &str,
+    text: &str,
+) -> (PathBuf, PathBuf) {
+    let s = g
+        .register(src, "platform-task-source", true, 1 << 20, 1_000)
+        .unwrap()
+        .data_dir;
+    let o = g
+        .register(out, job, false, 1 << 20, 1_000)
+        .unwrap()
+        .data_dir;
+    fs::write(s.join("a.txt"), text).unwrap();
+    (s, o)
+}
+
+fn mounted_spec(s: &RealServer, id: &str, src: &str, out: Option<&str>, script: &str) -> JobSpec {
+    let mut j = real_spec(id, Some(64 << 20));
+    j.image_digest = s.served.clone();
+    j.command = vec!["/bin/sh".into(), "-c".into(), script.into()];
+    j.source_mount = Some(SourceMount {
+        volume: src.into(),
+        path: "/workspace".into(),
+    });
+    j.output_mount = out.map(|o| SourceMount {
+        volume: o.into(),
+        path: "/out".into(),
+    });
+    j
+}
+
+/// Run `j` on `host` to its end and answer its exit and log.
+fn run_to_end(host: &Arc<dyn JobHost>, j: &JobSpec) -> (JobExit, String) {
+    let st = host.start(j).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let o = host.observe(&j.id).unwrap();
+        if !o.alive() {
+            let log = host.logs(&st.incarnation).unwrap_or_default();
+            return (o.exit.unwrap_or(JobExit::Unobserved), log);
+        }
+        assert!(std::time::Instant::now() < until, "the job did not end");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn real_server_a_task_cannot_reach_another_projects_workspace_or_a_secret_it_was_not_granted() {
+    let Some(s) = RealServer::start_imaged("cross", "op-") else {
+        return;
+    };
+    let (e, _) = env("real-cross");
+    let g = s.grants(SESSION, &e.root);
+    let (ja, jb, jc) = (real_job(91), real_job(92), real_job(93));
+    let jd = real_job(94);
+    let (src_a, out_a) = (format!("src-{}", "a".repeat(24)), format!("out-{ja}"));
+    let (src_b, out_b) = (format!("src-{}", "b".repeat(24)), format!("out-{jb}"));
+    let (dir_a, out_dir_a) = stage_for(&g, &src_a, &out_a, &ja, "alpha-private\n");
+    let (dir_b, _) = stage_for(&g, &src_b, &out_b, &jb, "bravo-private\n");
+    assert_ne!(dir_a, dir_b);
+    // Each task's grant names only its own job and its own two volumes.
+    let host_a = g.host(&ja, 120, &[src_a.clone(), out_a.clone()]).unwrap();
+    let host_b = g.host(&jb, 120, &[src_b.clone(), out_b.clone()]).unwrap();
+    let tok_a = e
+        .root
+        .join("tasks")
+        .join("grants")
+        .join(format!("{ja}.token"));
+    // A third job of project A, granted only A's source volume, makes the foreign attempts below: its name is
+    // the granted one, so a refusal is the volume grant's and not a wrong job name.
+    let host_d = g.host(&jd, 120, std::slice::from_ref(&src_a)).unwrap();
+    let tok_b = e
+        .root
+        .join("tasks")
+        .join("grants")
+        .join(format!("{jb}.token"));
+
+    // Positive control, so the refusals below are not vacuous: A runs with its own workspace and reads it. The
+    // same job tries to read project B's workspace and B's job token by their host paths, which its root does not hold.
+    let script = format!(
+        "read l < /workspace/a.txt; echo OWN-$l; echo $l > /out/result.txt; \
+         if read m < '{}/a.txt' 2>/dev/null; then echo LEAK-WORKSPACE-$m; else echo NO-OTHER-WORKSPACE; fi; \
+         if read t < '{}' 2>/dev/null; then echo LEAK-TOKEN; else echo NO-OTHER-TOKEN; fi; \
+         if read t < '{}' 2>/dev/null; then echo LEAK-OWN-TOKEN; else echo NO-HOST-TOKEN; fi; exit 0",
+        dir_b.display(),
+        tok_b.display(),
+        tok_a.display()
+    );
+    let (exit, log) = run_to_end(
+        &host_a,
+        &mounted_spec(&s, &ja, &src_a, Some(&out_a), &script),
+    );
+    assert_eq!(exit, JobExit::Code(0), "{log}");
+    assert!(log.contains("OWN-alpha-private"), "{log}");
+    assert!(log.contains("NO-OTHER-WORKSPACE"), "{log}");
+    assert!(
+        log.contains("NO-OTHER-TOKEN") && log.contains("NO-HOST-TOKEN"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("LEAK") && !log.contains("bravo-private"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir_a.join("result.txt")).unwrap(),
+        "alpha-private\n"
+    );
+    let _ = &dir_a;
+
+    // Another project's workspace named as the job's mount is refused by the server by name: by its volume id,
+    // and by its host path. Nothing starts.
+    for foreign in [
+        src_b.clone(),
+        dir_b.display().to_string(),
+        format!("../{src_b}"),
+    ] {
+        let why = host_d
+            .start(&mounted_spec(&s, &jd, &foreign, None, "exit 0"))
+            .err()
+            .unwrap_or_else(|| panic!("a task mounted another project's workspace {foreign}"))
+            .to_string();
+        eprintln!("the server's answer to the mount {foreign}: {why}");
+        assert!(why.contains("not-granted"), "{foreign}: {why}");
+        // Not the job name: the same job with its own granted volume starts (control below, once).
+    }
+    let never = answer_under(&s, &tok_a, &jc);
+    assert!(never.contains("scope-denied"), "{never}");
+
+    // Another task's token is scope-denied for this task's job, and the other way round.
+    let cross = answer_under(&s, &tok_b, &ja);
+    assert!(cross.contains("scope-denied"), "{cross}");
+    let cross = answer_under(&s, &tok_a, &jb);
+    assert!(cross.contains("scope-denied"), "{cross}");
+    // A credentialed job is refused by name. This server offers no credential mode, so no secret exists to be
+    // granted here: this is a capability refusal and not proof of a credential grant boundary (not proven).
+    let mut cred = mounted_spec(&s, &jd, &src_a, None, "exit 0");
+    cred.credentials_mode = "file".into();
+    let why = host_d
+        .start(&cred)
+        .expect_err("a job with credentials it was not granted must be refused")
+        .to_string();
+    eprintln!("the server's answer to an ungranted credential: {why}");
+    assert!(why.contains("credentials:file"), "{why}");
+
+    // Control: the same job name with the volume it WAS granted starts and runs.
+    let (exit, log) = run_to_end(
+        &host_d,
+        &mounted_spec(
+            &s,
+            &jd,
+            &src_a,
+            None,
+            "read l < /workspace/a.txt; echo OWN-$l; exit 0",
+        ),
+    );
+    assert_eq!(exit, JobExit::Code(0), "{log}");
+    assert!(log.contains("OWN-alpha-private"), "{log}");
+    // Defeat run: the same refusal check, with the mount naming a volume the token DOES list, is accepted. So the
+    // refusals above come from the grant and not from a broken request.
+    let (exit, log) = run_to_end(
+        &host_b,
+        &mounted_spec(
+            &s,
+            &jb,
+            &src_b,
+            Some(&out_b),
+            "read l < /workspace/a.txt; echo OWN-$l; exit 0",
+        ),
+    );
+    assert_eq!(exit, JobExit::Code(0), "{log}");
+    assert!(log.contains("OWN-bravo-private"), "{log}");
 }
 
 /// Whether `pid` is still a process (kill -0 on the exact pid, never a pattern match). A reaped child is gone.

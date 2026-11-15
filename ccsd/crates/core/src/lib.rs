@@ -43,6 +43,7 @@ pub mod fastenv_source;
 pub mod fastenv_token;
 pub mod fastenv_watch;
 pub mod file_source;
+pub mod http_adapter;
 pub mod journal;
 pub mod keys;
 pub mod latch;

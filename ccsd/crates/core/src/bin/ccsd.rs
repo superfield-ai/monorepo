@@ -4,7 +4,8 @@
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
-//!       [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...]
+//!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
+//!       [--proxy-workload FILE ...]
 //!       [--proxy-bin PATH] [--fastenv FILE]
 //!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]
 //! ```
@@ -32,6 +33,19 @@
 //! * `--responder UID` may deny and confirm reconciliation (ADR 0010).
 //! * `--pg-broker UID=PROVIDER` trusts that kernel UID as the Postgres
 //!   static-key broker of that one provider identity (ADR 0013).
+//! * `--http-adapter FILE` registers one static-key HTTP adapter for an HTTP
+//!   broker UID (ADR 0008, ADR 0009; `ccsd_core::http_adapter`). FILE is a JSON
+//!   document: `broker_uid`, `provider`, `name`, `methods`, `auth_header`,
+//!   optional `auth_prefix` and `max_body`. The daemon trusts `broker_uid` as
+//!   the HTTP broker of that one provider identity (`cfg.brokers`) and
+//!   declares the adapter for it (`cfg.adapters`), never as a Postgres
+//!   provider. Core authorizes an HTTP proxy request only for such a broker.
+//!   Its `name` must equal the `adapter` of any `--proxy-workload` that runs
+//!   as that UID. The file has no field for a credential: the proxy gets it
+//!   from core over `ReleaseToBroker`. A broker UID that is root, is not an
+//!   `--allow-uid`, is also a `--pg-broker` or another `--http-adapter` UID,
+//!   or a provider that is also a `--pg-broker` provider, an invalid adapter
+//!   spec, or a repeated adapter name is refused at start.
 //! * `--pg-workload FILE` configures one workload whose `ccsd-pg-broker` this
 //!   daemon starts and supervises (ADR 0013, "Broker supervision";
 //!   `ccsd_core::broker_supervisor`). FILE is a JSON document with the
@@ -96,8 +110,8 @@
 //!
 //! No flag has a default that grants anything. A new store has no policy, no
 //! vault and no secret, and every grant needs a policy an `--admin` applied.
-//! There is no HTTP provider or adapter configuration here, so those paths
-//! authorize nothing. Without `--monitor` no source is registered and no monitor
+//! Without `--http-adapter` no HTTP adapter is registered, so an HTTP proxy
+//! request is refused `NoAdapter`. Without `--monitor` no source is registered and no monitor
 //! runs. A role UID must also be an `--allow-uid`. Every
 //! refusal to start names the flag it is about and exits with status 2.
 //!
@@ -118,6 +132,7 @@ use ccsd_core::broker_supervisor::{
 };
 use ccsd_core::daemon::{BoundSession, Config, Daemon, DEFAULT_FRAME_DEADLINE};
 use ccsd_core::fastenv_watch;
+use ccsd_core::http_adapter::{http_adapter_from_file, HttpAdapter};
 use ccsd_core::monitor_supervisor::{
     launch_path as monitor_launch_path, spec_from_file, MonitorSpec, MonitorSupervisor,
     RESTART_BACKOFF_MIN,
@@ -155,6 +170,8 @@ struct StoreArgs {
     responders: BTreeSet<u32>,
     /// Broker UID to the one Postgres provider identity it serves.
     pg_brokers: BTreeMap<u32, String>,
+    /// Static-key HTTP adapters, one per HTTP broker UID.
+    http_adapters: Vec<HttpAdapter>,
     /// Workloads whose broker this daemon starts and supervises.
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
@@ -315,6 +332,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut admins = BTreeSet::new();
     let mut responders = BTreeSet::new();
     let mut pg_brokers = BTreeMap::new();
+    let mut http_adapters: Vec<HttpAdapter> = Vec::new();
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
@@ -407,6 +425,28 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     ));
                 }
                 store_flags.push("--pg-broker");
+            }
+            "--http-adapter" => {
+                let a = http_adapter_from_file(&value()?, STATIC_RELEASE_PROVIDER)?;
+                if http_adapters.iter().any(|o| o.broker_uid == a.broker_uid) {
+                    return Err(format!(
+                        "--http-adapter: broker_uid {} is given twice; a broker UID serves \
+                         one provider",
+                        a.broker_uid
+                    ));
+                }
+                if let Some(o) = http_adapters
+                    .iter()
+                    .find(|o| o.provider == a.provider && o.spec != a.spec)
+                {
+                    return Err(format!(
+                        "--http-adapter: provider {:?} of broker_uid {} declares a different \
+                         adapter than broker_uid {}; a provider has one adapter",
+                        a.provider, a.broker_uid, o.broker_uid
+                    ));
+                }
+                http_adapters.push(a);
+                store_flags.push("--http-adapter");
             }
             "--pg-workload" => {
                 let w = workload_from(&value()?)?;
@@ -541,6 +581,28 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             if let Some(u) = pg_brokers.keys().find(|u| !allowed_uids.contains(u)) {
                 return Err(format!("--pg-broker UID {u} is not an --allow-uid"));
             }
+            for a in &http_adapters {
+                if !allowed_uids.contains(&a.broker_uid) {
+                    return Err(format!(
+                        "--http-adapter broker_uid {} is not an --allow-uid",
+                        a.broker_uid
+                    ));
+                }
+                if pg_brokers.contains_key(&a.broker_uid) {
+                    return Err(format!(
+                        "--http-adapter broker_uid {} is also a --pg-broker UID; a broker UID \
+                         serves one provider",
+                        a.broker_uid
+                    ));
+                }
+                if pg_brokers.values().any(|p| *p == a.provider) {
+                    return Err(format!(
+                        "--http-adapter provider {:?} is also a --pg-broker provider; a \
+                         provider is either Postgres or HTTP",
+                        a.provider
+                    ));
+                }
+            }
             if let Some(w) = workloads
                 .iter()
                 .find(|w| !pg_brokers.contains_key(&w.broker_uid))
@@ -550,14 +612,22 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     w.workload, w.broker_uid
                 ));
             }
-            if let Some(w) = proxy_workloads
-                .iter()
-                .find(|w| !pg_brokers.contains_key(&w.broker_uid))
-            {
-                return Err(format!(
-                    "--proxy-workload {:?}: broker_uid {} is not a --pg-broker UID",
-                    w.workload, w.broker_uid
-                ));
+            for w in &proxy_workloads {
+                let http = http_adapters.iter().find(|a| a.broker_uid == w.broker_uid);
+                if http.is_none() && !pg_brokers.contains_key(&w.broker_uid) {
+                    return Err(format!(
+                        "--proxy-workload {:?}: broker_uid {} is not a --pg-broker UID or an \
+                         --http-adapter UID",
+                        w.workload, w.broker_uid
+                    ));
+                }
+                if let Some(a) = http.filter(|a| a.spec.name != w.adapter) {
+                    return Err(format!(
+                        "--proxy-workload {:?}: adapter {:?} is not the --http-adapter name \
+                         {:?} of broker_uid {}",
+                        w.workload, w.adapter, a.spec.name, w.broker_uid
+                    ));
+                }
             }
             if proxy_workloads.is_empty() && proxy_bin.is_some() {
                 return Err("--proxy-bin needs a --proxy-workload".into());
@@ -592,6 +662,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 admins,
                 responders,
                 pg_brokers,
+                http_adapters,
                 workloads,
                 broker_bin,
                 proxy_workloads,
@@ -673,6 +744,22 @@ fn open_runtime(
     open_store(s).map(|rt| (rt, workloads, bin))
 }
 
+/// Fills the broker table and the adapter table from the flags. Each HTTP
+/// broker UID is a configured broker of its provider, and its adapter is
+/// declared for that provider. It is never a Postgres provider.
+fn fill_brokers(
+    cfg: &mut RuntimeConfig,
+    pg_brokers: BTreeMap<u32, String>,
+    http_adapters: Vec<HttpAdapter>,
+) {
+    cfg.pg_providers = pg_brokers.values().cloned().collect();
+    cfg.brokers = pg_brokers;
+    for a in http_adapters {
+        cfg.brokers.insert(a.broker_uid, a.provider.clone());
+        cfg.adapters.insert(a.provider, a.spec);
+    }
+}
+
 fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     let create = s.mode == StoreMode::Create;
     check_store_dir(&s.dir, create)?;
@@ -690,8 +777,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     }
     cfg.admins = s.admins;
     cfg.responders = s.responders;
-    cfg.pg_providers = s.pg_brokers.values().cloned().collect();
-    cfg.brokers = s.pg_brokers;
+    fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
     // A configured source is mandatory, and its UID is a monitor UID core
     // authorizes. No other path registers one from the binary.
     for m in &s.monitors {
@@ -1363,5 +1449,240 @@ mod tests {
             s.workloads[0].service_id(),
             ccsd_core::broker_supervisor::fastenv_service_id("render")
         );
+    }
+
+    fn adapter_json() -> serde_json::Value {
+        serde_json::json!({
+            "broker_uid": 1000,
+            "provider": "http-app",
+            "name": "app-adapter",
+            "methods": ["GET", "POST"],
+            "auth_header": "authorization",
+            "auth_prefix": "Bearer ",
+            "max_body": 4096,
+        })
+    }
+
+    fn adapter_file(d: &Path, name: &str, v: serde_json::Value) -> String {
+        let f = d.join(name);
+        std::fs::write(&f, v.to_string()).unwrap();
+        f.display().to_string()
+    }
+
+    fn adapter_with(v: serde_json::Value, extra: &[&str]) -> Result<Args, String> {
+        let d = tempfile::tempdir().unwrap();
+        let f = adapter_file(d.path(), "a.json", v);
+        let mut a = vec!["--store", "d", "--create-store", "--http-adapter", &f];
+        a.extend_from_slice(extra);
+        with(&a)
+    }
+
+    fn adapter_edit(key: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut v = adapter_json();
+        v[key] = value;
+        v
+    }
+
+    #[test]
+    fn an_http_adapter_fills_the_brokers_and_adapters_and_never_the_pg_providers() {
+        let s = adapter_with(adapter_json(), &[]).unwrap().store.unwrap();
+        assert_eq!(s.http_adapters.len(), 1);
+        assert!(s.pg_brokers.is_empty());
+        let rt = open_config_for_test(s);
+        assert_eq!(rt.brokers.get(&1000).map(String::as_str), Some("http-app"));
+        let spec = rt.adapters.get("http-app").expect("adapter registered");
+        assert_eq!(spec.name, "app-adapter");
+        assert_eq!(spec.auth_header, "authorization");
+        assert_eq!(spec.auth_prefix, "Bearer ");
+        assert_eq!(spec.max_body, 4096);
+        assert_eq!(spec.methods, vec!["GET".to_string(), "POST".to_string()]);
+        assert!(
+            rt.pg_providers.is_empty(),
+            "an HTTP provider is never a pg provider"
+        );
+    }
+
+    #[test]
+    fn an_http_adapter_is_refused_by_flag_and_value() {
+        let refused = |v: serde_json::Value, extra: &[&str], want: &[&str]| {
+            let e = adapter_with(v, extra).err().expect("accepted");
+            assert!(e.contains("--http-adapter"), "{e}");
+            for w in want {
+                assert!(e.contains(w), "{e} lacks {w}");
+            }
+        };
+        refused(
+            adapter_edit("broker_uid", 0.into()),
+            &[],
+            &["broker_uid 0", "root"],
+        );
+        refused(
+            adapter_edit("broker_uid", 4242.into()),
+            &[],
+            &["broker_uid 4242 is not an --allow-uid"],
+        );
+        refused(
+            adapter_edit("methods", serde_json::json!([])),
+            &[],
+            &["invalid adapter spec"],
+        );
+        refused(
+            adapter_edit("methods", serde_json::json!(["get"])),
+            &[],
+            &["\"get\""],
+        );
+        refused(
+            adapter_edit("auth_header", "Authorization".into()),
+            &[],
+            &["\"Authorization\""],
+        );
+        refused(
+            adapter_edit("auth_header", "host".into()),
+            &[],
+            &["\"host\""],
+        );
+        refused(
+            adapter_edit("name", "".into()),
+            &[],
+            &["invalid adapter spec"],
+        );
+        refused(
+            adapter_edit("max_body", (1u64 << 40).into()),
+            &[],
+            &["max_body"],
+        );
+        refused(adapter_edit("provider", "a b".into()), &[], &["\"a b\""]);
+        refused(
+            adapter_edit("provider", STATIC_RELEASE_PROVIDER.into()),
+            &[],
+            &["reserved"],
+        );
+        refused(
+            adapter_edit("password", "x".into()),
+            &[],
+            &["unknown field"],
+        );
+        // The provider is also a --pg-broker provider.
+        refused(
+            adapter_edit("broker_uid", 1000.into()),
+            &["--allow-uid", "1001", "--pg-broker", "1001=http-app"],
+            &["provider \"http-app\" is also a --pg-broker provider"],
+        );
+        // The UID is also a --pg-broker UID.
+        refused(
+            adapter_json(),
+            &["--pg-broker", "1000=pg-app"],
+            &["broker_uid 1000 is also a --pg-broker UID"],
+        );
+        // A duplicate UID.
+        let d = tempfile::tempdir().unwrap();
+        let one = adapter_file(d.path(), "one.json", adapter_json());
+        let two = adapter_file(
+            d.path(),
+            "two.json",
+            adapter_edit("provider", "other".into()),
+        );
+        let e = with(&[
+            "--store",
+            "d",
+            "--create-store",
+            "--http-adapter",
+            &one,
+            "--http-adapter",
+            &two,
+        ])
+        .err()
+        .unwrap();
+        assert!(
+            e.contains("--http-adapter") && e.contains("broker_uid 1000 is given twice"),
+            "{e}"
+        );
+        // One provider, two different adapters.
+        let mut other_uid = adapter_edit("name", "different".into());
+        other_uid["broker_uid"] = 1001.into();
+        let three = adapter_file(d.path(), "three.json", other_uid);
+        let e = with(&[
+            "--allow-uid",
+            "1001",
+            "--store",
+            "d",
+            "--create-store",
+            "--http-adapter",
+            &one,
+            "--http-adapter",
+            &three,
+        ])
+        .err()
+        .unwrap();
+        assert!(e.contains("declares a different adapter"), "{e}");
+        refused(
+            adapter_json(),
+            &["--http-adapter", "/nonexistent/a.json"],
+            &["/nonexistent/a.json"],
+        );
+        assert!(with(&["--http-adapter", &one])
+            .err()
+            .unwrap()
+            .contains("--http-adapter needs --store"));
+    }
+
+    #[test]
+    fn a_proxy_workload_of_an_http_broker_must_name_the_adapters_name() {
+        let d = tempfile::tempdir().unwrap();
+        let a = adapter_file(d.path(), "a.json", adapter_json());
+        let w = |adapter: &str| {
+            let f = d.path().join("w.json");
+            std::fs::write(
+                &f,
+                serde_json::json!({
+                    "workload": "web", "workload_uid": 1000, "broker_uid": 1000,
+                    "listen": "127.0.0.1:18080", "ca_out": "/c/ca.pem",
+                    "upstream_ca": "/c/up.pem", "path": "/app/key", "adapter": adapter,
+                    "auth_header": "authorization", "methods": ["GET"],
+                    "allowed_destinations": ["h:443"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            f.display().to_string()
+        };
+        let base = |f: &str| {
+            with(&[
+                "--store",
+                "d",
+                "--create-store",
+                "--http-adapter",
+                &a,
+                "--proxy-workload",
+                f,
+            ])
+        };
+        let e = base(&w("other-name")).err().unwrap();
+        assert!(
+            e.contains("adapter \"other-name\" is not the --http-adapter name"),
+            "{e}"
+        );
+        assert!(base(&w("app-adapter")).is_ok());
+        // With no --http-adapter, the same broker UID is not a broker at all.
+        let e = with(&[
+            "--store",
+            "d",
+            "--create-store",
+            "--proxy-workload",
+            &w("app-adapter"),
+        ])
+        .err()
+        .unwrap();
+        assert!(
+            e.contains("is not a --pg-broker UID or an --http-adapter UID"),
+            "{e}"
+        );
+    }
+
+    /// The runtime configuration `open_store` builds, without opening a store.
+    fn open_config_for_test(s: StoreArgs) -> RuntimeConfig {
+        let mut cfg = RuntimeConfig::new(&s.dir, [0; 16]);
+        fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
+        cfg
     }
 }
