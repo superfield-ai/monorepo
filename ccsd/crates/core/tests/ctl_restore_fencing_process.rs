@@ -294,14 +294,33 @@ fn world() -> World {
         .arg(private(&r.join("seal")))
         .arg("--socket")
         .arg(&seal_sock);
-    let seal = Proc(
-        c.env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut seal_child = c
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The service prints its public key, which the fencing config pins.
+    let seal_key = {
+        use std::io::BufRead;
+        let mut r = std::io::BufReader::new(seal_child.stderr.take().unwrap());
+        let mut key = String::new();
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap() > 0 {
+            if let Some(k) = line.trim().strip_prefix("ccsd-seal-service: public key ") {
+                key = k.to_string();
+            }
+            if line.contains("listening on") {
+                break;
+            }
+            line.clear();
+        }
+        assert_eq!(key.len(), 64);
+        std::thread::spawn(move || while r.read_line(&mut line).unwrap_or(0) > 0 {});
+        key
+    };
+    let seal = Proc(seal_child);
     wait_for(&seal_sock);
     let sink_sock = r.join("s.sock");
     let mut c = Command::new(audit_bin("ccsd-audit-sink"));
@@ -374,7 +393,7 @@ fn world() -> World {
         &fence_cfg,
         format!(
             r#"{{"mode":"infrastructure","infrastructure_keys":[{}],"quorum":{{"threshold":2,"keys":[{}]}},
-"max_credential_lifetime_secs":900,"seal_socket":"{}","provider_dir":"{}","gateway_dir":"{}",
+"max_credential_lifetime_secs":900,"seal_socket":"{}","seal_service_uid":{},"seal_service_key":"{}","provider_dir":"{}","gateway_dir":"{}",
 "old_instance":"{}","new_instance":"{}"}}"#,
             key_json(&infra.pinned()),
             ops.iter()
@@ -382,6 +401,8 @@ fn world() -> World {
                 .collect::<Vec<_>>()
                 .join(","),
             seal_sock.display(),
+            me(),
+            seal_key,
             private(&r.join("providers")).display(),
             private(&r.join("gateway")).display(),
             hex(&old),
