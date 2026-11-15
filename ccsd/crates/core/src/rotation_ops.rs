@@ -20,9 +20,13 @@
 //!   operator did not list in `Config::rotation_providers` is refused at
 //!   start. A second job for a path that has a job in flight is refused.
 //! * A crash between an effect's intent and its settlement leaves the job in
-//!   `outcome_unknown` after restart. Nothing retries it: a human aborts it
-//!   (`failed`), and the candidate may still exist at the provider. A report
-//!   that arrives after its deadline is also recorded as `outcome_unknown`.
+//!   `outcome_unknown` after restart. Nothing retries it. A report that
+//!   arrives after its deadline is also recorded as `outcome_unknown`. A human
+//!   either aborts it (`failed`, before activation) or reconciles it
+//!   (`rotation_reconcile.rs`): core journals an `inspect` intent, the broker
+//!   asks the provider what the effect's operation id left
+//!   (`ProviderAdapter::inspect`, the lookup ADR 0002 added for a mint), and
+//!   core moves the job to the state the answer proves.
 //! * A failed canary leaves the old version active (`activated` stays false)
 //!   and the job `failed`. The broker then retires the candidate, and the
 //!   result is recorded with [`Runtime::rotation_record_cleanup`].
@@ -38,8 +42,7 @@
 //!   erased when its job fails or is aborted.
 //!
 //! The wire (types 102 to 111) is `rotation_wire.rs`, `rotation_client.rs`
-//! and `ccsd-ctl rotation`. Not implemented: an `inspect`
-//! reconciliation of an unknown outcome, the overlap cap and derivative
+//! and `ccsd-ctl rotation`. Not implemented: the overlap cap and derivative
 //! accounting of ADR 0007, Tier 2 quorum, and any real provider adapter.
 
 use ccsd_protocol::SecretBytes;
@@ -136,6 +139,9 @@ pub enum RotationStep {
     Activate = 3,
     /// Provider effect: retire the old version.
     Retire = 4,
+    /// Provider lookup only, never an advance: what an unknown effect left.
+    /// Read-only at the provider, so it is safe to repeat.
+    Inspect = 5,
 }
 
 impl RotationStep {
@@ -144,6 +150,7 @@ impl RotationStep {
             1 => RotationStep::Stage,
             2 => RotationStep::Canary,
             4 => RotationStep::Retire,
+            5 => RotationStep::Inspect,
             _ => return None,
         })
     }
@@ -164,15 +171,28 @@ pub enum RotationReport {
     Failed,
     /// A timeout or a cut connection.
     Ambiguous,
+    /// An inspect found the unknown effect took effect. `candidate` is the
+    /// digest of a found candidate's handle for a stage, zeros otherwise.
+    InspectFound {
+        candidate: [u8; 32],
+    },
+    /// An inspect found the unknown effect did not take effect.
+    InspectNotFound,
+    /// The inspect failed, timed out or is unsupported: nothing was learned.
+    InspectUnknown,
 }
 
-/// One provider effect for the broker to carry out. For
+/// One provider effect for the broker to carry out. For an
+/// [`RotationStep::Inspect`] order, `inspect_of` is the unknown effect and
+/// `call.operation_id` its operation id. For
 /// [`RetireTarget::Candidate`] the step is `Retire` and the broker reports it
 /// as the cleanup of a failed job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotationOrder {
     pub step: RotationStep,
     pub call: RotationCall,
+    /// Set only for an [`RotationStep::Inspect`] order.
+    pub inspect_of: Option<RotationStep>,
 }
 
 /// What [`Runtime::rotation_advance`] decided.
@@ -301,6 +321,9 @@ pub(super) struct Job {
     pending: Option<(RotationStep, [u8; 16], u64)>,
     failed_from: Option<RotationState>,
     activated: bool,
+    /// The effect and operation id whose outcome nobody knows. Set when an
+    /// effect settles `outcome_unknown`, cleared when an inspect settles it.
+    unknown: Option<(RotationStep, [u8; 16])>,
 }
 
 const BAD: &str = "illegal rotation transition";
@@ -325,6 +348,20 @@ impl Job {
     /// breaks it.
     fn apply(&mut self, r: &StepRec) -> Result<(), &'static str> {
         let to = RotationState::from_code(r.state).ok_or(BAD)?;
+        // A restart settles an effect whose outcome nobody journaled as
+        // unknown, in memory only. The inspect that follows names that same
+        // operation id, so replay does what the restart did.
+        if r.intent == RotationStep::Inspect as u8 {
+            if let Some((effect, op, _)) = self.pending {
+                if op == r.operation_id {
+                    if effect != RotationStep::Inspect {
+                        self.unknown = Some((effect, op));
+                    }
+                    self.pending = None;
+                    self.state = RotationState::OutcomeUnknown;
+                }
+            }
+        }
         let from = self.state;
         if r.intent != 0 {
             let effect = RotationStep::from_code(r.intent).ok_or(BAD)?;
@@ -337,6 +374,11 @@ impl Job {
                 RotationStep::Retire => {
                     matches!(from, RotationState::Active | RotationState::Retiring)
                         && to == RotationState::Retiring
+                }
+                RotationStep::Inspect => {
+                    from == RotationState::OutcomeUnknown
+                        && to == from
+                        && self.unknown.is_some_and(|u| u.1 == r.operation_id)
                 }
                 RotationStep::Activate => false,
             };
@@ -373,12 +415,43 @@ impl Job {
                             | RotationState::Failed
                             | RotationState::OutcomeUnknown
                     ),
+                    RotationStep::Inspect => match self.unknown.map(|u| u.0) {
+                        Some(RotationStep::Stage) => matches!(
+                            to,
+                            RotationState::Staged
+                                | RotationState::Failed
+                                | RotationState::OutcomeUnknown
+                        ),
+                        Some(RotationStep::Canary) => {
+                            matches!(to, RotationState::Staged | RotationState::OutcomeUnknown)
+                        }
+                        Some(RotationStep::Retire) => matches!(
+                            to,
+                            RotationState::Complete
+                                | RotationState::Retiring
+                                | RotationState::OutcomeUnknown
+                        ),
+                        _ => false,
+                    },
                     RotationStep::Activate => false,
                 };
                 if !ok || (to == RotationState::Staged && r.candidate == [0; 32]) {
                     return Err(BAD);
                 }
                 self.pending = None;
+                if effect != RotationStep::Inspect {
+                    if to == RotationState::OutcomeUnknown {
+                        self.unknown = Some((effect, op));
+                    }
+                } else if to != RotationState::OutcomeUnknown {
+                    // The inspect settled it. A found candidate that core
+                    // never received the bytes of is recorded by its digest
+                    // so the broker can retire it.
+                    if to == RotationState::Failed && r.candidate != [0; 32] {
+                        self.candidate = r.candidate;
+                    }
+                    self.unknown = None;
+                }
             }
             None => {
                 let ok = match (from, to) {
@@ -442,7 +515,8 @@ impl Job {
             old_retiring: self.activated && self.state != RotationState::Complete,
             provider_status: self.provider_status,
             cleanup_unconfirmed: !self.activated
-                && self.candidate != [0; 32]
+                && (self.candidate != [0; 32]
+                    || self.unknown.is_some_and(|u| u.0 == RotationStep::Stage))
                 && matches!(
                     self.state,
                     RotationState::Failed | RotationState::OutcomeUnknown
@@ -549,8 +623,12 @@ impl Replay {
     /// journal is an outcome nobody knows. Nothing retries it.
     pub(super) fn settle_rotations(&mut self) {
         for j in self.rotations.values_mut() {
-            if j.pending.take().is_some() {
+            if let Some((effect, op, _)) = j.pending.take() {
                 j.state = RotationState::OutcomeUnknown;
+                // A lost inspect leaves the effect it asked about unknown.
+                if effect != RotationStep::Inspect {
+                    j.unknown = Some((effect, op));
+                }
             }
         }
     }
@@ -573,6 +651,7 @@ fn new_job(r: &StepRec) -> Job {
         pending: None,
         failed_from: None,
         activated: false,
+        unknown: None,
     }
 }
 
@@ -774,6 +853,8 @@ impl Runtime {
             RotationStep::Retire => {
                 matches!(job.state, RotationState::Active | RotationState::Retiring)
             }
+            // Reconcile is its own call: an advance never inspects.
+            RotationStep::Inspect => false,
         };
         if !ok {
             return g.refuse(actor_uid, action, job_id, rf(RotationFault::BadState));
@@ -882,6 +963,7 @@ impl Runtime {
                 rf(RotationFault::UnexpectedReport),
             );
         };
+        let unknown_effect = job.unknown.map(|u| u.0);
         let matches_effect = matches!(
             (effect, report),
             (
@@ -893,7 +975,15 @@ impl Runtime {
                     RotationReport::CanaryPassed | RotationReport::CanaryFailed
                 )
                 | (RotationStep::Retire, RotationReport::Retired(_))
-        );
+                | (
+                    RotationStep::Inspect,
+                    RotationReport::InspectFound { .. }
+                        | RotationReport::InspectNotFound
+                        | RotationReport::InspectUnknown
+                )
+        ) || (effect == RotationStep::Inspect
+            && unknown_effect == Some(RotationStep::Stage)
+            && matches!(report, RotationReport::Staged { .. }));
         if !matches_effect {
             return g.refuse(
                 broker_uid,
@@ -914,6 +1004,11 @@ impl Runtime {
             RotationState::OutcomeUnknown
         } else {
             match (effect, report) {
+                (RotationStep::Inspect, r) => {
+                    let (to, status) = inspect_settles(unknown_effect, r);
+                    provider_status = status;
+                    to
+                }
                 (_, RotationReport::Ambiguous) => RotationState::OutcomeUnknown,
                 (_, RotationReport::Unsupported | RotationReport::Failed) => RotationState::Failed,
                 (RotationStep::Stage, RotationReport::Staged { candidate }) => {
@@ -947,11 +1042,23 @@ impl Runtime {
         };
         let candidate = match report {
             RotationReport::Staged { candidate } => candidate,
+            // Only a stage's found candidate has a digest to record.
+            RotationReport::InspectFound { candidate }
+                if unknown_effect == Some(RotationStep::Stage) =>
+            {
+                candidate
+            }
             _ => job.candidate,
         };
         // A settled stage needs the bytes: without them the candidate could
-        // never be issued, so no job may claim it is staged.
-        if to == RotationState::Staged && secret.as_ref().is_none_or(|s| s.is_empty()) {
+        // never be issued, so no job may claim it is staged. A canary that an
+        // inspect returns to `staged` already has its bytes in the vault.
+        let bytes_needed = to == RotationState::Staged
+            && !matches!(
+                report,
+                RotationReport::InspectFound { .. } | RotationReport::InspectNotFound
+            );
+        if bytes_needed && secret.as_ref().is_none_or(|s| s.is_empty()) {
             return g.refuse(broker_uid, action, job_id, rf(RotationFault::NoCandidate));
         }
         g.log_candidate_for_defeat(secret.as_ref());
@@ -1136,6 +1243,9 @@ impl Runtime {
                     RotationOrder {
                         step,
                         call: call(op, deadline, RetireTarget::Old),
+                        inspect_of: (step == RotationStep::Inspect)
+                            .then(|| j.unknown.map(|u| u.0))
+                            .flatten(),
                     },
                 ));
             } else if j.state == RotationState::Failed
@@ -1148,6 +1258,7 @@ impl Runtime {
                     RotationOrder {
                         step: RotationStep::Retire,
                         call: call([0; 16], j.deadline, RetireTarget::Candidate),
+                        inspect_of: None,
                     },
                 ));
             }
@@ -1168,6 +1279,43 @@ impl Runtime {
 
 #[path = "rotation_vault.rs"]
 mod vault_step;
+
+#[path = "rotation_reconcile.rs"]
+mod reconcile_step;
+pub use reconcile_step::{inspect_report, reconcile_with_adapter, InspectAnswer};
+
+/// The state an inspect's report proves, and the provider status to record.
+/// Core never retries an effect: every answer but a definite one leaves the
+/// job `outcome_unknown`.
+fn inspect_settles(unknown: Option<RotationStep>, report: RotationReport) -> (RotationState, u8) {
+    use RotationState as S;
+    use RotationStep as E;
+    let none = 0;
+    match (unknown, report) {
+        // The candidate exists and core holds its bytes: staged.
+        (Some(E::Stage), RotationReport::Staged { candidate }) if candidate != [0; 32] => {
+            (S::Staged, none)
+        }
+        // The candidate exists and core has no bytes for it: it can never be
+        // issued, so the job fails and the broker retires it.
+        (Some(E::Stage), RotationReport::InspectFound { candidate }) if candidate != [0; 32] => {
+            (S::Failed, none)
+        }
+        (Some(E::Stage), RotationReport::InspectNotFound) => (S::Failed, none),
+        // A canary is a non-destructive check and an inspect proves no pass:
+        // whatever the provider answers, the candidate is staged again and a
+        // human runs the canary again.
+        (
+            Some(E::Canary),
+            RotationReport::InspectFound { .. } | RotationReport::InspectNotFound,
+        ) => (S::Staged, none),
+        (Some(E::Retire), RotationReport::InspectFound { .. }) => {
+            (S::Complete, status_code(RevokeOutcome::Confirmed))
+        }
+        (Some(E::Retire), RotationReport::InspectNotFound) => (S::Retiring, none),
+        _ => (S::OutcomeUnknown, none),
+    }
+}
 
 /// Broker-side stand-in that runs one step against `adapter`: core orders it,
 /// the adapter acts, the broker reports. Core never calls an adapter. After a
@@ -1201,7 +1349,9 @@ pub fn rotate_step_with_adapter(
             CanaryOutcome::Ambiguous => RotationReport::Ambiguous,
         },
         RotationStep::Retire => RotationReport::Retired(adapter.retire(&call)),
-        RotationStep::Activate => unreachable!("activation has no provider call"),
+        RotationStep::Activate | RotationStep::Inspect => {
+            unreachable!("not a provider effect an advance orders")
+        }
     };
     let view = rt.rotation_report(broker_uid, job_id, report)?;
     if step == RotationStep::Canary

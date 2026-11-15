@@ -68,6 +68,13 @@ impl ProviderClient {
         job_of(self.call(Message::RotationAbort { job_id })?)
     }
 
+    /// Orders the broker to inspect the provider for the effect that left the
+    /// job `outcome_unknown`. The job stays `outcome_unknown` with `in_flight
+    /// inspect` until the broker's report moves it.
+    pub fn rotation_reconcile(&self, job_id: [u8; 16]) -> Result<w::RotationJobWire, WireError> {
+        job_of(self.call(Message::RotationReconcile { job_id })?)
+    }
+
     /// One job, or every job when `job` is none.
     pub fn rotation_jobs(
         &self,
@@ -129,6 +136,11 @@ pub struct RotationCarrier<'a> {
     /// ambiguous-outcome test detects it. Feature `test-defeat-ambiguous-report`.
     #[cfg(any(test, feature = "test-defeat-ambiguous-report"))]
     pub defeat_ambiguous_as_failed: bool,
+    /// Test-only: 1 skips the inspect call and reports nothing learned, 2
+    /// repeats the unknown stage instead of inspecting. Feature
+    /// `test-defeat-rotation-reconcile`.
+    #[cfg(any(test, feature = "test-defeat-rotation-reconcile"))]
+    pub defeat_reconcile: u8,
 }
 
 impl<'a> RotationCarrier<'a> {
@@ -138,6 +150,8 @@ impl<'a> RotationCarrier<'a> {
             adapter,
             #[cfg(any(test, feature = "test-defeat-ambiguous-report"))]
             defeat_ambiguous_as_failed: false,
+            #[cfg(any(test, feature = "test-defeat-rotation-reconcile"))]
+            defeat_reconcile: 0,
         }
     }
 
@@ -165,6 +179,7 @@ impl<'a> RotationCarrier<'a> {
         let none = [0u8; 32];
         let ambiguous = (w::ROTATION_REPORT_AMBIGUOUS, none, 0, None);
         let v: Verdict = match (o.step, call.target) {
+            (w::ROTATION_STEP_INSPECT, _) => return self.inspect_verdict(o, &call),
             (w::ROTATION_STEP_STAGE, _) => match self.adapter.stage_rotation(&call) {
                 StageOutcome::Staged { candidate, secret } => {
                     (w::ROTATION_REPORT_STAGED, candidate, 0, Some(secret))
@@ -199,6 +214,50 @@ impl<'a> RotationCarrier<'a> {
             return (w::ROTATION_REPORT_FAILED, none, 0, None);
         }
         v
+    }
+
+    /// The verdict for an inspect order: the adapter's `inspect` keyed by the
+    /// unknown effect's operation id, never a repeat of that effect.
+    fn inspect_verdict(&self, o: &w::RotationOrderWire, call: &RotationCall) -> Verdict {
+        let none = [0u8; 32];
+        #[cfg(any(test, feature = "test-defeat-rotation-reconcile"))]
+        match self.defeat_reconcile {
+            // The inspect call is disabled: nothing is learned.
+            1 => return (w::ROTATION_REPORT_INSPECT_UNKNOWN, none, 0, None),
+            // A reconcile that retries the stage instead of asking.
+            2 if o.target == w::ROTATION_STEP_STAGE => {
+                if let StageOutcome::Staged { candidate, secret } =
+                    self.adapter.stage_rotation(call)
+                {
+                    return (w::ROTATION_REPORT_STAGED, candidate, 0, Some(secret));
+                }
+                return (w::ROTATION_REPORT_INSPECT_UNKNOWN, none, 0, None);
+            }
+            _ => {}
+        }
+        let order = crate::runtime::RotationOrder {
+            step: crate::runtime::RotationStep::Inspect,
+            call: call.clone(),
+            inspect_of: match o.target {
+                w::ROTATION_STEP_STAGE => Some(crate::runtime::RotationStep::Stage),
+                w::ROTATION_STEP_CANARY => Some(crate::runtime::RotationStep::Canary),
+                w::ROTATION_STEP_RETIRE => Some(crate::runtime::RotationStep::Retire),
+                _ => None,
+            },
+        };
+        use crate::runtime::{InspectAnswer, RotationReport as R};
+        match crate::runtime::inspect_report(self.adapter, &order) {
+            InspectAnswer::Candidate { digest, secret } => {
+                (w::ROTATION_REPORT_STAGED, digest, 0, Some(secret))
+            }
+            InspectAnswer::Report(R::InspectFound { candidate }) => {
+                (w::ROTATION_REPORT_INSPECT_FOUND, candidate, 0, None)
+            }
+            InspectAnswer::Report(R::InspectNotFound) => {
+                (w::ROTATION_REPORT_INSPECT_NOT_FOUND, none, 0, None)
+            }
+            InspectAnswer::Report(_) => (w::ROTATION_REPORT_INSPECT_UNKNOWN, none, 0, None),
+        }
     }
 
     /// Asks core for this broker's orders, carries out each and reports it.
@@ -251,6 +310,7 @@ fn step_name(code: u8) -> &'static str {
         w::ROTATION_STEP_CANARY => "canary",
         w::ROTATION_STEP_ACTIVATE => "activate",
         w::ROTATION_STEP_RETIRE => "retire",
+        w::ROTATION_STEP_INSPECT => "inspect",
         _ => "?",
     }
 }

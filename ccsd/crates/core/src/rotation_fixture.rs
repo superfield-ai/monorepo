@@ -11,9 +11,17 @@
 //!
 //! ```text
 //! STAGE job_hex op_hex        -> STAGED secret_hex | FAIL | NO
-//! CANARY job_hex cand_hex     -> PASS | FAIL | NO
-//! RETIRE job_hex old|cand cand_hex -> DONE | PENDING | FAIL | NO
+//! CANARY job_hex cand_hex op_hex -> PASS | FAIL | NO
+//! RETIRE job_hex old|cand cand_hex op_hex -> DONE | PENDING | FAIL | NO
+//! INSPECT op_hex              -> ISSUED handle_hex | NONE | NO
+//! SECRET op_hex               -> SECRET secret_hex | NO
 //! ```
+//!
+//! `INSPECT` asks what an operation id left at the provider, the lookup
+//! `ProviderAdapter::inspect` has for a mint. An operation the provider acted
+//! on answers `ISSUED` with a handle (a staged candidate's handle is its root,
+//! as above). `SECRET` returns the staged root again. A reply that does not
+//! arrive is `Unknown`, never `NotIssued`.
 //!
 //! A connection that cannot be opened before anything is sent is a definite
 //! `Failed` for a stage. A connection cut after the request was sent, or a
@@ -26,8 +34,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use crate::provider::{
-    handle_digest, CanaryOutcome, MintIntent, ProviderAdapter, ProviderCapabilities, ProviderError,
-    ProviderGrant, RetireTarget, RevokeOutcome, RotationCall, StageOutcome,
+    handle_digest, CanaryOutcome, InspectOutcome, MintIntent, ProviderAdapter,
+    ProviderCapabilities, ProviderError, ProviderGrant, RetireTarget, RevokeOutcome, RotationCall,
+    StageOutcome,
 };
 
 fn hex(b: &[u8]) -> String {
@@ -88,6 +97,40 @@ impl ProviderAdapter for FixtureRotationAdapter {
         RevokeOutcome::Failed
     }
 
+    fn inspect(&self, operation_id: &[u8; 16]) -> InspectOutcome {
+        match self.ask(&format!("INSPECT {}", hex(operation_id))) {
+            Reply::Line(l) => match l.split_once(' ') {
+                Some(("ISSUED", h)) => match unhex(h) {
+                    Some(handle) if !handle.is_empty() => InspectOutcome::Issued {
+                        handle: zeroize::Zeroizing::new(handle),
+                        provider_expires_at: 0,
+                    },
+                    _ => InspectOutcome::Unknown,
+                },
+                _ if l == "NONE" => InspectOutcome::NotIssued,
+                _ if l == "NO" => InspectOutcome::Unsupported,
+                _ => InspectOutcome::Unknown,
+            },
+            Reply::NotReached | Reply::Lost => InspectOutcome::Unknown,
+        }
+    }
+
+    fn candidate_secret(
+        &self,
+        o: &RotationCall,
+        _handle: &[u8],
+    ) -> Option<ccsd_protocol::SecretBytes> {
+        match self.ask(&format!("SECRET {}", hex(&o.operation_id))) {
+            Reply::Line(l) => match l.split_once(' ') {
+                Some(("SECRET", h)) => unhex(h)
+                    .filter(|s| !s.is_empty())
+                    .map(ccsd_protocol::SecretBytes::new),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn stage_rotation(&self, o: &RotationCall) -> StageOutcome {
         match self.ask(&format!(
             "STAGE {} {}",
@@ -112,7 +155,12 @@ impl ProviderAdapter for FixtureRotationAdapter {
     }
 
     fn canary(&self, o: &RotationCall) -> CanaryOutcome {
-        match self.ask(&format!("CANARY {} {}", hex(&o.job_id), hex(&o.candidate))) {
+        match self.ask(&format!(
+            "CANARY {} {} {}",
+            hex(&o.job_id),
+            hex(&o.candidate),
+            hex(&o.operation_id)
+        )) {
             Reply::Line(l) => match l.as_str() {
                 "PASS" => CanaryOutcome::Passed,
                 "FAIL" => CanaryOutcome::Failed,
@@ -129,9 +177,10 @@ impl ProviderAdapter for FixtureRotationAdapter {
             RetireTarget::Candidate => "cand",
         };
         match self.ask(&format!(
-            "RETIRE {} {which} {}",
+            "RETIRE {} {which} {} {}",
             hex(&o.job_id),
-            hex(&o.candidate)
+            hex(&o.candidate),
+            hex(&o.operation_id)
         )) {
             Reply::Line(l) => match l.as_str() {
                 "DONE" => RevokeOutcome::Confirmed,

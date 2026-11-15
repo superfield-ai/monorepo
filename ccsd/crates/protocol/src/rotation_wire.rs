@@ -30,6 +30,10 @@ pub const ROTATION_STEP_STAGE: u8 = 1;
 pub const ROTATION_STEP_CANARY: u8 = 2;
 pub const ROTATION_STEP_ACTIVATE: u8 = 3;
 pub const ROTATION_STEP_RETIRE: u8 = 4;
+/// An order only, never an advance: the broker asks the provider what an
+/// unknown outcome left. `operation_id` is the unknown effect's operation id
+/// and `target` carries that effect's step code (stage, canary or retire).
+pub const ROTATION_STEP_INSPECT: u8 = 5;
 
 /// `RotationOrderWire.target`.
 pub const ROTATION_TARGET_OLD: u8 = 0;
@@ -49,6 +53,13 @@ pub const ROTATION_REPORT_AMBIGUOUS: u8 = 7;
 /// The retirement of a failed job's candidate. `outcome` is a
 /// `PROVIDER_REVOKE_*` code.
 pub const ROTATION_REPORT_CLEANUP: u8 = 8;
+/// An inspect found the operation took effect. `candidate` is the digest of
+/// a found candidate's handle (zeros for a retire).
+pub const ROTATION_REPORT_INSPECT_FOUND: u8 = 9;
+/// An inspect found the operation did not take effect.
+pub const ROTATION_REPORT_INSPECT_NOT_FOUND: u8 = 10;
+/// The inspect failed, timed out or is unsupported: nothing was learned.
+pub const ROTATION_REPORT_INSPECT_UNKNOWN: u8 = 11;
 
 /// One job as the wire shows it. State and provider status are the journal's
 /// numbers (`RotationState`, `REVOKE_*`). `in_flight` and `failed_from` are 0
@@ -300,6 +311,7 @@ mod tests {
                 step: ROTATION_STEP_CANARY,
             },
             Message::RotationAbort { job_id: [3; 16] },
+            Message::RotationReconcile { job_id: [5; 16] },
             Message::RotationJobsRequest { job: None },
             Message::RotationJobsRequest { job: Some([4; 16]) },
             Message::RotationJobs { jobs: vec![job()] },

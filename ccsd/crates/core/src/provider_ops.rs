@@ -40,9 +40,9 @@
 //!   the exposure (`NotIssued`). An inspect that learned nothing changes
 //!   nothing: the lease stays `Unknown` until its deadline.
 //!
-//! Not implemented: any real provider adapter, `inspect` of an unknown
-//! rotation outcome, and listing the unknown leases a restarted broker must
-//! inspect. Rotation is in `rotation_ops.rs`.
+//! Not implemented: any real provider adapter and listing the unknown leases a
+//! restarted broker must inspect. Rotation, including the `inspect` of an
+//! unknown rotation outcome, is in `rotation_ops.rs` and `rotation_reconcile.rs`.
 //! A restore starts a new journal, so leases minted before the backup are not
 //! tracked after it.
 

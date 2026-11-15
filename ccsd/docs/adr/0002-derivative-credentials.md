@@ -45,7 +45,7 @@ Library only, in `ccsd/crates/core/src/provider.rs` and `provider_ops.rs`, with 
 
 Implemented: the adapter trait (`capabilities`, `mint`, `revoke`), the typed intent and the secret-free report, the response validator, the two-phase `begin_mint` and `complete_mint` with the intent journaled and audited before any provider call, separate local and provider expiry, a bounded mint deadline, the unknown-outcome state with no blind retry, and revocation orders with `Confirmed`, `Pending`, `Unsupported` and `Failed` outcomes. The architecture's capability and refusal matrix lists each refusal.
 
-Not implemented, and not claimed: the AWS STS adapter, `inspect` of an unknown rotation outcome, `stage_rotation`, `canary` and `retire`, and live sandbox runs for either provider. The GitHub adapter was later built against a fixture (see the provider wire section below), and its App JWT signer is core's operation (see "App JWT signer" below). A real sandbox App credential does not exist in this repository. The validation list above stays open for the live provider cases.
+Not implemented, and not claimed: the AWS STS adapter, `stage_rotation`, `canary` and `retire`, and live sandbox runs for either provider. The GitHub adapter was later built against a fixture (see the provider wire section below), and its App JWT signer is core's operation (see "App JWT signer" below). A real sandbox App credential does not exist in this repository. The validation list above stays open for the live provider cases.
 
 The defeat run `defeat_run_without_the_response_validator_unsafe_issuance_goes_through` removes the validator and shows a broader scope and a longer expiry accepted. `a_lying_provider_is_detected_and_its_credential_revoked` shows the same lies rejected.
 
