@@ -167,9 +167,12 @@ test-defeat-rotation-reconcile = []
 # `--test-defeat-pg-canary-pass` and `--test-defeat-pg-stage-reuse`, the defeat
 # runs of `tests/rotation_pg_process.rs`. No binary and no default build has them.
 test-defeat-pg-rotation = []
+# Test-only. Adds `pg_issue::Defeat`, the defeat runs of `tests/pg_issue_adapter.rs`.
+# No binary and no default build has it.
+test-defeat-pg-issue = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report", "test-defeat-rotation-reconcile", "test-defeat-pg-rotation", "test-defeat-pg-issue"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
