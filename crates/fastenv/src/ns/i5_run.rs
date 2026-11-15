@@ -1326,7 +1326,7 @@ mod tests {
     #[test]
     fn the_fixture_run_is_refused_as_acceptance_and_says_why() {
         let (cases, _) = fixture_cases();
-        let run = recorded_run(
+        let mut run = recorded_run(
             RunLabel {
                 head: "fixture",
                 base: "fixture",
@@ -1338,6 +1338,8 @@ mod tests {
             },
             cases,
         );
+        // A fixture run is by definition not on the grant host: do not read the operator env.
+        run.subject.host.host_grant = false;
         let refusals = I5_DEFEAT_RUN.refusals(&run);
         assert!(refusals.contains(&AcceptanceRefusal::ContractIsProposal {
             feature: "fastenv-defeat-run-i5"
@@ -1385,7 +1387,7 @@ mod tests {
     #[test]
     fn a_fixture_run_relabelled_as_grant_evidence_is_refused() {
         let (cases, _) = fixture_cases();
-        let run = recorded_run(
+        let mut run = recorded_run(
             RunLabel {
                 head: "fixture",
                 base: "fixture",
@@ -1397,6 +1399,8 @@ mod tests {
             },
             cases,
         );
+        // A fixture run is by definition not on the grant host: do not read the operator env.
+        run.subject.host.host_grant = false;
         let refusals = I5_DEFEAT_RUN.refusals(&run);
         assert!(
             refusals.contains(&AcceptanceRefusal::TierAboveProviderCeiling {

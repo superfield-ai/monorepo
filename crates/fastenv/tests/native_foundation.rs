@@ -27,7 +27,9 @@ fn real_run() -> (Report, FoundationRun) {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_else(|| "unrecorded".into());
-    let run = FoundationRun::from_report(&report, &head, "main");
+    let mut run = FoundationRun::from_report(&report, &head, "main");
+    // A fixture run is by definition not on the grant host: do not read the operator env.
+    run.subject.host.host_grant = false;
     (report, run)
 }
 
