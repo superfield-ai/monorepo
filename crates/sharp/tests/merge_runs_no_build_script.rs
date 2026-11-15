@@ -80,6 +80,7 @@ impl CheckRunner for FakeSandbox {
         Box::pin(async {
             Ok(CargoOutput {
                 success: true,
+                code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
             })
@@ -230,4 +231,32 @@ async fn defeat_run_the_plain_host_check_runs_the_build_script_on_the_host() {
         marker.exists(),
         "the defeat run must show the marker: the test would otherwise prove nothing"
     );
+}
+
+/// The default configuration, with no `SHARP_CHECK_SANDBOX` set, refuses by name
+/// and never checks on the host. Defeat run: make `MergeOptions::default` use
+/// `HostCheck` and the marker appears, so this test fails.
+#[tokio::test]
+async fn the_default_options_with_no_sandbox_env_refuse_and_never_run_the_build_script() {
+    require_cargo();
+    let work = TempDir::new().unwrap();
+    let marker = work.path().join("marker");
+    let dir = crate_with_marker_build_script(&marker);
+    let [base, ours, theirs] = versions(&dir.path().join("src/main.rs"));
+    // Only this test reads the variable; the others name their runner.
+    std::env::remove_var(sharp::cargo_check::SANDBOX_ENV);
+    let opts = MergeOptions {
+        workspace_root: dir.path().to_path_buf(),
+        rust_analyzer_path: Some(require_rust_analyzer()),
+        ra_timeout_ms: 90_000,
+        ..MergeOptions::default()
+    };
+
+    let result = semantic_merge_rust(&base, &ours, &theirs, &opts).await;
+
+    assert!(
+        matches!(result, Err(SharpError::SandboxUnavailable(_))),
+        "the default must refuse, not check on the host: {result:?}"
+    );
+    assert!(!marker.exists(), "the build script ran on the host");
 }
