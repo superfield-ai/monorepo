@@ -59,6 +59,16 @@ ccsd-protocol = { path = "../protocol" }
 # same product, so no cross-product link (scripts/product-deps.toml).
 ccsd-scanner = { path = "../scanner" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
+# Typed transaction signing for a real EVM chain (ADR 0020). A chain checks a
+# secp256k1 signature over the Keccak-256 of the transaction, so core signs with
+# the RustCrypto `k256` crate (0.14, MIT OR Apache-2.0, the same maintainers as
+# `p256` and `sha2` above) and hashes with `sha3` (0.11, MIT OR Apache-2.0).
+# Neither is hand-written ("Buy versus build", `docs/engineering-strategy.md`
+# section 3, steps 4 and 5, entry of 15 November 2026). `ring` has no
+# secp256k1. `k256` is constant time and zeroizes its key on drop. The repo has
+# no cargo-deny file, and `cargo audit` runs from `ci/cargo-audit-ignore.toml`.
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.11.0"
 # The App JWT signer (src/app_jwt.rs, ADR 0002) signs RS256 with `ring`'s RSA
 # PKCS#1 v1.5 SHA-256 and parses the JWT segments with `base64`. `ring` is
 # already in the tree under rustls and rcgen above. Not the `rsa` crate: it has

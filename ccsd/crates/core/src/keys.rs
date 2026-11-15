@@ -17,7 +17,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ccsd_protocol::{KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN, SIGN_DOMAIN};
+use ccsd_protocol::{
+    KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, RECOVERABLE_SIGNATURE_LEN, SIGNATURE_LEN, SIGN_DOMAIN,
+};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use zeroize::Zeroizing;
@@ -40,11 +42,21 @@ pub enum KeyError {
     Unavailable,
     /// This UID already holds [`MAX_KEYS_PER_UID`] keys. Delete one first.
     QuotaExceeded,
+    /// The key is of the other curve than the operation needs (ADR 0020).
+    WrongKind,
+}
+
+/// The private key of one entry. P-256 serves proof of possession and the
+/// fixture-tier typed signing. secp256k1 serves typed signing a real chain
+/// accepts (ADR 0020) and never `KeySign`.
+enum Secret {
+    P256(SigningKey),
+    Secp256k1(k256::ecdsa::SigningKey),
 }
 
 struct Entry {
     owner_uid: u32,
-    key: SigningKey,
+    key: Secret,
 }
 
 /// In-memory key store.
@@ -56,10 +68,31 @@ pub struct KeyStore {
 impl KeyStore {
     /// Creates a key owned by `owner_uid`. Returns its ID and public key.
     pub fn create(&self, owner_uid: u32) -> Result<(KeyId, [u8; PUBLIC_KEY_LEN]), KeyError> {
-        let key = random_signing_key()?;
+        self.create_secret(owner_uid, false)
+    }
+
+    /// Creates a secp256k1 key owned by `owner_uid` (ADR 0020). The public key
+    /// is the 65-byte uncompressed point, whose Keccak-256 gives the address.
+    pub fn create_secp256k1(
+        &self,
+        owner_uid: u32,
+    ) -> Result<(KeyId, [u8; PUBLIC_KEY_LEN]), KeyError> {
+        self.create_secret(owner_uid, true)
+    }
+
+    fn create_secret(
+        &self,
+        owner_uid: u32,
+        secp256k1: bool,
+    ) -> Result<(KeyId, [u8; PUBLIC_KEY_LEN]), KeyError> {
+        let key = if secp256k1 {
+            Secret::Secp256k1(random_k256_key()?)
+        } else {
+            Secret::P256(random_signing_key()?)
+        };
         let mut id = [0u8; KEY_ID_LEN];
         getrandom::fill(&mut id).map_err(|_| KeyError::Unavailable)?;
-        let public = public_key(&key);
+        let public = secret_public(&key);
         let mut keys = self.keys.lock().unwrap();
         if keys.values().filter(|e| e.owner_uid == owner_uid).count() >= MAX_KEYS_PER_UID {
             return Err(KeyError::QuotaExceeded);
@@ -75,7 +108,7 @@ impl KeyStore {
     pub fn inspect(&self, uid: u32, id: &KeyId) -> Result<[u8; PUBLIC_KEY_LEN], KeyError> {
         let keys = self.keys.lock().unwrap();
         let entry = owned(&keys, uid, id)?;
-        Ok(public_key(&entry.key))
+        Ok(secret_public(&entry.key))
     }
 
     /// Signs [`SIGN_DOMAIN`] followed by `message` with a key owned by `uid`.
@@ -104,10 +137,41 @@ impl KeyStore {
         let mut signed = Vec::with_capacity(domain.len() + message.len());
         signed.extend_from_slice(domain);
         signed.extend_from_slice(message);
-        let signature: Signature = entry.key.sign(&signed);
+        let Secret::P256(key) = &entry.key else {
+            return Err(KeyError::WrongKind);
+        };
+        let signature: Signature = key.sign(&signed);
         let mut out = [0u8; SIGNATURE_LEN];
         out.copy_from_slice(&signature.normalize_s().to_bytes());
         Ok(out)
+    }
+
+    /// Signs the 32-byte `hash` with a secp256k1 key owned by `uid` and
+    /// returns `r || s || v`: low S, `v` the recovery id (0 or 1). The caller
+    /// computed `hash` (Keccak-256 of the exact transaction) and policy already
+    /// ran, so this is the private-key operation for the typed path only.
+    pub fn sign_recoverable(
+        &self,
+        uid: u32,
+        id: &KeyId,
+        hash: &[u8; 32],
+    ) -> Result<[u8; RECOVERABLE_SIGNATURE_LEN], KeyError> {
+        let keys = self.keys.lock().unwrap();
+        let entry = owned(&keys, uid, id)?;
+        let Secret::Secp256k1(key) = &entry.key else {
+            return Err(KeyError::WrongKind);
+        };
+        let (sig, rec) = key.sign_prehash_recoverable(hash);
+        let mut out = [0u8; RECOVERABLE_SIGNATURE_LEN];
+        out[..64].copy_from_slice(&sig.to_bytes());
+        out[64] = rec.to_byte();
+        Ok(out)
+    }
+
+    /// Whether `id` names a secp256k1 key owned by `uid`.
+    pub fn is_secp256k1(&self, uid: u32, id: &KeyId) -> Result<bool, KeyError> {
+        let keys = self.keys.lock().unwrap();
+        Ok(matches!(owned(&keys, uid, id)?.key, Secret::Secp256k1(_)))
     }
 
     /// Deletes a key owned by `uid`. The private key is zeroized on drop.
@@ -127,6 +191,29 @@ pub(crate) fn random_signing_key() -> Result<SigningKey, KeyError> {
         getrandom::fill(seed.as_mut()).map_err(|_| KeyError::Unavailable)?;
         if let Ok(key) = SigningKey::from_slice(seed.as_ref()) {
             return Ok(key);
+        }
+    }
+}
+
+/// A random secp256k1 key from the OS. Retry until the scalar is in range.
+fn random_k256_key() -> Result<k256::ecdsa::SigningKey, KeyError> {
+    loop {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|_| KeyError::Unavailable)?;
+        if let Ok(key) = k256::ecdsa::SigningKey::from_slice(seed.as_ref()) {
+            return Ok(key);
+        }
+    }
+}
+
+fn secret_public(secret: &Secret) -> [u8; PUBLIC_KEY_LEN] {
+    match secret {
+        Secret::P256(key) => public_key(key),
+        Secret::Secp256k1(key) => {
+            let point = key.verifying_key().to_sec1_point(false);
+            let mut out = [0u8; PUBLIC_KEY_LEN];
+            out.copy_from_slice(point.as_bytes());
+            out
         }
     }
 }

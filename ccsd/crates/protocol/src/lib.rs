@@ -93,6 +93,8 @@
 //! | 113, 114 | `TeamRequest` (no requester field), `TeamRequestReply` | administrator → daemon, daemon → administrator |
 //! | 115, 116 | `TeamExecute` (a signed bundle), `TeamOutcome` | administrator → daemon, daemon → administrator |
 //! | 117, 118 | `TeamRosterRequest`, `TeamRoster` | administrator or approver → daemon, daemon → reader |
+//! | 122 | `KeyCreateSecp256k1` | client → daemon | empty byte string; answered by `KeyInfo` with the 65-byte uncompressed secp256k1 public key (ADR 0020) |
+//! | 123 | `SignatureRecoverable` | daemon → client | 65 bytes `r \|\| s \|\| v`, `v` the recovery id 0 or 1, low S (ADR 0020) |
 //! | 121 | `KeySignTyped` | client → daemon | array `[key_id, format, nonce, approved_digest, payload]`; answered by `Signature` or `RuntimeRefused` (ADR 0018) |
 //! | 119, 120 | `TeamPendingRequest`, `TeamPending` | administrator or approver → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
@@ -315,6 +317,9 @@ pub const PUBLIC_KEY_LEN: usize = 65;
 /// Length of an ECDSA P-256 signature as fixed `r || s`, normalized to low S.
 /// It verifies as JOSE `ES256` over [`SIGN_DOMAIN`] followed by the message.
 pub const SIGNATURE_LEN: usize = 64;
+
+/// Bytes in a recoverable secp256k1 signature: `r || s || v`.
+pub const RECOVERABLE_SIGNATURE_LEN: usize = 65;
 /// Prefix of every signed byte string. It keeps a proof-of-possession
 /// signature from being valid in any other protocol, so `KeySign` is not a
 /// generic signing oracle. A verifier checks the signature over this prefix
@@ -432,6 +437,8 @@ pub mod message_type {
     pub const TEAM_PENDING_REQUEST: u64 = 119;
     pub const TEAM_PENDING: u64 = 120;
     pub const KEY_SIGN_TYPED: u64 = 121;
+    pub const KEY_CREATE_SECP256K1: u64 = 122;
+    pub const SIGNATURE_RECOVERABLE: u64 = 123;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -525,6 +532,10 @@ pub enum Message {
     Pong(Vec<u8>),
     /// Asks the daemon to create a key owned by the sending peer.
     KeyCreate,
+    /// Asks for a secp256k1 key owned by the sending peer (ADR 0020); answered by `KeyInfo`.
+    KeyCreateSecp256k1,
+    /// A 65-byte secp256k1 `r || s || v` signature, low S, `v` 0 or 1 (ADR 0020).
+    SignatureRecoverable([u8; RECOVERABLE_SIGNATURE_LEN]),
     /// Describes a key.
     KeyInfo {
         key_id: KeyId,
@@ -1123,6 +1134,8 @@ impl Message {
             Self::Ping(_) => message_type::PING,
             Self::Pong(_) => message_type::PONG,
             Self::KeyCreate => message_type::KEY_CREATE,
+            Self::KeyCreateSecp256k1 => message_type::KEY_CREATE_SECP256K1,
+            Self::SignatureRecoverable(_) => message_type::SIGNATURE_RECOVERABLE,
             Self::KeyInfo { .. } => message_type::KEY_INFO,
             Self::KeyInspect(_) => message_type::KEY_INSPECT,
             Self::KeySign { .. } => message_type::KEY_SIGN,
@@ -1475,7 +1488,8 @@ impl Frame {
     pub fn encode_payload(&self) -> Vec<u8> {
         let body = match &self.message {
             Message::Ping(b) | Message::Pong(b) => Value::Bytes(b.clone()),
-            Message::KeyCreate => Value::Bytes(Vec::new()),
+            Message::KeyCreate | Message::KeyCreateSecp256k1 => Value::Bytes(Vec::new()),
+            Message::SignatureRecoverable(sig) => Value::Bytes(sig.to_vec()),
             Message::KeyInfo { key_id, public_key } => Value::Array(vec![
                 Value::Bytes(key_id.to_vec()),
                 Value::Bytes(public_key.to_vec()),
@@ -2265,6 +2279,11 @@ impl Frame {
                 }
             }
             message_type::SIGNATURE => Message::Signature(fixed(body)?),
+            message_type::SIGNATURE_RECOVERABLE => Message::SignatureRecoverable(fixed(body)?),
+            message_type::KEY_CREATE_SECP256K1 => match body {
+                Value::Bytes(b) if b.is_empty() => Message::KeyCreateSecp256k1,
+                _ => return Err(DecodeError::Shape("KeyCreateSecp256k1 body must be empty")),
+            },
             message_type::POLICY_APPLY => {
                 let Value::Bytes(policy) = body else {
                     return Err(DecodeError::Shape("policy is not a byte string"));
@@ -3285,6 +3304,8 @@ mod tests {
     fn key_messages_round_trip_and_reject_wrong_lengths() {
         let messages = [
             Message::KeyCreate,
+            Message::KeyCreateSecp256k1,
+            Message::SignatureRecoverable([7; RECOVERABLE_SIGNATURE_LEN]),
             Message::KeyInfo {
                 key_id: [1; KEY_ID_LEN],
                 public_key: [2; PUBLIC_KEY_LEN],
