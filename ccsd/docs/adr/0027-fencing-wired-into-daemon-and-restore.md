@@ -32,7 +32,7 @@ Library tests (`fence_ops_tests.rs`): a restored store refuses a grant and a pol
 
 Process test: the real seal service, the real `ccsd` on a library-restored store, the real `ccsd-ctl`. Grant, policy and approval are refused with code 130 while fenced. Each evidence kind is submitted and serving resumes. An approval of the old incarnation is refused with code 131 and one of the new incarnation gets past the check. The defeat run starts `ccsd --test-defeat-fence-gate`: the grant is served while fenced, and the refusal assertions of the other tests fail against it.
 
-Not proven: a real two-host network, a real hardware or host seal, separate machines, a second user, a partitioned host A, the hardened profile in a running daemon, provider and gateway interfaces (item 1 uses marker files for them), a connection or an audit record that carries an incarnation over the wire (no wire message carries one, so those two carriers are covered by `admit_incarnation` only), a migrated target held fenced, and the external verifier's alarm on A's stream.
+Not proven: a real two-host network, a real hardware or host seal, separate machines, a second user, the hardened profile in a running daemon, provider and gateway interfaces (item 1 uses marker files for them), a connection or an audit record that carries an incarnation over the wire (no wire message carries one, so those two carriers are covered by `admit_incarnation` only), a migrated target held fenced. The partitioned host A and the verifier's alarm on A's stream are proven at the local two-process tier by `fencing_partition_process.rs` (feature `ccsd-m5-fencing-partition-two-process`), with the limits stated in ADR 0010.
 
 ## References
 

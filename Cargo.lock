@@ -863,6 +863,7 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "bytes",
+ "ccsd-audit",
  "ccsd-core",
  "ccsd-peercred",
  "ccsd-protocol",
