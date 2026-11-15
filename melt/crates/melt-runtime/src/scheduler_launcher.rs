@@ -55,6 +55,124 @@ pub const ENV_WORKER_ID: &str = "MELT_WORKER_ID";
 pub const ENV_AGENT_TYPE: &str = "MELT_AGENT_TYPE";
 pub const ENV_INCARNATION_ID: &str = "MELT_INCARNATION_ID";
 
+/// The environment variable a launch hands the worker its first task in (`melt-initial-task-payload-at-launch`).
+/// `melt-worker` reads the same name (`melt_worker::ENV_INITIAL_TASK`, pinned by a test in melt-cli).
+pub const ENV_INITIAL_TASK: &str = "MELT_INITIAL_TASK";
+
+/// The initial-task option of one worker type: off unless set (`melt-initial-task-payload-at-launch`). With it
+/// set, each launch asks the [`InitialTaskSource`] to pre-claim the oldest runnable task for the new replica and
+/// resolve its payload `payload`, and carries the result in `MELT_INITIAL_TASK`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialTaskOption {
+    /// The one payload name to resolve, `[a-z0-9][a-z0-9_.-]{0,63}`.
+    pub payload: String,
+    /// The lease the pre-claim takes, 5 to 3600 seconds like `claim_secs`. The worker's first heartbeat extends it.
+    pub lease_secs: u32,
+}
+
+impl InitialTaskOption {
+    pub fn check(&self) -> Result<(), String> {
+        let b = self.payload.as_bytes();
+        let name_ok = !b.is_empty()
+            && b.len() <= 64
+            && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+            && b.iter().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
+            });
+        if !name_ok {
+            return Err(format!(
+                "initial task payload name {:?} must be [a-z0-9][a-z0-9_.-]{{0,63}}",
+                self.payload
+            ));
+        }
+        if !(5..=3600).contains(&self.lease_secs) {
+            return Err(format!(
+                "initial task lease {} must be 5 to 3600 seconds",
+                self.lease_secs
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Why a launch carries no initial task. Each is named in the launch outcome. The launch continues as the default
+/// register-then-claim path and the task is never silently dropped or replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialRefusal {
+    /// The payload bytes do not have the SHA-256 or length the source declared.
+    HashMismatch,
+    /// The payload, or the whole bundle, is over a bound.
+    OverBound,
+    /// The source has no payload under the configured name, or there is no source.
+    NoSource,
+    /// No pending task was runnable for the replica.
+    NoTask,
+    /// The provider cannot hand a job a launch environment, so nothing was claimed.
+    NoChannel,
+}
+
+impl InitialRefusal {
+    pub fn name(self) -> &'static str {
+        match self {
+            InitialRefusal::HashMismatch => "hash_mismatch",
+            InitialRefusal::OverBound => "over_bound",
+            InitialRefusal::NoSource => "no_source",
+            InitialRefusal::NoTask => "no_task",
+            InitialRefusal::NoChannel => "no_channel",
+        }
+    }
+}
+
+/// The first task of a launch, pre-claimed for one replica. `env_value` holds the claim token and the inline
+/// payload bytes, so it is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InitialTask {
+    pub task_id: String,
+    /// The `MELT_INITIAL_TASK` value.
+    pub env_value: String,
+    pub sha256: String,
+    /// True when the payload bytes ride in `env_value`.
+    pub inline: bool,
+}
+
+impl std::fmt::Debug for InitialTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitialTask")
+            .field("task_id", &self.task_id)
+            .field("env_value", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .field("inline", &self.inline)
+            .finish()
+    }
+}
+
+/// Where a launch gets its first task. The API server implements it in process (`melt-cli` wires it, because
+/// melt-runtime has no melt-queue dependency): it pre-claims the oldest runnable task of `agent_type` for
+/// `worker_id` (the replica id) and resolves the task's payload `payload` through the app's payload source.
+pub trait InitialTaskSource: Send + Sync {
+    fn preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        payload: &str,
+        lease_secs: u32,
+    ) -> Result<InitialTask, InitialRefusal>;
+}
+
+/// What a launch did about its initial task, for the replica it started. Read with
+/// [`NativeLauncher::initial_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitialOutcome {
+    /// The launch carried the task. It rides in `MELT_INITIAL_TASK`.
+    Carried {
+        task_id: String,
+        inline: bool,
+        sha256: String,
+    },
+    /// The launch carried nothing, for this reason, and continued as the default path.
+    Refused(InitialRefusal),
+}
+
 /// What the launcher needs from the controller authority. FastEnv owns the answers.
 pub trait Authority: Send + Sync {
     /// The epoch the authority holds for this controller right now.
@@ -166,6 +284,10 @@ pub struct NativeLauncher {
     authority: Arc<dyn Authority>,
     cfg: NativeLauncherConfig,
     credentials: Option<Arc<dyn ReplicaCredentials>>,
+    /// The initial-task option, off unless set with [`NativeLauncher::with_initial_task`].
+    initial: Option<(InitialTaskOption, Arc<dyn InitialTaskSource>)>,
+    /// What each launch did about its initial task, by replica id (the last launch of a replica wins).
+    initial_outcomes: Mutex<std::collections::HashMap<String, InitialOutcome>>,
     /// What the last `reconcile_orphans` found. Kept so a caller can read it after a tick.
     findings: Mutex<Vec<OrphanFinding>>,
     #[cfg(any(test, debug_assertions))]
@@ -233,6 +355,8 @@ impl NativeLauncher {
             authority,
             cfg,
             credentials: None,
+            initial: None,
+            initial_outcomes: Mutex::new(std::collections::HashMap::new()),
             findings: Mutex::new(Vec::new()),
             #[cfg(any(test, debug_assertions))]
             defeat: Mutex::new(LauncherDefeat::None),
@@ -253,6 +377,88 @@ impl NativeLauncher {
         }
         self.credentials = Some(credentials);
         Ok(self)
+    }
+
+    /// Turn the initial task on for this worker type: each launch pre-claims the oldest runnable task for the
+    /// replica through `source` and carries it in `MELT_INITIAL_TASK`. A template that sets the name is refused.
+    /// Off by default: without it the prepare request and every launch outcome are what they always were.
+    pub fn with_initial_task(
+        mut self,
+        option: InitialTaskOption,
+        source: Arc<dyn InitialTaskSource>,
+    ) -> Result<NativeLauncher, String> {
+        option.check()?;
+        if self.cfg.template.env.contains_key(ENV_INITIAL_TASK) {
+            return Err(format!(
+                "template env {ENV_INITIAL_TASK} is refused: the launcher owns it when the initial task is on"
+            ));
+        }
+        self.initial = Some((option, source));
+        Ok(self)
+    }
+
+    /// What the last launch of `replica_id` did about its initial task: `None` when the option is off or the
+    /// replica never reached the step.
+    pub fn initial_outcome(&self, replica_id: &str) -> Option<InitialOutcome> {
+        self.initial_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(replica_id)
+            .cloned()
+    }
+
+    fn note_initial(&self, replica_id: &str, outcome: InitialOutcome) {
+        self.initial_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(replica_id.to_owned(), outcome);
+    }
+
+    /// The `launch_env` of this replica's prepare, or `None` for the default path. Runs after `create` and before
+    /// `prepare`. A refusal is recorded by name and the launch continues without it.
+    fn initial_launch_env(
+        &self,
+        replica: &Replica,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        let (option, source) = self.initial.as_ref()?;
+        // A provider that cannot hand a job the value is found out before anything is claimed.
+        let delivers = self
+            .backend
+            .capabilities()
+            .map(|c| c.launch_env)
+            .unwrap_or(false);
+        if !delivers {
+            self.note_initial(
+                &replica.id,
+                InitialOutcome::Refused(InitialRefusal::NoChannel),
+            );
+            return None;
+        }
+        match source.preclaim(
+            &self.cfg.agent_type,
+            &replica.id,
+            &option.payload,
+            option.lease_secs,
+        ) {
+            Ok(task) => {
+                self.note_initial(
+                    &replica.id,
+                    InitialOutcome::Carried {
+                        task_id: task.task_id,
+                        inline: task.inline,
+                        sha256: task.sha256,
+                    },
+                );
+                Some(std::collections::BTreeMap::from([(
+                    ENV_INITIAL_TASK.to_owned(),
+                    task.env_value,
+                )]))
+            }
+            Err(why) => {
+                self.note_initial(&replica.id, InitialOutcome::Refused(why));
+                None
+            }
+        }
     }
 
     /// Revoke the credential of an incarnation that is not running (stopped, exited, or removed before it ran).
@@ -658,15 +864,14 @@ impl Launcher for NativeLauncher {
             }
         }
 
-        // 2. Prepare. The incarnation is allocated here.
-        let env = self.envelope(
-            replica,
-            &scope,
-            "prepare",
-            generation,
-            None,
-            Mutation::Prepare,
-        );
+        // 2. Prepare. The incarnation is allocated here. With the initial task on, the first task is pre-claimed
+        // for this replica now (its id is known before prepare) and rides the prepare request as `launch_env`,
+        // outside the spec digest, so the worker starts with it and makes no claim call for it.
+        let body = match self.initial_launch_env(replica) {
+            Some(launch_env) => Mutation::PrepareLaunch { launch_env },
+            None => Mutation::Prepare,
+        };
+        let env = self.envelope(replica, &scope, "prepare", generation, None, body);
         let inc = match self.run(&env) {
             Ok(OperationState::Succeeded { result }) => result
                 .get("incarnation")

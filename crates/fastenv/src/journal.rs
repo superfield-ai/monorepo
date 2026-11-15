@@ -2431,7 +2431,7 @@ impl Inner {
                 }
                 Ok(())
             }
-            Mutation::Replace { .. } | Mutation::Prepare => {
+            Mutation::Replace { .. } | Mutation::Prepare | Mutation::PrepareLaunch { .. } => {
                 let svc = svc.ok_or(JournalError::UnknownScope)?;
                 #[cfg(debug_assertions)]
                 let compare = !(matches!(env.body, Mutation::Replace { .. })
@@ -2443,7 +2443,7 @@ impl Inner {
                         current: svc.current,
                     });
                 }
-                if matches!(env.body, Mutation::Prepare)
+                if matches!(env.body, Mutation::Prepare | Mutation::PrepareLaunch { .. })
                     && self.state.incarnations.values().any(|i| {
                         i.scope_key == key && i.generation == svc.current && is_live(i.lifecycle)
                     })

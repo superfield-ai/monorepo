@@ -5112,6 +5112,7 @@ name = "melt-queue"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "base64 0.23.1",
  "melt-core",
  "melt-cred",
  "melt-data",
@@ -5256,6 +5257,7 @@ dependencies = [
 name = "melt-worker"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "libc",
  "melt-core",
  "melt-cred",

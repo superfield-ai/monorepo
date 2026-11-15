@@ -314,6 +314,15 @@ pub enum Mutation {
         spec: ServiceSpec,
     },
     Prepare,
+    /// `prepare` that also hands the job per-incarnation environment values (`launch_env`), which the
+    /// caller knows only after the spec is fixed, such as the first task a Melt worker runs. The values reach
+    /// the job's environment and nothing else: they are outside the spec digest and are never written to the
+    /// journal by value (only a digest of the request body is). Admitted only when the provider declares
+    /// `Capabilities::launch_env`. A caller that sends no `launch_env` sends [`Mutation::Prepare`], whose
+    /// encoding is unchanged, so every existing prepare request keeps its bytes and no protocol bump follows.
+    PrepareLaunch {
+        launch_env: BTreeMap<String, String>,
+    },
     Activate,
     Replace {
         spec: ServiceSpec,
@@ -337,6 +346,9 @@ impl Mutation {
             Mutation::Pull { .. } => "pull",
             Mutation::Create { .. } => "create",
             Mutation::Prepare => "prepare",
+            // The same verb as `prepare`: a grant of `prepare` covers it, the journal records it as a `prepare`,
+            // and no new verb row is needed. Only the wire tag (`prepare_launch`) differs.
+            Mutation::PrepareLaunch { .. } => "prepare",
             Mutation::Activate => "activate",
             Mutation::Replace { .. } => "replace",
             Mutation::Stop { .. } => "stop",
@@ -758,7 +770,19 @@ pub struct Capabilities {
     /// `ServiceView::root_pid` (`incarnation-root-pid`). Omitted from the encoding when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incarnation_root_pid: bool,
+    /// The provider hands each job the environment values a `prepare_launch` carries, so a caller can pass a
+    /// value known only at launch (an initial task). A provider that does not say so is asked for nothing, and
+    /// a `prepare_launch` is refused by name (`launch-env`) before any side effect. Omitted from the encoding
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_env: bool,
 }
+
+/// The most bytes one `launch_env` value may hold. Linux caps one environment string (`NAME=value`) at 128 KiB
+/// (`MAX_ARG_STRLEN`), so a value over this could not reach the job whole.
+pub const LAUNCH_ENV_VALUE_MAX: usize = 120 * 1024;
+/// The most `launch_env` entries one prepare may carry.
+pub const LAUNCH_ENV_ENTRIES_MAX: usize = 8;
 
 impl Capabilities {
     /// Refuse, by field, anything this provider has not proven. Runs before
@@ -773,6 +797,11 @@ impl Capabilities {
                 ),
                 Some("protocol-version"),
             ));
+        }
+        // A `launch_env` against a provider that does not deliver one is refused by name before anything
+        // else, so the missing capability, not a missing operation, is what the caller reads.
+        if let Mutation::PrepareLaunch { launch_env } = &env.body {
+            self.admit_launch_env(launch_env)?;
         }
         let op = env.body.op();
         if !self.operations.iter().any(|o| o == op) {
@@ -804,6 +833,45 @@ impl Capabilities {
                 return Err(Refusal::new(
                     "image.digest",
                     "an image is named by a full sha256 digest",
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_launch_env(&self, launch_env: &BTreeMap<String, String>) -> Result<(), Refusal> {
+        if !self.launch_env {
+            return Err(Refusal::new(
+                "launch_env",
+                &format!(
+                    "{} does not hand a job a launch environment, so it cannot be delivered",
+                    self.provider
+                ),
+                Some("launch-env"),
+            ));
+        }
+        if launch_env.is_empty() || launch_env.len() > LAUNCH_ENV_ENTRIES_MAX {
+            return Err(Refusal::new(
+                "launch_env",
+                &format!("a prepare_launch carries 1 to {LAUNCH_ENV_ENTRIES_MAX} entries"),
+                None,
+            ));
+        }
+        for (name, value) in launch_env {
+            if !env_name_is_valid(name) {
+                return Err(Refusal::new(
+                    "launch_env",
+                    &format!("{name:?} is not an environment name a job can be handed"),
+                    None,
+                ));
+            }
+            if value.len() > LAUNCH_ENV_VALUE_MAX || value.contains('\0') {
+                return Err(Refusal::new(
+                    "launch_env",
+                    &format!(
+                        "the value of {name} is over {LAUNCH_ENV_VALUE_MAX} bytes or holds a NUL"
+                    ),
                     None,
                 ));
             }

@@ -38,7 +38,8 @@ use melt_runtime::scheduler_controller::{
     TriggerConfig, WorkerReg, WorkerView,
 };
 use melt_runtime::scheduler_launcher::{
-    NativeLauncher, NativeLauncherConfig, OrphanFinding, OrphanPolicy, ReservationsAuthority,
+    InitialRefusal, InitialTask, InitialTaskOption, InitialTaskSource, NativeLauncher,
+    NativeLauncherConfig, OrphanFinding, OrphanPolicy, ReservationsAuthority,
 };
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::transport::{QuicControllerClient, WorkerRow, WorkerScope};
@@ -253,6 +254,104 @@ pub struct WireConfig {
     /// A hash of the template and of each secret's contents, as an unscaled service's fingerprint covers its
     /// configuration and its secrets. A changed secret file changes it.
     pub fingerprint: String,
+    /// The worker class's initial task option, from `scale.initial_task` (`melt-deploy-manifest-initial-task-key`).
+    /// `None` is the default launch.
+    pub initial_task: Option<InitialTaskOption>,
+}
+
+/// The initial-task source of the scheduler process: the controller client's `scheduler.preclaim` call, so the
+/// API server (which owns the queue, the payload source and the claim guard) makes the pre-claim and the scheduler
+/// holds no handler and no database credential (`docs/decisions.md`, 2026-11-15, the manifest key). A source that
+/// cannot be reached is `no_source`: the launch goes on as register-then-claim.
+pub struct QuicInitialTasks {
+    client: QuicControllerClient,
+}
+
+impl QuicInitialTasks {
+    pub fn new(client: QuicControllerClient) -> QuicInitialTasks {
+        QuicInitialTasks { client }
+    }
+}
+
+impl InitialTaskSource for QuicInitialTasks {
+    fn preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        payload: &str,
+        lease_secs: u32,
+    ) -> Result<InitialTask, InitialRefusal> {
+        match self
+            .client
+            .preclaim_for_launch(agent_type, worker_id, payload, lease_secs)
+        {
+            Ok(Ok(b)) => Ok(InitialTask {
+                task_id: b.task_id,
+                env_value: b.value,
+                sha256: b.sha256,
+                inline: b.inline,
+            }),
+            Ok(Err(name)) => Err(match name.as_str() {
+                "hash_mismatch" => InitialRefusal::HashMismatch,
+                "over_bound" => InitialRefusal::OverBound,
+                "no_task" => InitialRefusal::NoTask,
+                _ => InitialRefusal::NoSource,
+            }),
+            // The server did not answer, or refused the call: there is no source for this launch.
+            Err(_) => Err(InitialRefusal::NoSource),
+        }
+    }
+}
+
+/// The initial-task source over an API server in this process (`melt-initial-task-payload-at-launch`): a launch
+/// asks the [`melt_queue::api::WorkerApiHandler`] to pre-claim the oldest runnable task for the replica and
+/// resolve its payload through the handler's payload source. No wire op is involved. Only a process that holds the
+/// handler can build it, which is why melt-cli (the one place that links melt-runtime and melt-queue) owns it.
+// No production caller yet: `melt deploy scheduler` runs the scheduler in a process that holds no API server
+// handler, so only a process that embeds the API server builds this (the tests do).
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct InProcessInitialTasks {
+    handler: Arc<melt_queue::api::WorkerApiHandler>,
+    tenant: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl InProcessInitialTasks {
+    pub fn new(
+        handler: Arc<melt_queue::api::WorkerApiHandler>,
+        tenant: &str,
+    ) -> InProcessInitialTasks {
+        InProcessInitialTasks {
+            handler,
+            tenant: tenant.to_owned(),
+        }
+    }
+}
+
+impl InitialTaskSource for InProcessInitialTasks {
+    fn preclaim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        payload: &str,
+        lease_secs: u32,
+    ) -> Result<InitialTask, InitialRefusal> {
+        use melt_queue::api::LaunchRefusal;
+        self.handler
+            .preclaim_for_launch(&self.tenant, agent_type, worker_id, payload, lease_secs)
+            .map(|b| InitialTask {
+                task_id: b.task_id,
+                env_value: b.value,
+                sha256: b.sha256,
+                inline: b.inline,
+            })
+            .map_err(|why| match why {
+                LaunchRefusal::HashMismatch => InitialRefusal::HashMismatch,
+                LaunchRefusal::OverBound => InitialRefusal::OverBound,
+                LaunchRefusal::NoSource => InitialRefusal::NoSource,
+                LaunchRefusal::NoTask => InitialRefusal::NoTask,
+            })
+    }
 }
 
 pub type NativeScheduler = Scheduler<FastenvController, QuicQueueApi, Arc<NativeLauncher>>;
@@ -268,6 +367,9 @@ pub struct Wired {
 /// `credentials` is what each replica starts with ([`crate::replica_credentials`]). [`run_scaled`], the path of
 /// `melt deploy scheduler`, always passes one from [`ScaleDeps::credentials`]. `None` is left for the real-process
 /// recovery harness, which issues and enrolls its own test certificates.
+// `run_scaled` now builds through `wire_with_initial_task`, so the default-path builder is called by the tests and
+// by the real-process recovery harness only.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn wire(
     cfg: WireConfig,
     authority: Arc<Reservations>,
@@ -275,6 +377,21 @@ pub fn wire(
     queue: QuicControllerClient,
     clock: Arc<dyn Clock>,
     credentials: Option<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>>,
+) -> Result<Wired, String> {
+    wire_with_initial_task(cfg, authority, backend, queue, clock, credentials, None)
+}
+
+/// [`wire`] with the initial task on for this worker type: each launch pre-claims the oldest runnable task for
+/// the replica through the source and carries it in `MELT_INITIAL_TASK`. `None` is [`wire`] exactly: off by
+/// default, the prepare request and every launch outcome unchanged.
+pub fn wire_with_initial_task(
+    cfg: WireConfig,
+    authority: Arc<Reservations>,
+    backend: Arc<dyn Backend>,
+    queue: QuicControllerClient,
+    clock: Arc<dyn Clock>,
+    credentials: Option<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>>,
+    initial: Option<(InitialTaskOption, Arc<dyn InitialTaskSource>)>,
 ) -> Result<Wired, String> {
     match &cfg.selection {
         Selection::Native { .. } => {}
@@ -305,8 +422,12 @@ pub fn wire(
             op_wait: Duration::from_millis(cfg.scale.budgets.ready_ms.max(1_000)),
         },
     )?;
-    let launcher = Arc::new(match credentials {
+    let launcher = match credentials {
         Some(c) => launcher.with_credentials(c)?,
+        None => launcher,
+    };
+    let launcher = Arc::new(match initial {
+        Some((option, source)) => launcher.with_initial_task(option, source)?,
         None => launcher,
     });
     let controller = FastenvController::new(
@@ -354,6 +475,37 @@ pub trait ScaleDeps: Sync {
         &self,
         cfg: &WireConfig,
     ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String>;
+    /// The source of each launch's initial task, asked for only when the service sets `scale.initial_task`. The
+    /// scheduler process holds no API server handler, so the default is the controller client's
+    /// `scheduler.preclaim` call over the connection [`ScaleDeps::queue`] opens ([`QuicInitialTasks`]). An error
+    /// is a named refusal of the whole run: the option is never dropped silently.
+    fn initial_task_source(&self, _cfg: &WireConfig) -> Result<Arc<dyn InitialTaskSource>, String> {
+        Ok(Arc::new(QuicInitialTasks::new(self.queue()?)))
+    }
+    /// One line the loop prints as it happens (the launch outcome of an initial task). The binary prints it. The
+    /// default drops it, so a double that does not care sees no change.
+    fn report(&self, _line: &str) {}
+}
+
+/// The launch outcome of each replica a pass started, as the lines the scheduler prints: `carried` with the task
+/// id, or `refused` with the refusal's name, after which the launch continued as register-then-claim. Empty when
+/// the option is off.
+pub fn initial_task_lines(service: &str, launcher: &NativeLauncher, r: &TickReport) -> Vec<String> {
+    use melt_runtime::scheduler_launcher::InitialOutcome;
+    r.started
+        .iter()
+        .filter_map(|id| {
+            launcher.initial_outcome(id).map(|o| match o {
+                InitialOutcome::Carried { task_id, .. } => {
+                    format!("{service}: initial task carried to {id}: task {task_id}")
+                }
+                InitialOutcome::Refused(why) => format!(
+                    "{service}: initial task refused for {id}: {}, the launch continues as register-then-claim",
+                    why.name()
+                ),
+            })
+        })
+        .collect()
 }
 
 /// One event line a loop reports, prefixed by its service.
@@ -398,13 +550,33 @@ pub fn run_scaled(
         let credentials = deps
             .credentials(&cfg)
             .map_err(|e| format!("services.{service}: replica credentials: {e}"))?;
-        let w = wire(
+        let initial = match cfg.initial_task.clone() {
+            None => None,
+            Some(option) => {
+                option
+                    .check()
+                    .map_err(|e| format!("services.{service}.scale.initial_task: {e}"))?;
+                match deps.initial_task_source(&cfg) {
+                    Ok(source) => Some((option, source)),
+                    // Defeat run only: the refusal is swallowed and the option silently dropped.
+                    #[cfg(test)]
+                    Err(_) if tests::TEST_DROP_SOURCE_REFUSAL.with(|d| d.get()) => None,
+                    Err(e) => {
+                        return Err(format!(
+                            "services.{service}.scale.initial_task: this scheduler process cannot supply an initial task source, so the option is refused and not dropped: {e}"
+                        ))
+                    }
+                }
+            }
+        };
+        let w = wire_with_initial_task(
             cfg,
             authority,
             deps.backend(),
             deps.queue()?,
             deps.clock(),
             Some(credentials),
+            initial,
         )
         .map_err(|e| format!("services.{service}.scale: {e}"))?;
         #[cfg(test)]
@@ -423,7 +595,13 @@ pub fn run_scaled(
             let lines = &lines;
             let service: &str = service;
             s.spawn(move || {
-                let ticks = run_loop(w, stop, |r, f| observe(service, r, f));
+                let launcher = Arc::clone(&w.launcher);
+                let ticks = run_loop(w, stop, |r, f| {
+                    for l in initial_task_lines(service, &launcher, r) {
+                        deps.report(&l);
+                    }
+                    observe(service, r, f)
+                });
                 lines
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -826,6 +1004,9 @@ pub struct ProductionDeps {
 }
 
 impl ScaleDeps for ProductionDeps {
+    fn report(&self, line: &str) {
+        println!("{line}");
+    }
     fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
         let record = Arc::new(ProviderRecord {
             backend: Arc::clone(&self.backend.inner),
@@ -1069,6 +1250,8 @@ pub(crate) mod tests {
         pub enrolled: BTreeMap<String, Value>,
         /// `worker.revoke`: each fingerprint revoked, with the scope named, in order.
         pub revoked: Vec<(String, Value)>,
+        /// `scheduler.preclaim`: the reply body. Unset, the server does not offer the op.
+        pub preclaim: Option<Value>,
     }
 
     pub(super) struct Stub {
@@ -1102,6 +1285,10 @@ pub(crate) mod tests {
                     "scheduler.pending" => reply(200, json!({"pending": g.pending})),
                     "scheduler.workers" => reply(200, json!({"workers": g.workers})),
                     "scheduler.idle" => reply(200, json!({"workers": g.idle})),
+                    "scheduler.preclaim" => match g.preclaim.clone() {
+                        Some(v) => reply(200, v),
+                        None => reply(404, json!({"error": "unsupported_op", "message": "unknown worker API operation"})),
+                    },
                     "worker.enroll" => {
                         let fp = req["fingerprint"].as_str().unwrap_or_default().to_owned();
                         let mut scope = req.clone();
@@ -1418,6 +1605,8 @@ pub(crate) mod tests {
                 bounds: Bounds::default(),
                 incarnation_env: true,
                 incarnation_root_pid: true,
+                // As the real version 1 server on a delivering launcher: a prepare's `launch_env` reaches the job.
+                launch_env: true,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -1440,7 +1629,7 @@ pub(crate) mod tests {
                         result: json!({"generation": 1}),
                     }
                 }
-                Mutation::Prepare => {
+                Mutation::Prepare | Mutation::PrepareLaunch { .. } => {
                     let n = g.values().map(|(_, v)| v.len()).sum::<usize>() as u64 + 1;
                     let id =
                         IncarnationId::parse(&format!("22222222-0000-4000-8000-{n:012x}")).unwrap();
@@ -1448,6 +1637,10 @@ pub(crate) mod tests {
                     let slot = incs.last_mut().unwrap();
                     slot.id = Some(id.clone());
                     slot.lifecycle = Some(Lifecycle::Prepared);
+                    if let Mutation::PrepareLaunch { launch_env } = &env.body {
+                        // The provider delivers it in the job's environment.
+                        slot.env.extend(launch_env.clone());
+                    }
                     OperationState::Succeeded {
                         result: json!({"incarnation": id.to_string()}),
                     }
@@ -1584,6 +1777,7 @@ pub(crate) mod tests {
             state_dir: dir.join("state"),
             secrets: BTreeMap::new(),
             fingerprint: String::new(),
+            initial_task: None,
         }
     }
 
@@ -1798,6 +1992,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// A controller protection to turn off in the loops `run_scaled` wires on this thread. Defeat runs only.
+        pub(super) static TEST_DROP_SOURCE_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static TEST_DEFEAT: std::cell::Cell<Option<melt_runtime::scheduler_controller::Defeat>> =
             const { std::cell::Cell::new(None) };
     }
@@ -1851,6 +2046,12 @@ pub(crate) mod tests {
         pub(super) provider_seen: Option<Arc<SeenIncarnations>>,
         /// The credentials the last loop was wired with, for the assertions.
         pub(super) creds: Mutex<Option<Arc<crate::replica_credentials::QueueReplicaCredentials>>>,
+        /// This process cannot supply an initial task source: `initial_task_source` refuses.
+        pub(super) no_initial_source: bool,
+        /// The provider cannot hand a job a launch environment (`Capabilities::launch_env` false).
+        pub(super) no_launch_env: bool,
+        /// The lines the loop reported through [`ScaleDeps::report`].
+        pub(super) reported: Mutex<Vec<String>>,
     }
 
     /// The provider's process binding for the double, whose replicas have no process of their own. By default every
@@ -1905,6 +2106,9 @@ pub(crate) mod tests {
             binding: Arc::new(TestBinding::all_in(std::process::id())),
             provider_seen: None,
             creds: Mutex::new(None),
+            no_initial_source: false,
+            no_launch_env: false,
+            reported: Mutex::new(Vec::new()),
         }
     }
 
@@ -1957,12 +2161,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// The double with a provider that does not deliver a launch environment.
+    struct NoLaunchEnv(Dbl);
+
+    impl Backend for NoLaunchEnv {
+        fn capabilities(&self) -> Result<Capabilities, BackendError> {
+            let mut c = self.0.capabilities()?;
+            c.launch_env = false;
+            Ok(c)
+        }
+        fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+            self.0.submit(env)
+        }
+        fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+            self.0.operation(s, r)
+        }
+        fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+            self.0.snapshot(scope)
+        }
+        fn events(&self, scope: &Scope, c: Cursor) -> Result<EventStream, BackendError> {
+            self.0.events(scope, c)
+        }
+        fn logs(&self, i: &IncarnationId, c: LogCursor) -> Result<LogStream, BackendError> {
+            self.0.logs(i, c)
+        }
+    }
+
     impl ScaleDeps for TestDeps {
+        fn initial_task_source(
+            &self,
+            _cfg: &WireConfig,
+        ) -> Result<Arc<dyn InitialTaskSource>, String> {
+            if self.no_initial_source {
+                return Err("this test process holds no queue connection for pre-claims".into());
+            }
+            Ok(Arc::new(QuicInitialTasks::new(self.queue()?)))
+        }
+        fn report(&self, line: &str) {
+            self.reported.lock().unwrap().push(line.to_owned());
+        }
         fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
             // The production authority, over the double's durable record.
             open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
         }
         fn backend(&self) -> Arc<dyn Backend> {
+            if self.no_launch_env {
+                return Arc::new(NoLaunchEnv(self.dbl.clone()));
+            }
             match (&self.watch, &self.provider_seen) {
                 (Some(w), _) => Arc::clone(w) as Arc<dyn Backend>,
                 (None, Some(seen)) => Arc::new(RecordingBackend {
@@ -3726,6 +3971,601 @@ mod real_queue_tests {
             }
             other => panic!("an unenrolled replica's first call must be refused: {other:?}"),
         }
+    }
+}
+
+/// The in-process initial-task source over a real handler, with no payload source installed and no database
+/// reached: it refuses by name (`no_source`), which the launcher records. The cases that touch Postgres are in
+/// `melt-queue/tests/payload_launch.rs`.
+#[cfg(test)]
+mod initial_task_source {
+    use super::*;
+    use melt_core::Redacted;
+    use melt_pg::{ConnectOptions, Pool};
+
+    #[test]
+    fn an_api_server_with_no_payload_source_refuses_the_launch_by_name() {
+        let queue = Arc::new(melt_queue::Queue::new(Pool::new(
+            ConnectOptions {
+                host: "127.0.0.1".into(),
+                port: 1,
+                user: "nobody".into(),
+                password: Redacted::new("pw".into()),
+                database: "none".into(),
+                timeout: Some(Duration::from_millis(50)),
+                statement_timeout: None,
+            },
+            1,
+        )));
+        let source =
+            InProcessInitialTasks::new(melt_queue::api::WorkerApiHandler::new(queue), "tenant_a");
+        assert_eq!(
+            source.preclaim("render", "replica/shop/render/1", "document", 60),
+            Err(InitialRefusal::NoSource)
+        );
+        // The option is validated before a launch ever asks.
+        let bad = InitialTaskOption {
+            payload: "Bad Name".into(),
+            lease_secs: 60,
+        };
+        assert!(bad.check().is_err());
+    }
+}
+
+/// The deploy manifest key `scale.initial_task` (feature `melt-deploy-manifest-initial-task-key`): the key reaches
+/// the launcher through the scheduler process's own source, the controller client's `scheduler.preclaim` call.
+/// The wiring and the printed outcomes are proven over the provider double and a stub queue API (no database).
+/// The zero-claim proof is in [`manifest_key_on_real_queue`], on a real queue and a real worker.
+#[cfg(test)]
+mod manifest_key {
+    use super::tests::{fast, scaled_spec, stub, test_deps, tmp, Dbl, Pki};
+    use super::*;
+    use serde_json::{json, Value};
+
+    const KEY: &str =
+        "    scale: {min: 0, max: 1, initial_task: {payload: document, lease_secs: 60}}\n";
+    const NO_KEY: &str = "    scale: {min: 0, max: 1}\n";
+
+    struct Seen {
+        reported: Vec<String>,
+        calls: Vec<(String, Value)>,
+        envs: Vec<BTreeMap<String, String>>,
+    }
+
+    /// One replica is launched from a spec with `scale_line` against a stub queue holding one pending task, and
+    /// `shape` adjusts the deps and the stub. The loop stops once a replica started.
+    fn launch(
+        scale_line: &str,
+        reply: Option<Value>,
+        shape: impl FnOnce(&mut super::tests::TestDeps),
+    ) -> Result<Seen, String> {
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        {
+            let mut g = stb.state.lock().unwrap();
+            g.pending = 1;
+            g.preclaim = reply;
+        }
+        let dbl = Dbl::default();
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        shape(&mut deps);
+        let dir = tmp("melt-manifest-key");
+        let spec = scaled_spec(&dir.0, scale_line);
+        let stop = AtomicBool::new(false);
+        let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
+            if !r.started.is_empty() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast)?;
+        let envs = dbl
+            .running()
+            .iter()
+            .map(|(_, inc)| dbl.env_of(inc))
+            .collect();
+        let calls = stb.state.lock().unwrap().calls.clone();
+        let reported = deps.reported.lock().unwrap().clone();
+        Ok(Seen {
+            reported,
+            calls,
+            envs,
+        })
+    }
+
+    fn bundle(task: &str) -> Value {
+        json!({"task_id": task, "value": format!("{{\"v\":1,\"task\":{{\"id\":\"{task}\"}}}}"), "sha256": "a".repeat(64), "inline": true})
+    }
+
+    #[test]
+    fn a_spec_with_the_key_pre_claims_through_the_controller_client_and_the_launch_carries_the_task(
+    ) {
+        let seen = launch(KEY, Some(bundle("task-1")), |_| {}).unwrap();
+        let pre: Vec<&Value> = seen
+            .calls
+            .iter()
+            .filter(|(op, _)| op == "scheduler.preclaim")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(pre.len(), 1, "{:?}", seen.calls);
+        assert_eq!(pre[0]["payload"], "document");
+        assert_eq!(pre[0]["lease_secs"], 60);
+        assert_eq!(pre[0]["agent_type"], "render");
+        assert_eq!(pre[0]["tenant"], "tenant_a");
+        assert!(
+            pre[0]["worker_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("replica/"),
+            "{pre:?}"
+        );
+        // The replica holds the bundle in its environment.
+        assert_eq!(seen.envs.len(), 1);
+        assert!(
+            seen.envs[0]["MELT_INITIAL_TASK"].contains("task-1"),
+            "{:?}",
+            seen.envs
+        );
+        // The outcome is printed by the scheduler, with the task and never the token or the bundle.
+        assert!(
+            seen.reported.iter().any(
+                |l| l.starts_with("render: initial task carried to replica/")
+                    && l.ends_with("task task-1")
+            ),
+            "{:?}",
+            seen.reported
+        );
+    }
+
+    #[test]
+    fn a_spec_without_the_key_makes_no_preclaim_call_and_prints_no_outcome() {
+        let seen = launch(NO_KEY, Some(bundle("task-1")), |_| {}).unwrap();
+        assert!(
+            seen.calls.iter().all(|(op, _)| op != "scheduler.preclaim"),
+            "{:?}",
+            seen.calls
+        );
+        assert!(!seen.envs[0].contains_key("MELT_INITIAL_TASK"));
+        assert!(seen.reported.is_empty(), "{:?}", seen.reported);
+    }
+
+    #[test]
+    fn each_launch_refusal_is_printed_by_name_and_the_launch_continues_as_register_then_claim() {
+        for name in ["hash_mismatch", "over_bound", "no_source", "no_task"] {
+            let seen = launch(KEY, Some(json!({ "refused": name })), |_| {}).unwrap();
+            let line = seen
+                .reported
+                .iter()
+                .find(|l| l.contains("initial task refused for replica/"))
+                .unwrap_or_else(|| panic!("{name}: {:?}", seen.reported));
+            assert!(line.contains(&format!(": {name},")), "{line}");
+            assert!(line.contains("register-then-claim"), "{line}");
+            assert_eq!(seen.envs.len(), 1, "{name}: the launch continued");
+            assert!(!seen.envs[0].contains_key("MELT_INITIAL_TASK"), "{name}");
+        }
+        // No source reachable at all: the server does not offer the op.
+        let seen = launch(KEY, None, |_| {}).unwrap();
+        assert!(
+            seen.reported.iter().any(|l| l.contains(": no_source,")),
+            "{:?}",
+            seen.reported
+        );
+        // A provider that cannot deliver a launch environment: found out first, nothing claimed.
+        let seen = launch(KEY, Some(bundle("task-1")), |d| d.no_launch_env = true).unwrap();
+        assert!(
+            seen.reported.iter().any(|l| l.contains(": no_channel,")),
+            "{:?}",
+            seen.reported
+        );
+        assert!(
+            seen.calls.iter().all(|(op, _)| op != "scheduler.preclaim"),
+            "no_channel claims nothing: {:?}",
+            seen.calls
+        );
+        assert_eq!(seen.envs.len(), 1);
+    }
+
+    #[test]
+    fn a_scheduler_process_that_cannot_supply_a_source_refuses_the_option_by_name() {
+        let e = launch(KEY, Some(bundle("task-1")), |d| d.no_initial_source = true)
+            .err()
+            .expect("the option is refused, not dropped");
+        assert!(e.contains("services.render.scale.initial_task"), "{e}");
+        assert!(e.contains("cannot supply an initial task source"), "{e}");
+        assert!(e.contains("not dropped"), "{e}");
+        // A spec without the key never asks for a source.
+        launch(NO_KEY, None, |d| d.no_initial_source = true).expect("no key, no source needed");
+    }
+
+    /// Defeat run: with the source left out and its refusal swallowed, the option is dropped silently and the
+    /// named-refusal test above fails (it expects the error this run does not give).
+    #[test]
+    fn defeat_run_with_the_source_left_out_and_swallowed_the_named_refusal_does_not_appear() {
+        super::tests::TEST_DROP_SOURCE_REFUSAL.with(|d| d.set(true));
+        let r = launch(KEY, Some(bundle("task-1")), |d| d.no_initial_source = true);
+        super::tests::TEST_DROP_SOURCE_REFUSAL.with(|d| d.set(false));
+        let seen = r.expect("the swallowed refusal lets the run go on");
+        assert!(
+            !seen.envs[0].contains_key("MELT_INITIAL_TASK"),
+            "the option was dropped silently"
+        );
+        assert!(
+            seen.reported.is_empty(),
+            "and nothing was printed about it: {:?}",
+            seen.reported
+        );
+    }
+
+    #[test]
+    fn the_key_reaches_the_wire_config_and_leaves_the_template_and_fingerprint_unchanged() {
+        let dir = tmp("melt-manifest-key-cfg");
+        let with = crate::native_deploy::wire_configs(&scaled_spec(&dir.0, KEY)).unwrap();
+        let without = crate::native_deploy::wire_configs(&scaled_spec(&dir.0, NO_KEY)).unwrap();
+        assert_eq!(
+            with[0].initial_task,
+            Some(InitialTaskOption {
+                payload: "document".into(),
+                lease_secs: 60
+            })
+        );
+        assert_eq!(without[0].initial_task, None);
+        // The key is outside what the provider sees and what the spec digest covers.
+        assert_eq!(
+            melt_runtime::native::spec_digest(&with[0].template),
+            melt_runtime::native::spec_digest(&without[0].template)
+        );
+        assert_eq!(with[0].fingerprint, without[0].fingerprint);
+    }
+}
+
+/// The proof on a real queue (Postgres, mutual-TLS QUIC, the real `WorkerApiServer` with a payload source) and a
+/// real `melt_worker::Worker` over that transport: `run_scaled` from a spec with `scale.initial_task`, a queued
+/// task, the scheduler launching a replica on the provider double, and that worker running its first task. The
+/// pre-claim goes through the controller client to the real API server. Not a separate worker process, not the
+/// fastenv native launcher: the double hands the launch environment to the test, which starts the worker with it.
+#[cfg(test)]
+mod manifest_key_on_real_queue {
+    use super::tests::{fast, scaled_spec, test_deps, tmp, Dbl, Pki};
+    use super::*;
+    use melt_core::Redacted;
+    use melt_data::init::{default_roles_for, run, InitPlan};
+    use melt_pg::{ConnectOptions, Connection, Pool};
+    use melt_queue::api::{ControllerBinding, WorkerApiHandler, WorkerApiServer};
+    use melt_queue::payload::{PayloadKey, PayloadSource, SinkError, StoredPayload};
+    use melt_queue::{apply, NewTask, Queue};
+    use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+    use melt_worker::replica_lease::{
+        identity_from_lease, ENV_CRED_SCOPE, ENV_CRED_SOCKET, ENV_TENANT,
+    };
+    use melt_worker::{
+        Cancel, Handler, InitialTask, Outcome, Shutdown, Task, Worker, WorkerConfig,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::time::Instant;
+
+    fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
+        ConnectOptions {
+            host: pg.host.into(),
+            port: pg.port,
+            user: user.into(),
+            password: Redacted::new(pw.into()),
+            database: db.into(),
+            timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+            statement_timeout: None,
+        }
+    }
+
+    /// One payload per task id, SHA-256 declared.
+    #[derive(Default)]
+    struct MemSource(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl PayloadSource for MemSource {
+        fn open(&self, key: &PayloadKey) -> Result<Option<StoredPayload>, SinkError> {
+            Ok(self.0.lock().unwrap().get(&key.task_id).map(|b| {
+                let sha256 = Sha256::digest(b)
+                    .iter()
+                    .map(|x| format!("{x:02x}"))
+                    .collect();
+                StoredPayload {
+                    length: b.len() as u64,
+                    sha256,
+                    body: Box::new(std::io::Cursor::new(b.clone())),
+                }
+            }))
+        }
+    }
+
+    /// Records, for each task the worker runs, how many `worker.claim` calls the API server had seen from it.
+    struct Counting {
+        handler: Arc<WorkerApiHandler>,
+        worker: String,
+        ran: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl Handler for Counting {
+        fn handle(&self, task: &Task) -> Outcome {
+            self.ran
+                .lock()
+                .unwrap()
+                .push((task.id.clone(), self.handler.claim_calls_of(&self.worker)));
+            Outcome::Done(Vec::new())
+        }
+        fn handle_with_output(
+            &self,
+            task: &Task,
+            _cancel: &Cancel,
+            _out: &melt_worker::PayloadOut<'_>,
+        ) -> Outcome {
+            self.handle(task)
+        }
+    }
+
+    /// What one run saw.
+    struct Run {
+        task: String,
+        /// The tasks the worker ran, in order, with the `worker.claim` calls it had made when each started.
+        ran: Vec<(String, u64)>,
+        /// The queue's own record of the task: status, attempts (one per claim), failures.
+        row: (String, u32, u32),
+        launch_env_had_bundle: bool,
+        reported: Vec<String>,
+    }
+
+    /// `key`: the spec carries `scale.initial_task`. `drop_key`: the defeat run, the key dropped between the parse
+    /// and the `WireConfig`. Returns `None` when the Postgres harness cannot start here.
+    fn run_case(key: bool, drop_key: bool) -> Option<Run> {
+        let pg = match std::panic::catch_unwind(|| shared().scope()) {
+            Ok(s) => s,
+            Err(_) if std::env::var("MELT_REQUIRE_REAL_QUEUE").as_deref() == Ok("1") => {
+                panic!("the Postgres harness is required and not usable")
+            }
+            Err(_) => {
+                eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real queue was not exercised");
+                return None;
+            }
+        };
+        let roles = default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        let admin = || {
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap()
+        };
+        apply(&mut admin()).unwrap();
+        melt_queue::views::create_type_view(&mut admin(), "render", &pg.name("app_rw")).unwrap();
+        let (app_user, app_db) = (pg.name("app_rw"), pg.name("superfield_app"));
+        let (host, port) = (pg.host.to_string(), pg.port);
+        let app = move || ConnectOptions {
+            host: host.clone(),
+            port,
+            user: app_user.clone(),
+            password: Redacted::new("pw".to_string()),
+            database: app_db.clone(),
+            timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+            statement_timeout: None,
+        };
+        let queue = Arc::new(Queue::new(Pool::new(app(), 8)));
+        let handler =
+            WorkerApiHandler::with_listen_connector(Arc::clone(&queue), None, move || {
+                Connection::connect(&app())
+            });
+        let source = Arc::new(MemSource::default());
+        handler.set_payload_source(Arc::clone(&source) as Arc<dyn PayloadSource>);
+        let pki = Pki::new();
+        let (server_id, ctrl_id) = (pki.issue("api"), pki.issue("controller"));
+        let mut server = WorkerApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &server_id,
+            &pki.trust(),
+            Arc::clone(&handler),
+        )
+        .unwrap();
+        handler.enroll_controller(
+            ctrl_id.fingerprint(),
+            ControllerBinding {
+                tenant: "tenant_a".into(),
+            },
+        );
+        let task = queue
+            .enqueue(&NewTask::new(
+                "render",
+                "make_doc",
+                &json!({ "doc_id": "a" }),
+                "a",
+            ))
+            .unwrap()
+            .id;
+        source
+            .0
+            .lock()
+            .unwrap()
+            .insert(task.clone(), b"the document the first task reads".to_vec());
+
+        let dbl = Dbl::default();
+        let deps = test_deps(&dbl, server.local_addr(), ctrl_id, &pki);
+        let dir = tmp("melt-manifest-key-real");
+        let spec = scaled_spec(
+            &dir.0,
+            if key {
+                "    scale: {min: 0, max: 1, initial_task: {payload: document, lease_secs: 60}}\n"
+            } else {
+                "    scale: {min: 0, max: 1}\n"
+            },
+        );
+        crate::native_deploy::DEFEAT_DROP_INITIAL_TASK.with(|d| d.set(drop_key));
+
+        let stop = AtomicBool::new(false);
+        let counting: Mutex<Option<Arc<Counting>>> = Mutex::new(None);
+        let worker_stop = Shutdown::new();
+        let worker_thread: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+        let had_bundle = AtomicBool::new(false);
+        let observe = |_: &str, _: &TickReport, _: &[OrphanFinding]| {
+            if counting.lock().unwrap().is_none() {
+                if let Some((id, inc)) = dbl.running().first().cloned() {
+                    // The provider delivers the launch environment: the worker starts with exactly it.
+                    let env = dbl.env_of(&inc);
+                    let (identity, trust) = identity_from_lease(
+                        std::path::Path::new(&env[ENV_CRED_SOCKET]),
+                        &env[ENV_CRED_SCOPE],
+                    )
+                    .unwrap();
+                    let initial = env
+                        .get("MELT_INITIAL_TASK")
+                        .map(|v| InitialTask::parse(v).unwrap());
+                    had_bundle.store(initial.is_some(), Ordering::SeqCst);
+                    let api = Arc::new(
+                        melt_worker::QuicWorkerApi::connect(
+                            server.local_addr(),
+                            "localhost",
+                            &identity,
+                            &trust,
+                            WorkerScope {
+                                tenant: env[ENV_TENANT].clone(),
+                                agent_type: env["MELT_AGENT_TYPE"].clone(),
+                                worker_id: id.clone(),
+                                incarnation: inc.to_string(),
+                            },
+                        )
+                        .unwrap(),
+                    );
+                    let c = Arc::new(Counting {
+                        handler: Arc::clone(&handler),
+                        worker: id.clone(),
+                        ran: Mutex::new(Vec::new()),
+                    });
+                    let cfg = WorkerConfig {
+                        agent_type: "render".into(),
+                        worker_id: id,
+                        max_concurrent: 1,
+                        claim_secs: 60,
+                        drain_secs: 2,
+                        poll_ms: 100,
+                        incarnation: Some(inc.to_string()),
+                        report_ms: 100,
+                    };
+                    let w = Worker::new(cfg, api, Arc::clone(&c)).with_initial_task(initial);
+                    let ws = worker_stop.clone();
+                    *worker_thread.lock().unwrap() =
+                        Some(std::thread::spawn(move || drop(w.run(&ws))));
+                    *counting.lock().unwrap() = Some(c);
+                }
+            }
+            if counting
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| !c.ran.lock().unwrap().is_empty())
+            {
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        let out = crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast);
+        crate::native_deploy::DEFEAT_DROP_INITIAL_TASK.with(|d| d.set(false));
+        out.unwrap();
+        let c = counting.into_inner().unwrap().expect("a replica started");
+        // The task completes before the worker is stopped: its claim is then the queue's record.
+        let row = || {
+            let r = admin()
+                .query(
+                    &format!("select status, attempts::text, failures::text from task_queue where id = '{task}'::uuid"),
+                    &[],
+                )
+                .unwrap();
+            let r = &r.rows[0];
+            (
+                r[0].clone().unwrap(),
+                r[1].as_deref().unwrap().parse::<u32>().unwrap(),
+                r[2].as_deref().unwrap().parse::<u32>().unwrap(),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while row().0 != "completed" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker_stop.trigger();
+        if let Some(t) = worker_thread.lock().unwrap().take() {
+            let _ = t.join();
+        }
+        let ran = c.ran.lock().unwrap().clone();
+        let reported = deps.reported.lock().unwrap().clone();
+        server.shutdown();
+        let row = row();
+        Some(Run {
+            task,
+            ran,
+            row,
+            launch_env_had_bundle: had_bundle.load(Ordering::SeqCst),
+            reported,
+        })
+    }
+
+    /// With the key: the woken worker runs its first task with zero `worker.claim` calls, and the queue records
+    /// exactly one claim (attempt 1, made by the pre-claim). The error is what the defeat run fails on.
+    fn zero_claim(r: &Run) -> Result<(), String> {
+        let (first, claims) = r.ran.first().ok_or("no task ran")?;
+        if *first != r.task || *claims != 0 {
+            return Err(format!(
+                "the first task run was {first} after {claims} claim calls (the queued task is {})",
+                r.task
+            ));
+        }
+        if r.row != ("completed".into(), 1, 0) {
+            return Err(format!("the queue recorded {:?}, not one claim", r.row));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn melt_deploy_with_the_key_runs_the_first_task_with_zero_claim_calls_and_one_recorded_claim() {
+        let Some(r) = run_case(true, false) else {
+            return;
+        };
+        assert!(
+            r.launch_env_had_bundle,
+            "the launch carried MELT_INITIAL_TASK"
+        );
+        zero_claim(&r).unwrap();
+        assert!(
+            r.reported.iter().any(
+                |l| l.starts_with("render: initial task carried to replica/")
+                    && l.ends_with(&format!("task {}", r.task))
+            ),
+            "the outcome is printed: {:?}",
+            r.reported
+        );
+    }
+
+    #[test]
+    fn the_same_spec_without_the_key_makes_one_worker_claim_call_and_the_queue_records_one_claim() {
+        let Some(r) = run_case(false, false) else {
+            return;
+        };
+        assert!(!r.launch_env_had_bundle);
+        let (first, claims) = &r.ran[0];
+        assert_eq!(*first, r.task);
+        assert_eq!(*claims, 1, "register-then-claim: one worker.claim call");
+        assert_eq!(r.row, ("completed".into(), 1, 0), "one claim recorded");
+        assert!(r.reported.is_empty(), "{:?}", r.reported);
+    }
+
+    /// Defeat run: with the key dropped between the parse and the `WireConfig`, the worker claims and the
+    /// zero-claim proof fails.
+    #[test]
+    fn defeat_run_with_the_key_dropped_between_parse_and_wire_config_the_zero_claim_proof_fails() {
+        let Some(r) = run_case(true, true) else {
+            return;
+        };
+        assert!(!r.launch_env_had_bundle, "the launch carried nothing");
+        let err = zero_claim(&r).expect_err("with the key dropped the worker must claim");
+        assert!(err.contains("claim calls"), "{err}");
     }
 }
 

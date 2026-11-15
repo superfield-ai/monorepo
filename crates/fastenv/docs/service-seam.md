@@ -1377,6 +1377,19 @@ Not run: the whole path through `fastenv serve` with a real image. The pinned-ro
 real-launcher test uses a scratch root. Melt's typical profile on the real server is also not run here: its relay
 and pinned-root steps need a reinstalled launcher.
 
+**The launch environment** (feature `melt-initial-task-payload-at-launch`). A caller that knows a value only at launch, such
+as the first task a Melt worker runs, sends `{"op":"prepare_launch","launch_env":{NAME:value}}` instead of
+`{"op":"prepare"}` (`Mutation::PrepareLaunch`). `op()` is `prepare` for both, so a grant of `prepare` covers it and the
+journal records a `prepare`. A `prepare` keeps its bytes. `Capabilities::launch_env` is `launcher.delivers_env()`, and
+`admit` refuses a `prepare_launch` against a provider without it by field `launch_env` and capability `launch-env`,
+before anything else and so before any side effect. It also refuses an empty map, more than 8 entries, a name that is
+not `[A-Z_][A-Z0-9_]*`, and a value over 120 KiB (`LAUNCH_ENV_VALUE_MAX`; Linux caps one environment string at 128 KiB)
+or with a NUL. At `prepare` a name the spec already sets (`env` or `incarnation_env`) is refused as `launch_env` and the
+incarnation is failed. The values join the job's environment after the spec's. They are outside the spec digest, and
+the journal holds only a digest of the request body, so no value is ever written there (`job_delivery.rs`, the
+launch-environment cases, scan every journal file). The docker adapter and the conformance fixture declare no
+`launch_env`.
+
 ### Layer cache, as implemented
 
 `crates/fastenv/src/layer_cache.rs` implements the "Registry and cache" and
