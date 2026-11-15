@@ -63,6 +63,7 @@ fn record() -> Record {
     Record {
         watchers: BTreeSet::new(),
         controllers: BTreeMap::from([(WORKER.to_owned(), grant()), (OTHER.to_owned(), grant())]),
+        jobs: BTreeMap::new(),
     }
 }
 
