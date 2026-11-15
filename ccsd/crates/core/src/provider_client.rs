@@ -21,7 +21,8 @@ use ccsd_protocol::{
 use zeroize::Zeroizing;
 
 use crate::provider::{
-    ProviderAdapter, ProviderError, ProviderGrant, RevokeOutcome, ScopeAssurance,
+    InspectOutcome, InspectReport, ProviderAdapter, ProviderError, ProviderGrant, RevokeOutcome,
+    ScopeAssurance,
 };
 
 /// Finds the provider handle of a lease by its operation id.
@@ -50,8 +51,21 @@ pub enum WireIssue {
     },
     /// The provider did not issue.
     NotIssued,
-    /// A credential may exist and nobody holds it.
+    /// A credential may exist and nobody holds it. `inspect` learned nothing
+    /// (it failed, timed out or is unsupported), so the exposure lasts until
+    /// `exposure_until`.
     Unknown { exposure_until: u64 },
+    /// An ambiguous mint that `inspect` settled: the provider had no
+    /// credential, so core closed the exposure.
+    Closed { operation_id: [u8; 16] },
+    /// An ambiguous mint that `inspect` settled: the provider had issued a
+    /// credential. The broker revoked it (`revoke` says how that went) and
+    /// keeps the handle so a failed revocation can be retried from core's orders.
+    Found {
+        operation_id: [u8; 16],
+        revoke: RevokeOutcome,
+        handle: Zeroizing<Vec<u8>>,
+    },
     /// Core rejected the report. The credential was revoked when the provider
     /// could, and `revoke` says how that went.
     Rejected {
@@ -172,7 +186,7 @@ impl ProviderClient {
                         kind: p::PROVIDER_VERDICT_UNKNOWN,
                         exposure_until,
                         ..
-                    } => Ok(WireIssue::Unknown { exposure_until }),
+                    } => Ok(self.reconcile(adapter, operation_id, exposure_until)),
                     Message::ProviderMintVerdict { .. } => Ok(WireIssue::NotIssued),
                     _ => Err(WireError::Unexpected),
                 };
@@ -211,6 +225,75 @@ impl ProviderClient {
                 // Core recorded nothing: the credential is unusable to us.
                 let _ = adapter.revoke(&grant.handle, &operation_id);
                 Err(e)
+            }
+        }
+    }
+
+    /// Asks the provider what an ambiguous mint left (`inspect`) and reports
+    /// it. A credential found is revoked at the provider, whatever core says,
+    /// because nobody else holds it. Anything that learns nothing leaves the
+    /// lease `Unknown` in core until its deadline.
+    fn reconcile(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        operation_id: [u8; 16],
+        exposure_until: u64,
+    ) -> WireIssue {
+        let unknown = WireIssue::Unknown { exposure_until };
+        let found = adapter.inspect(&operation_id);
+        let Some(report) = found.report() else {
+            return unknown;
+        };
+        let (outcome, digest, expires) = match report {
+            InspectReport::Issued {
+                handle_digest,
+                provider_expires_at,
+            } => (
+                p::PROVIDER_INSPECT_ISSUED,
+                handle_digest,
+                provider_expires_at,
+            ),
+            _ => (p::PROVIDER_INSPECT_NOT_ISSUED, [0; 32], 0),
+        };
+        let verdict = self.call(Message::ProviderInspectReport {
+            operation_id,
+            outcome,
+            handle_digest: digest,
+            provider_expires_at: expires,
+        });
+        let InspectOutcome::Issued { handle, .. } = found else {
+            return match verdict {
+                Ok(Message::ProviderInspectVerdict {
+                    kind: p::PROVIDER_INSPECT_VERDICT_CLOSED,
+                    ..
+                }) => WireIssue::Closed { operation_id },
+                _ => unknown,
+            };
+        };
+        match verdict {
+            Ok(Message::ProviderInspectVerdict {
+                kind: p::PROVIDER_INSPECT_VERDICT_REVOKE,
+                ..
+            }) => {
+                let o = adapter.revoke(&handle, &operation_id);
+                let _ = self.report_revoke(operation_id, o);
+                WireIssue::Found {
+                    operation_id,
+                    revoke: o,
+                    handle,
+                }
+            }
+            Ok(Message::ProviderInspectVerdict {
+                kind: p::PROVIDER_INSPECT_VERDICT_CLOSED,
+                ..
+            }) => WireIssue::Closed { operation_id },
+            Ok(Message::ProviderInspectVerdict { exposure_until, .. }) => {
+                WireIssue::Unknown { exposure_until }
+            }
+            // Core recorded nothing. The credential exists and nobody holds it.
+            _ => {
+                let _ = adapter.revoke(&handle, &operation_id);
+                unknown
             }
         }
     }

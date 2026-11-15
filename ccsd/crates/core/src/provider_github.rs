@@ -21,7 +21,12 @@
 //!   reports the expiry GitHub returns and never shortens it. A policy that
 //!   does not explicitly allow the provider window refuses the issuance in
 //!   core, as the ADR requires.
-//! * `inspect` reconciliation of an ambiguous mint is not implemented.
+//! * `inspect` reconciliation of an ambiguous mint asks the operation lookup
+//!   `GET /ccsd/operations/ID`, where the mint sent `X-CCSD-Operation: ID`.
+//!   The FIXTURE server implements that lookup. Real GitHub has no such
+//!   endpoint and lists no installation tokens, so against it the answer is a
+//!   404 and `inspect` reports unknown. Whether any real provider path can
+//!   find a lost token is not proven.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -34,8 +39,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::provider::{
-    MintIntent, ProviderAdapter, ProviderCapabilities, ProviderError, ProviderGrant,
-    RevocationMode, RevokeOutcome, ScopeAssurance,
+    InspectOutcome, MintIntent, ProviderAdapter, ProviderCapabilities, ProviderError,
+    ProviderGrant, RevocationMode, RevokeOutcome, ScopeAssurance,
 };
 use crate::runtime::Clock;
 
@@ -43,6 +48,8 @@ use crate::runtime::Clock;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most response bytes the adapter reads.
 const MAX_RESPONSE: usize = 262_144;
+/// The header that names the operation a mint belongs to, so `inspect` can find it.
+const OPERATION_HEADER: &str = "X-CCSD-Operation";
 /// How long an App JWT is valid, at most (GitHub's limit is ten minutes).
 const JWT_LIFETIME_SECS: u64 = 540;
 
@@ -98,6 +105,10 @@ fn permission_of(scope: &str) -> Option<(&str, &str)> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     (ok_name && matches!(level, "read" | "write")).then_some((name, level))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn b64url(data: &[u8]) -> String {
@@ -202,6 +213,7 @@ impl<T: HttpTransport, S: AppJwtSigner> ProviderAdapter for GithubApp<T, S> {
         let jwt = self.app_jwt().ok_or(ProviderError::NotIssued)?;
         let mut headers = Self::common_headers(&jwt);
         headers.push(("Content-Type".into(), "application/json".into()));
+        headers.push((OPERATION_HEADER.into(), hex(&intent.operation_id)));
         let req = HttpRequest {
             method: "POST",
             path: format!("/app/installations/{}/access_tokens", self.installation_id),
@@ -245,6 +257,42 @@ impl<T: HttpTransport, S: AppJwtSigner> ProviderAdapter for GithubApp<T, S> {
             provider_expires_at: expires,
             scope_assurance: assurance,
         })
+    }
+
+    fn inspect(&self, operation_id: &[u8; 16]) -> InspectOutcome {
+        // Anything but a clear answer is unknown, never "not issued".
+        let Some(jwt) = self.app_jwt() else {
+            return InspectOutcome::Unknown;
+        };
+        let req = HttpRequest {
+            method: "GET",
+            path: format!("/ccsd/operations/{}", hex(operation_id)),
+            headers: Self::common_headers(&jwt),
+            body: Vec::new(),
+        };
+        let Ok(resp) = self.transport.send(&req) else {
+            return InspectOutcome::Unknown;
+        };
+        if resp.status != 200 {
+            return InspectOutcome::Unknown;
+        }
+        let Ok(body) = serde_json::from_slice::<Value>(&resp.body) else {
+            return InspectOutcome::Unknown;
+        };
+        match body["issued"].as_bool() {
+            Some(false) => InspectOutcome::NotIssued,
+            Some(true) => match (
+                body["token"].as_str(),
+                body["expires_at"].as_str().and_then(parse_utc),
+            ) {
+                (Some(token), Some(expires)) => InspectOutcome::Issued {
+                    handle: Zeroizing::new(token.as_bytes().to_vec()),
+                    provider_expires_at: expires,
+                },
+                _ => InspectOutcome::Unknown,
+            },
+            None => InspectOutcome::Unknown,
+        }
     }
 
     fn revoke(&self, handle: &[u8], _operation_id: &[u8; 16]) -> RevokeOutcome {

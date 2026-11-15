@@ -45,7 +45,7 @@ Library only, in `ccsd/crates/core/src/provider.rs` and `provider_ops.rs`, with 
 
 Implemented: the adapter trait (`capabilities`, `mint`, `revoke`), the typed intent and the secret-free report, the response validator, the two-phase `begin_mint` and `complete_mint` with the intent journaled and audited before any provider call, separate local and provider expiry, a bounded mint deadline, the unknown-outcome state with no blind retry, and revocation orders with `Confirmed`, `Pending`, `Unsupported` and `Failed` outcomes. The architecture's capability and refusal matrix lists each refusal.
 
-Not implemented, and not claimed: the AWS STS adapter, `inspect` reconciliation, `stage_rotation`, `canary` and `retire`, and live sandbox runs for either provider. The GitHub adapter was later built against a fixture (see the provider wire section below), and its App JWT signer is core's operation (see "App JWT signer" below). A real sandbox App credential does not exist in this repository. The validation list above stays open for the live provider cases.
+Not implemented, and not claimed: the AWS STS adapter, `inspect` of an unknown rotation outcome, `stage_rotation`, `canary` and `retire`, and live sandbox runs for either provider. The GitHub adapter was later built against a fixture (see the provider wire section below), and its App JWT signer is core's operation (see "App JWT signer" below). A real sandbox App credential does not exist in this repository. The validation list above stays open for the live provider cases.
 
 The defeat run `defeat_run_without_the_response_validator_unsafe_issuance_goes_through` removes the validator and shows a broader scope and a longer expiry accepted. `a_lying_provider_is_detected_and_its_credential_revoked` shows the same lies rejected.
 
@@ -56,6 +56,10 @@ The owner delegated the wire shape. It is the smallest shape the library already
 ## GitHub App adapter, 14 November 2026 (`ccsd-m2-deliverables-without-real-provider-evidence`)
 
 `ccsd/crates/core/src/provider_github.rs` is a `ProviderAdapter` for the installation-token path, built against the provider wire above and a fixture GitHub App server (`provider_github_tests.rs`). It stays inside the owner's rule that real GitHub evidence belongs to `ccsd-m2-working-execution-path`: it uses no real host, key or installation. GitHub fixes a token's lifetime at one hour, so the adapter's capability window is exactly 3600 seconds and a policy must name that window explicitly (`max_upstream_lifetime_secs`), or core refuses the issuance rather than truncate the expiry. The App JWT signer and the HTTP transport are traits. The real RS256 signer remains core's typed operation and is not built.
+
+## Inspect reconciliation, 16 November 2026 (`ccsd-m2-provider-inspect-reconciliation`)
+
+`ProviderAdapter::inspect(operation_id)` answers issued (a handle the broker keeps, and the provider's expiry), not issued, unknown or unsupported (the default). After an ambiguous mint the broker calls it and reports through wire types 100 and 101 (`ProviderInspectReport`, `ProviderInspectVerdict`), with a digest only. Core (`Runtime::record_inspect`) accepts a report only from the lease's broker, only for a lease still `unknown` with no credential known. A credential found is journaled by digest and expiry as a second `ProviderMintOutcome`, ordered revoked, and the session stays blocked until the revoke is confirmed. A not-issued answer closes the exposure. A report that learned nothing changes nothing. Evidence is advisory: the fixture GitHub App server only, one host UID. Real GitHub has no operation lookup, so the adapter reports unknown against it.
 
 ## Primary references
 

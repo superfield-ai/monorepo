@@ -32,9 +32,17 @@
 //!   restart a lease is known by digest only, and the broker holding the
 //!   handle must present it for revocation.
 //!
-//! Not implemented: `inspect` reconciliation of an unknown mint, any real
-//! provider adapter, and a wire message for any of this. Rotation is in
-//! `rotation_ops.rs`.
+//! * `inspect` reconciliation ([`Runtime::record_inspect`], wire types 100 and
+//!   101): after an ambiguous mint the broker asks the provider and reports.
+//!   A credential found is recorded by digest and expiry (a second
+//!   `ProviderMintOutcome`, still `Unknown`), ordered revoked, and blocks new
+//!   mints until its revocation is confirmed. A provider that has none closes
+//!   the exposure (`NotIssued`). An inspect that learned nothing changes
+//!   nothing: the lease stays `Unknown` until its deadline.
+//!
+//! Not implemented: any real provider adapter, `inspect` of an unknown
+//! rotation outcome, and listing the unknown leases a restarted broker must
+//! inspect. Rotation is in `rotation_ops.rs`.
 //! A restore starts a new journal, so leases minted before the backup are not
 //! tracked after it.
 
@@ -52,8 +60,8 @@ use crate::provider::{
     MINT_DEADLINE_SECS,
 };
 use crate::provider::{
-    IssuedCredential, MintIntent, MintResult, ProviderAdapter, ProviderCapabilities, ProviderError,
-    RevocationMode, RevokeOutcome, Violation,
+    InspectReport, IssuedCredential, MintIntent, MintResult, ProviderAdapter, ProviderCapabilities,
+    ProviderError, RevocationMode, RevokeOutcome, Violation,
 };
 
 /// Why a provider call was refused.
@@ -135,6 +143,19 @@ pub enum MintVerdict {
     Unknown {
         exposure_until: u64,
     },
+}
+
+/// Core's decision on a broker's `inspect` report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectVerdict {
+    /// A live credential was found. The broker must revoke it and report with
+    /// [`Runtime::record_revoke`].
+    Revoke { exposure_until: u64 },
+    /// The exposure is closed: no credential exists, or it already expired.
+    Closed,
+    /// Still unknown, or found but not revocable: the exposure lasts until
+    /// `exposure_until`.
+    Unknown { exposure_until: u64 },
 }
 
 /// A revocation the broker must carry out. Holds a digest, never a handle.
@@ -248,7 +269,15 @@ impl Replay {
                     .leases
                     .get_mut(operation_id)
                     .ok_or(corrupt("outcome of unknown mint"))?;
-                if l.state != LeaseState::Minting {
+                // The one second outcome: `inspect` settled an unknown mint.
+                let reconciles = l.state == LeaseState::Unknown
+                    && l.handle_digest == [0; 32]
+                    && match *kind {
+                        MINT_NOT_ISSUED => true,
+                        MINT_UNKNOWN => *handle_digest != [0; 32],
+                        _ => false,
+                    };
+                if l.state != LeaseState::Minting && !reconciles {
                     return Err(corrupt("mint outcome twice"));
                 }
                 l.state = match *kind {
@@ -319,7 +348,10 @@ impl Inner {
     }
 
     fn lease_has_credential(l: &Lease) -> bool {
-        matches!(l.state, LeaseState::Accepted | LeaseState::Rejected) && l.handle_digest != [0; 32]
+        matches!(
+            l.state,
+            LeaseState::Accepted | LeaseState::Rejected | LeaseState::Unknown
+        ) && l.handle_digest != [0; 32]
     }
 
     /// Revocation still makes sense: a credential exists, upstream has not
@@ -370,9 +402,15 @@ impl Inner {
             let one = match l.state {
                 LeaseState::NotIssued => continue,
                 LeaseState::Minting => ProviderStatus::Pending,
-                LeaseState::Unknown if now >= l.provider_expires_at => ProviderStatus::Expired,
-                LeaseState::Unknown => ProviderStatus::Pending,
-                LeaseState::Accepted | LeaseState::Rejected => {
+                LeaseState::Unknown
+                    if l.handle_digest == [0; 32] && now >= l.provider_expires_at =>
+                {
+                    ProviderStatus::Expired
+                }
+                LeaseState::Unknown if l.handle_digest == [0; 32] => ProviderStatus::Pending,
+                // An unknown mint `inspect` found has a handle: it is judged
+                // like any credential.
+                LeaseState::Accepted | LeaseState::Rejected | LeaseState::Unknown => {
                     if l.handle_digest == [0; 32] {
                         continue;
                     } else if l.revoke == RevokeState::Confirmed {
@@ -509,6 +547,7 @@ impl Runtime {
             l.session_id == session_id
                 && l.state == LeaseState::Unknown
                 && now < l.provider_expires_at
+                && l.revoke != RevokeState::Confirmed
         });
         if blocked {
             let r = pf(ProviderFault::UnknownOutcomePending);
@@ -730,6 +769,96 @@ impl Runtime {
         Ok(verdict)
     }
 
+    /// Phase 3 of an ambiguous mint: the broker reports what `inspect` found.
+    /// Only the lease's broker, only for a lease that is still `Unknown` with
+    /// no credential known. A found credential is journaled by digest and
+    /// expiry and ordered revoked. A provider with none closes the exposure.
+    /// A report that learned nothing changes nothing.
+    pub fn record_inspect(
+        &self,
+        broker_uid: u32,
+        operation_id: [u8; 16],
+        report: InspectReport,
+    ) -> Result<InspectVerdict, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let Some(l) = g.leases.get(&operation_id) else {
+            return Err(pf(ProviderFault::UnknownOperation));
+        };
+        if l.broker_uid != broker_uid {
+            return Err(pf(ProviderFault::UnknownOperation));
+        }
+        if l.state != LeaseState::Unknown || l.handle_digest != [0; 32] {
+            return Err(Refusal::Replay);
+        }
+        let (sid, latest) = (l.session_id, l.provider_expires_at);
+        let Some((_, caps)) = g.caps_for(broker_uid) else {
+            return Err(pf(ProviderFault::Unsupported));
+        };
+        let now = g.now()?;
+        let (kind, digest, expires, outcome, verdict) = match report {
+            InspectReport::Unknown => {
+                return Ok(InspectVerdict::Unknown {
+                    exposure_until: latest,
+                })
+            }
+            InspectReport::NotIssued => (
+                MINT_NOT_ISSUED,
+                [0; 32],
+                0,
+                OUTCOME_DENIED_BASE + 59,
+                InspectVerdict::Closed,
+            ),
+            InspectReport::Issued {
+                handle_digest,
+                provider_expires_at,
+            } => {
+                if handle_digest == [0; 32] {
+                    return Err(pf(ProviderFault::BadRequest));
+                }
+                let verdict = if now >= provider_expires_at {
+                    InspectVerdict::Closed
+                } else if caps.revocation == RevocationMode::Supported {
+                    InspectVerdict::Revoke {
+                        exposure_until: provider_expires_at,
+                    }
+                } else {
+                    InspectVerdict::Unknown {
+                        exposure_until: provider_expires_at,
+                    }
+                };
+                (
+                    MINT_UNKNOWN,
+                    handle_digest,
+                    provider_expires_at,
+                    OUTCOME_DENIED_BASE + 57,
+                    verdict,
+                )
+            }
+        };
+        let epoch = g.sessions.get(&sid).map_or(0, |s| s.rec.policy_epoch);
+        let meta = Meta::new(broker_uid, AuditAction::ProviderMint, sid, epoch, outcome);
+        g.commit(
+            Event::ProviderMintOutcome {
+                time: now,
+                operation_id,
+                kind,
+                violation: 0,
+                handle_digest: digest,
+                provider_expires_at: expires,
+                granted: String::new(),
+            },
+            Some(meta),
+        )?;
+        let l = g.leases.get_mut(&operation_id).expect("checked");
+        if kind == MINT_NOT_ISSUED {
+            l.state = LeaseState::NotIssued;
+        }
+        l.handle_digest = digest;
+        l.provider_expires_at = expires;
+        Ok(verdict)
+    }
+
     /// Revocations `broker_uid` must carry out now: credentials whose session
     /// ended, that were explicitly ordered, that a failed attempt left, or
     /// that were rejected after the provider had issued them.
@@ -747,7 +876,7 @@ impl Runtime {
             .iter()
             .filter(|(_, l)| l.broker_uid == broker_uid && Inner::revocable(l, &caps, now))
             .filter(|(_, l)| {
-                let wanted = l.state == LeaseState::Rejected
+                let wanted = matches!(l.state, LeaseState::Rejected | LeaseState::Unknown)
                     || matches!(l.revoke, RevokeState::Ordered | RevokeState::Failed)
                     || g.session_over(&l.session_id, now);
                 wanted && l.revoke != RevokeState::Pending
@@ -821,7 +950,7 @@ impl Runtime {
             return Err(Refusal::Replay);
         }
         let now = g.revoke_now();
-        let ordered = l.state == LeaseState::Rejected
+        let ordered = matches!(l.state, LeaseState::Rejected | LeaseState::Unknown)
             || l.revoke != RevokeState::None
             || g.session_over(&l.session_id, now);
         if !ordered {

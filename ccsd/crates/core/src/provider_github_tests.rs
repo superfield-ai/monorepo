@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ccsd_protocol as p;
@@ -36,6 +36,8 @@ enum Mode {
     Unauthorized,
     /// Creates the token, then closes without an answer.
     DropAfterCreate,
+    /// Loses the request before it creates a token.
+    DropBeforeCreate,
     ServerError,
 }
 
@@ -43,6 +45,12 @@ struct Fixture {
     time: Arc<AtomicU64>,
     mode: Mutex<Mode>,
     tokens: Mutex<Vec<(String, bool)>>,
+    /// (operation id, token) of every token the server created.
+    ops: Mutex<Vec<(String, String)>>,
+    /// Whether the fixture serves the operation lookup `inspect` asks for.
+    lookup: AtomicBool,
+    /// Whether the lookup answer is lost (a timeout).
+    lookup_drops: AtomicBool,
     /// (method, path, auth kind) of every request the server saw.
     seen: Mutex<Vec<(String, String, &'static str)>>,
 }
@@ -109,7 +117,14 @@ fn utc(secs: u64) -> String {
 }
 
 impl Fixture {
-    fn handle(&self, method: &str, path: &str, auth: &str, body: &[u8]) -> Option<(u16, String)> {
+    fn handle(
+        &self,
+        method: &str,
+        path: &str,
+        auth: &str,
+        op: &str,
+        body: &[u8],
+    ) -> Option<(u16, String)> {
         let mode = *self.mode.lock().unwrap();
         let kind = if auth.split('.').count() == 3 {
             "jwt"
@@ -144,9 +159,13 @@ impl Fixture {
                 if mode == Mode::BroaderPermissions {
                     perms["administration"] = json!("write");
                 }
+                if mode == Mode::DropBeforeCreate {
+                    return None;
+                }
                 let mut tokens = self.tokens.lock().unwrap();
                 let token = format!("ghs_FIXTURE_TOKEN_{}_a91f", tokens.len());
                 tokens.push((token.clone(), false));
+                self.ops.lock().unwrap().push((op.into(), token.clone()));
                 if mode == Mode::DropAfterCreate {
                     return None;
                 }
@@ -159,6 +178,28 @@ impl Fixture {
                     201,
                     json!({"token": token, "expires_at": utc(now + life), "permissions": perms})
                         .to_string(),
+                ))
+            }
+            ("GET", p) if p.starts_with("/ccsd/operations/") => {
+                if !self.lookup.load(Ordering::SeqCst) {
+                    return Some((404, r#"{"message":"Not Found"}"#.into()));
+                }
+                if self.lookup_drops.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let wanted = &p["/ccsd/operations/".len()..];
+                let ops = self.ops.lock().unwrap();
+                Some((
+                    200,
+                    match ops.iter().find(|(o, _)| o == wanted) {
+                        Some((_, token)) => json!({
+                            "issued": true,
+                            "token": token,
+                            "expires_at": utc(now + 3600),
+                        }),
+                        None => json!({ "issued": false }),
+                    }
+                    .to_string(),
                 ))
             }
             ("DELETE", "/installation/token") => {
@@ -227,8 +268,12 @@ fn serve(fx: Arc<Fixture>) -> (SocketAddr, PerRunCa) {
                 let auth = lines
                     .find_map(|l| l.strip_prefix("Authorization: Bearer "))
                     .unwrap_or("");
+                let op = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("X-CCSD-Operation: "))
+                    .unwrap_or("");
                 let body = &raw[head_end..head_end + clen];
-                if let Some((status, text)) = fx.handle(method, path, auth, body) {
+                if let Some((status, text)) = fx.handle(method, path, auth, op, body) {
                     let reply = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
                         text.len()
@@ -271,6 +316,9 @@ fn fixture(env: &Env, mode: Mode) -> Arc<Fixture> {
         time: Arc::clone(&env.time),
         mode: Mutex::new(mode),
         tokens: Mutex::new(Vec::new()),
+        ops: Mutex::new(Vec::new()),
+        lookup: AtomicBool::new(true),
+        lookup_drops: AtomicBool::new(false),
         seen: Mutex::new(Vec::new()),
     })
 }
@@ -379,6 +427,8 @@ fn a_longer_expiry_than_reserved_is_rejected_and_revoked() {
 fn a_refused_jwt_is_not_issued_and_a_lost_answer_is_unknown_and_never_retried() {
     let env = env_for_github();
     let fx = fixture(&env, Mode::Unauthorized);
+    // Like real GitHub, this server cannot say what an operation created.
+    fx.lookup.store(false, Ordering::SeqCst);
     let (addr, ca) = serve(Arc::clone(&fx));
     let gh = app(&env, addr, &ca);
     assert!(matches!(issue(&env, &gh).unwrap(), WireIssue::NotIssued));
@@ -406,6 +456,7 @@ fn a_refused_jwt_is_not_issued_and_a_lost_answer_is_unknown_and_never_retried() 
     // A server error is ambiguous too.
     let env2 = env_for_github();
     let fx2 = fixture(&env2, Mode::ServerError);
+    fx2.lookup.store(false, Ordering::SeqCst);
     let (addr2, ca2) = serve(Arc::clone(&fx2));
     let gh2 = app(&env2, addr2, &ca2);
     assert!(matches!(
@@ -470,5 +521,141 @@ fn defeat_run_without_the_core_validator_the_broader_grant_stays_usable() {
     assert!(
         !fx.tokens.lock().unwrap()[0].1,
         "and the token is never revoked"
+    );
+}
+
+/// The adapter with `inspect` switched off: what the broker did before inspect
+/// reconciliation existed.
+struct NoInspect<'a>(&'a GithubApp<TlsTransport, FixtureSigner>);
+
+impl ProviderAdapter for NoInspect<'_> {
+    fn capabilities(&self, identity: &str) -> Option<ProviderCapabilities> {
+        self.0.capabilities(identity)
+    }
+
+    fn mint(&self, intent: &MintIntent) -> Result<ProviderGrant, ProviderError> {
+        self.0.mint(intent)
+    }
+
+    fn revoke(&self, handle: &[u8], operation_id: &[u8; 16]) -> RevokeOutcome {
+        self.0.revoke(handle, operation_id)
+    }
+}
+
+fn issue_with(
+    env: &Env,
+    adapter: &dyn ProviderAdapter,
+) -> Result<WireIssue, crate::provider_client::WireError> {
+    let scopes = BTreeSet::from(["contents:read".to_string()]);
+    ProviderClient::new(&env.socket).issue(
+        adapter,
+        WireMint {
+            session_id: env.session,
+            path: "/app/key",
+            scopes: &scopes,
+            destination: Some("api.example"),
+            upstream_lifetime_secs: 3600,
+            incarnation_id: [101; 16],
+            observed_at: env.time.load(Ordering::SeqCst),
+        },
+    )
+}
+
+#[test]
+fn a_lost_mint_reply_is_found_by_inspect_and_the_token_is_revoked_at_the_provider() {
+    let env = env_for_github();
+    let fx = fixture(&env, Mode::DropAfterCreate);
+    let (addr, ca) = serve(Arc::clone(&fx));
+    let gh = app(&env, addr, &ca);
+    let WireIssue::Found { revoke, handle, .. } = issue(&env, &gh).unwrap() else {
+        panic!("inspect must find the token the lost reply left");
+    };
+    assert_eq!(revoke, RevokeOutcome::Confirmed);
+    assert!(handle.starts_with(b"ghs_FIXTURE_TOKEN_"));
+    assert!(fx.tokens.lock().unwrap()[0].1, "the token is revoked");
+    // Inspect asked with the App JWT, and the revoke used the token itself.
+    let seen = fx.seen.lock().unwrap().clone();
+    let kinds: Vec<(&str, &str)> = seen.iter().map(|s| (s.0.as_str(), s.2)).collect();
+    assert_eq!(
+        kinds,
+        [("POST", "jwt"), ("GET", "jwt"), ("DELETE", "token")]
+    );
+    // Core recorded the unknown lease with the found credential, revoked.
+    let l = &ProviderClient::new(&env.socket).leases().unwrap()[0];
+    assert_eq!(l.state, p::PROVIDER_LEASE_UNKNOWN);
+    assert_eq!(l.revoke, p::PROVIDER_LEASE_REVOKE_CONFIRMED);
+    assert_eq!(l.provider_expires_at, 1_000 + 3600);
+    // Revoked, so the session may mint again.
+    *fx.mode.lock().unwrap() = Mode::Honest;
+    assert!(matches!(
+        issue(&env, &gh).unwrap(),
+        WireIssue::Accepted { .. }
+    ));
+    // Neither core's files nor its journal hold the token.
+    let disk = crate::provider_wire::provider_wire_tests::dir_bytes(&env);
+    assert!(!disk.windows(18).any(|w| w == b"ghs_FIXTURE_TOKEN_"));
+}
+
+#[test]
+fn a_mint_that_never_created_a_token_is_closed_by_inspect() {
+    let env = env_for_github();
+    let fx = fixture(&env, Mode::DropBeforeCreate);
+    let (addr, ca) = serve(Arc::clone(&fx));
+    let gh = app(&env, addr, &ca);
+    assert!(matches!(
+        issue(&env, &gh).unwrap(),
+        WireIssue::Closed { .. }
+    ));
+    assert!(fx.tokens.lock().unwrap().is_empty());
+    let l = &ProviderClient::new(&env.socket).leases().unwrap()[0];
+    assert_eq!(l.state, p::PROVIDER_LEASE_NOT_ISSUED);
+    *fx.mode.lock().unwrap() = Mode::Honest;
+    assert!(matches!(
+        issue(&env, &gh).unwrap(),
+        WireIssue::Accepted { .. }
+    ));
+}
+
+#[test]
+fn an_inspect_that_times_out_stays_unknown_and_the_lease_is_shown_unknown() {
+    let env = env_for_github();
+    let fx = fixture(&env, Mode::DropAfterCreate);
+    fx.lookup_drops.store(true, Ordering::SeqCst);
+    let (addr, ca) = serve(Arc::clone(&fx));
+    let gh = app(&env, addr, &ca);
+    match issue(&env, &gh).unwrap() {
+        WireIssue::Unknown { exposure_until } => assert!(exposure_until >= 1_000),
+        _ => panic!("a failed inspect must stay unknown"),
+    }
+    assert!(!fx.tokens.lock().unwrap()[0].1, "nothing revoked it");
+    let l = &ProviderClient::new(&env.socket).leases().unwrap()[0];
+    assert_eq!(l.state, p::PROVIDER_LEASE_UNKNOWN);
+    assert_eq!(l.revoke, p::PROVIDER_LEASE_REVOKE_NONE);
+    assert!(l.provider_expires_at >= 1_000);
+    assert!(crate::provider_client::display_lease(l).contains("state=unknown"));
+    *fx.mode.lock().unwrap() = Mode::Honest;
+    assert!(
+        issue(&env, &gh).is_err(),
+        "no blind retry while the outcome is unknown"
+    );
+}
+
+#[test]
+fn defeat_run_without_the_inspect_call_the_lost_token_stays_live() {
+    let env = env_for_github();
+    let fx = fixture(&env, Mode::DropAfterCreate);
+    let (addr, ca) = serve(Arc::clone(&fx));
+    let gh = app(&env, addr, &ca);
+    assert!(matches!(
+        issue_with(&env, &NoInspect(&gh)).unwrap(),
+        WireIssue::Unknown { .. }
+    ));
+    assert!(
+        !fx.tokens.lock().unwrap()[0].1,
+        "with inspect disabled the token is never revoked"
+    );
+    assert!(
+        fx.seen.lock().unwrap().iter().all(|s| s.0 != "GET"),
+        "no inspect request was made"
     );
 }

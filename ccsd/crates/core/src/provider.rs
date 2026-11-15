@@ -20,7 +20,8 @@
 //! What is not implemented: any real provider wire adapter (the GitHub App
 //! installation token path of ADR 0002 is built in `provider_github.rs`, with
 //! its App JWT signed by core in `app_jwt.rs`, and proven against a fixture
-//! only) and `inspect` reconciliation of an ambiguous mint. The optional
+//! only). `inspect` reconciliation of an ambiguous mint is the optional
+//! [`ProviderAdapter::inspect`] below, proven against the fixture only. The optional
 //! `stage_rotation`, `canary` and `retire` operations (ADR 0007) have a
 //! default body that reports `Unsupported`: an adapter that does not implement
 //! them cannot rotate, and core refuses its rotation by name. No real adapter
@@ -229,6 +230,71 @@ pub enum ProviderError {
     Ambiguous,
 }
 
+/// A provider's answer to [`ProviderAdapter::inspect`].
+pub enum InspectOutcome {
+    /// The operation created a credential. The handle stays in the broker, so
+    /// it can revoke the credential. Core gets only the digest and the expiry.
+    Issued {
+        handle: Zeroizing<Vec<u8>>,
+        provider_expires_at: u64,
+    },
+    /// The provider has no credential for the operation.
+    NotIssued,
+    /// The inspect failed or timed out: nothing is learned.
+    Unknown,
+    /// The adapter or the provider cannot be asked.
+    Unsupported,
+}
+
+impl InspectOutcome {
+    /// The secret-free report core records, or `None` when nothing was learned.
+    pub fn report(&self) -> Option<InspectReport> {
+        match self {
+            Self::Issued {
+                handle,
+                provider_expires_at,
+            } if !handle.is_empty() && handle.len() <= MAX_HANDLE_LEN => {
+                Some(InspectReport::Issued {
+                    handle_digest: handle_digest(handle),
+                    provider_expires_at: *provider_expires_at,
+                })
+            }
+            Self::NotIssued => Some(InspectReport::NotIssued),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for InspectOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Issued {
+                provider_expires_at,
+                ..
+            } => f
+                .debug_struct("Issued")
+                .field("handle", &"<redacted>")
+                .field("provider_expires_at", provider_expires_at)
+                .finish(),
+            Self::NotIssued => f.write_str("NotIssued"),
+            Self::Unknown => f.write_str("Unknown"),
+            Self::Unsupported => f.write_str("Unsupported"),
+        }
+    }
+}
+
+/// What the broker tells core an `inspect` found. No handle, no secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectReport {
+    Issued {
+        handle_digest: [u8; 32],
+        provider_expires_at: u64,
+    },
+    NotIssued,
+    /// Nothing was learned. Core changes nothing.
+    Unknown,
+}
+
 /// What a provider returned to the broker. The secret and handle stay here.
 pub struct ProviderGrant {
     pub secret: Zeroizing<Vec<u8>>,
@@ -272,6 +338,14 @@ pub trait ProviderAdapter {
     fn capabilities(&self, identity: &str) -> Option<ProviderCapabilities>;
     fn mint(&self, intent: &MintIntent) -> Result<ProviderGrant, ProviderError>;
     fn revoke(&self, handle: &[u8], operation_id: &[u8; 16]) -> RevokeOutcome;
+
+    /// Optional (ADR 0002): after an ambiguous mint, ask the provider whether
+    /// the operation created a credential. The default reports
+    /// [`InspectOutcome::Unsupported`], which leaves the exposure unknown until
+    /// its deadline.
+    fn inspect(&self, _operation_id: &[u8; 16]) -> InspectOutcome {
+        InspectOutcome::Unsupported
+    }
 
     /// Optional (ADR 0007): create the candidate root `order.new_version` at
     /// the provider while `order.old_version` stays the active one. The

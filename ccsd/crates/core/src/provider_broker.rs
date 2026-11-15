@@ -69,6 +69,9 @@ pub enum Outcome {
     NotIssued,
     /// A credential may exist and nobody holds it.
     Unknown,
+    /// An ambiguous mint that `inspect` settled: the exposure is closed, or the
+    /// credential found was revoked at the provider.
+    Reconciled,
 }
 
 impl Outcome {
@@ -78,6 +81,7 @@ impl Outcome {
             Outcome::Rejected => 3,
             Outcome::NotIssued => 4,
             Outcome::Unknown => 5,
+            Outcome::Reconciled => 6,
         }
     }
 }
@@ -174,6 +178,26 @@ pub fn run<S: AppJwtSigner>(
         Ok(WireIssue::NotIssued) => {
             log("the provider issued nothing");
             Outcome::NotIssued
+        }
+        Ok(WireIssue::Closed { operation_id }) => {
+            log(&format!(
+                "ambiguous mint reconciled by inspect: no credential, exposure closed op={}",
+                hex(&operation_id)
+            ));
+            Outcome::Reconciled
+        }
+        Ok(WireIssue::Found {
+            operation_id,
+            revoke,
+            ..
+        }) => {
+            // The broker exits after this. A revocation that did not confirm
+            // stays an order in core with no broker alive to carry it out.
+            log(&format!(
+                "ambiguous mint reconciled by inspect: credential found op={} provider_revoke={revoke:?}",
+                hex(&operation_id)
+            ));
+            Outcome::Reconciled
         }
         Ok(WireIssue::Unknown { exposure_until }) => {
             log(&format!("outcome unknown, exposure_until={exposure_until}"));
