@@ -61,6 +61,13 @@
 //! | 82      | `ProviderRevokeReport` (answered by `ControlOk`) | provider broker → daemon |
 //! | 83      | `ProviderRevokeRequest` (answered by `ControlOk`) | principal, broker or responder → daemon |
 //! | 84, 85  | `ProviderLeasesRequest`, `ProviderLeases` | client → daemon, daemon → client |
+//! | 86, 87  | `IncidentReportRequest`, `IncidentReport` | reader → daemon, daemon → reader |
+//! | 88, 89  | `RotationWorkRequest`, `RotationWork` | monitor, responder or administrator → daemon, daemon → reader |
+//! | 90, 91  | `FrozenSourcesRequest`, `FrozenSources` | reader → daemon, daemon → reader |
+//! | 92, 93  | `MonitorCursorRequest`, `MonitorCursor` | monitor → daemon, daemon → monitor |
+//! | 94, 95  | `MonitorRecordIncidents`, `MonitorIncidentsRecorded` | monitor → daemon, daemon → monitor |
+//! | 96      | `MonitorRecordGap` (answered by `ControlOk`) | monitor → daemon |
+//! | 97      | `MonitorAckCursor` (answered by `ControlOk`) | monitor → daemon |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
@@ -346,6 +353,18 @@ pub mod message_type {
     pub const PROVIDER_REVOKE_REQUEST: u64 = 83;
     pub const PROVIDER_LEASES_REQUEST: u64 = 84;
     pub const PROVIDER_LEASES: u64 = 85;
+    pub const INCIDENT_REPORT_REQUEST: u64 = 86;
+    pub const INCIDENT_REPORT: u64 = 87;
+    pub const ROTATION_WORK_REQUEST: u64 = 88;
+    pub const ROTATION_WORK: u64 = 89;
+    pub const FROZEN_SOURCES_REQUEST: u64 = 90;
+    pub const FROZEN_SOURCES: u64 = 91;
+    pub const MONITOR_CURSOR_REQUEST: u64 = 92;
+    pub const MONITOR_CURSOR: u64 = 93;
+    pub const MONITOR_RECORD_INCIDENTS: u64 = 94;
+    pub const MONITOR_INCIDENTS_RECORDED: u64 = 95;
+    pub const MONITOR_RECORD_GAP: u64 = 96;
+    pub const MONITOR_ACK_CURSOR: u64 = 97;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -447,15 +466,22 @@ pub enum Message {
     /// Asks for the public key of a key the sending peer owns; answered by `KeyInfo`.
     KeyInspect(KeyId),
     /// Asks the daemon to sign `SIGN_DOMAIN || message` with the named key; answered by `Signature`.
-    KeySign { key_id: KeyId, message: Vec<u8> },
+    KeySign {
+        key_id: KeyId,
+        message: Vec<u8>,
+    },
     /// Deletes a key the sending peer owns; answered by `ControlOk`.
     KeyDelete(KeyId),
     /// A 64-byte ECDSA P-256 `r || s` signature, low S.
     Signature([u8; SIGNATURE_LEN]),
     /// Apply a canonical policy. The daemon authorizes the caller by peer UID, so the wire carries no signature.
-    PolicyApply { policy: Vec<u8> },
+    PolicyApply {
+        policy: Vec<u8>,
+    },
     /// Confirms a `PolicyApply` and names the new policy epoch.
-    PolicyApplied { policy_epoch: u64 },
+    PolicyApplied {
+        policy_epoch: u64,
+    },
     /// Creates the software-sealed development vault; answered by `ControlOk`.
     VaultInit,
     /// The empty success reply to a control request that returns nothing.
@@ -479,9 +505,14 @@ pub enum Message {
         material: SecretBytes,
     },
     /// The version number an imported secret received.
-    VaultVersion { version: u64 },
+    VaultVersion {
+        version: u64,
+    },
     /// Retires one secret version; answered by `ControlOk`.
-    VaultRetire { path: String, version: u64 },
+    VaultRetire {
+        path: String,
+        version: u64,
+    },
     /// Reserves a session for a workload incarnation under typed policy; answered by `SessionPrepared`.
     SessionPrepare {
         service_id: [u8; 16],
@@ -499,7 +530,9 @@ pub enum Message {
         delivery_mode: u8,
     },
     /// The id of a prepared session.
-    SessionPrepared { session_id: [u8; 16] },
+    SessionPrepared {
+        session_id: [u8; 16],
+    },
     /// Binds a prepared session to the observed workload identity and digest; answered by `ControlOk`.
     SessionBind {
         session_id: [u8; 16],
@@ -599,13 +632,22 @@ pub enum Message {
         expires_at: u64,
     },
     /// Denies a session, principal or service scope durably (ADR 0010); answered by `ControlOk`.
-    SessionDeny { scope_kind: u8, scope_id: Vec<u8> },
+    SessionDeny {
+        scope_kind: u8,
+        scope_id: Vec<u8>,
+    },
     /// An in-memory denial that takes effect at once and is then made durable; answered by `ControlOk`.
-    EmergencyStop { scope_kind: u8, scope_id: Vec<u8> },
+    EmergencyStop {
+        scope_kind: u8,
+        scope_id: Vec<u8>,
+    },
     /// A preauthorized responder confirms a `ReconcileRequired` restart; answered by `ControlOk`.
     ConfirmReconcile,
     /// A monitored source reports healthy or unhealthy (ADR 0006); answered by `ControlOk`.
-    ReportSourceHealth { source: String, healthy: bool },
+    ReportSourceHealth {
+        source: String,
+        healthy: bool,
+    },
     /// Asks whether every mandatory monitored source is healthy; answered by `SourcesHealthStatus`.
     CheckSourcesHealthy,
     /// Whether proxy authorizations may proceed, and which optional sources are degraded.
@@ -668,7 +710,9 @@ pub enum Message {
     },
     /// The connected peer asks for the active version of a static secret; answered
     /// by `SecretReleased`. The peer's kernel UID and policy decide, not this body.
-    SecretRelease { path: String },
+    SecretRelease {
+        path: String,
+    },
     /// The released static secret and its version.
     SecretReleased {
         path: String,
@@ -679,7 +723,9 @@ pub enum Message {
     /// version of a Postgres broker's role password; answered by
     /// `ScramVerifierReleased`. The peer's kernel UID and policy decide, not
     /// this body.
-    ScramVerifierRelease { path: String },
+    ScramVerifierRelease {
+        path: String,
+    },
     /// The verifier, `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`,
     /// and the version of the password it was computed from. Never the password.
     ScramVerifierReleased {
@@ -691,7 +737,9 @@ pub enum Message {
     /// active version of a stored password; answered by
     /// `PasswordHashReleased`. The peer's kernel UID and policy decide, not
     /// this body.
-    PasswordHashRelease { path: String },
+    PasswordHashRelease {
+        path: String,
+    },
     /// The PHC string, `$argon2id$v=19$m=..,t=..,p=..$<salt>$<hash>`, and the
     /// version of the password it was derived from. Never the password.
     PasswordHashReleased {
@@ -787,17 +835,67 @@ pub enum Message {
     /// A broker asks which revocations it must carry out; answered by `ProviderRevokeOrders`.
     ProviderRevokeOrdersRequest,
     /// Revocations ordered for the asking broker. Digests only, never a handle.
-    ProviderRevokeOrders { orders: Vec<ProviderOrderWire> },
+    ProviderRevokeOrders {
+        orders: Vec<ProviderOrderWire>,
+    },
     /// A broker reports one revocation attempt (`PROVIDER_REVOKE_*`); answered by `ControlOk`.
-    ProviderRevokeReport { operation_id: [u8; 16], outcome: u8 },
+    ProviderRevokeReport {
+        operation_id: [u8; 16],
+        outcome: u8,
+    },
     /// The session's principal, the lease's broker or a responder asks for an
     /// individual revocation; answered by `ControlOk`.
-    ProviderRevokeRequest { operation_id: [u8; 16] },
+    ProviderRevokeRequest {
+        operation_id: [u8; 16],
+    },
     /// Asks for the caller's provider leases; answered by `ProviderLeases`.
     ProviderLeasesRequest,
     /// The caller's provider leases, at most `MAX_PROVIDER_LEASES`, with the
     /// provider's own expiry beside the local one.
-    ProviderLeases { leases: Vec<ProviderLeaseWire> },
+    ProviderLeases {
+        leases: Vec<ProviderLeaseWire>,
+    },
+    /// Asks for the incident report; answered by `IncidentReport`. The
+    /// fingerprint field is present only for a monitor or a listed responder.
+    IncidentReportRequest,
+    IncidentReport {
+        incidents: Vec<monitor_wire::IncidentViewWire>,
+    },
+    /// Asks for the rotation work; answered by `RotationWork`. Refused to
+    /// anyone but a monitor, a responder or an administrator.
+    RotationWorkRequest,
+    RotationWork {
+        items: Vec<monitor_wire::RotationItemWire>,
+    },
+    /// Asks for the sources an unattributed incident froze; answered by `FrozenSources`.
+    FrozenSourcesRequest,
+    FrozenSources {
+        sources: Vec<String>,
+    },
+    /// The monitor asks for its durable cursor in one source; answered by `MonitorCursor`.
+    MonitorCursorRequest {
+        source: String,
+    },
+    MonitorCursor {
+        cursor: Option<monitor_wire::MonitorCursorWire>,
+    },
+    /// The monitor asks core to store incidents durably; answered by `MonitorIncidentsRecorded`.
+    MonitorRecordIncidents {
+        incidents: Vec<monitor_wire::MonitorIncidentWire>,
+    },
+    MonitorIncidentsRecorded {
+        outcome: monitor_wire::MonitorOutcomeWire,
+    },
+    /// The monitor records a loss in its source; answered by `ControlOk`.
+    MonitorRecordGap {
+        gap: monitor_wire::MonitorGapWire,
+    },
+    /// The monitor moves its cursor past a range whose incidents it names;
+    /// answered by `ControlOk`.
+    MonitorAckCursor {
+        cursor: monitor_wire::MonitorCursorWire,
+        incidents: Vec<monitor_wire::MonitorIncidentWire>,
+    },
     /// A CCSD activation receipt (runtime chapter 7, step 5): CCSD bound a
     /// session to this exact prepared incarnation. The runtime verifies and
     /// consumes it before it releases the workload's barrier. Never a request
@@ -810,7 +908,10 @@ pub enum Message {
     /// daemon.
     ActivationReceiptEnv(ActivationReceiptEnv),
     /// The runtime refused a control request; carries its refusal code and reason.
-    RuntimeRefused { code: u16, reason: String },
+    RuntimeRefused {
+        code: u16,
+        reason: String,
+    },
     /// A protocol-level error.
     Error(ErrorCode),
 }
@@ -873,6 +974,18 @@ impl Message {
             Self::ProviderRevokeRequest { .. } => message_type::PROVIDER_REVOKE_REQUEST,
             Self::ProviderLeasesRequest => message_type::PROVIDER_LEASES_REQUEST,
             Self::ProviderLeases { .. } => message_type::PROVIDER_LEASES,
+            Self::IncidentReportRequest => message_type::INCIDENT_REPORT_REQUEST,
+            Self::IncidentReport { .. } => message_type::INCIDENT_REPORT,
+            Self::RotationWorkRequest => message_type::ROTATION_WORK_REQUEST,
+            Self::RotationWork { .. } => message_type::ROTATION_WORK,
+            Self::FrozenSourcesRequest => message_type::FROZEN_SOURCES_REQUEST,
+            Self::FrozenSources { .. } => message_type::FROZEN_SOURCES,
+            Self::MonitorCursorRequest { .. } => message_type::MONITOR_CURSOR_REQUEST,
+            Self::MonitorCursor { .. } => message_type::MONITOR_CURSOR,
+            Self::MonitorRecordIncidents { .. } => message_type::MONITOR_RECORD_INCIDENTS,
+            Self::MonitorIncidentsRecorded { .. } => message_type::MONITOR_INCIDENTS_RECORDED,
+            Self::MonitorRecordGap { .. } => message_type::MONITOR_RECORD_GAP,
+            Self::MonitorAckCursor { .. } => message_type::MONITOR_ACK_CURSOR,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
@@ -1507,8 +1620,25 @@ impl Frame {
                 Value::Bool(*revoke_required),
                 Value::Integer((*exposure_until).into()),
             ]),
-            Message::ProviderRevokeOrdersRequest | Message::ProviderLeasesRequest => {
-                Value::Bytes(Vec::new())
+            Message::ProviderRevokeOrdersRequest
+            | Message::ProviderLeasesRequest
+            | Message::IncidentReportRequest
+            | Message::RotationWorkRequest
+            | Message::FrozenSourcesRequest => Value::Bytes(Vec::new()),
+            Message::IncidentReport { incidents } => monitor_wire::incident_views_value(incidents),
+            Message::RotationWork { items } => monitor_wire::rotation_value(items),
+            Message::FrozenSources { sources } => text_array(sources),
+            Message::MonitorCursorRequest { source } => {
+                Value::Array(vec![Value::Text(source.clone())])
+            }
+            Message::MonitorCursor { cursor } => monitor_wire::opt_cursor_value(cursor),
+            Message::MonitorRecordIncidents { incidents } => {
+                monitor_wire::monitor_incidents_value(incidents)
+            }
+            Message::MonitorIncidentsRecorded { outcome } => monitor_wire::outcome_value(outcome),
+            Message::MonitorRecordGap { gap } => monitor_wire::gap_value(gap),
+            Message::MonitorAckCursor { cursor, incidents } => {
+                monitor_wire::ack_value(cursor, incidents)
             }
             Message::ProviderRevokeOrders { orders } => Value::Array(
                 orders
@@ -2239,6 +2369,49 @@ impl Frame {
                 Value::Bytes(b) if b.is_empty() => Message::ProviderLeasesRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
             },
+            message_type::INCIDENT_REPORT_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::IncidentReportRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::ROTATION_WORK_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::RotationWorkRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::FROZEN_SOURCES_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::FrozenSourcesRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::INCIDENT_REPORT => Message::IncidentReport {
+                incidents: monitor_wire::incident_views_of(body)?,
+            },
+            message_type::ROTATION_WORK => Message::RotationWork {
+                items: monitor_wire::rotation_of(body)?,
+            },
+            message_type::FROZEN_SOURCES => Message::FrozenSources {
+                sources: monitor_wire::sources_of(body)?,
+            },
+            message_type::MONITOR_CURSOR_REQUEST => {
+                let [s] = array_n(body)?;
+                Message::MonitorCursorRequest {
+                    source: text_val(s)?,
+                }
+            }
+            message_type::MONITOR_CURSOR => Message::MonitorCursor {
+                cursor: monitor_wire::opt_cursor_of(body)?,
+            },
+            message_type::MONITOR_RECORD_INCIDENTS => Message::MonitorRecordIncidents {
+                incidents: monitor_wire::monitor_incidents_of(body)?,
+            },
+            message_type::MONITOR_INCIDENTS_RECORDED => Message::MonitorIncidentsRecorded {
+                outcome: monitor_wire::outcome_of(body)?,
+            },
+            message_type::MONITOR_RECORD_GAP => Message::MonitorRecordGap {
+                gap: monitor_wire::gap_of(body)?,
+            },
+            message_type::MONITOR_ACK_CURSOR => {
+                let (cursor, incidents) = monitor_wire::ack_of(body)?;
+                Message::MonitorAckCursor { cursor, incidents }
+            }
             message_type::PROVIDER_REVOKE_ORDERS => {
                 let Value::Array(items) = body else {
                     return Err(DecodeError::Shape("orders is not an array"));
@@ -3703,3 +3876,4 @@ mod tests {
 // Proposal modules are inert; no production registration.
 pub mod binding;
 pub mod log_monitor;
+pub mod monitor_wire;
