@@ -194,6 +194,8 @@ const USAGE: &str = "usage:
   ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
   ccsd-ctl artifacts sign --dir DIR --key KEYFILE
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
+  ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
+  ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
 --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
@@ -1177,6 +1179,13 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Ok(PathBuf::from(f))
     };
+    if it.peek().map(String::as_str) == Some("install") {
+        it.next();
+        return ccsd_core::install_cli::run(&it.collect::<Vec<_>>()).map_err(|e| match e {
+            ccsd_core::install_cli::Failure::Usage(m) => Failure::Usage(m),
+            ccsd_core::install_cli::Failure::Controls(m) => Failure::Core(m),
+        });
+    }
     if matches!(
         it.peek().map(String::as_str),
         Some("verify-artifacts" | "release-key" | "artifacts")

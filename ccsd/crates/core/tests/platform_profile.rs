@@ -14,14 +14,11 @@ fn ccsd(extra: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn the_hardened_profile_is_refused_by_name_with_status_2() {
+fn the_hardened_profile_without_a_store_is_refused_by_name_with_status_2() {
     let o = ccsd(&["--profile", "hardened"]);
     assert_eq!(o.status.code(), Some(2));
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("--profile hardened is not implemented yet"),
-        "{err}"
-    );
+    assert!(err.contains("hardened startup aborted"), "{err}");
 }
 
 #[test]
