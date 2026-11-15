@@ -72,5 +72,5 @@ timeout -k 5 "$secs" env -i \
   PATH="$cargo_home/bin:/usr/local/bin:/usr/bin:/bin" \
   HOME="$home" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" \
   CARGO_TARGET_DIR="$target" CARGO_NET_OFFLINE=true TMPDIR=/tmp \
-  LANG="${LANG:-C}" ${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"} \
+  ${SHARP_GATE:+SHARP_GATE="$SHARP_GATE"} LANG="${LANG:-C}"${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"} \
   "$ns" run --root "$root" $binds --cwd "$ws" -- "$@"

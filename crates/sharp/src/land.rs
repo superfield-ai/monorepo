@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
+use crate::cargo_check::{CheckRequest, CheckRunner, HostCheck, SandboxedCheck};
 use crate::changeset::{self, Footprint, FOOTPRINT_NOTES};
 use crate::error::SharpError;
 use crate::gitlib::{self, ObjectId, Repo};
@@ -57,6 +59,27 @@ pub const DEFAULT_GATE_TIMEOUT_SECS: u64 = 600;
 
 /// How many bytes of gate output the landing record keeps per stream.
 const OUTPUT_TAIL: usize = 16 * 1024;
+
+/// The explicit opt-out of the gate sandbox, shared by `land` and `projection`.
+pub const TRUSTED_TREE: &str = "trusted-tree";
+
+/// The `--trusted-tree` flag: run the gate command on the host.
+pub fn trusted_tree_arg() -> Arg {
+    Arg::new(TRUSTED_TREE)
+        .long(TRUSTED_TREE)
+        .action(ArgAction::SetTrue)
+        .help("Run the gate command on the host, not in the sandbox. Only for a tree whose code you trust")
+}
+
+/// The runner the flags ask for: the host for `--trusted-tree`, else the sandbox
+/// named by `SHARP_CHECK_SANDBOX`, which refuses when none is set.
+pub fn runner_of(matches: &ArgMatches) -> Box<dyn CheckRunner> {
+    if matches.get_flag(TRUSTED_TREE) {
+        Box::new(HostCheck)
+    } else {
+        Box::new(SandboxedCheck::from_env())
+    }
+}
 
 pub fn command() -> Command {
     Command::new("land")
@@ -86,11 +109,13 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Project and gate, move no ref"),
         )
+        .arg(trusted_tree_arg())
 }
 
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let branch = matches.get_one::<String>("branch").expect("required");
     let target = projection_git::target_or_default(repo, matches.get_one::<String>("target"))?;
+    let runner = runner_of(matches);
     let opts = Options {
         no_push: matches.get_flag("no-push"),
         dry_run: matches.get_flag("dry-run"),
@@ -101,9 +126,9 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
                 "--fission and --dry-run do not combine".into(),
             ));
         }
-        return fission(repo, branch, &target, &opts);
+        return fission_with(repo, branch, &target, &opts, runner.as_ref());
     }
-    land(repo, branch, &target, &opts)
+    land_with(repo, branch, &target, &opts, runner.as_ref())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -270,7 +295,21 @@ fn tail(bytes: &[u8]) -> String {
 
 /// Extract `tree` into a scratch directory, run the gate command and the
 /// pre-merge hooks there, delete the directory, report. Never moves a ref.
+///
+/// The gate command runs candidate code, so it runs through the default
+/// [`SandboxedCheck`] and refuses with [`SharpError::SandboxUnavailable`] when none is
+/// configured. [`gate_with`] names the runner.
 pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, SharpError> {
+    gate_with(repo, tree, trunk, &SandboxedCheck::from_env())
+}
+
+/// [`gate`] through `runner`. [`HostCheck`] is the trusted-tree opt-out.
+pub fn gate_with(
+    repo: &Repo,
+    tree: ObjectId,
+    trunk: ObjectId,
+    runner: &dyn CheckRunner,
+) -> Result<GateReport, SharpError> {
     let started = Instant::now();
     // The policy comes from `trunk`, the target tip, never from `tree`, the candidate a changeset controls (SUITE-9).
     let policy = load_trunk_policy(repo, trunk)?;
@@ -301,6 +340,7 @@ pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, 
         hooks_scratch.path(),
         detected,
         timeout_secs,
+        runner,
     );
     // The directory goes whichever way the gate went (§7), even when the gate
     // left a read-only directory behind that a plain removal cannot enter.
@@ -333,6 +373,7 @@ pub(crate) fn make_writable(dir: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gate_in(
     repo: &Repo,
     tree: ObjectId,
@@ -341,6 +382,7 @@ fn gate_in(
     hooks_root: &Path,
     detected: Option<(Vec<String>, String)>,
     timeout_secs: u64,
+    runner: &dyn CheckRunner,
 ) -> Result<GateReport, SharpError> {
     gitlib::checkout_tree(repo, tree, dir)?;
     let mut report = GateReport {
@@ -369,53 +411,41 @@ fn gate_in(
         if let Some((argv, from)) = detected {
             report.command = Some(argv.clone());
             report.detected_from = Some(from);
-            let mut cmd = tokio::process::Command::new(&argv[0]);
-            cmd.args(&argv[1..])
-                .current_dir(dir)
-                .env("SHARP_GATE", "1")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            cmd.process_group(0);
-            // A cargo gate keeps its build cache under the runtime state
-            // directory, so the second landing does not rebuild the world.
-            if argv[0] == "cargo" && std::env::var_os("CARGO_TARGET_DIR").is_none() {
-                cmd.env("CARGO_TARGET_DIR", &gate_target);
-            }
-            let child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    report.status = "failed".into();
-                    report.exit = Some(-1);
-                    report.stderr = Some(format!("could not start {}: {e}", argv[0]));
-                    return Ok::<(), SharpError>(());
-                }
+            // The command is the candidate's own code (its build scripts, its tests), so it runs
+            // through the runner: sandboxed by default, on the host only for a trusted tree.
+            // A cargo gate keeps its build cache under the runtime state directory, so the
+            // second landing does not rebuild the world.
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| gate_target.clone());
+            let req = CheckRequest {
+                workspace_root: dir.to_path_buf(),
+                target_dir: Some(target_dir),
+                command: Some(argv.clone()),
+                env: vec![("SHARP_GATE".into(), "1".into())],
+                // The outer timeout below reports; this one backs it up inside the runner.
+                timeout: Some(Duration::from_secs(timeout_secs.saturating_add(5))),
             };
-            let pgid = child.id();
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-                .await
-            {
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), runner.run(&req)).await {
                 Ok(Ok(out)) => {
-                    report.exit = out.status.code();
-                    report.stdout = Some(tail(&out.stdout));
-                    report.stderr = Some(tail(&out.stderr));
-                    report.status = if out.status.success() {
+                    report.exit = out.code;
+                    report.stdout = Some(tail(out.stdout.as_bytes()));
+                    report.stderr = Some(tail(out.stderr.as_bytes()));
+                    report.status = if out.success {
                         "passed".into()
                     } else {
                         "failed".into()
                     };
                 }
+                // No sandbox: refuse the landing. The gate never runs on the host instead.
+                Ok(Err(e @ SharpError::SandboxUnavailable(_))) => return Err(e),
                 Ok(Err(e)) => {
                     report.status = "failed".into();
                     report.exit = Some(-1);
-                    report.stderr = Some(format!("gate wait error: {e}"));
+                    report.stderr = Some(format!("could not run {}: {e}", argv[0]));
                 }
                 Err(_) => {
-                    // The drop above killed the gate command; its children
-                    // go with the group.
-                    hooks::kill_process_group(pgid);
+                    // The drop killed the gate's process group.
                     report.status = "timed out".into();
                     report.exit = Some(137);
                     report.stderr = Some(format!("gate exceeded {timeout_secs}s"));
@@ -621,6 +651,17 @@ fn dilemma(p: Projection) -> Result<Value, SharpError> {
 
 /// Land `branch` into `target` (§8).
 pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<Value, SharpError> {
+    land_with(repo, branch, target, opts, &SandboxedCheck::from_env())
+}
+
+/// [`land`] with the gate command run through `runner`.
+pub fn land_with(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+    runner: &dyn CheckRunner,
+) -> Result<Value, SharpError> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
@@ -643,7 +684,7 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
     let mut attempts = Vec::new();
     let mut last_cas: Option<SharpError> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let p = projection_git::ensure(repo, branch, target)?;
+        let p = projection_git::ensure_with(repo, branch, target, runner)?;
         if !p.is_clean() {
             return dilemma(p);
         }
@@ -661,7 +702,7 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
         let report = match regate_decision(repo, gated_at, target_tip, &footprint)? {
             Ok(why) => skipped(p.tree, gated_at.unwrap_or(target_tip), &why),
             Err(overlap) => {
-                let r = gate(repo, p.tree, target_tip)?;
+                let r = gate_with(repo, p.tree, target_tip, runner)?;
                 if !r.passed() {
                     let out = json!({
                         "verb": "land",
@@ -913,6 +954,17 @@ pub fn fission(
     target: &str,
     opts: &Options,
 ) -> Result<Value, SharpError> {
+    fission_with(repo, branch, target, opts, &SandboxedCheck::from_env())
+}
+
+/// [`fission`] with the gate command run through `runner`.
+pub fn fission_with(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+    runner: &dyn CheckRunner,
+) -> Result<Value, SharpError> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
@@ -973,7 +1025,7 @@ pub fn fission(
                 deferral = Some(("conflict".into(), terms));
                 break;
             }
-            let report = gate(repo, tree, trunk)?;
+            let report = gate_with(repo, tree, trunk, runner)?;
             if !report.passed() {
                 deferral = Some(("gate".into(), Vec::new()));
                 break;
@@ -1451,7 +1503,7 @@ mod tests {
         gitlib::update_ref_cas(&repo, "refs/heads/main", base, None, "t").unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
 
-        let err = land(&repo, "feat", "main", &land_opts(true)).unwrap_err();
+        let err = land_with(&repo, "feat", "main", &land_opts(true), &HostCheck).unwrap_err();
         assert!(matches!(err, SharpError::MergeRefused { .. }), "{err:?}");
         assert_eq!(
             gitlib::ref_target(&repo, "refs/heads/main").unwrap(),

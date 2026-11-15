@@ -112,3 +112,7 @@ required-features = ["non-selection-verbs"]
 [[test]]
 name = "sandbox_launcher"
 required-features = ["non-selection-verbs"]
+
+[[test]]
+name = "land_gate_sandbox"
+required-features = ["non-selection-verbs"]
