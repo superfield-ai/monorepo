@@ -8,7 +8,8 @@
 //!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
 //!       [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...]
 //!       [--proxy-bin PATH] [--fastenv FILE]
-//!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]
+//!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]
+//!       [--mcp-peer UID ...]]
 //! ```
 //!
 //! `--profile` defaults to `development`. `hardened` is refused by name: on
@@ -41,6 +42,10 @@
 //!   The default is `DIR/kek`. `VaultInit` creates the KEK there.
 //! * `--admin UID` may apply policy, initialize the vault and store secrets.
 //! * `--responder UID` may deny and confirm reconciliation (ADR 0010).
+//! * `--mcp-peer UID` is the UID of the optional MCP interface process
+//!   (`ccsd-mcp`, ADR 0016). Core then answers that UID three messages only and
+//!   audits every call. Off unless given. The UID may not be an `--admin`, a
+//!   `--responder` or a broker.
 //! * `--pg-broker UID=PROVIDER` trusts that kernel UID as the Postgres
 //!   static-key broker of that one provider identity (ADR 0013).
 //! * `--http-adapter FILE` registers one static-key HTTP adapter for an HTTP
@@ -167,7 +172,8 @@ const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID 
 [--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
 [--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
-[--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]]";
+[--proxy-bin PATH] [--fastenv FILE] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
+[--mcp-peer UID ...]]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -187,6 +193,8 @@ struct StoreArgs {
     kek_dir: Option<PathBuf>,
     admins: BTreeSet<u32>,
     responders: BTreeSet<u32>,
+    /// UIDs of the optional MCP interface (ADR 0016).
+    mcp_peers: BTreeSet<u32>,
     /// Broker UID to the one Postgres provider identity it serves.
     pg_brokers: BTreeMap<u32, String>,
     /// Static-key HTTP adapters, one per HTTP broker UID.
@@ -384,6 +392,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut kek_dir = None;
     let mut admins = BTreeSet::new();
     let mut responders = BTreeSet::new();
+    let mut mcp_peers = BTreeSet::new();
     let mut pg_brokers = BTreeMap::new();
     let mut http_adapters: Vec<HttpAdapter> = Vec::new();
     let mut rotation_providers: BTreeSet<String> = BTreeSet::new();
@@ -459,6 +468,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--responder" => {
                 responders.insert(uid("--responder", &value()?)?);
                 store_flags.push("--responder");
+            }
+            "--mcp-peer" => {
+                mcp_peers.insert(uid("--mcp-peer", &value()?)?);
+                store_flags.push("--mcp-peer");
             }
             "--pg-broker" => {
                 let v = value()?;
@@ -663,10 +676,21 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     )
                 }
             };
-            for (flag, uids) in [("--admin", &admins), ("--responder", &responders)] {
+            for (flag, uids) in [
+                ("--admin", &admins),
+                ("--responder", &responders),
+                ("--mcp-peer", &mcp_peers),
+            ] {
                 if let Some(u) = uids.iter().find(|u| !allowed_uids.contains(u)) {
                     return Err(format!("{flag} UID {u} is not an --allow-uid"));
                 }
+            }
+            if let Some(u) = mcp_peers.iter().find(|u| {
+                admins.contains(u) || responders.contains(u) || pg_brokers.contains_key(u)
+            }) {
+                return Err(format!(
+                    "--mcp-peer UID {u} is also an --admin, a --responder or a broker"
+                ));
             }
             if let Some(u) = pg_brokers.keys().find(|u| !allowed_uids.contains(u)) {
                 return Err(format!("--pg-broker UID {u} is not an --allow-uid"));
@@ -760,6 +784,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 kek_dir,
                 admins,
                 responders,
+                mcp_peers,
                 pg_brokers,
                 http_adapters,
                 rotation_providers,
@@ -884,6 +909,7 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     }
     cfg.admins = s.admins;
     cfg.responders = s.responders;
+    cfg.mcp_peers = s.mcp_peers;
     fill_brokers(&mut cfg, s.pg_brokers, s.http_adapters);
     cfg.rotation_providers = s.rotation_providers;
     #[cfg(feature = "test-defeat-rotation-policy")]
@@ -1338,6 +1364,30 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("{extra:?} was accepted"),
         }
+    }
+
+    #[test]
+    fn an_mcp_peer_is_off_by_default_and_never_an_admin_a_responder_or_a_broker() {
+        let s = with(&["--store", "d", "--create-store"])
+            .unwrap()
+            .store
+            .unwrap();
+        assert!(s.mcp_peers.is_empty());
+        let s = with(&["--store", "d", "--create-store", "--mcp-peer", "1000"])
+            .unwrap()
+            .store
+            .unwrap();
+        assert_eq!(s.mcp_peers, BTreeSet::from([1000]));
+        for other in [["--admin", "1000"], ["--responder", "1000"]] {
+            let mut a = vec!["--store", "d", "--create-store", "--mcp-peer", "1000"];
+            a.extend(other);
+            assert!(err(&a).contains("--mcp-peer UID 1000 is also"), "{other:?}");
+        }
+        assert!(
+            err(&["--store", "d", "--create-store", "--mcp-peer", "4242"])
+                .contains("--mcp-peer UID 4242 is not an --allow-uid")
+        );
+        assert!(err(&["--mcp-peer", "1000"]).contains("--store"));
     }
 
     #[test]
