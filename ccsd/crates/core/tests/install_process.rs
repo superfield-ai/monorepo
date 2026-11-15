@@ -21,7 +21,30 @@ fn dirs(store_mode: u32) -> (tempfile::TempDir, String, String) {
     (t, s, k)
 }
 
-fn ccsd(store: &str, sock: &str, extra: &[&str], core_dumps: bool, env: &[(&str, &str)]) -> Output {
+/// The hardened flags the audit shipper needs (ADR 0011), so the start reaches
+/// the install check. The shipper is never started: the check aborts first.
+fn shipper_flags(t: &tempfile::TempDir) -> Vec<String> {
+    let f = t.path().join("shipper.json");
+    std::fs::write(&f, r#"{"uid":1000,"sink_socket":"/nonexistent-dir/sink"}"#).unwrap();
+    let key = format!("{}:{}", "11".repeat(16), "22".repeat(32));
+    [
+        "--audit-shipper",
+        f.to_str().unwrap(),
+        "--receipt-issuer-key",
+        &key,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn ccsd(
+    t: &tempfile::TempDir,
+    store: &str,
+    sock: &str,
+    extra: &[&str],
+    core_dumps: bool,
+    env: &[(&str, &str)],
+) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
     c.args([
         "--socket",
@@ -33,6 +56,7 @@ fn ccsd(store: &str, sock: &str, extra: &[&str], core_dumps: bool, env: &[(&str,
     ])
     .args(["--store", store, "--create-store", "--service-uid", "65534"])
     .args(extra)
+    .args(shipper_flags(t))
     .envs(env.iter().copied());
     // SAFETY: setrlimit is async-signal-safe and runs in the forked child.
     unsafe {
@@ -55,8 +79,8 @@ fn err(o: &Output) -> String {
 
 #[test]
 fn hardened_aborts_by_name_for_a_store_directory_of_mode_0755() {
-    let (_t, store, sock) = dirs(0o755);
-    let o = ccsd(&store, &sock, &[], false, &[]);
+    let (t, store, sock) = dirs(0o755);
+    let o = ccsd(&t, &store, &sock, &[], false, &[]);
     let e = err(&o);
     assert_eq!(o.status.code(), Some(2), "{e}");
     assert!(e.contains("store-dir-owner-mode"), "{e}");
@@ -66,8 +90,8 @@ fn hardened_aborts_by_name_for_a_store_directory_of_mode_0755() {
 
 #[test]
 fn hardened_aborts_by_name_when_core_dumps_are_enabled() {
-    let (_t, store, sock) = dirs(0o700);
-    let o = ccsd(&store, &sock, &[], true, &[]);
+    let (t, store, sock) = dirs(0o700);
+    let o = ccsd(&t, &store, &sock, &[], true, &[]);
     let e = err(&o);
     assert_eq!(o.status.code(), Some(2), "{e}");
     assert!(e.contains("core-dumps-disabled"), "{e}");
@@ -76,7 +100,7 @@ fn hardened_aborts_by_name_when_core_dumps_are_enabled() {
 
 #[test]
 fn hardened_with_no_service_uid_or_no_store_aborts_and_never_runs_as_development() {
-    let (_t, store, sock) = dirs(0o700);
+    let (t, store, sock) = dirs(0o700);
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .args([
             "--socket",
@@ -100,6 +124,7 @@ fn hardened_with_no_service_uid_or_no_store_aborts_and_never_runs_as_development
             "hardened",
         ])
         .args(["--store", &store, "--create-store"])
+        .args(shipper_flags(&t))
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
@@ -116,15 +141,15 @@ fn hardened_with_no_service_uid_or_no_store_aborts_and_never_runs_as_development
 /// works, which shows the tests above are sensitive to the check.
 #[test]
 fn defeat_run_skipping_the_store_directory_check_wrongly_gets_past_it() {
-    let (_t, store, sock) = dirs(0o755);
+    let (t, store, sock) = dirs(0o755);
     let skip = [("CCSD_TEST_SKIP_INSTALL_CHECK", "store-dir-owner-mode")];
-    let e = err(&ccsd(&store, &sock, &[], false, &skip));
+    let e = err(&ccsd(&t, &store, &sock, &[], false, &skip));
     assert!(!e.contains("store-dir-owner-mode"), "{e}");
 }
 
 #[test]
 fn install_check_reports_each_control_by_name_from_real_facts() {
-    let (_t, store, sock) = dirs(0o755);
+    let (t, store, sock) = dirs(0o755);
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
         .args([
             "install",
@@ -148,7 +173,7 @@ fn install_check_reports_each_control_by_name_from_real_facts() {
 
 #[test]
 fn install_plan_prints_commands_and_changes_nothing() {
-    let (_t, store, sock) = dirs(0o700);
+    let (t, store, sock) = dirs(0o700);
     let before = std::fs::metadata(&store).unwrap().permissions().mode();
     let o = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
         .args([
