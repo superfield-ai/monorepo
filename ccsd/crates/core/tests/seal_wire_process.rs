@@ -15,7 +15,7 @@
 //! user, a crash by process kill inside a migration (ADR 0026's matrix uses
 //! failpoints), restore under the operator seal together with writer fencing
 //! in a running daemon, migration back to a software KEK (refused by name),
-//! and rotating the service's own KEK (not built).
+//! and rotating the service's own KEK in a running ADR 0037 matrix (see seal_service_kek_rotation_process.rs).
 //!
 //! - `a_store_rotates_migrates_restarts_restores_from_backup_and_serves`
 //! - `team_mode_needs_a_quorum_bundle_for_the_retired_seal_erase`
@@ -340,13 +340,15 @@ fn a_store_rotates_migrates_restarts_restores_from_backup_and_serves() {
     let (ok, text) = d.ctl(&["seal", "erase-retired"]);
     assert!(ok, "{text}");
     assert!(!kek.join("software.kek").exists());
-    // Moving away from the operator seal, and rotating the service's own
-    // KEK, are refused by name and change nothing.
-    for args in [&["seal", "rotate-kek"][..], &["seal", "migrate", &svc][..]] {
-        let (ok, text) = d.ctl(args);
-        assert!(!ok && text.contains("OperatorSealMigration"), "{text}");
-        assert!(d.released());
-    }
+    // Moving away from the operator seal is refused by name and changes
+    // nothing. A rotation of the service's own KEK with none staged is refused
+    // by name too (ADR 0037, `seal_service_kek_rotation_process.rs`).
+    let (ok, text) = d.ctl(&["seal", "migrate", &svc]);
+    assert!(!ok && text.contains("OperatorSealMigration"), "{text}");
+    assert!(d.released());
+    let (ok, text) = d.ctl(&["seal", "rotate-kek"]);
+    assert!(!ok && text.contains("RotationState"), "{text}");
+    assert!(d.released());
     d.kill();
 
     // The backup, taken under the operator seal, by the library.

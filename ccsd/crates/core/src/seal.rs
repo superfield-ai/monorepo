@@ -101,6 +101,13 @@ pub enum SealError {
     /// The operator seal service already holds an unrevoked instance for this
     /// store at this incarnation or a later one (ADR 0022).
     DuplicateEnrollment,
+    /// The service's own KEK rotation cannot promote: an unrevoked instance has
+    /// not rewrapped its vault to the staged KEK (ADR 0037).
+    RotationIncomplete,
+    /// No staged KEK, or a rotation step that does not fit the service's state
+    /// (a stage while the retired KEK is not erased, an erase with nothing
+    /// retired). Service-local, ADR 0037.
+    RotationState,
 }
 
 /// What a backend is and does not do (ADR 0005: "state whether key bytes

@@ -55,8 +55,8 @@
 //! 0032).
 //!
 //! NOT PROVEN: a real two-host network, a real hardware seal, separate
-//! machines, a second UID, a rotation of the seal service's own KEK (not
-//! built, ADR 0036), the step-exact crash
+//! machines, a second UID, a rotation of the seal service's own KEK (built in
+//! ADR 0037, proven in `seal_service_kek_rotation_process.rs`), the step-exact crash
 //! matrix of a seal migration (failpoints, `seal_migration_tests.rs`), and the
 //! window between the registration of a new host identity and the revoke of
 //! the old one outside the fencing path.

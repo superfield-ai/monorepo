@@ -158,3 +158,52 @@ pub fn command(socket: &std::path::Path, args: Vec<String>) -> Result<String, Co
         .map_err(|e| core(&format!("seal {verb}"), e))?;
     Ok(display_result(&r))
 }
+
+/// `ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired`:
+/// the operator's steps of the seal service's own KEK rotation (ADR 0037).
+/// They talk to the service, not to core, and act as the caller's kernel UID.
+/// No key is sent or printed.
+pub fn service_command(
+    service_socket: &std::path::Path,
+    verb: &str,
+) -> Result<String, CommandError> {
+    use crate::operator_seal::ServiceAdmin;
+    let admin = ServiceAdmin::unix(service_socket);
+    let svc = |what: &str, e| CommandError::Core(format!("seal-service {what}: {e:?}"));
+    match verb {
+        "stage" => {
+            let epoch = admin.stage().map_err(|e| svc("stage", e))?;
+            Ok(format!("staged epoch {epoch}\n"))
+        }
+        "status" => {
+            let st = admin.status().map_err(|e| svc("status", e))?;
+            Ok(format!(
+                "current_epoch {}\nstaged_epoch {}\nretired_waiting {}\nunrevoked_instances {}\nwaiting_instances {}\n",
+                st.current_epoch,
+                st.staged_epoch,
+                st.retired_waiting,
+                st.unrevoked_instances,
+                st.waiting_instances
+            ))
+        }
+        "promote" => {
+            let st = admin.status().map_err(|e| svc("promote", e))?;
+            if st.staged_epoch == 0 {
+                return Err(svc("promote", crate::seal::SealError::RotationState));
+            }
+            admin
+                .promote(st.staged_epoch)
+                .map_err(|e| svc("promote", e))?;
+            Ok(format!("promoted epoch {}\n", st.staged_epoch))
+        }
+        "erase-retired" => {
+            let erased = admin.erase_retired().map_err(|e| svc("erase-retired", e))?;
+            Ok(if erased {
+                "erased retired service KEK\n".to_string()
+            } else {
+                "no retired service KEK\n".to_string()
+            })
+        }
+        other => Err(usage(format!("unknown seal-service command {other:?}"))),
+    }
+}

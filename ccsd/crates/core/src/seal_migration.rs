@@ -188,6 +188,12 @@ thread_local! {
 
 /// A failpoint (see [`CRASH`]). Never fails outside tests.
 pub(super) fn crash(point: &'static str) -> Result<(), Refusal> {
+    // With the process-kill feature the process dies at the step the
+    // environment names (`rewrap_half` kills after its half file is written).
+    #[cfg(feature = "test-kill-at-step")]
+    if point != "rewrap_half" {
+        operator_seal::kill_point(&format!("core_{point}"));
+    }
     #[cfg(test)]
     if CRASH.with(Cell::get) == Some(point) {
         return Err(Refusal::Unavailable);
@@ -262,13 +268,18 @@ impl Inner {
     }
 
     /// Checks that apply to every migration, plain or approved.
-    fn seal_migration_preconditions(&self) -> Result<(), Refusal> {
+    fn seal_migration_preconditions(&self, target: &SealTarget) -> Result<(), Refusal> {
         self.seal_state_ready()?;
-        // Only the software seal migrates, and only one retained old key at a
-        // time: erase the last one first.
         if self.cfg.seal_service.is_some() {
-            return Err(vf(VaultFault::OperatorSealMigration));
+            // Away from the operator seal stays refused by name (ADR 0029).
+            // A rotation of the service's own KEK is the one step allowed: it
+            // rewraps this vault to the staged KEK (ADR 0037).
+            return match target {
+                SealTarget::RotateKek => Ok(()),
+                SealTarget::Operator { .. } => Err(vf(VaultFault::OperatorSealMigration)),
+            };
         }
+        // Only one retained old key at a time: erase the last one first.
         if SoftwareSeal::has_retired(&self.cfg.kek_dir) {
             return Err(vf(VaultFault::SealRetirePending));
         }
@@ -278,7 +289,7 @@ impl Inner {
     /// What the approvers' request needs before it is made or spent.
     fn seal_step_preconditions(&self, step: SealStep<'_>) -> Result<(), Refusal> {
         match step {
-            SealStep::Migrate(_) => self.seal_migration_preconditions(),
+            SealStep::Migrate(t) => self.seal_migration_preconditions(t),
             SealStep::Retire => {
                 self.seal_state_ready()?;
                 if self.retired_material().is_none() {
@@ -296,11 +307,22 @@ impl Inner {
         target: &SealTarget,
         outcome: u16,
     ) -> Result<SealMigrationReport, Refusal> {
-        self.seal_migration_preconditions()?;
+        self.seal_migration_preconditions(target)?;
         let now = self.now()?;
         let dir = self.cfg.kek_dir.clone();
         // 1. Create the new key.
         let new: DynSeal = match target {
+            SealTarget::RotateKek if self.cfg.seal_service.is_some() => {
+                // The service's staged KEK (ADR 0037). Nothing is staged:
+                // `RotationState`, and the operator stages first.
+                let seal = operator_seal::load_instance(&self.cfg.dir, false)
+                    .and_then(|id| {
+                        let sock = self.cfg.seal_service.as_deref().expect("checked");
+                        OperatorSeal::connect_staged(sock, id)
+                    })
+                    .map_err(|e| vf(VaultFault::Seal(e)))?;
+                Box::new(seal)
+            }
             SealTarget::RotateKek => {
                 let cur = SoftwareSeal::open(&dir).map_err(|e| vf(VaultFault::Seal(e)))?;
                 if Some(cur.epoch()) != self.vault.as_ref().map(|v| v.kek_epoch) {
@@ -322,7 +344,7 @@ impl Inner {
             Err(e) => {
                 // The journal never got the record unless the vault is
                 // poisoned: the staged key serves nothing.
-                if !self.vault_poisoned {
+                if !self.vault_poisoned && self.cfg.seal_service.is_none() {
                     SoftwareSeal::discard_next(&dir);
                 }
                 Err(e)
@@ -411,6 +433,14 @@ impl Inner {
             let _ = vault::write_new(&newp, &new_bytes[..new_bytes.len() / 2]);
             return Err(Refusal::Unavailable);
         }
+        #[cfg(feature = "test-kill-at-step")]
+        if std::env::var("CCSD_TEST_KILL_AT").is_ok_and(|v| v == "core_rewrap_half") {
+            let _ = vault::write_new(
+                &self.cfg.dir.join(VAULT_NEW_FILE),
+                &new_bytes[..new_bytes.len() / 2],
+            );
+            operator_seal::kill_point("core_rewrap_half");
+        }
         let (decoded, _) = Vault::decode(&new_bytes, new).map_err(vf)?;
         if decoded != next || next.verify_opens(new).map_err(vf)? != old_vault.sealed_entries() {
             return Err(vf(VaultFault::Tampered));
@@ -432,6 +462,21 @@ impl Inner {
             return poison(self);
         }
         match target {
+            SealTarget::RotateKek if self.cfg.seal_service.is_some() => {
+                // The vault is committed under the staged KEK: tell the
+                // service. A failure poisons the vault, and the next start
+                // repeats the mark (`custody::open_seal`).
+                let marked = operator_seal::load_instance(&self.cfg.dir, false)
+                    .and_then(|id| {
+                        let sock = self.cfg.seal_service.as_deref().expect("checked");
+                        OperatorSeal::connect_staged(sock, id)
+                    })
+                    .and_then(|s| s.mark_rewrapped());
+                if marked.is_err() {
+                    return poison(self);
+                }
+                let _ = crash("after_mark");
+            }
             SealTarget::RotateKek => {
                 let dir = self.cfg.kek_dir.clone();
                 if SoftwareSeal::promote_next(&dir).is_err() {
