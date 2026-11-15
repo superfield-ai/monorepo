@@ -65,7 +65,8 @@ melt-runtime = { path = "../melt/crates/melt-runtime" }
 melt-telemetry = { path = "../melt/crates/melt-telemetry" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# `x509-parser` lets rcgen read a CA certificate to sign under it (`src/tls_cert.rs`).
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 # Ed25519 verification of flowd execution receipts (`ci_runs.rs`). The library flowd signs them with, already in the
 # lockfile. Platform links no ctl crate, so it verifies the wire format itself.
 ring = "0.17"
@@ -75,6 +76,10 @@ serde ={ version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.0"
 subtle = "2.6.1"
+# Reads the expiry and the names of a certificate (`src/tls_cert.rs`). Already in the tree through melt-cli and ccsd.
+x509-parser = { version = "0.18", default-features = false }
+# The not-before and not-after instants of an issued certificate (`src/tls_cert.rs`).
+time = "0.3"
 tokio = { version = "1", features = ["full"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 uuid = { version = "1.26.1", features = ["v4"] }
