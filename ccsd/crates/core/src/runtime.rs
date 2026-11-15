@@ -68,6 +68,8 @@ use crate::vault::{Vault, VaultFault};
 
 #[path = "app_jwt.rs"]
 mod app_jwt;
+#[path = "audit_history.rs"]
+mod audit_history;
 #[path = "custody.rs"]
 mod custody;
 #[path = "db_ops.rs"]
@@ -104,6 +106,7 @@ pub use app_jwt::{
     check_lifetime, encode_app_key, parse_signing_input, AppJwtClaims, AppJwtFault,
     APP_JWT_MAX_LIFETIME_SECS, APP_KEY_PROVIDER_PREFIX,
 };
+pub use audit_history::AuditEpoch;
 pub use custody::{
     describe_seal_payload, BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness,
     PriorLatch, RestoreReport, RestoreRequest, SealMigrationReport, SealTarget,
@@ -1895,6 +1898,10 @@ impl Inner {
         seen: Presence,
     ) -> Result<Renewal, Refusal> {
         let g = self;
+        // No renewal while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse(uid, AuditAction::SessionRenew, id, r);
+        }
         #[cfg(test)]
         let weak = g.cfg.defeat_renewal;
         #[cfg(not(test))]
@@ -2580,3 +2587,7 @@ mod refusal_codes_tests;
 #[cfg(test)]
 #[path = "receipt_ops_tests.rs"]
 mod receipt_ops_tests;
+
+#[cfg(test)]
+#[path = "audit_gate_tests.rs"]
+mod audit_gate_tests;

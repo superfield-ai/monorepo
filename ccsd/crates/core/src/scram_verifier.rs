@@ -123,8 +123,12 @@ impl Runtime {
     ) -> Result<ReleasedVerifier, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
-        g.vault_ready()?;
         let digest = secret_name_digest(path);
+        // No verifier leaves the vault while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse_verifier(peer_uid, [0; 16], digest, r);
+        }
+        g.vault_ready()?;
         let now = match g.now() {
             Ok(t) => t,
             Err(r) => return g.refuse_verifier(peer_uid, [0; 16], digest, r),
@@ -158,8 +162,12 @@ impl Runtime {
     ) -> Result<EnvEntry, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
-        g.vault_ready()?;
         let digest = secret_name_digest(path);
+        // No verifier leaves the vault while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse_verifier(uid, session_id, digest, r);
+        }
+        g.vault_ready()?;
         // The session's owner, liveness, denials and policy epoch. A
         // principal or store denial refuses here, by name.
         let now = g.check_session(uid, &session_id, AuditAction::ScramVerifierRelease)?;

@@ -477,6 +477,10 @@ impl Runtime {
     ) -> Result<MintIntent, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
+        // No new provider credential while retention is lost (ADR 0032).
+        if let Err(r) = g.audit_gate() {
+            return g.refuse(broker_uid, AuditAction::ProviderMint, session_id, r);
+        }
         let Some(provider) = g.cfg.brokers.get(&broker_uid).cloned() else {
             return Err(Refusal::Unauthorized);
         };

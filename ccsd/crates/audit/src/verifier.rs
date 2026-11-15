@@ -65,7 +65,36 @@ pub enum Refusal {
     },
     /// A newer incarnation of this store exists.
     OldIncarnation,
+    /// Epochs are known, and this stream's epoch is not among them.
+    UnknownEpoch {
+        epoch: u64,
+    },
+    /// Core names another key or genesis binding for an epoch than the one
+    /// this verifier first took.
+    EpochChanged {
+        epoch: u64,
+    },
+    /// An earlier epoch is not fully retained and verified (ADR 0032).
+    EarlierEpoch {
+        epoch: u64,
+        why: Box<Refusal>,
+    },
+    /// An earlier epoch's head, or an epoch's genesis binding, does not chain.
+    EpochChain {
+        epoch: u64,
+    },
     Sink(SinkError),
+}
+
+/// What core's journal says of one stream epoch (ADR 0032): the key its
+/// records are signed under, its genesis binding, and how many records it
+/// holds and the hash of the last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochInfo {
+    pub audit_key: [u8; 65],
+    pub prev_head: [u8; 32],
+    pub records: u64,
+    pub head_hash: [u8; 32],
 }
 
 /// What the verifier raises to an operator.
@@ -82,6 +111,10 @@ pub struct Verifier {
     /// The head hash of the epoch before the first, per genesis (zeros for the first).
     prev_head: [u8; 32],
     issuer: ReceiptIssuer,
+    /// What core said of each epoch, from its authenticated socket. Once any
+    /// is known, every stream's key and genesis come from here, and a receipt
+    /// needs every earlier epoch retained.
+    epochs: HashMap<StreamId, EpochInfo>,
     /// Per stream: the newest sequence checked, and its hash.
     verified: HashMap<StreamId, (u64, [u8; 32])>,
     /// Per old stream: the highest sequence seen when it was first seen old.
@@ -102,6 +135,7 @@ impl Verifier {
             audit_key,
             prev_head,
             issuer,
+            epochs: HashMap::new(),
             verified: HashMap::new(),
             frozen: HashMap::new(),
             #[cfg(feature = "test-defeat-verifier-readback")]
@@ -109,23 +143,105 @@ impl Verifier {
         }
     }
 
-    /// Pins another audit public key. A restarted core signs a new stream
-    /// epoch with a new key, and nothing here carries the old one over
-    /// (ADR 0023: key continuity across epochs is not built).
+    /// Pins another audit public key, the way before epochs were read from
+    /// core (ADR 0023). A restarted core signs a new stream epoch with a new
+    /// key. [`Verifier::set_epochs`] is the authenticated way (ADR 0032).
     pub fn set_audit_key(&mut self, key: [u8; 65]) {
         self.audit_key = key;
+    }
+
+    /// Takes what core's journal says of its epochs, read from core's socket
+    /// by a caller that checked the peer is core (ADR 0032). An epoch's key
+    /// and genesis binding never change once taken. Its record count and head
+    /// hash may grow while it is the current epoch.
+    pub fn set_epochs(
+        &mut self,
+        list: impl IntoIterator<Item = (StreamId, EpochInfo)>,
+    ) -> Result<(), Refusal> {
+        for (s, i) in list {
+            match self.epochs.get_mut(&s) {
+                Some(known) => {
+                    if known.audit_key != i.audit_key || known.prev_head != i.prev_head {
+                        return Err(Refusal::EpochChanged { epoch: s.epoch });
+                    }
+                    *known = i;
+                }
+                None => {
+                    self.epochs.insert(s, i);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn params(&self, stream: StreamId) -> ([u8; 65], [u8; 32]) {
+        match self.epochs.get(&stream) {
+            Some(i) => (i.audit_key, i.prev_head),
+            None => (self.audit_key, self.prev_head),
+        }
+    }
+
+    /// Every earlier epoch of the stream's incarnation is retained in full,
+    /// verified under its own key, and chains to the next (ADR 0032). The
+    /// stream's own genesis binds the newest of them.
+    fn confirm_earlier(&mut self, stream: StreamId) -> Result<(), Refusal> {
+        if self.epochs.is_empty() {
+            return Ok(());
+        }
+        let Some(own) = self.epochs.get(&stream).copied() else {
+            return Err(Refusal::UnknownEpoch {
+                epoch: stream.epoch,
+            });
+        };
+        let mut earlier: Vec<(StreamId, EpochInfo)> = self
+            .epochs
+            .iter()
+            .filter(|(s, _)| {
+                s.store_id == stream.store_id
+                    && s.incarnation == stream.incarnation
+                    && s.epoch < stream.epoch
+            })
+            .map(|(s, i)| (*s, *i))
+            .collect();
+        earlier.sort_by_key(|(s, _)| s.epoch);
+        let mut expected = [0u8; 32];
+        for (s, i) in earlier {
+            if i.prev_head != expected {
+                return Err(Refusal::EpochChain { epoch: s.epoch });
+            }
+            if i.records == 0 {
+                continue;
+            }
+            let hash = self
+                .confirm(s, i.records)
+                .map_err(|why| Refusal::EarlierEpoch {
+                    epoch: s.epoch,
+                    why: Box::new(why),
+                })?;
+            if hash != i.head_hash {
+                return Err(Refusal::EpochChain { epoch: s.epoch });
+            }
+            expected = hash;
+        }
+        if own.prev_head != expected {
+            return Err(Refusal::EpochChain {
+                epoch: stream.epoch,
+            });
+        }
+        Ok(())
     }
 
     /// Reads `stream` back from sequence 1 to `upto` and returns the hash of
     /// the last record. Resumes from what an earlier call already checked.
     fn confirm(&mut self, stream: StreamId, upto: u64) -> Result<[u8; 32], Refusal> {
+        let (key, prev_head) = self.params(stream);
         let (mut done, mut prev) = self.verified.get(&stream).copied().unwrap_or((
             0,
             genesis_hash(
                 &stream.store_id,
                 stream.incarnation,
                 stream.epoch,
-                &self.prev_head,
+                &prev_head,
             ),
         ));
         while done < upto {
@@ -143,7 +259,7 @@ impl Verifier {
                 Err(e) => return Err(Refusal::Sink(e)),
             };
             let signed = split_object(&obj).ok_or(Refusal::Malformed { sequence: n })?;
-            if !verify_es256(&self.audit_key, &signed) {
+            if !verify_es256(&key, &signed) {
                 return Err(Refusal::BadSignature { sequence: n });
             }
             let rec = AuditRecord::decode(&signed.bytes)
@@ -213,6 +329,7 @@ impl Verifier {
         if self.newest_incarnation(&stream.store_id)? > stream.incarnation {
             return Err(Refusal::OldIncarnation);
         }
+        self.confirm_earlier(stream)?;
         let hash = self.confirm(stream, sequence)?;
         if hash != claimed {
             return Err(Refusal::HashMismatch { sequence });

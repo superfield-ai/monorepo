@@ -104,6 +104,7 @@
 //! | 170, 171 | `AuditPull`, `AuditBatch` (signed audit records for the shipper) | audit shipper → daemon, daemon → shipper |
 //! | 172, 173 | `ReceiptSubmit` (a signed retention receipt), `ShipperAck` (development trust only); both answered by `ControlOk` or `RuntimeRefused` | audit shipper → daemon |
 //! | 174, 175 | `AuditStatusRequest`, `AuditStatus` (acknowledged sequence, head, health, trust) | shipper, administrator or responder → daemon, daemon → reader |
+//! | 210, 211, 212 | `AuditEpochsRequest`, `AuditEpochs`, `AuditHistoryPull` (the stream epochs of this incarnation with the key each was signed under; the records of an earlier epoch, answered by `AuditBatch`; ADR 0032; 210 to 219 are taken) | shipper or verifier → daemon, daemon → reader |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Rotation messages, added 16 November 2026 for the manual rotation job
@@ -470,6 +471,10 @@ pub mod message_type {
     pub const SHIPPER_ACK: u64 = 173;
     pub const AUDIT_STATUS_REQUEST: u64 = 174;
     pub const AUDIT_STATUS: u64 = 175;
+    // 210 to 212: audit epochs and history (`audit_wire`, ADR 0032).
+    pub const AUDIT_EPOCHS_REQUEST: u64 = 210;
+    pub const AUDIT_EPOCHS: u64 = 211;
+    pub const AUDIT_HISTORY_PULL: u64 = 212;
     // 176 to 178: writer fencing (`fence_wire`). 170 to 175 are audit shipping.
     pub const FENCE_STATUS_REQUEST: u64 = 176;
     pub const FENCE_STATUS: u64 = 177;
@@ -1048,6 +1053,19 @@ pub enum Message {
     AuditStatus {
         status: audit_wire::AuditStatusWire,
     },
+    /// The shipper or the verifier asks for the stream epochs of this
+    /// incarnation; answered by `AuditEpochs` (ADR 0032).
+    AuditEpochsRequest,
+    AuditEpochs {
+        epochs: Vec<audit_wire::AuditEpochWire>,
+    },
+    /// The shipper asks for the records of one epoch above `after`; answered
+    /// by `AuditBatch` (ADR 0032).
+    AuditHistoryPull {
+        epoch: u64,
+        after: u64,
+        max: u32,
+    },
     /// An administrator asks for the writer fence; answered by `FenceStatus`.
     FenceStatusRequest,
     FenceStatus {
@@ -1318,6 +1336,9 @@ impl Message {
             Self::ShipperAck { .. } => message_type::SHIPPER_ACK,
             Self::AuditStatusRequest => message_type::AUDIT_STATUS_REQUEST,
             Self::AuditStatus { .. } => message_type::AUDIT_STATUS,
+            Self::AuditEpochsRequest => message_type::AUDIT_EPOCHS_REQUEST,
+            Self::AuditEpochs { .. } => message_type::AUDIT_EPOCHS,
+            Self::AuditHistoryPull { .. } => message_type::AUDIT_HISTORY_PULL,
             Self::FenceStatusRequest => message_type::FENCE_STATUS_REQUEST,
             Self::FenceStatus { .. } => message_type::FENCE_STATUS,
             Self::FenceSubmit { .. } => message_type::FENCE_SUBMIT,
@@ -2033,6 +2054,10 @@ impl Frame {
                 Value::Array(vec![Value::Integer((*sequence).into())])
             }
             Message::AuditStatus { status } => audit_wire::status_value(status),
+            Message::AuditEpochs { epochs } => audit_wire::epochs_value(epochs),
+            Message::AuditHistoryPull { epoch, after, max } => {
+                audit_wire::history_pull_value(*epoch, *after, *max)
+            }
             Message::FenceStatus { status } => fence_wire::status_value(status),
             Message::FenceSubmit { kind, evidence } => fence_wire::submit_value(*kind, evidence),
             Message::SealRun { run } => seal_wire::run_value(run),
@@ -2073,6 +2098,7 @@ impl Frame {
             Message::RotationOrdersRequest
             | Message::RotationSchedulesRequest
             | Message::AuditStatusRequest
+            | Message::AuditEpochsRequest
             | Message::FenceStatusRequest
             | Message::ProviderRevokeOrdersRequest
             | Message::ProviderLeasesRequest
@@ -2965,6 +2991,17 @@ impl Frame {
             message_type::AUDIT_STATUS => Message::AuditStatus {
                 status: audit_wire::status_of(body)?,
             },
+            message_type::AUDIT_EPOCHS_REQUEST => match body {
+                Value::Bytes(b) if b.is_empty() => Message::AuditEpochsRequest,
+                _ => return Err(DecodeError::Shape("request body must be empty")),
+            },
+            message_type::AUDIT_EPOCHS => Message::AuditEpochs {
+                epochs: audit_wire::epochs_of(body)?,
+            },
+            message_type::AUDIT_HISTORY_PULL => {
+                let (epoch, after, max) = audit_wire::history_pull_of(body)?;
+                Message::AuditHistoryPull { epoch, after, max }
+            }
             message_type::FENCE_STATUS_REQUEST => match body {
                 Value::Bytes(b) if b.is_empty() => Message::FenceStatusRequest,
                 _ => return Err(DecodeError::Shape("request body must be empty")),
