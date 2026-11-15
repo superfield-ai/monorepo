@@ -59,6 +59,9 @@ pub struct ReceiptSetup {
     /// Test-only: believe an unsigned or shipper-only acknowledgement.
     #[cfg(feature = "test-defeat-receipt-trust")]
     pub defeat_trust_unsigned_ack: bool,
+    /// Test-only: core does not compare a receipt's hash with its own record.
+    #[cfg(feature = "test-defeat-receipt-trust")]
+    pub defeat_skip_hash_match: bool,
 }
 
 /// What a pull returns.
@@ -128,6 +131,7 @@ impl Receipts {
         #[cfg(feature = "test-defeat-receipt-trust")]
         {
             cfg.defeat_trust_unsigned_ack = setup.defeat_trust_unsigned_ack;
+            cfg.defeat_skip_hash_match = setup.defeat_skip_hash_match;
         }
         let tracker = ReceiptTracker::new(cfg, now).map_err(|_| Refusal::Unavailable)?;
         Ok(Self {

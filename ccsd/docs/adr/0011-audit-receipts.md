@@ -1,6 +1,6 @@
 # ADR 0011: Audit shipping receipts
 
-**Status:** Proposed — sink and verifier integration partly built. Core's receipt check and deadlines exist as a library with unit tests ([ADR 0021](0021-receipt-verification-in-core.md)). The sink and the independent verifier exist as a library and two local processes, proven on a local two-process deployment as one UID ([ADR 0023](0023-offhost-audit-sink-and-verifier.md)). Wired into the runtime and a wire by [ADR 0024](0024-audit-shipper-wire-and-daemon.md) (local two-process, one UID). No real object-lock store, no separate host.
+**Status:** Proposed — sink and verifier integration partly built. Core's receipt check and deadlines exist as a library with unit tests ([ADR 0021](0021-receipt-verification-in-core.md)). The sink and the independent verifier exist as a library and two local processes, proven on a local two-process deployment as one UID ([ADR 0023](0023-offhost-audit-sink-and-verifier.md)). Wired into the runtime and a wire by [ADR 0024](0024-audit-shipper-wire-and-daemon.md) (local two-process, one UID). No real object-lock store, no separate host. The failure cases of Validation are proven on the same tier (see Implementation status).
 **Date:** 2026-10-02
 **Scope:** [PRD P4/P8](../prd.md), [architecture §1 and §5](../architecture.md), [DESIGN.md](../DESIGN.md), adversarial finding [AR-07](../code-reviews/2026-09-28-adversarial-design-review.md).
 **Reviewers / acceptance evidence:** Pending
@@ -29,6 +29,25 @@ Core gains one signature verification per receipt and one pinned key in policy. 
 ## Validation
 
 Owned by M5 sink/verifier integration: a transport that lies about retention, replays a stale receipt, supplies another shard's receipt, a receipt from an older incarnation, or acknowledges a non-retained object must not advance acknowledgement state, and core must deny grants once the deadline passes. The development trust must appear in the report. Record the independent-verifier compromise consequence explicitly in the M5 evidence.
+
+## Implementation status
+
+Feature `ccsd-m5-sink-failure-tests`, 15 November 2026. Tier: local two-process, **one UID** (a second user cannot be used on this host without root, so no case shows a second UID refused). Evidence tier: advisory. The real `ccsd` binary runs with a pinned verifier key. `crates/core/tests/sink_failure_process.rs` is the fault proxy: it sends receipts the pinned key signs, with one field changed.
+
+| Case | Result | Where |
+| --- | --- | --- |
+| Shipper's own acknowledgement, forged signature, unpinned key, wrong hash | refused, ack 0 | `audit_shipper_process.rs` (cited) |
+| Real lying shipper against real sink and verifier | no ack, nothing retained | `crates/audit/tests/ship_process.rs` (cited) |
+| Verifier refuses a receipt for a record the sink did not retain, a gap, a fork | no receipt | `crates/audit/tests/verifier.rs`, `epochs.rs` (cited) |
+| Real dead sink: alert at 10 s, denial at 60 s, grant refused with 22, sink returns, grants resume | proven | `ship_process.rs` (cited) |
+| Replayed stale receipt, another shard (`WrongStore`), an older incarnation, a record core never wrote, a hash nobody retained, retention time far in the past or future, an older stream epoch after a core restart | each refused by name (code 23), each audited, ack unchanged | `every_bad_receipt_leaves_acknowledgement_unchanged_and_each_is_audited` |
+| Lies, then 60 s: grant refused with 22, a further lie does not lift it, one valid receipt does | proven | `lies_then_silence_past_the_deadline_denies_grants_and_a_valid_receipt_lifts_it` |
+| Sink down, sink full or verifier down (to core: no receipt for over 60 s) | grants refused with 22, a valid receipt lifts it | `sink_or_verifier_silent_for_over_60_s_...` |
+| Defeat run: `--test-defeat-receipt-hash-match` skips the hash comparison | a non-retained receipt advances | `defeat_run_without_the_hash_match_a_non_retained_receipt_advances` |
+
+**Verifier-compromise consequence.** Core pins the verifier's public key and checks the receipt's store, incarnation, epoch, sequence, hash and time against its own records. A holder of the verifier's private key therefore cannot name another shard, an older incarnation or epoch, a record core did not write, or a wrong hash. It can sign the true hash of a record nobody retained. Core cannot tell: acknowledgement advances, the 10 s and 60 s deadlines never fire, and an audit record can be lost with no alarm. Retention then rests on the verifier's key and its 0700 directory alone. `a_compromised_verifier_key_acknowledges_records_nobody_retained` states it. A second independent verifier or a checkpoint cross-check (ADR 0031 covers the live head only) would narrow it and is not built.
+
+Not proven: two UIDs, two hosts, a real object-lock store, a hardware seal, a real sink-full condition (modelled as no receipt), the real verifier against a sink that lies by proxy, load.
 
 ## References
 
