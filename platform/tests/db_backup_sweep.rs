@@ -143,6 +143,8 @@ fn platform(data: &Path, pg: &TestPg) -> Command {
         "PLATFORM_DB_BACKUP_OPERATOR",
         "PLATFORM_DB_BACKUP_SWEEP_SECS",
         "PLATFORM_BACKUP_INTERVAL_SECS",
+        "PLATFORM_DB_SNAPSHOTS_DIR",
+        "PLATFORM_BACKUP_OFFHOST",
     ] {
         cmd.env_remove(v);
     }
@@ -341,5 +343,53 @@ fn a_db_backup_schedule_with_a_bad_setting_is_refused_at_startup() {
             c.env("PLATFORM_DB_BACKUP_API_CERT", "/nonexistent");
         },
         "PLATFORM_DB_BACKUP_API_CERT",
+    );
+}
+
+/// `PLATFORM_DB_SNAPSHOTS_DIR` with no destination, with a missing directory, with a bad destination, or without
+/// the schedule stops the server at startup, naming the variable. With a directory and a destination it starts.
+#[test]
+fn a_snapshot_copy_with_a_bad_setting_is_refused_at_startup() {
+    let (tmp, data, pg) = seeded("snapcopy-refused");
+    let c = certs(&tmp.0);
+    let snaps = tmp.0.join("snaps");
+    std::fs::create_dir_all(&snaps).unwrap();
+    let off = tmp.0.join("offsite");
+    let refuse = |build: &dyn Fn(&mut Command), name: &str| {
+        let mut cmd = platform(&data, &pg);
+        sweep_env(&mut cmd, &c, "every 60s");
+        build(&mut cmd);
+        let out = cmd.stderr(Stdio::piped()).output().unwrap();
+        assert!(!out.status.success(), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(err.contains(name), "{name}: {err}");
+    };
+    refuse(
+        &|c| {
+            c.env("PLATFORM_DB_SNAPSHOTS_DIR", &snaps);
+        },
+        "PLATFORM_DB_SNAPSHOTS_DIR needs a destination",
+    );
+    refuse(
+        &|c| {
+            c.env("PLATFORM_DB_SNAPSHOTS_DIR", tmp.0.join("missing"))
+                .env("PLATFORM_BACKUP_OFFHOST", format!("dir:{}", off.display()));
+        },
+        "PLATFORM_DB_SNAPSHOTS_DIR",
+    );
+    refuse(
+        &|c| {
+            c.env("PLATFORM_DB_SNAPSHOTS_DIR", &snaps)
+                .env("PLATFORM_BACKUP_OFFHOST", "s3://bucket/x");
+        },
+        "PLATFORM_BACKUP_OFFHOST",
+    );
+    refuse(
+        &|c| {
+            c.env_remove("PLATFORM_DB_BACKUP_SCHEDULE")
+                .env("PLATFORM_DB_SNAPSHOTS_DIR", &snaps)
+                .env("PLATFORM_BACKUP_OFFHOST", format!("dir:{}", off.display()));
+        },
+        "PLATFORM_DB_SNAPSHOTS_DIR is set but PLATFORM_DB_BACKUP_SCHEDULE is not",
     );
 }
