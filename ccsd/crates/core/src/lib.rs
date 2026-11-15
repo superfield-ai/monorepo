@@ -60,6 +60,7 @@ pub mod pg_issue;
 pub mod pg_rotation;
 pub mod policy;
 pub mod provider;
+pub mod provider_aws_sts;
 pub mod provider_broker;
 pub mod provider_client;
 pub mod provider_github;
