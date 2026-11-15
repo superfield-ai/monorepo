@@ -34,6 +34,12 @@ path = "src/bin/ccsd-proxy.rs"
 name = "ccsd-provider-broker"
 path = "src/bin/ccsd-provider-broker.rs"
 
+# The optional MCP interface (ADR 0016): off unless `--enable-mcp`, its own UID,
+# three typed tools over core's socket, every call audited by core.
+[[bin]]
+name = "ccsd-mcp"
+path = "src/bin/ccsd-mcp.rs"
+
 [[bin]]
 name = "ccsd-ctl"
 path = "src/bin/ccsd-ctl.rs"

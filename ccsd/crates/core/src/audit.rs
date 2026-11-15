@@ -100,6 +100,10 @@ pub enum Action {
     /// operation id and `detail` the request hash. An allowed record carries
     /// [`OUTCOME_ALLOWED_SOFTWARE_APPROVERS`]: the approvers were software.
     TeamApproval = 30,
+    /// One call from the optional MCP interface's UID (ADR 0016), allowed or
+    /// refused. `detail` is the SHA-256 of a fixed domain and the wire message
+    /// type, so it names the kind of call and holds no argument.
+    McpCall = 31,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

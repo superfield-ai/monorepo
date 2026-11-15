@@ -358,6 +358,27 @@ async fn serve_connection(
                 return;
             }
         };
+        // The optional MCP interface's UID is answered three messages only,
+        // each audited (ADR 0016). Any other UID passes through.
+        if let Some(rt) = runtime.as_ref() {
+            if let Err(r) = rt.mcp_admit(peer.uid, &frame.message) {
+                log(format_args!(
+                    "refused request from {}: {r:?}",
+                    describe(&peer)
+                ));
+                let refused = Frame {
+                    request_id: frame.request_id,
+                    message: Message::RuntimeRefused {
+                        code: r.code(),
+                        reason: format!("{r:?}"),
+                    },
+                };
+                if write_frame(&mut stream, &config, &refused).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        }
         let outcome: Result<Message, DaemonOutcomeError> = match frame.message {
             Message::Ping(body) => Ok(Message::Pong(body)),
             Message::KeyCreate => keys
