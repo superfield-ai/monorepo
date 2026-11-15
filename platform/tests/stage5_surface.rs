@@ -182,8 +182,7 @@ fn browser_spec(svc: &UiService, source: &Value, role: &str) -> Value {
     out
 }
 
-async fn serve(server: Server) -> (String, oneshot::Sender<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn serve_on(listener: TcpListener, server: Server) -> (String, oneshot::Sender<()>) {
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -212,6 +211,11 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
     apply(&mut Connection::connect(&pg_options(&pg)).unwrap()).unwrap();
     let pool = Pool::new(pg_options(&pg), 4);
 
+    // The app page and the Chord server are on different ports, so the Chord server lists the app's origin.
+    // The app listener is bound first to learn that origin, then served once the app is built.
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_origin = format!("http://{}", app_listener.local_addr().unwrap());
+
     let chord_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studio/chord");
     let contract = Contract::load(&chord_dir).unwrap();
     let (addr, forever) = serve_chord(
@@ -226,6 +230,7 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
             chord_dir,
             schema_json: contract.schema_json.clone(),
             capabilities_json: contract.capabilities_json.clone(),
+            allowed_origins: vec![app_origin],
         },
     )
     .await
@@ -272,7 +277,7 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
             .unwrap(),
     };
     let app = App::new(cfg).unwrap();
-    let (base, stop) = serve(Server::new(app.router())).await;
+    let (base, stop) = serve_on(app_listener, Server::new(app.router())).await;
     Rig {
         base,
         _pg: pg,

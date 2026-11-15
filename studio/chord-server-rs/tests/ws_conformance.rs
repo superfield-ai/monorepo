@@ -78,6 +78,14 @@ async fn boot() -> SocketAddr {
 
 /// [`boot`] with the given join-ticket key, or none.
 async fn boot_with(join_ticket_key: Option<JoinTicketKey>) -> SocketAddr {
+    boot_allowing(join_ticket_key, vec![]).await
+}
+
+/// [`boot_with`] with an embedder allow-list of cross-origin upgrades.
+async fn boot_allowing(
+    join_ticket_key: Option<JoinTicketKey>,
+    allowed_origins: Vec<String>,
+) -> SocketAddr {
     let chord_dir = repo_root().join("chord");
     let schema_json = read_json(&chord_dir.join("schema.json"));
     let capabilities_json = read_json(&chord_dir.join("capabilities.json"));
@@ -89,6 +97,7 @@ async fn boot_with(join_ticket_key: Option<JoinTicketKey>) -> SocketAddr {
         chord_dir,
         schema_json,
         capabilities_json,
+        allowed_origins,
     };
     let (addr, fut) = serve("127.0.0.1", 0, opts)
         .await
@@ -685,6 +694,24 @@ async fn a_foreign_origin_upgrade_is_refused() {
         None
     );
     let _ = connect(addr).await;
+}
+
+#[tokio::test]
+async fn a_listed_cross_port_origin_connects_and_an_unlisted_one_is_still_refused() {
+    let app = "http://127.0.0.1:40481";
+    let addr = boot_allowing(Some(ticket_key()), vec![app.to_string()]).await;
+    assert_eq!(upgrade_with_origin(addr, app).await, None);
+    assert_eq!(
+        upgrade_with_origin(addr, "http://127.0.0.1:40482").await,
+        Some(403)
+    );
+    assert_eq!(
+        upgrade_with_origin(addr, "http://evil.example").await,
+        Some(403)
+    );
+    // The default (empty) list refuses the very origin the listed server accepts.
+    let closed = boot().await;
+    assert_eq!(upgrade_with_origin(closed, app).await, Some(403));
 }
 
 // ---- Pinned vectors for the MUST items of chord/frames.md §13 -------------

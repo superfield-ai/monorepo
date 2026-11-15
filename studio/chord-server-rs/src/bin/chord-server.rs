@@ -78,6 +78,16 @@ async fn main() {
     if join_ticket_key.is_none() {
         eprintln!("[chord-server-rs] CHORD_JOIN_TICKET_KEY_FILE is unset: every join is refused");
     }
+    // Origins besides its own that may open `/ws` (comma separated). Unset refuses every cross-origin upgrade.
+    let allowed_origins: Vec<String> = std::env::var("CHORD_ALLOWED_ORIGINS")
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let opts = BuildOpts {
         join_ticket_key,
         base_spec,
@@ -86,6 +96,7 @@ async fn main() {
         chord_dir,
         schema_json,
         capabilities_json,
+        allowed_origins,
     };
 
     let (addr, fut) = serve(&host, port, opts)
