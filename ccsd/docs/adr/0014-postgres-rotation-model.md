@@ -85,7 +85,7 @@ No password (old, candidate or admin) appears in argv, the environment, a file, 
 | GitHub App private key | no | no | no | GitHub exposes no API to rotate an App key. A person creates a new key in GitHub, and the old one is deleted there. `stage_rotation` stays `Unsupported`. |
 | Fixture provider (tests) | yes | yes | yes | proves the job, not any provider |
 
-The same list is in code as `ccsd_core::pg_rotation::ROTATION_COVERAGE`, and a test asserts the two agree.
+The same list is in code as `ccsd_core::pg_rotation::ROTATION_COVERAGE`, and a test asserts the two agree. Scheduled rotation reads it through `adapter_coverage` (ADR 0007, "Scheduled rotation").
 
 ## Consequences and alternatives
 

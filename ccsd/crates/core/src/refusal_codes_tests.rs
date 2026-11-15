@@ -14,7 +14,7 @@ use crate::policy::{Denial, PolicyError};
 use crate::runtime::code_map;
 use crate::runtime::{
     AppJwtFault, MonitorFault, OverlapShortfall, ProviderFault, ProxyFault, Refusal, RotationFault,
-    State,
+    ScheduleFault, State,
 };
 use crate::vault::VaultFault;
 
@@ -104,6 +104,23 @@ fn rotation_faults() -> Vec<RotationFault> {
             | Late | NotAbortable | NoCandidate | CandidateMissing | LeasesOutstanding
             | RetryExhausted | RetryForbidden | WrongStep | NotTier2 | OverlapCapMissing
             | OverlapCapTooLarge => {}
+        }
+    }
+    all
+}
+
+fn schedule_faults() -> Vec<ScheduleFault> {
+    use ScheduleFault::*;
+    let all = vec![
+        UnsupportedAdapter,
+        NoRetirement,
+        Tier2NeedsQuorum,
+        BadSchedule,
+        NoSuchSecret,
+    ];
+    for f in &all {
+        match f {
+            UnsupportedAdapter | NoRetirement | Tier2NeedsQuorum | BadSchedule | NoSuchSecret => {}
         }
     }
     all
@@ -217,6 +234,7 @@ fn every_refusal() -> Vec<Refusal> {
         advice: "x",
     }));
     v.extend(approval_faults().into_iter().map(Refusal::Approval));
+    v.extend(schedule_faults().into_iter().map(Refusal::Schedule));
     // Exhaustive: a new variant is a compile error here until it is listed.
     for r in &v {
         match r {
@@ -247,6 +265,7 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::Provider(_)
             | Refusal::AppJwt(_)
             | Refusal::Rotation(_)
+            | Refusal::Schedule(_)
             | Refusal::OverlapShort(_)
             | Refusal::Approval(_)
             | Refusal::DevelopmentOnly
@@ -333,6 +352,12 @@ fn the_family_counts_match_the_fault_enums() {
         code_map::ROTATION_COUNT + code_map::ROTATION_OVERLAP_COUNT
     );
     assert_eq!(
+        ScheduleFault::NoSuchSecret as u16 + 1,
+        code_map::SCHEDULE_COUNT,
+        "ScheduleFault grew: raise ScheduleFault::COUNT"
+    );
+    assert_eq!(schedule_faults().len() as u16, code_map::SCHEDULE_COUNT);
+    assert_eq!(
         ApprovalFault::PossessionMissing as u16 + 1,
         code_map::APPROVAL_COUNT,
         "ApprovalFault grew: raise ApprovalFault::COUNT and check the ranges"
@@ -380,7 +405,7 @@ fn the_family_counts_match_the_fault_enums() {
 /// `ccsd/docs/architecture.md` "Refusal codes".
 #[test]
 fn the_published_codes_are_pinned() {
-    let pins: [(Refusal, u16); 27] = [
+    let pins: [(Refusal, u16); 29] = [
         (Refusal::Unauthorized, 1),
         (Refusal::DevelopmentOnly, 21),
         (Refusal::Proxy(ProxyFault::NoAdapter), 30),
@@ -408,6 +433,8 @@ fn the_published_codes_are_pinned() {
         (Refusal::Rotation(RotationFault::OverlapCapMissing), 70),
         (Refusal::Rotation(RotationFault::OverlapCapTooLarge), 71),
         (Refusal::Unavailable, 99),
+        (Refusal::Schedule(ScheduleFault::UnsupportedAdapter), 140),
+        (Refusal::Schedule(ScheduleFault::NoSuchSecret), 144),
     ];
     for (r, c) in pins {
         assert_eq!(r.code(), c, "{r:?}");

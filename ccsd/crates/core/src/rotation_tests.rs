@@ -184,6 +184,9 @@ mod quorum;
 #[path = "rotation_retire_tests.rs"]
 mod retire;
 
+#[path = "rotation_schedule_tests.rs"]
+mod schedule;
+
 // ---- the fixture provider ----------------------------------------------------
 
 struct Fake {
