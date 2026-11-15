@@ -206,6 +206,16 @@ pub struct Config {
     /// the old-version-stays-active rule.
     #[cfg(test)]
     pub(crate) defeat_rotation_canary: bool,
+    /// Test-only: activation skips the vault flip (the job still goes
+    /// `active`). The defeat run of `tests/rotation_process.rs` sets it
+    /// (feature `test-defeat-rotation-vault-flip`).
+    #[cfg(any(test, feature = "test-defeat-rotation-vault-flip"))]
+    pub defeat_rotation_vault_flip: bool,
+    /// Test-only: core logs the candidate's bytes to stderr, to show the
+    /// secret scan of `tests/rotation_process.rs` catches a leak (feature
+    /// `test-defeat-rotation-log`).
+    #[cfg(feature = "test-defeat-rotation-log")]
+    pub defeat_rotation_log: bool,
     /// Test-only: skip the App JWT checks of [`Runtime::sign_app_jwt`] (shape,
     /// `iss` and lifetime), so core signs any bytes a broker sends. The defeat
     /// run of `tests/app_jwt_signer_process.rs` sets it (feature
@@ -311,6 +321,10 @@ impl Config {
             defeat_rotation_journal: false,
             #[cfg(test)]
             defeat_rotation_canary: false,
+            #[cfg(any(test, feature = "test-defeat-rotation-vault-flip"))]
+            defeat_rotation_vault_flip: false,
+            #[cfg(feature = "test-defeat-rotation-log")]
+            defeat_rotation_log: false,
             #[cfg(test)]
             defeat_recovery: false,
             #[cfg(test)]
@@ -448,7 +462,7 @@ pub(crate) mod code_map {
     pub const PROVIDER: u16 = 63;
     /// `RotationFault` as `ROTATION_BASE + index`.
     pub const ROTATION_BASE: u16 = 80;
-    pub const ROTATION_COUNT: u16 = 12;
+    pub const ROTATION_COUNT: u16 = 14;
     /// `AppJwtFault` as `APP_JWT_BASE + index`.
     pub const APP_JWT_BASE: u16 = 64;
     pub const APP_JWT_COUNT: u16 = 6;

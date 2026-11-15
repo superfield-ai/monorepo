@@ -52,6 +52,11 @@ struct Env {
     time: Arc<AtomicU64>,
     defeat_journal: bool,
     defeat_canary: bool,
+    /// Activation skips the vault flip.
+    defeat_flip: bool,
+    /// Whether the store has a mandatory log source (it pauses sessions until
+    /// a monitor reports it healthy).
+    sources: bool,
     /// Whether the policy carries a `Rotate` rule at all.
     rotate_rule: bool,
 }
@@ -62,6 +67,8 @@ fn env() -> Env {
         time: Arc::new(AtomicU64::new(1_000)),
         defeat_journal: false,
         defeat_canary: false,
+        defeat_flip: false,
+        sources: true,
         rotate_rule: true,
     }
 }
@@ -73,7 +80,9 @@ impl Env {
         c.responders = BTreeSet::from([RESPONDER]);
         c.admins = BTreeSet::from([ADMIN, ADMIN_NO_RULE]);
         c.monitors = BTreeSet::from([MONITOR]);
-        c.mandatory_sources = BTreeSet::from([SOURCE.to_string()]);
+        if self.sources {
+            c.mandatory_sources = BTreeSet::from([SOURCE.to_string()]);
+        }
         c.brokers = [
             (BROKER_A, "prov-a".to_string()),
             (BROKER_B, "prov-b".to_string()),
@@ -92,6 +101,7 @@ impl Env {
         c.clock = Arc::new(move || time.load(Ordering::SeqCst));
         c.defeat_rotation_journal = self.defeat_journal;
         c.defeat_rotation_canary = self.defeat_canary;
+        c.defeat_rotation_vault_flip = self.defeat_flip;
         c
     }
 
@@ -116,10 +126,22 @@ fn std_policy(e: &Env) -> Policy {
     // A rule for another action that must not grant rotation.
     let mut other = rule("auth", RuleKind::Allow, "/app/**", Constraints::default());
     other.selectors.uids = BTreeSet::from([ADMIN_NO_RULE]);
+    // The workload `APP` may have its secret released to the broker.
+    let mut rel = rule(
+        "rel",
+        RuleKind::Allow,
+        "/app/**",
+        Constraints {
+            max_local_lifetime_secs: Some(60),
+            delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+            ..Default::default()
+        },
+    );
+    rel.selectors.uids = BTreeSet::from([APP]);
     let mut p = policy(if e.rotate_rule {
-        vec![r, other]
+        vec![r, other, rel]
     } else {
-        vec![other]
+        vec![other, rel]
     });
     p.policy_epoch = 7;
     p
@@ -139,6 +161,9 @@ fn stocked(e: &Env) -> Runtime {
         .unwrap();
     rt
 }
+
+#[path = "rotation_vault_tests.rs"]
+mod vault_flip;
 
 // ---- the fixture provider ----------------------------------------------------
 
@@ -161,6 +186,7 @@ impl Fake {
         Fake {
             stage: Mutex::new(StageOutcome::Staged {
                 candidate: digest(),
+                secret: ccsd_protocol::SecretBytes::new(CANDIDATE_SECRET.to_vec()),
             }),
             canary: Mutex::new(CanaryOutcome::Passed),
             retire_old: Mutex::new(RevokeOutcome::Confirmed),
@@ -192,7 +218,7 @@ impl ProviderAdapter for Fake {
         assert_eq!(c.new_version, c.old_version + 1);
         assert!(!self.candidate_secret.is_empty());
         self.calls.lock().unwrap().push("stage");
-        *self.stage.lock().unwrap()
+        self.stage.lock().unwrap().clone()
     }
     fn canary(&self, c: &RotationCall) -> CanaryOutcome {
         assert_eq!(c.candidate, digest());
@@ -359,15 +385,15 @@ fn a_rotation_walks_every_state_and_each_step_is_journaled_and_audited() {
 enum Op {
     Start,
     Advance(RotationStep),
+    /// The broker's stage report with the candidate's bytes.
+    Staged,
     Report(RotationReport),
 }
 
 const WALK: [Op; 8] = [
     Op::Start,
     Op::Advance(RotationStep::Stage),
-    Op::Report(RotationReport::Staged {
-        candidate: [0xcd; 32],
-    }),
+    Op::Staged,
     Op::Advance(RotationStep::Canary),
     Op::Report(RotationReport::CanaryPassed),
     Op::Advance(RotationStep::Activate),
@@ -380,6 +406,11 @@ fn run_op(rt: &Runtime, job: &mut [u8; 16], op: Op) {
         Op::Start => *job = start(rt),
         Op::Advance(s) => {
             rt.rotation_advance(ADMIN, *job, s).unwrap();
+        }
+        Op::Staged => {
+            let s = ccsd_protocol::SecretBytes::new(CANDIDATE_SECRET.to_vec());
+            rt.rotation_report_candidate(BROKER_A, *job, [0xcd; 32], s)
+                .unwrap();
         }
         Op::Report(r) => {
             rt.rotation_report(BROKER_A, *job, r).unwrap();
@@ -849,7 +880,10 @@ fn ambiguous_and_bad_reports_fail_closed() {
     rt.rotation_abort(ADMIN, job).unwrap();
     // A staged candidate with no handle digest can never be retired.
     let job = start(&rt);
-    *fake.stage.lock().unwrap() = StageOutcome::Staged { candidate: [0; 32] };
+    *fake.stage.lock().unwrap() = StageOutcome::Staged {
+        candidate: [0; 32],
+        secret: ccsd_protocol::SecretBytes::new(CANDIDATE_SECRET.to_vec()),
+    };
     let v = step(&rt, &fake, job, RotationStep::Stage).unwrap();
     assert_eq!(v.state, RotationState::OutcomeUnknown);
     rt.rotation_abort(ADMIN, job).unwrap();
@@ -943,7 +977,8 @@ fn no_secret_byte_reaches_the_journal_the_audit_or_a_report() {
         }
     }
     assert!(scanned >= 2, "the journal and the latch were scanned");
-    // The fixture really did hold a secret that core never saw.
+    // The secret reached core once, in the stage report, and only the sealed
+    // vault entry holds it: the scan above found no clear copy anywhere.
     assert_eq!(fake.candidate_secret, CANDIDATE_SECRET);
 }
 
@@ -1012,6 +1047,7 @@ fn replay_refuses_a_rotation_step_out_of_order() {
         provider_status: 0,
         lease: [0; 16],
         candidate: [3; 32],
+        vault: None,
     };
     let mut j = new_job(&rec(0, RotationState::Requested as u8, 0));
     // Straight to active, a canary before staging, a second intent.

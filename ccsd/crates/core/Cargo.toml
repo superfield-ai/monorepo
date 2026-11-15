@@ -137,13 +137,21 @@ test-fixture-rotation-adapter = []
 # `--test-defeat-rotation-policy`: `rotation_start` skips the administrator and
 # `Rotate` policy check, for the defeat run of `tests/rotation_process.rs`.
 test-defeat-rotation-policy = []
+# Test-only. Adds `runtime::Config::defeat_rotation_vault_flip` and the `ccsd`
+# flag `--test-defeat-rotation-vault-flip`: activation skips the vault flip,
+# for the defeat run of `tests/rotation_process.rs`.
+test-defeat-rotation-vault-flip = []
+# Test-only. Adds `runtime::Config::defeat_rotation_log` and the `ccsd` flag
+# `--test-defeat-rotation-log`: core logs the candidate's bytes, for the
+# secret-scan defeat run of `tests/rotation_process.rs`.
+test-defeat-rotation-log = []
 # Test-only. Adds the `ccsd-provider-broker` flag `--test-defeat-ambiguous-report`:
 # a lost connection is reported as `Failed`, for the second defeat run of
 # `tests/rotation_process.rs`.
 test-defeat-ambiguous-report = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-ambiguous-report"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid", "test-defeat-operator-admin", "test-defeat-provider-validator", "test-defeat-app-jwt-check", "test-fixture-app-signer", "test-fixture-rotation-adapter", "test-defeat-rotation-policy", "test-defeat-rotation-vault-flip", "test-defeat-rotation-log", "test-defeat-ambiguous-report"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a

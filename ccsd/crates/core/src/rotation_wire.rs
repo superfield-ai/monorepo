@@ -1,13 +1,15 @@
 //! Rotation wire mapping (ADR 0007): the conversions between the typed
 //! rotation job library and the `ccsd-protocol` rotation messages (types 102
-//! to 110), and the daemon's one dispatch of them.
+//! to 111), and the daemon's one dispatch of them.
 //!
 //! Core decides every caller from the connection's kernel peer UID, which the
 //! daemon passes as `uid`. No body names a caller. An administrator under a
 //! typed `Rotate` rule starts, advances or aborts a job
 //! ([`Runtime::rotation_start`] and the calls beside it). Only the job's
 //! provider broker UID polls orders or reports ([`Runtime::rotation_orders`],
-//! [`Runtime::rotation_report`]). No message carries a secret or a provider
+//! [`Runtime::rotation_report`]). Only type 111 carries a secret: the new
+//! root's bytes in a redacted `SecretBytes`, from the job's provider broker
+//! ([`Runtime::rotation_report_candidate`]). No message carries a provider
 //! handle. An unknown step or report kind is refused, never mapped to a
 //! default.
 
@@ -45,6 +47,8 @@ pub fn job_to_wire(v: &RotationJobView) -> w::RotationJobWire {
         policy_epoch: v.policy_epoch,
         started: v.started,
         deadline: v.deadline,
+        issued_version: v.issued_version,
+        old_retiring: v.old_retiring,
     }
 }
 
@@ -136,6 +140,13 @@ pub fn serve(rt: &Runtime, uid: u32, m: p::Message) -> Result<p::Message, Refusa
                 .map(order_to_wire)
                 .collect(),
         }),
+        M::RotationCandidate {
+            job_id,
+            handle,
+            secret,
+        } => rt
+            .rotation_report_candidate(uid, job_id, handle, secret)
+            .map(one),
         M::RotationReport {
             job_id,
             kind,

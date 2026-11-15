@@ -185,6 +185,10 @@ struct StoreArgs {
     /// Test-only: skip the administrator and `Rotate` check of `RotationStart`.
     #[cfg(feature = "test-defeat-rotation-policy")]
     defeat_rotation_policy: bool,
+    #[cfg(feature = "test-defeat-rotation-vault-flip")]
+    defeat_rotation_vault_flip: bool,
+    #[cfg(feature = "test-defeat-rotation-log")]
+    defeat_rotation_log: bool,
     /// Workloads whose broker this daemon starts and supervises.
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
@@ -349,6 +353,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut rotation_providers: BTreeSet<String> = BTreeSet::new();
     #[cfg(feature = "test-defeat-rotation-policy")]
     let mut defeat_rotation_policy = false;
+    #[cfg(feature = "test-defeat-rotation-vault-flip")]
+    let mut defeat_rotation_vault_flip = false;
+    #[cfg(feature = "test-defeat-rotation-log")]
+    let mut defeat_rotation_log = false;
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
@@ -481,6 +489,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-defeat-rotation-policy" => {
                 defeat_rotation_policy = true;
                 store_flags.push("--test-defeat-rotation-policy");
+            }
+            #[cfg(feature = "test-defeat-rotation-vault-flip")]
+            "--test-defeat-rotation-vault-flip" => {
+                defeat_rotation_vault_flip = true;
+                store_flags.push("--test-defeat-rotation-vault-flip");
+            }
+            #[cfg(feature = "test-defeat-rotation-log")]
+            "--test-defeat-rotation-log" => {
+                defeat_rotation_log = true;
+                store_flags.push("--test-defeat-rotation-log");
             }
             "--pg-workload" => {
                 let w = workload_from(&value()?)?;
@@ -709,6 +727,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 rotation_providers,
                 #[cfg(feature = "test-defeat-rotation-policy")]
                 defeat_rotation_policy,
+                #[cfg(feature = "test-defeat-rotation-vault-flip")]
+                defeat_rotation_vault_flip,
+                #[cfg(feature = "test-defeat-rotation-log")]
+                defeat_rotation_log,
                 workloads,
                 broker_bin,
                 proxy_workloads,
@@ -828,6 +850,14 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     #[cfg(feature = "test-defeat-rotation-policy")]
     {
         cfg.defeat_rotation_policy = s.defeat_rotation_policy;
+    }
+    #[cfg(feature = "test-defeat-rotation-vault-flip")]
+    {
+        cfg.defeat_rotation_vault_flip = s.defeat_rotation_vault_flip;
+    }
+    #[cfg(feature = "test-defeat-rotation-log")]
+    {
+        cfg.defeat_rotation_log = s.defeat_rotation_log;
     }
     // A configured source is mandatory, and its UID is a monitor UID core
     // authorizes. No other path registers one from the binary.

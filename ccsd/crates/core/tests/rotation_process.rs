@@ -1,5 +1,6 @@
 //! The manual rotation job over the real daemon, broker and ctl binaries
-//! (ADR 0007, wire types 102 to 110, feature `ccsd-m4-rotation-wire-and-ctl`).
+//! (ADR 0007, wire types 102 to 111, features `ccsd-m4-rotation-wire-and-ctl` and
+//! `ccsd-m4-rotation-candidate-activation`).
 //!
 //! HONEST SCOPE. The provider is a FIXTURE: a thread of this test that speaks
 //! a plain TCP line protocol on a loopback address (`rotation_fixture.rs`). No
@@ -14,10 +15,17 @@
 //! example `--admin 4242`, or a broker UID of 4242 with no broker process), so
 //! a refusal is a refusal of a real kernel UID. Not proven: a separation
 //! between an administrator account and a broker account that both exist on
-//! one host, and any provider that really rotates a credential. Candidate
-//! activation (redirecting issuance to the new version) is the next feature,
-//! `ccsd-m4-rotation-candidate-activation`: here `activate` only moves the job
-//! to `active`.
+//! one host, and any provider that really rotates a credential.
+//!
+//! What is issued is read the way a broker reads it: `ccsd-ctl session bind`
+//! and a raw `ReleaseToBroker` from this process, whose kernel UID is the
+//! broker UID core trusts. The fixture provider's staged value is the new root
+//! itself: the broker sends it to core (type 111), core seals it as a
+//! non-issuing candidate, and a scan of argv, environment, files, logs and
+//! outputs finds it nowhere. A kill is `SIGKILL` of the daemon between steps,
+//! not at an exact instruction: the window between the stage report and its
+//! journal record is covered by the library test with a failing journal
+//! append (`rotation_vault_tests.rs`).
 //!
 //! - `a_secret_rotates_through_every_step_with_the_real_binaries`: start,
 //!   stage, canary, activate and retire, each read back with `rotation show`,
@@ -39,6 +47,11 @@
 //! - `defeat_run_without_the_rotate_check_a_non_administrator_starts_a_job`
 //! - `defeat_run_a_broker_that_reports_a_lost_connection_as_failed_ends_the_job`
 //! - `defeat_run_the_secret_scan_finds_a_planted_value`
+//! - `activation_serves_the_new_bytes_and_a_refused_activation_serves_the_old`
+//! - `a_daemon_killed_with_a_stage_in_flight_restarts_on_the_old_version_with_no_candidate`
+//! - `a_daemon_killed_after_activation_restarts_on_the_new_version`
+//! - `defeat_run_skipping_the_vault_flip_serves_the_old_bytes_after_activation`
+//! - `defeat_run_a_candidate_in_a_log_line_is_found_by_the_secret_scan`
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -62,8 +75,10 @@ const OTHER_PROV: &str = "other-prov";
 /// The planted secret the administrator imports. No process but core's vault
 /// may ever hold it.
 const SECRET: &str = "plantedRotationSecret-9Zq41x-do-not-leak";
-/// The provider's handle of the staged candidate. Only its digest may reach core.
-const HANDLE: &[u8] = b"CANDIDATE-HANDLE-MARK-7f3a9c-0001";
+/// The candidate the provider stages: the new root. It reaches core once, over
+/// the socket from the broker, and only core's sealed vault holds it.
+const CANDIDATE: &[u8] = b"CANDIDATE-SECRET-MARK-7f3a9c-0001";
+const DESTINATION: &str = "127.0.0.1:5432";
 
 fn me() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -164,7 +179,7 @@ fn serve(conn: std::net::TcpStream, b: Behave, seen: &Mutex<Vec<String>>, stop: 
     let mut w = conn;
     let reply = match line.split(' ').next().unwrap_or("") {
         "STAGE" => match b.stage {
-            Stage::Ok => format!("STAGED {}", hex(HANDLE)),
+            Stage::Ok => format!("STAGED {}", hex(CANDIDATE)),
             Stage::Cut => return,
         },
         "CANARY" => match b.canary {
@@ -303,6 +318,8 @@ struct Opts {
     /// The providers on `--rotation-provider`.
     rotation_providers: &'static [&'static str],
     defeat_policy: bool,
+    defeat_flip: bool,
+    defeat_log: bool,
     behave: Behave,
     /// Start the broker process, with these extra flags.
     broker: Option<&'static [&'static str]>,
@@ -318,6 +335,8 @@ impl Opts {
             secret_provider: PROV,
             rotation_providers: &[PROV],
             defeat_policy: false,
+            defeat_flip: false,
+            defeat_log: false,
             behave: Behave {
                 stage: Stage::Ok,
                 canary: Canary::Pass,
@@ -334,6 +353,10 @@ struct World {
     broker: Option<Proc>,
     provider: Provider,
     store_id: [u8; 16],
+    /// The daemon's arguments, to start it again over the same store.
+    ccsd_args: Vec<String>,
+    /// How the broker was started, if it was.
+    broker_flags: Option<&'static [&'static str]>,
     /// What a refused import said, empty when it landed.
     import_err: String,
     /// Every output the tests saw, for the secret scan.
@@ -345,8 +368,18 @@ fn policy_json(id: &[u8; 16], policy: Policy) -> String {
         Policy::Rotate => "rotate",
         Policy::AuthorizeOnly => "authorize",
     };
+    // The second rule lets this UID's session have PATH released to its
+    // broker (action authorize, delivery ccsd-proxy), so a test can read what
+    // is issued. It does not allow rotation.
+    let issue = match policy {
+        Policy::Rotate => format!(
+            r#",{{"id":"issue","kind":"allow","actions":["authorize"],"uids":[{}],"paths":["{PATH}"],"tiers":[1],"max_local_lifetime_secs":60,"destinations":["{DESTINATION}"],"delivery_modes":["ccsd-proxy"]}}"#,
+            me()
+        ),
+        Policy::AuthorizeOnly => String::new(),
+    };
     format!(
-        r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"rot","kind":"allow","actions":["{actions}"],"uids":[{}],"paths":["{PATH}"],"tiers":[1]}}]}}"#,
+        r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"rot","kind":"allow","actions":["{actions}"],"uids":[{}],"paths":["{PATH}"],"tiers":[1]}}{issue}]}}"#,
         hex(id),
         me()
     )
@@ -363,6 +396,22 @@ fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
     ];
     a.extend(extra.iter().cloned());
     a
+}
+
+fn spawn_broker(sock: &Path, provider: SocketAddr, flags: &[&str]) -> Proc {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"));
+    cmd.arg("--core-socket")
+        .arg(sock)
+        .arg("--broker-uid")
+        .arg(me().to_string())
+        .arg("--rotation-fixture-addr")
+        .arg(provider.to_string())
+        .arg("--poll-ms")
+        .arg("50")
+        .args(flags);
+    let b = Proc::spawn(cmd, None);
+    std::thread::sleep(Duration::from_millis(300));
+    b
 }
 
 fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
@@ -444,24 +493,21 @@ impl World {
         if o.defeat_policy {
             extra.push("--test-defeat-rotation-policy".into());
         }
-        let ccsd = start_ccsd(&sock, &ccsd_args(store.path(), &extra));
+        if o.defeat_flip {
+            extra.push("--test-defeat-rotation-vault-flip".into());
+        }
+        if o.defeat_log {
+            extra.push("--test-defeat-rotation-log".into());
+        }
+        let args = ccsd_args(store.path(), &extra);
+        let ccsd = start_ccsd(&sock, &args);
         let provider = Provider::start(o.behave);
-        let broker = o.broker.map(|flags| {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"));
-            cmd.arg("--core-socket")
-                .arg(&sock)
-                .arg("--broker-uid")
-                .arg(me().to_string())
-                .arg("--rotation-fixture-addr")
-                .arg(provider.addr.to_string())
-                .arg("--poll-ms")
-                .arg("50")
-                .args(flags);
-            let b = Proc::spawn(cmd, None);
-            std::thread::sleep(Duration::from_millis(300));
-            b
-        });
+        let broker = o
+            .broker
+            .map(|flags| spawn_broker(&sock, provider.addr, flags));
         World {
+            ccsd_args: args,
+            broker_flags: o.broker,
             sock_dir,
             store,
             ccsd,
@@ -590,6 +636,74 @@ impl World {
         )
         .unwrap();
         read_frame(&mut s).unwrap().message
+    }
+
+    /// What a broker is issued for [`PATH`] now: the version and the bytes.
+    /// A new session is bound by `ccsd-ctl session bind` and released by a
+    /// raw `ReleaseToBroker` from this process, whose UID is the broker UID.
+    fn issued(&self) -> (u64, Vec<u8>) {
+        let digest = format!("sha256:{}", hex(&[7u8; 32]));
+        let o = self.ctl(&[
+            "session",
+            "bind",
+            "--workload",
+            "rotation-test",
+            "--uid",
+            &me().to_string(),
+            "--path",
+            PATH,
+            "--destination",
+            DESTINATION,
+            "--digest",
+            &digest,
+        ]);
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "session bind: {out}{err}");
+        let words: Vec<&str> = out.split_whitespace().collect();
+        let [_, s, _, i] = words.as_slice() else {
+            panic!("unexpected bind output {out:?}")
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        match self.call(Message::ReleaseToBroker {
+            session_id: unhex16(s),
+            path: PATH.into(),
+            scopes: Vec::new(),
+            destination: Some(DESTINATION.into()),
+            incarnation_id: unhex16(i),
+            observed_at: now,
+        }) {
+            Message::BrokerRelease {
+                version, secret, ..
+            } => (version, secret),
+            other => panic!("release refused: {other:?}"),
+        }
+    }
+
+    /// Kills the daemon with `SIGKILL`, starts it again over the same store
+    /// and confirms the reconcile a crash requires. The broker (which keeps
+    /// polling) is not touched.
+    fn kill_and_restart(&mut self) {
+        // SAFETY: kill on the pid of our own child.
+        unsafe { libc::kill(self.ccsd.pid() as i32, libc::SIGKILL) };
+        let _ = self.ccsd.child.wait();
+        // A killed daemon leaves its socket file behind.
+        let _ = std::fs::remove_file(self.socket());
+        let mut args = self.ccsd_args.clone();
+        args.push("--responder".into());
+        args.push(me().to_string());
+        self.ccsd = start_ccsd(&self.socket(), &args);
+        match self.call(Message::ConfirmReconcile) {
+            Message::ControlOk => {}
+            other => panic!("reconcile refused: {other:?}"),
+        }
+    }
+
+    fn start_broker(&mut self) {
+        let flags = self.broker_flags.unwrap_or(&[]);
+        self.broker = Some(spawn_broker(&self.socket(), self.provider.addr, flags));
     }
 
     /// What holds `needle` now: store and socket files, argv and environment of
@@ -740,7 +854,7 @@ fn a_secret_rotates_through_every_step_with_the_real_binaries() {
     assert!(audit.iter().all(|r| r.detail != [0; 32]));
 
     // No secret anywhere: not the planted value, not the provider's handle.
-    for needle in [SECRET.as_bytes(), HANDLE, hex(HANDLE).as_bytes()] {
+    for needle in [SECRET.as_bytes(), CANDIDATE, hex(CANDIDATE).as_bytes()] {
         let found = w.holders(needle);
         assert!(found.is_empty(), "a secret is in {found:?}");
     }
@@ -1189,4 +1303,169 @@ fn defeat_run_the_secret_scan_finds_a_planted_value() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(hit, ["sleep cmdline"]);
+}
+
+// ---- candidate activation (ccsd-m4-rotation-candidate-activation) -------------
+
+/// Drives a job to `canary_passed`.
+fn to_canary_passed(w: &World, job: &str) {
+    w.advance(job, "stage");
+    w.wait(job, "staged", |f| {
+        f["state"] == "staged" && f["in_flight"] == "none"
+    });
+    w.advance(job, "canary");
+    w.wait(job, "canary_passed", |f| f["state"] == "canary_passed");
+}
+
+/// Everything the activation tests check about what is issued, as an error
+/// naming the first thing wrong, so a defeat run can show the check fails.
+fn issuance_follows_activation(w: &World) -> Result<String, String> {
+    let (job, f) = w.start_job();
+    if f["issued_version"] != "1" {
+        return Err(format!("a new job issues version 1: {f:?}"));
+    }
+    let (v, b) = w.issued();
+    if (v, b.as_slice()) != (1, SECRET.as_bytes()) {
+        return Err(format!("before staging, version {v} is issued"));
+    }
+    to_canary_passed(w, &job);
+    // Staged and canaried: the candidate is sealed in core and never issued.
+    let f = w.show(&job);
+    if f["issued_version"] != "1" || f["old_retiring"] != "false" {
+        return Err(format!("a candidate changed what is issued: {f:?}"));
+    }
+    let (v, b) = w.issued();
+    if (v, b.as_slice()) != (1, SECRET.as_bytes()) {
+        return Err(format!("a staged candidate was issued: version {v}"));
+    }
+    let f = w.advance(&job, "activate");
+    if f["state"] != "active" || f["issued_version"] != "2" || f["old_retiring"] != "true" {
+        return Err(format!("the view after activation: {f:?}"));
+    }
+    let (v, b) = w.issued();
+    if b != CANDIDATE {
+        return Err(format!(
+            "the old bytes are still issued after activation (version {v})"
+        ));
+    }
+    if v != 2 {
+        return Err(format!("the new bytes are issued as version {v}"));
+    }
+    Ok(job)
+}
+
+#[test]
+fn activation_serves_the_new_bytes_and_a_refused_activation_serves_the_old() {
+    let w = World::new(Opts::default());
+    let job = issuance_follows_activation(&w).unwrap();
+    // Retire: the old key is erased only once the provider confirms.
+    w.advance(&job, "retire");
+    let f = w.wait(&job, "complete", |f| f["state"] == "complete");
+    assert_eq!(
+        (f["issued_version"].as_str(), f["old_retiring"].as_str()),
+        ("2", "false")
+    );
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (2, CANDIDATE));
+    // The candidate is nowhere in clear: not in argv, environment, store files
+    // (the vault holds it sealed), the journal, the audit chain, a log or an
+    // output.
+    for needle in [CANDIDATE, hex(CANDIDATE).as_bytes(), SECRET.as_bytes()] {
+        let found = w.holders(needle);
+        assert!(found.is_empty(), "a secret is in {found:?}");
+    }
+
+    // An activate that core refuses leaves the old bytes served.
+    let w = World::new(Opts::default());
+    let (job, _) = w.start_job();
+    w.advance(&job, "stage");
+    w.wait(&job, "staged", |f| {
+        f["state"] == "staged" && f["in_flight"] == "none"
+    });
+    let o = w.ctl(&["rotation", "advance", &job, "activate"]);
+    assert!(
+        !o.status.success(),
+        "activate before the canary was allowed"
+    );
+    assert_eq!(w.show(&job)["issued_version"], "1");
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (1, SECRET.as_bytes()));
+}
+
+#[test]
+fn a_daemon_killed_with_a_stage_in_flight_restarts_on_the_old_version_with_no_candidate() {
+    let mut o = Opts::default();
+    o.broker = None;
+    let mut w = World::new(o);
+    let (job, _) = w.start_job();
+    // The intent is durable, no broker ever reports, and the daemon is killed.
+    assert_eq!(w.advance(&job, "stage")["in_flight"], "stage");
+    w.kill_and_restart();
+    let f = w.show(&job);
+    assert_eq!(f["state"], "outcome_unknown", "{f:?}");
+    assert_eq!(f["issued_version"], "1");
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (1, SECRET.as_bytes()));
+    // No candidate survived: a new job stages one (a leftover candidate would
+    // make core refuse a second) and activates it.
+    let o = w.ctl(&["rotation", "abort", &job]);
+    assert!(o.status.success(), "{:?}", text(&o));
+    w.broker_flags = Some(&[]);
+    w.start_broker();
+    let (job2, _) = w.start_job();
+    to_canary_passed(&w, &job2);
+    w.advance(&job2, "activate");
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (2, CANDIDATE));
+    assert!(w.holders(CANDIDATE).is_empty());
+}
+
+#[test]
+fn a_daemon_killed_after_activation_restarts_on_the_new_version() {
+    let mut w = World::new(Opts::default());
+    let (job, _) = w.start_job();
+    to_canary_passed(&w, &job);
+    // Killed before the activation record: still the old version.
+    w.kill_and_restart();
+    let f = w.show(&job);
+    assert_eq!(
+        (f["state"].as_str(), f["issued_version"].as_str()),
+        ("canary_passed", "1")
+    );
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (1, SECRET.as_bytes()));
+    // Killed after it: the new version, and the old key is kept as retiring.
+    w.advance(&job, "activate");
+    w.kill_and_restart();
+    let f = w.show(&job);
+    assert_eq!(f["state"], "active", "{f:?}");
+    assert_eq!(
+        (f["issued_version"].as_str(), f["old_retiring"].as_str()),
+        ("2", "true")
+    );
+    let (v, b) = w.issued();
+    assert_eq!((v, b.as_slice()), (2, CANDIDATE));
+}
+
+#[test]
+fn defeat_run_skipping_the_vault_flip_serves_the_old_bytes_after_activation() {
+    let mut o = Opts::default();
+    o.defeat_flip = true;
+    let w = World::new(o);
+    let e = issuance_follows_activation(&w).unwrap_err();
+    assert!(e.contains("the old bytes are still issued"), "{e}");
+}
+
+#[test]
+fn defeat_run_a_candidate_in_a_log_line_is_found_by_the_secret_scan() {
+    let mut o = Opts::default();
+    o.defeat_log = true;
+    let w = World::new(o);
+    let (job, _) = w.start_job();
+    w.advance(&job, "stage");
+    w.wait(&job, "staged", |f| {
+        f["state"] == "staged" && f["in_flight"] == "none"
+    });
+    let found = w.holders(CANDIDATE);
+    assert!(found.iter().any(|f| f.starts_with("text ")), "{found:?}");
 }
