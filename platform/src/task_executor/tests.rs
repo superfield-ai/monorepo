@@ -2559,7 +2559,11 @@ fn real_server_a_restart_after_collection_gives_the_volumes_back_once() {
     let a = real_job(66);
     let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = exec.submit(&op(&e, &a, "real_both"));
-        let _ = exec.query(&a);
+        // The job may still be running on a slow host: look until it ends and the unregister is reached.
+        for _ in 0..100 {
+            let _ = exec.query(&a);
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }));
     assert!(died.is_err(), "the worker died before the unregister");
     assert_eq!(
