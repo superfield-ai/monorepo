@@ -60,12 +60,7 @@ fn run() -> Result<(), String> {
     {
         svc.defeat_rotation_wait = defeat_wait;
     }
-    let listener = {
-        let _ = std::fs::remove_file(&socket);
-        std::os::unix::net::UnixListener::bind(&socket).map_err(|e| format!("bind: {e}"))?
-    };
-    std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .map_err(|e| e.to_string())?;
+    let listener = ccsd_peercred::bind_private(&socket).map_err(|e| format!("bind: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     eprintln!("ccsd-seal-service: listening on {}", socket.display());
     ccsd_core::operator_seal::serve(

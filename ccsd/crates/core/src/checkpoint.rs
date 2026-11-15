@@ -115,6 +115,25 @@ impl Checkpoint {
     }
 }
 
+/// The domain of a publisher's signature over a [`CheckpointBody`] (ADR 0031,
+/// publisher authentication). It differs from [`CHECKPOINT_DOMAIN`], so a
+/// publisher signature is never a checkpoint signature.
+pub const PUBLISH_DOMAIN: &[u8] = b"ccsd-checkpoint-publish-v1\0";
+
+fn publish_input(body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(PUBLISH_DOMAIN.len() + body.len());
+    v.extend_from_slice(PUBLISH_DOMAIN);
+    v.extend_from_slice(body);
+    v
+}
+
+/// Checks a publisher's signature over the encoded body against the pinned key.
+pub fn verify_publish(public: &[u8; 32], body: &[u8], signature: &[u8; 64]) -> bool {
+    UnparsedPublicKey::new(&ED25519, public)
+        .verify(&publish_input(body), signature)
+        .is_ok()
+}
+
 fn signed_input(bytes: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(CHECKPOINT_DOMAIN.len() + bytes.len());
     v.extend_from_slice(CHECKPOINT_DOMAIN);
@@ -183,6 +202,13 @@ impl CheckpointSigner {
         k
     }
 
+    /// Signs the encoded body as its publisher (core's key, not the verifier's).
+    pub fn sign_publish(&self, body: &[u8]) -> [u8; 64] {
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(self.pair.sign(&publish_input(body)).as_ref());
+        signature
+    }
+
     pub fn sign(&self, c: &Checkpoint) -> SignedCheckpoint {
         let bytes = c.encode();
         let sig = self.pair.sign(&signed_input(&bytes));
@@ -190,6 +216,30 @@ impl CheckpointSigner {
         signature.copy_from_slice(sig.as_ref());
         SignedCheckpoint { bytes, signature }
     }
+}
+
+/// Loads core's publisher key from a seed file: 64 hex digits, the file not
+/// readable by group or other. Hardened configurations require it (ADR 0031).
+pub fn load_publisher_signer(path: &Path) -> Result<CheckpointSigner, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} must not be readable by others (0600)",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let t = text.trim();
+    let bad = || format!("{} must hold 64 hex digits", path.display());
+    if t.len() != 64 || !t.is_ascii() {
+        return Err(bad());
+    }
+    let mut seed = [0u8; 32];
+    for (i, b) in seed.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&t[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    CheckpointSigner::from_seed(&seed).map_err(|_| bad())
 }
 
 /// Why a checkpoint call failed. Each one refuses a hardened restore.
@@ -256,10 +306,15 @@ impl CheckpointSetup {
 
 pub const OP_PUBLISH: u8 = 1;
 pub const OP_NEWEST: u8 = 2;
+/// A publish with the publisher's signature: the encoded body then 64 bytes.
+pub const OP_PUBLISH_SIGNED: u8 = 3;
 pub const ST_OK: u8 = 0;
 pub const ST_STALE: u8 = 1;
 pub const ST_INVALID: u8 = 2;
 pub const ST_UNAVAILABLE: u8 = 3;
+/// The peer is not the configured core UID, or the publish is unsigned or
+/// signed by a key that is not pinned. Nothing was retained.
+pub const ST_DENIED: u8 = 4;
 
 pub fn status_of(e: CheckpointError) -> u8 {
     match e {
@@ -294,6 +349,8 @@ pub fn write_reply(c: &mut UnixStream, status: u8, payload: &[u8]) -> io::Result
 /// is down or silent is [`CheckpointError::Unavailable`].
 pub struct RemoteCheckpointStore {
     socket: PathBuf,
+    /// Core's publisher key. With it every publish is signed.
+    publisher: Option<Arc<CheckpointSigner>>,
 }
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -302,7 +359,14 @@ impl RemoteCheckpointStore {
     pub fn new(socket: &Path) -> Self {
         Self {
             socket: socket.to_path_buf(),
+            publisher: None,
         }
+    }
+
+    /// Signs every publish with `signer`, the key the service pins.
+    pub fn with_publisher(mut self, signer: Arc<CheckpointSigner>) -> Self {
+        self.publisher = Some(signer);
+        self
     }
 
     fn call(&self, op: u8, payload: &[u8]) -> Result<Vec<u8>, CheckpointError> {
@@ -325,7 +389,7 @@ impl RemoteCheckpointStore {
         match head[0] {
             ST_OK => Ok(body),
             ST_STALE => Err(CheckpointError::Stale),
-            ST_INVALID => Err(CheckpointError::Invalid),
+            ST_INVALID | ST_DENIED => Err(CheckpointError::Invalid),
             _ => Err(CheckpointError::Unavailable),
         }
     }
@@ -333,7 +397,15 @@ impl RemoteCheckpointStore {
 
 impl CheckpointStore for RemoteCheckpointStore {
     fn publish(&self, body: &CheckpointBody) -> Result<u64, CheckpointError> {
-        let r = self.call(OP_PUBLISH, &body.encode())?;
+        let enc = body.encode();
+        let r = match &self.publisher {
+            None => self.call(OP_PUBLISH, &enc)?,
+            Some(s) => {
+                let mut p = enc.clone();
+                p.extend_from_slice(&s.sign_publish(&enc));
+                self.call(OP_PUBLISH_SIGNED, &p)?
+            }
+        };
         Ok(u64::from_le_bytes(
             r.try_into().map_err(|_| CheckpointError::Invalid)?,
         ))

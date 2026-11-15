@@ -13,6 +13,28 @@ use ccsd_core::receipt::{
 
 const NOW: u64 = 5000;
 
+/// Review finding (ccsd-m5-independent-security-review): after the verifier had
+/// checked a stream up to sequence 3, a request for sequence 2 with the right
+/// hash was refused as a hash mismatch, because the cached height's hash was
+/// compared instead of the hash of the record asked about. It failed closed, so
+/// a retry for an older record could never be answered.
+#[test]
+fn a_receipt_for_an_older_record_than_the_verified_height_is_answered_with_that_record() {
+    let d = scratch("older-rec");
+    let sink = LocalSink::open(&d).unwrap();
+    let c = Chain::new(1, 3);
+    fill(&sink, &c, 3);
+    let mut v = verifier(sink, &c);
+    v.request_receipt(c.stream, 3, c.hash(3), NOW).unwrap();
+    let r2 = v.request_receipt(c.stream, 2, c.hash(2), NOW);
+    assert!(r2.is_ok(), "{r2:?}");
+    // A wrong claim for an older record is still refused.
+    assert_eq!(
+        v.request_receipt(c.stream, 2, c.hash(3), NOW).unwrap_err(),
+        Refusal::HashMismatch { sequence: 2 }
+    );
+}
+
 fn issuer() -> ReceiptIssuer {
     ReceiptIssuer::from_seed(&SEED, KEY_ID).unwrap()
 }
