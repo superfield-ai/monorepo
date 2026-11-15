@@ -156,6 +156,10 @@ pub struct IncidentView {
     pub local_denied: bool,
     /// Provider revocation state, on its own.
     pub provider: ProviderStatus,
+    /// The latest a credential of the lease may still be honored by its
+    /// provider. For an identity that cannot revoke one credential this is
+    /// the whole exposure: `provider` is `Unsupported` until then.
+    pub provider_expires_at: Option<u64>,
     pub time: u64,
 }
 
@@ -169,6 +173,8 @@ pub struct RotationItem {
     pub first_seen: u64,
     pub local_denied: bool,
     pub provider: ProviderStatus,
+    /// See [`IncidentView::provider_expires_at`].
+    pub provider_expires_at: Option<u64>,
     /// The newest manual rotation job that answers this lease (ADR 0007), if
     /// a human started one.
     pub job: Option<[u8; 16]>,
@@ -585,6 +591,7 @@ impl Runtime {
                     provider: v
                         .lease
                         .map_or(ProviderStatus::Unsupported, |l| g.provider_status(&l, now)),
+                    provider_expires_at: v.lease.and_then(|l| g.session_provider_expiry(&l)),
                     time: v.time,
                 }
             })
@@ -619,6 +626,7 @@ impl Runtime {
                 local_denied: g.is_denied(&Scope::Lease(lease))
                     || g.is_denied(&Scope::Session(lease)),
                 provider: g.provider_status(&lease, now),
+                provider_expires_at: g.session_provider_expiry(&lease),
                 job: Runtime::job_for_lease(&g, &lease),
             });
             item.sources.insert(source.clone());
