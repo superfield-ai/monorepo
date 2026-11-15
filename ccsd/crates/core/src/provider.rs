@@ -349,8 +349,9 @@ pub trait ProviderAdapter {
 
     /// Optional (ADR 0007): create the candidate root `order.new_version` at
     /// the provider while `order.old_version` stays the active one. The
-    /// candidate's secret stays in the adapter. Only a digest of its handle
-    /// returns. The default reports [`StageOutcome::Unsupported`].
+    /// candidate's secret returns once, with the digest of its handle, to the
+    /// broker, which sends it to core. The default reports
+    /// [`StageOutcome::Unsupported`].
     fn stage_rotation(&self, _order: &RotationCall) -> StageOutcome {
         StageOutcome::Unsupported
     }
@@ -397,10 +398,14 @@ pub struct RotationCall {
 }
 
 /// A provider's answer to [`ProviderAdapter::stage_rotation`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageOutcome {
+    /// `candidate` is the digest of the provider's handle. `secret` is the
+    /// new root's bytes: the broker sends them to core (wire type 111), whose
+    /// vault holds them as a non-issuing candidate. Its `Debug` is redacted.
     Staged {
         candidate: [u8; 32],
+        secret: ccsd_protocol::SecretBytes,
     },
     /// The adapter does not implement rotation.
     Unsupported,

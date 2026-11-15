@@ -27,14 +27,22 @@
 //!   and the job `failed`. The broker then retires the candidate, and the
 //!   result is recorded with [`Runtime::rotation_record_cleanup`].
 //!
-//! The wire (types 102 to 110) is `rotation_wire.rs`, `rotation_client.rs`
+//! * The candidate's bytes reach core once, in the broker's stage report
+//!   ([`Runtime::rotation_report_candidate`], wire type 111), as a redacted
+//!   `SecretBytes`. Core accepts them only from the job's provider broker UID
+//!   while a stage effect is in flight. The same journal record that settles
+//!   the job `staged` carries the vault commit that seals them as a
+//!   non-issuing candidate (`rotation_vault.rs`). Activation is one record
+//!   that flips the vault and the job together. The old version is erased
+//!   only after the provider confirms its retirement, and a candidate is
+//!   erased when its job fails or is aborted.
+//!
+//! The wire (types 102 to 111) is `rotation_wire.rs`, `rotation_client.rs`
 //! and `ccsd-ctl rotation`. Not implemented: an `inspect`
-//! reconciliation of an unknown outcome, redirecting issuance to the new
-//! version in the vault (the new secret's bytes never reach core here, so the
-//! job state is the only record that the new version is active), the overlap
-//! cap and derivative accounting of ADR 0007, Tier 2 quorum, and any real
-//! provider adapter.
+//! reconciliation of an unknown outcome, the overlap cap and derivative
+//! accounting of ADR 0007, Tier 2 quorum, and any real provider adapter.
 
+use ccsd_protocol::SecretBytes;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -76,6 +84,10 @@ pub enum RotationFault {
     Late,
     /// An activated job is never aborted: the new version is live.
     NotAbortable,
+    /// A stage report without the candidate's bytes, or with empty ones.
+    NoCandidate,
+    /// The vault holds no candidate for this job, so core will not activate.
+    CandidateMissing,
 }
 
 /// The ADR 0007 job states. The numbers are the journal's.
@@ -189,6 +201,12 @@ pub struct RotationJobView {
     /// True only when the whole workflow finished at the provider.
     pub rotated: bool,
     pub candidate: [u8; 32],
+    /// The version the vault issues from for this path: the new version only
+    /// after activation. Separate from `state`.
+    pub issued_version: u64,
+    /// The old version is kept, not issued, until the provider confirms its
+    /// retirement: true from activation until the job is `complete`.
+    pub old_retiring: bool,
     /// The provider status of the last retirement, as a `REVOKE_*` code.
     pub provider_status: u8,
     /// A candidate exists and its retirement is not confirmed.
@@ -219,6 +237,8 @@ pub(super) struct StepRec {
     pub(super) provider_status: u8,
     pub(super) lease: [u8; 16],
     pub(super) candidate: [u8; 32],
+    /// The vault commit in this record: kind, counter, manifest hash.
+    pub(super) vault: Option<(u8, u64, [u8; 32])>,
 }
 
 impl StepRec {
@@ -239,6 +259,7 @@ impl StepRec {
             provider_status: self.provider_status,
             lease: self.lease,
             candidate: self.candidate,
+            vault: self.vault,
         }
     }
 
@@ -253,6 +274,11 @@ impl StepRec {
         h.update(self.old_version.to_be_bytes());
         h.update(self.new_version.to_be_bytes());
         h.update(self.deadline.to_be_bytes());
+        if let Some((kind, counter, hash)) = self.vault {
+            h.update([kind]);
+            h.update(counter.to_be_bytes());
+            h.update(hash);
+        }
         h.finalize().into()
     }
 }
@@ -408,6 +434,12 @@ impl Job {
             activated: self.activated,
             rotated: self.state == RotationState::Complete,
             candidate: self.candidate,
+            issued_version: if self.activated {
+                self.new_version
+            } else {
+                self.old_version
+            },
+            old_retiring: self.activated && self.state != RotationState::Complete,
             provider_status: self.provider_status,
             cleanup_unconfirmed: !self.activated
                 && self.candidate != [0; 32]
@@ -457,10 +489,26 @@ impl Replay {
             provider_status,
             lease,
             candidate,
+            vault,
         } = event
         else {
             return Ok(());
         };
+        if let Some((kind, counter, hash)) = vault {
+            let ok = matches!(
+                (*kind, self.vault),
+                (
+                    journal::VAULT_ROTATION_STAGE
+                        | journal::VAULT_ROTATION_ACTIVATE
+                        | journal::VAULT_ROTATION_ERASE,
+                    Some((prev, _))
+                ) if *counter == prev + 1
+            );
+            if !ok {
+                return Err(corrupt("rotation vault commit out of order"));
+            }
+            self.vault = Some((*counter, *hash));
+        }
         let rec = StepRec {
             time: *time,
             job_id: *job_id,
@@ -477,6 +525,7 @@ impl Replay {
             provider_status: *provider_status,
             lease: *lease,
             candidate: *candidate,
+            vault: *vault,
         };
         match self.rotations.get_mut(job_id) {
             Some(job) => job.apply(&rec).map_err(corrupt)?,
@@ -555,6 +604,15 @@ impl Inner {
         self.cfg.defeat_rotation_canary
     }
 
+    fn commit_rotation(
+        &mut self,
+        uid: u32,
+        rec: StepRec,
+        job: Option<Job>,
+    ) -> Result<Job, Refusal> {
+        self.commit_rotation_with(uid, rec, job, None)
+    }
+
     /// An administrator, undenied, whom typed policy lets rotate `path`.
     /// Returns the policy epoch. The refusal is audited.
     fn authorize_rotation(
@@ -594,36 +652,6 @@ impl Inner {
             return self.refuse(uid, action, job, Refusal::Policy(d));
         }
         Ok(epoch)
-    }
-
-    /// Validates `rec` against `job`, journals it with its audit record, and
-    /// only then changes the job in memory.
-    fn commit_rotation(
-        &mut self,
-        uid: u32,
-        rec: StepRec,
-        job: Option<Job>,
-    ) -> Result<Job, Refusal> {
-        let next = match job {
-            Some(mut j) => {
-                j.apply(&rec).map_err(|_| rf(RotationFault::BadState))?;
-                j
-            }
-            None => new_job(&rec),
-        };
-        if !self.defeat_rotation_journal() {
-            let meta = Meta::new(
-                uid,
-                AuditAction::RotationStep,
-                rec.job_id,
-                rec.policy_epoch,
-                OUTCOME_ALLOWED,
-            )
-            .with_detail(rec.detail());
-            self.commit(rec.event(), Some(meta))?;
-        }
-        self.rotations.insert(rec.job_id, next.clone());
-        Ok(next)
     }
 }
 
@@ -706,6 +734,7 @@ impl Runtime {
             provider_status: 0,
             lease: lease.unwrap_or([0; 16]),
             candidate: [0; 32],
+            vault: None,
         };
         let job = g.commit_rotation(actor_uid, rec, None)?;
         Ok(job.view(job_id))
@@ -768,6 +797,7 @@ impl Runtime {
             provider_status: 0,
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
+            vault: None,
         };
         if step == RotationStep::Activate {
             rec.intent = 0;
@@ -803,6 +833,36 @@ impl Runtime {
         broker_uid: u32,
         job_id: [u8; 16],
         report: RotationReport,
+    ) -> Result<RotationJobView, Refusal> {
+        self.report_inner(broker_uid, job_id, report, None)
+    }
+
+    /// The broker's stage report with the candidate's bytes. Core seals them
+    /// as a non-issuing vault candidate in the same journal record that
+    /// settles the job `staged`. Only the job's provider broker may send it,
+    /// and only while its stage effect is in flight. A late or ambiguous
+    /// report drops the bytes. `handle` is the digest of the provider handle.
+    pub fn rotation_report_candidate(
+        &self,
+        broker_uid: u32,
+        job_id: [u8; 16],
+        handle: [u8; 32],
+        secret: SecretBytes,
+    ) -> Result<RotationJobView, Refusal> {
+        self.report_inner(
+            broker_uid,
+            job_id,
+            RotationReport::Staged { candidate: handle },
+            Some(secret),
+        )
+    }
+
+    fn report_inner(
+        &self,
+        broker_uid: u32,
+        job_id: [u8; 16],
+        report: RotationReport,
+        secret: Option<SecretBytes>,
     ) -> Result<RotationJobView, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
@@ -889,6 +949,12 @@ impl Runtime {
             RotationReport::Staged { candidate } => candidate,
             _ => job.candidate,
         };
+        // A settled stage needs the bytes: without them the candidate could
+        // never be issued, so no job may claim it is staged.
+        if to == RotationState::Staged && secret.as_ref().is_none_or(|s| s.is_empty()) {
+            return g.refuse(broker_uid, action, job_id, rf(RotationFault::NoCandidate));
+        }
+        g.log_candidate_for_defeat(secret.as_ref());
         let rec = StepRec {
             time: now,
             job_id,
@@ -908,8 +974,9 @@ impl Runtime {
             provider_status,
             lease: job.lease.unwrap_or([0; 16]),
             candidate,
+            vault: None,
         };
-        let next = g.commit_rotation(broker_uid, rec, Some(job))?;
+        let next = g.commit_rotation_with(broker_uid, rec, Some(job), secret.as_ref())?;
         if late {
             return Err(rf(RotationFault::Late));
         }
@@ -953,6 +1020,7 @@ impl Runtime {
             provider_status: status_code(outcome),
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
+            vault: None,
         };
         let next = g.commit_rotation(broker_uid, rec, Some(job))?;
         Ok(next.view(job_id))
@@ -1010,6 +1078,7 @@ impl Runtime {
             provider_status: 0,
             lease: job.lease.unwrap_or([0; 16]),
             candidate: job.candidate,
+            vault: None,
         };
         let next = g.commit_rotation(actor_uid, rec, Some(job))?;
         Ok(next.view(job_id))
@@ -1097,6 +1166,9 @@ impl Runtime {
     }
 }
 
+#[path = "rotation_vault.rs"]
+mod vault_step;
+
 /// Broker-side stand-in that runs one step against `adapter`: core orders it,
 /// the adapter acts, the broker reports. Core never calls an adapter. After a
 /// failed canary it retires the candidate and records the result.
@@ -1114,7 +1186,10 @@ pub fn rotate_step_with_adapter(
     };
     let report = match step {
         RotationStep::Stage => match adapter.stage_rotation(&call) {
-            StageOutcome::Staged { candidate } => RotationReport::Staged { candidate },
+            StageOutcome::Staged { candidate, secret } => {
+                // The one path the bytes take to core, as over the wire.
+                return rt.rotation_report_candidate(broker_uid, job_id, candidate, secret);
+            }
             StageOutcome::Unsupported => RotationReport::Unsupported,
             StageOutcome::Failed => RotationReport::Failed,
             StageOutcome::Ambiguous => RotationReport::Ambiguous,

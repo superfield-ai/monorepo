@@ -1,6 +1,6 @@
 # ADR 0007: Rotation lifecycle and verified releases
 
-**Status:** Proposed. The manual rotation job is implemented as a library against a fixture provider (16 November 2026, see architecture.md). Automation, quorum and the release gates are not implemented.
+**Status:** Proposed. The manual rotation job is implemented as a library against a fixture provider (16 November 2026, see architecture.md), and since 16 November 2026 a completed activation changes what the vault issues (see "Candidate custody and activation"). Automation, quorum and the release gates are not implemented.
 **Date:** 2026-09-28
 **Scope:** [PRD P3/P7/P8](../prd.md), review findings 9 and 10.
 
@@ -13,6 +13,20 @@ Tier 1 manual rotation requires an authorized human and a policy permitting the 
 Canaries are bounded, non-destructive provider checks specified by reviewed adapter code/configuration, not arbitrary commands run with a credential. A failure leaves the old version active and the candidate quarantined or revoked where supported. On success, atomically direct new issuance to the new version; retire old roots after the approved overlap and explicit accounting for outstanding derivatives. Disabling a root is not assumed to revoke its derivatives. If the overlap budget cannot accommodate residual provider lifetime, deny the rotation plan or use an explicit emergency outage procedure. Never automatically resurrect a retired credential after failure.
 
 The initial team workflow supports manual stage/canary/activate/retire and a durable rotation work item. Automated key creation/retirement is adapter-specific and unavailable until that adapter implements the lifecycle. Provider mint support alone does not imply provider root-rotation support.
+
+## Candidate custody and activation
+
+Decided 16 November 2026 (`ccsd-m4-rotation-candidate-activation`), by the supervisor.
+
+**Where the candidate's bytes come from.** The provider broker creates the candidate at the provider, so only the broker holds it first. The broker sends the bytes to core once, in the stage report, as wire message `RotationCandidate` (type 111): the job id, the digest of the provider handle and the bytes in a redacted `SecretBytes` field (its `Debug` prints `<redacted>`, as for `SecretStore` and `SecretReleased`). Core accepts it only from the broker UID configured for the job's provider identity, and only while that job has a stage effect in flight and before its deadline. A stage report without bytes, or with empty ones, is refused (`NoCandidate`, code 92) and the job stays in flight. The bytes never go in argv, the environment, a file, a log, the journal in clear, an audit `detail` or a `RotationReport`. The digest alone stays in the job.
+
+**Why this does not break "core never sees a minted credential".** That rule (ADR 0002, ADR 0008) is about derivative credentials: a lease or token minted from a root, which the broker keeps and core only authorizes. A rotated root is not minted from another root. It is the secret core's vault already holds and releases to the broker (ADR 0005 and ADR 0012), so the new root enters the same custody as the old one. Core holding it sealed is the point of the rotation.
+
+**The vault's candidate state.** An entry has a third and fourth state beside `Active` and `Retired`: `Candidate` (a staged new version) and `Retiring` (the version an activation replaced). Neither is ever issued or released, `latest_active` and `open_entry` ignore both, and each holds a sealed value under its own DEK like any version. The stage report seals the bytes as version old+1 in the same journal record as the `staged` transition and its signed audit record: a `RotationStep` that carries the new vault's commit counter and manifest hash (journal type 25). The vault file is written and fsynced aside first, then the record is journaled, then the file is renamed over the old one, as for every vault commit, so a restart rolls a committed leftover forward and removes an uncommitted one.
+
+**Activate is one commit.** The record that moves the job to `active` is the same record that flips the candidate to `Active` and the old version to `Retiring`. A restart shows exactly the old vault with the old job or exactly the new vault with the new job. The old key is kept until the provider reports the retirement `Confirmed`. That report is the record that moves the job to `complete` and erases the old key. A retire that is `Pending`, `Failed` or `Unsupported` leaves the old entry `Retiring`, and the job view says so (`old_retiring`). An operator may erase a stuck `Retiring` version with `vault retire`. When the job fails or is aborted before activation, or its canary fails, the candidate is erased in the record that moves the job to `failed`. A new import of the path erases a candidate and a retiring version too, and core then refuses to activate a job whose candidate is gone (`CandidateMissing`, code 93). The job view and `ccsd-ctl rotation show` give `issued_version` apart from the state.
+
+**Not decided here.** Erasing the old key when the overlap budget ends without a confirmed retire, the overlap cap, and derivative accounting belong to the overlap feature. Evidence is advisory: a fixture provider and one host UID.
 
 ## Release decision
 

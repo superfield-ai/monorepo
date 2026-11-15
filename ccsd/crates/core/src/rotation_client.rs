@@ -8,7 +8,9 @@
 //! * The provider broker polls its orders and reports with
 //!   [`RotationCarrier::carry_out`]. The broker calls the adapter's
 //!   `stage_rotation`, `canary` or `retire` and sends a secret-free
-//!   [`p::Message::RotationReport`]. A cut connection or a timeout at the
+//!   [`p::Message::RotationReport`]. A staged candidate goes in
+//!   [`p::Message::RotationCandidate`], the one message that carries the new
+//!   root's bytes (redacted `SecretBytes`). A cut connection or a timeout at the
 //!   provider is an `Ambiguous` outcome, never `Failed`: the adapter's own
 //!   answer is carried as it is, and a broker that cannot reach core reports
 //!   nothing, so core settles the job `outcome_unknown` at its deadline.
@@ -85,6 +87,20 @@ impl ProviderClient {
         }
     }
 
+    /// The stage report with the candidate's bytes.
+    pub fn rotation_candidate(
+        &self,
+        job_id: [u8; 16],
+        handle: [u8; 32],
+        secret: p::SecretBytes,
+    ) -> Result<w::RotationJobWire, WireError> {
+        job_of(self.call(Message::RotationCandidate {
+            job_id,
+            handle,
+            secret,
+        })?)
+    }
+
     pub fn rotation_report(
         &self,
         job_id: [u8; 16],
@@ -102,8 +118,8 @@ impl ProviderClient {
 }
 
 /// What the broker reports for one order: the report kind, the candidate
-/// digest and the revoke code.
-type Verdict = (u8, [u8; 32], u8);
+/// digest and the revoke code. A staged candidate also carries its bytes.
+type Verdict = (u8, [u8; 32], u8, Option<p::SecretBytes>);
 
 /// Polls core for the broker's rotation orders and carries each out.
 pub struct RotationCarrier<'a> {
@@ -147,36 +163,40 @@ impl<'a> RotationCarrier<'a> {
     fn verdict(&self, o: &w::RotationOrderWire) -> Verdict {
         let call = Self::call_of(o);
         let none = [0u8; 32];
-        let ambiguous = (w::ROTATION_REPORT_AMBIGUOUS, none, 0);
+        let ambiguous = (w::ROTATION_REPORT_AMBIGUOUS, none, 0, None);
         let v: Verdict = match (o.step, call.target) {
             (w::ROTATION_STEP_STAGE, _) => match self.adapter.stage_rotation(&call) {
-                StageOutcome::Staged { candidate } => (w::ROTATION_REPORT_STAGED, candidate, 0),
-                StageOutcome::Unsupported => (w::ROTATION_REPORT_UNSUPPORTED, none, 0),
-                StageOutcome::Failed => (w::ROTATION_REPORT_FAILED, none, 0),
+                StageOutcome::Staged { candidate, secret } => {
+                    (w::ROTATION_REPORT_STAGED, candidate, 0, Some(secret))
+                }
+                StageOutcome::Unsupported => (w::ROTATION_REPORT_UNSUPPORTED, none, 0, None),
+                StageOutcome::Failed => (w::ROTATION_REPORT_FAILED, none, 0, None),
                 StageOutcome::Ambiguous => ambiguous,
             },
             (w::ROTATION_STEP_CANARY, _) => match self.adapter.canary(&call) {
-                CanaryOutcome::Passed => (w::ROTATION_REPORT_CANARY_PASSED, none, 0),
-                CanaryOutcome::Failed => (w::ROTATION_REPORT_CANARY_FAILED, none, 0),
-                CanaryOutcome::Unsupported => (w::ROTATION_REPORT_UNSUPPORTED, none, 0),
+                CanaryOutcome::Passed => (w::ROTATION_REPORT_CANARY_PASSED, none, 0, None),
+                CanaryOutcome::Failed => (w::ROTATION_REPORT_CANARY_FAILED, none, 0, None),
+                CanaryOutcome::Unsupported => (w::ROTATION_REPORT_UNSUPPORTED, none, 0, None),
                 CanaryOutcome::Ambiguous => ambiguous,
             },
             (w::ROTATION_STEP_RETIRE, RetireTarget::Candidate) => (
                 w::ROTATION_REPORT_CLEANUP,
                 none,
                 revoke_code(self.adapter.retire(&call)),
+                None,
             ),
             (w::ROTATION_STEP_RETIRE, RetireTarget::Old) => (
                 w::ROTATION_REPORT_RETIRED,
                 none,
                 revoke_code(self.adapter.retire(&call)),
+                None,
             ),
             // Activation has no provider call, so core never orders it.
-            _ => (w::ROTATION_REPORT_UNSUPPORTED, none, 0),
+            _ => (w::ROTATION_REPORT_UNSUPPORTED, none, 0, None),
         };
         #[cfg(any(test, feature = "test-defeat-ambiguous-report"))]
         if self.defeat_ambiguous_as_failed && v.0 == w::ROTATION_REPORT_AMBIGUOUS {
-            return (w::ROTATION_REPORT_FAILED, none, 0);
+            return (w::ROTATION_REPORT_FAILED, none, 0, None);
         }
         v
     }
@@ -187,11 +207,14 @@ impl<'a> RotationCarrier<'a> {
     pub fn carry_out(&self) -> Result<usize, WireError> {
         let mut done = 0;
         for o in self.client.rotation_orders()? {
-            let (kind, candidate, outcome) = self.verdict(&o);
-            match self
-                .client
-                .rotation_report(o.job_id, kind, candidate, outcome)
-            {
+            let (kind, candidate, outcome, secret) = self.verdict(&o);
+            let sent = match secret {
+                Some(s) => self.client.rotation_candidate(o.job_id, candidate, s),
+                None => self
+                    .client
+                    .rotation_report(o.job_id, kind, candidate, outcome),
+            };
+            match sent {
                 Ok(_) | Err(WireError::Refused(_)) => done += 1,
                 Err(e) => return Err(e),
             }
@@ -266,7 +289,7 @@ pub fn display_job(j: &w::RotationJobWire) -> String {
     format!(
         "job {}\npath {}\nprovider {}\nlease {lease}\nstate {}\nold_version {}\nnew_version {}\n\
          activated {}\nrotated {}\ncleanup_unconfirmed {}\nprovider_status {}\nin_flight {}\n\
-         failed_from {failed_from}\ncandidate {}\ndeadline {}",
+         failed_from {failed_from}\ncandidate {}\ndeadline {}\nissued_version {}\nold_retiring {}",
         hex(&j.job_id),
         j.path,
         j.identity,
@@ -280,6 +303,8 @@ pub fn display_job(j: &w::RotationJobWire) -> String {
         step_name(j.in_flight),
         short_digest(&j.candidate),
         j.deadline,
+        j.issued_version,
+        j.old_retiring,
     )
 }
 
@@ -318,6 +343,8 @@ mod tests {
             policy_epoch: 1,
             started: 1,
             deadline: 5,
+            issued_version: 1,
+            old_retiring: false,
         }
     }
 
@@ -334,6 +361,8 @@ mod tests {
             "provider_status none",
             "failed_from staged",
             "candidate 5c5c5c5c...",
+            "issued_version 1",
+            "old_retiring false",
         ] {
             assert!(text.contains(field), "{field} missing from {text}");
         }

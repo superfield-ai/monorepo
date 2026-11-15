@@ -125,6 +125,21 @@ pub enum EntryState {
     Active = 1,
     /// Crypto-erased: the wrapped key and ciphertext are gone.
     Retired = 2,
+    /// A rotation's staged new version (ADR 0007). It holds a sealed value and
+    /// is never issued, released or returned by `latest_active`, until one
+    /// atomic commit makes it `Active`. A vault file with this state is not
+    /// readable by an older build (format 1 files without it stay readable).
+    Candidate = 3,
+    /// The version a completed activation replaced. It is never issued. Its
+    /// key is kept until the provider confirms the retirement, then erased.
+    Retiring = 4,
+}
+
+impl EntryState {
+    /// The states whose entry holds a wrapped key and a ciphertext.
+    fn holds_key(self) -> bool {
+        self != EntryState::Retired
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -249,6 +264,8 @@ impl Entry {
         let state = match f.u64()? {
             1 => EntryState::Active,
             2 => EntryState::Retired,
+            3 => EntryState::Candidate,
+            4 => EntryState::Retiring,
             _ => return Err(VaultFault::Corrupt),
         };
         let created = f.u64()?;
@@ -260,7 +277,7 @@ impl Entry {
             || version == 0
             || tier > 1
             || (state == EntryState::Retired && (!wrapped_dek.is_empty() || !ciphertext.is_empty()))
-            || (state == EntryState::Active && (wrapped_dek.is_empty() || ciphertext.len() < 16))
+            || (state.holds_key() && (wrapped_dek.is_empty() || ciphertext.len() < 16))
         {
             return Err(VaultFault::Corrupt);
         }
@@ -371,7 +388,8 @@ impl Vault {
                 return Err(VaultFault::TierChange);
             }
             version = version.max(e.version + 1);
-            if e.state == EntryState::Active {
+            // A staged candidate and a retiring version go with the active one.
+            if e.state.holds_key() {
                 e.state = EntryState::Retired;
                 e.wrapped_dek = Vec::new();
                 e.ciphertext = Vec::new();
@@ -405,13 +423,19 @@ impl Vault {
     }
 
     /// The vault after crypto-erasing one version. Retiring the active version
-    /// leaves the path without a usable value.
+    /// leaves the path without a usable value. A `Retiring` version may be
+    /// erased too (the operator's way out of a rotation that never confirmed
+    /// the provider's retirement). A candidate is erased by the rotation job.
     pub fn with_retire(&self, path: &str, version: u64) -> Result<Vault, VaultFault> {
         let mut next = self.clone();
         let e = next
             .entries
             .iter_mut()
-            .find(|e| e.path == path && e.version == version && e.state == EntryState::Active)
+            .find(|e| {
+                e.path == path
+                    && e.version == version
+                    && matches!(e.state, EntryState::Active | EntryState::Retiring)
+            })
             .ok_or(VaultFault::NoSuchSecret)?;
         e.state = EntryState::Retired;
         e.wrapped_dek = Vec::new();
@@ -467,7 +491,7 @@ impl Vault {
         next.counter += 1;
         let digest = seal.config_digest();
         for (old, new) in self.entries.iter().zip(next.entries.iter_mut()) {
-            if old.state != EntryState::Active {
+            if !old.state.holds_key() {
                 continue;
             }
             let dek = seal
@@ -601,35 +625,58 @@ impl Vault {
     }
 
     fn check_invariants(&self) -> Result<(), VaultFault> {
+        use std::collections::HashMap;
+        #[derive(Default)]
+        struct Path {
+            owner_tier: Option<(u32, u8)>,
+            active: Vec<u64>,
+            candidate: Vec<u64>,
+            retiring: Vec<u64>,
+            /// Newest version that is not a candidate.
+            newest_settled: u64,
+        }
         let mut seen = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
-        let mut per_path: std::collections::HashMap<&str, (u32, u8, u64, usize)> =
-            std::collections::HashMap::new();
+        let mut per_path: HashMap<&str, Path> = HashMap::new();
         for e in &self.entries {
             if !seen.insert((e.path.as_str(), e.version)) || !ids.insert(e.id) {
                 return Err(VaultFault::Corrupt);
             }
-            let p = per_path
-                .entry(e.path.as_str())
-                .or_insert((e.owner_uid, e.tier, 0, 0));
-            if p.0 != e.owner_uid || p.1 != e.tier {
+            let p = per_path.entry(e.path.as_str()).or_default();
+            if *p.owner_tier.get_or_insert((e.owner_uid, e.tier)) != (e.owner_uid, e.tier) {
                 return Err(VaultFault::Corrupt);
             }
-            p.2 = p.2.max(e.version);
-            if e.state == EntryState::Active {
-                p.3 += 1;
+            match e.state {
+                EntryState::Active => p.active.push(e.version),
+                EntryState::Candidate => p.candidate.push(e.version),
+                EntryState::Retiring => p.retiring.push(e.version),
+                EntryState::Retired => {}
+            }
+            if e.state != EntryState::Candidate {
+                p.newest_settled = p.newest_settled.max(e.version);
             }
         }
-        for e in &self.entries {
-            let p = per_path[e.path.as_str()];
-            // At most one active version, and it is the newest.
-            if p.3 > 1 || (e.state == EntryState::Active && e.version != p.2) {
+        for p in per_path.values() {
+            // At most one of each, the active one is the newest settled
+            // version, a candidate is newer than it, a retiring one is older.
+            if p.active.len() > 1 || p.candidate.len() > 1 || p.retiring.len() > 1 {
                 return Err(VaultFault::Corrupt);
+            }
+            if let Some(a) = p.active.first() {
+                if *a != p.newest_settled
+                    || p.candidate.iter().any(|c| c < a)
+                    || p.retiring.iter().any(|r| r > a)
+                {
+                    return Err(VaultFault::Corrupt);
+                }
             }
         }
         Ok(())
     }
 }
+
+#[path = "vault_rotation.rs"]
+mod rotation;
 
 fn info_of(e: &Entry) -> SecretInfo {
     SecretInfo {
