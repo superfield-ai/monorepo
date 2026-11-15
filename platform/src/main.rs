@@ -44,6 +44,7 @@ mod snapshot_admit;
 mod surfaces;
 mod task_executor;
 mod telemetry;
+mod tls_cert;
 mod wire;
 mod worker;
 
@@ -115,6 +116,10 @@ async fn main() -> BoxResult<()> {
         Some("engine-promote") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             engine_promotion::run_cli(&args).map_err(Into::into)
+        }
+        Some("cert") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            tls_cert::run_cli(&args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();

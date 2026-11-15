@@ -16,12 +16,55 @@ Set these once for the host. Nothing below names a real host.
 | `$DNS_NAME`         | The public name of the edge. It makes `PLATFORM_PUBLIC_ORIGIN=https://$DNS_NAME`, with no trailing slash. |
 | `$CA_BUNDLE`        | The certificate authority that signed the edge's certificate. Clients trust it through `SF_CA_FILE`.      |
 | `$TLS_CERT` / `$TLS_KEY` | The edge's chain and key, from that authority. They become `PLATFORM_TLS_CERT` and `PLATFORM_TLS_KEY`. |
+| `$CA_DIR`           | A local authority: a directory with `ca.crt` and `ca.key`. Only for a private authority (see "TLS certificate"). |
 | `$SPEC`             | The deploy spec, one YAML file (`melt/docs/design/deploy.md`, "The spec").                                 |
 | `$RUNTIME_ROOT`     | `runtime.root` in the spec. The data volume is `$RUNTIME_ROOT/volumes/platform/data`.                      |
 | `$BACKUP_DIR`       | An empty directory that receives one Platform backup.                                                     |
 | `$BACKUP_KEY`       | The operator's backup key, a P-256 private key in PEM. It is kept outside the backup.                     |
 
-**Not built:** issuing and renewing the certificate. The operator gets `$TLS_CERT` and `$TLS_KEY` from the authority they name. No command in this tree issues or renews one, and no plan feature builds it. It is a gap the supervisor files.
+## TLS certificate
+
+The edge reads `$TLS_CERT` and `$TLS_KEY` once, when it starts (`listen.rs`). Both are written with mode 0600. The authority is a parameter. The built authority is a local one: a directory `$CA_DIR` that holds `ca.crt` and `ca.key`. An ACME directory URL is **Not built**: `--authority https://...` is refused by name, and the `Authority` trait in `platform/src/tls_cert.rs` is the seam for it. No plan feature covers an ACME client, so an operator of a public authority gets the files from that authority until one is built.
+
+1. Make a local authority once, if you run a private one.
+
+```sh
+superfield-platform cert init-authority --dir $CA_DIR
+```
+
+Evidence: `authority created in <dir>`. `ca.key` is mode 0600.
+
+2. Issue. The command makes the key, asks the authority to sign a request for `$DNS_NAME`, checks the answer names `$DNS_NAME`, then places the files. A failed run leaves the old files untouched.
+
+```sh
+superfield-platform cert issue --name $DNS_NAME --authority file:$CA_DIR --cert $TLS_CERT --key $TLS_KEY --ca-bundle $CA_BUNDLE
+```
+
+Evidence: the last line reads `issued <name>: not_after: <date>`. Check the expiry without Platform:
+
+```sh
+openssl x509 -noout -enddate -in $TLS_CERT
+openssl verify -CAfile $CA_BUNDLE -verify_hostname $DNS_NAME $TLS_CERT
+```
+
+Evidence: the first prints `notAfter=<date>`. The second prints `OK`.
+
+3. Renew. Run it from the host's own timer, daily. It renews only when fewer than `--within-days` (default 30) days remain, and prints `not due` and writes nothing otherwise. A renewal makes a new key. Then put the new files in the edge with `melt deploy $SPEC` (see "Secret rotation", step 2).
+
+```sh
+superfield-platform cert renew --name $DNS_NAME --authority file:$CA_DIR --cert $TLS_CERT --key $TLS_KEY --ca-bundle $CA_BUNDLE --within-days 30
+```
+
+Evidence: `renewed <name>: not_after: <date>`, and the date is later than before. The expiry check passes for the window, and it fails when the renewal was skipped:
+
+```sh
+superfield-platform cert check --cert $TLS_CERT --min-days 7
+openssl x509 -noout -checkend 604800 -in $TLS_CERT
+```
+
+Evidence: both exit 0 when the certificate lives at least seven more days. `cert check` exits 1 and `openssl` exits 1 when it does not. `platform/tests/tls_cert.rs` proves issue, renew, the expiry check, and the skipped-renewal defeat against a local test authority.
+
+**Limit:** the edge does not reload a certificate in place. A renewed file takes effect when the edge restarts, and `melt deploy` restarts it, which ends open connections. A client reconnects. A reload that keeps connections open is not built and no plan feature covers it. Not proven: a public ACME authority, and a renewal run by a timer on a real host.
 
 ## Deploy
 
@@ -152,7 +195,7 @@ melt deploy $SPEC
 
 Evidence: the run prints that the `platform` service is replaced because its configuration changed, and `melt deploy status $SPEC` shows it `healthy`. The old token is refused and the new one is accepted.
 
-2. The edge's certificate and key (`PLATFORM_TLS_CERT`, `PLATFORM_TLS_KEY`). Put the renewed files from `$CA_BUNDLE`'s authority in the spec's secret paths, then run the same `melt deploy $SPEC`.
+2. The edge's certificate and key (`PLATFORM_TLS_CERT`, `PLATFORM_TLS_KEY`). Renew them (see "TLS certificate"), put the files in the spec's secret paths, then run the same `melt deploy $SPEC`.
 
 Evidence: a client that trusts `$CA_BUNDLE` through `SF_CA_FILE` connects to `https://$DNS_NAME` and `sf whoami` succeeds.
 
