@@ -33,6 +33,7 @@ These records are **proposed implementation decisions**, not evidence of impleme
 | [0028](0028-reproducible-artifacts-and-signed-manifest.md) | Reproducible artifacts: two builds in two directories match byte for byte, an Ed25519-signed manifest and a CycloneDX SBOM, `ccsd-ctl verify-artifacts` refuses by name, no real trust root | Proposed | M5 |
 | [0029](0029-seal-migration-wire-and-operator-restore.md) | Seal migration wire and ccsd-ctl, erase of the retired seal needs a quorum, restore under the operator seal with a new service instance, migration away from the operator seal refused by name | Proposed | M5 |
 | [0030](0030-isolation-install-and-hardened-startup.md) | Isolation install plan and check by control name, hardened startup aborts when one fails and never runs as development. |
+| [0031](0031-external-checkpoint-store.md) | External checkpoint store: a verifier-signed checkpoint after every vault commit, a live head that refuses a stale sink, restore reads freshness from the store, no reachable checkpoint refuses, local two-process | Proposed | M5 |
 
 | [0032](0032-complete-audit-deadline-gates-and-restart-shipping.md) | Complete audit deadline gates and restart shipping: renewal, secret release, provider mint, key and typed signing refused with code 22 after 60 s, an enumeration test, earlier epochs shipped from the sink's retained head, the verifier asks core for each epoch's key, wire types 210 to 212, audit actions 110 and 111 | Proposed | M5 |
 

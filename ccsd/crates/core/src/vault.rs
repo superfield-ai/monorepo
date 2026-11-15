@@ -121,6 +121,14 @@ pub enum VaultFault {
     /// A restore under `--seal-service` needs the old store's service
     /// instance to open the backup (ADR 0029).
     PriorSealRequired,
+    /// No checkpoint could be read from the external store, or the one read
+    /// is stale or forged. A restore that needs one is refused (ADR 0031).
+    CheckpointUnavailable,
+    /// A hardened restore takes freshness from the external checkpoint only.
+    FreshnessRequired,
+    /// The vault committed but its checkpoint was not published. A backup is
+    /// refused until it is (ADR 0031).
+    CheckpointUnpublished,
 }
 
 impl From<SealError> for VaultFault {

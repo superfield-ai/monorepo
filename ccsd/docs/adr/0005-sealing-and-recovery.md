@@ -1,6 +1,6 @@
 # ADR 0005: Sealing, shared custody, and recovery
 
-**Status:** Proposed — cryptographic implementation and hardware qualification required.
+**Status:** Proposed — cryptographic implementation and hardware qualification required. Update 15 November 2026: the external checkpoint that restore needs is built as a local two-process store ([ADR 0031](0031-external-checkpoint-store.md), advisory). A real off-host object-lock store, hardware seal and two-host network are not built or proven.
 **Date:** 2026-09-28
 **Scope:** [PRD P5/P7](../prd.md), review finding 6.
 
