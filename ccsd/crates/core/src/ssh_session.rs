@@ -77,7 +77,14 @@ impl SshSession {
             .args(opt("KbdInteractiveAuthentication", "no"))
             .args(opt("ConnectTimeout", "10"))
             .env_remove("SSH_AUTH_SOCK")
-            .args(["-p", &t.port.to_string(), "-l", &t.account, &t.host, command])
+            .args([
+                "-p",
+                &t.port.to_string(),
+                "-l",
+                &t.account,
+                &t.host,
+                command,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

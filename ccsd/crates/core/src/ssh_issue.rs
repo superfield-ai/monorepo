@@ -31,8 +31,7 @@ use crate::provider::{
     ProviderError, ProviderGrant, RevocationMode, RevokeOutcome, ScopeAssurance,
 };
 use crate::ssh_cert::{
-    build_cert, build_krl, cert_line, openssh_private_key, parse_cert, CaSigner,
-    CertSpec, KEY_TYPE,
+    build_cert, build_krl, cert_line, openssh_private_key, parse_cert, CaSigner, CertSpec, KEY_TYPE,
 };
 
 /// Every issued certificate's key id starts with this.
@@ -238,7 +237,11 @@ impl<C: CaSigner, K: KrlSink> SshIssueAdapter<C, K> {
             return Err(ProviderError::NotIssued);
         }
         let scope = i.scopes.iter().next().ok_or(ProviderError::NotIssued)?;
-        let target = self.cfg.targets.get(scope).ok_or(ProviderError::NotIssued)?;
+        let target = self
+            .cfg
+            .targets
+            .get(scope)
+            .ok_or(ProviderError::NotIssued)?;
         #[cfg(feature = "test-defeat-ssh-issue")]
         let any = self.cfg.defeat == Defeat::AnyPrincipal;
         #[cfg(not(feature = "test-defeat-ssh-issue"))]
@@ -442,7 +445,10 @@ mod tests {
 
     #[test]
     fn the_secret_splits_at_the_first_nul() {
-        assert_eq!(split_secret(b"key\0cert x"), Some((&b"key"[..], &b"cert x"[..])));
+        assert_eq!(
+            split_secret(b"key\0cert x"),
+            Some((&b"key"[..], &b"cert x"[..]))
+        );
         assert_eq!(split_secret(b"nokey"), None);
     }
 }

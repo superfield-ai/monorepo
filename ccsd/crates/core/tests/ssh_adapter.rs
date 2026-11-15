@@ -96,15 +96,29 @@ impl Sshd {
     fn start(dir: &Path, principal: &str) -> Sshd {
         fs::create_dir_all(dir).unwrap();
         let host = dir.join("host");
-        run(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&host));
+        run(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&host));
         let host_key = fs::read_to_string(dir.join("host.pub")).unwrap();
-        let host_key = host_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        let host_key = host_key
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut ca_seed = [0u8; 32];
         getrandom::fill(&mut ca_seed).unwrap();
         let ca = RingCa::from_seed(&ca_seed).unwrap();
         fs::write(dir.join("ca.pub"), format!("{}\n", ca.authorized_line())).unwrap();
-        fs::write(dir.join(format!("principals_{}", me())), format!("{principal}\n")).unwrap();
-        fs::write(dir.join("krl"), build_krl(&ca.public_blob(), &BTreeSet::new(), 0, now())).unwrap();
+        fs::write(
+            dir.join(format!("principals_{}", me())),
+            format!("{principal}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("krl"),
+            build_krl(&ca.public_blob(), &BTreeSet::new(), 0, now()),
+        )
+        .unwrap();
         let port = free_port();
         let d = dir.display();
         fs::write(
@@ -129,10 +143,20 @@ impl Sshd {
             .expect("start sshd");
         let until = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "sshd did not listen: {}", fs::read_to_string(dir.join("sshd.log")).unwrap_or_default());
+            assert!(
+                Instant::now() < until,
+                "sshd did not listen: {}",
+                fs::read_to_string(dir.join("sshd.log")).unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
-        Sshd { child, dir: dir.to_path_buf(), port, host_key, ca_seed }
+        Sshd {
+            child,
+            dir: dir.to_path_buf(),
+            port,
+            host_key,
+            ca_seed,
+        }
     }
 
     fn log(&self) -> String {
@@ -201,11 +225,17 @@ fn fx() -> Fx {
     let tmp = tempfile::Builder::new().prefix("ss").tempdir().unwrap();
     let stg = Sshd::start(&tmp.path().join("stg"), "deploy-staging");
     let prod = Sshd::start(&tmp.path().join("prd"), "deploy-prod");
-    Fx { _tmp: tmp, stg, prod }
+    Fx {
+        _tmp: tmp,
+        stg,
+        prod,
+    }
 }
 
 fn session_dir(fx: &Fx) -> PathBuf {
-    fx._tmp.path().join(format!("c{}", COUNTER.fetch_add(1, Ordering::SeqCst)))
+    fx._tmp
+        .path()
+        .join(format!("c{}", COUNTER.fetch_add(1, Ordering::SeqCst)))
 }
 
 /// Opens a session and returns the first line its command printed, if any.
@@ -221,7 +251,8 @@ fn refused(fx: &Fx, issued: &SshIssued) -> bool {
 }
 
 fn accepted(log: &str, key_id: &str) -> bool {
-    log.lines().any(|l| l.contains("Accepted") && l.contains(key_id))
+    log.lines()
+        .any(|l| l.contains("Accepted") && l.contains(key_id))
 }
 
 fn cert_path_of(issued: &SshIssued, dir: &Path) -> PathBuf {
@@ -238,16 +269,28 @@ fn c_ssh_01_an_authorized_user_reaches_only_staging_with_the_expected_principal_
     let t = now();
     let i = a.issue(&intent("staging", 120, t)).unwrap();
     assert!(i.weak_path);
-    assert_eq!(i.audit_outcome(), ccsd_core::audit::OUTCOME_ALLOWED_WEAK_PATH);
+    assert_eq!(
+        i.audit_outcome(),
+        ccsd_core::audit::OUTCOME_ALLOWED_WEAK_PATH
+    );
     assert_eq!(i.grant.provider_expires_at, t + 120);
     assert_eq!(i.target.principal, "deploy-staging");
     // The real ssh-keygen reads the certificate this adapter built.
     let tmp = tempfile::Builder::new().prefix("sk").tempdir().unwrap();
-    let listing = run(Command::new("ssh-keygen").arg("-L").arg("-f").arg(cert_path_of(&i, tmp.path())));
+    let listing = run(Command::new("ssh-keygen")
+        .arg("-L")
+        .arg("-f")
+        .arg(cert_path_of(&i, tmp.path())));
     assert!(listing.contains("ED25519-CERT"), "{listing}");
     assert!(listing.contains("deploy-staging"), "{listing}");
     assert!(listing.contains(&i.key_id), "{listing}");
-    for bad in ["agent-forwarding", "port-forwarding", "X11-forwarding", "user-rc", "pty"] {
+    for bad in [
+        "agent-forwarding",
+        "port-forwarding",
+        "X11-forwarding",
+        "user-rc",
+        "pty",
+    ] {
         assert!(!listing.contains(bad), "{bad} granted: {listing}");
     }
     // The allowed command runs on staging and the server logs the certificate.
@@ -256,7 +299,10 @@ fn c_ssh_01_an_authorized_user_reaches_only_staging_with_the_expected_principal_
     s.close();
     let log = fx.stg.log();
     assert!(accepted(&log, &i.key_id), "{log}");
-    assert!(log.contains("deploy-staging") || log.contains("ED25519-CERT"), "{log}");
+    assert!(
+        log.contains("deploy-staging") || log.contains("ED25519-CERT"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -288,7 +334,8 @@ fn c_ssh_02_wrong_account_and_wrong_principal_are_refused() {
     let a = adapter(&fx.stg, "staging", "deploy-staging", Defeat::None);
     // The broker refuses a principal that is not the target's.
     assert_eq!(
-        a.issue_as(&intent("staging", 120, now()), Some("deploy-prod")).err(),
+        a.issue_as(&intent("staging", 120, now()), Some("deploy-prod"))
+            .err(),
         Some(ProviderError::NotIssued)
     );
     // Wrong account: the principal is not listed for another login.
@@ -309,7 +356,11 @@ fn c_ssh_02_an_altered_certificate_is_refused_and_the_unaltered_one_works() {
     let a = adapter(&fx.stg, "staging", "deploy-staging", Defeat::None);
     let good = a.issue(&intent("staging", 120, now())).unwrap();
     let (line, s) = try_login(&fx, &good, "echo ccsd-ok");
-    assert_eq!(line.as_deref(), Some("ccsd-ok"), "the control login must work");
+    assert_eq!(
+        line.as_deref(),
+        Some("ccsd-ok"),
+        "the control login must work"
+    );
     s.close();
     // Defeat run: change one byte of the principal inside the signed blob.
     let mut bad = a.issue(&intent("staging", 120, now())).unwrap();
@@ -317,7 +368,10 @@ fn c_ssh_02_an_altered_certificate_is_refused_and_the_unaltered_one_works() {
     let text = String::from_utf8(cert.to_vec()).unwrap();
     let mut parts: Vec<String> = text.split(' ').map(str::to_string).collect();
     let mut blob = STANDARD.decode(&parts[1]).unwrap();
-    let at = blob.windows(14).position(|w| w == b"deploy-staging").unwrap();
+    let at = blob
+        .windows(14)
+        .position(|w| w == b"deploy-staging")
+        .unwrap();
     blob[at] = b'D';
     parts[1] = STANDARD.encode(&blob);
     let mut secret = key.to_vec();
@@ -361,7 +415,11 @@ fn c_ssh_02_agent_forwarding_is_not_granted_and_the_control_shows_it_would_be() 
     let (key, cert) = split_secret(&i.grant.secret).unwrap();
     let key_path = tmp.path().join("id");
     fs::write(&key_path, key).unwrap();
-    fs::set_permissions(&key_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    fs::set_permissions(
+        &key_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     fs::write(tmp.path().join("id-cert.pub"), cert).unwrap();
     fs::write(tmp.path().join("kh"), &i.known_hosts).unwrap();
     // A live agent so the client can forward it.
@@ -374,15 +432,42 @@ fn c_ssh_02_agent_forwarding_is_not_granted_and_the_control_shows_it_would_be() 
         .next()
         .unwrap()
         .to_string();
-    let agent_pid = agent_out.split("SSH_AGENT_PID=").nth(1).unwrap().split(';').next().unwrap().to_string();
+    let agent_pid = agent_out
+        .split("SSH_AGENT_PID=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
     let probe = |key: &Path, cert_file: &Path| {
         run(Command::new("ssh")
             .env("SSH_AUTH_SOCK", &sock)
-            .args(["-F", "/dev/null", "-A", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"])
-            .arg("-o").arg(format!("IdentityFile={}", key.display()))
-            .arg("-o").arg(format!("CertificateFile={}", cert_file.display()))
-            .arg("-o").arg(format!("UserKnownHostsFile={}", tmp.path().join("kh").display()))
-            .args(["-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes"])
+            .args([
+                "-F",
+                "/dev/null",
+                "-A",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+            ])
+            .arg("-o")
+            .arg(format!("IdentityFile={}", key.display()))
+            .arg("-o")
+            .arg(format!("CertificateFile={}", cert_file.display()))
+            .arg("-o")
+            .arg(format!(
+                "UserKnownHostsFile={}",
+                tmp.path().join("kh").display()
+            ))
+            .args([
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ])
             .args(["-p", &fx.stg.port.to_string(), "-l", &me(), "127.0.0.1"])
             .arg("echo agent=[$SSH_AUTH_SOCK]"))
     };
@@ -390,17 +475,48 @@ fn c_ssh_02_agent_forwarding_is_not_granted_and_the_control_shows_it_would_be() 
     // Control: the same server grants forwarding to a certificate that carries
     // the extension, so an empty value above is the certificate's doing.
     let ca_key = tmp.path().join("ca");
-    fs::write(&ca_key, openssh_private_key(&fx.stg.ca_seed, Ed25519KeyPair::from_seed_unchecked(&fx.stg.ca_seed).unwrap().public_key().as_ref())).unwrap();
+    fs::write(
+        &ca_key,
+        openssh_private_key(
+            &fx.stg.ca_seed,
+            Ed25519KeyPair::from_seed_unchecked(&fx.stg.ca_seed)
+                .unwrap()
+                .public_key()
+                .as_ref(),
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&ca_key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let ukey = tmp.path().join("u");
-    run(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&ukey));
-    run(Command::new("ssh-keygen").arg("-q").arg("-s").arg(&ca_key)
-        .args(["-I", "ctl", "-n", "deploy-staging", "-V", "+5m", "-O", "permit-agent-forwarding"])
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&ukey));
+    run(Command::new("ssh-keygen")
+        .arg("-q")
+        .arg("-s")
+        .arg(&ca_key)
+        .args([
+            "-I",
+            "ctl",
+            "-n",
+            "deploy-staging",
+            "-V",
+            "+5m",
+            "-O",
+            "permit-agent-forwarding",
+        ])
         .arg(tmp.path().join("u.pub")));
     let with_control = probe(&ukey, &tmp.path().join("u-cert.pub"));
     run(Command::new("kill").arg(&agent_pid));
-    assert_eq!(with_adapter_cert.trim(), "agent=[]", "forwarding must not be granted");
-    assert!(with_control.trim().len() > "agent=[]".len(), "control: {with_control}");
+    assert_eq!(
+        with_adapter_cert.trim(),
+        "agent=[]",
+        "forwarding must not be granted"
+    );
+    assert!(
+        with_control.trim().len() > "agent=[]".len(),
+        "control: {with_control}"
+    );
 }
 
 #[test]
@@ -433,9 +549,16 @@ fn c_ssh_04_revoke_denies_new_authentication_and_does_not_end_an_open_session() 
     // The server reads the list: ssh-keygen agrees the certificate is revoked.
     let tmp = tempfile::Builder::new().prefix("rv").tempdir().unwrap();
     let q = Command::new("ssh-keygen")
-        .arg("-Q").arg("-f").arg(fx.stg.dir.join("krl")).arg(cert_path_of(&i, tmp.path()))
-        .output().unwrap();
-    assert!(String::from_utf8_lossy(&q.stdout).contains("revoked"), "{q:?}");
+        .arg("-Q")
+        .arg("-f")
+        .arg(fx.stg.dir.join("krl"))
+        .arg(cert_path_of(&i, tmp.path()))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&q.stdout).contains("REVOKED"),
+        "{q:?}"
+    );
     // New authentication with the same certificate is refused by the server.
     assert!(refused(&fx, &i));
     // The open session still answers.
@@ -475,7 +598,11 @@ fn c_ssh_04_expiry_refuses_new_authentication_and_leaves_an_open_session_running
     }
     assert!(now() > i.grant.provider_expires_at);
     assert!(refused(&fx, &i), "a new login after expiry must be refused");
-    assert_eq!(open.read_line().as_deref(), Some("tick"), "expiry ended no session");
+    assert_eq!(
+        open.read_line().as_deref(),
+        Some("tick"),
+        "expiry ended no session"
+    );
     assert!(open.is_running());
     open.close();
 }
@@ -486,7 +613,10 @@ fn the_adapter_bounds_scope_lifetime_and_never_puts_the_key_in_the_handle() {
     let a = adapter(&fx.stg, "staging", "deploy-staging", Defeat::None);
     let caps = a.capabilities("ssh").unwrap();
     assert_eq!(caps.scopes, ["staging".to_string()].into());
-    assert_eq!(a.mint(&intent("staging", 601, now())).err(), Some(ProviderError::NotIssued));
+    assert_eq!(
+        a.mint(&intent("staging", 601, now())).err(),
+        Some(ProviderError::NotIssued)
+    );
     let mut two = intent("staging", 60, now());
     two.scopes.insert("production".into());
     assert_eq!(a.mint(&two).err(), Some(ProviderError::NotIssued));
@@ -509,7 +639,9 @@ fn defeat_without_the_principal_check_the_broker_signs_a_wrong_account() {
     let fx = fx();
     let a = adapter(&fx.stg, "staging", "deploy-staging", Defeat::AnyPrincipal);
     // The honest test above asserts NotIssued. Here the broker signs it.
-    let i = a.issue_as(&intent("staging", 120, now()), Some("deploy-prod")).unwrap();
+    let i = a
+        .issue_as(&intent("staging", 120, now()), Some("deploy-prod"))
+        .unwrap();
     // Only the server's principals list still stops it.
     assert!(refused(&fx, &i));
 }
@@ -517,7 +649,12 @@ fn defeat_without_the_principal_check_the_broker_signs_a_wrong_account() {
 #[test]
 fn defeat_a_revoke_that_never_publishes_claims_confirmed_while_the_login_still_works() {
     let fx = fx();
-    let a = adapter(&fx.stg, "staging", "deploy-staging", Defeat::SkipPublishAndConfirm);
+    let a = adapter(
+        &fx.stg,
+        "staging",
+        "deploy-staging",
+        Defeat::SkipPublishAndConfirm,
+    );
     let i = a.issue(&intent("staging", 300, now())).unwrap();
     let r = a.revoke_report(&i.grant.handle, None);
     assert_eq!(r.new_auth, RevokeOutcome::Confirmed, "the lie");
@@ -530,12 +667,24 @@ fn defeat_a_revoke_that_never_publishes_claims_confirmed_while_the_login_still_w
 #[test]
 fn defeat_a_report_that_claims_the_session_ended_is_contradicted_by_the_open_session() {
     let fx = fx();
-    let a = adapter(&fx.stg, "staging", "deploy-staging", Defeat::ClaimTerminated);
+    let a = adapter(
+        &fx.stg,
+        "staging",
+        "deploy-staging",
+        Defeat::ClaimTerminated,
+    );
     let i = a.issue(&intent("staging", 300, now())).unwrap();
     let (up, mut open) = try_login(&fx, &i, "echo up; while true; do echo tick; sleep 1; done");
     assert_eq!(up.as_deref(), Some("up"));
     let r = a.revoke_report(&i.grant.handle, None);
-    assert!(r.remote_terminated, "the lie: the honest test asserts false");
-    assert_eq!(open.read_line().as_deref(), Some("tick"), "the session never ended");
+    assert!(
+        r.remote_terminated,
+        "the lie: the honest test asserts false"
+    );
+    assert_eq!(
+        open.read_line().as_deref(),
+        Some("tick"),
+        "the session never ended"
+    );
     open.close();
 }
