@@ -41,7 +41,6 @@ fn arr<const N: usize>(s: &str) -> [u8; N] {
 }
 
 fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let get = |k: &str| m.get(k).cloned().unwrap_or_else(|| panic!("missing {k}"));
     let seed_text = std::fs::read_to_string(get("--seed-file")).expect("seed");
     let issuer = ReceiptIssuer::from_seed(&arr::<32>(seed_text.trim()), arr(&get("--key-id")))
@@ -101,8 +100,7 @@ fn serve(m: &std::collections::HashMap<String, String>, socket: &str) {
         });
     }
     let _ = std::fs::remove_file(socket);
-    let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind");
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let listener = ccsd_peercred::bind_private(std::path::Path::new(socket)).expect("bind");
     println!("ready");
     let _ = VerifierServer::new(v, Some(keys)).serve(&listener);
 }

@@ -475,9 +475,7 @@ pub fn spawn(
     socket: &Path,
     allowed_uid: u32,
 ) -> std::io::Result<ServiceHandle> {
-    let _ = fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let listener = ccsd_peercred::bind_private(socket)?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
