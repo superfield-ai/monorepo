@@ -37,8 +37,9 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::audit::OUTCOME_ALLOWED_DEVELOPMENT_RESET;
 use crate::journal::{VAULT_IMPORT, VAULT_INIT, VAULT_RESTORE, VAULT_RETIRE};
+use crate::operator_seal::{self, OperatorSeal};
 use crate::policy::DeliveryMode;
-use crate::seal::SealBackend;
+use crate::seal::{DynSeal, SealBackend, SealError, SoftwareSeal};
 use crate::vault::{self, EntryState, SecretInfo, VAULT_FILE, VAULT_NEW_FILE};
 
 /// Fencing evidence kind recorded in the journal for the development exception.
@@ -168,13 +169,33 @@ pub struct RestoreReport {
     pub recovery: RecoveryReport,
 }
 
+/// Opens the configured seal: the operator seal service when `seal_service` is
+/// set, otherwise the software KEK. A service that cannot be reached is an
+/// error. Nothing falls back to a local key.
+pub(super) fn open_seal(cfg: &Config) -> Result<DynSeal, SealError> {
+    match &cfg.seal_service {
+        Some(sock) => {
+            let instance = operator_seal::load_instance(&cfg.dir, false)?;
+            Ok(Box::new(OperatorSeal::connect_unix(sock, instance)?))
+        }
+        None => Ok(Box::new(SoftwareSeal::open(&cfg.kek_dir)?)),
+    }
+}
+
+/// The service client for a crypto-erase, or `None` when it cannot be built.
+pub(super) fn open_seal_for_erase(cfg: &Config) -> Option<OperatorSeal> {
+    let sock = cfg.seal_service.as_ref()?;
+    let instance = operator_seal::load_instance(&cfg.dir, false).ok()?;
+    OperatorSeal::connect_unix(sock, instance).ok()
+}
+
 /// Verifies the vault against the journal. Called by `Runtime::open` before it
 /// journals anything.
 pub(super) fn load_vault(
     cfg: &Config,
     journaled: Option<(u64, [u8; 32])>,
     incarnation: u64,
-) -> Result<(Option<SoftwareSeal>, Option<Vault>), Refusal> {
+) -> Result<(Option<DynSeal>, Option<Vault>), Refusal> {
     let path = cfg.dir.join(VAULT_FILE);
     let newp = cfg.dir.join(VAULT_NEW_FILE);
     let Some((counter, hash)) = journaled else {
@@ -187,7 +208,7 @@ pub(super) fn load_vault(
         let _ = fs::remove_file(&newp);
         return Ok((None, None));
     };
-    let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+    let seal = open_seal(cfg).map_err(|e| vf(VaultFault::Seal(e)))?;
     #[cfg(test)]
     let defeat = cfg.defeat_vault_checks;
     #[cfg(not(test))]
@@ -315,16 +336,40 @@ impl Runtime {
             return Err(Refusal::Denied);
         }
         let now = g.now()?;
-        if g.vault.is_some() || SoftwareSeal::exists(&g.cfg.kek_dir) {
+        let exists = match g.cfg.seal_service {
+            Some(_) => g.cfg.dir.join(operator_seal::INSTANCE_FILE).exists(),
+            None => SoftwareSeal::exists(&g.cfg.kek_dir),
+        };
+        if g.vault.is_some() || exists {
             return Err(vf(VaultFault::Exists));
         }
-        let seal = SoftwareSeal::create(&g.cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
-        let kek_path = seal.path().to_path_buf();
+        let (seal, kek_path): (DynSeal, PathBuf) = match &g.cfg.seal_service {
+            Some(sock) => {
+                let seal = operator_seal::load_instance(&g.cfg.dir, true)
+                    .and_then(|id| OperatorSeal::connect_unix(sock, id))
+                    .and_then(|s| s.register(g.cfg.store_id, g.incarnation).map(|_| s))
+                    .map_err(|e| vf(VaultFault::Seal(e)));
+                let path = g.cfg.dir.join(operator_seal::INSTANCE_FILE);
+                match seal {
+                    Ok(s) => (Box::new(s), path),
+                    Err(e) => {
+                        let _ = fs::remove_file(path);
+                        return Err(e);
+                    }
+                }
+            }
+            None => {
+                let s =
+                    SoftwareSeal::create(&g.cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+                let path = s.path().to_path_buf();
+                (Box::new(s), path)
+            }
+        };
         let mut v = Vault::empty(g.cfg.store_id, g.incarnation, seal.epoch());
         // A store that already has a roster keeps it in the vault from the
         // first commit, so a restore of any backup comes up in team mode.
         v.team = g.team_anchor();
-        g.seal = Some(seal);
+        g.seal = Some(Box::new(seal));
         let r = g.commit_vault(
             v,
             VAULT_INIT,
@@ -710,6 +755,11 @@ impl Runtime {
             FencingEvidence::DevelopmentUnfenced => {}
         }
         // verified
+        // A restore rewraps every key under the next incarnation. The operator
+        // seal service does not rebind for a restore yet (ADR 0022).
+        if cfg.seal_service.is_some() {
+            return Err(vf(VaultFault::Unsupported));
+        }
         let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
         let bytes = vault::read_file(backup).map_err(vf)?;
         let (old, old_hash) = Vault::decode(&bytes, &seal).map_err(vf)?;
@@ -872,7 +922,7 @@ impl Runtime {
                 g.team.set_carried(roster);
                 g.policy = policy;
             }
-            g.seal = Some(seal);
+            g.seal = Some(Box::new(seal));
             g.commit_vault(
                 rewrapped.clone(),
                 VAULT_RESTORE,

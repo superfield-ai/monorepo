@@ -63,7 +63,7 @@ use crate::audit::{
 use crate::journal::{self, CloseReason, Durability, Event, Journal, JournalError, SessionRecord};
 use crate::latch::{Latch, LatchRecord, Scope};
 use crate::policy::{self, Denial, Mode, Policy, PolicyError};
-use crate::seal::SoftwareSeal;
+use crate::seal::DynSeal;
 use crate::vault::{Vault, VaultFault};
 
 #[path = "app_jwt.rs"]
@@ -191,6 +191,10 @@ pub struct Config {
     /// development seal. Defaults to `dir/kek`. Keep it out of backups of the
     /// vault.
     pub kek_dir: PathBuf,
+    /// Socket of the operator seal service (ADR 0022). When set, core keeps no
+    /// KEK: it wraps and unwraps through the service and never falls back to a
+    /// local key.
+    pub seal_service: Option<PathBuf>,
     /// Configured bounds per provider identity (ADR 0002). Core does not talk
     /// to a provider, so an identity with no entry cannot be minted for.
     pub providers: BTreeMap<String, crate::provider::ProviderCapabilities>,
@@ -410,6 +414,7 @@ impl Config {
             admins: BTreeSet::new(),
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
+            seal_service: None,
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
             pg_providers: BTreeSet::new(),
@@ -853,7 +858,7 @@ struct Inner {
     denied: HashSet<Scope>,
     high_water: u64,
     audit: AuditState,
-    seal: Option<SoftwareSeal>,
+    seal: Option<DynSeal>,
     vault: Option<Vault>,
     leases: HashMap<[u8; 16], provider_ops::Lease>,
     /// A vault write or authentication failed. All vault calls refuse until a

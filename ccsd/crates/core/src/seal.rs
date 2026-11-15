@@ -144,6 +144,36 @@ pub trait SealBackend {
     fn health(&self) -> Health;
 }
 
+/// A backend core holds behind a pointer: the software seal or the operator
+/// seal service client. Core never falls back from one to the other.
+pub type DynSeal = Box<dyn SealBackend + Send>;
+
+impl SealBackend for DynSeal {
+    fn capabilities(&self) -> Capabilities {
+        (**self).capabilities()
+    }
+    fn config_digest(&self) -> [u8; 32] {
+        (**self).config_digest()
+    }
+    fn epoch(&self) -> u64 {
+        (**self).epoch()
+    }
+    fn seal(&self, key: &[u8], binding: &Binding) -> Result<Vec<u8>, SealError> {
+        (**self).seal(key, binding)
+    }
+    fn unseal(
+        &self,
+        blob: &[u8],
+        binding: &Binding,
+        auth: &UnsealAuth,
+    ) -> Result<Zeroizing<Vec<u8>>, SealError> {
+        (**self).unseal(blob, binding, auth)
+    }
+    fn health(&self) -> Health {
+        (**self).health()
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only defeat switch: authenticate no binding at all. Shows what the
