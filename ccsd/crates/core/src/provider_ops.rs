@@ -32,8 +32,9 @@
 //!   restart a lease is known by digest only, and the broker holding the
 //!   handle must present it for revocation.
 //!
-//! Not implemented: `inspect` reconciliation of an unknown mint, rotation
-//! operations, any real provider adapter, and a wire message for any of this.
+//! Not implemented: `inspect` reconciliation of an unknown mint, any real
+//! provider adapter, and a wire message for any of this. Rotation is in
+//! `rotation_ops.rs`.
 //! A restore starts a new journal, so leases minted before the backup are not
 //! tracked after it.
 

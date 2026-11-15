@@ -86,6 +86,11 @@ pub enum Action {
     /// release"). `detail` is the digest of the secret's name, never the
     /// password or the hash.
     PasswordHashRelease = 27,
+    /// One step of a manual rotation job (ADR 0007): started, a provider
+    /// effect ordered, a step settled, or aborted, or the refusal. `session_id`
+    /// holds the job id and `detail` binds the job, both versions, the new
+    /// state and the deadline. Never a secret or a handle.
+    RotationStep = 28,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
