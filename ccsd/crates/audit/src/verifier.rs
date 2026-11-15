@@ -292,6 +292,23 @@ impl Verifier {
             done = n;
             self.verified.insert(stream, (done, prev));
         }
+        if done > upto {
+            // Already checked past `upto`: the answer is the hash of the record
+            // asked about, not of the newest one checked. The chain below
+            // `done` verified, and a record that differs now cannot carry a
+            // signature of the audit key. (Review finding.)
+            let obj = self.sink.read(stream, upto).map_err(Refusal::Sink)?;
+            let signed = split_object(&obj).ok_or(Refusal::Malformed { sequence: upto })?;
+            if !verify_es256(&key, &signed) {
+                return Err(Refusal::BadSignature { sequence: upto });
+            }
+            let rec = AuditRecord::decode(&signed.bytes)
+                .map_err(|_| Refusal::Malformed { sequence: upto })?;
+            if rec.sequence != upto || rec.stream_epoch != stream.epoch {
+                return Err(Refusal::WrongStream { sequence: upto });
+            }
+            return Ok(signed.hash());
+        }
         Ok(prev)
     }
 

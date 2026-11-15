@@ -154,3 +154,32 @@ fn a_crash_between_the_append_and_the_head_file_catches_up() {
     assert_eq!(svc.newest(STORE).unwrap().unwrap(), two);
     assert_eq!(svc.publish(&body(3)), Ok(3));
 }
+
+/// Review finding (ccsd-m5-independent-security-review): the service signed and
+/// retained any body it was handed, so a lower vault counter published after a
+/// higher one became the "newest" checkpoint and let a stale backup pass the
+/// freshness check. A publish must never move the counter or the incarnation back.
+#[test]
+fn a_publish_that_moves_the_counter_or_incarnation_back_is_refused() {
+    let root = scratch("ckpt-regress");
+    let svc = service(&root);
+    svc.publish(&body(5)).unwrap();
+    svc.publish(&body(6)).unwrap();
+    // A lower counter: the rollback.
+    assert_eq!(svc.publish(&body(2)), Err(CheckpointError::Stale));
+    // The same counter with another manifest: a fork.
+    let mut fork = body(6);
+    fork.manifest_hash = [0xee; 32];
+    assert_eq!(svc.publish(&fork), Err(CheckpointError::Invalid));
+    // The same body again is a retry and is accepted.
+    assert!(svc.publish(&body(6)).is_ok());
+    // A later incarnation may restart its counter lower: a restore does.
+    let mut later = body(3);
+    later.incarnation = 2;
+    assert!(svc.publish(&later).is_ok());
+    // The old incarnation may not publish a lower counter than the newest.
+    assert_eq!(svc.publish(&body(2)), Err(CheckpointError::Stale));
+    // The newest is what was last accepted, never the refused ones.
+    let n = svc.newest(STORE).unwrap().unwrap().checkpoint().unwrap();
+    assert_eq!((n.body.incarnation, n.body.vault_counter), (2, 3));
+}

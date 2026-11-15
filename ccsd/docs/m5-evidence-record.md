@@ -79,7 +79,7 @@ Completion evidence of plan row M5: all applicable P1 to P10 checks, two-host sh
 | Key rotation failure (D-06) | `core/tests/key_rotation_failure_process.rs:763` receipt key, `:1079` KEK, `:1154` kill during KEK rotation, `:1350` roster; defeat `retired receipt key` | Each key rotates alone, the retired one is refused, a kill leaves one valid vault. Not built: seal service KEK rotation, audit key rotation without a restart, a workload key across a restart (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`) | `core/src/vault_reseal.rs` |
 | Shard access and enrollment (D-01, D-02, D-04, D-08) | `core/tests/shard_access_enrollment_process.rs:556`, `:853`, `:967`, `:1149`, `:1173`; defeats same-identity and no-expiry | Two live shards with separate keys: cross-shard reuse fails. A cloned volume cannot unseal under a new identity. An expired or reused enrollment token is refused. Wrong shard, socket or audit destination is rejected | `core/src/operator_ops.rs`, `core/src/runtime.rs` |
 | Shard recovery (D-05, D-09) | `core/tests/shard_recovery_process.rs:695`, `:813`, `:1012`, `:1260`; defeat fallback key | A provisioning crash reconciles with no second writer. A replaced host activates only after fencing evidence. A lost seal backend, corrupt store, lost quorum or silent sink fails closed on that shard while the other continues | `core/src/fencing.rs`, `core/src/seal_client.rs` |
-| Independent security review | none | Not covered by a test. Tracked in `ccsd-m5-independent-security-review` | none |
+| Independent security review | `audit/tests/checkpoint.rs`, `audit/tests/sink_stall.rs`, `audit/tests/verifier.rs` (the review's reproduced findings) | An agent review, not a human audit, of commit `676103703`: [code-reviews/2026-11-15-m5-independent-security-review.md](code-reviews/2026-11-15-m5-independent-security-review.md). Three findings fixed, seven filed, one blocks M5 (`ccsd-m5-seal-client-authenticates-service`) | `core/src/operator_seal.rs`, `audit/src/checkpoint_service.rs` |
 | Complete release evidence in CI policy | `ci/ccsd-repro-check.sh` (hand-run) | The hook exists and the artifact test runs with the ccsd-core tests. No CI job runs the two-build check. Tracked in `ccsd-m5-ci-release-evidence-job` | `ci/ccsd-repro-check.sh` |
 
 ## P1 to P10 mapping
@@ -106,7 +106,7 @@ No check is marked not applicable. Every check that depends on a real isolation 
 - No real two-host network and no separate machines: partitions are SIGSTOP or a killed process, not a cut link.
 - No real object-lock sink and no separate administrative domain for the sink.
 - No real SPIFFE workload API, no real CI issuer, no real provider, no hardware approvers.
-- No independent security review (`ccsd-m5-independent-security-review`).
+- No human security review. The agent review of 15 November 2026 ([record](code-reviews/2026-11-15-m5-independent-security-review.md)) names what it did not read. Open findings: `ccsd-m5-seal-client-authenticates-service` (blocks M5), `ccsd-m5-erase-confirms-seal-revoke`, `ccsd-m5-ctl-restore-fencing-and-hardened-freshness`, `ccsd-m5-checkpoint-publisher-authentication`, `ccsd-m5-review-low-findings`.
 - No CI job runs the two-build reproducibility check (`ccsd-m5-ci-release-evidence-job`).
 - Open limits in key rotation (`ccsd-m5-key-rotation-gaps-service-kek-audit-key-workload-key`).
 
