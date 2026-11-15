@@ -63,6 +63,10 @@ pub struct AppState {
     /// The key join tickets are verified with (frames.md §4.1.1). With none,
     /// every join is refused.
     pub join_ticket_key: Option<JoinTicketKey>,
+    /// Origins (`scheme://host[:port]`) allowed to upgrade `/ws` besides the server's own (SUITE-3).
+    /// Set by the embedder when its app page is served from another port. Empty refuses every
+    /// cross-origin upgrade. No wildcard: an entry that is not an exact origin fails at boot.
+    pub allowed_origins: Vec<String>,
 }
 
 /// Inputs to [`build_app`]. `schema_json`/`capabilities_json` are parsed
@@ -79,6 +83,8 @@ pub struct BuildOpts {
     pub chord_dir: PathBuf,
     pub schema_json: Value,
     pub capabilities_json: Value,
+    /// Origins allowed to upgrade `/ws` besides the server's own. Empty by default (same-origin only).
+    pub allowed_origins: Vec<String>,
 }
 
 impl AppState {
@@ -94,6 +100,13 @@ impl AppState {
             hub: Hub::new(opts.base_spec, opts.doc_seed, opts.fixtures_dir),
             chord_dir: opts.chord_dir,
             join_ticket_key: opts.join_ticket_key,
+            allowed_origins: opts
+                .allowed_origins
+                .iter()
+                .map(|o| {
+                    normalize_origin(o).unwrap_or_else(|e| panic!("allowed origin {o:?}: {e}"))
+                })
+                .collect(),
         }
     }
 }
@@ -146,16 +159,39 @@ async fn validate_handler(State(state): State<Arc<AppState>>, Json(spec): Json<V
     Json(observed).into_response()
 }
 
-/// True when an upgrade carries no `Origin` (not a browser) or an `Origin` whose host:port equals the
-/// request's `Host`. Anything else is a cross-origin upgrade (SUITE-3) and is refused with a 403.
-fn origin_allowed(headers: &HeaderMap) -> bool {
+/// An allow-list entry in its compared form: an exact `scheme://host[:port]`, lowercased. A wildcard,
+/// a path, or a bare host is refused, so the list can never widen into "any origin".
+fn normalize_origin(origin: &str) -> Result<String, &'static str> {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return Err("must be scheme://host[:port]");
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        || authority.is_empty()
+        || !authority.chars().all(plain)
+    {
+        return Err("must be an exact origin with no wildcard or path");
+    }
+    Ok(origin.to_ascii_lowercase())
+}
+
+/// True when an upgrade carries no `Origin` (not a browser), an `Origin` whose host:port equals the
+/// request's `Host`, or an `Origin` the embedder listed in `allowed` (already normalized). Anything
+/// else is a cross-origin upgrade (SUITE-3) and is refused with a 403.
+fn origin_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+    let Some(origin) = origin.to_str().ok() else {
         return false;
     };
-    let Some(origin) = origin.to_str().ok() else {
+    if allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
         return false;
     };
     // `Origin` is `scheme://host[:port]`; compare its authority to `Host`, ignoring case.
@@ -168,7 +204,7 @@ async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if !origin_allowed(&headers) {
+    if !origin_allowed(&headers, &state.allowed_origins) {
         return (StatusCode::FORBIDDEN, "cross-origin upgrade refused").into_response();
     }
     ws.max_message_size(MAX_FRAME_BYTES)
@@ -360,4 +396,63 @@ pub async fn serve(
             .expect("axum server crashed");
     };
     Ok((addr, fut))
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn headers(origin: Option<&str>, host: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, host.parse().unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, o.parse().unwrap());
+        }
+        h
+    }
+
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| normalize_origin(e).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_listed_origin_is_allowed() {
+        let h = headers(Some("http://127.0.0.1:40481"), "127.0.0.1:43073");
+        assert!(origin_allowed(&h, &list(&["http://127.0.0.1:40481"])));
+        assert!(origin_allowed(&h, &list(&["HTTP://127.0.0.1:40481"])));
+    }
+
+    #[test]
+    fn an_unlisted_origin_is_refused() {
+        let h = headers(Some("http://evil.example"), "127.0.0.1:43073");
+        assert!(!origin_allowed(&h, &list(&["http://127.0.0.1:40481"])));
+    }
+
+    #[test]
+    fn the_empty_list_still_refuses_a_cross_port_origin() {
+        let h = headers(Some("http://127.0.0.1:40481"), "127.0.0.1:43073");
+        assert!(!origin_allowed(&h, &[]));
+    }
+
+    #[test]
+    fn same_origin_and_no_origin_are_allowed_with_an_empty_list() {
+        assert!(origin_allowed(&headers(Some("http://h:1"), "h:1"), &[]));
+        assert!(origin_allowed(&headers(None, "h:1"), &[]));
+    }
+
+    #[test]
+    fn a_wildcard_or_inexact_entry_is_refused_at_boot() {
+        for bad in [
+            "*",
+            "http://*",
+            "http://a.example/",
+            "a.example",
+            "http://a.example/x",
+        ] {
+            assert!(normalize_origin(bad).is_err(), "{bad}");
+        }
+    }
 }

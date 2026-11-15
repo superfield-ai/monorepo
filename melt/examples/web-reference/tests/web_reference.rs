@@ -109,7 +109,10 @@ fn copy_dist(name: &str) -> PathBuf {
 }
 
 async fn serve(server: Server) -> (String, oneshot::Sender<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on(TcpListener::bind("127.0.0.1:0").await.unwrap(), server).await
+}
+
+async fn serve_on(listener: TcpListener, server: Server) -> (String, oneshot::Sender<()>) {
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -157,7 +160,9 @@ async fn outside_service() -> (String, Arc<Mutex<Vec<String>>>, oneshot::Sender<
 const CHORD_TICKET_SECRET: &[u8; 32] = b"web-reference-test-chord-ticket!";
 
 /// A Chord server on the example's surface, as `chord-server` boots it with `CHORD_JOIN_TICKET_KEY_FILE`.
-async fn chord_server() -> String {
+///
+/// `app_origin` is the origin of the app page when it is served from another port. The server lists it, or refuses the upgrade.
+async fn chord_server(app_origin: Option<String>) -> String {
     let chord_dir = studio_dir().join("chord");
     let contract = Contract::load(&chord_dir).unwrap();
     let surface = Path::new(env!("CARGO_MANIFEST_DIR")).join("surface");
@@ -169,6 +174,7 @@ async fn chord_server() -> String {
         chord_dir,
         schema_json: contract.schema_json.clone(),
         capabilities_json: contract.capabilities_json.clone(),
+        allowed_origins: app_origin.into_iter().collect(),
     };
     let (addr, forever) = serve_chord("127.0.0.1", 0, opts).await.unwrap();
     tokio::spawn(forever);
@@ -245,7 +251,9 @@ struct Env {
 /// can be checked, which is enough for the sign-in tests.
 async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
     let (outside_url, outside_seen, stop_outside) = outside_service().await;
-    let chord_ws = chord_server().await;
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_origin = format!("http://{}", app_listener.local_addr().unwrap());
+    let chord_ws = chord_server(Some(app_origin)).await;
 
     let kms = Kms::new(vec![(1, [7u8; 32])]).unwrap();
     let envelope = kms
@@ -305,7 +313,7 @@ async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
             exporter.submit(melt_telemetry::model::Row::Span(s.to_row(&resource)));
         }));
     }
-    let (base, stop_app) = serve(server).await;
+    let (base, stop_app) = serve_on(app_listener, server).await;
     Env {
         base,
         app,
@@ -1026,7 +1034,7 @@ async fn a_viewer_claiming_editor_in_the_join_frame_is_bound_as_viewer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_with_no_ticket_cannot_send_an_op() {
-    let chord_ws = chord_server().await;
+    let chord_ws = chord_server(None).await;
     // A ticket signed with a key the Chord server does not hold.
     let forged = ChordTicketKey::new(&[1u8; 32]).unwrap().mint(
         "web-reference",
