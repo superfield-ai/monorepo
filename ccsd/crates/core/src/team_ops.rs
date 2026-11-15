@@ -91,6 +91,11 @@ struct Pending {
     /// rebuilt from the journal has none and expires on `expires_at`.
     deadline: Option<Instant>,
     target: String,
+    /// The canonical request bytes, for the approvers' list.
+    request: Vec<u8>,
+    /// The payload the request was made with. Memory only: a request rebuilt
+    /// from the journal has none, and the requester supplies it again.
+    payload: Vec<u8>,
 }
 
 impl Pending {
@@ -107,8 +112,19 @@ struct Consumed {
     outcome: ApprovalOutcome,
 }
 
+/// The requester id core binds into a request: the kernel UID of the peer that
+/// asked, as `uid:<N>`. An approver enrolled under that id cannot approve it.
+pub fn requester_of(uid: u32) -> String {
+    format!("uid:{uid}")
+}
+
 /// What an operator asks core to put in front of the approvers.
 #[derive(Debug, Clone)]
+///
+/// There is no requester field. Core derives the requester from the
+/// authenticated peer's kernel UID ([`requester_of`]), so the rule that a
+/// requester cannot approve its own request does not rest on a string the
+/// caller chose (crypto review finding 3).
 pub struct TeamRequestSpec {
     pub action: ApprovalAction,
     /// The secret path for an export. Fixed for a policy or roster change.
@@ -117,9 +133,15 @@ pub struct TeamRequestSpec {
     pub payload: Vec<u8>,
     /// Mandatory for an export, none otherwise.
     pub recipient_key_hash: Option<[u8; 32]>,
-    pub requester_id: String,
     /// Seconds the request stays valid, 1 to [`MAX_VALIDITY_SECS`].
     pub validity_secs: u64,
+}
+
+/// One pending request as the approvers see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRequest {
+    pub request: Vec<u8>,
+    pub payload: Vec<u8>,
 }
 
 /// What an authorized export ceremony records. No ciphertext: see the module
@@ -192,6 +214,8 @@ impl Replay {
                     expires_at: r.expires_at,
                     deadline: None,
                     target: r.target,
+                    request: request.clone(),
+                    payload: Vec::new(),
                 },
             );
             return Ok(());
@@ -367,7 +391,7 @@ impl Inner {
         }
         self.require_normal()?;
         let now = self.now()?;
-        if spec.payload.len() > MAX_APPROVAL_PAYLOAD || spec.requester_id.is_empty() {
+        if spec.payload.len() > MAX_APPROVAL_PAYLOAD {
             return Err(A(ApprovalFault::BadPayload));
         }
         if spec.validity_secs == 0 || spec.validity_secs > MAX_VALIDITY_SECS {
@@ -413,7 +437,7 @@ impl Inner {
             target_version,
             expected_base_hash,
             payload_hash: approval::hash(&spec.payload),
-            requester_id: spec.requester_id.clone(),
+            requester_id: requester_of(uid),
             requester_assurance: 0,
             policy_epoch: self.policy.as_ref().map_or(0, |p| p.policy_epoch),
             roster_epoch: self.team.roster.as_ref().map_or(0, |r| r.epoch),
@@ -441,6 +465,8 @@ impl Inner {
                 expires_at: request.expires_at,
                 deadline: Some(Instant::now() + Duration::from_secs(spec.validity_secs)),
                 target: request.target.clone(),
+                request: bytes.clone(),
+                payload: spec.payload.clone(),
             },
         );
         Ok(bytes)
@@ -724,7 +750,55 @@ impl Runtime {
         }
     }
 
-    /// The enrolled roster, if any.
+    /// The still-valid pending requests, oldest first, each with the payload
+    /// it was made with (empty for one rebuilt after a restart). Only a
+    /// configured administrator: the approver reads it to review and sign.
+    pub fn approval_pending(&self, uid: u32) -> Result<Vec<PendingRequest>, Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.admins.contains(&uid) {
+            return g.refuse(
+                uid,
+                AuditAction::TeamApproval,
+                [0; 16],
+                Refusal::Unauthorized,
+            );
+        }
+        let now = g.now()?;
+        g.drop_expired_pending(now);
+        let mut out: Vec<(u64, PendingRequest)> = g
+            .team
+            .pending
+            .values()
+            .filter_map(|p| {
+                let r = ApprovalRequest::decode(&p.request).ok()?;
+                Some((
+                    r.issued_at,
+                    PendingRequest {
+                        request: p.request.clone(),
+                        payload: p.payload.clone(),
+                    },
+                ))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.request.cmp(&b.1.request)));
+        Ok(out.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// The roster for the peer at `uid`: only a configured administrator.
+    pub fn roster_for(&self, uid: u32) -> Result<Option<Roster>, Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.admins.contains(&uid) {
+            return g.refuse(
+                uid,
+                AuditAction::TeamApproval,
+                [0; 16],
+                Refusal::Unauthorized,
+            );
+        }
+        Ok(g.team.roster.clone())
+    }
+
+    /// The enrolled roster, if any. No caller check: library use only.
     pub fn roster(&self) -> Result<Option<Roster>, Refusal> {
         Ok(self.guard()?.team.roster.clone())
     }
