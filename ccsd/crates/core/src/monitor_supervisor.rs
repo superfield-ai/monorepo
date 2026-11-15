@@ -58,6 +58,9 @@ pub enum SourceKind {
     File,
     /// A capture spool directory (`log_source::SpoolSource`).
     Spool,
+    /// The execution proxy's events over a Unix socket the monitor binds
+    /// (`proxy_receiver`). `path` is the socket.
+    Proxy,
 }
 
 impl SourceKind {
@@ -65,6 +68,7 @@ impl SourceKind {
         match self {
             SourceKind::File => "file",
             SourceKind::Spool => "spool",
+            SourceKind::Proxy => "proxy",
         }
     }
 }
@@ -158,7 +162,12 @@ pub fn spec_from_file(file: &str) -> Result<MonitorSpec, String> {
     let kind = match f.kind.as_str() {
         "file" => SourceKind::File,
         "spool" => SourceKind::Spool,
-        other => return Err(bad(format!("kind must be file or spool, got {other:?}"))),
+        "proxy" => SourceKind::Proxy,
+        other => {
+            return Err(bad(format!(
+                "kind must be file, spool or proxy, got {other:?}"
+            )))
+        }
     };
     for (name, p) in [
         ("path", Some(&f.path)),
