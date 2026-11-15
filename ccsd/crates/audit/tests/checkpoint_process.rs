@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 use ccsd_audit::sink::hex;
 use ccsd_core::checkpoint::{CheckpointSetup, RemoteCheckpointStore};
-use ccsd_core::policy::{Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
 use ccsd_core::runtime::{
     Config, FencingEvidence, Freshness, PriorLatch, Refusal, RestoreRequest, Runtime,
 };
@@ -54,12 +56,14 @@ impl Drop for Proc {
 }
 
 fn spawn(bin: &str, args: &[&str]) -> (Proc, Vec<String>) {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut r = BufReader::new(child.stdout.take().unwrap());
+    let mut p = Proc(
+        Command::new(bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut r = BufReader::new(p.0.stdout.take().unwrap());
     let mut lines = vec![];
     loop {
         let mut l = String::new();
@@ -68,7 +72,7 @@ fn spawn(bin: &str, args: &[&str]) -> (Proc, Vec<String>) {
         let done = l == "ready";
         lines.push(l);
         if done {
-            return (Proc(child), lines);
+            return (p, lines);
         }
     }
 }

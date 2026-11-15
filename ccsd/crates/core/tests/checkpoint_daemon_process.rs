@@ -19,7 +19,9 @@ use std::time::Duration;
 use ccsd_core::checkpoint::{
     read_request, write_reply, CheckpointBody, OP_PUBLISH, ST_OK, ST_UNAVAILABLE,
 };
-use ccsd_core::policy::{Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
 use ccsd_core::runtime::{Config, Runtime};
 
 const STORE: [u8; 16] = [0x62; 16];

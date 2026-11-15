@@ -986,11 +986,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     (Some(s), Some(k)) => Some((s, k, checkpoint_hardened)),
                     (None, None) if !checkpoint_hardened => None,
                     _ => {
-                        return Err(
-                            "--checkpoint-socket and --checkpoint-key go together, and \
+                        return Err("--checkpoint-socket and --checkpoint-key go together, and \
                              --checkpoint-hardened needs both"
-                                .into(),
-                        )
+                            .into())
                     }
                 },
                 #[cfg(feature = "test-defeat-fence-gate")]
@@ -1099,13 +1097,16 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
         cfg.defeat_rotation_log = s.defeat_rotation_log;
     }
     cfg.fencing = s.fencing;
-    cfg.checkpoint = s
-        .checkpoint
-        .map(|(sock, key, hardened)| ccsd_core::checkpoint::CheckpointSetup {
-            store: std::sync::Arc::new(ccsd_core::checkpoint::RemoteCheckpointStore::new(&sock)),
-            verifier_key: key,
-            hardened,
-        });
+    cfg.checkpoint =
+        s.checkpoint.map(
+            |(sock, key, hardened)| ccsd_core::checkpoint::CheckpointSetup {
+                store: std::sync::Arc::new(ccsd_core::checkpoint::RemoteCheckpointStore::new(
+                    &sock,
+                )),
+                verifier_key: key,
+                hardened,
+            },
+        );
     #[cfg(feature = "test-defeat-fence-gate")]
     {
         cfg.defeat_fence_gate = s.defeat_fence_gate;

@@ -83,7 +83,8 @@ impl CheckpointService {
     }
 
     fn head_path(&self, store_id: [u8; 16]) -> PathBuf {
-        self.head_dir.join(format!("{HEAD_FILE}.{}", hex(&store_id)))
+        self.head_dir
+            .join(format!("{HEAD_FILE}.{}", hex(&store_id)))
     }
 
     fn read_head(&self, store_id: [u8; 16]) -> Result<Option<(u64, [u8; 32])>, CheckpointError> {

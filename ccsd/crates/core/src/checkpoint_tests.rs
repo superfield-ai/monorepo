@@ -150,7 +150,12 @@ fn every_vault_commit_publishes_a_signed_checkpoint() {
     assert_eq!(last.manifest_hash, info.manifest_hash);
     assert_ne!(last.policy_hash, [0; 32]);
     assert_ne!(last.audit_head, [0; 32]);
-    assert!(s.chain.lock().unwrap().iter().all(|c| c.verify(&s.signer.public_key())));
+    assert!(s
+        .chain
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|c| c.verify(&s.signer.public_key())));
     // One more commit, one more checkpoint, with a higher counter.
     rt.import_secret(ADMIN, APP, "/app/db", 1, "prov-a", value(ROOT2))
         .unwrap();
@@ -182,7 +187,11 @@ fn a_backup_older_than_the_newest_checkpoint_is_refused_as_rolled_back() {
         .unwrap();
     let (t, c) = target(&e, &s, true);
     assert_eq!(
-        fault(Runtime::restore(c, &backup, request_with(Freshness::External))),
+        fault(Runtime::restore(
+            c,
+            &backup,
+            request_with(Freshness::External)
+        )),
         VaultFault::StaleBackup
     );
     assert!(!t.path("journal.log").exists());
@@ -196,7 +205,11 @@ fn no_reachable_checkpoint_refuses_and_never_claims_continuity() {
     s.down.store(true, AtomicOrdering::SeqCst);
     let (t, c) = target(&e, &s, true);
     assert_eq!(
-        fault(Runtime::restore(c, &backup, request_with(Freshness::External))),
+        fault(Runtime::restore(
+            c,
+            &backup,
+            request_with(Freshness::External)
+        )),
         VaultFault::CheckpointUnavailable
     );
     assert!(!t.path("journal.log").exists());
@@ -204,7 +217,11 @@ fn no_reachable_checkpoint_refuses_and_never_claims_continuity() {
     let empty = MemStore::new();
     let (_t, c) = target(&e, &empty, true);
     assert_eq!(
-        fault(Runtime::restore(c, &backup, request_with(Freshness::External))),
+        fault(Runtime::restore(
+            c,
+            &backup,
+            request_with(Freshness::External)
+        )),
         VaultFault::CheckpointUnavailable
     );
     // No store is configured at all.
@@ -213,7 +230,11 @@ fn no_reachable_checkpoint_refuses_and_never_claims_continuity() {
     std::fs::set_permissions(t2.path("kek"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::copy(e.path("kek/software.kek"), t2.path("kek/software.kek")).unwrap();
     assert_eq!(
-        fault(Runtime::restore(t2.cfg(), &backup, request_with(Freshness::External))),
+        fault(Runtime::restore(
+            t2.cfg(),
+            &backup,
+            request_with(Freshness::External)
+        )),
         VaultFault::CheckpointUnavailable
     );
     // A forged checkpoint (another key) is refused too.
@@ -223,7 +244,11 @@ fn no_reachable_checkpoint_refuses_and_never_claims_continuity() {
     s.down.store(false, AtomicOrdering::SeqCst);
     c.checkpoint.as_mut().unwrap().verifier_key = other.public_key();
     assert_eq!(
-        fault(Runtime::restore(c, &backup, request_with(Freshness::External))),
+        fault(Runtime::restore(
+            c,
+            &backup,
+            request_with(Freshness::External)
+        )),
         VaultFault::CheckpointUnavailable
     );
     drop(s2);
@@ -264,7 +289,11 @@ fn a_sink_put_back_to_an_older_state_is_stale_and_refuses_the_restore() {
     s.chain.lock().unwrap().pop();
     let (_t, c) = target(&e, &s, true);
     assert_eq!(
-        fault(Runtime::restore(c, &backup, request_with(Freshness::External))),
+        fault(Runtime::restore(
+            c,
+            &backup,
+            request_with(Freshness::External)
+        )),
         VaultFault::CheckpointUnavailable
     );
 }
