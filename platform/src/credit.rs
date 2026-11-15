@@ -1012,10 +1012,13 @@ mod tests {
         })
     }
 
+    /// Tells a provider's fixture that a token is a verified instrument.
+    type Verify = Box<dyn Fn(&str, &str)>;
+
     /// A payment provider and the means to play its side: make a token it verifies as one instrument.
     struct Pay {
         provider: Arc<dyn PaymentProvider>,
-        verify: Box<dyn Fn(&str, &str)>,
+        verify: Verify,
     }
 
     impl Pay {
