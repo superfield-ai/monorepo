@@ -63,7 +63,7 @@ fn pid(h: &Harness) -> u32 {
 
 #[test]
 fn a_monitor_killed_by_exact_pid_is_reported_down_at_once_and_started_again() {
-    let h = run("sleep 600", Duration::from_millis(300), Defeat::default());
+    let h = run("exec sleep 600", Duration::from_millis(300), Defeat::default());
     let first = pid(&h);
     assert_eq!(h.downs.load(Ordering::SeqCst), 0);
     // SAFETY: kill on the pid of the process this supervisor started.
@@ -93,7 +93,7 @@ fn a_monitor_that_exits_by_itself_is_also_reported_and_restarted() {
 #[test]
 fn defeat_run_without_the_down_report_a_killed_monitor_is_never_reported() {
     let h = run(
-        "sleep 600",
+        "exec sleep 600",
         Duration::from_millis(300),
         Defeat {
             no_down_report: true,
@@ -115,7 +115,7 @@ fn defeat_run_without_the_down_report_a_killed_monitor_is_never_reported() {
 
 #[test]
 fn stopping_the_supervisor_ends_the_monitor_and_starts_no_other() {
-    let h = run("sleep 600", Duration::from_millis(20), Defeat::default());
+    let h = run("exec sleep 600", Duration::from_millis(20), Defeat::default());
     let p = pid(&h);
     h.sup.stop();
     assert_eq!(h.sup.status("agent-log").unwrap().pid, None);
