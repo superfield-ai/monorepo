@@ -113,16 +113,6 @@ pub enum Action {
     MigrationAbort = 43,
     MigrationReceive = 44,
     MigrationActivate = 45,
-<<<<<<< HEAD
-    /// A retention receipt was ignored, or the acknowledged sequence advanced
-    /// (ADR 0011). `detail` binds the event kind and the sequence.
-    ReceiptRejected = 46,
-    /// The acknowledged sequence advanced on a verified receipt (ADR 0011).
-    ReceiptAdvanced = 47,
-    /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
-    /// is the development trust of the shipper's own acknowledgement.
-    ReceiptTrust = 48,
-=======
     /// A scheduled rotation's tick was refused for a reason only the tick
     /// produces ([`crate::runtime::ScheduleFault`], codes 140 to 144). The
     /// principal is the schedule's administrator. `session_id` holds the first
@@ -130,7 +120,15 @@ pub enum Action {
     /// actions 46 to 49 belong to other features. A step's own refusal is
     /// audited by the step.
     ScheduleRefused = 50,
->>>>>>> main
+    // Audit actions 51 to 53: receipts (ADR 0021).
+    /// A retention receipt was ignored, or the acknowledged sequence advanced
+    /// (ADR 0011). `detail` binds the event kind and the sequence.
+    ReceiptRejected = 51,
+    /// The acknowledged sequence advanced on a verified receipt (ADR 0011).
+    ReceiptAdvanced = 52,
+    /// The trust in acknowledgements, declared at start (ADR 0011). Outcome 1
+    /// is the development trust of the shipper's own acknowledgement.
+    ReceiptTrust = 53,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
