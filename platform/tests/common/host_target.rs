@@ -217,7 +217,6 @@ pub fn edge(h: &Host, t: &HostTarget, digest: &Digest, token: &Path, extra: &str
     )
 }
 
-
 /// Print the evidence line, and append it to the file `PLATFORM_HOST_TARGET_RECORD` names when that is set.
 pub fn record(line: &str) {
     println!("HOST-TARGET-RECORD {line}");

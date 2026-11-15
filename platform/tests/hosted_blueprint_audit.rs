@@ -43,8 +43,7 @@ use support::*;
 
 const SCENARIO: &str = "retired-in-normative-text";
 const PROFILE: &str = "blueprint-deterministic";
-const PRICES_JSON: &str =
-    r#"{"version":1,"currency":"USD","prices":[{"service":"audit","unit":"run","unit_price_minor":5}]}"#;
+const PRICES_JSON: &str = r#"{"version":1,"currency":"USD","prices":[{"service":"audit","unit":"run","unit_price_minor":5}]}"#;
 const RELEASE_AT: &str = "opt/blueprint-release";
 
 fn repo_root() -> PathBuf {
@@ -141,12 +140,20 @@ fn image_with_release(release: &Path, with_bun: bool) -> Image {
         let mut files: Vec<(PathBuf, String)> = vec![(bun.clone(), "usr/bin/bun".into())];
         let mut links: Vec<(String, String)> = Vec::new();
         for (printed, real) in libraries(&bun) {
-            let real_at = real.strip_prefix("/").unwrap().to_string_lossy().into_owned();
+            let real_at = real
+                .strip_prefix("/")
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             if !have.contains(&real_at) && !files.iter().any(|(_, at)| *at == real_at) {
                 files.push((real.clone(), real_at.clone()));
             }
             let by_name = through_top_link(&printed);
-            let by_name_at = by_name.strip_prefix("/").unwrap().to_string_lossy().into_owned();
+            let by_name_at = by_name
+                .strip_prefix("/")
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             if by_name_at != real_at && !have.contains(&by_name_at) {
                 links.push((by_name_at.clone(), relative_link(&by_name_at, &real_at)));
             }
@@ -302,7 +309,10 @@ fn push_fixture(t: &HostTarget, c: &Customer, work: &Path) -> String {
             .join("snapshot"),
         work,
     );
-    let git = |args: &[&str]| t.git(work, &c.token, args).unwrap_or_else(|e| panic!("{e}"));
+    let git = |args: &[&str]| {
+        t.git(work, &c.token, args)
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
     git(&["init", "-q", "-b", "main"]);
     git(&["add", "-A"]);
     git(&["commit", "-q", "--allow-empty", "-m", SCENARIO]);
@@ -410,14 +420,21 @@ fn a_blueprint_audit_through_the_hosted_public_api_returns_the_fixture_findings_
     let (s, result) = get(&t, &c, &format!("/v1/requests/{id}/results"));
     assert_eq!(s, 200, "{result}");
     assert_eq!(result["status"], "succeeded");
-    let (s, report) = get(&t, &c, &format!("/v1/requests/{id}/artifacts/blueprint-audit.json"));
+    let (s, report) = get(
+        &t,
+        &c,
+        &format!("/v1/requests/{id}/artifacts/blueprint-audit.json"),
+    );
     assert_eq!(s, 200, "{report}");
 
     // Its rule IDs and source locations are the hand labels, on the commit pushed over TLS, from the pinned release.
     assert_eq!(report["source"]["commit_sha"], commit.as_str());
     assert_eq!(report["blueprint"]["release_digest"], pin.as_str());
     assert_eq!(report["tenant_id"], c.tenant.as_str());
-    assert!(!report["tool"]["runtime"]["bun"].as_str().unwrap().is_empty());
+    assert!(!report["tool"]["runtime"]["bun"]
+        .as_str()
+        .unwrap()
+        .is_empty());
     let got: BTreeSet<_> = report["findings"]
         .as_array()
         .unwrap()
@@ -512,7 +529,10 @@ fn a_hosted_image_with_no_bun_is_refused_by_name_and_never_audits_with_empty_fin
         &[blueprint_edge(&h, &t, &digest, &token, &pin)],
     );
     // melt removes a failed new service's container, log included, so a watcher keeps what the edge printed.
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<PathBuf, String>::new()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+        PathBuf,
+        String,
+    >::new()));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
         let (seen, stop, root) = (seen.clone(), stop.clone(), h.root.join("containers"));
