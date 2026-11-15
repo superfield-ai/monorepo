@@ -653,7 +653,10 @@ impl LogSource for FileSource {
         }
         let lag_bytes = self.held_from(self.cursor) + unseen;
         let lag_secs = now.saturating_sub(self.last_progress_at);
-        if lag_bytes >= self.held_limit || (lag_bytes > 0 && lag_secs > self.lag_threshold_secs) {
+        if self.defeat != Defeat::IgnoreLag
+            && (lag_bytes >= self.held_limit
+                || (lag_bytes > 0 && lag_secs > self.lag_threshold_secs))
+        {
             return SourceHealth::Stale {
                 lag_bytes,
                 lag_secs,

@@ -39,7 +39,9 @@ import sys
 import tempfile
 import time
 
-RESULT = "^test {name} \\.\\.\\. (ok|FAILED|ignored)\\b"
+# A result line may follow another test's unfinished "test X ... " prefix on the same line
+# (a daemon helper sharing the piped stdout), so it starts a line or follows "... ".
+RESULT = "(?:^|\\.\\.\\. )test {name} \\.\\.\\. (ok|FAILED|ignored)\\b"
 
 
 def libtest_name(test):
@@ -218,6 +220,11 @@ def selftest():
         assert outcome_of("test a::b ... ok\ntest a::bc ... FAILED\n", "a::b") == "pass"
         assert outcome_of("test a::bc ... FAILED\n", "a::b") == "infra", "a prefix is not the test"
         assert outcome_of("test a::b ... FAILED\n", "a::b") == "fail"
+        glued = "test h ... test a::b ... ok\n"
+        assert outcome_of(glued, "a::b") == "pass", "a result glued to another test's prefix"
+        assert outcome_of("test h ... test a::b ... FAILED\n", "a::b") == "fail"
+        assert outcome_of("test h ... test a::bc ... ok\n", "a::b") == "infra", "a glued prefix is not the test"
+        assert outcome_of("test xa::b ... ok\n", "a::b") == "infra", "a name inside another word"
         json.dumps(receipt)
         os.environ.pop("FLAKE_GRADE_CARGO")
     print("flake-grade selftest: OK")

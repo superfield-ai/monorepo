@@ -76,6 +76,12 @@ pub struct OperatorConfig {
     /// operator socket is bound when this record is not empty, as well as when `ccsd` is present.
     #[serde(default)]
     pub controllers: BTreeMap<String, ControllerGrant>,
+    /// The reserved cgroup root under the delegated subtree: one plain name. Default `fastenv-wire`.
+    /// Every `serve` and `watchdog` on one root shares it, and a server's open-time recovery kills the
+    /// members of any `inc-` child that is not in its own journal. Two servers that run at once on one
+    /// host (parallel tests) therefore each need their own name.
+    #[serde(default)]
+    pub cgroup_root: Option<String>,
 }
 
 /// What one recorded controller's token may do, written by the operator. Every field but `ops` may be left
@@ -304,6 +310,9 @@ impl OperatorConfig {
             }
         };
         abs("state_dir", &self.state_dir)?;
+        if let Some(n) = &self.cgroup_root {
+            valid_cgroup_root(n)?;
+        }
         if let Some(p) = &self.launcher {
             abs("launcher", p)?;
         }
@@ -522,7 +531,29 @@ pub struct CgroupPlacement {
 /// Make the daemon's reserved cgroup root under this user's delegated subtree. Refused, by name, on a
 /// host with no delegation: there is no fallback that runs jobs outside a cgroup.
 pub fn delegated_placement() -> Result<CgroupPlacement, OpenRefusal> {
-    delegated_placement_named("fastenv-wire")
+    delegated_placement_named(DEFAULT_CGROUP_ROOT)
+}
+
+/// The reserved cgroup root when the operator config names none.
+pub const DEFAULT_CGROUP_ROOT: &str = "fastenv-wire";
+
+/// One plain name: letters, digits, dash and underscore. No slash, no dot, so it cannot climb or nest.
+fn valid_cgroup_root(name: &str) -> Result<(), OpenRefusal> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        refuse("operator config: cgroup_root must be one plain name of letters, digits, - and _")
+    }
+}
+
+/// The placement the operator config names: its `cgroup_root`, else the default.
+pub fn placement_for(cfg: &OperatorConfig) -> Result<CgroupPlacement, OpenRefusal> {
+    delegated_placement_named(cfg.cgroup_root.as_deref().unwrap_or(DEFAULT_CGROUP_ROOT))
 }
 
 /// As [`delegated_placement`], under the reserved root `name`. A throwaway server
@@ -677,7 +708,7 @@ pub fn open_on_host(cfg: &OperatorConfig) -> Result<(Arc<Server>, Vec<String>), 
     if unsafe { libc::getuid() } == 0 {
         return refuse("the wire server never runs as host root");
     }
-    let placement = delegated_placement()?;
+    let placement = placement_for(cfg)?;
     let boot = crate::launcher::barrier::host_boot_id()
         .map_err(|e| OpenRefusal(format!("boot id: {e}")))?;
     let launcher = launcher_for(cfg);
@@ -725,7 +756,7 @@ pub fn open_watchdog_on_host(
         return refuse("the domain watchdog never runs as host root: it runs as the daemon's uid");
     }
     cfg.check()?;
-    let placement = delegated_placement()?;
+    let placement = placement_for(cfg)?;
     let boot = crate::launcher::barrier::host_boot_id()
         .map_err(|e| OpenRefusal(format!("boot id: {e}")))?;
     let probe = Box::new(crate::recovery::LinuxProbe::new(
@@ -745,6 +776,20 @@ pub fn open_watchdog_on_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cgroup_root_is_one_plain_name() {
+        for good in ["fastenv-wire", "t_1-ab"] {
+            assert!(valid_cgroup_root(good).is_ok(), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b", "../x", "/x", "a.b", "a b"] {
+            assert!(valid_cgroup_root(bad).is_err(), "{bad}");
+        }
+        let mut cfg = OperatorConfig::parse(&base()).unwrap();
+        assert_eq!(cfg.cgroup_root, None);
+        cfg.cgroup_root = Some("../x".into());
+        assert!(cfg.check().is_err());
+    }
 
     #[test]
     fn the_watchdog_directory_is_the_one_the_server_enrolls_under() {
