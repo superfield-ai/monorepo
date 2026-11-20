@@ -1,10 +1,15 @@
 //! Quote grounding: is each quote the model returned a word-for-word substring of the source document?
 //!
-//! One normalization is applied, identically, to the source and to every quote: each run of Unicode whitespace
-//! (`char::is_whitespace`) becomes one space, and leading and trailing whitespace is trimmed. Nothing else is folded.
-//! Case, punctuation, curly versus straight quotes and Unicode composition forms all stay significant, so a changed
-//! word, a changed case or a smart-quote swap is ungrounded. A looser rule would let an altered quote pass as
-//! evidence.
+//! One fold is applied, identically, to the source and to every quote ([`normalize`]): each Latin ligature U+FB00 to
+//! U+FB06 becomes its plain letters (ff, fi, fl, ffi, ffl, st, st), and every Unicode whitespace character
+//! (`char::is_whitespace`) is removed. A PDF text layer often keeps ligatures and breaks lines where a model writes a
+//! space or none, so both sides are folded before the search. Nothing else is folded. Case, punctuation, curly versus
+//! straight quotes and Unicode composition forms all stay significant, so a changed word, a changed case, a changed
+//! accent or a smart-quote swap is ungrounded. A looser rule would let an altered quote pass as evidence.
+//!
+//! A grounded quote is reported as the byte range of the matched passage in the source the caller passed, not in the
+//! folded text: the fold keeps, for each byte it writes, the offset of the source character it came from. A match
+//! that starts or ends inside a ligature covers the whole ligature.
 //!
 //! The check is a pure function. It never rewrites the output and never drops a failing quote: every pointer gets
 //! an entry, and the caller decides what an ungrounded quote means.
@@ -64,9 +69,9 @@ impl fmt::Display for JsonPointer {
 /// Why a quote is not grounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UngroundedReason {
-    /// The normalized quote is not a substring of the normalized source.
+    /// The folded quote is not a substring of the folded source.
     NotFound,
-    /// The quote is empty after normalization.
+    /// The quote is empty after folding.
     Empty,
     /// The pointer selects something that is not a string (nor an array of them).
     NotAString,
@@ -76,8 +81,12 @@ pub enum UngroundedReason {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroundingEntry {
-    /// `offset` is the byte offset of the quote in the normalized source.
-    Grounded { pointer: JsonPointer, offset: usize },
+    /// `source[offset..end]` is the matched passage in the source the caller passed.
+    Grounded {
+        pointer: JsonPointer,
+        offset: usize,
+        end: usize,
+    },
     /// `quote` is the text that failed: the string as the model wrote it, the JSON of a non-string, or empty when
     /// the pointer selects nothing.
     Ungrounded {
@@ -91,10 +100,15 @@ pub enum GroundingEntry {
 impl fmt::Debug for GroundingEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GroundingEntry::Grounded { pointer, offset } => f
+            GroundingEntry::Grounded {
+                pointer,
+                offset,
+                end,
+            } => f
                 .debug_struct("Grounded")
                 .field("pointer", pointer)
                 .field("offset", offset)
+                .field("end", end)
                 .finish(),
             GroundingEntry::Ungrounded {
                 pointer,
@@ -139,25 +153,65 @@ impl GroundingReport {
     }
 }
 
-/// Collapse every run of Unicode whitespace to one space and trim both ends. Nothing else changes.
-pub fn normalize(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut pending_space = false;
-    for c in s.chars() {
-        if c.is_whitespace() {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(c);
-        }
-    }
-    out
+/// The plain letters of a Latin ligature U+FB00 to U+FB06, or `None` for any other character.
+fn ligature(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB05}' | '\u{FB06}' => "st",
+        _ => return None,
+    })
 }
 
-fn check_one(source: &str, pointer: JsonPointer, value: &Value, out: &mut Vec<GroundingEntry>) {
+/// The folded text of `s`, and for each byte of it the byte offset in `s` of the character it came from.
+fn fold(s: &str) -> (String, Vec<usize>) {
+    let mut key = String::with_capacity(s.len());
+    let mut from = Vec::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if c.is_whitespace() {
+            continue;
+        }
+        match ligature(c) {
+            Some(letters) => key.push_str(letters),
+            None => key.push(c),
+        }
+        from.resize(key.len(), i);
+    }
+    (key, from)
+}
+
+/// The key grounding compares: each Latin ligature U+FB00 to U+FB06 becomes its plain letters, and every Unicode
+/// whitespace character is removed. Nothing else changes.
+pub fn normalize(s: &str) -> String {
+    fold(s).0
+}
+
+/// The source folded once for every quote, with the map back to the caller's bytes.
+struct Folded<'a> {
+    source: &'a str,
+    key: String,
+    from: Vec<usize>,
+}
+
+impl Folded<'_> {
+    /// The byte range in the caller's source of the folded bytes `at..at + len`. A range that starts or ends inside
+    /// a ligature's letters widens to the whole ligature.
+    fn range(&self, at: usize, len: usize) -> (usize, usize) {
+        let last = self.from[at + len - 1];
+        let width = self.source[last..].chars().next().map_or(0, char::len_utf8);
+        (self.from[at], last + width)
+    }
+}
+
+fn check_one(
+    source: &Folded<'_>,
+    pointer: JsonPointer,
+    value: &Value,
+    out: &mut Vec<GroundingEntry>,
+) {
     match value {
         Value::String(quote) => {
             let q = normalize(quote);
@@ -168,8 +222,15 @@ fn check_one(source: &str, pointer: JsonPointer, value: &Value, out: &mut Vec<Gr
                     reason: UngroundedReason::Empty,
                 }
             } else {
-                match source.find(&q) {
-                    Some(offset) => GroundingEntry::Grounded { pointer, offset },
+                match source.key.find(&q) {
+                    Some(at) => {
+                        let (offset, end) = source.range(at, q.len());
+                        GroundingEntry::Grounded {
+                            pointer,
+                            offset,
+                            end,
+                        }
+                    }
                     None => GroundingEntry::Ungrounded {
                         pointer,
                         quote: quote.clone(),
@@ -190,7 +251,8 @@ fn check_one(source: &str, pointer: JsonPointer, value: &Value, out: &mut Vec<Gr
 /// Check every quote the pointers select against `source`. A pointer that selects an array checks each element and
 /// reports it under its own indexed pointer (`/quotes/0`, `/quotes/1`).
 pub fn check_quotes(source: &str, output: &Value, quote_paths: &[JsonPointer]) -> GroundingReport {
-    let normalized = normalize(source);
+    let (key, from) = fold(source);
+    let normalized = Folded { source, key, from };
     let mut entries = Vec::new();
     for p in quote_paths {
         match output.pointer(p.as_str()) {
