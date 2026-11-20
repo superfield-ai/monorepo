@@ -13,6 +13,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+/// Master keys by version, in file order. Each key is wiped when dropped.
+pub type MasterKeys = Vec<(u32, Zeroizing<[u8; KEY_LEN]>)>;
+
+/// One master key and its version.
+type VersionedKey = (u32, Zeroizing<[u8; KEY_LEN]>);
+
 #[derive(Debug)]
 pub enum KeyFileError {
     Io(std::io::Error),
@@ -101,7 +107,7 @@ pub fn parse(text: &str) -> Result<Vec<(u32, [u8; KEY_LEN])>, KeyFileError> {
 /// resolved first, then the resolved path is opened with `O_NOFOLLOW`, so a link swapped in after the resolution is
 /// refused. Every check (regular file, mode, owner) runs on the opened descriptor of the final file, so a link
 /// cannot make a loose file look safe. An empty file or a repeated version is refused as [`load`] refuses it.
-pub fn read(path: &Path) -> Result<Vec<(u32, Zeroizing<[u8; KEY_LEN]>)>, KeyFileError> {
+pub fn read(path: &Path) -> Result<MasterKeys, KeyFileError> {
     let resolved = fs::canonicalize(path)?;
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -129,7 +135,7 @@ pub fn read(path: &Path) -> Result<Vec<(u32, Zeroizing<[u8; KEY_LEN]>)>, KeyFile
     }
     let mut text = Zeroizing::new(String::new());
     file.read_to_string(&mut text)?;
-    let keys: Vec<(u32, Zeroizing<[u8; KEY_LEN]>)> = parse(&text)?
+    let keys: MasterKeys = parse(&text)?
         .into_iter()
         .map(|(v, k)| (v, Zeroizing::new(k)))
         .collect();
@@ -138,7 +144,7 @@ pub fn read(path: &Path) -> Result<Vec<(u32, Zeroizing<[u8; KEY_LEN]>)>, KeyFile
 }
 
 /// Refuse an empty key list or a repeated version, with the errors [`Kms::new`] gives.
-fn check_versions(keys: &[(u32, Zeroizing<[u8; KEY_LEN]>)]) -> Result<(), KeyFileError> {
+fn check_versions(keys: &[VersionedKey]) -> Result<(), KeyFileError> {
     if keys.is_empty() {
         return Err(KeyFileError::Kms(KmsError::NoKeys));
     }
@@ -158,8 +164,8 @@ pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
 }
 
 /// The text of a key file holding `keys`, lowest version first.
-fn body_of(keys: &[(u32, Zeroizing<[u8; KEY_LEN]>)]) -> Zeroizing<String> {
-    let mut sorted: Vec<&(u32, Zeroizing<[u8; KEY_LEN]>)> = keys.iter().collect();
+fn body_of(keys: &[VersionedKey]) -> Zeroizing<String> {
+    let mut sorted: Vec<&VersionedKey> = keys.iter().collect();
     sorted.sort_by_key(|(v, _)| *v);
     let mut body = Zeroizing::new(String::from(
         "# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n",
@@ -182,10 +188,7 @@ fn body_of(keys: &[(u32, Zeroizing<[u8; KEY_LEN]>)]) -> Zeroizing<String> {
 /// linked onto the target. A link fails when the target exists, so an existing key file is never replaced, even by a
 /// race. The temporary name is then removed and the directory synced, so the new entry is durable. A failure at any
 /// stage removes the temporary file, and the target appears whole or not at all.
-pub fn write_atomic(
-    path: &Path,
-    keys: &[(u32, Zeroizing<[u8; KEY_LEN]>)],
-) -> Result<(), KeyFileError> {
+pub fn write_atomic(path: &Path, keys: &[VersionedKey]) -> Result<(), KeyFileError> {
     write_atomic_with(path, keys, |_| Ok(()))
 }
 
@@ -193,7 +196,7 @@ pub fn write_atomic(
 /// inject a failure at that point.
 fn write_atomic_with(
     path: &Path,
-    keys: &[(u32, Zeroizing<[u8; KEY_LEN]>)],
+    keys: &[VersionedKey],
     before_link: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), KeyFileError> {
     check_versions(keys)?;
@@ -407,7 +410,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    fn keys_of(pairs: &[(u32, &str)]) -> Vec<(u32, Zeroizing<[u8; KEY_LEN]>)> {
+    fn keys_of(pairs: &[(u32, &str)]) -> MasterKeys {
         pairs
             .iter()
             .map(|(v, h)| (*v, Zeroizing::new(parse_key(h).unwrap())))

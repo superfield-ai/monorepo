@@ -37,6 +37,7 @@ use hkdf::Hkdf;
 use melt_auth::mnemonic::{self, MnemonicError};
 use melt_core::Redacted;
 use melt_cred::ccsd::{CcsdClient, CcsdError};
+use melt_cred::keyfile::MasterKeys;
 use melt_data::init::{
     databases, default_roles, run_through, Access, InitError, InitPlan, Rights, RoleSpec,
 };
@@ -361,14 +362,11 @@ fn previous_keys_of(cfg: &InitHost) -> Result<MasterKeys, InitHostError> {
     Ok(keys)
 }
 
-/// Master keys by version. Each key is wiped when dropped.
-type MasterKeys = Vec<(u32, Zeroizing<[u8; melt_cred::kms::KEY_LEN]>)>;
-
 /// Write the key file: every previous version plus the derived key at the epoch. No password is ever a file.
 fn write_files(
     cfg: &InitHost,
     entropy: &[u8; mnemonic::ENTROPY_LEN],
-    previous: &[(u32, Zeroizing<[u8; melt_cred::kms::KEY_LEN]>)],
+    previous: &MasterKeys,
 ) -> Result<Vec<PathBuf>, InitHostError> {
     let mut keys: MasterKeys = previous.iter().map(|(v, k)| (*v, k.clone())).collect();
     keys.push((cfg.epoch, derive(entropy, "kms-master", cfg.epoch)));
