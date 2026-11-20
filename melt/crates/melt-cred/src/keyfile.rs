@@ -13,6 +13,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+/// Master keys by version, in file order. Each key is wiped when dropped.
+pub type MasterKeys = Vec<(u32, Zeroizing<[u8; KEY_LEN]>)>;
+
+/// One master key and its version.
+type VersionedKey = (u32, Zeroizing<[u8; KEY_LEN]>);
+
 #[derive(Debug)]
 pub enum KeyFileError {
     Io(std::io::Error),
@@ -94,14 +100,14 @@ pub fn parse(text: &str) -> Result<Vec<(u32, [u8; KEY_LEN])>, KeyFileError> {
     Ok(keys)
 }
 
-/// Read and check a key file, then build a [`Kms`] from it.
+/// Read and check a key file, and return its keys in file order.
 ///
 /// A symlink to the file is followed, because melt-runtime's secret mount presents each key as one: a key is a link
 /// into a versioned directory, so a rotation swaps one link and a reader never sees half a file. The path is
 /// resolved first, then the resolved path is opened with `O_NOFOLLOW`, so a link swapped in after the resolution is
 /// refused. Every check (regular file, mode, owner) runs on the opened descriptor of the final file, so a link
-/// cannot make a loose file look safe.
-pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
+/// cannot make a loose file look safe. An empty file or a repeated version is refused as [`load`] refuses it.
+pub fn read(path: &Path) -> Result<MasterKeys, KeyFileError> {
     let resolved = fs::canonicalize(path)?;
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -129,8 +135,114 @@ pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
     }
     let mut text = Zeroizing::new(String::new());
     file.read_to_string(&mut text)?;
-    let keys = parse(&text)?;
-    Kms::new(keys).map_err(KeyFileError::Kms)
+    let keys: MasterKeys = parse(&text)?
+        .into_iter()
+        .map(|(v, k)| (v, Zeroizing::new(k)))
+        .collect();
+    check_versions(&keys)?;
+    Ok(keys)
+}
+
+/// Refuse an empty key list or a repeated version, with the errors [`Kms::new`] gives.
+fn check_versions(keys: &[VersionedKey]) -> Result<(), KeyFileError> {
+    if keys.is_empty() {
+        return Err(KeyFileError::Kms(KmsError::NoKeys));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (v, _) in keys {
+        if !seen.insert(*v) {
+            return Err(KeyFileError::Kms(KmsError::DuplicateVersion(*v)));
+        }
+    }
+    Ok(())
+}
+
+/// Read and check a key file, then build a [`Kms`] from it. The checks are those of [`read`].
+pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
+    let keys = read(path)?;
+    Kms::new(keys.iter().map(|(v, k)| (*v, **k)).collect()).map_err(KeyFileError::Kms)
+}
+
+/// The text of a key file holding `keys`, lowest version first.
+fn body_of(keys: &[VersionedKey]) -> Zeroizing<String> {
+    let mut sorted: Vec<&VersionedKey> = keys.iter().collect();
+    sorted.sort_by_key(|(v, _)| *v);
+    let mut body = Zeroizing::new(String::from(
+        "# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n",
+    ));
+    for (v, k) in sorted {
+        body.push_str(&v.to_string());
+        body.push(':');
+        for b in k.iter() {
+            body.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+            body.push(char::from(b"0123456789abcdef"[usize::from(b & 0x0f)]));
+        }
+        body.push('\n');
+    }
+    body
+}
+
+/// Write a new key file holding every one of `keys`, atomically. It never replaces a file that exists.
+///
+/// The keys go to a temporary file in the target's directory, created at mode 0600, which is synced and then hard
+/// linked onto the target. A link fails when the target exists, so an existing key file is never replaced, even by a
+/// race. The temporary name is then removed and the directory synced, so the new entry is durable. A failure at any
+/// stage removes the temporary file, and the target appears whole or not at all.
+pub fn write_atomic(path: &Path, keys: &[VersionedKey]) -> Result<(), KeyFileError> {
+    write_atomic_with(path, keys, |_| Ok(()))
+}
+
+/// [`write_atomic`] with `before_link` run on the synced temporary file just before it is linked. Tests use it to
+/// inject a failure at that point.
+fn write_atomic_with(
+    path: &Path,
+    keys: &[VersionedKey],
+    before_link: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), KeyFileError> {
+    check_versions(keys)?;
+    let name = path.file_name().ok_or_else(|| {
+        KeyFileError::Io(std::io::Error::other("the key file path names no file"))
+    })?;
+    let dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(d) => d.to_path_buf(),
+        None => std::path::PathBuf::from("."),
+    };
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(KeyFileError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{} exists, and a key file is never overwritten",
+                path.display()
+            ),
+        )));
+    }
+    let mut tag = [0u8; 8];
+    getrandom::fill(&mut tag)
+        .map_err(|e| KeyFileError::Io(std::io::Error::other(e.to_string())))?;
+    let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = dir.join(format!(".{}.tmp-{tag}", name.to_string_lossy()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    let body = body_of(keys);
+    let staged = f
+        .write_all(body.as_bytes())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            before_link(&tmp)
+        })
+        .and_then(|()| fs::hard_link(&tmp, path));
+    // The temporary name goes in every case: on success the target holds the file, on failure nothing should.
+    let removed = fs::remove_file(&tmp);
+    staged?;
+    removed?;
+    // Make the new directory entry durable too, so a crash cannot leave a key that is not in the directory.
+    fs::File::open(&dir).and_then(|d| d.sync_all())?;
+    Ok(())
 }
 
 /// Create a new key file holding one random master key at `version`. Fails if the file exists.
@@ -295,6 +407,99 @@ mod tests {
             fs::read_to_string(&g).unwrap(),
             "keys are random"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn keys_of(pairs: &[(u32, &str)]) -> MasterKeys {
+        pairs
+            .iter()
+            .map(|(v, h)| (*v, Zeroizing::new(parse_key(h).unwrap())))
+            .collect()
+    }
+
+    /// Every directory entry under `d`, sorted.
+    fn entries(d: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_write_holds_every_version_at_mode_0600() {
+        let d = scratch("atomic");
+        let f = d.join("master.keys");
+        write_atomic(&f, &keys_of(&[(2, HEX_B), (1, HEX_A)])).unwrap();
+        let m = fs::metadata(&f).unwrap();
+        assert_eq!(m.mode() & 0o777, 0o600);
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(m.uid(), unsafe { libc::geteuid() }, "owned by the caller");
+        let kms = load(&f).unwrap();
+        assert_eq!(kms.versions(), [1, 2]);
+        assert_eq!(kms.current_version(), 2);
+        let back = read(&f).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!((back[0].0, *back[0].1), (1, parse_key(HEX_A).unwrap()));
+        assert_eq!((back[1].0, *back[1].1), (2, parse_key(HEX_B).unwrap()));
+        assert_eq!(entries(&d), ["master.keys"], "no temporary file is left");
+        // A repeated version or no keys at all is refused, and nothing is written.
+        let g = d.join("other.keys");
+        assert!(matches!(
+            write_atomic(&g, &keys_of(&[(1, HEX_A), (1, HEX_B)])),
+            Err(KeyFileError::Kms(KmsError::DuplicateVersion(1)))
+        ));
+        assert!(matches!(
+            write_atomic(&g, &[]),
+            Err(KeyFileError::Kms(KmsError::NoKeys))
+        ));
+        assert_eq!(entries(&d), ["master.keys"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_atomic_write_leaves_no_target_and_no_temp_file() {
+        let d = scratch("atomic-fail");
+        let f = d.join("master.keys");
+        let mut seen = None;
+        let e = write_atomic_with(&f, &keys_of(&[(1, HEX_A), (2, HEX_B)]), |tmp| {
+            // The temporary file is whole and private when the failure strikes.
+            assert_eq!(fs::metadata(tmp).unwrap().mode() & 0o777, 0o600);
+            assert!(fs::read_to_string(tmp)
+                .unwrap()
+                .contains(&format!("2:{HEX_B}")));
+            seen = Some(tmp.to_path_buf());
+            Err(std::io::Error::other("injected"))
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("injected"), "{e}");
+        assert!(seen.is_some(), "the failure was injected after the write");
+        assert!(!f.exists(), "no target");
+        assert_eq!(entries(&d), Vec::<String>::new(), "no temporary file");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn atomic_write_refuses_an_existing_target() {
+        let d = scratch("atomic-exists");
+        let f = d.join("master.keys");
+        write(&f, &format!("1:{HEX_A}\n"), 0o600);
+        let before = fs::read(&f).unwrap();
+        let e = write_atomic(&f, &keys_of(&[(1, HEX_A), (2, HEX_B)])).unwrap_err();
+        assert!(e.to_string().contains("never overwritten"), "{e}");
+        assert_eq!(fs::read(&f).unwrap(), before, "the bytes are unchanged");
+        assert_eq!(entries(&d), ["master.keys"], "no temporary file");
+        // A target that appears after the check is still not replaced: the link refuses it.
+        let g = d.join("raced.keys");
+        let e = write_atomic_with(&g, &keys_of(&[(1, HEX_B)]), |_| fs::write(&g, "theirs"))
+            .unwrap_err();
+        assert!(
+            matches!(&e, KeyFileError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "{e}"
+        );
+        assert_eq!(fs::read_to_string(&g).unwrap(), "theirs");
+        assert_eq!(entries(&d), ["master.keys", "raced.keys"]);
         let _ = fs::remove_dir_all(&d);
     }
 }

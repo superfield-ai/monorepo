@@ -150,6 +150,16 @@ impl Kms {
             .expect("at least one key")
     }
 
+    /// Every master key version this KMS holds, lowest first. Never a key.
+    pub fn versions(&self) -> Vec<u32> {
+        self.masters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Add a master key with a higher version. Older versions stay readable, so old ciphertext still opens.
     pub fn rotate(&self, version: u32, key: [u8; KEY_LEN]) -> Result<(), KmsError> {
         let mut m = self.masters.lock().unwrap_or_else(|p| p.into_inner());
