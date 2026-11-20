@@ -6,7 +6,10 @@
 //! `ccsd` (a client for the CCSD `ccsd` daemon: P-256 key create, inspect, and sign over its socket). It links `ccsd-protocol` for the wire format.
 //! `lease` (scoped, short-lived leases on secrets held sealed under the KMS, bound to a kernel uid, with expiry and
 //! revoke) and `socket` (the local Unix socket that serves leases and identifies each peer by `SO_PEERCRED`).
-//! Not built yet: a durable audit log, Vault and Bitwarden import.
+//! The socket hands one `AuditRecord` per request to a fallible `AuditSink` before each reply, and fails ISSUE and
+//! READ closed when the sink errs. melt-cred keeps no audit store itself: `melt deploy scheduler` supplies a
+//! durable hash-chained file (`melt-cli/src/replica_credentials.rs`, `LeaseAuditLog`).
+//! Not built yet: a durable audit log of melt-cred's own, Vault and Bitwarden import.
 
 pub mod assembly;
 pub mod ccsd;

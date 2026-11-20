@@ -35,12 +35,17 @@
 //! (feature `melt-deploy-replica-lease-socket-on-provider-volume`). With a lease volume the sockets are bound in
 //! its `volume_dir`, each create mounts the volume read-only at its `path`, and `MELT_CRED_SOCKET` names
 //! `<path>/<seq>.sock`. Every replica sees the whole directory; the peer gate above keeps each off the others'.
+//!
+//! Every request on every replica's socket, and every peer the gate refuses, appends one line to
+//! `<state_dir>/cred/lease-audit.jsonl` before the reply (feature `melt-deploy-scheduler-lease-audit-durable-sink`,
+//! [`LeaseAuditLog`]). The file is mode 0600, each line is fsynced, and each names the SHA-256 of the line before
+//! it, across restarts. A line names no secret. When a line cannot be written the socket fails closed.
 
 use fastenv::backend::IncarnationId;
 use fastenv::reservations::Replica;
 use melt_cred::kms::{Kms, KEY_LEN};
 use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
-use melt_cred::socket::{LeaseServer, ServerHandle, ServerOptions};
+use melt_cred::socket::{AuditRecord, LeaseServer, ServerHandle, ServerOptions};
 use melt_runtime::scheduler_launcher::ReplicaCredentials;
 // SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this use to change (see the melt-worker line in Cargo.toml).
 use melt_worker::transport::{QuicControllerClient, WorkerScope};
@@ -290,6 +295,87 @@ pub fn pid_descends_from(pid: u32, root: u32) -> bool {
     false
 }
 
+/// The `prev_sha256` of the first line of a lease audit file.
+pub const AUDIT_GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The lease audit file of one scaled service: one JSON line per lease socket request, hash-chained, fsynced.
+///
+/// Each line holds `time_unix_ms`, `replica`, `incarnation`, `pid`, `uid`, `op`, `scope`, `lease`, `ttl_secs`,
+/// `outcome` and `prev_sha256`, the hex SHA-256 of the previous line's bytes without its newline
+/// ([`AUDIT_GENESIS`] for the first). It never holds a secret, a certificate or a key: [`AuditRecord`] carries none.
+pub struct LeaseAuditLog {
+    /// The open file and the hash of its last line. One writer at a time keeps the chain whole.
+    state: Mutex<(std::fs::File, String)>,
+}
+
+impl LeaseAuditLog {
+    /// Open `path` for append, mode 0600, and continue the chain from its last line.
+    pub fn open(path: &Path) -> Result<LeaseAuditLog, String> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let err = |e: std::io::Error| format!("lease audit {}: {e}", path.display());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(err)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
+        let text = std::fs::read(path).map_err(err)?;
+        let prev = text
+            .split(|b| *b == b'\n')
+            .rfind(|l| !l.is_empty())
+            .map_or_else(|| AUDIT_GENESIS.to_owned(), sha256_hex);
+        Ok(LeaseAuditLog {
+            state: Mutex::new((file, prev)),
+        })
+    }
+
+    /// Append one record of `replica`'s socket and fsync it. On `Err` the file is cut back to where it was, so the
+    /// chain stays whole, and the caller fails the request closed.
+    pub fn append(&self, replica: &str, incarnation: &str, r: &AuditRecord) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let time_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let line = json!({
+            "time_unix_ms": time_unix_ms,
+            "replica": replica,
+            "incarnation": incarnation,
+            "pid": r.pid,
+            "uid": r.uid,
+            "op": r.op,
+            "scope": r.scope,
+            "lease": r.lease,
+            "ttl_secs": r.ttl_secs,
+            "outcome": r.outcome,
+            "prev_sha256": g.1,
+        })
+        .to_string();
+        let (file, prev) = &mut *g;
+        let before = file.metadata()?.len();
+        let written = file
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| file.sync_data());
+        if let Err(e) = written {
+            let _ = file.set_len(before);
+            return Err(e);
+        }
+        *prev = sha256_hex(line.as_bytes());
+        Ok(())
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// One incarnation's enrollment, as kept on disk. It holds no key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enrolled {
@@ -307,6 +393,8 @@ pub struct QueueReplicaCredentials {
     /// With a lease volume: the volume's name and the path each replica mounts it at, read-only.
     in_job: Option<(String, String)>,
     record: PathBuf,
+    /// Every replica socket's audit lines, `<state_dir>/cred/lease-audit.jsonl`.
+    audit: Arc<LeaseAuditLog>,
     uid: u32,
     /// Names the process each incarnation's socket admits. `None` on a provider that cannot, which refuses secrets.
     binding: Option<Arc<dyn ReplicaProcessBinding>>,
@@ -327,7 +415,8 @@ pub struct QueueReplicaCredentials {
 impl QueueReplicaCredentials {
     /// `state_dir` is the scaled service's scheduler directory. The sockets go under `<state_dir>/cred`, mode
     /// 0700, and the record is `<state_dir>/credentials.json`, read back so a restarted scheduler can still
-    /// revoke what an earlier one enrolled.
+    /// revoke what an earlier one enrolled. The lease audit file is `<state_dir>/cred/lease-audit.jsonl`, opened
+    /// here so a scheduler that cannot write it does not start.
     pub fn new(
         ca: WorkerCa,
         enroller: Arc<dyn Enroller>,
@@ -341,6 +430,7 @@ impl QueueReplicaCredentials {
             .map_err(|e| format!("cannot create {}: {e}", socket_dir.display()))?;
         std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot restrict {}: {e}", socket_dir.display()))?;
+        let audit = Arc::new(LeaseAuditLog::open(&socket_dir.join("lease-audit.jsonl"))?);
         let record = state_dir.join("credentials.json");
         let on_disk: BTreeMap<String, (String, String)> = match std::fs::read(&record) {
             Ok(b) => serde_json::from_slice(&b)
@@ -368,6 +458,7 @@ impl QueueReplicaCredentials {
             socket_dir,
             in_job: None,
             record,
+            audit,
             uid: own_uid()?,
             binding: None,
             secrets: BTreeMap::new(),
@@ -439,6 +530,12 @@ impl QueueReplicaCredentials {
     pub fn defeat_skip_enrollment(&self) {
         self.skip_enrollment
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The lease audit file every replica socket of this service writes.
+    #[cfg(test)]
+    pub fn audit_path(&self) -> PathBuf {
+        self.record.with_file_name("cred").join("lease-audit.jsonl")
     }
 
     /// The socket of one replica: `<state_dir>/cred/<seq>.sock`, from the replica ID's last part.
@@ -514,9 +611,14 @@ impl QueueReplicaCredentials {
                 .put(&secret_scope(name), &bytes)
                 .map_err(|e| format!("secret {name}: lease store: {e:?}"))?;
         }
+        // Every request is recorded before its reply, under this replica and incarnation.
+        let (audit, replica_id, audit_inc) =
+            (Arc::clone(&self.audit), replica.id.clone(), inc.to_owned());
         let mut server = LeaseServer::bind(&path, Arc::new(store), ServerOptions::default())
             .map_err(|e| format!("cannot bind {}: {e}", path.display()))?
-            .with_log(Arc::new(|_: &str| {}));
+            .with_audit(Arc::new(move |r: &AuditRecord| {
+                audit.append(&replica_id, &audit_inc, r)
+            }));
         #[cfg(test)]
         let gated = !self
             .skip_process_gate
@@ -655,6 +757,228 @@ impl ReplicaCredentials for QueueReplicaCredentials {
 #[cfg(test)]
 mod tests {
     use super::{civil, pid_descends_from, secret_name_refusals, secret_scope, secret_scope_env};
+    use super::{
+        Enroller, QueueReplicaCredentials, ReplicaProcessBinding, WorkerCa, AUDIT_GENESIS,
+        CRED_SCOPE,
+    };
+    use fastenv::backend::{DeploymentId, Generation, IncarnationId, Scope, ServiceId};
+    use fastenv::reservations::{Replica, ReplicaState};
+    use melt_cred::socket::LeaseClient;
+    use melt_runtime::scheduler_launcher::ReplicaCredentials;
+    use melt_worker::transport::WorkerScope;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const MODEL_KEY: &[u8] = b"sk-audit-canary-6d1f09b2e7";
+
+    struct NoEnroll;
+    impl Enroller for NoEnroll {
+        fn enroll(&self, _: &WorkerScope, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn revoke(&self, _: &WorkerScope, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Every incarnation's root is this test process, so the test is each replica's process.
+    struct ThisProcess;
+    impl ReplicaProcessBinding for ThisProcess {
+        fn root_pid(&self, _: &str) -> Option<u32> {
+            Some(std::process::id())
+        }
+    }
+
+    /// A short state directory, so the socket path stays under 108 bytes.
+    fn state_dir() -> crate::scheduler_wiring::tests::Dir {
+        crate::scheduler_wiring::tests::tmp("mra")
+    }
+
+    fn worker_ca() -> WorkerCa {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let cert = p.self_signed(&key).unwrap();
+        WorkerCa::from_pem(&cert.pem(), &key.serialize_pem(), &cert.pem()).unwrap()
+    }
+
+    /// The production credentials over `state`, with one named secret read from a host file there.
+    fn creds(state: &Path) -> QueueReplicaCredentials {
+        let host = state.join("model-key");
+        std::fs::write(&host, MODEL_KEY).unwrap();
+        QueueReplicaCredentials::new(worker_ca(), Arc::new(NoEnroll), "tenant_a", "render", state)
+            .unwrap()
+            .with_process_binding(Arc::new(ThisProcess))
+            .with_secrets(BTreeMap::from([("model-key".to_owned(), host)]))
+            .unwrap()
+    }
+
+    fn replica(seq: u32) -> Replica {
+        Replica {
+            id: format!("shop/render/{seq}"),
+            scope: Scope {
+                deployment_id: DeploymentId::parse("shop").unwrap(),
+                service_id: ServiceId::parse("render").unwrap(),
+            },
+            generation: Generation::new(1).unwrap(),
+            epoch: 1,
+            state: ReplicaState::Running,
+            incarnation: None,
+            memory_bytes: 0,
+            pids: 0,
+        }
+    }
+
+    fn incarnation(n: u8) -> IncarnationId {
+        IncarnationId::parse(&format!("00000000-0000-4000-8000-0000000000{n:02x}")).unwrap()
+    }
+
+    /// Issue, read and revoke one lease of each scope on `socket`. Returns the bytes read.
+    fn lease_each(socket: &Path) -> Vec<Vec<u8>> {
+        let mut c = LeaseClient::connect(socket).unwrap();
+        let mut out = Vec::new();
+        for scope in [CRED_SCOPE, "secret/model-key"] {
+            let g = c.issue(scope, Duration::from_secs(30)).unwrap();
+            out.push(c.read(&g.id).unwrap().expose().to_vec());
+            c.revoke(&g.id).unwrap();
+        }
+        out
+    }
+
+    fn lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn sha256_hex(s: &str) -> String {
+        super::sha256_hex(s.as_bytes())
+    }
+
+    /// Feature `melt-deploy-scheduler-lease-audit-durable-sink`. The production credentials with a real lease
+    /// socket and a real audit file under a temp state dir: each ISSUE, READ and REVOKE lands one line naming the op,
+    /// the scope or lease, the kernel uid and pid, the replica and incarnation, and the outcome. No line holds the
+    /// certificate bundle, its key, or the named secret's bytes. The file is mode 0600. Defeat run: the discard sink
+    /// put back in `serve` leaves the file empty and this test fails on the line count.
+    #[test]
+    fn each_lease_request_lands_one_audit_line() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = state_dir();
+        let c = creds(&dir.0);
+        let (r, inc) = (replica(1), incarnation(1));
+        c.enroll(&r, &inc).unwrap();
+        let socket = c.socket_for(&r).unwrap();
+        let read = lease_each(&socket);
+        assert_eq!(read[1], MODEL_KEY);
+        let path = c.audit_path();
+        assert_eq!(path, dir.0.join("cred/lease-audit.jsonl"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let lines = lines(&path);
+        assert_eq!(lines.len(), 6, "one line per request: {lines:?}");
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = u64::from(unsafe { libc::getuid() });
+        let recs: Vec<Value> = lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ops: Vec<&str> = recs.iter().map(|v| v["op"].as_str().unwrap()).collect();
+        assert_eq!(ops, ["issue", "read", "revoke", "issue", "read", "revoke"]);
+        for (i, v) in recs.iter().enumerate() {
+            assert_eq!(v["uid"], uid, "{v}");
+            assert_eq!(v["pid"], u64::from(std::process::id()), "{v}");
+            assert_eq!(v["replica"], "shop/render/1", "{v}");
+            assert_eq!(v["incarnation"], inc.as_str(), "{v}");
+            assert_eq!(v["outcome"], "ok", "{v}");
+            assert!(v["time_unix_ms"].as_u64().unwrap() > 0, "{v}");
+            // The issue names its scope and the lease it granted; the read and revoke name that lease.
+            let issue = &recs[i / 3 * 3];
+            assert_eq!(v["lease"], issue["lease"], "{v}");
+            assert!(v["lease"].as_str().is_some_and(|l| !l.is_empty()), "{v}");
+        }
+        assert_eq!(recs[0]["scope"], CRED_SCOPE);
+        assert_eq!(recs[0]["ttl_secs"], 30);
+        assert_eq!(recs[3]["scope"], "secret/model-key");
+
+        // No secret: the bundle, its fields, the named secret, raw or base64url.
+        let bundle: Value = serde_json::from_slice(&read[0]).unwrap();
+        let mut needles: Vec<Vec<u8>> = vec![read[0].clone(), MODEL_KEY.to_vec()];
+        for k in ["cert_pem", "key_pem"] {
+            needles.push(bundle[k].as_str().unwrap().as_bytes().to_vec());
+        }
+        for n in needles.clone() {
+            needles.push(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(&n)
+                    .into_bytes(),
+            );
+        }
+        let hay = std::fs::read(&path).unwrap();
+        for n in &needles {
+            assert!(
+                !hay.windows(n.len()).any(|w| w == n.as_slice()),
+                "a secret is in the audit file"
+            );
+        }
+        for word in ["PRIVATE KEY", "BEGIN"] {
+            assert!(!String::from_utf8_lossy(&hay).contains(word), "{word}");
+        }
+    }
+
+    /// Feature `melt-deploy-scheduler-lease-audit-durable-sink`. Each line names the SHA-256 of the line before it
+    /// (the first names the genesis hash), and a restarted `QueueReplicaCredentials` over the same state dir
+    /// appends to the same file and continues the chain.
+    #[test]
+    fn the_audit_chain_survives_a_restart() {
+        let dir = state_dir();
+        {
+            let c = creds(&dir.0);
+            c.enroll(&replica(1), &incarnation(1)).unwrap();
+            lease_each(&c.socket_for(&replica(1)).unwrap());
+            c.revoke(&replica(1), &incarnation(1)).unwrap();
+        }
+        let before = lines(&dir.0.join("cred/lease-audit.jsonl"));
+        assert_eq!(before.len(), 6, "{before:?}");
+        // The restart: a new process's credentials over the same state dir.
+        let c = creds(&dir.0);
+        c.enroll(&replica(2), &incarnation(2)).unwrap();
+        lease_each(&c.socket_for(&replica(2)).unwrap());
+        let all = lines(&c.audit_path());
+        assert_eq!(all.len(), 12, "{all:?}");
+        assert_eq!(
+            &all[..6],
+            &before[..],
+            "the earlier lines are kept as written"
+        );
+        let mut prev = AUDIT_GENESIS.to_owned();
+        for l in &all {
+            let v: Value = serde_json::from_str(l).unwrap();
+            assert_eq!(v["prev_sha256"], prev.as_str(), "{l}");
+            prev = sha256_hex(l);
+        }
+        let first_after: Value = serde_json::from_str(&all[6]).unwrap();
+        assert_eq!(first_after["replica"], "shop/render/2");
+        assert_eq!(first_after["incarnation"], incarnation(2).as_str());
+        // A line edited after the fact breaks the chain at the next line.
+        let mut forged = all.clone();
+        forged[2] = forged[2].replace("\"op\":\"revoke\"", "\"op\":\"read\"");
+        assert_ne!(forged[2], all[2]);
+        let v: Value = serde_json::from_str(&forged[3]).unwrap();
+        assert_ne!(v["prev_sha256"], sha256_hex(&forged[2]).as_str());
+    }
 
     #[test]
     fn a_pid_descends_from_itself_and_its_parent_and_not_from_a_sibling() {
