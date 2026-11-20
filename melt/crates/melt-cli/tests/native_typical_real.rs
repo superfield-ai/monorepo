@@ -161,6 +161,10 @@ pub fn grant_for_spec(spec: &Value) -> Grant {
             if let Some(v) = w["volumes"].as_object() {
                 mounts.extend(v.keys().cloned());
             }
+            // Each replica's create mounts the scaled service's lease volume read-only.
+            if let Some(v) = w["lease_volume"]["volume"].as_str() {
+                mounts.insert(v.to_owned());
+            }
         }
     }
     if spec.get("queue_api").is_some() {
@@ -670,6 +674,7 @@ fn the_deploy_grant_covers_every_name_the_typical_profile_sends() {
         assert!(g.endpoints.contains(e), "{e}");
     }
     assert!(g.mounts.contains("pgdata"));
+    assert!(g.mounts.contains("worker-lease"));
 }
 
 #[test]

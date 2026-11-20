@@ -15,7 +15,9 @@ profile on the native provider". The wrapper is melt/scripts/native-real-env.sh;
   itself up. So the digests depend on the host's uid and gid, and are written into the spec, never committed.
 - secrets/<name>: random secret files, mode 0400, made fresh by this script. No secret is committed.
 - volumes/: the operator volume registry (version 1) with the `pgdata` volume, owned by the first deploy's
-  principal and scoped to `typical/postgres`. `reset-volumes OUT` makes it empty again before a run.
+  principal and scoped to `typical/postgres`, and the shared read-only `worker-lease` volume the scaled worker's
+  lease sockets are bound in (`lease_volume.volume_dir` is its data directory). `reset-volumes OUT` makes them
+  empty again before a run.
 - pki/: a throwaway CA, the queue API's server identity (api.pem, api.key, for api.internal) and the deploy
   controller's identity (ctl.pem, ctl.key), made with openssl. The test starts the queue API with them.
 - typical.yaml: the fixture tests/fixtures/native/typical-app.yaml with the built images, the secret files,
@@ -58,6 +60,8 @@ POLICY_REVISION = 1
 # The one principal the test enrolls every `melt deploy` as (native_typical_real.rs, `DEPLOY_PRINCIPAL`). The
 # deployer reuses its persisted session, and the server refuses a session another principal opened.
 DEPLOY_PRINCIPAL = "melt-deploy"
+# The scaled worker's lease volume, as the fixture names it (`lease_volume.volume`).
+LEASE_VOLUME = "worker-lease"
 SECRETS = ["db_admin_password", "db_password", "session_key"]
 # Job-side ports. The postgres job listens on 6543 and the api on 8080 (the fixture's health checks). An
 # egress listener inside a job must not be another endpoint's job port, so the seed reaches postgres on 5432.
@@ -294,6 +298,7 @@ def reset_volumes(out):
         subprocess.run(["chmod", "-R", "u+w", d], check=True)
         subprocess.run(["rm", "-rf", d], check=True)
     os.makedirs(os.path.join(d, "data", "pgdata"), mode=0o700)
+    os.makedirs(os.path.join(d, "data", LEASE_VOLUME), mode=0o700)
     os.chmod(os.path.join(d, "data"), 0o700)
     state = {
         "version": 1,
@@ -308,7 +313,20 @@ def reset_volumes(out):
                 "shared_readonly": False,
                 "generation": 0,
                 "attachments": [],
-            }
+            },
+            # The scaled worker's lease sockets (feature melt-deploy-replica-lease-socket-on-provider-volume).
+            # Each replica is its own service scope, so only a shared read-only volume reaches them all.
+            LEASE_VOLUME: {
+                "id": LEASE_VOLUME,
+                "owner": DEPLOY_PRINCIPAL,
+                "scope": "typical/worker",
+                "byte_budget": 1 << 20,
+                "inode_budget": 1000,
+                "retain": "retain",
+                "shared_readonly": True,
+                "generation": 0,
+                "attachments": [],
+            },
         },
     }
     with open(os.path.join(d, "volumes.json"), "w") as f:
@@ -392,6 +410,8 @@ def write_spec(out, fixture, digests, secret_dir, pki):
         ('worker_ca_key_file: "@ROOT@/ca.key"', 'worker_ca_key_file: "%s/ca.key"' % pki),
         ('"@ROOT@/secrets/', '"%s/' % secret_dir),
         ('root: "@ROOT@/melt"', 'root: "%s/melt"' % out),
+        # The lease volume's data directory, which reset_volumes registers: fastenv's <volumes.dir>/data/<id>.
+        ('volume_dir: "@ROOT@/lease"', 'volume_dir: "%s/volumes/data/%s"' % (out, LEASE_VOLUME)),
         # Postgres starts through the image's start script, which runs initdb on an empty volume.
         ("entrypoint: [/usr/local/bin/postgres, -p, \"6543\", -D, /var/lib/postgresql/data]",
          "entrypoint: [/usr/local/bin/melt-pg-start]\n    ingress: [pg]"),

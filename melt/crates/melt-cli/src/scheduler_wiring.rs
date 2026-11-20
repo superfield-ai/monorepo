@@ -2417,6 +2417,54 @@ pub(crate) mod tests {
         })
     }
 
+    /// A wall-clock bound on one `run_scaled` test. If the run has not ended when it fires, it sets `stop`, so the
+    /// loop returns and `check` fails by name instead of the test blocking forever.
+    pub(super) struct Deadline {
+        done: Option<std::sync::mpsc::Sender<()>>,
+        fired: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    pub(super) const RUN_DEADLINE: Duration = Duration::from_secs(120);
+    impl Deadline {
+        pub(super) fn arm(stop: &Arc<AtomicBool>) -> Deadline {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let fired = Arc::new(AtomicBool::new(false));
+            let (stop, f) = (Arc::clone(stop), Arc::clone(&fired));
+            let thread = std::thread::spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(RUN_DEADLINE)
+                {
+                    f.store(true, Ordering::SeqCst);
+                    stop.store(true, Ordering::SeqCst);
+                }
+            });
+            Deadline {
+                done: Some(tx),
+                fired,
+                thread: Some(thread),
+            }
+        }
+        /// Call after `run_scaled` returns: fails, naming `waiting_for`, if the deadline ended the run.
+        pub(super) fn check(mut self, waiting_for: &str) {
+            self.disarm();
+            assert!(
+                !self.fired.load(Ordering::SeqCst),
+                "run_scaled did not end within {RUN_DEADLINE:?}: still waiting for {waiting_for}"
+            );
+        }
+        fn disarm(&mut self) {
+            drop(self.done.take());
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+    impl Drop for Deadline {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
     #[test]
     fn melt_deploy_with_scale_raises_replicas_to_max_on_backlog_and_lowers_them_to_min_when_idle() {
         let pki = Pki::new();
@@ -2456,7 +2504,9 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
+        let deadline = Deadline::arm(&stop);
         let lines = crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("the backlog to raise the replicas to max and two releases");
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         let events = events.into_inner().unwrap();
@@ -2564,7 +2614,9 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
+        let deadline = Deadline::arm(&stop);
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("a replacement replica to become ready");
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         let events = events.into_inner().unwrap();
@@ -2847,7 +2899,9 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
+        let deadline = Deadline::arm(&stop);
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("three replicas to become ready");
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         let events = events.into_inner().unwrap();
@@ -2985,12 +3039,19 @@ pub(crate) mod tests {
         let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let paths: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         let ran = AtomicBool::new(false);
+        // `TickReport::ready` names only the replicas that became ready in that tick. The `workers` thread can publish
+        // replica A's row before replica B's activate lands, and the step clock lets the next tick run at once, so A
+        // and B can become ready in different ticks. The ids are kept across ticks, or the run waits forever.
+        let became_ready: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
         let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
-            let ready: Vec<(String, IncarnationId)> = dbl
-                .running()
-                .into_iter()
-                .filter(|(id, _)| r.ready.contains(id))
-                .collect();
+            became_ready.lock().unwrap().extend(r.ready.iter().cloned());
+            let ready: Vec<(String, IncarnationId)> = {
+                let seen = became_ready.lock().unwrap();
+                dbl.running()
+                    .into_iter()
+                    .filter(|(id, _)| seen.contains(id))
+                    .collect()
+            };
             if ready.len() == 2 && !ran.swap(true, Ordering::SeqCst) {
                 let ((_, a), (_, b)) = (&ready[0], &ready[1]);
                 let (env_a, env_b) = (dbl.env_of(a), dbl.env_of(b));
@@ -3053,7 +3114,9 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
+        let deadline = Deadline::arm(&stop);
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("both replicas to become ready");
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         (
@@ -3191,7 +3254,9 @@ pub(crate) mod tests {
             }
             deps.clock.pass();
         };
+        let deadline = Deadline::arm(&stop);
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("the replica to become ready");
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
         let events = events.into_inner().unwrap();
@@ -3453,7 +3518,9 @@ pub(crate) mod tests {
             deps.clock.pass();
         };
         TEST_DEFEAT.with(|d| d.set(defeat));
+        let deadline = Deadline::arm(&stop);
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        deadline.check("the drained replica to be released");
         TEST_DEFEAT.with(|d| d.set(None));
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
