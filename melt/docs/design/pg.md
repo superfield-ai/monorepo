@@ -85,7 +85,7 @@ melt-test's own `tests/brokered_pg.rs` holds a connection past the window and ch
 
 Step 2 keeps the trust model and the schema in Melt. `melt-pg` carries them as SQL. It does not define them.
 
-- Roles are created by `melt-data::init`. `Pools` keeps them apart.
+- Roles are created by `melt-data::init`. `Pools` keeps them apart. `melt init-host` creates the blueprint's three by default, or the roles an app declares with `--roles FILE`, each with read-write, insert-only or read-only rights on its own database (`docs/design/deploy.md`, "Declared roles").
 - The seed's version check is in `melt-data::seed`.
 - The field-encryption context is in `melt-data::registry`, with keys from `melt-cred`.
 - Audit identity is in `melt-data::audit`.

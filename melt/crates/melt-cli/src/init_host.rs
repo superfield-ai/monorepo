@@ -18,6 +18,11 @@
 //! step 11; `docs/decisions.md`, 7 November 2026). A role's password goes to Postgres only as its SCRAM-SHA-256
 //! verifier, and the run proves each role through the admin broker: Postgres holds exactly that verifier, and the role
 //! may log in to its own database.
+//!
+//! The roles are the blueprint's three (`default_roles`) unless `--roles FILE` declares the app's own. The file is
+//! YAML: a `roles` list whose entries name a `role`, its own `database`, and its `rights` on every table in it
+//! (`read_write`, `insert_only` or `read_only`), the tables the admin creates later included. A bad file is refused by
+//! name before any Postgres or CCSD change (`docs/design/deploy.md`, "Declared roles").
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -25,8 +30,11 @@ use hkdf::Hkdf;
 use melt_auth::mnemonic::{self, MnemonicError};
 use melt_core::Redacted;
 use melt_cred::ccsd::{CcsdClient, CcsdError};
-use melt_data::init::{databases, default_roles, run_through, InitError, InitPlan};
+use melt_data::init::{
+    databases, default_roles, run_through, Access, InitError, InitPlan, Rights, RoleSpec,
+};
 use melt_pg::{ConnectOptions, Connection};
+use serde::Deserialize;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::fs;
@@ -200,6 +208,8 @@ pub struct InitHost {
     /// Rotation counter, at least 1. A new epoch gives new passwords and a new master key.
     pub epoch: u32,
     pub ccsd: CcsdTarget,
+    /// The roles file. `None` creates the blueprint's three default roles.
+    pub roles: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -224,6 +234,8 @@ pub enum InitHostError {
     Epoch,
     /// CCSD did not store a password. Names the path, never the value.
     Ccsd(String),
+    /// The roles file cannot be read or is refused. Names the fault.
+    Roles(String),
 }
 
 impl std::fmt::Display for InitHostError {
@@ -239,6 +251,7 @@ impl std::fmt::Display for InitHostError {
             InitHostError::OutDir(m) => f.write_str(m),
             InitHostError::Epoch => f.write_str("the epoch must be at least 1"),
             InitHostError::Ccsd(m) => write!(f, "could not store a password in CCSD: {m}"),
+            InitHostError::Roles(m) => write!(f, "roles file: {m}"),
         }
     }
 }
@@ -418,15 +431,104 @@ fn verify_role(
     Ok(())
 }
 
+/// The roles file: `roles`, a list of roles, each with a database of its own. Unknown fields are refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RolesFile {
+    roles: Vec<DeclaredRole>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredRole {
+    role: String,
+    database: String,
+    rights: DeclaredRights,
+}
+
+/// A role's rights on every table in its database. Only whole-database rights: per-table grants need the tables,
+/// which do not exist before the migrations run.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeclaredRights {
+    ReadWrite,
+    InsertOnly,
+    ReadOnly,
+}
+
+/// Parses a roles file and refuses, by name, an empty list, an empty name or one with a NUL byte, a role declared
+/// twice, two roles on one database, and the admin's own role or database. It changes nothing.
+pub fn parse_roles(text: &str, admin: &AdminBrokers) -> Result<Vec<RoleSpec>, InitHostError> {
+    let refuse = |m: String| Err(InitHostError::Roles(m));
+    let file: RolesFile =
+        serde_saphyr::from_str(text).map_err(|e| InitHostError::Roles(e.to_string()))?;
+    if file.roles.is_empty() {
+        return refuse("it declares no roles".into());
+    }
+    let mut specs: Vec<RoleSpec> = Vec::new();
+    for d in file.roles {
+        for (what, v) in [("role", &d.role), ("database", &d.database)] {
+            if v.is_empty() || v.contains('\0') {
+                return refuse(format!("a {what} name is empty or holds a NUL byte"));
+            }
+        }
+        if d.role == admin.user {
+            return refuse(format!(
+                "role {} is the admin role, which init-host never alters",
+                d.role
+            ));
+        }
+        if d.database == admin.database {
+            return refuse(format!(
+                "role {} names database {}, the admin's own database. Each declared role has a database of its own",
+                d.role, d.database
+            ));
+        }
+        if specs.iter().any(|s| s.role == d.role) {
+            return refuse(format!("role {} is declared twice", d.role));
+        }
+        if let Some(s) = specs.iter().find(|s| s.database == d.database) {
+            return refuse(format!(
+                "roles {} and {} share database {}. Each declared role has a database of its own",
+                s.role, d.role, d.database
+            ));
+        }
+        let rights = match d.rights {
+            DeclaredRights::ReadWrite => Rights::ReadWrite,
+            DeclaredRights::InsertOnly => Rights::InsertOnly,
+            DeclaredRights::ReadOnly => Rights::ReadOnly,
+        };
+        specs.push(RoleSpec {
+            role: d.role,
+            database: d.database,
+            access: Access::Database(rights),
+        });
+    }
+    Ok(specs)
+}
+
+/// The roles this run creates: the roles file's, or the blueprint's three without one.
+fn roles_of(cfg: &InitHost) -> Result<Vec<RoleSpec>, InitHostError> {
+    match &cfg.roles {
+        None => Ok(default_roles().to_vec()),
+        Some(path) => {
+            let text = fs::read_to_string(path).map_err(|e| {
+                InitHostError::Roles(format!("cannot read {}: {e}", path.display()))
+            })?;
+            parse_roles(&text, &cfg.admin)
+        }
+    }
+}
+
 /// Create the roles and databases through the admin brokers, prove each role holds its derived password, store every
 /// role password in CCSD, and write the KMS key file. The admin's password is never read.
 pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     if cfg.epoch == 0 {
         return Err(InitHostError::Epoch);
     }
+    let specs = roles_of(cfg)?;
     let entropy = mnemonic::parse(phrase).map_err(InitHostError::Phrase)?;
     check_out_dir(&cfg.out_dir)?;
-    let specs = default_roles();
     let passwords: Vec<Zeroizing<String>> = specs
         .iter()
         .map(|s| role_password(&entropy, &s.role, cfg.epoch))
@@ -508,7 +610,8 @@ fn parse_admin_broker(v: &str) -> Result<(String, BrokerEndpoint), String> {
 }
 
 /// The command line: `melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...
-/// [--provider NAME] [--ccsd-env-lower-security] [--user U] [--database D] [--epoch N] [--generate]`.
+/// [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U] [--database D] [--epoch N] [--generate]`.
+/// `--roles` declares the app's roles. Without it init-host creates the blueprint's three.
 /// One `--admin-broker` names the admin role's CCSD broker for each database init-host touches: the admin's own
 /// database and each role's. The phrase comes from standard input, and never from an argument or the environment.
 /// Standard input holds nothing else, and nothing at all with `--generate`: no admin password is read. Returns what to
@@ -520,6 +623,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
         ("postgres".to_string(), "postgres".to_string(), 1u32);
     let (mut socket, mut owner_uid, mut provider, mut env_opt_in) =
         (None::<String>, None::<u32>, None::<String>, false);
+    let mut roles = None::<PathBuf>;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = |name: &str| {
@@ -545,6 +649,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             "--out" => out = Some(value("--out")?),
             "--ccsd-socket" => socket = Some(value("--ccsd-socket")?),
             "--provider" => provider = Some(value("--provider")?),
+            "--roles" => roles = Some(PathBuf::from(value("--roles")?)),
             "--ccsd-env-lower-security" => env_opt_in = true,
             "--owner-uid" => {
                 owner_uid = Some(
@@ -622,6 +727,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             delivery,
             timeout: Duration::from_secs(30),
         },
+        roles,
     };
     let report = run(&cfg, &phrase).map_err(|e| e.to_string())?;
     let mut text = format!(
@@ -708,11 +814,54 @@ mod tests {
 
     /// CCSD's policy lets this UID reach every role's broker path, the admin's included.
     fn fx() -> Fx {
+        fx_on(&ADMIN_DBS)
+    }
+
+    /// [`fx`] with the admin role's brokers on `databases`.
+    fn fx_on(databases: &[&str]) -> Fx {
         let pg = start();
         let c = TestCcsd::start(upstream(&pg), &["/melt/db/**"]);
         c.import(ADMIN_PATH, &pg.password);
-        let served = c.admin_brokers(ADMIN_PATH, USER, &ADMIN_DBS);
+        let served = c.admin_brokers(ADMIN_PATH, USER, databases);
         Fx { served, c, pg }
+    }
+
+    /// The roles an app declares in its roles file: role, its database, its rights.
+    const DECLARED: [(&str, &str, &str); 3] = [
+        ("carbon_rw", "carbon_app", "read_write"),
+        ("carbon_ingest_w", "carbon_ingest", "insert_only"),
+        ("carbon_ro", "carbon_report", "read_only"),
+    ];
+    /// Every database init-host touches with the declared roles: the admin's own, then each role's.
+    const DECLARED_DBS: [&str; 4] = [DATABASE, "carbon_app", "carbon_ingest", "carbon_report"];
+
+    /// A roles file holding `text`, in a scratch directory of its own.
+    fn roles_file(tag: &str, text: &str) -> PathBuf {
+        let dir = scratch(&format!("roles-{tag}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roles.yaml");
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// The roles file of [`DECLARED`].
+    fn declared_yaml() -> String {
+        let mut text = String::from("roles:\n");
+        for (role, db, rights) in DECLARED {
+            text.push_str(&format!(
+                "  - role: {role}\n    database: {db}\n    rights: {rights}\n"
+            ));
+        }
+        text
+    }
+
+    /// init-host on the brokers of [`DECLARED_DBS`] with the roles file `file`.
+    fn declared_host(fx: &Fx, out: &Path, file: &Path) -> InitHost {
+        InitHost {
+            admin: brokers_of(fx, &DECLARED_DBS),
+            roles: Some(file.to_path_buf()),
+            ..host(fx, out, 1)
+        }
     }
 
     /// init-host's setting for the brokers of `fx`, only those of `databases`.
@@ -760,6 +909,7 @@ mod tests {
             out_dir: out.to_path_buf(),
             epoch,
             ccsd: target(&fx.c, broker()),
+            roles: None,
         }
     }
 
@@ -983,6 +1133,205 @@ mod tests {
             assert!(!all.contains(pw.as_str()), "a password is in the report");
         }
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A roles file replaces the three defaults: each declared role is made on its own database with its rights on
+    /// the tables the admin creates later, logs in with its derived password, and has its password in CCSD.
+    #[test]
+    fn a_roles_file_creates_each_declared_role_with_its_rights_and_stores_its_password_in_ccsd() {
+        let fx = fx_on(&DECLARED_DBS);
+        let (pg, c) = (&fx.pg, &fx.c);
+        let out = scratch("declared");
+        let file = roles_file("declared", &declared_yaml());
+        let p = phrase();
+        let report = run(&declared_host(&fx, &out, &file), &p).unwrap();
+        assert_eq!(report.roles, ["carbon_rw", "carbon_ingest_w", "carbon_ro"]);
+        let paths: Vec<&str> = report.stored.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/melt/db/carbon_rw",
+                "/melt/db/carbon_ingest_w",
+                "/melt/db/carbon_ro"
+            ]
+        );
+        for path in &paths {
+            assert_eq!(
+                c.entries(path),
+                [(me(), BROKER_TIER, PROVIDER.to_string())],
+                "{path}"
+            );
+        }
+        assert_eq!(admin_versions(c), [1], "the admin's entry is untouched");
+        // The defaults are not made, and CCSD holds nothing for them.
+        for (role, _) in DBS {
+            assert_eq!(roles_named(pg, role), "0", "{role} was created");
+            assert!(c.entries(&format!("/melt/db/{role}")).is_empty(), "{role}");
+        }
+        // Each role logs in to its own database with its derived password, and to no other.
+        for (role, db, _) in DECLARED {
+            let pw = password_of(&p, role, 1);
+            assert!(login(pg, role, &pw, db).is_ok(), "{role}");
+            for (_, other, _) in DECLARED.iter().filter(|(_, d, _)| *d != db) {
+                assert!(
+                    login(pg, role, &pw, other).is_err(),
+                    "{role} reached {other}"
+                );
+            }
+        }
+        // The admin creates a table in each database after the run, as a migration does.
+        for (_, db, _) in DECLARED {
+            let mut a = Connection::connect(&ConnectOptions {
+                database: db.into(),
+                ..admin(pg)
+            })
+            .unwrap();
+            a.batch_execute("create table t (id serial primary key, v text)")
+                .unwrap();
+            a.batch_execute("insert into t (v) values ('seed')")
+                .unwrap();
+        }
+        let as_role =
+            |role: &str, db: &str| login(pg, role, &password_of(&p, role, 1), db).unwrap();
+        let denied = |r: Result<melt_pg::Rows, melt_pg::PgError>, what: &str| {
+            let e = r.expect_err(what);
+            assert_eq!(e.sqlstate(), Some("42501"), "{what}: {e}");
+        };
+        let mut rw = as_role("carbon_rw", "carbon_app");
+        rw.batch_execute("insert into t (v) values ('a')").unwrap();
+        assert_eq!(
+            rw.query("select count(*)::text from t", &[]).unwrap().rows[0][0].as_deref(),
+            Some("2")
+        );
+        rw.batch_execute("update t set v = 'b' where v = 'a'")
+            .unwrap();
+        rw.batch_execute("delete from t where v = 'b'").unwrap();
+        let mut ingest = as_role("carbon_ingest_w", "carbon_ingest");
+        ingest
+            .batch_execute("insert into t (v) values ('a')")
+            .unwrap();
+        denied(
+            ingest.query("select v from t", &[]),
+            "the insert_only role read a row",
+        );
+        let mut ro = as_role("carbon_ro", "carbon_report");
+        assert_eq!(
+            ro.query("select v from t", &[]).unwrap().rows[0][0].as_deref(),
+            Some("seed")
+        );
+        denied(
+            ro.batch_execute("insert into t (v) values ('a')"),
+            "the read_only role wrote a row",
+        );
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// Every malformed roles file is refused by the name of its fault before any role is made or password stored.
+    #[test]
+    fn a_bad_roles_file_is_refused_by_name_before_any_change() {
+        let fx = fx_on(&DECLARED_DBS);
+        let out = scratch("bad-roles");
+        let p = phrase();
+        let entry = |role: &str, db: &str, rights: &str| {
+            format!("  - role: {role}\n    database: {db}\n    rights: {rights}\n")
+        };
+        let cases = [
+            (
+                "an unknown field",
+                format!(
+                    "roles:\n{}    schema: public\n",
+                    entry("carbon_rw", "carbon_app", "read_write")
+                ),
+                "schema",
+            ),
+            (
+                "an unknown top-level field",
+                format!(
+                    "roles:\n{}extra: 1\n",
+                    entry("carbon_rw", "carbon_app", "read_write")
+                ),
+                "extra",
+            ),
+            (
+                "an unknown rights value",
+                format!("roles:\n{}", entry("carbon_rw", "carbon_app", "admin")),
+                "admin",
+            ),
+            (
+                "a repeated role",
+                format!(
+                    "roles:\n{}{}",
+                    entry("carbon_rw", "carbon_app", "read_write"),
+                    entry("carbon_rw", "carbon_ingest", "insert_only")
+                ),
+                "role carbon_rw is declared twice",
+            ),
+            (
+                "two roles on one database",
+                format!(
+                    "roles:\n{}{}",
+                    entry("carbon_rw", "carbon_app", "read_write"),
+                    entry("carbon_ro", "carbon_app", "read_only")
+                ),
+                "roles carbon_rw and carbon_ro share database carbon_app",
+            ),
+            (
+                "the admin's database",
+                format!(
+                    "roles:\n{}{}",
+                    entry("carbon_rw", "carbon_app", "read_write"),
+                    entry("carbon_ro", DATABASE, "read_only")
+                ),
+                "role carbon_ro names database postgres, the admin's own database",
+            ),
+            (
+                "the admin role",
+                format!("roles:\n{}", entry(USER, "carbon_app", "read_write")),
+                "is the admin role",
+            ),
+            ("no roles", "roles: []\n".to_string(), "declares no roles"),
+        ];
+        for (i, (label, text, want)) in cases.iter().enumerate() {
+            let file = roles_file(&format!("bad{i}"), text);
+            let e = run(&declared_host(&fx, &out, &file), &p).unwrap_err();
+            assert!(matches!(e, InitHostError::Roles(_)), "{label}: {e}");
+            assert!(e.to_string().contains(want), "{label}: {e}");
+            let _ = fs::remove_dir_all(file.parent().unwrap());
+        }
+        // A file that is not there is refused by its path.
+        let absent = scratch("roles-absent").join("roles.yaml");
+        let e = run(&declared_host(&fx, &out, &absent), &p)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot read") && e.contains("roles.yaml"), "{e}");
+        // Nothing changed: no role, no database, no password, no file.
+        for (role, _, _) in DECLARED {
+            assert_eq!(roles_named(&fx.pg, role), "0", "{role} was created");
+            assert!(
+                fx.c.entries(&format!("/melt/db/{role}")).is_empty(),
+                "{role}"
+            );
+        }
+        for (role, _) in DBS {
+            assert_eq!(roles_named(&fx.pg, role), "0", "{role} was created");
+        }
+        let mut a = Connection::connect(&admin(&fx.pg)).unwrap();
+        let dbs = a
+            .query(
+                "select count(*)::text from pg_database where datname like 'carbon_%'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(dbs.rows[0][0].as_deref(), Some("0"), "a database was made");
+        assert_eq!(admin_versions(&fx.c), [1]);
+        assert!(!out.exists(), "nothing was written");
+        // The good file on the same host goes through, so each refusal was the file's fault alone.
+        let good = roles_file("bad-good", &declared_yaml());
+        run(&declared_host(&fx, &out, &good), &p).unwrap();
+        assert_eq!(roles_named(&fx.pg, "carbon_ro"), "1");
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(good.parent().unwrap());
     }
 
     /// Defeat run of the file scan above: the same scan finds a password the moment one is written to a file, so
