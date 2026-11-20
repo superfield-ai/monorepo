@@ -42,6 +42,12 @@
 //!     tokens are untouched (`enroll_controller` tests record this).
 //!   - The token goes back only on the operator socket. The command writes it to a file it creates
 //!     with mode 0600 and prints only the token ID and the expiry.
+//!   - `unenroll-controller {principal}` ends a recorded controller's enrollment (feature
+//!     `fastenv-operator-native-deploy-token`, [`unenroll_controller`]). Every later call with its tokens
+//!     is refused `not-enrolled`. Another principal is untouched. Unenrolling twice is no error.
+//!   - `fastenv run-enrolled` ([`run_enrolled`]) holds a command before its first instruction, enrolls
+//!     its pid, writes the token file, and only then lets it run. A command such as `melt deploy`, which
+//!     reads its token at connect, never races its own enrollment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -128,6 +134,11 @@ pub enum Defeat {
     /// `register-volume` writes the record into `volumes.json` and makes the data directory itself,
     /// as a verb that reopened the file would, instead of acting on the server's live registry.
     RegisterThroughTheFile,
+    /// `enroll-controller` drops the `tiers` the principal's record names from the token's grant.
+    DropRecordedTiers,
+    /// `run_enrolled` releases the held command before it writes the token file. The token is written
+    /// only after the command exits, so the command never finds it.
+    ReleaseBeforeWrite,
 }
 
 /// The one other request the operator socket answers: enroll a recorded controller principal.
@@ -147,6 +158,19 @@ pub struct EnrollRequest {
 
 /// The verb name of [`EnrollRequest`].
 pub const ENROLL_CONTROLLER: &str = "enroll-controller";
+
+/// The request that ends a recorded controller's enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnenrollRequest {
+    /// Always `unenroll-controller`.
+    pub verb: String,
+    /// The controller principal, one of the operator's `controllers`.
+    pub principal: String,
+}
+
+/// The verb name of [`UnenrollRequest`].
+pub const UNENROLL_CONTROLLER: &str = "unenroll-controller";
 
 /// The third request the operator socket answers: a token for one job of an enrolled controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +531,12 @@ fn enroll_controller_impl(
         #[cfg(debug_assertions)]
         defeat,
     )?;
+    #[cfg(debug_assertions)]
+    let mut grant = grant;
+    #[cfg(debug_assertions)]
+    if defeat == Defeat::DropRecordedTiers {
+        grant.tiers.clear();
+    }
     let auth = server.authority();
     // No unenroll first: `enroll` replaces this principal's own enrollment only when it succeeds, so a
     // refused re-enrollment never leaves a live principal with none. Another principal is untouched.
@@ -527,6 +557,27 @@ fn enroll_controller_impl(
         token_id: issued.token_id,
         expires_ms: issued.expires_ms,
     })
+}
+
+/// End the enrollment of the recorded controller `req.principal`. Returns whether it was enrolled. Every
+/// token of the principal is refused `not-enrolled` from then on, until it is enrolled again. Another
+/// principal's enrollment and tokens are untouched.
+pub fn unenroll_controller(
+    server: &Server,
+    record: &Record,
+    req: &UnenrollRequest,
+) -> Result<bool, Refusal> {
+    if req.verb != UNENROLL_CONTROLLER {
+        return Err(refuse("request", REQUEST_MALFORMED));
+    }
+    if !(valid_principal(&req.principal) && record.controllers.contains_key(&req.principal)) {
+        return Err(refuse("principal", CONTROLLER_NOT_RECORDED));
+    }
+    let auth = server.authority();
+    let was = auth.is_enrolled(&req.principal);
+    auth.unenroll(&req.principal);
+    tracing::info!(principal = %req.principal, was_enrolled = was, "unenrolled a controller");
+    Ok(was)
 }
 
 /// Issue a token for exactly one job to the enrolled controller `req.principal`. Each check in order,
@@ -971,6 +1022,20 @@ pub fn answer_record(server: &Server, record: &Record, stream: UnixStream) -> io
                                 },
                             }
                         }
+                        Ok(v)
+                            if v.get("verb").and_then(Value::as_str)
+                                == Some(UNENROLL_CONTROLLER) =>
+                        {
+                            match serde_json::from_value::<UnenrollRequest>(v) {
+                                Err(_) => malformed(),
+                                Ok(req) => match unenroll_controller(server, record, &req) {
+                                    Err(r) => refusal_value(&r),
+                                    Ok(was) => json!({
+                                        "ok": true, "unenrolled": req.principal, "was_enrolled": was,
+                                    }),
+                                },
+                            }
+                        }
                         Ok(v) if v.get("verb").is_some() => {
                             match serde_json::from_value::<EnrollRequest>(v) {
                                 Err(_) => malformed(),
@@ -1006,7 +1071,14 @@ fn check_operator(server: &Server, stream: &UnixStream) -> Result<(), Refusal> {
         .ok()
         .and_then(|p| p.now().ok().flatten())
         .ok_or_else(|| refuse("peer", OPERATOR_PEER_REFUSED))?;
-    if peer.uid != daemon_uid() || under(&peer.cgroup, &server.config().reported_cgroup_root) {
+    check_operator_peer(server, peer.uid, &peer.cgroup)
+}
+
+/// The rule every operator verb applies to the peer the kernel reports (`SO_PEERCRED` and its cgroup):
+/// the daemon's own uid, outside the job cgroup root. Public so a test can show the other-uid refusal on a
+/// host where it cannot connect as another uid.
+pub fn check_operator_peer(server: &Server, uid: u32, cgroup: &str) -> Result<(), Refusal> {
+    if uid != daemon_uid() || under(cgroup, &server.config().reported_cgroup_root) {
         return Err(refuse("peer", OPERATOR_PEER_REFUSED));
     }
     Ok(())
@@ -1099,6 +1171,22 @@ pub fn request_enroll(
         socket,
         &serde_json::to_string(&req).map_err(|e| e.to_string())?,
     )
+}
+
+/// Ask the operator socket at `socket` to end the enrollment of the recorded controller `principal`. The
+/// reply is whether it was enrolled. A refusal comes back as its reason.
+pub fn request_unenroll(socket: &Path, principal: &str) -> Result<bool, String> {
+    let req = UnenrollRequest {
+        verb: UNENROLL_CONTROLLER.to_owned(),
+        principal: principal.to_owned(),
+    };
+    let v = send_raw(
+        socket,
+        &serde_json::to_string(&req).map_err(|e| e.to_string())?,
+    )?;
+    v["was_enrolled"]
+        .as_bool()
+        .ok_or_else(|| "the operator socket's reply is incomplete".to_owned())
 }
 
 /// Ask the operator socket at `socket` for a token naming exactly `job`, for the enrolled `principal`.
@@ -1248,6 +1336,175 @@ fn send_raw(socket: &Path, line: &str) -> Result<Value, String> {
         ));
     }
     Ok(v)
+}
+
+/// The byte that lets a command [`run_enrolled`] holds run. Anything else, or the end of the pipe, ends
+/// it before its first instruction.
+const RUN_RELEASE: u8 = 1;
+/// The exit status of a held command that was never released.
+const NEVER_RAN: i32 = 126;
+
+/// The program `name` names: itself when it holds a `/`, else the first executable file of that name on
+/// `PATH`. Resolved before the fork, so the held child allocates nothing.
+fn resolve_program(name: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return if runnable(&p) {
+            Ok(p)
+        } else {
+            Err(format!("{name}: not an executable file"))
+        };
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| runnable(p))
+        .ok_or_else(|| format!("{name}: not found on PATH"))
+}
+
+/// Run `argv` as the recorded controller `principal` (feature `fastenv-operator-native-deploy-token`).
+/// The command is forked and held before its first instruction. Its pid is enrolled through the operator
+/// socket at `socket`, the token is written to `out` with mode 0600, `announce` is told the token ID and
+/// expiry, and only then is the command released. A refused enrollment, or a token file that cannot be
+/// written, ends the command before it runs and comes back as the reason. Otherwise the command's exit
+/// code comes back. The token is never put in the command's arguments or environment.
+pub fn run_enrolled(
+    socket: &Path,
+    principal: &str,
+    ttl_secs: Option<u64>,
+    out: &Path,
+    argv: &[String],
+    announce: impl FnOnce(&IssuedToken),
+) -> Result<i32, String> {
+    #[cfg(debug_assertions)]
+    {
+        run_enrolled_with_defeat(
+            socket,
+            principal,
+            ttl_secs,
+            out,
+            argv,
+            announce,
+            Defeat::None,
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        run_enrolled_impl(socket, principal, ttl_secs, out, argv, announce)
+    }
+}
+
+/// [`run_enrolled`] with one protection turned off. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn run_enrolled_with_defeat(
+    socket: &Path,
+    principal: &str,
+    ttl_secs: Option<u64>,
+    out: &Path,
+    argv: &[String],
+    announce: impl FnOnce(&IssuedToken),
+    defeat: Defeat,
+) -> Result<i32, String> {
+    run_enrolled_impl(socket, principal, ttl_secs, out, argv, announce, defeat)
+}
+
+fn run_enrolled_impl(
+    socket: &Path,
+    principal: &str,
+    ttl_secs: Option<u64>,
+    out: &Path,
+    argv: &[String],
+    announce: impl FnOnce(&IssuedToken),
+    #[cfg(debug_assertions)] defeat: Defeat,
+) -> Result<i32, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let first = argv.first().ok_or("no command to run")?;
+    let program = CString::new(resolve_program(first)?.as_os_str().as_bytes())
+        .map_err(|_| format!("{first}: holds a NUL byte"))?;
+    let args: Vec<CString> = argv
+        .iter()
+        .map(|a| CString::new(a.as_bytes()))
+        .collect::<Result<_, _>>()
+        .map_err(|_| "an argument holds a NUL byte".to_owned())?;
+    let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+
+    let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid two-int buffer.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(format!("pipe: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: pipe2 returned two new descriptors this process owns.
+    let (hold_r, hold_w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (r, w) = (hold_r.as_raw_fd(), hold_w.as_raw_fd());
+    // SAFETY: the child makes only async-signal-safe calls on memory prepared above, then execs or exits.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!("fork: {}", io::Error::last_os_error()));
+    }
+    if pid == 0 {
+        unsafe {
+            // Only the parent may hold the write end, so its death is the end of the pipe here.
+            libc::close(w);
+            let mut byte = 0u8;
+            let n = loop {
+                let n = libc::read(r, (&mut byte as *mut u8).cast(), 1);
+                if n < 0 && crate::ns::errno() == libc::EINTR {
+                    continue;
+                }
+                break n;
+            };
+            if n == 1 && byte == RUN_RELEASE {
+                libc::execv(program.as_ptr(), ptrs.as_ptr());
+                libc::_exit(127);
+            }
+            libc::_exit(NEVER_RAN);
+        }
+    }
+    drop(hold_r);
+    let end_unrun = |w: OwnedFd| {
+        drop(w);
+        crate::ns::wait_for(pid);
+    };
+    let release = |w: OwnedFd| -> Result<i32, String> {
+        let byte = [RUN_RELEASE];
+        // SAFETY: writing one byte from a valid buffer to a descriptor this process owns.
+        let n = unsafe { libc::write(w.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        drop(w);
+        let code = crate::ns::exit_code(crate::ns::wait_for(pid));
+        if n == 1 {
+            Ok(code)
+        } else {
+            Err("the held command could not be released".to_owned())
+        }
+    };
+    let t = match request_enroll(socket, principal, pid as u32, ttl_secs) {
+        Ok(t) => t,
+        Err(why) => {
+            end_unrun(hold_w);
+            return Err(why);
+        }
+    };
+    #[cfg(debug_assertions)]
+    if defeat == Defeat::ReleaseBeforeWrite {
+        let code = release(hold_w)?;
+        write_token_file(out, &t.token).map_err(|e| format!("{}: {e}", out.display()))?;
+        announce(&t);
+        return Ok(code);
+    }
+    if let Err(e) = write_token_file(out, &t.token) {
+        end_unrun(hold_w);
+        return Err(format!("{}: {e}", out.display()));
+    }
+    announce(&t);
+    release(hold_w)
 }
 
 /// Write `token` to `path` as a file of this uid with mode 0600, replacing an earlier token file in
