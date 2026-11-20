@@ -917,6 +917,11 @@ impl Authority {
         };
         {
             let g = self.lock();
+            // A principal with no enrollment now (never enrolled, or unenrolled) is named as such. The MAC
+            // above already proved the token is this generation's own.
+            if !g.enrollments.contains_key(&claims.aud_principal) {
+                return Err(refuse("token", NOT_ENROLLED));
+            }
             let enrolled = g.enrollments.values().find(|e| e.matches(&seen));
             let ok = enrolled.is_some_and(|e| {
                 e.principal == claims.aud_principal

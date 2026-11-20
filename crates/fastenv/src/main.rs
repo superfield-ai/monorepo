@@ -193,6 +193,42 @@ enum Commands {
         #[arg(long)]
         ttl_secs: Option<u64>,
     },
+    /// Run a command as a recorded controller principal, from `serve --wire-config FILE`.
+    ///
+    /// fastenv holds COMMAND before its first instruction, enrolls its pid as PRINCIPAL through the
+    /// operator socket, writes the token to OUT with mode 0600, prints the token ID and expiry, and only
+    /// then lets COMMAND run. The token is never in COMMAND's arguments or environment. A refusal ends
+    /// COMMAND before it runs and exits 1. Otherwise the exit code is COMMAND's. See "The native deploy
+    /// token, as implemented" in crates/fastenv/docs/service-seam.md.
+    RunEnrolled {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        /// The controller principal, a key of the file's `controllers`.
+        #[arg(long)]
+        principal: String,
+        /// The file the token is written to (mode 0600). An earlier token file is replaced.
+        #[arg(long)]
+        out: PathBuf,
+        /// The token lifetime in seconds (default 900, at most 3600).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// End a recorded controller's enrollment, from `serve --wire-config FILE`.
+    ///
+    /// Every later call with the principal's tokens is refused `not-enrolled`. Another principal is
+    /// untouched. Unenrolling a principal that is not enrolled is no error.
+    UnenrollController {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        /// The controller principal, a key of the file's `controllers`.
+        #[arg(long)]
+        principal: String,
+    },
     /// Issue a token that names exactly one job to an enrolled controller, from `serve --wire-config FILE`.
     ///
     /// The principal must already be enrolled (`enroll-controller`) and have `job_prefix` and
@@ -710,6 +746,46 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::RunEnrolled {
+            wire_config,
+            principal,
+            out,
+            ttl_secs,
+            command,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            let announce = |t: &fastenv::watcher_token::IssuedToken| {
+                println!("token_id {} expires_ms {}", t.token_id, t.expires_ms);
+            };
+            match fastenv::watcher_token::run_enrolled(
+                &socket, &principal, ttl_secs, &out, &command, announce,
+            ) {
+                Err(why) => {
+                    eprintln!("fastenv: run-enrolled: {why}");
+                    std::process::exit(1);
+                }
+                Ok(code) => std::process::exit(code),
+            }
+        }
+        Commands::UnenrollController {
+            wire_config,
+            principal,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request_unenroll(&socket, &principal) {
+                Err(why) => {
+                    eprintln!("fastenv: unenroll-controller: {why}");
+                    std::process::exit(1);
+                }
+                Ok(was) => println!("unenrolled {principal} was_enrolled {was}"),
+            }
+        }
         Commands::GrantJob {
             wire_config,
             principal,
@@ -1038,6 +1114,8 @@ mod tests {
             "issue-watcher-token",
             // The operator verbs of the same socket (docs/service-seam.md).
             "enroll-controller",
+            "run-enrolled",
+            "unenroll-controller",
             "grant-job",
             "register-volume",
             "unregister-volume",

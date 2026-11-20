@@ -85,8 +85,9 @@ pub struct OperatorConfig {
 }
 
 /// What one recorded controller's token may do, written by the operator. Every field but `ops` may be left
-/// out and then grants nothing. There is no `tiers` field: the `trusted` tier is not supported and no
-/// controller token names a tier.
+/// out and then grants nothing. `tiers` admits only `grant`, the one native tier (feature
+/// `fastenv-operator-native-deploy-token`): a deploy's create and replace name it. The `trusted` tier is not
+/// supported, and any other value refuses the file at load.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerGrant {
@@ -103,6 +104,9 @@ pub struct ControllerGrant {
     pub mounts: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub profiles: std::collections::BTreeSet<String>,
+    /// The tiers the token holds: empty or `["grant"]`, nothing else.
+    #[serde(default)]
+    pub tiers: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub ceilings: BTreeMap<String, u64>,
     #[serde(default)]
@@ -136,7 +140,7 @@ impl ControllerGrant {
             images: self.images.clone(),
             endpoints: self.endpoints.clone(),
             mounts: self.mounts.clone(),
-            tiers: Default::default(),
+            tiers: self.tiers.clone(),
             profiles: self.profiles.clone(),
             ceilings: self.ceilings.clone(),
             mutation_budget: self.mutation_budget,
@@ -381,6 +385,11 @@ impl OperatorConfig {
             if grant.ops.is_empty() {
                 return refuse(format!(
                     "operator config: controllers.{principal} grants no operation"
+                ));
+            }
+            if grant.tiers.iter().any(|t| t != "grant") {
+                return refuse(format!(
+                    "operator config: controllers.{principal}.tiers admits only grant"
                 ));
             }
             if grant.job_prefix.is_some() != grant.job_max_ttl_secs.is_some() {
@@ -906,6 +915,33 @@ mod tests {
         both.push_str(r#","controllers":{"ccsd-watcher":{"ops":["exec"]}}}"#);
         let e = OperatorConfig::parse(&both).unwrap_err();
         assert!(e.0.contains("both ccsd.watchers and controllers"), "{e}");
+    }
+
+    #[test]
+    fn a_controllers_tiers_field_admits_only_grant() {
+        let with = |tiers: &str| {
+            OperatorConfig::parse(&format!(
+                r#"{{"state_dir":"/s","controllers":{{"deployer":{{"ops":["create"],"tiers":{tiers}}}}}}}"#
+            ))
+        };
+        for bad in [
+            r#"["trusted"]"#,
+            r#"["grant","trusted"]"#,
+            r#"["root"]"#,
+            r#"[""]"#,
+        ] {
+            let e = with(bad).unwrap_err();
+            assert!(e.0.contains("controllers.deployer.tiers"), "{bad}: {e}");
+        }
+        let c = with(r#"["grant"]"#).unwrap();
+        let g = &c.controller_grants()["deployer"];
+        assert_eq!(
+            g.tiers,
+            std::collections::BTreeSet::from(["grant".to_owned()])
+        );
+        // Left out, the token holds no tier, as before.
+        let c = with("[]").unwrap();
+        assert!(c.controller_grants()["deployer"].tiers.is_empty());
     }
 
     #[test]

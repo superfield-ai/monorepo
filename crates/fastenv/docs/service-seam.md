@@ -553,11 +553,15 @@ refusals in the safe direction, and the owner has not ruled on the spelling:
 Not implemented by this feature, and not claimed:
 
 - The version 0 seam does not use the gate, and `fastenv serve` does not bind it
-  unless `--socket` opts in. One operator
-  command issues a token: `fastenv issue-watcher-token`, for CCSD's lifecycle
-  watcher only ("The watcher token, as implemented"). Every other token is
-  issued by the library (`Authority::issue_root`), `service::serve_gated` and the
-  version 1 server (`wire_server`).
+  unless `--socket` opts in. The operator socket's verbs issue tokens to a
+  long-running `fastenv serve`: `fastenv issue-watcher-token` for CCSD's
+  lifecycle watcher ("The watcher token, as implemented"), `fastenv
+enroll-controller` and `fastenv run-enrolled` for a recorded controller ("The
+  controller enrollment, as implemented" and "The native deploy token, as
+  implemented"), and `fastenv grant-job` for one job ("The job grant, as
+  implemented"). Every other token is issued by the library
+  (`Authority::issue_root`), `service::serve_gated` and the version 1 server
+  (`wire_server`).
 - Revocation does not terminate a running `exec` or a running descendant. It
   closes the connection and refuses what follows. The "recorded policy for
   running descendants" has no code. The version 1 server serves `exec` now
@@ -1225,9 +1229,10 @@ namespace (an accepted boundary, `grant_host.rs`). The other-principal denial in
 The capture is advisory evidence on this development host.
 
 What `serve` does not do, and so is not claimed: it enrolls no caller but one. `Server::authority` enrollment is bound
-to a process identity (uid, pid, start time, cgroup). The one operator command that makes one is
-`fastenv issue-watcher-token`, for CCSD's lifecycle watcher, when the file has a `ccsd` section ("The watcher token, as
-implemented"). No other client than an in-process one can be admitted by `fastenv serve` alone. It creates no volume: volumes are created with the
+to a process identity (uid, pid, start time, cgroup). The operator socket's verbs make one: `fastenv
+issue-watcher-token` for CCSD's lifecycle watcher when the file has a `ccsd` section ("The watcher token, as
+implemented"), and `fastenv enroll-controller` or `fastenv run-enrolled` for a principal of the file's `controllers`
+record ("The controller enrollment, as implemented", "The native deploy token, as implemented"). It creates no volume: volumes are created with the
 admission ledger the server owns, and the registry in `volumes.dir` must already hold them. Both are open work, not
 decisions.
 
@@ -4005,7 +4010,7 @@ on a grant host. No grant-host run.
 
 Feature `fastenv-operator-enroll-controller-by-pid`. Code: `enroll_controller` and `observe_target` in `crates/fastenv/src/watcher_token.rs`, the `controllers` record of `wire_serve::OperatorConfig`, `fastenv enroll-controller` in `main.rs`, and `NativeJobs::connect` in `melt/crates/melt-runtime/src/native_job.rs`. Tests: `crates/fastenv/tests/enroll_controller.rs`, the `wire_serve` unit tests and `melt/crates/melt-runtime/tests/native_job.rs`.
 
-The worker starts before anything can know its pid. The operator socket answers a second line, `{"verb":"enroll-controller","principal":"...","pid":N,"ttl_secs":N}`, beside the watcher request (a line with no `verb` is still the watcher request). `fastenv enroll-controller --wire-config FILE --principal P --pid N --out FILE [--ttl-secs N]` is its client and writes the token to `--out` with mode 0600, then prints only the token ID and expiry. The operator file's `controllers` record maps each enrollable principal to the one grant its token carries (`ops`, and optionally `deployments`, `services`, `images`, `endpoints`, `mounts`, `profiles`, `ceilings`, `mutation_budget`; no `tiers`). The request chooses no grant. `serve` binds the operator socket when `ccsd` is present or `controllers` is not empty.
+The worker starts before anything can know its pid. The operator socket answers a second line, `{"verb":"enroll-controller","principal":"...","pid":N,"ttl_secs":N}`, beside the watcher request (a line with no `verb` is still the watcher request). `fastenv enroll-controller --wire-config FILE --principal P --pid N --out FILE [--ttl-secs N]` is its client and writes the token to `--out` with mode 0600, then prints only the token ID and expiry. The operator file's `controllers` record maps each enrollable principal to the one grant its token carries (`ops`, and optionally `deployments`, `services`, `images`, `endpoints`, `mounts`, `profiles`, `ceilings`, `mutation_budget`, and `tiers`, which admits only `grant`). The request chooses no grant. `serve` binds the operator socket when `ccsd` is present or `controllers` is not empty.
 
 | Choice      | Decision                                                                                                                                                                                                                                                                                                |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -4021,6 +4026,20 @@ Re-enrollment, measured (the open question of the feature, `re_enrolling_a_princ
 Evidence, advisory, development host, fixture cgroup host with the server in the test process: a stand-in worker (this test binary re-executed) started first and enrolled afterwards by pid is admitted with exactly the record's grant, and the same token from a second process is `token-audience-mismatch`. The refusals (unrecorded principal, gone pid, a pid of another uid where the host shows one, a pid inside the job cgroup root, an unknown verb) each name their reason and enroll nothing. The shipped `fastenv enroll-controller` binary and the shipped `fastenv serve --wire-config` binary (on a host that delegates a cgroup subtree to the uid, else the test prints a named "not run") enroll a worker that started first. Defeat runs: `defeat_run_without_the_cgroup_check_a_workload_is_enrolled` (`watcher_token::Defeat::SkipCgroupCheck`, debug builds only) and, for the client, `defeat_run_without_a_dial_on_first_use_a_call_after_the_file_exists_still_fails` (`JobDefeat::NoReconnect`).
 
 What is not proven: the enroll-by-uid defeat (the enrollment cannot express a uid-wide pin, so there is nothing to defeat there), a second host uid (only where the host shows one), the real Platform worker enrolled this way (Platform's `from_env` needs no change: it passes a token file path that may not exist yet, but no Platform test ran), a grant-host job run under this enrollment, token renewal for a worker that outlives 60 minutes, and the accepted boundary of 15 November 2026: a same-uid host process can enter the enrolled worker and is not isolated from it beyond pid and start time.
+
+### The native deploy token, as implemented
+
+Feature `fastenv-operator-native-deploy-token`. Code: the `tiers` field of a `controllers` entry in `wire_serve.rs`, `unenroll_controller`, `run_enrolled` and `check_operator_peer` in `crates/fastenv/src/watcher_token.rs`, the `not-enrolled` check in `Authority::verify` (`socket_grant.rs`), and `fastenv run-enrolled` and `fastenv unenroll-controller` in `main.rs`. Tests: `crates/fastenv/tests/enroll_controller.rs` and the `wire_serve` unit tests.
+
+A deploy with `provider: fastenv` needs a token that names its deployment, every service and job, every image digest, endpoint and mount, the profiles, the ceilings, the lifecycle operations, and the `grant` tier, because every create and replace names that tier and the gate refuses a tier the grant lacks (`not-granted`). The operator records the deploy principal in `controllers` with those items and `"tiers": ["grant"]`. Any other tier value refuses the operator file at load, naming `controllers.<principal>.tiers`. `trusted` is never granted.
+
+The deploy command reads its token when it connects, so enrolling its pid after it starts would race. `fastenv run-enrolled --wire-config FILE --principal P --out TOKEN [--ttl-secs N] -- COMMAND...` forks COMMAND and holds it before its first instruction on a pipe only fastenv writes. It enrolls the held pid through `enroll-controller`, writes the token to TOKEN with mode 0600, prints only `token_id <id> expires_ms <ms>`, and only then releases COMMAND, which execs in the same pid. COMMAND's exit code is fastenv's. A refusal, or a token file that cannot be written, closes the pipe: COMMAND exits before it runs and fastenv exits 1 naming the reason. The token is never in COMMAND's arguments or environment. The lifetime is the socket grant's: 900 seconds by default, 3600 at most, and nothing renews it.
+
+The operator socket answers `{"verb":"unenroll-controller","principal":"..."}` with `{"ok":true,"unenrolled":"...","was_enrolled":B}`. `fastenv unenroll-controller --wire-config FILE --principal P` is its client. Only a principal of `controllers` is accepted (`controller-not-recorded`). Unenrolling twice is no error. From then on every call with any token of that principal is refused `not-enrolled`, from any process, until the principal is enrolled again. Another principal's enrollment and tokens are untouched. The gate now names a token whose principal has no enrollment `not-enrolled`, as the refusal table above says, where it used to say `token-audience-mismatch`. A token presented by a process other than the enrolled one is still `token-audience-mismatch`. Only the daemon's uid outside the job cgroup root may ask, as for every operator verb (`operator-peer-refused`).
+
+Evidence, advisory, development host, fixture cgroup host with the server in the test process: a principal recorded with `"tiers": ["grant"]` through the real operator file loader and enrolled through the real `enroll-controller` verb creates, prepares and activates a job whose spec names tier `grant` (fixture launcher, a real child process). The same record without tiers is refused `not-granted`, and the same create without a tier passes the gate. The shipped `fastenv run-enrolled` runs a shell whose first instruction finds the token file present and mode 0600, prints one line of token ID and expiry, and the token is absent from the command's `/proc` cmdline and environ and from both output streams. For an unrecorded principal it exits 1 naming `controller-not-recorded` and the command never runs. After the shipped `fastenv unenroll-controller`, the principal's token is `not-enrolled` from its own process and from another, and a second principal's token is still admitted. A peer inside the job cgroup root is `operator-peer-refused` on the socket and through the shipped command. Defeat runs: `defeat_run_dropping_the_recorded_tier_the_grant_tier_job_is_not_granted` (`watcher_token::Defeat::DropRecordedTiers`, debug builds only) and `defeat_run_releasing_before_the_token_is_written_the_command_finds_no_token` (`watcher_token::Defeat::ReleaseBeforeWrite`: the command is released first and the token is written after it exits).
+
+What is not proven: a peer of another uid on the socket (this host cannot connect as one, so the test asks `check_operator_peer` with another uid directly), a real `melt deploy` run under `run-enrolled` against the shipped `fastenv serve` (no melt change is part of this feature), a grant-host job under this token, and token renewal for a command that outlives 3600 seconds, such as `melt deploy scheduler`.
 
 ### The job grant, as implemented
 

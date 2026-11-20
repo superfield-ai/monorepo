@@ -607,12 +607,7 @@ fn authorization_checks(
     ctx.check(refusal(&r).is_some(), || {
         format!("an unenrolled principal was admitted: {r}")
     })?;
-    need_denied(
-        ctx,
-        &r,
-        "token-audience-mismatch",
-        "an unenrolled principal",
-    )?;
+    need_denied(ctx, &r, "not-enrolled", "an unenrolled principal")?;
     drop(gone);
 
     // A foreign incarnation: another principal whose grant names the same service still cannot
