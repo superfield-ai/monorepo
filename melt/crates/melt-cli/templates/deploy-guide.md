@@ -170,7 +170,9 @@ A `database` block may name `credentials: ccsd-env-lower-security`, with `host`,
 
 ## Limits
 
-- This guide starts each broker by hand. A CCSD session `ccsd-ctl session bind` binds lasts at most 60 seconds, and nothing renews it until CCSD's lifecycle watcher does. Until then a broker serves for that long only, and steps 4, 6 and 7 are repeated for each run.
+- This guide starts each broker by hand. A broker started by hand is not restarted when it exits. A session that `ccsd-ctl session bind` binds is never renewed, so it ends after 60 seconds. A broker on it serves for that long only, so steps 4, 6 and 7 are repeated for each run.
+- `ccsd --pg-workload FILE` makes CCSD's daemon start one broker for each session bound for that workload. The daemon starts it again when it exits (ccsd ADR 0013, "Broker supervision"). It does not renew a session that `ccsd-ctl session bind` binds. CCSD renews only a session its fastenv watcher bound (`ccsd --fastenv`).
+- A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor. It renews the broker's session and binds a new one when CCSD refuses the renewal (ccsd ADR 0035).
 - `ccsd-ctl session bind` states the workload's image digest. No lifecycle watcher observed the workload, so CCSD trusts the administrator's statement.
 
 - Every workload is on the host network, and every address is 127.0.0.1. `melt deploy` does not yet name a bridge network and its peers.
