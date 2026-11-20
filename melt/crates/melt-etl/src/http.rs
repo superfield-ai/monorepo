@@ -30,6 +30,9 @@
 //!   the one-off `fetch_item(cfg, url, cap)`). It runs through the same attempt loop as the list path, with the same
 //!   TLS trust, token provider, 401 retry, retry bound, backoff and `Retry-After` (ETL-P-004). Any 4xx but 429 is `ItemBody::Failed` at
 //!   once. A body over the caller's cap is `ItemBody::OverCap` and is never read whole into memory (ETL-D-005).
+//!   `fetch_item` follows no redirect. `ItemFetcher::fetch_content` follows one hop, to an absolute `Location` that
+//!   keeps the first URL's scheme and passes the same trust rule, with no `Authorization` header on the hop. No error
+//!   carries that `Location`, only its digest. `melt_http::Client` itself follows no redirect.
 //! - An element that cannot be used (not an object, no usable id or position, over `max_item_bytes`) is
 //!   `Fetched::Bad`, so the runner's `Config.poison` decides whether to quarantine it or halt (ETL-D-006). A whole
 //!   page that cannot be used is never a poison item.
@@ -48,7 +51,7 @@
 //! runtime and blocks on it, so it must be called from a blocking thread, never from inside an async task.
 
 use crate::config::{escape_component, Config};
-use crate::source::{Cursor, Fetched, Item, Source, SourceError};
+use crate::source::{token_digest, Cursor, Fetched, Item, Source, SourceError};
 use melt_core::Redacted;
 pub use melt_http::{backoff, parse_retry_after, retry_delay};
 use melt_http::{check_url, Bytes, Client, ClientError, StaticToken, TokenProvider};
@@ -662,7 +665,8 @@ impl ItemFetcher {
     ///   loopback host only. Any other URL is `Failed` with no request sent.
     /// - A transport error, a timeout, HTTP 429 and 5xx are retried with the doubling backoff, honouring
     ///   `Retry-After` (capped by `backoff_cap`), at most `max_attempts` tries. The bound spent is `Failed`.
-    /// - Any other 4xx, a 3xx, or a 1xx is `Failed` at once, with no retry.
+    /// - Any other 4xx, a 3xx, or a 1xx is `Failed` at once, with no retry. It never follows a redirect: that is
+    ///   [`ItemFetcher::fetch_content`].
     /// - A body over `cap` bytes is `OverCap` and is never read whole into memory. It is not retried.
     ///
     /// Only GET is sent. It is blocking: call it from a blocking thread.
@@ -672,6 +676,74 @@ impl ItemFetcher {
         }
         let (client, token) = (&self.client, self.token.as_deref());
         let got = self.with_retry("the item request", || once_item(client, token, url, cap));
+        match got {
+            Ok(body) => body,
+            Err(e) => ItemBody::Failed(e.to_string()),
+        }
+    }
+
+    /// Fetch one file's body by URL, following one redirect to a host that must not see the bearer token, such as
+    /// Microsoft Graph's `/drives/{drive}/items/{item}/content`, which answers 302 with a short-lived
+    /// pre-authenticated download URL.
+    ///
+    /// - `url` follows the rule of [`ItemFetcher::fetch_item`] and is fetched with the bearer under the same attempt
+    ///   loop. A 2xx is the body under `cap`, as for `fetch_item`.
+    /// - On 301, 302, 303, 307 or 308 the `Location` is fetched once more, with no `Authorization` header, under its
+    ///   own attempt loop and the same `cap`. A missing or relative `Location`, one whose scheme is not `url`'s, or one
+    ///   that fails the trust rule is `Failed`, and no request is sent to it.
+    /// - A second redirect is `Failed`. At most one hop is followed, and the bearer reaches only `url`.
+    /// - The `Location` is a bearer capability, like a delta link. No `Failed` string carries it, only
+    ///   `source::token_digest` of it.
+    ///
+    /// Only GET is sent. It is blocking: call it from a blocking thread.
+    pub fn fetch_content(&self, url: &str, cap: usize) -> ItemBody {
+        if let Err(e) = check_url("the content URL", url, self.trusted) {
+            return ItemBody::Failed(e);
+        }
+        let (client, token) = (&self.client, self.token.as_deref());
+        let first = self.with_retry("the content request", || {
+            once_content(client, token, url, cap)
+        });
+        let location =
+            match first {
+                Ok(First::Body(body)) => return body,
+                Ok(First::Redirect(Some(location))) => location,
+                Ok(First::Redirect(None)) => return ItemBody::Failed(
+                    "the content request was redirected with no Location, so it is not followed"
+                        .into(),
+                ),
+                Err(e) => return ItemBody::Failed(e.to_string()),
+            };
+        let what = format!("the download {}", token_digest(&location));
+        match scheme(&location) {
+            None => {
+                return ItemBody::Failed(format!(
+                    "{what} is not an absolute URL, so it is not followed"
+                ))
+            }
+            Some(s) if Some(&s) != scheme(url).as_ref() => {
+                return ItemBody::Failed(format!(
+                    "{what} does not keep the content URL's scheme, so it is not followed"
+                ))
+            }
+            Some(_) => {}
+        }
+        if let Err(e) = check_url(&what, &location, self.trusted) {
+            return ItemBody::Failed(e);
+        }
+        // The hop sends no token: the download URL is pre-authenticated, and its host must never see the bearer. So a
+        // 401 from it is not the token's to fix, and no fresh token is asked for.
+        let location = location.as_str();
+        let got = self.with_retry(&what, || async move {
+            once_item(client, None, location, cap)
+                .await
+                .map_err(|t| match t {
+                    Try::Unauthorized => Try::Fatal(SourceError::Unavailable(
+                        "HTTP 401, which is not retried".into(),
+                    )),
+                    other => other,
+                })
+        });
         match got {
             Ok(body) => body,
             Err(e) => ItemBody::Failed(e.to_string()),
@@ -871,8 +943,9 @@ async fn authed(client: &Client, token: Option<&dyn TokenProvider>) -> Result<Cl
     }
 }
 
-/// One GET's response head, sorted: a retried status, a 401, a fatal one, or a 2xx to read the body of.
-async fn head(
+/// One GET's response head, with a retried status and a 401 sent to the attempt loop. Any other status is the
+/// caller's to judge.
+async fn sent(
     client: &Client,
     token: Option<&dyn TokenProvider>,
     url: &str,
@@ -889,6 +962,17 @@ async fn head(
             retry_after: resp.header("retry-after").map(str::to_owned),
         });
     }
+    Ok(resp)
+}
+
+/// One GET's response head, sorted: a retried status, a 401, a fatal one, or a 2xx to read the body of.
+async fn head(
+    client: &Client,
+    token: Option<&dyn TokenProvider>,
+    url: &str,
+) -> Result<melt_http::ClientResponse, Try> {
+    let resp = sent(client, token, url).await?;
+    let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(Try::Fatal(SourceError::Unavailable(format!(
             "HTTP {status}, which is not retried"
@@ -991,6 +1075,11 @@ async fn once_item(
     cap: usize,
 ) -> Result<ItemBody, Try> {
     let resp = head(client, token, url).await?;
+    item_body(resp, cap).await
+}
+
+/// A 2xx response's body under `cap`. Over it is a final `OverCap`, never retried.
+async fn item_body(resp: melt_http::ClientResponse, cap: usize) -> Result<ItemBody, Try> {
     let declared = resp
         .header("content-length")
         .and_then(|v| v.trim().parse::<u64>().ok());
@@ -1004,6 +1093,45 @@ async fn once_item(
         Err(ClientError::TooLarge) => Ok(ItemBody::OverCap(declared)),
         Err(other) => Err(send_error(other)),
     }
+}
+
+/// The redirect statuses `fetch_content` follows, once.
+const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
+
+/// What the first GET of `fetch_content` ended in: a body, or a redirect with its `Location`, if any.
+enum First {
+    Body(ItemBody),
+    Redirect(Option<String>),
+}
+
+/// One try of the first GET of `fetch_content`. A redirect status is returned with its `Location`. Any other
+/// non-2xx is fatal, as for `fetch_item`.
+async fn once_content(
+    client: &Client,
+    token: Option<&dyn TokenProvider>,
+    url: &str,
+    cap: usize,
+) -> Result<First, Try> {
+    let resp = sent(client, token, url).await?;
+    let status = resp.status().as_u16();
+    if REDIRECTS.contains(&status) {
+        return Ok(First::Redirect(resp.header("location").map(str::to_owned)));
+    }
+    if !(200..300).contains(&status) {
+        return Err(Try::Fatal(SourceError::Unavailable(format!(
+            "HTTP {status}, which is not retried"
+        ))));
+    }
+    item_body(resp, cap).await.map(First::Body)
+}
+
+/// The lowercased scheme of an absolute URL, or `None` when `url` is relative.
+fn scheme(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let mut chars = scheme.chars();
+    let usable = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    usable.then(|| scheme.to_ascii_lowercase())
 }
 
 impl Source for HttpApiSource {

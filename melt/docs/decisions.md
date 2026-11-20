@@ -4,6 +4,18 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-20: melt-etl follows one redirect for a file download, with no bearer on the hop
+
+Status: engineering choice inside the strategy, for feature `melt-etl-graph-content-follows-redirect-without-bearer`. It changes no direction. `melt_http::Client` still follows no redirect (`docs/plan.md`).
+Choice: `ItemFetcher::fetch_content(url, cap)` GETs `url` with the bearer under the attempt loop. On 301, 302, 303, 307 or 308 it GETs the `Location` once, with no `Authorization` header, under its own attempt loop and the same byte cap. The `Location` must be absolute, keep the first URL's scheme, and pass `check_url` under the same trust. Otherwise it is `ItemBody::Failed` and gets no request. A second redirect is `Failed`. A 401 from the download host is `Failed` at once and asks for no fresh token. No `Failed` string carries the `Location`, only `token_digest` of it. `GraphDeltaSource::fetch_content(item_id, cap)` calls it on `{base_url}/drives/{drive_id}/items/{item_id}/content`, each id escaped as one path segment. `fetch_item` still fails every 3xx.
+- Reason: Graph answers a drive item's `/content` with 302 to a short-lived pre-authenticated URL on another host. The client must follow it and must not send the bearer there. The consumer carbonext found this and worked around it by reading `@microsoft.graph.downloadUrl` and fetching it with a second fetcher that had no token.
+- One hop, not a policy. The redirect lives in the one call that needs it, so no existing caller starts to follow redirects and the bearer can reach only the URL the caller named.
+- The pre-authenticated URL is a bearer capability, like a delta link, so errors name only its digest.
+- The hop keeps the first URL's scheme, so an `https` download cannot be sent over plain `http`. `check_url` still refuses plain `http` off loopback.
+Alternatives: a redirect policy in `melt_http::Client` (refused: reqwest was dropped for its own redirect policy, and every caller would inherit it); an `ItemFetcher` option on `fetch_item` (refused: a flag that changes where the bearer may go is easy to set by mistake); keeping the `downloadUrl` workaround in each consumer (refused: every Graph consumer would write it again, with its own second fetcher).
+Not proven: no live Microsoft endpoint. The tests run two in-process servers on 127.0.0.1 over plain `http`.
+Tests: `crates/melt-etl/tests/fetch_redirect.rs`. Defeat runs, 20 November 2026: sending the token provider on the hop fails `a_302_is_followed_once_and_the_download_host_never_sees_the_bearer` (the download host records the bearer). Following redirects with no bound fails `a_second_redirect_is_failed_and_never_followed` (the third server answers). Putting the raw `Location` in the `Failed` string fails `a_failed_hop_names_only_the_digest_of_the_location`.
+
 ## 2026-11-20: quote grounding folds Latin ligatures and ignores whitespace, and reports a range into the caller's source
 
 Status: engineering choice inside the strategy, for feature `melt-inference-grounding-ligature-and-whitespace-fold`. It amends the Quote grounding choice of 2026-11-04 and changes no direction.

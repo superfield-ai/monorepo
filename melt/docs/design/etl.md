@@ -16,7 +16,7 @@ melt-etl has two features, `store` and `imap`, both on by default.
 | --- | --- | --- |
 | The source contract | `source`: `Source`, `Cursor`, `Fetched`, `Item`, `SourceError`, `VecSource` | no |
 | The token source contract | `source`: `TokenSource`, `TokenPage`, `Continuation`, `TokenError`, `token_digest` | no |
-| The adapters | `http` (`HttpApiSource`, `ItemFetcher`, `fetch_item`), `graph` (`GraphDeltaSource`), `csv`, and `imap` with the `imap` feature | no |
+| The adapters | `http` (`HttpApiSource`, `ItemFetcher`, `fetch_item`, `fetch_content`), `graph` (`GraphDeltaSource`), `csv`, and `imap` with the `imap` feature | no |
 | The runner's settings | `config`: `Config`, `Budget`, `PoisonPolicy`, and `HttpApiSource::check_runner_config`, the overlap check | no |
 | The runner, the raw sink, and reconciliation | `runner`, `store`, `reconcile` | yes: melt-pg and melt-cred (the KMS) |
 
@@ -99,6 +99,31 @@ Other rules:
 - Reconciliation level 3 is refused (`TokenSource::enumerate_round`). Levels 1 and 2 hold.
 
 Proof: `tests/graph_delta.rs` runs against a fake Graph drive on 127.0.0.1 and real Postgres. The defeat runs are in `docs/decisions.md`, 2026-11-13.
+
+## Downloading a file through a redirect
+
+Status: built in feature `melt-etl-graph-content-follows-redirect-without-bearer` (`docs/decisions.md`, 2026-11-20).
+
+Microsoft Graph serves a drive item's file at `/drives/{drive-id}/items/{item-id}/content`. It answers 302 with a short-lived pre-authenticated URL on another host. `fetch_item` fails every 3xx, so melt-etl has a second call for this:
+
+| Call | Use |
+| --- | --- |
+| `source.fetch_content(item_id, cap)` on a `GraphDeltaSource` | A drive item's file, by its Graph `id`. |
+| `fetcher.fetch_content(url, cap)` on an `ItemFetcher` | Any URL that redirects once to a pre-authenticated download. |
+
+The rules:
+
+- The first URL is fetched like `fetch_item`: the same trust rule, token provider, attempt loop and byte cap.
+- On 301, 302, 303, 307 or 308 the `Location` is fetched once, with no `Authorization` header, under its own attempt loop and the same cap.
+- A missing or relative `Location`, one with another scheme than the first URL, or one that fails the trust rule is `Failed`. No request is sent to it.
+- A second redirect is `Failed`. At most one hop is followed, and the bearer reaches only the first URL.
+- A 401 from the download host is `Failed` at once. No fresh token is asked for.
+- No `Failed` string carries the `Location`, only its `token_digest`.
+- `melt_http::Client` follows no redirect. Only `fetch_content` does.
+
+In production the download host is a public SharePoint host, so the source needs `trust_public_roots`.
+
+Proof: `tests/fetch_redirect.rs` runs two in-process servers on 127.0.0.1 that record each request's `Authorization` header, on a test clock. It needs no database. The defeat runs are in `docs/decisions.md`, 2026-11-20.
 
 ## A worker turns `store` off
 
