@@ -135,6 +135,49 @@ fn walk(dir: &Path, prefix: &str, tree: &mut BTreeMap<String, Node>) -> Result<(
     Ok(())
 }
 
+/// One PAX `path` record: `<len> path=<value>\n`, where `<len>` counts the whole record, its own digits included.
+fn pax_path_record(path: &str) -> Vec<u8> {
+    let rest = " path=\n".len() + path.len();
+    let mut len = rest + 1;
+    while len != rest + len.to_string().len() {
+        len = rest + len.to_string().len();
+    }
+    format!("{len} path={path}\n").into_bytes()
+}
+
+/// Set the entry path. A path a ustar header cannot hold (over 255 bytes, a last component over 100 bytes, or no
+/// slash to split at) gets a PAX extended header with a `path` record first. Every reader applies that record. The
+/// ustar header then holds the path's first 100 bytes as a placeholder, which readers replace with the record. The
+/// PAX header is fixed (name `PaxHeader`, mode 0644, owner 0:0, time 0), so the bytes still depend only on the
+/// contents. A path that fits writes exactly what it always did.
+fn set_layer_path(
+    b: &mut tar::Builder<Vec<u8>>,
+    h: &mut tar::Header,
+    path: &str,
+) -> Result<(), String> {
+    if h.set_path(path).is_ok() {
+        return Ok(());
+    }
+    let record = pax_path_record(path);
+    let mut x = tar::Header::new_ustar();
+    x.set_path("PaxHeader").map_err(|e| e.to_string())?;
+    x.set_mode(0o644);
+    x.set_uid(0);
+    x.set_gid(0);
+    x.set_mtime(0);
+    x.set_size(record.len() as u64);
+    x.set_entry_type(tar::EntryType::XHeader);
+    x.set_cksum();
+    b.append(&x, record.as_slice())
+        .map_err(|e| format!("{path}: {e}"))?;
+    // A refused set_path can leave part of the path in the prefix and name fields: start from a clean header.
+    *h = tar::Header::new_ustar();
+    let name = &mut h.as_old_mut().name;
+    let n = path.len().min(name.len());
+    name[..n].copy_from_slice(&path.as_bytes()[..n]);
+    Ok(())
+}
+
 /// The uncompressed layer tar. A `BTreeMap` iterates in path order, so the bytes depend only on the contents.
 fn layer_tar(tree: &BTreeMap<String, Node>) -> Result<Vec<u8>, String> {
     let mut b = tar::Builder::new(Vec::new());
@@ -144,7 +187,7 @@ fn layer_tar(tree: &BTreeMap<String, Node>) -> Result<Vec<u8>, String> {
             Node::Dir => (&[], 0o755, tar::EntryType::Directory),
             Node::File(d, m) => (d, *m, tar::EntryType::Regular),
         };
-        h.set_path(path).map_err(|e| format!("{path}: {e}"))?;
+        set_layer_path(&mut b, &mut h, path)?;
         h.set_mode(mode);
         h.set_uid(0);
         h.set_gid(0);
@@ -353,4 +396,112 @@ mod tests {
             .contains("dynamically linked"));
         assert!(check_static(b"#!/bin/sh\n", p).is_err());
     }
+
+    /// A fixed tree whose paths all fit a ustar header: the files, the executable bit, nested directories, and a
+    /// path that needs the ustar prefix field (over 100 bytes, under 255, with a slash to split at).
+    fn short_tree() -> BTreeMap<String, Node> {
+        let mut tree = BTreeMap::new();
+        tree.insert("app".to_string(), Node::Dir);
+        tree.insert(
+            "app/hello".to_string(),
+            Node::File(b"\x7fELF".to_vec(), 0o755),
+        );
+        tree.insert("app/web".to_string(), Node::Dir);
+        tree.insert(
+            "app/web/index.html".to_string(),
+            Node::File(b"<h1>hi</h1>".to_vec(), 0o644),
+        );
+        let deep = format!("app/web/{}", "d".repeat(90));
+        tree.insert(deep.clone(), Node::Dir);
+        tree.insert(
+            format!("{deep}/{}.css", "f".repeat(60)),
+            Node::File(b"body{}".to_vec(), 0o644),
+        );
+        tree.insert("etc".to_string(), Node::Dir);
+        tree.insert(
+            "etc/group".to_string(),
+            Node::File(b"root:x:0:\n".to_vec(), 0o644),
+        );
+        tree
+    }
+
+    #[test]
+    fn short_paths_keep_the_layer_bytes() {
+        // Captured from layer_tar at 32a6811b5, before PAX path records existed. A layer whose paths all fit must
+        // stay byte-identical, so digests already pinned in deploy specs keep resolving.
+        let tar = layer_tar(&short_tree()).unwrap();
+        assert_eq!(Digest::of(&tar).to_string(), GOLDEN_DIFF_ID);
+    }
+
+    #[test]
+    fn a_path_ustar_cannot_hold_gets_a_pax_path_record() {
+        let mut tree = short_tree();
+        // 300 bytes in all, every component under 100: too long for name plus prefix. Its 200-byte parent fits.
+        let mut parent = "app/web".to_string();
+        while parent.len() < 190 {
+            parent.push_str("/abcdefghi");
+        }
+        parent.push_str(&"/xy"[..200 - parent.len()]);
+        let long = format!("{parent}/{}", "z".repeat(99));
+        assert_eq!((parent.len(), long.len()), (200, 300));
+        // Short overall, but its last component is 120 bytes: too long for the name field.
+        let wide = format!("app/web/{}", "w".repeat(120));
+        for p in [&long, &wide] {
+            add_parents(&mut tree, p);
+            tree.insert(p.clone(), Node::File(p.as_bytes().to_vec(), 0o644));
+        }
+        let tar = layer_tar(&tree).unwrap();
+
+        let mut read = tar::Archive::new(tar.as_slice());
+        let mut seen = Vec::new();
+        for e in read.entries().unwrap() {
+            let mut e = e.unwrap();
+            let path = e.path().unwrap().to_str().unwrap().to_string();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut e, &mut data).unwrap();
+            if path == long || path == wide {
+                assert_eq!(data, path.as_bytes());
+            }
+            seen.push(path);
+        }
+        let want: Vec<&String> = tree.keys().collect();
+        assert_eq!(seen.iter().collect::<Vec<_>>(), want);
+
+        // Raw, the PAX header is its own entry: exactly one before each long path and none anywhere else.
+        let mut raw = tar::Archive::new(tar.as_slice());
+        let kinds: Vec<(u8, Vec<u8>)> = raw
+            .entries()
+            .unwrap()
+            .raw(true)
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.header().entry_type().as_byte(),
+                    e.path_bytes().into_owned(),
+                )
+            })
+            .collect();
+        assert!(
+            kinds.iter().all(|(k, _)| *k != b'L'),
+            "no GNU long-name entry"
+        );
+        let mut pax_before = Vec::new();
+        for (i, (k, _)) in kinds.iter().enumerate() {
+            if *k == b'x' {
+                assert_ne!(kinds[i + 1].0, b'x', "one PAX header per entry");
+                pax_before.push(kinds[i + 1].1[..100].to_vec());
+            }
+        }
+        assert_eq!(
+            pax_before,
+            vec![
+                long.as_bytes()[..100].to_vec(),
+                wide.as_bytes()[..100].to_vec()
+            ]
+        );
+        assert_eq!(kinds.iter().filter(|(k, _)| *k != b'x').count(), tree.len());
+    }
+
+    const GOLDEN_DIFF_ID: &str =
+        "sha256:4eb731334c03d0ef1049fc1fc6ef0bf8b131f0d7b15625d6f21d44b1ab548c9e";
 }

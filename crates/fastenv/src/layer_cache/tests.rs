@@ -659,6 +659,33 @@ fn a_plain_uncompressed_layer_expands_too() {
 }
 
 #[test]
+fn a_pax_path_record_names_the_expanded_file() {
+    // `melt image build` writes a PAX `path` record for a path a ustar header cannot hold (over 255 bytes), with a
+    // placeholder in the ustar header. The expanded file must be at the record's full path.
+    let mut long = String::from("app/web/docs");
+    while long.len() < 280 {
+        long.push_str("/Parceria");
+    }
+    let long = format!("{long}/{}", "z".repeat(299 - long.len()));
+    assert_eq!(long.len(), 300);
+    let mut b = tar::Builder::new(Vec::new());
+    b.append_pax_extensions([("path", long.as_bytes())])
+        .unwrap();
+    let mut h = tar::Header::new_ustar();
+    h.set_path("placeholder").unwrap();
+    h.set_mode(0o644);
+    h.set_size(7);
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_cksum();
+    b.append(&h, &b"payload"[..]).unwrap();
+    let w = World::new("pax");
+    let d = w.layer(&gz(&b.into_inner().unwrap()));
+    let p = w.launch(&grant("g1", &[REPO]), &d).unwrap();
+    assert_eq!(fs::read(p.tree().join(&long)).unwrap(), b"payload");
+    assert!(!p.tree().join("placeholder").exists());
+}
+
+#[test]
 fn a_holder_that_is_empty_is_refused_before_the_source_is_asked() {
     let w = World::new("holder");
     let d = w.layer(&good_layer());
