@@ -29,8 +29,12 @@
 //! `melt-deploy-replica-lease-sockets-not-cross-readable`): a [`ReplicaProcessBinding`] names the root process of
 //! each incarnation, and the lease server admits a connection only when the kernel's `SO_PEERCRED` pid is that
 //! process or one of its descendants. A provider that cannot name an incarnation's process gets no secret scope
-//! served to a scaled service. Whether the socket reaches inside a real fastenv job is not observed: the provider
-//! does not mount job paths yet.
+//! served to a scaled service.
+//!
+//! On the fastenv provider a job runs in its own mount namespace, so the host socket path does not exist inside it
+//! (feature `melt-deploy-replica-lease-socket-on-provider-volume`). With a lease volume the sockets are bound in
+//! its `volume_dir`, each create mounts the volume read-only at its `path`, and `MELT_CRED_SOCKET` names
+//! `<path>/<seq>.sock`. Every replica sees the whole directory; the peer gate above keeps each off the others'.
 
 use fastenv::backend::IncarnationId;
 use fastenv::reservations::Replica;
@@ -300,6 +304,8 @@ pub struct QueueReplicaCredentials {
     tenant: String,
     agent_type: String,
     socket_dir: PathBuf,
+    /// With a lease volume: the volume's name and the path each replica mounts it at, read-only.
+    in_job: Option<(String, String)>,
     record: PathBuf,
     uid: u32,
     /// Names the process each incarnation's socket admits. `None` on a provider that cannot, which refuses secrets.
@@ -360,6 +366,7 @@ impl QueueReplicaCredentials {
             tenant: tenant.to_owned(),
             agent_type: agent_type.to_owned(),
             socket_dir,
+            in_job: None,
             record,
             uid: own_uid()?,
             binding: None,
@@ -400,6 +407,23 @@ impl QueueReplicaCredentials {
             ));
         }
         self.secrets = secrets;
+        Ok(self)
+    }
+
+    /// Bind the sockets in the lease volume's `volume_dir`, mode 0700, and name them to each replica at
+    /// `<path>/<seq>.sock` through a read-only mount of `volume` at `path`.
+    pub fn with_lease_volume(
+        mut self,
+        lv: &crate::deploy::LeaseVolume,
+    ) -> Result<QueueReplicaCredentials, String> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(&lv.volume_dir)
+            .and_then(|()| {
+                std::fs::set_permissions(&lv.volume_dir, std::fs::Permissions::from_mode(0o700))
+            })
+            .map_err(|e| format!("lease_volume.volume_dir {}: {e}", lv.volume_dir.display()))?;
+        self.socket_dir = lv.volume_dir.clone();
+        self.in_job = Some((lv.volume.clone(), lv.path.clone()));
         Ok(self)
     }
 
@@ -538,8 +562,29 @@ impl ReplicaCredentials for QueueReplicaCredentials {
             .collect()
     }
 
+    fn volumes(&self) -> Vec<fastenv::backend::VolumeMount> {
+        self.in_job
+            .iter()
+            .map(|(name, path)| fastenv::backend::VolumeMount {
+                name: name.clone(),
+                path: path.clone(),
+                read_only: true,
+            })
+            .collect()
+    }
+
     fn env(&self, replica: &Replica) -> Result<BTreeMap<String, String>, String> {
-        let socket = self.socket_for(replica)?;
+        let mut socket = self.socket_for(replica)?;
+        // Inside the job the socket is under the mount, never at its host path.
+        if let (Some((_, path)), Some(file)) = (&self.in_job, socket.file_name()) {
+            socket = Path::new(path).join(file);
+            if socket.as_os_str().len() > MAX_SOCKET_PATH {
+                return Err(format!(
+                    "the in-job lease socket path {} is longer than {MAX_SOCKET_PATH} bytes: use a shorter lease_volume.path",
+                    socket.display()
+                ));
+            }
+        }
         let mut env = BTreeMap::from([
             (ENV_CRED_SOCKET.to_owned(), socket.display().to_string()),
             (ENV_CRED_SCOPE.to_owned(), CRED_SCOPE.to_owned()),

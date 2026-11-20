@@ -29,7 +29,8 @@
 //!   the provider yet, so a template that needs them is refused by the provider.
 //!
 //! - Replica credentials (feature `melt-deploy-scaled-worker-credentials`). With a [`ReplicaCredentials`] set,
-//!   the create carries its environment (a lease socket, never a secret), the credential is issued and enrolled
+//!   the create carries its environment (a lease socket, never a secret) and its volume mounts (the read-only
+//!   lease volume the socket is reached through), the credential is issued and enrolled
 //!   for the exact incarnation after `prepare` and before `activate`, and an incarnation that fails to enroll is
 //!   removed, never activated. Once a bound incarnation is known stopped, or a prepared one was removed, its
 //!   enrollment is revoked, and a revocation that fails fails the stop, so the capacity stays held and the next
@@ -208,6 +209,12 @@ pub trait ReplicaCredentials: Send + Sync {
     fn owned_env(&self) -> Vec<String>;
     /// The environment the replica's create carries. It names where the credential is served, never a secret.
     fn env(&self, replica: &Replica) -> Result<std::collections::BTreeMap<String, String>, String>;
+    /// The volume mounts the replica's create carries, so the place `env` names is reachable inside the job: the
+    /// lease volume, read-only (feature `melt-deploy-replica-lease-socket-on-provider-volume`). None by default,
+    /// for a provider that shares the host filesystem.
+    fn volumes(&self) -> Vec<fastenv::backend::VolumeMount> {
+        Vec::new()
+    }
     /// Issue the exact incarnation its credential and enroll it, after `prepare` and before `activate`. An error
     /// means the incarnation must not run.
     fn enroll(&self, replica: &Replica, incarnation: &IncarnationId) -> Result<(), String>;
@@ -831,6 +838,7 @@ impl Launcher for NativeLauncher {
                 .env(replica)
                 .map_err(|e| LaunchError::Failed(format!("credential: {e}")))?;
             spec.env.extend(extra);
+            spec.volumes.extend(c.volumes());
         }
 
         // 1. Create the service, unless a prior attempt already did.

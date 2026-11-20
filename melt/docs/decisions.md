@@ -4,6 +4,17 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-20: a scaled replica reaches its lease socket through a read-only provider volume
+
+Status: engineering choice inside the strategy, for feature `melt-deploy-replica-lease-socket-on-provider-volume`. It changes no direction.
+Choice: a scaled service on provider fastenv names `lease_volume: {volume, volume_dir, path}`. The scheduler binds every replica's lease socket in `volume_dir`, which the operator registered as the provider volume `volume`. Each replica's create mounts `volume` read-only at `path` (`ReplicaCredentials::volumes`, added to the create by `NativeLauncher`), and `MELT_CRED_SOCKET` names `<path>/<seq>.sock`. A scaled service without one, or with a bad one, is refused by name at plan time.
+- Reason: the fastenv server starts each job in its own mount namespace, so the host path the create named before does not exist inside the job. The server already mounts a registered volume's data directory at the spec's path, and melt delivers Postgres broker sockets the same way. No fastenv change is needed.
+- One volume per scaled service, not one per replica: every replica sees every socket in the directory. The boundary stays the `SO_PEERCRED` process gate of 2026-11-14, which closes a connection from any process outside the socket's incarnation. A per-replica volume would need a registration per replica, which the operator cannot do ahead of the scheduler.
+- `volume_dir` must be owned by the scheduler's uid, because the scheduler binds there and sets the directory to 0700. The plan checks it with the uid that runs the plan.
+- Melt does not register the volume. The operator does, once, as for a broker endpoint.
+Alternatives: a per-replica volume (refused, above); `ServiceSpec.files` (refused: a file cannot hold a listening socket); a relay of the lease protocol over a fastenv endpoint (refused: a second channel with its own authentication, where a mount and the existing peer gate suffice); keeping the host path and asking fastenv to bind-mount it (refused: a fastenv change, out of scope, and it gives the job a host path).
+Not proven: the provider double and real processes on the developer host. No replica ran on a real fastenv server, and no lease volume was registered on one. Advisory.
+
 ## 2026-11-15: the deploy manifest turns the initial task on with `scale.initial_task`, and the scheduler pre-claims over a controller call
 
 Status: engineering choice inside the strategy, for feature `melt-deploy-manifest-initial-task-key`. It follows `melt-initial-task-payload-at-launch` and changes no direction and no TQ-P-002 or WORKER-P-001 rule.

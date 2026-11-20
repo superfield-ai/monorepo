@@ -50,4 +50,5 @@ services:
     profile: native-worker
     egress: [queue-api]
     scale: {max: 2}
+    lease_volume: {volume: worker-lease, volume_dir: "@ROOT@/lease", path: /run/melt-lease}
     limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 512}

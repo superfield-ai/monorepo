@@ -442,6 +442,9 @@ pub struct NativeFields {
     pub scale: Option<ScaleSpec>,
     /// Whole seconds a drain waits for live claims before it is forced. Needs `scale`.
     pub drain_grace_secs: Option<u64>,
+    /// Where a scaled replica reaches its lease socket inside its job. Needs `scale`. `wire_configs` refuses a
+    /// scaled service without one (`docs/design/deploy.md`, "Replica credentials").
+    pub lease_volume: Option<LeaseVolume>,
     /// Jobs only: run the job once per deployment. A later run skips it when the native deployment record shows
     /// it ran to exit 0. The native replacement for `skip_if_exists`, which reads a host path
     /// (`docs/design/deploy.md`, "Native replacements").
@@ -461,9 +464,21 @@ impl NativeFields {
             || self.rollback.is_some()
             || self.scale.is_some()
             || self.drain_grace_secs.is_some()
+            || self.lease_volume.is_some()
             || self.run_once
             || self.disk_mb.is_some()
     }
+}
+
+/// A scaled service's `lease_volume` block (feature `melt-deploy-replica-lease-socket-on-provider-volume`). The
+/// scheduler binds each replica's lease socket in `volume_dir`, the host directory the operator registered as the
+/// provider volume `volume`. Each replica's create mounts `volume` read-only at `path`, and `MELT_CRED_SOCKET` names
+/// `<path>/<seq>.sock`, so the replica reaches its socket inside its own mount namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseVolume {
+    pub volume: String,
+    pub volume_dir: PathBuf,
+    pub path: String,
 }
 
 /// A service's `scale` block. The scheduler keeps between `min` and `max` replicas of the service, each a copy of
@@ -1074,6 +1089,16 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if let Some(v) = f.get("scale") {
         native.scale = Some(parse_scale(&what, v)?);
     }
+    if let Some(v) = f.get("lease_volume") {
+        let name = what.strip_prefix("service ").unwrap_or(&what);
+        let mut lf = Fields::new(&format!("services.{name}.lease_volume"), v)?;
+        native.lease_volume = Some(LeaseVolume {
+            volume: lf.required("volume")?,
+            volume_dir: PathBuf::from(lf.required("volume_dir")?),
+            path: lf.required("path")?,
+        });
+        lf.done()?;
+    }
     // `initial_task` is a key of `scale`. A service-level one is refused by name, never ignored.
     if f.get("initial_task").is_some() {
         let name = what.strip_prefix("service ").unwrap_or(&what);
@@ -1124,6 +1149,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     // egress like a service. It cannot scale, drain, roll back or take ingress.
     if job
         && (native.scale.is_some()
+            || native.lease_volume.is_some()
             || native.drain_grace_secs.is_some()
             || native.rollback.is_some()
             || !native.ingress.is_empty())
@@ -1886,6 +1912,15 @@ impl Spec {
                     w.name
                 ));
             }
+        }
+        if let Some(w) = services
+            .iter()
+            .find(|w| w.native.lease_volume.is_some() && w.native.scale.is_none())
+        {
+            return Err(format!(
+                "services.{}.lease_volume: needs scale: only a scaled replica leases from the scheduler's socket",
+                w.name
+            ));
         }
         if let Some(w) = services
             .iter()
