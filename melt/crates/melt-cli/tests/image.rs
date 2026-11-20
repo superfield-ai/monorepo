@@ -116,6 +116,72 @@ fn same_inputs_give_the_same_digest_and_different_inputs_do_not() {
     assert_ne!(a, run("d", &["--user", "1001"]));
 }
 
+/// The layer blob of the layout's one image.
+fn layer_blob(layout: &Path) -> PathBuf {
+    let read = |p: PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
+    };
+    let blob = |d: &serde_json::Value| {
+        layout
+            .join("blobs/sha256")
+            .join(d.as_str().unwrap().strip_prefix("sha256:").unwrap())
+    };
+    let index = read(layout.join("index.json"));
+    let manifest = read(blob(&index["manifests"][0]["digest"]));
+    blob(&manifest["layers"][0]["digest"])
+}
+
+#[test]
+fn long_asset_paths_build_reproducibly_and_list_in_full() {
+    let d = Dirs::new("longpath");
+    let assets = d.assets();
+    // A 300-byte relative path: too long for a ustar header (255 bytes at most), every component well under the
+    // file system's 255-byte name limit.
+    let mut rel = String::from("docs");
+    while rel.len() < 280 {
+        rel.push_str("/Contratos-2.1-Parceria");
+    }
+    rel.truncate(280);
+    let rel = format!("{rel}/{}.pdf", "x".repeat(300 - rel.len() - 5));
+    assert_eq!(rel.len(), 300);
+    let file = assets.join(&rel);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"%PDF-1.7 fixture").unwrap();
+
+    let bin = hello_binary();
+    let run = |out: &str| {
+        let out = d.dir.join(out);
+        let (code, so, se) = build(&[
+            "--binary",
+            path(bin),
+            "--assets",
+            path(&assets),
+            "--out",
+            path(&out),
+        ]);
+        assert_eq!(code, 0, "{so}{se}");
+        digest_of(&so)
+    };
+    let a = run("a");
+    // Let the clock move: nothing time-dependent may reach the output, the PAX headers included.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(a, run("b"));
+
+    let listed = Command::new("tar")
+        .arg("-tzf")
+        .arg(layer_blob(&d.dir.join("a")))
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let want = format!("app/web/{rel}");
+    assert!(listed.lines().any(|l| l == want), "{want} not in\n{listed}");
+}
+
 #[test]
 fn root_and_dynamic_binaries_are_refused() {
     let d = Dirs::new("refuse");

@@ -362,6 +362,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pax_path_record_unpacks_to_the_full_path() {
+        // 300 bytes, too long for a ustar header: the full path lives only in the PAX record, the header holds
+        // a placeholder, as `melt image build` writes it.
+        let mut long = String::from("app/web/docs");
+        while long.len() < 280 {
+            long.push_str("/Parceria");
+        }
+        let long = format!("{long}/{}", "z".repeat(299 - long.len()));
+        assert_eq!(long.len(), 300);
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("path", long.as_bytes())])
+            .unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_path("placeholder").unwrap();
+        h.set_mode(0o644);
+        h.set_size(7);
+        h.set_entry_type(EntryType::Regular);
+        h.set_cksum();
+        b.append(&h, &b"payload"[..]).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut gz, &b.into_inner().unwrap()).unwrap();
+        let gz = gz.finish().unwrap();
+
+        let dst = std::env::temp_dir().join(format!("melt-unpack-pax-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&dst).unwrap();
+        extract_plain(flate2::read::GzDecoder::new(&gz[..]), &dst, false).unwrap();
+        assert_eq!(fs::read(dst.join(&long)).unwrap(), b"payload");
+        assert!(!dst.join("placeholder").exists());
+        fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
     fn parent_components_are_refused() {
         assert!(clean(Path::new("a/../../etc/passwd")).is_err());
         assert_eq!(
