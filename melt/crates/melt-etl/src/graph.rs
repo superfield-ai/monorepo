@@ -28,11 +28,14 @@
 //!   A nextLink or deltaLink must keep the base URL's scheme, host and port, so a page cannot send the bearer token
 //!   elsewhere. No error, log or ledger row carries a link: only `source::token_digest`.
 //! - Reconciliation level 3 (`TokenSource::enumerate_round`) is refused with a clear error. Levels 1 and 2 hold.
+//! - `fetch_content` downloads one item's file through `/drives/{id}/items/{item}/content`. Graph answers 302 to a
+//!   short-lived pre-authenticated URL on another host. It is followed once, with no bearer token
+//!   (`ItemFetcher::fetch_content`), and no error carries it, only its digest.
 //!
 //! It is blocking, like `HttpApiSource`: call it from a blocking thread, never from inside an async task.
 
 use crate::config::{escape_component, Config};
-use crate::http::{Gone, HttpApiConfig, IdentitySource, ItemFetcher};
+use crate::http::{Gone, HttpApiConfig, IdentitySource, ItemBody, ItemFetcher};
 use crate::source::{
     token_digest, Continuation, Cursor, Fetched, Item, SourceError, TokenError, TokenPage,
     TokenSource,
@@ -349,6 +352,25 @@ impl GraphDeltaSource {
             url.push_str(&format!("?$top={n}"));
         }
         url
+    }
+
+    /// The `/content` URL of a drive item: `{base_url}/drives/{drive_id}/items/{item_id}/content`, each id escaped
+    /// as one path segment.
+    pub fn content_url(&self, item_id: &str) -> String {
+        format!(
+            "{}/drives/{}/items/{}/content",
+            self.cfg.base_url,
+            segment(&self.cfg.drive_id),
+            segment(item_id)
+        )
+    }
+
+    /// Download a drive item's file. `item_id` is the Graph item id, the element's `id`, not the melt item id. It
+    /// GETs [`GraphDeltaSource::content_url`] with the provider's token, and follows Graph's 302 to the
+    /// pre-authenticated download URL once, with no bearer (`ItemFetcher::fetch_content`). A body over `cap` is
+    /// `ItemBody::OverCap`. No `ItemBody::Failed` string carries the download URL, only its digest.
+    pub fn fetch_content(&self, item_id: &str, cap: usize) -> ItemBody {
+        self.http.fetch_content(&self.content_url(item_id), cap)
     }
 
     /// A link from the provider, or a committed one: it must keep the base URL's origin and pass the trust rule.
