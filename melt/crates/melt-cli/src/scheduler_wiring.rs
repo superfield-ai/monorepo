@@ -251,6 +251,11 @@ pub struct WireConfig {
     /// The service's secrets, name to host file. They are not in `template`: each replica leases them from its
     /// own socket (`replica_credentials`, feature `melt-deploy-replica-leases-product-scopes`).
     pub secrets: BTreeMap<String, std::path::PathBuf>,
+    /// Where each replica reaches its lease socket inside its job: the scheduler binds the sockets in
+    /// `volume_dir`, and each create mounts `volume` read-only at `path` (feature
+    /// `melt-deploy-replica-lease-socket-on-provider-volume`). `None` keeps the host path under `state_dir` and
+    /// adds no mount, for a provider that shares the host filesystem. `wire_configs` always sets it.
+    pub lease_volume: Option<crate::deploy::LeaseVolume>,
     /// A hash of the template and of each secret's contents, as an unscaled service's fingerprint covers its
     /// configuration and its secrets. A changed secret file changes it.
     pub fingerprint: String,
@@ -1051,6 +1056,9 @@ impl ScaleDeps for ProductionDeps {
             &cfg.scale.agent_type,
             &cfg.state_dir,
         )?;
+        if let Some(lv) = &cfg.lease_volume {
+            c = c.with_lease_volume(lv)?;
+        }
         // Only a provider that declares the capability can bind a socket to a replica's process. One that does not
         // gets no binding, and `with_secrets` refuses its secrets by name.
         if self
@@ -1510,20 +1518,60 @@ pub(crate) mod tests {
         env: BTreeMap<String, String>,
         /// The pid the double reports as the incarnation's root, once a test names one.
         root_pid: Option<u32>,
+        /// Each volume mount of the create: its path inside the job and the host directory behind it.
+        mounts: Vec<(String, PathBuf)>,
     }
     pub(super) type Services = BTreeMap<String, (bool, Vec<Inc>)>;
+    /// The provider double. The second field is the operator's volume registry: a volume name to its host
+    /// directory, as fastenv's `register-volume` records it. A create naming a volume that is not registered fails.
     #[derive(Clone, Default)]
-    pub(super) struct Dbl(pub(super) Arc<Mutex<Services>>);
+    pub(super) struct Dbl(
+        pub(super) Arc<Mutex<Services>>,
+        pub(super) Arc<Mutex<BTreeMap<String, PathBuf>>>,
+    );
 
     impl Dbl {
-        /// The environment the replica with this incarnation was created with.
-        pub(super) fn env_of(&self, inc: &IncarnationId) -> BTreeMap<String, String> {
+        /// The operator registers `name` over the host directory `dir`.
+        pub(super) fn register_volume(&self, name: &str, dir: &Path) {
+            self.1
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), dir.to_path_buf());
+        }
+        /// The environment the replica with this incarnation was created with, exactly as the create named it.
+        pub(super) fn created_env_of(&self, inc: &IncarnationId) -> BTreeMap<String, String> {
             let g = self.0.lock().unwrap();
             g.values()
                 .flat_map(|(_, incs)| incs.iter())
                 .find(|i| i.id.as_ref() == Some(inc))
                 .map(|i| i.env.clone())
                 .unwrap_or_default()
+        }
+        /// The environment as the replica's process uses it from this host: a value that names a path under one
+        /// of the create's volume mounts is resolved to the volume's host directory, as the provider's mount
+        /// resolves it inside the job. A path under no mount stays as it is, so a socket the create does not
+        /// mount is not found.
+        pub(super) fn env_of(&self, inc: &IncarnationId) -> BTreeMap<String, String> {
+            let g = self.0.lock().unwrap();
+            let Some(i) = g
+                .values()
+                .flat_map(|(_, incs)| incs.iter())
+                .find(|i| i.id.as_ref() == Some(inc))
+            else {
+                return BTreeMap::new();
+            };
+            i.env
+                .iter()
+                .map(|(k, v)| {
+                    let resolved = i.mounts.iter().find_map(|(at, host)| {
+                        Path::new(v)
+                            .strip_prefix(at)
+                            .ok()
+                            .map(|rest| host.join(rest).display().to_string())
+                    });
+                    (k.clone(), resolved.unwrap_or_else(|| v.clone()))
+                })
+                .collect()
         }
         /// The double reports this pid as the root of the incarnation's process tree while it runs.
         pub(super) fn set_root_pid(&self, inc: &IncarnationId, pid: u32) {
@@ -1615,18 +1663,37 @@ pub(crate) mod tests {
             let mut g = self.0.lock().unwrap();
             let state = match &env.body {
                 Mutation::Create { spec } => {
-                    g.insert(
-                        name,
-                        (
-                            true,
-                            vec![Inc {
-                                env: spec.env.clone(),
-                                ..Inc::default()
-                            }],
-                        ),
-                    );
-                    OperationState::Succeeded {
-                        result: json!({"generation": 1}),
+                    // A volume is mounted from the directory the operator registered it over, as the real server
+                    // mounts it (`wire_server.rs`). An unregistered volume fails the create.
+                    let registry = self.1.lock().unwrap();
+                    let mounts: Result<Vec<(String, PathBuf)>, String> = spec
+                        .volumes
+                        .iter()
+                        .map(|v| {
+                            registry
+                                .get(&v.name)
+                                .map(|dir| (v.path.clone(), dir.clone()))
+                                .ok_or_else(|| format!("volume {} is not registered", v.name))
+                        })
+                        .collect();
+                    match mounts {
+                        Ok(mounts) => {
+                            g.insert(
+                                name,
+                                (
+                                    true,
+                                    vec![Inc {
+                                        env: spec.env.clone(),
+                                        mounts,
+                                        ..Inc::default()
+                                    }],
+                                ),
+                            );
+                            OperationState::Succeeded {
+                                result: json!({"generation": 1}),
+                            }
+                        }
+                        Err(reason) => OperationState::Failed { reason },
                     }
                 }
                 Mutation::Prepare | Mutation::PrepareLaunch { .. } => {
@@ -1776,6 +1843,7 @@ pub(crate) mod tests {
             orphans: OrphanPolicy::Report,
             state_dir: dir.join("state"),
             secrets: BTreeMap::new(),
+            lease_volume: None,
             fingerprint: String::new(),
             initial_task: None,
         }
@@ -2247,17 +2315,26 @@ pub(crate) mod tests {
                 "tenant_a",
                 &cfg.scale.agent_type,
                 &cfg.state_dir,
-            )?
-            .with_process_binding(match &self.provider_seen {
-                Some(seen) => Arc::new(ProviderProcessBinding {
-                    backend: Arc::new(self.dbl.clone()),
-                    seen: Arc::clone(seen),
+            )?;
+            // The test acts as the operator who registered the lease volume over its directory.
+            let c = match &cfg.lease_volume {
+                Some(lv) => {
+                    self.dbl.register_volume(&lv.volume, &lv.volume_dir);
+                    c.with_lease_volume(lv)?
+                }
+                None => c,
+            };
+            let c = c
+                .with_process_binding(match &self.provider_seen {
+                    Some(seen) => Arc::new(ProviderProcessBinding {
+                        backend: Arc::new(self.dbl.clone()),
+                        seen: Arc::clone(seen),
+                    })
+                        as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
+                    None => Arc::clone(&self.binding)
+                        as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
                 })
-                    as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
-                None => Arc::clone(&self.binding)
-                    as Arc<dyn crate::replica_credentials::ReplicaProcessBinding>,
-            })
-            .with_secrets(cfg.secrets.clone())?;
+                .with_secrets(cfg.secrets.clone())?;
             if self.skip_enrollment {
                 c.defeat_skip_enrollment();
             }
@@ -2270,7 +2347,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// A native spec with one scaled service, `render`, whose service fields end with `scale`. Unless `scale`
+    /// names its own, the service's lease volume is `render-lease` over `<root>/lease`, mounted at
+    /// `/run/melt-lease`.
     pub(super) fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
+        let scale = if scale.contains("lease_volume:") {
+            scale.to_owned()
+        } else {
+            std::fs::create_dir_all(root.join("lease")).unwrap();
+            format!(
+                "    lease_volume: {{volume: render-lease, volume_dir: {}, path: /run/melt-lease}}\n{scale}",
+                root.join("lease").display()
+            )
+        };
         crate::deploy::Spec::parse(&format!(
             "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key, worker_ca_file: /srv/ca.pem, worker_ca_key_file: /srv/ca.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n{scale}",
             root.display(),
@@ -2846,15 +2935,22 @@ pub(crate) mod tests {
     /// A's socket and then its own. Returns one `XH <whose socket> <scope> ok <bytes> | refused <why>` line per try,
     /// and the secret's bytes.
     fn two_replicas_cross_read(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
-        cross_read(defeat_no_gate, false)
+        let (lines, key, _) = cross_read(defeat_no_gate, false);
+        (lines, key)
     }
 
     /// The same run with the sockets bound through the provider's reported root pid, as production wires them.
     fn two_replicas_cross_read_via_provider(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
-        cross_read(defeat_no_gate, true)
+        let (lines, key, _) = cross_read(defeat_no_gate, true);
+        (lines, key)
     }
 
-    fn cross_read(defeat_no_gate: bool, via_provider: bool) -> (Vec<String>, &'static str) {
+    /// The run, with the lease volume `scaled_spec` gives the service. Also returns each replica's
+    /// `MELT_CRED_SOCKET` as its create named it (the in-job path) and as its process resolves it on this host.
+    fn cross_read(
+        defeat_no_gate: bool,
+        via_provider: bool,
+    ) -> (Vec<String>, &'static str, Vec<(String, String)>) {
         const MODEL_KEY: &str = "sk-model-5b19e0c47a2d83f6";
         let pki = Pki::new();
         let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
@@ -2887,6 +2983,7 @@ pub(crate) mod tests {
             Arc::clone(&stop),
         );
         let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let paths: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         let ran = AtomicBool::new(false);
         let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
             let ready: Vec<(String, IncarnationId)> = dbl
@@ -2897,6 +2994,13 @@ pub(crate) mod tests {
             if ready.len() == 2 && !ran.swap(true, Ordering::SeqCst) {
                 let ((_, a), (_, b)) = (&ready[0], &ready[1]);
                 let (env_a, env_b) = (dbl.env_of(a), dbl.env_of(b));
+                for inc in [a, b] {
+                    paths.lock().unwrap().push((
+                        dbl.created_env_of(inc)[melt_worker::replica_lease::ENV_CRED_SOCKET]
+                            .clone(),
+                        dbl.env_of(inc)[melt_worker::replica_lease::ENV_CRED_SOCKET].clone(),
+                    ));
+                }
                 // Replica A's process: any process that is not B's. Replica B's process: the helper.
                 let mut a_proc = std::process::Command::new("sleep")
                     .arg("60")
@@ -2952,7 +3056,210 @@ pub(crate) mod tests {
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
-        (out.into_inner().unwrap(), MODEL_KEY)
+        (
+            out.into_inner().unwrap(),
+            MODEL_KEY,
+            paths.into_inner().unwrap(),
+        )
+    }
+
+    /// Feature `melt-deploy-replica-lease-socket-on-provider-volume`. Evidence class: ADVISORY. Both replicas'
+    /// sockets are in the one lease volume directory, which each replica mounts whole. Replica B's process (a real
+    /// child) names replica A's in-job socket and gets no bytes for `queue-worker` or `secret/<name>`; it still
+    /// leases its own. The double resolves each in-job path through the create's read-only mount.
+    #[test]
+    fn a_replica_cannot_lease_another_replicas_socket_through_the_shared_lease_volume() {
+        let (lines, key, paths) = cross_read(false, false);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        let parent = |p: &str| Path::new(p).parent().unwrap().to_path_buf();
+        for (in_job, host) in &paths {
+            assert!(in_job.starts_with("/run/melt-lease/"), "{paths:?}");
+            assert!(
+                host.ends_with(&in_job["/run/melt-lease".len()..]),
+                "{paths:?}"
+            );
+            assert_ne!(in_job, host, "the replica reached a host path: {paths:?}");
+        }
+        assert_eq!(
+            parent(&paths[0].0),
+            parent(&paths[1].0),
+            "one mounted directory"
+        );
+        assert_eq!(parent(&paths[0].1), parent(&paths[1].1), "one volume_dir");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let cross: Vec<_> = lines.iter().filter(|l| l.starts_with("XH A ")).collect();
+        assert_eq!(cross.len(), 2, "{lines:?}");
+        for l in &cross {
+            assert!(l.contains(" refused "), "{lines:?}");
+            assert!(!l.contains(key), "{lines:?}");
+        }
+        let own: Vec<_> = lines.iter().filter(|l| l.starts_with("XH B ")).collect();
+        assert_eq!(own.len(), 2, "{lines:?}");
+        assert!(own.iter().all(|l| l.contains(" ok ")), "{lines:?}");
+        assert!(own.iter().any(|l| l.ends_with(key)), "{lines:?}");
+    }
+
+    /// Feature `melt-deploy-replica-lease-socket-on-provider-volume`. Evidence class: ADVISORY. The provider double
+    /// behind a recorder, the stub API server, the production authority and the production
+    /// `QueueReplicaCredentials` with a real lease socket. The double maps each read-only volume mount to the host
+    /// directory the operator registered, and resolves the replica's in-job path through it. The replica is a real
+    /// child process that leases its queue-worker certificate and a named secret through that path.
+    #[test]
+    fn a_scaled_replica_reaches_its_lease_socket_through_the_lease_volume() {
+        const MODEL_KEY: &str = "sk-model-0d7e4a91c35b28f6";
+        const IN_JOB: &str = "/run/melt-lease";
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let watch = Arc::new(Watch {
+            inner: dbl.clone(),
+            stub: Some(Arc::clone(&stb.state)),
+            log: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
+        });
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        deps.watch = Some(Arc::clone(&watch));
+        deps.binding.none_until_set();
+        let host = tmp("melt-lv-host");
+        std::fs::write(host.0.join("model-key"), MODEL_KEY).unwrap();
+        // The lease directory is outside the runtime root, as an operator's registered volume is.
+        let lease = tmp("melt-lv-dir");
+        let dir = tmp("melt-lv");
+        let spec = scaled_spec(
+            &dir.0,
+            &format!(
+                "    scale: {{min: 1, max: 1}}\n    secrets: {{model-key: {}}}\n    lease_volume: {{volume: render-lease, volume_dir: {}, path: {IN_JOB}}}\n",
+                host.0.join("model-key").display(),
+                lease.0.display()
+            ),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&stop),
+        );
+        let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let envs: Mutex<Vec<BTreeMap<String, String>>> = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
+        let ran = AtomicBool::new(false);
+        let observe = |svc: &str, r: &TickReport, _: &[OrphanFinding]| {
+            events.lock().unwrap().extend(event_lines(svc, r));
+            let ready: Vec<IncarnationId> = dbl
+                .running()
+                .into_iter()
+                .filter(|(id, _)| r.ready.contains(id))
+                .map(|(_, inc)| inc)
+                .collect();
+            if let (Some(inc), false) = (ready.first(), ran.load(Ordering::SeqCst)) {
+                ran.store(true, Ordering::SeqCst);
+                envs.lock().unwrap().push(dbl.created_env_of(inc));
+                // The replica's process names the socket and the scope its environment names, through the mount.
+                let env = dbl.env_of(inc);
+                let sockets = format!(
+                    "A@{}={}",
+                    env[melt_worker::replica_lease::ENV_CRED_SOCKET],
+                    env["MELT_SECRET_SCOPE_MODEL_KEY"],
+                );
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "scheduler_wiring::tests::cross_replica_helper_process",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("XH_SOCKETS", sockets)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                deps.binding.set(inc, child.id());
+                {
+                    use std::io::Write;
+                    writeln!(child.stdin.take().unwrap(), "go").unwrap();
+                }
+                let o = child.wait_with_output().unwrap();
+                assert!(o.status.success(), "the helper process failed");
+                let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                out.lock().unwrap().extend(
+                    text.lines()
+                        .filter_map(|l| l.find("XH ").map(|i| l[i..].to_owned())),
+                );
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let events = events.into_inner().unwrap();
+        let lines = out.into_inner().unwrap();
+
+        // The replica's process read its certificate bundle and the secret's exact bytes through the in-job path of its environment.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("XH A queue-worker ok ") && l.contains("cert_pem")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("XH A secret/model-key ok {MODEL_KEY}")),
+            "{lines:?}"
+        );
+
+        // The create carries exactly one volume mount: the lease volume, read-only, at its path. The socket the
+        // replica is told about is under that path.
+        let created = watch.created.lock().unwrap().clone();
+        assert!(!created.is_empty(), "{events:?}");
+        for spec in &created {
+            assert_eq!(
+                spec.volumes,
+                vec![VolumeMount {
+                    name: "render-lease".into(),
+                    path: IN_JOB.into(),
+                    read_only: true,
+                }],
+                "the create's volume mounts"
+            );
+            let socket = &spec.env[melt_worker::replica_lease::ENV_CRED_SOCKET];
+            assert!(
+                socket.starts_with(&format!("{IN_JOB}/")),
+                "MELT_CRED_SOCKET is the in-job path, not {socket}"
+            );
+        }
+
+        // No create, replica environment or file under the runtime root (the authority's journal and records)
+        // names a host path under volume_dir.
+        let needle = lease.0.display().to_string();
+        for spec in &created {
+            assert!(
+                !format!("{spec:?}").contains(&needle),
+                "a create names the host directory: {spec:?}"
+            );
+        }
+        let envs = envs.into_inner().unwrap();
+        assert_eq!(envs.len(), 1);
+        for env in &envs {
+            assert!(
+                !env.values().any(|v| v.contains(&needle)),
+                "the replica's environment names the host directory: {env:?}"
+            );
+        }
+        assert_eq!(
+            files_holding(&dir.0, needle.as_bytes()),
+            Vec::<PathBuf>::new()
+        );
+        for line in &events {
+            assert!(
+                !line.contains(&needle),
+                "an event line names the host directory: {line}"
+            );
+        }
     }
 
     /// Evidence class: ADVISORY. The double provider, the stub API server, the production authority and the
@@ -3235,6 +3542,7 @@ pub(crate) mod tests {
             let dir = tmp(&format!("msr-{tag}"));
             let d = dir.0.display().to_string();
             std::fs::create_dir_all(dir.0.join("melt")).unwrap();
+            std::fs::create_dir_all(dir.0.join("lease")).unwrap();
             std::fs::write(dir.0.join("fastenv.token"), "job-token\n").unwrap();
             let provider = FixtureProvider::new();
             provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
@@ -3244,7 +3552,7 @@ pub(crate) mod tests {
             let stb = stub(&pki, &ctrl, &server_id);
             let p = pki.dir.0.display().to_string();
             let text = format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: scaled}}\nqueue_api: {{address: '{addr}', server_name: localhost, tenant: tenant_a, ca_file: {p}/ca.pem, cert_file: {p}/controller.pem, key_file: {p}/controller.key, worker_ca_file: {p}/ca.pem, worker_ca_key_file: {p}/ca.key}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: api\n    image: registry.example/app:1@sha256:{h}\n    entrypoint: [/app, serve]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: render\n    image: acme/worker:1@sha256:{h}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    scale: {{min: 2, max: 3}}\n",
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: scaled}}\nqueue_api: {{address: '{addr}', server_name: localhost, tenant: tenant_a, ca_file: {p}/ca.pem, cert_file: {p}/controller.pem, key_file: {p}/controller.key, worker_ca_file: {p}/ca.pem, worker_ca_key_file: {p}/ca.key}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: api\n    image: registry.example/app:1@sha256:{h}\n    entrypoint: [/app, serve]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: render\n    image: acme/worker:1@sha256:{h}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    scale: {{min: 2, max: 3}}\n    lease_volume: {{volume: render-lease, volume_dir: {d}/lease, path: /run/melt-lease}}\n",
                 addr = stb.server.local_addr(),
                 h = "a".repeat(64),
             );

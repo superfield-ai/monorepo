@@ -17,7 +17,7 @@
 //! node registry named by `fastenv.registry`, and the provider pulls it from there by digest.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -985,6 +985,26 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
             ));
             continue;
         }
+        let lease_volume = match lease_volume_of(w) {
+            Ok(lv) => lv,
+            Err(mut e) => {
+                refusals.append(&mut e);
+                continue;
+            }
+        };
+        if let Some(other) = out.iter().find(|c: &&WireConfig| {
+            c.lease_volume
+                .as_ref()
+                .is_some_and(|o| o.volume_dir == lease_volume.volume_dir)
+        }) {
+            refusals.push(format!(
+                "services.{}.lease_volume.volume_dir: {} is also the lease directory of {}. Each scaled service binds its sockets in a directory of its own",
+                w.name,
+                lease_volume.volume_dir.display(),
+                other.service
+            ));
+            continue;
+        }
         let named: Vec<String> = crate::replica_credentials::secret_name_refusals(w.secrets.keys())
             .into_iter()
             .map(|r| format!("services.{}.{r}", w.name))
@@ -1023,6 +1043,15 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
                 for (name, d) in &secret_digests {
                     h.update(format!("\nsecret {name} {d}").as_bytes());
                 }
+                h.update(
+                    format!(
+                        "\nlease_volume {} {} {}",
+                        lease_volume.volume,
+                        lease_volume.volume_dir.display(),
+                        lease_volume.path
+                    )
+                    .as_bytes(),
+                );
                 out.push(WireConfig {
                     selection: selection.clone(),
                     scale,
@@ -1035,6 +1064,7 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
                     orphans: OrphanPolicy::Report,
                     state_dir: scheduler_dir(spec, &w.name),
                     secrets: w.secrets.clone(),
+                    lease_volume: Some(lease_volume),
                     fingerprint: hex(&h.finalize()),
                     initial_task: initial_task_of(w),
                 })
@@ -1046,6 +1076,82 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
         Ok(out)
     } else {
         Err(refusals)
+    }
+}
+
+/// The lease volume of one scaled service, or why it cannot carry the replicas' lease sockets (feature
+/// `melt-deploy-replica-lease-socket-on-provider-volume`). The fastenv server starts each job in its own mount
+/// namespace, so a host socket path does not exist inside the job: the socket reaches it only through a provider
+/// volume. Refused by name: no `lease_volume`, a relative `path` or `volume_dir`, a `path` that overlaps a volume or
+/// a broker endpoint of the service, and a `volume_dir` this process's uid (the scheduler's) does not own. Reads only.
+fn lease_volume_of(w: &Workload) -> Result<crate::deploy::LeaseVolume, Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let at = format!("services.{}.lease_volume", w.name);
+    let Some(lv) = &w.native.lease_volume else {
+        return Err(vec![format!(
+            "{at}: a scaled service on provider fastenv names lease_volume {{volume, volume_dir, path}}: the provider volume the operator registered over volume_dir, where the scheduler binds each replica's lease socket, mounted read-only in each replica at path"
+        )]);
+    };
+    let mut out = Vec::new();
+    if lv.volume.is_empty() {
+        out.push(format!("{at}.volume: names the registered provider volume"));
+    }
+    let path = Path::new(&lv.path);
+    if !path.is_absolute() {
+        out.push(format!("{at}.path: {:?} is not an absolute path", lv.path));
+    } else {
+        let overlaps = |p: &Path| p.starts_with(path) || path.starts_with(p);
+        if let Some(v) = w.volumes.values().find(|v| overlaps(Path::new(v.as_str()))) {
+            out.push(format!(
+                "{at}.path: {} overlaps the volume path {v}. The lease volume is mounted read-only at a path of its own",
+                lv.path
+            ));
+        }
+        for d in &w.databases {
+            if let DbCredentials::Broker { endpoint, .. } = &d.credentials {
+                if overlaps(endpoint) {
+                    out.push(format!(
+                        "{at}.path: {} overlaps the broker endpoint {}. The lease volume is mounted read-only at a path of its own",
+                        lv.path,
+                        endpoint.display()
+                    ));
+                }
+            }
+        }
+    }
+    if !lv.volume_dir.is_absolute() {
+        out.push(format!(
+            "{at}.volume_dir: {:?} is not an absolute path",
+            lv.volume_dir.display().to_string()
+        ));
+    } else {
+        match fs::metadata(&lv.volume_dir) {
+            Err(e) => out.push(format!(
+                "{at}.volume_dir: cannot read {}: {e}",
+                lv.volume_dir.display()
+            )),
+            Ok(m) if !m.is_dir() => out.push(format!(
+                "{at}.volume_dir: {} is not a directory",
+                lv.volume_dir.display()
+            )),
+            // The scheduler is this process's uid: the owner of `/proc/self`.
+            Ok(m) => match fs::metadata("/proc/self").map(|p| p.uid()) {
+                Ok(uid) if m.uid() == uid => {}
+                Ok(uid) => out.push(format!(
+                    "{at}.volume_dir: {} is owned by uid {}, not by the scheduler's uid {uid}, which binds the lease sockets there",
+                    lv.volume_dir.display(),
+                    m.uid()
+                )),
+                Err(e) => out.push(format!(
+                    "{at}.volume_dir: cannot read this process's uid: {e}"
+                )),
+            },
+        }
+    }
+    if out.is_empty() {
+        Ok(lv.clone())
+    } else {
+        Err(out)
     }
 }
 
@@ -2198,6 +2304,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("secrets")).unwrap();
+        fs::create_dir_all(dir.join("lease")).unwrap();
         for (n, v) in [
             ("db_admin_password", "admin-pw"),
             ("db_password", "api-pw"),
@@ -2477,17 +2584,44 @@ mod tests {
     const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key, worker_ca_file: /srv/wca.pem, worker_ca_key_file: /srv/wca.key}\n";
 
     /// A native spec with a plain service and one worker. The worker declares `BOUNDS` unless `svc_extra` names
-    /// its own limits.
+    /// its own limits, and the lease volume [`lease_volume_line`] unless `svc_extra` names its own.
     fn scaled(svc_extra: &str) -> Spec {
+        Spec::parse(&scaled_text(svc_extra)).unwrap()
+    }
+
+    fn scaled_text(svc_extra: &str) -> String {
         let render_bounds = if svc_extra.contains("limits:") {
             ""
         } else {
             BOUNDS
         };
-        Spec::parse(&format!(
-            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n{BOUNDS}  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{render_bounds}{svc_extra}"
-        ))
-        .unwrap()
+        let lease = if svc_extra.contains("lease_volume") || !svc_extra.contains("scale:") {
+            String::new()
+        } else {
+            lease_volume_line()
+        };
+        format!(
+            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n{BOUNDS}  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{render_bounds}{lease}{svc_extra}"
+        )
+    }
+
+    /// A lease directory this test process owns, created once per process, outside any runtime root.
+    fn lease_dir() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let d = std::env::temp_dir().join(format!("melt-lease-dir-{}", std::process::id()));
+            fs::create_dir_all(&d).unwrap();
+            d
+        })
+        .clone()
+    }
+
+    /// A worker's valid lease volume line over [`lease_dir`].
+    fn lease_volume_line() -> String {
+        format!(
+            "    lease_volume: {{volume: render-lease, volume_dir: {}, path: /run/melt-lease}}\n",
+            lease_dir().display()
+        )
     }
 
     #[test]
@@ -2558,6 +2692,151 @@ mod tests {
             )
         );
         assert_eq!(crate::scheduler_wiring::launcher_stop_grace_secs(k), 30);
+    }
+
+    /// Feature `melt-deploy-replica-lease-socket-on-provider-volume`. A scaled service on provider fastenv without a
+    /// valid `lease_volume` is refused by name before any provider call: the spec names `/srv/fastenv.sock`, which
+    /// does not exist, so a plan that reached the provider would return a connection error, not a refusal.
+    #[test]
+    fn a_scaled_service_on_fastenv_without_a_valid_lease_volume_is_refused_by_name() {
+        assert!(!Path::new("/srv/fastenv.sock").exists());
+        let refusal = |text: String| -> String {
+            let spec = match Spec::parse(&text) {
+                Ok(s) => s,
+                // A missing field is refused when the plan reads the spec.
+                Err(e) => return e,
+            };
+            let r = plan(&spec, Reach::ReadOnly).expect("refused before the provider is reached");
+            assert_eq!(r.code, 2, "{:?}", r.lines);
+            r.lines.join("\n")
+        };
+        let at = "services.render.lease_volume";
+        let dir = lease_dir();
+        let with =
+            |lv: &str| scaled_text(&format!("    scale: {{max: 2}}\n    lease_volume: {lv}\n"));
+
+        // No lease_volume at all.
+        let none = scaled_text("    scale: {max: 2}\n").replace(&lease_volume_line(), "");
+        assert!(!none.contains("lease_volume"));
+        let e = refusal(none);
+        assert!(
+            e.contains(&format!(
+                "refused: {at}: a scaled service on provider fastenv names lease_volume"
+            )),
+            "{e}"
+        );
+
+        // A missing field, each by name.
+        for (lv, field) in [
+            (
+                format!("{{volume_dir: {}, path: /run/melt-lease}}", dir.display()),
+                "volume",
+            ),
+            (
+                "{volume: render-lease, path: /run/melt-lease}".to_string(),
+                "volume_dir",
+            ),
+            (
+                format!("{{volume: render-lease, volume_dir: {}}}", dir.display()),
+                "path",
+            ),
+        ] {
+            let e = refusal(with(&lv));
+            assert!(
+                e.contains(&format!("{at}: {field} is required")),
+                "{field}: {e}"
+            );
+        }
+
+        // A relative path, and a relative volume_dir.
+        let e = refusal(with(&format!(
+            "{{volume: render-lease, volume_dir: {}, path: run/melt-lease}}",
+            dir.display()
+        )));
+        assert!(
+            e.contains(&format!(
+                "refused: {at}.path: \"run/melt-lease\" is not an absolute path"
+            )),
+            "{e}"
+        );
+        let e = refusal(with(
+            "{volume: render-lease, volume_dir: lease, path: /run/melt-lease}",
+        ));
+        assert!(
+            e.contains(&format!(
+                "refused: {at}.volume_dir: \"lease\" is not an absolute path"
+            )),
+            "{e}"
+        );
+
+        // A path over one of the service's volumes.
+        let e = refusal(scaled_text(&format!(
+            "    scale: {{max: 2}}\n    volumes: {{data: /run/melt-lease/data}}\n{}",
+            lease_volume_line()
+        )));
+        assert!(
+            e.contains(&format!(
+                "refused: {at}.path: /run/melt-lease overlaps the volume path /run/melt-lease/data"
+            )),
+            "{e}"
+        );
+
+        // A volume_dir the scheduler's uid does not own (the root directory is root's; the tests never run as root).
+        let e = refusal(with(
+            "{volume: render-lease, volume_dir: /, path: /run/melt-lease}",
+        ));
+        assert!(
+            e.contains(&format!(
+                "refused: {at}.volume_dir: / is owned by uid 0, not by the scheduler's uid"
+            )),
+            "{e}"
+        );
+        // A volume_dir that does not exist.
+        let e = refusal(with(&format!(
+            "{{volume: render-lease, volume_dir: {}/gone, path: /run/melt-lease}}",
+            dir.display()
+        )));
+        assert!(
+            e.contains(&format!("refused: {at}.volume_dir: cannot read")),
+            "{e}"
+        );
+
+        // A path over a broker endpoint of the service. A scaled service cannot name a database entry in a spec, so
+        // the entry is added to the parsed workload: the refusal still holds should that rule ever change.
+        let mut s = scaled("    scale: {max: 2}\n");
+        let w = s.services.iter_mut().find(|w| w.name == "render").unwrap();
+        w.databases.push(crate::deploy::DatabaseSpec {
+            role: "app".into(),
+            name: "app".into(),
+            credentials: DbCredentials::Broker {
+                endpoint: PathBuf::from("/run/melt-lease/pg"),
+                socket: 5432,
+                volume: Some("pg".into()),
+            },
+            env_prefix: String::new(),
+        });
+        let e = wire_configs(&s).err().unwrap().join("\n");
+        assert!(
+            e.contains(&format!(
+                "{at}.path: /run/melt-lease overlaps the broker endpoint /run/melt-lease/pg"
+            )),
+            "{e}"
+        );
+
+        // The control: the valid lease volume wires, with the mount the replicas get.
+        let c = wire_configs(&scaled("    scale: {max: 2}\n")).unwrap();
+        let lv = c[0]
+            .lease_volume
+            .as_ref()
+            .expect("wired with its lease volume");
+        assert_eq!(
+            (
+                lv.volume.as_str(),
+                lv.volume_dir.as_path(),
+                lv.path.as_str()
+            ),
+            ("render-lease", dir.as_path(), "/run/melt-lease")
+        );
     }
 
     #[test]
@@ -2776,7 +3055,8 @@ mod tests {
     /// The plan spec text with a scaled worker after `api`, whose egress names `egress`.
     fn with_scaled_worker_text(s: &Served, egress: &str) -> String {
         let worker = format!(
-            "  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [{egress}]\n{BOUNDS}    scale: {{max: 2}}\n"
+            "  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [{egress}]\n{BOUNDS}    scale: {{max: 2}}\n{}",
+            lease_volume_line()
         );
         s.text(&worker)
             .replacen("runtime:\n", &format!("{QUEUE_API}runtime:\n"), 1)
