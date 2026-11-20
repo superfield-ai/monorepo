@@ -4947,6 +4947,7 @@ dependencies = [
  "melt-test",
  "melt-worker",
  "rcgen",
+ "serde",
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.0",
