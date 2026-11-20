@@ -1015,8 +1015,38 @@ fn unenroll_controller_refuses_the_principals_tokens_and_no_other() {
 
 #[test]
 fn unenroll_controller_from_a_foreign_peer_is_refused() {
-    // The job root is this process's own cgroup, so this process asks from inside it.
+    let me = unsafe { libc::getuid() };
+    // The rule every operator verb applies to the kernel's peer credentials, on a server whose job root is
+    // the fixture host's: another uid, or a cgroup inside the job root, is refused. Its own uid outside the
+    // root is the control. This host cannot connect as another uid, so that half is asked here.
+    let r = rig("peerrule", |_| {});
+    let root = r.server.config().reported_cgroup_root.clone();
+    let inside = format!("{}/inc-workload", root.trim_end_matches('/'));
+    let outside = "/fastenv-ec-outside-the-job-root";
+    for (uid, cgroup) in [
+        (me + 1, outside),
+        (me + 1, inside.as_str()),
+        (me, inside.as_str()),
+    ] {
+        let why = watcher_token::check_operator_peer(&r.server, uid, cgroup).expect_err("refused");
+        assert_eq!(
+            why.reason,
+            watcher_token::OPERATOR_PEER_REFUSED,
+            "{uid} {cgroup}"
+        );
+    }
+    assert!(watcher_token::check_operator_peer(&r.server, me, outside).is_ok());
+
+    // Over the real socket and through the shipped command: the job root is this process's own cgroup, so
+    // this process asks from inside it.
     let mine = my_cgroup();
+    if mine.trim_end_matches('/').is_empty() {
+        eprintln!(
+            "not run: unenroll_controller_from_a_foreign_peer_is_refused, socket half: this process sits at \
+             its cgroup namespace root, so no job root can hold it"
+        );
+        return;
+    }
     let r = rig("unenrollpeer", |c| c.reported_cgroup_root = mine.clone());
     let req = EnrollRequest {
         verb: watcher_token::ENROLL_CONTROLLER.into(),
@@ -1045,15 +1075,4 @@ fn unenroll_controller_from_a_foreign_peer_is_refused() {
         r.server.authority().is_enrolled(WORKER),
         "nothing was unenrolled"
     );
-
-    // Another uid: this host cannot connect as one, so the rule every operator verb applies to the
-    // kernel's peer credentials is asked directly. Its own uid outside the root is the control.
-    let me = unsafe { libc::getuid() };
-    let outside = "/fastenv-ec-outside-the-job-root";
-    let why = watcher_token::check_operator_peer(&r.server, me + 1, outside).expect_err("refused");
-    assert_eq!(why.reason, watcher_token::OPERATOR_PEER_REFUSED);
-    let why = watcher_token::check_operator_peer(&r.server, me, &mine).expect_err("refused");
-    assert_eq!(why.reason, watcher_token::OPERATOR_PEER_REFUSED);
-    assert!(watcher_token::check_operator_peer(&r.server, me, outside).is_ok());
-    assert!(r.server.authority().is_enrolled(WORKER));
 }
