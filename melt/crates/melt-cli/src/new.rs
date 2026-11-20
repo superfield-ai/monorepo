@@ -1540,4 +1540,40 @@ mod tests {
             }
         }
     }
+
+    /// The guide's Limits name who supervises and renews each broker, as ccsd ADR 0013 ("Broker supervision")
+    /// and ADR 0035 state: the daemon's `--pg-workload` restarts a broker, and `pg_rotation` renews its session.
+    #[test]
+    fn the_deploy_guide_names_who_supervises_and_renews_each_broker() {
+        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == "docs/deploy.md")
+            .map(|(_, text)| text)
+            .expect("docs/deploy.md is written");
+        assert!(
+            !guide.contains("nothing renews it until CCSD's lifecycle watcher does"),
+            "{guide}"
+        );
+        assert!(guide.contains("--pg-workload"), "{guide}");
+        assert!(guide.contains("pg_rotation"), "{guide}");
+    }
+
+    /// `melt/docs/design/deploy.md`'s by-hand paragraph names the daemon's broker supervisor (ccsd ADR 0013).
+    #[test]
+    fn the_deploy_design_doc_names_the_daemon_broker_supervisor() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/deploy.md");
+        let doc = fs::read_to_string(&path).unwrap();
+        assert!(
+            !doc.contains("CCSD's daemon does not start or supervise a broker"),
+            "{}",
+            path.display()
+        );
+        let by_hand = doc
+            .lines()
+            .find(|l| l.starts_with("**What the operator still does by hand.**"))
+            .expect("the by-hand paragraph");
+        assert!(by_hand.contains("--pg-workload"), "{by_hand}");
+        assert!(by_hand.contains("ADR 0013"), "{by_hand}");
+    }
 }
