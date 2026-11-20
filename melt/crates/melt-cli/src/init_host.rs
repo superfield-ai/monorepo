@@ -23,6 +23,13 @@
 //! YAML: a `roles` list whose entries name a `role`, its own `database`, and its `rights` on every table in it
 //! (`read_write`, `insert_only` or `read_only`), the tables the admin creates later included. A bad file is refused by
 //! name before any Postgres or CCSD change (`docs/design/deploy.md`, "Declared roles").
+//!
+//! A new epoch rotates the KMS master key without losing the old ones. Kms opens an envelope only with the version its
+//! header names, so `--previous-keys FILE` hands init-host the key file of the epoch before, and the new
+//! `kms/master.keys` holds every version from it plus the derived key at the new epoch, which is the highest and so
+//! encrypts. Above epoch 1 the flag is required. The file is loaded and checked before Postgres or CCSD is touched,
+//! and the new file is written atomically through `melt_cred::keyfile::write_atomic` (`docs/design/deploy.md`,
+//! "Rotating the master key").
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -38,8 +45,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -210,6 +216,8 @@ pub struct InitHost {
     pub ccsd: CcsdTarget,
     /// The roles file. `None` creates the blueprint's three default roles.
     pub roles: Option<PathBuf>,
+    /// The key file of the epoch before. Required above epoch 1: its every version is carried into the new file.
+    pub previous_keys: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -236,6 +244,8 @@ pub enum InitHostError {
     Ccsd(String),
     /// The roles file cannot be read or is refused. Names the fault.
     Roles(String),
+    /// `--previous-keys` is missing above epoch 1, or its file cannot be used. Names the cause, never a key.
+    PreviousKeys(String),
 }
 
 impl std::fmt::Display for InitHostError {
@@ -252,6 +262,7 @@ impl std::fmt::Display for InitHostError {
             InitHostError::Epoch => f.write_str("the epoch must be at least 1"),
             InitHostError::Ccsd(m) => write!(f, "could not store a password in CCSD: {m}"),
             InitHostError::Roles(m) => write!(f, "roles file: {m}"),
+            InitHostError::PreviousKeys(m) => write!(f, "--previous-keys: {m}"),
         }
     }
 }
@@ -280,18 +291,6 @@ pub fn role_password(
     Zeroizing::new(
         URL_SAFE_NO_PAD.encode(derive(entropy, &format!("db-role:{role}"), epoch).as_ref()),
     )
-}
-
-fn write_secret(path: &Path, body: &str) -> Result<(), InitHostError> {
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| InitHostError::Io(e.to_string()))?;
-    f.write_all(body.as_bytes())
-        .and_then(|_| f.sync_all())
-        .map_err(|e| InitHostError::Io(e.to_string()))
 }
 
 fn check_out_dir(dir: &Path) -> Result<(), InitHostError> {
@@ -333,20 +332,48 @@ fn prepare_out_dir(dir: &Path) -> Result<(), InitHostError> {
     Ok(())
 }
 
-/// Write the key file. No password is ever a file.
+/// Every master key from the key file of the epoch before, checked before anything is changed. Above epoch 1 the file
+/// is required, and each of its versions must be below the new epoch, which has to be the highest so it encrypts.
+fn previous_keys_of(cfg: &InitHost) -> Result<MasterKeys, InitHostError> {
+    let Some(path) = &cfg.previous_keys else {
+        if cfg.epoch > 1 {
+            return Err(InitHostError::PreviousKeys(format!(
+                "epoch {} needs --previous-keys naming the key file of the epoch before, so data sealed under an older master key still opens",
+                cfg.epoch
+            )));
+        }
+        return Ok(Vec::new());
+    };
+    let keys = melt_cred::keyfile::read(path)
+        .map_err(|e| InitHostError::PreviousKeys(format!("{}: {e}", path.display())))?;
+    if let Some(top) = keys
+        .iter()
+        .map(|(v, _)| *v)
+        .filter(|v| *v >= cfg.epoch)
+        .max()
+    {
+        return Err(InitHostError::PreviousKeys(format!(
+            "{} holds key version {top}, at or above the new epoch {}. The new epoch must be the highest version",
+            path.display(),
+            cfg.epoch
+        )));
+    }
+    Ok(keys)
+}
+
+/// Master keys by version. Each key is wiped when dropped.
+type MasterKeys = Vec<(u32, Zeroizing<[u8; melt_cred::kms::KEY_LEN]>)>;
+
+/// Write the key file: every previous version plus the derived key at the epoch. No password is ever a file.
 fn write_files(
     cfg: &InitHost,
     entropy: &[u8; mnemonic::ENTROPY_LEN],
+    previous: &[(u32, Zeroizing<[u8; melt_cred::kms::KEY_LEN]>)],
 ) -> Result<Vec<PathBuf>, InitHostError> {
-    let key = derive(entropy, "kms-master", cfg.epoch);
-    let hex: Zeroizing<String> = Zeroizing::new(key.iter().map(|b| format!("{b:02x}")).collect());
-    let body = Zeroizing::new(format!(
-        "# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n{}:{}\n",
-        cfg.epoch,
-        hex.as_str()
-    ));
+    let mut keys: MasterKeys = previous.iter().map(|(v, k)| (*v, k.clone())).collect();
+    keys.push((cfg.epoch, derive(entropy, "kms-master", cfg.epoch)));
     let path = cfg.out_dir.join("kms").join("master.keys");
-    write_secret(&path, &body)?;
+    melt_cred::keyfile::write_atomic(&path, &keys).map_err(|e| InitHostError::Io(e.to_string()))?;
     Ok(vec![path])
 }
 
@@ -528,6 +555,7 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     }
     let specs = roles_of(cfg)?;
     let entropy = mnemonic::parse(phrase).map_err(InitHostError::Phrase)?;
+    let previous = previous_keys_of(cfg)?;
     check_out_dir(&cfg.out_dir)?;
     let passwords: Vec<Zeroizing<String>> = specs
         .iter()
@@ -582,7 +610,7 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
     let stored = store_in_ccsd(&cfg.ccsd, &to_store)?;
 
     prepare_out_dir(&cfg.out_dir)?;
-    let files = write_files(cfg, &entropy)?;
+    let files = write_files(cfg, &entropy, &previous)?;
     Ok(Report {
         roles: specs.iter().map(|s| s.role.clone()).collect(),
         stored,
@@ -610,8 +638,10 @@ fn parse_admin_broker(v: &str) -> Result<(String, BrokerEndpoint), String> {
 }
 
 /// The command line: `melt init-host --out DIR --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...
-/// [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U] [--database D] [--epoch N] [--generate]`.
-/// `--roles` declares the app's roles. Without it init-host creates the blueprint's three.
+/// [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U] [--database D] [--epoch N]
+/// [--previous-keys FILE] [--generate]`.
+/// `--roles` declares the app's roles. Without it init-host creates the blueprint's three. `--previous-keys` names the
+/// key file of the epoch before, and is required above epoch 1.
 /// One `--admin-broker` names the admin role's CCSD broker for each database init-host touches: the admin's own
 /// database and each role's. The phrase comes from standard input, and never from an argument or the environment.
 /// Standard input holds nothing else, and nothing at all with `--generate`: no admin password is read. Returns what to
@@ -623,7 +653,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
         ("postgres".to_string(), "postgres".to_string(), 1u32);
     let (mut socket, mut owner_uid, mut provider, mut env_opt_in) =
         (None::<String>, None::<u32>, None::<String>, false);
-    let mut roles = None::<PathBuf>;
+    let (mut roles, mut previous_keys) = (None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = |name: &str| {
@@ -650,6 +680,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             "--ccsd-socket" => socket = Some(value("--ccsd-socket")?),
             "--provider" => provider = Some(value("--provider")?),
             "--roles" => roles = Some(PathBuf::from(value("--roles")?)),
+            "--previous-keys" => previous_keys = Some(PathBuf::from(value("--previous-keys")?)),
             "--ccsd-env-lower-security" => env_opt_in = true,
             "--owner-uid" => {
                 owner_uid = Some(
@@ -728,6 +759,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             timeout: Duration::from_secs(30),
         },
         roles,
+        previous_keys,
     };
     let report = run(&cfg, &phrase).map_err(|e| e.to_string())?;
     let mut text = format!(
@@ -910,6 +942,7 @@ mod tests {
             epoch,
             ccsd: target(&fx.c, broker()),
             roles: None,
+            previous_keys: None,
         }
     }
 
@@ -1341,7 +1374,7 @@ mod tests {
         let out = scratch("defeat-scan");
         fs::create_dir_all(out.join("db")).unwrap();
         let pw = role_password(&[3u8; 32], "app_rw", 1);
-        write_secret(&out.join("db").join("app_rw.password"), &pw).unwrap();
+        fs::write(out.join("db").join("app_rw.password"), pw.as_bytes()).unwrap();
         assert_eq!(
             files_holding(&out, pw.as_bytes()),
             [out.join("db").join("app_rw.password")]
@@ -1523,7 +1556,11 @@ mod tests {
         );
         // Epoch two rotates the passwords in the database and in CCSD together.
         let third = scratch("again3");
-        run(&host(&fx, &third, 2), &p).unwrap();
+        let cfg = InitHost {
+            previous_keys: Some(first.join("kms/master.keys")),
+            ..host(&fx, &third, 2)
+        };
+        run(&cfg, &p).unwrap();
         let (old, new) = (password_of(&p, "app_rw", 1), password_of(&p, "app_rw", 2));
         assert_ne!(old, new);
         assert!(
@@ -1913,7 +1950,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("x.keys");
         fs::write(&f, "original").unwrap();
-        assert!(write_secret(&f, "new").is_err());
+        let key = vec![(1, Zeroizing::new([5u8; 32]))];
+        assert!(melt_cred::keyfile::write_atomic(&f, &key).is_err());
         assert_eq!(fs::read_to_string(&f).unwrap(), "original");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1975,18 +2013,172 @@ mod tests {
         let fx = fx();
         let out = scratch("keyfile");
         let p = phrase();
-        run(&host(&fx, &out, 3), &p).unwrap();
+        let prev = previous_file("keyfile-prev", &[(1, [9u8; 32])]);
+        let cfg = InitHost {
+            previous_keys: Some(prev.clone()),
+            ..host(&fx, &out, 3)
+        };
+        run(&cfg, &p).unwrap();
         let text = fs::read_to_string(out.join("kms/master.keys")).unwrap();
         let keys = melt_cred::keyfile::parse(&text).unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].0, 3, "the version is the epoch");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], (1, [9u8; 32]), "the previous key is carried over");
+        assert_eq!(keys[1].0, 3, "the version is the epoch");
         let entropy = mnemonic::parse(&p).unwrap();
         assert_eq!(
-            keys[0].1,
+            keys[1].1,
             *derive(&entropy, "kms-master", 3),
             "and the key is the derived one"
         );
-        assert_ne!(keys[0].1, *derive(&entropy, "db-role:app_rw", 3));
+        assert_ne!(keys[1].1, *derive(&entropy, "db-role:app_rw", 3));
         let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(prev.parent().unwrap());
+    }
+
+    /// A key file at mode 0600 holding `keys`, in a scratch directory of its own.
+    fn previous_file(tag: &str, keys: &[(u32, [u8; 32])]) -> PathBuf {
+        let dir = scratch(tag);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("master.keys");
+        let keys: Vec<_> = keys.iter().map(|(v, k)| (*v, Zeroizing::new(*k))).collect();
+        melt_cred::keyfile::write_atomic(&path, &keys).unwrap();
+        path
+    }
+
+    #[test]
+    fn rotation_carries_every_prior_key_version_forward() {
+        let fx = fx();
+        let p = phrase();
+        let first = scratch("rotate1");
+        run(&host(&fx, &first, 1), &p).unwrap();
+        let old = melt_cred::keyfile::load(&first.join("kms/master.keys")).unwrap();
+        let sealed = old
+            .encrypt("tenant", "ctx", b"sealed at epoch one")
+            .unwrap();
+        let second = scratch("rotate2");
+        let cfg = InitHost {
+            previous_keys: Some(first.join("kms/master.keys")),
+            ..host(&fx, &second, 2)
+        };
+        let report = run(&cfg, &p).unwrap();
+        assert_eq!(report.files, [second.join("kms/master.keys")]);
+        let new = melt_cred::keyfile::load(&second.join("kms/master.keys")).unwrap();
+        assert_eq!(
+            new.versions(),
+            [1, 2],
+            "every prior version is carried forward"
+        );
+        assert_eq!(new.current_version(), 2, "the new epoch encrypts");
+        assert_eq!(
+            new.decrypt("tenant", "ctx", &sealed).unwrap().as_slice(),
+            b"sealed at epoch one",
+            "data sealed under epoch one still opens"
+        );
+        let fresh = new.encrypt("tenant", "ctx", b"x").unwrap();
+        assert_eq!(melt_cred::kms::Kms::version_of(&fresh).unwrap(), 2);
+        assert_eq!(
+            fs::metadata(&report.files[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A third epoch carries both forward.
+        let third = scratch("rotate3");
+        let cfg = InitHost {
+            previous_keys: Some(second.join("kms/master.keys")),
+            ..host(&fx, &third, 3)
+        };
+        run(&cfg, &p).unwrap();
+        let newest = melt_cred::keyfile::load(&third.join("kms/master.keys")).unwrap();
+        assert_eq!(newest.versions(), [1, 2, 3]);
+        assert_eq!(
+            newest.decrypt("tenant", "ctx", &sealed).unwrap().as_slice(),
+            b"sealed at epoch one"
+        );
+        for d in [first, second, third] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn an_unusable_previous_key_file_is_refused_before_the_database_is_touched() {
+        let fx = fx();
+        let p = phrase();
+        let out = scratch("prev-bad");
+        let dir = scratch("prev-bad-files");
+        fs::create_dir_all(&dir).unwrap();
+        let hex = "07".repeat(32);
+        let file = |name: &str, body: &str, mode: u32| {
+            let path = dir.join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let cases = [
+            (dir.join("missing.keys"), "No such file"),
+            (file("loose.keys", &format!("1:{hex}\n"), 0o644), "mode 644"),
+            (
+                file("bad.keys", &format!("1:{hex}\nnot a key\n"), 0o600),
+                "line 2",
+            ),
+            (
+                file("same.keys", &format!("1:{hex}\n2:{hex}\n"), 0o600),
+                "key version 2, at or above the new epoch 2",
+            ),
+            (
+                file("above.keys", &format!("5:{hex}\n"), 0o600),
+                "key version 5, at or above the new epoch 2",
+            ),
+            (dir.clone(), "regular file"),
+        ];
+        for (path, cause) in &cases {
+            let cfg = InitHost {
+                previous_keys: Some(path.clone()),
+                ..host(&fx, &out, 2)
+            };
+            let e = run(&cfg, &p).unwrap_err();
+            assert!(matches!(e, InitHostError::PreviousKeys(_)), "{path:?}: {e}");
+            let text = e.to_string();
+            assert!(text.contains("--previous-keys"), "{text}");
+            assert!(text.contains(cause), "{path:?}: {text}");
+            assert!(!text.contains(&hex), "a key is never echoed: {text}");
+            assert!(!out.exists(), "--out stays empty: {path:?}");
+        }
+        // Nothing above created a role or stored a password.
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+        assert!(fx.c.entries("/melt/db/app_rw").is_empty());
+        assert_eq!(admin_versions(&fx.c), [1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_epoch_without_previous_keys_is_refused() {
+        let fx = fx();
+        let out = scratch("prev-none");
+        let e = run(&host(&fx, &out, 2), &phrase()).unwrap_err();
+        assert!(matches!(e, InitHostError::PreviousKeys(_)), "{e}");
+        assert!(e.to_string().contains("--previous-keys"), "{e}");
+        assert!(!out.exists(), "nothing was written");
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
+        assert!(fx.c.entries("/melt/db/app_rw").is_empty());
+        // The command line says the same before it reads anything else.
+        let tmp = scratch("prev-none-cli");
+        let e = cli(
+            &a(&[
+                "--out",
+                &tmp.display().to_string(),
+                "--ccsd-socket",
+                &fx.c.socket.display().to_string(),
+                "--owner-uid",
+                &me().to_string(),
+                "--admin-broker",
+                &format!("{DATABASE}=/nowhere:1"),
+                "--epoch",
+                "2",
+            ]),
+            &format!("{}\n", phrase().as_str()),
+        )
+        .unwrap_err();
+        assert!(e.contains("--previous-keys"), "{e}");
+        assert!(!tmp.exists());
+        assert_eq!(roles_named(&fx.pg, "app_rw"), "0");
     }
 }
