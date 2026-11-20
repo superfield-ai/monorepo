@@ -2989,22 +2989,33 @@ pub(crate) mod tests {
     /// A's socket and then its own. Returns one `XH <whose socket> <scope> ok <bytes> | refused <why>` line per try,
     /// and the secret's bytes.
     fn two_replicas_cross_read(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
-        let (lines, key, _) = cross_read(defeat_no_gate, false);
-        (lines, key)
+        let r = cross_read(defeat_no_gate, false);
+        (r.lines, r.key)
     }
 
     /// The same run with the sockets bound through the provider's reported root pid, as production wires them.
     fn two_replicas_cross_read_via_provider(defeat_no_gate: bool) -> (Vec<String>, &'static str) {
-        let (lines, key, _) = cross_read(defeat_no_gate, true);
-        (lines, key)
+        let r = cross_read(defeat_no_gate, true);
+        (r.lines, r.key)
     }
 
-    /// The run, with the lease volume `scaled_spec` gives the service. Also returns each replica's
-    /// `MELT_CRED_SOCKET` as its create named it (the in-job path) and as its process resolves it on this host.
-    fn cross_read(
-        defeat_no_gate: bool,
-        via_provider: bool,
-    ) -> (Vec<String>, &'static str, Vec<(String, String)>) {
+    struct CrossRead {
+        /// One `XH <whose socket> <scope> ok <bytes> | refused <why>` line per try.
+        lines: Vec<String>,
+        /// The secret's bytes.
+        key: &'static str,
+        /// Each replica's `MELT_CRED_SOCKET` as its create named it (the in-job path) and as its process resolves it
+        /// on this host.
+        paths: Vec<(String, String)>,
+        /// The service's lease audit file, one parsed record per line.
+        audit: Vec<Value>,
+        /// Replica A's id, and the pid of replica B's process (the helper).
+        a_replica: String,
+        b_pid: u32,
+    }
+
+    /// The run, with the lease volume `scaled_spec` gives the service.
+    fn cross_read(defeat_no_gate: bool, via_provider: bool) -> CrossRead {
         const MODEL_KEY: &str = "sk-model-5b19e0c47a2d83f6";
         let pki = Pki::new();
         let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
@@ -3038,6 +3049,7 @@ pub(crate) mod tests {
         );
         let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let paths: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let who: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
         let ran = AtomicBool::new(false);
         // `TickReport::ready` names only the replicas that became ready in that tick. The `workers` thread can publish
         // replica A's row before replica B's activate lands, and the step clock lets the next tick run at once, so A
@@ -3053,7 +3065,7 @@ pub(crate) mod tests {
                     .collect()
             };
             if ready.len() == 2 && !ran.swap(true, Ordering::SeqCst) {
-                let ((_, a), (_, b)) = (&ready[0], &ready[1]);
+                let ((a_id, a), (_, b)) = (&ready[0], &ready[1]);
                 let (env_a, env_b) = (dbl.env_of(a), dbl.env_of(b));
                 for inc in [a, b] {
                     paths.lock().unwrap().push((
@@ -3096,6 +3108,7 @@ pub(crate) mod tests {
                 } else {
                     deps.binding.set(b, child.id());
                 }
+                *who.lock().unwrap() = (a_id.clone(), child.id());
                 {
                     use std::io::Write;
                     writeln!(child.stdin.take().unwrap(), "go").unwrap();
@@ -3119,11 +3132,21 @@ pub(crate) mod tests {
         deadline.check("both replicas to become ready");
         stop.store(true, Ordering::SeqCst);
         w.join().unwrap();
-        (
-            out.into_inner().unwrap(),
-            MODEL_KEY,
-            paths.into_inner().unwrap(),
-        )
+        let creds = deps.creds.lock().unwrap().clone().unwrap();
+        let audit = std::fs::read_to_string(creds.audit_path())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let (a_replica, b_pid) = who.into_inner().unwrap();
+        CrossRead {
+            lines: out.into_inner().unwrap(),
+            key: MODEL_KEY,
+            paths: paths.into_inner().unwrap(),
+            audit,
+            a_replica,
+            b_pid,
+        }
     }
 
     /// Feature `melt-deploy-replica-lease-socket-on-provider-volume`. Evidence class: ADVISORY. Both replicas'
@@ -3132,7 +3155,9 @@ pub(crate) mod tests {
     /// leases its own. The double resolves each in-job path through the create's read-only mount.
     #[test]
     fn a_replica_cannot_lease_another_replicas_socket_through_the_shared_lease_volume() {
-        let (lines, key, paths) = cross_read(false, false);
+        let CrossRead {
+            lines, key, paths, ..
+        } = cross_read(false, false);
         assert_eq!(paths.len(), 2, "{paths:?}");
         let parent = |p: &str| Path::new(p).parent().unwrap().to_path_buf();
         for (in_job, host) in &paths {
@@ -3328,10 +3353,48 @@ pub(crate) mod tests {
     }
 
     /// Evidence class: ADVISORY. The double provider, the stub API server, the production authority and the
-    /// production `QueueReplicaCredentials` with real lease sockets. Replica B is a real child process.
+    /// production `QueueReplicaCredentials` with real lease sockets. Replica B is a real child process. Each
+    /// connection the process gate refuses leaves one `refused-peer` line in the lease audit file, naming replica A's
+    /// socket and B's pid (feature `melt-deploy-scheduler-lease-audit-durable-sink`).
     #[test]
     fn a_replica_cannot_lease_any_scope_from_another_replicas_socket() {
-        let (lines, key) = two_replicas_cross_read(false);
+        let CrossRead {
+            lines,
+            key,
+            audit,
+            a_replica,
+            b_pid,
+            ..
+        } = cross_read(false, false);
+        // B tried A's socket once per scope, on a connection of its own, and each was refused at the gate.
+        let refused: Vec<_> = audit.iter().filter(|v| v["op"] == "refused-peer").collect();
+        assert_eq!(
+            refused.len(),
+            2,
+            "one line per refused connection: {audit:?}"
+        );
+        for v in &refused {
+            assert_eq!(v["replica"], a_replica.as_str(), "{v}");
+            assert_eq!(v["pid"], u64::from(b_pid), "{v}");
+            assert!(v["scope"].is_null() && v["lease"].is_null(), "{v}");
+        }
+        // Nothing else happened on A's socket, and B's own leases were recorded on its own.
+        assert!(
+            audit
+                .iter()
+                .filter(|v| v["replica"] == a_replica.as_str())
+                .all(|v| v["op"] == "refused-peer"),
+            "{audit:?}"
+        );
+        assert_eq!(
+            audit.len(),
+            8,
+            "two refusals and B's issue, read, revoke per scope: {audit:?}"
+        );
+        assert!(
+            !audit.iter().any(|v| v.to_string().contains(key)),
+            "{audit:?}"
+        );
         assert_eq!(lines.len(), 4, "{lines:?}");
         let cross: Vec<_> = lines.iter().filter(|l| l.starts_with("XH A ")).collect();
         assert_eq!(cross.len(), 2, "{lines:?}");

@@ -12,10 +12,15 @@
 //! READ lease=<id>                     ->  SECRET <base64url, no padding>
 //! REVOKE lease=<id>                   ->  OK
 //! any refusal                         ->  ERR <code> [uid=<kernel uid>]   (code from `LeaseError::code`)
+//! audit store unavailable             ->  ERR audit_unavailable
 //! ```
 //!
-//! A connection may carry many requests. A refusal does not close it. The server writes one log line per request
-//! (uid, operation, scope or lease id, outcome) to the sink it was given. The line never carries a secret.
+//! A connection may carry many requests. A refusal does not close it. Before each reply the server hands one
+//! [`AuditRecord`] (pid, uid, operation, scope or lease id, ttl, outcome) to its [`AuditSink`], and a peer the
+//! process gate refuses leaves one `refused-peer` record. A record never carries a secret. The sink may fail, and
+//! the server then fails closed (feature `melt-deploy-scheduler-lease-audit-durable-sink`): an ISSUE revokes the
+//! lease it just granted and a READ sends no secret, both replying `ERR audit_unavailable`. A REVOKE still takes
+//! effect, because refusing it would keep a lease alive.
 //!
 //! [`LeasePolicy`]: crate::lease::LeasePolicy
 
@@ -81,8 +86,53 @@ pub fn peer_cred(stream: &UnixStream) -> io::Result<(u32, u32)> {
 /// it refuses gets its connection closed before it sends a byte the server reads, so no lease policy runs for it.
 pub type PeerGate = Arc<dyn Fn(u32, u32) -> bool + Send + Sync>;
 
-/// Where the server's log lines go.
+/// Where the server's log lines go. Infallible: see [`AuditSink`] for a sink the server waits on.
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The reply to a request whose audit record could not be written.
+pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
+
+/// One request on the socket, or one refused peer, as the server audits it. It names no secret: the scope, the
+/// lease id, the ttl and the outcome only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    /// The peer's pid and uid, from the kernel.
+    pub pid: u32,
+    pub uid: u32,
+    /// `issue`, `read`, `revoke`, `?` for a request that does not parse, or `refused-peer`.
+    pub op: &'static str,
+    /// The scope an ISSUE asked for.
+    pub scope: Option<String>,
+    /// The lease an ISSUE granted, or the lease a READ or REVOKE named.
+    pub lease: Option<String>,
+    /// The ttl an ISSUE asked for, in seconds.
+    pub ttl_secs: Option<u64>,
+    /// `ok`, or the refusal as it goes on the wire after `ERR ` (`forbidden uid=1000`, `expired`, `refused`).
+    pub outcome: String,
+}
+
+impl fmt::Display for AuditRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.op == "refused-peer" {
+            return write!(
+                f,
+                "refused peer pid={} uid={}: not this socket's process",
+                self.pid, self.uid
+            );
+        }
+        write!(f, "melt-cred lease uid={} op={}", self.uid, self.op)?;
+        if let Some(s) = &self.scope {
+            write!(f, " scope={s}")?;
+        }
+        if let Some(l) = &self.lease {
+            write!(f, " lease={l}")?;
+        }
+        write!(f, " outcome={}", self.outcome)
+    }
+}
+
+/// Where the server's audit records go. The server calls it before each reply and fails closed on `Err`.
+pub type AuditSink = Arc<dyn Fn(&AuditRecord) -> io::Result<()> + Send + Sync>;
 
 /// Settings for [`LeaseServer::bind`].
 #[derive(Debug, Clone)]
@@ -111,7 +161,7 @@ pub struct LeaseServer {
     listener: UnixListener,
     store: Arc<LeaseStore>,
     opts: ServerOptions,
-    log: LogSink,
+    audit: AuditSink,
     gate: Option<PeerGate>,
 }
 
@@ -150,7 +200,10 @@ impl LeaseServer {
             listener,
             store,
             opts,
-            log: Arc::new(|line: &str| eprintln!("{line}")),
+            audit: Arc::new(|r: &AuditRecord| {
+                eprintln!("{r}");
+                Ok(())
+            }),
             gate: None,
         })
     }
@@ -162,9 +215,17 @@ impl LeaseServer {
         self
     }
 
-    /// Send log lines to `log` instead of stderr.
-    pub fn with_log(mut self, log: LogSink) -> LeaseServer {
-        self.log = log;
+    /// Send each audit record, as one log line, to `log` instead of stderr. The line cannot fail.
+    pub fn with_log(self, log: LogSink) -> LeaseServer {
+        self.with_audit(Arc::new(move |r: &AuditRecord| {
+            log(&r.to_string());
+            Ok(())
+        }))
+    }
+
+    /// Send each audit record to `audit`. A record it refuses fails the request closed (see the module docs).
+    pub fn with_audit(mut self, audit: AuditSink) -> LeaseServer {
+        self.audit = audit;
         self
     }
 
@@ -201,14 +262,14 @@ impl LeaseServer {
                 continue;
             }
             let store = self.store.clone();
-            let log = self.log.clone();
+            let audit = self.audit.clone();
             let timeout = self.opts.io_timeout;
             let gate = self.gate.clone();
             let count = active.clone();
             let spawned = std::thread::Builder::new()
                 .name("melt-cred-conn".into())
                 .spawn(move || {
-                    let _ = serve_connection(stream, &store, &log, timeout, gate.as_ref());
+                    let _ = serve_connection(stream, &store, &audit, timeout, gate.as_ref());
                     count.fetch_sub(1, Ordering::SeqCst);
                 });
             if spawned.is_err() {
@@ -317,7 +378,7 @@ fn err_line(e: &LeaseError) -> String {
 fn serve_connection(
     stream: UnixStream,
     store: &LeaseStore,
-    log: &LogSink,
+    audit: &AuditSink,
     timeout: Duration,
     gate: Option<&PeerGate>,
 ) -> io::Result<()> {
@@ -325,52 +386,105 @@ fn serve_connection(
     stream.set_write_timeout(Some(timeout))?;
     // The identity of this connection, from the kernel. Nothing the peer sends changes it.
     let (pid, uid) = peer_cred(&stream)?;
+    let record = |op: &'static str,
+                  scope: Option<String>,
+                  lease: Option<String>,
+                  ttl_secs: Option<u64>,
+                  reply: &str| AuditRecord {
+        pid,
+        uid,
+        op,
+        scope,
+        lease,
+        ttl_secs,
+        outcome: reply
+            .strip_prefix("ERR ")
+            .map_or("ok", |rest| rest.trim_end())
+            .to_string(),
+    };
     if let Some(gate) = gate {
         if !gate(pid, uid) {
-            log(&format!(
-                "refused peer pid={pid} uid={uid}: not this socket's process"
-            ));
+            // The connection closes either way, so a failed record changes nothing the peer sees.
+            let _ = audit(&record("refused-peer", None, None, None, "ERR refused"));
             return Ok(());
         }
     }
+    let unavailable = || Zeroizing::new(format!("ERR {AUDIT_UNAVAILABLE}\n"));
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     while let Some(line) = read_line(&mut reader)? {
-        let (op, subject, reply) = match parse_request(&line) {
-            Err(e) => ("?", String::new(), Zeroizing::new(err_line(&e))),
-            Ok(Request::Issue { scope, ttl }) => {
-                let reply = match store.issue(uid, &scope, ttl) {
-                    Ok(g) => format!("OK lease={} expires={}\n", g.id, g.expires_at),
-                    Err(e) => err_line(&e),
-                };
-                ("issue", format!("scope={scope}"), Zeroizing::new(reply))
+        let reply = match parse_request(&line) {
+            Err(e) => {
+                let reply = err_line(&e);
+                match audit(&record("?", None, None, None, &reply)) {
+                    Ok(()) => Zeroizing::new(reply),
+                    Err(_) => unavailable(),
+                }
             }
+            Ok(Request::Issue { scope, ttl }) => match store.issue(uid, &scope, ttl) {
+                Ok(g) => {
+                    let reply = format!("OK lease={} expires={}\n", g.id, g.expires_at);
+                    let r = record(
+                        "issue",
+                        Some(scope),
+                        Some(g.id.to_string()),
+                        Some(ttl.as_secs()),
+                        &reply,
+                    );
+                    match audit(&r) {
+                        Ok(()) => Zeroizing::new(reply),
+                        Err(_) => {
+                            // An unaudited lease must not outlive this reply.
+                            let _ = store.revoke(uid, &g.id);
+                            unavailable()
+                        }
+                    }
+                }
+                Err(e) => {
+                    let reply = err_line(&e);
+                    let r = record("issue", Some(scope), None, Some(ttl.as_secs()), &reply);
+                    match audit(&r) {
+                        Ok(()) => Zeroizing::new(reply),
+                        Err(_) => unavailable(),
+                    }
+                }
+            },
             Ok(Request::Read { lease }) => {
-                let reply = match store.read(uid, &lease) {
-                    Ok(secret) => {
+                let read = store.read(uid, &lease);
+                let reply = match &read {
+                    Ok(_) => "OK".to_string(),
+                    Err(e) => err_line(e),
+                };
+                match (
+                    audit(&record("read", None, Some(lease.to_string()), None, &reply)),
+                    read,
+                ) {
+                    (Err(_), _) => unavailable(),
+                    (Ok(()), Ok(secret)) => {
                         let mut s = Zeroizing::new(String::from("SECRET "));
                         URL_SAFE_NO_PAD.encode_string(secret.expose(), &mut s);
                         s.push('\n');
                         s
                     }
-                    Err(e) => Zeroizing::new(err_line(&e)),
-                };
-                ("read", format!("lease={lease}"), reply)
+                    (Ok(()), Err(_)) => Zeroizing::new(reply),
+                }
             }
             Ok(Request::Revoke { lease }) => {
+                // The revoke takes effect before the record: a failed record must not keep a lease alive.
                 let reply = match store.revoke(uid, &lease) {
                     Ok(()) => "OK\n".to_string(),
                     Err(e) => err_line(&e),
                 };
-                ("revoke", format!("lease={lease}"), Zeroizing::new(reply))
+                let _ = audit(&record(
+                    "revoke",
+                    None,
+                    Some(lease.to_string()),
+                    None,
+                    &reply,
+                ));
+                Zeroizing::new(reply)
             }
         };
-        let outcome = reply
-            .strip_prefix("ERR ")
-            .map_or("ok", |rest| rest.trim_end());
-        log(&format!(
-            "melt-cred lease uid={uid} op={op} {subject} outcome={outcome}"
-        ));
         writer.write_all(reply.as_bytes())?;
         writer.flush()?;
     }
