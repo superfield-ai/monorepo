@@ -4,6 +4,18 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-20: quote grounding folds Latin ligatures and ignores whitespace, and reports a range into the caller's source
+
+Status: engineering choice inside the strategy, for feature `melt-inference-grounding-ligature-and-whitespace-fold`. It amends the Quote grounding choice of 2026-11-04 and changes no direction.
+Choice: `grounding::check_quotes` folds the source and each quote the same way before it searches. Each Latin ligature U+FB00 to U+FB06 becomes its plain letters (ff, fi, fl, ffi, ffl, st, st), and every `char::is_whitespace` character is removed. Nothing else changes: case, punctuation, curly versus straight quotes, accents and composition forms stay significant. `Grounded` carries `offset` and `end`, the byte range of the match in the source the caller passed, from a byte map the fold keeps. A match that starts or ends inside a ligature covers the whole ligature. An ungrounded entry's quote is the text as the model wrote it. `pdf::extract_text` is unchanged.
+- Reason: a PDF text layer often draws ligatures, which extraction returns as U+FB00 to U+FB06, while a model writes plain letters. A model also drops or adds a space where the PDF breaks a line. Both made a correct quote `NotFound`, so a caller flagged it as invented. The consumer that found this, carbonext, worked around both locally.
+- The fold lives in grounding, not extraction. Grounding is the one place that compares, the fold must apply to the quote as well as the source, and a non-PDF source with ligatures is covered too. Extraction keeps returning the text as the parser lays it out.
+- Removing whitespace, not collapsing it, lets a quote with a word break the source lacks, or the reverse, ground. That is looser by word boundaries only. Every non-whitespace character still has to match in order, so an altered word stays `NotFound`.
+- The range points into the caller's source, not the folded text, so a caller can show or check the passage with `&source[offset..end]`. The earlier `offset` into the normalized source was not usable that way.
+Alternatives: NFKC normalization (refused: it also folds superscripts, fractions and full-width letters such as U+00B2, U+00BD and U+FF21, which would let an altered quote pass, and it needs a Unicode crate); folding in `pdf::extract_text` (refused: the quote would stay unfolded, and a non-PDF source would not be covered); keeping the collapse to one space (refused: a missing or extra space at a line break stays `NotFound`).
+Not proven: no PDF fixture with a ligature font. The tests fold ligatures written into the source text directly. Hyphenation at line ends and text out of reading order are still not repaired.
+Tests: `crates/melt-inference/tests/grounding.rs` (`ligatures_fold_on_both_sides`, `normalize_folds_ligatures_and_drops_whitespace_only`, `whitespace_differences_do_not_matter`, `the_range_points_into_the_caller_source`, `the_fixture_grounds_exactly_these_quotes`) and `tests/pdf_text.rs`.
+
 ## 2026-11-20: a scaled replica reaches its lease socket through a read-only provider volume
 
 Status: engineering choice inside the strategy, for feature `melt-deploy-replica-lease-socket-on-provider-volume`. It changes no direction.
@@ -302,7 +314,7 @@ Status: engineering choices inside the owner decision above, for feature `melt-i
 
 ### Quote grounding
 
-`grounding::check_quotes` applies one normalization to the source and to each quote: every run of Unicode whitespace becomes one space, and leading and trailing whitespace is trimmed. Case, punctuation, curly versus straight quotes and Unicode composition stay significant, so no unicode-normalization crate is added. The caller names quote fields as an explicit list of JSON pointers. A schema annotation is a later convenience. An ungrounded quote is returned in the report, never dropped, rewritten or retried, and usage is settled either way.
+`grounding::check_quotes` applies one normalization to the source and to each quote: every run of Unicode whitespace becomes one space, and leading and trailing whitespace is trimmed. Case, punctuation, curly versus straight quotes and Unicode composition stay significant, so no unicode-normalization crate is added. Amended 20 November 2026 (entry above): the fold now also turns Latin ligatures U+FB00 to U+FB06 into plain letters and removes every whitespace character, and `Grounded` reports a byte range into the caller's source. The caller names quote fields as an explicit list of JSON pointers. A schema annotation is a later convenience. An ungrounded quote is returned in the report, never dropped, rewritten or retried, and usage is settled either way.
 
 ### Citations and structured output are separate modes
 

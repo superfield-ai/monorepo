@@ -20,9 +20,12 @@
 //!    pages and no text, such as a scan, is refused ([`PdfError::ImageOnly`]): grounding against an empty source would
 //!    mark every quote ungrounded for a reason the caller cannot see.
 //!
-//! The text is returned as the parser lays it out. `check_quotes` collapses whitespace itself, so a quote that runs
-//! across a line break the parser writes (`T*`, `'`, `"` or the end of a text object) still grounds. A line placed by
-//! a positioning operator (`Td`, `TD`, `Tm`) gets no break, so a quote across one is `NotFound`, the safe direction.
+//! The text is returned as the parser lays it out, Latin ligatures (U+FB00 to U+FB06) included. `check_quotes` folds
+//! the ligatures to plain letters and removes whitespace itself, on the source and on the quote, so a quote written
+//! with plain letters grounds, and so does one that runs across a line break, with or without a space there. A line
+//! placed by a positioning operator (`Td`, `TD`, `Tm`) gets no break, and the fold makes that harmless: the words on
+//! either side are compared with no whitespace between them. Hyphenation at line ends and text drawn out of reading
+//! order are not repaired: a quote across one is `NotFound`, the safe direction.
 //! A font the parser cannot decode drops its own text and keeps the rest. When no text is left, the PDF is
 //! `Malformed`, not `ImageOnly`.
 
