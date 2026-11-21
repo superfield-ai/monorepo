@@ -168,16 +168,16 @@ async fn an_office_file_uploads_unchanged() {
         assert_eq!(held.len(), 1, "{name}");
         let (id, file) = held.iter().next().unwrap();
         assert_eq!(
+            file.bytes, bytes,
+            "{name}: the double holds the bytes unchanged"
+        );
+        assert_eq!(
             uploaded,
             UploadedFile {
                 id: id.clone(),
                 size_bytes: bytes.len() as u64
             },
             "{name}: the returned id is the double's"
-        );
-        assert_eq!(
-            file.bytes, bytes,
-            "{name}: the double holds the bytes unchanged"
         );
         assert_eq!(file.filename, "report.docx", "{name}");
         assert_eq!(file.media_type, DOCX, "{name}");
