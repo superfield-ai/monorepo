@@ -12,6 +12,11 @@
 //! `{"custom_id", "result"}` object per line) with [`ModelDouble::load_results`]. The double then serves those
 //! results in the file's own order, which need not be the submitted order, as the live service does.
 //! melt-inference's own tests use this one copy.
+//!
+//! The double also serves the Files API's upload (`POST /v1/files`, one multipart part named `file`) and delete
+//! (`DELETE /v1/files/{id}`), and holds each uploaded file until it is deleted ([`ModelDouble::files`]). A single
+//! call or batch item with a `container_upload` naming a file it does not hold, or with no `code_execution` tool in
+//! `tools`, is answered 400, so a consumer cannot ship a request the live API would refuse.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -100,6 +105,49 @@ pub fn message(text: &str, input: u64, output: u64) -> Value {
     })
 }
 
+/// A Messages-shaped code execution reply: a `server_tool_use` block running `input`, a
+/// `bash_code_execution_tool_result` block with `output` as its stdout, and a final `text` block. A decoder keeps the
+/// text alone.
+pub fn code_execution_message(text: &str, input: &str, output: &str) -> Value {
+    json!({
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "model": "model-a",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_01",
+                "name": "bash_code_execution",
+                "input": {"command": input}
+            },
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_01",
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": output,
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": []
+                }
+            },
+            {"type": "text", "text": text}
+        ],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    })
+}
+
+/// A file the double holds, from `POST /v1/files`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFile {
+    pub filename: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// One submitted batch.
 #[derive(Debug, Clone)]
 pub struct BatchState {
@@ -152,6 +200,9 @@ pub struct State {
     /// The order results are served in, by custom id, set by a loaded results file. A batch's items named here come
     /// first, in this order, and its other items follow in submitted order. Empty means submitted order.
     pub results_order: Vec<String>,
+    /// Files uploaded through `POST /v1/files` and not yet deleted, by id.
+    pub files: BTreeMap<String, HeldFile>,
+    pub next_file: u32,
 }
 
 /// A loaded results file's problem: the line (1-based) and what is wrong with it.
@@ -233,6 +284,11 @@ async fn handle(state: Arc<Mutex<State>>, req: Request) -> Response {
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
     let body = req.read_body(64 << 20).await.unwrap_or_default().to_vec();
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k == "content-type")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     let reply = {
         let mut st = state.lock().unwrap();
         st.requests.push(Recorded {
@@ -241,7 +297,7 @@ async fn handle(state: Arc<Mutex<State>>, req: Request) -> Response {
             headers,
             body: body.clone(),
         });
-        route(&mut st, &method, &path, &body)
+        route(&mut st, &method, &path, &content_type, &body)
     };
     if !reply.delay.is_zero() {
         tokio::time::sleep(reply.delay).await;
@@ -249,13 +305,127 @@ async fn handle(state: Arc<Mutex<State>>, req: Request) -> Response {
     reply_to_response(reply)
 }
 
-fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
+fn invalid_request(message: &str) -> Reply {
+    Reply::json(
+        400,
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+    )
+}
+
+/// Why the double refuses a Messages body it cannot serve, or `None`: a `container_upload` naming a file it does not
+/// hold, or a request with a `container_upload` and no `code_execution` tool in `tools`. Other blocks pass.
+fn container_refusal(files: &BTreeMap<String, HeldFile>, params: &Value) -> Option<String> {
+    let mut uploads = 0;
+    for message in params["messages"].as_array().into_iter().flatten() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            if block["type"] != "container_upload" {
+                continue;
+            }
+            uploads += 1;
+            let id = block["file_id"].as_str().unwrap_or("");
+            if !files.contains_key(id) {
+                return Some(format!(
+                    "container_upload names file {id:?}, which is not held"
+                ));
+            }
+        }
+    }
+    let has_tool = params["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["name"] == "code_execution");
+    (uploads > 0 && !has_tool)
+        .then(|| "a container_upload needs the code_execution tool in tools".to_string())
+}
+
+/// The one `file` part of a `multipart/form-data` upload body: its file name, media type and bytes.
+fn multipart_file(content_type: &str, body: &[u8]) -> Option<HeldFile> {
+    let boundary = content_type
+        .split(';')
+        .map(str::trim)
+        .find_map(|p| p.strip_prefix("boundary="))?
+        .trim_matches('"');
+    let open = format!("--{boundary}\r\n");
+    let close = format!("\r\n--{boundary}--");
+    let rest = body.strip_prefix(open.as_bytes())?;
+    let head_end = rest.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&rest[..head_end]).ok()?;
+    let data = &rest[head_end + 4..];
+    let end = data
+        .windows(close.len())
+        .rposition(|w| w == close.as_bytes())?;
+    let data = &data[..end];
+    let mut name = None;
+    let mut filename = None;
+    let mut media_type = None;
+    for line in head.split("\r\n") {
+        let (k, v) = line.split_once(':')?;
+        match k.trim().to_ascii_lowercase().as_str() {
+            "content-disposition" => {
+                for p in v.split(';').map(str::trim) {
+                    if let Some(n) = p.strip_prefix("name=") {
+                        name = Some(n.trim_matches('"').to_string());
+                    } else if let Some(f) = p.strip_prefix("filename=") {
+                        filename = Some(f.trim_matches('"').to_string());
+                    }
+                }
+            }
+            "content-type" => media_type = Some(v.trim().to_string()),
+            _ => {}
+        }
+    }
+    (name.as_deref() == Some("file")).then_some(())?;
+    Some(HeldFile {
+        filename: filename?,
+        media_type: media_type?,
+        bytes: data.to_vec(),
+    })
+}
+
+fn route(st: &mut State, method: &str, path: &str, content_type: &str, body: &[u8]) -> Reply {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
-        ("POST", ["v1", "messages"]) => st
-            .calls
-            .pop_front()
-            .unwrap_or_else(|| st.default_call.clone()),
+        ("POST", ["v1", "messages"]) => {
+            if let Ok(params) = serde_json::from_slice::<Value>(body) {
+                if let Some(why) = container_refusal(&st.files, &params) {
+                    return invalid_request(&why);
+                }
+            }
+            st.calls
+                .pop_front()
+                .unwrap_or_else(|| st.default_call.clone())
+        }
+        ("POST", ["v1", "files"]) => {
+            let Some(file) = multipart_file(content_type, body) else {
+                return invalid_request(
+                    "the upload is not one multipart/form-data part named file",
+                );
+            };
+            st.next_file += 1;
+            let id = format!("file_{}", st.next_file);
+            let reply = json!({
+                "id": id,
+                "type": "file",
+                "filename": file.filename,
+                "mime_type": file.media_type,
+                "size_bytes": file.bytes.len(),
+                "created_at": rfc3339(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                ),
+            });
+            st.files.insert(id, file);
+            Reply::json(200, reply)
+        }
+        ("DELETE", ["v1", "files", id]) => match st.files.remove(*id) {
+            Some(_) => Reply::json(200, json!({"id": id, "type": "file_deleted"})),
+            None => Reply::json(
+                404,
+                json!({"type": "error", "error": {"type": "not_found_error"}}),
+            ),
+        },
         ("POST", ["v1", "messages", "batches"]) => {
             if let Some(r) = st.batch_creates.pop_front() {
                 return r;
@@ -266,6 +436,12 @@ fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
             let Some(reqs) = v["requests"].as_array() else {
                 return Reply::json(400, json!({"type": "error"}));
             };
+            for r in reqs {
+                if let Some(why) = container_refusal(&st.files, &r["params"]) {
+                    let id = r["custom_id"].as_str().unwrap_or("");
+                    return invalid_request(&format!("requests[{id:?}]: {why}"));
+                }
+            }
             let ids = reqs
                 .iter()
                 .map(|r| r["custom_id"].as_str().unwrap_or("").to_string())
@@ -379,11 +555,16 @@ impl ModelDouble {
             item_usage: (10, 5),
             ran_before_cancel: Vec::new(),
             results_order: Vec::new(),
+            files: BTreeMap::new(),
+            next_file: 0,
         }));
-        let (s1, s2) = (state.clone(), state.clone());
+        let (s1, s2, s3) = (state.clone(), state.clone(), state.clone());
         let router = Router::new()
             .post("/*rest", move |req| handle(s1.clone(), req))
-            .get("/*rest", move |req| handle(s2.clone(), req));
+            .get("/*rest", move |req| handle(s2.clone(), req))
+            .route(melt_http::Method::DELETE, "/*rest", move |req| {
+                handle(s3.clone(), req)
+            });
         let server = Server::new(router).drain_timeout(Duration::from_millis(100));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -412,6 +593,11 @@ impl ModelDouble {
     /// Every request received so far, in arrival order.
     pub fn requests(&self) -> Vec<Recorded> {
         self.state.lock().unwrap().requests.clone()
+    }
+
+    /// Every file held now, by id: uploaded through `POST /v1/files` and not deleted.
+    pub fn files(&self) -> BTreeMap<String, HeldFile> {
+        self.state.lock().unwrap().files.clone()
     }
 
     pub fn count(&self) -> usize {

@@ -18,8 +18,9 @@ pub enum InferenceError {
         provider: &'static str,
         mode: &'static str,
     },
-    /// A base64 document of this media type, and the provider declares no base64 documents. Nothing was reserved,
-    /// loaded or sent.
+    /// A document the provider does not declare: a base64 document when it declares no base64 documents, an image
+    /// when it declares no `images`, or a container upload (`media_type` is `container_upload`) when it declares no
+    /// `files`. Nothing was reserved, loaded or sent.
     UnsupportedDocument {
         provider: &'static str,
         media_type: &'static str,
@@ -36,6 +37,11 @@ pub enum InferenceError {
         pages: u64,
         limit: u64,
     },
+    /// A file for the Files API passes its published size limit. Nothing was sent.
+    FileTooLarge { bytes: u64, limit: u64 },
+    /// The Files API holds no file with this id (a 404 on delete). A caller cleaning up after a restart can treat it
+    /// as already deleted.
+    FileNotFound { id: String },
     /// The request is malformed (an empty model, a bad pointer, a duplicate batch item id).
     InvalidRequest(String),
     /// The key could not be loaded.
@@ -81,6 +87,8 @@ impl InferenceError {
             InferenceError::UnsupportedDocument { .. } => "inference.unsupported_document",
             InferenceError::DocumentTooLarge { .. } => "inference.document_too_large",
             InferenceError::DocumentTooManyPages { .. } => "inference.document_too_many_pages",
+            InferenceError::FileTooLarge { .. } => "inference.file_too_large",
+            InferenceError::FileNotFound { .. } => "inference.file_not_found",
             InferenceError::InvalidRequest(_) => "inference.invalid_request",
             InferenceError::Credential(_) => "inference.credential",
             InferenceError::RateLimited { .. } => "inference.rate_limited",
@@ -113,8 +121,13 @@ impl fmt::Display for InferenceError {
                 media_type,
             } => write!(
                 f,
-                "provider {provider} does not take base64 documents; this one is {media_type}"
+                "provider {provider} does not take this document; it is {media_type}"
             ),
+            InferenceError::FileTooLarge { bytes, limit } => write!(
+                f,
+                "the file is {bytes} bytes; the Files API takes at most {limit}"
+            ),
+            InferenceError::FileNotFound { id } => write!(f, "the Files API holds no file {id}"),
             InferenceError::DocumentTooLarge {
                 provider,
                 bytes,

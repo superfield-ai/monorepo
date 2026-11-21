@@ -38,6 +38,12 @@ pub struct Capabilities {
     /// Base64 documents and the provider's published limits on them. `None` refuses a base64 document with
     /// `InferenceError::UnsupportedDocument` before anything is reserved or sent.
     pub base64_documents: Option<DocumentLimits>,
+    /// Base64 PNG images, sent as `image` blocks. `false` refuses one with `InferenceError::UnsupportedDocument`
+    /// before anything is reserved or sent.
+    pub images: bool,
+    /// Files API uploads and `container_upload` blocks with the code execution tool. `false` refuses a container
+    /// upload with `InferenceError::UnsupportedDocument` before anything is reserved or sent.
+    pub files: bool,
 }
 
 /// A request ready for the transport. `path` is joined to the client's base URL. `headers` never carries the key:
@@ -175,6 +181,17 @@ pub trait Provider: Send + Sync + 'static {
     /// Headers every batch call carries besides the key, such as a protocol version.
     fn batch_headers(&self) -> Vec<(String, String)> {
         vec![("content-type".into(), "application/json".into())]
+    }
+
+    /// The Files API collection path. Upload is `POST {root}`, delete `DELETE {root}/{id}`.
+    fn files_root(&self) -> &'static str {
+        "/v1/files"
+    }
+
+    /// Headers every Files API call carries besides the key and the content type the client writes, such as a
+    /// protocol version.
+    fn file_headers(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// The batch collection path. Poll is `{root}/{id}`, results `{root}/{id}/results`, cancel

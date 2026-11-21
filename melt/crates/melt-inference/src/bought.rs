@@ -12,12 +12,15 @@
 //!
 //! Batches use the default Message Batches methods of [`Provider`] over this codec's single-call bodies: rig has no
 //! batch support. Base64 PDF documents go through rig's `DocumentSourceKind::Base64` with `DocumentMediaType::PDF`,
-//! which its Anthropic codec writes as a base64 document block. Citations are not declared: rig's decoding of non-streaming citations was not verified, so a
-//! citations request is refused with `UnsupportedMode`.
+//! which its Anthropic codec writes as a base64 document block. A PNG goes through rig's image content as a base64
+//! `image` block. rig-core 0.46 has no `container_upload` block, so each one is spliced into the encoded body's user
+//! content after rig encodes it, at its place among the documents, and the code execution tool goes through rig's
+//! `additional_params.tools` (`melt/docs/decisions.md`, 2026-11-21). Citations are not declared: rig's decoding of
+//! non-streaming citations was not verified, so a citations request is refused with `UnsupportedMode`.
 
 use rig_core::completion::message::{
     Document as RigDocument, DocumentData, DocumentMediaType as RigMediaType, DocumentSourceKind,
-    Message, UserContent,
+    Image as RigImage, ImageMediaType, Message, UserContent,
 };
 use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason};
 use rig_core::message::AssistantContent;
@@ -26,10 +29,11 @@ use rig_core::wire::{decode_reply, Body, Mode, Wire, WireFrame};
 
 use crate::accounting::Usage;
 use crate::document::{
-    DocumentLimits, DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS,
+    DocumentLimits, DocumentMediaType, DocumentSource, CODE_EXECUTION_TOOL_NAME,
+    CODE_EXECUTION_TOOL_TYPE, MESSAGES_DOCUMENT_LIMITS,
 };
 use crate::error::InferenceError;
-use crate::provider::{Auth, Capabilities, Decoded, Provider, WireRequest};
+use crate::provider::{malformed, Auth, Capabilities, Decoded, Provider, WireRequest};
 use crate::request::{InferenceRequest, RequestMode};
 use crate::stop::StopReason;
 
@@ -59,29 +63,55 @@ impl RigProvider {
         self
     }
 
+    /// Pin the `anthropic-version` header of every call, batch and Files API call, such as `2026-10-21`. Without
+    /// it the header is rig's default.
+    pub fn with_version(mut self, version: impl Into<String>) -> RigProvider {
+        self.wire.provider.version = version.into();
+        self
+    }
+
+    /// The request as rig sees it. A container upload is left out here: rig has no block for it, so `encode_call`
+    /// splices it into the encoded body. The code execution tool goes in `additional_params.tools`.
     fn to_rig(req: &InferenceRequest) -> Result<CompletionRequest, InferenceError> {
         let mut content: Vec<UserContent> = req
             .documents
             .iter()
-            .map(|d| {
+            .filter_map(|d| {
                 let (data, media_type) = match &d.source {
                     DocumentSource::Text(t) => (DocumentData::Text(t.clone()), None),
-                    DocumentSource::Base64 { media_type, data } => (
+                    DocumentSource::Base64 {
+                        media_type: DocumentMediaType::Png,
+                        data,
+                    } => {
+                        return Some(UserContent::Image(RigImage {
+                            data: DocumentSourceKind::Base64(data.clone()),
+                            media_type: Some(ImageMediaType::PNG),
+                            ..RigImage::default()
+                        }))
+                    }
+                    DocumentSource::Base64 {
+                        media_type: DocumentMediaType::Pdf,
+                        data,
+                    } => (
                         DocumentData::File(DocumentSourceKind::Base64(data.clone())),
-                        Some(match media_type {
-                            DocumentMediaType::Pdf => RigMediaType::PDF,
-                        }),
+                        Some(RigMediaType::PDF),
                     ),
+                    DocumentSource::ContainerUpload { .. } => return None,
                 };
-                UserContent::Document(RigDocument {
+                Some(UserContent::Document(RigDocument {
                     data,
                     media_type,
                     additional_params: d.title.as_ref().map(|t| serde_json::json!({ "title": t })),
-                })
+                }))
             })
             .collect();
         content.push(UserContent::text(req.prompt.clone()));
         let mut rig = CompletionRequest::new(Message::User { content }).model(req.model.clone());
+        if req.has_container_upload() {
+            rig.additional_params = Some(serde_json::json!({
+                "tools": [{"type": CODE_EXECUTION_TOOL_TYPE, "name": CODE_EXECUTION_TOOL_NAME}]
+            }));
+        }
         if let Some(system) = &req.system {
             rig = rig.preamble(system.clone());
         }
@@ -142,6 +172,8 @@ impl Provider for RigProvider {
             citations: false,
             batches: true,
             base64_documents: Some(self.document_limits),
+            images: true,
+            files: true,
         }
     }
 
@@ -168,6 +200,11 @@ impl Provider for RigProvider {
                     "rig encoded a multipart body".into(),
                 ))
             }
+        };
+        let body = if req.has_container_upload() {
+            splice_container_uploads(req, &body)?
+        } else {
+            body
         };
         let headers = parts
             .headers
@@ -223,4 +260,41 @@ impl Provider for RigProvider {
             ),
         ]
     }
+
+    fn file_headers(&self) -> Vec<(String, String)> {
+        vec![(
+            "anthropic-version".into(),
+            self.wire.provider.version.clone(),
+        )]
+    }
+}
+
+/// rig's encoded body with each `container_upload` block put back at its place among the documents, before the
+/// prompt. rig wrote one user content block per document it was given, in order, then the prompt, so the blocks are
+/// walked alongside `req.documents`.
+fn splice_container_uploads(
+    req: &InferenceRequest,
+    body: &[u8],
+) -> Result<Vec<u8>, InferenceError> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).map_err(|e| malformed(&e))?;
+    let bad =
+        || InferenceError::InvalidRequest("rig encoded no user content to splice into".into());
+    let content = v
+        .pointer_mut("/messages/0/content")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(bad)?;
+    let mut encoded = std::mem::take(content).into_iter();
+    let mut out = Vec::with_capacity(encoded.len() + req.documents.len());
+    for d in &req.documents {
+        match &d.source {
+            DocumentSource::ContainerUpload { file_id, .. } => out.push(serde_json::json!({
+                "type": "container_upload",
+                "file_id": file_id,
+            })),
+            _ => out.push(encoded.next().ok_or_else(bad)?),
+        }
+    }
+    out.extend(encoded);
+    *content = out;
+    serde_json::to_vec(&v).map_err(|e| malformed(&e))
 }

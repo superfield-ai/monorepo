@@ -4,7 +4,7 @@
 mod common;
 
 use common::{client, Double, BIG_CAP};
-use melt_inference::{InferenceRequest, ItemError};
+use melt_inference::{Document, InferenceRequest, ItemError, Provider, ReferenceProvider};
 use serde_json::json;
 
 fn items(n: usize) -> Vec<(String, InferenceRequest)> {
@@ -115,5 +115,44 @@ async fn polling_gives_up_after_the_configured_number_of_polls() {
         "{err}"
     );
     assert_eq!(double.count(), 1 + 50);
+    double.stop();
+}
+
+#[tokio::test]
+async fn an_item_with_an_image_or_a_container_upload_is_its_single_call_body() {
+    let double = Double::start().await;
+    let (c, _) = client(&double, BIG_CAP);
+    let file = c
+        .upload_file("figures.xlsx", "application/x-test", b"PK")
+        .await
+        .unwrap();
+    let batch = vec![
+        (
+            "png".to_string(),
+            InferenceRequest::new("model-a", "Chart?", 50).document(Document::png(b"\x89PNG")),
+        ),
+        (
+            "xlsx".to_string(),
+            InferenceRequest::new("model-a", "Sheet?", 50)
+                .document(Document::container_upload(&file)),
+        ),
+    ];
+    let handle = c.submit_batch(batch.clone()).await.unwrap();
+    let submitted = double.requests()[1].json();
+    for (i, (id, req)) in batch.iter().enumerate() {
+        let single: serde_json::Value =
+            serde_json::from_slice(&ReferenceProvider::new().encode_call(req).unwrap().body)
+                .unwrap();
+        assert_eq!(submitted["requests"][i]["custom_id"], id.as_str());
+        assert_eq!(submitted["requests"][i]["params"], single);
+    }
+    assert!(submitted["requests"][0]["params"].get("tools").is_none());
+    assert_eq!(
+        submitted["requests"][1]["params"]["tools"][0]["type"],
+        "code_execution_20260521"
+    );
+    c.wait_batch(&handle).await.unwrap();
+    let results = c.fetch_batch(handle).await.unwrap();
+    assert!(results.items.iter().all(|i| i.outcome.is_ok()));
     double.stop();
 }
