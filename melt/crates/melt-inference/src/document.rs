@@ -1,5 +1,6 @@
-//! Document blocks: a source that is either plain text or base64 bytes with a media type, and the provider limits
-//! a request with base64 documents is checked against before anything is reserved or sent.
+//! Document blocks: a source that is plain text, base64 bytes with a media type (a PDF or a PNG image), or a file
+//! uploaded through the Files API that code execution opens in its container. Also the provider limits a request
+//! with base64 documents is checked against before anything is reserved or sent.
 //!
 //! The limits are the provider's published ones (`melt/docs/design/inference.md`, "Documents"). A provider declares
 //! base64 documents by giving its limits in `Capabilities::base64_documents`. One that gives none refuses a base64
@@ -13,22 +14,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::InferenceError;
 
-/// The media types a base64 document can carry.
+/// The media types a base64 document can carry. A PDF goes as a `document` block, a PNG as an `image` block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocumentMediaType {
     #[serde(rename = "application/pdf")]
     Pdf,
+    #[serde(rename = "image/png")]
+    Png,
 }
 
 impl DocumentMediaType {
     pub fn as_str(self) -> &'static str {
         match self {
             DocumentMediaType::Pdf => "application/pdf",
+            DocumentMediaType::Png => "image/png",
         }
+    }
+
+    /// An image media type, sent as an `image` block rather than a `document` block.
+    pub fn is_image(self) -> bool {
+        matches!(self, DocumentMediaType::Png)
     }
 }
 
-/// Where a document's content is: its own UTF-8 text, or base64 bytes of a typed file.
+/// The name a container upload goes by in `InferenceError::UnsupportedDocument`.
+pub const CONTAINER_UPLOAD: &str = "container_upload";
+
+/// The code execution tool a request with a container upload carries, once: its `type` and `name`.
+/// `code_execution_20260521` is the current version (`melt/docs/decisions.md`, 2026-11-21).
+pub const CODE_EXECUTION_TOOL_TYPE: &str = "code_execution_20260521";
+pub const CODE_EXECUTION_TOOL_NAME: &str = "code_execution";
+
+/// A file the Files API holds, as `InferenceClient::upload_file` returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedFile {
+    pub id: String,
+    pub size_bytes: u64,
+}
+
+/// Where a document's content is: its own UTF-8 text, base64 bytes of a typed file, or a file already uploaded
+/// through the Files API that code execution opens in its container.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DocumentSource {
     Text(String),
@@ -36,6 +61,11 @@ pub enum DocumentSource {
         media_type: DocumentMediaType,
         /// Standard base64 with padding, as the provider receives it.
         data: String,
+    },
+    /// `{"type": "container_upload", "file_id": ..}`. `size_bytes` is the uploaded size, used by the estimate only.
+    ContainerUpload {
+        file_id: String,
+        size_bytes: u64,
     },
 }
 
@@ -45,13 +75,23 @@ impl DocumentSource {
         match self {
             DocumentSource::Text(t) => t.len(),
             DocumentSource::Base64 { data, .. } => data.len(),
+            DocumentSource::ContainerUpload { file_id, .. } => file_id.len(),
+        }
+    }
+
+    /// The bytes the input token estimate counts: the wire bytes, or a container upload's file size.
+    pub fn estimate_len(&self) -> u64 {
+        match self {
+            DocumentSource::ContainerUpload { size_bytes, .. } => *size_bytes,
+            other => other.wire_len() as u64,
         }
     }
 }
 
 /// A document block. The provider receives it as a typed document part, not pasted into the prompt.
 ///
-/// In JSON a text document is `{"title"?, "text"}` and a base64 one is `{"title"?, "media_type", "data"}`.
+/// In JSON a text document is `{"title"?, "text"}`, a base64 one is `{"title"?, "media_type", "data"}`, and a
+/// container upload is `{"title"?, "file_id", "size_bytes"}`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "DocumentWire", try_from = "DocumentWire")]
 pub struct Document {
@@ -90,6 +130,31 @@ impl Document {
         }
     }
 
+    /// A PNG image from its raw bytes. The bytes are base64-encoded here. It goes as an `image` block, which has no
+    /// title, so a title set on it is not sent.
+    pub fn png(bytes: &[u8]) -> Document {
+        Document {
+            title: None,
+            source: DocumentSource::Base64 {
+                media_type: DocumentMediaType::Png,
+                data: encode_base64(bytes),
+            },
+        }
+    }
+
+    /// A file uploaded through the Files API (`InferenceClient::upload_file`), opened by the code execution tool in
+    /// its container. A request holding one carries the code execution tool. A container upload has no title on the
+    /// wire, so a title set on it is not sent.
+    pub fn container_upload(file: &UploadedFile) -> Document {
+        Document {
+            title: None,
+            source: DocumentSource::ContainerUpload {
+                file_id: file.id.clone(),
+                size_bytes: file.size_bytes,
+            },
+        }
+    }
+
     pub fn with_title(mut self, title: impl Into<String>) -> Document {
         self.title = Some(title.into());
         self
@@ -99,7 +164,7 @@ impl Document {
     pub fn text(&self) -> Option<&str> {
         match &self.source {
             DocumentSource::Text(t) => Some(t),
-            DocumentSource::Base64 { .. } => None,
+            DocumentSource::Base64 { .. } | DocumentSource::ContainerUpload { .. } => None,
         }
     }
 }
@@ -110,6 +175,7 @@ impl fmt::Debug for Document {
         let kind = match &self.source {
             DocumentSource::Text(_) => "text",
             DocumentSource::Base64 { media_type, .. } => media_type.as_str(),
+            DocumentSource::ContainerUpload { .. } => CONTAINER_UPLOAD,
         };
         f.debug_struct("Document")
             .field("titled", &self.title.is_some())
@@ -129,6 +195,10 @@ struct DocumentWire {
     media_type: Option<DocumentMediaType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
 }
 
 impl From<Document> for DocumentWire {
@@ -139,12 +209,27 @@ impl From<Document> for DocumentWire {
                 text: Some(t),
                 media_type: None,
                 data: None,
+                file_id: None,
+                size_bytes: None,
             },
             DocumentSource::Base64 { media_type, data } => DocumentWire {
                 title: d.title,
                 text: None,
                 media_type: Some(media_type),
                 data: Some(data),
+                file_id: None,
+                size_bytes: None,
+            },
+            DocumentSource::ContainerUpload {
+                file_id,
+                size_bytes,
+            } => DocumentWire {
+                title: d.title,
+                text: None,
+                media_type: None,
+                data: None,
+                file_id: Some(file_id),
+                size_bytes: Some(size_bytes),
             },
         }
     }
@@ -154,12 +239,19 @@ impl TryFrom<DocumentWire> for Document {
     type Error = String;
 
     fn try_from(w: DocumentWire) -> Result<Self, Self::Error> {
-        let source = match (w.text, w.media_type, w.data) {
-            (Some(t), None, None) => DocumentSource::Text(t),
-            (None, Some(media_type), Some(data)) => DocumentSource::Base64 { media_type, data },
+        let source = match (w.text, w.media_type, w.data, w.file_id, w.size_bytes) {
+            (Some(t), None, None, None, None) => DocumentSource::Text(t),
+            (None, Some(media_type), Some(data), None, None) => {
+                DocumentSource::Base64 { media_type, data }
+            }
+            (None, None, None, Some(file_id), Some(size_bytes)) => DocumentSource::ContainerUpload {
+                file_id,
+                size_bytes,
+            },
             _ => {
                 return Err(
-                    "a document has either `text`, or `media_type` and `data`, and not both".into(),
+                    "a document has exactly one of `text`, `media_type` and `data`, or `file_id` and `size_bytes`"
+                        .into(),
                 )
             }
         };
@@ -189,7 +281,8 @@ pub const MESSAGES_DOCUMENT_LIMITS: DocumentLimits = DocumentLimits {
 };
 
 /// Checks every base64 document in `documents` against the provider's limits. `other_bytes` is the request's
-/// other text (prompt, system, titles, text documents). Nothing is sent before this returns `Ok`.
+/// other text (prompt, system, titles, text documents, container upload ids). A container upload is not a base64
+/// document: the client checks it against `Capabilities::files`. Nothing is sent before this returns `Ok`.
 pub(crate) fn check_documents(
     provider: &'static str,
     limits: Option<DocumentLimits>,
@@ -216,6 +309,7 @@ pub(crate) fn check_documents(
         bytes += data.len() as u64;
         pages += match media_type {
             DocumentMediaType::Pdf => pdf_page_count(&raw),
+            DocumentMediaType::Png => 0,
         };
     }
     let Some(limits) = limits.filter(|_| any) else {

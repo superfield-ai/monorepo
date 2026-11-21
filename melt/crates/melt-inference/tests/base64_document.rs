@@ -66,7 +66,7 @@ async fn a_spec_names_a_pdf_by_media_type_and_data() {
     );
     assert!(both.is_err());
     let unknown =
-        serde_json::from_value::<Document>(json!({"media_type": "image/png", "data": "eA=="}));
+        serde_json::from_value::<Document>(json!({"media_type": "image/jpeg", "data": "eA=="}));
     assert!(unknown.is_err());
 }
 

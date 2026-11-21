@@ -45,10 +45,13 @@ pub use accounting::{Rates, Usage};
 pub use batch::{BatchHandle, BatchItemResult, BatchRecord, BatchResults, ItemError};
 pub use cap::{CapRefused, Ledger, LedgerSnapshot, OutstandingReservation, OverCap};
 pub use citations::{Citation, CitationLocation};
-pub use client::{ClientConfig, Completion, GroundedOutput, InferenceClient, RetryPolicy};
+pub use client::{
+    ClientConfig, Completion, GroundedOutput, InferenceClient, RetryPolicy, FILES_API_MAX_BYTES,
+};
 pub use credential::{ApiKey, CredentialError, CredentialSource, SealedFileSource, StaticKey};
 pub use document::{
-    Document, DocumentLimits, DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS,
+    Document, DocumentLimits, DocumentMediaType, DocumentSource, UploadedFile,
+    CODE_EXECUTION_TOOL_NAME, CODE_EXECUTION_TOOL_TYPE, CONTAINER_UPLOAD, MESSAGES_DOCUMENT_LIMITS,
 };
 pub use error::InferenceError;
 pub use grounding::{check_quotes, GroundingEntry, GroundingReport, JsonPointer, UngroundedReason};

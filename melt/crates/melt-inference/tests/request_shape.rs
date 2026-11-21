@@ -108,3 +108,32 @@ async fn a_structured_request_sends_the_schema_and_decodes_the_output() {
     assert_headers(r, expected.len());
     double.stop();
 }
+
+#[tokio::test]
+async fn an_image_and_a_container_upload_are_typed_parts_with_the_tool_once() {
+    let double = Double::start().await;
+    let (c, _) = client(&double, BIG_CAP);
+    let file = c
+        .upload_file("report.docx", "application/x-test", b"PK")
+        .await
+        .unwrap();
+    c.call(
+        InferenceRequest::new("model-a", "Compare.", 128)
+            .document(Document::png(b"\x89PNG"))
+            .document(Document::container_upload(&file)),
+    )
+    .await
+    .unwrap();
+    let r = &double.requests()[1];
+    assert_eq!(r.path, "/v1/messages");
+    let expected = concat!(
+        r#"{"model":"model-a","max_tokens":128,"messages":[{"role":"user","content":["#,
+        r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}},"#,
+        r#"{"type":"container_upload","file_id":"file_1"},"#,
+        r#"{"type":"text","text":"Compare."}]}],"#,
+        r#""tools":[{"type":"code_execution_20260521","name":"code_execution"}]}"#
+    );
+    assert_eq!(String::from_utf8(r.body.clone()).unwrap(), expected);
+    assert_headers(r, expected.len());
+    double.stop();
+}

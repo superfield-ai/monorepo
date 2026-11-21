@@ -9,7 +9,10 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::document::{DocumentLimits, DocumentSource, MESSAGES_DOCUMENT_LIMITS};
+use crate::document::{
+    DocumentLimits, DocumentSource, CODE_EXECUTION_TOOL_NAME, CODE_EXECUTION_TOOL_TYPE,
+    MESSAGES_DOCUMENT_LIMITS,
+};
 use crate::error::InferenceError;
 use crate::provider::{
     decode_messages, malformed, Auth, Capabilities, Decoded, Provider, WireRequest,
@@ -54,6 +57,17 @@ struct Body<'a> {
     messages: [Message<'a>; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<OutputConfig<'a>>,
+    /// The code execution tool, once, when the request holds a container upload. Absent otherwise, so a request
+    /// with none is byte-identical to one written before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<[Tool; 1]>,
+}
+
+#[derive(Serialize)]
+struct Tool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: &'static str,
 }
 
 #[derive(Serialize)]
@@ -71,6 +85,12 @@ enum Part<'a> {
         title: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         citations: Option<Enabled>,
+    },
+    Image {
+        source: Source<'a>,
+    },
+    ContainerUpload {
+        file_id: &'a str,
     },
     Text {
         text: &'a str,
@@ -121,6 +141,8 @@ impl Provider for ReferenceProvider {
             citations: true,
             batches: true,
             base64_documents: Some(self.document_limits),
+            images: true,
+            files: true,
         }
     }
 
@@ -133,19 +155,34 @@ impl Provider for ReferenceProvider {
         let mut content: Vec<Part<'_>> = req
             .documents
             .iter()
-            .map(|d| Part::Document {
-                source: match &d.source {
-                    DocumentSource::Text(t) => Source::Text {
+            .map(|d| match &d.source {
+                DocumentSource::Text(t) => Part::Document {
+                    source: Source::Text {
                         media_type: "text/plain",
                         data: t,
                     },
-                    DocumentSource::Base64 { media_type, data } => Source::Base64 {
+                    title: d.title.as_deref(),
+                    citations: cite.then_some(Enabled { enabled: true }),
+                },
+                DocumentSource::Base64 { media_type, data } if media_type.is_image() => {
+                    Part::Image {
+                        source: Source::Base64 {
+                            media_type: media_type.as_str(),
+                            data,
+                        },
+                    }
+                }
+                DocumentSource::Base64 { media_type, data } => Part::Document {
+                    source: Source::Base64 {
                         media_type: media_type.as_str(),
                         data,
                     },
+                    title: d.title.as_deref(),
+                    citations: cite.then_some(Enabled { enabled: true }),
                 },
-                title: d.title.as_deref(),
-                citations: cite.then_some(Enabled { enabled: true }),
+                DocumentSource::ContainerUpload { file_id, .. } => {
+                    Part::ContainerUpload { file_id }
+                }
             })
             .collect();
         content.push(Part::Text { text: &req.prompt });
@@ -167,6 +204,10 @@ impl Provider for ReferenceProvider {
                 content,
             }],
             output_config,
+            tools: req.has_container_upload().then_some([Tool {
+                kind: CODE_EXECUTION_TOOL_TYPE,
+                name: CODE_EXECUTION_TOOL_NAME,
+            }]),
         };
         Ok(WireRequest {
             path: MESSAGES_PATH.to_string(),

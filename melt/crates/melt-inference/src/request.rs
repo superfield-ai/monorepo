@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::document::{check_documents, DocumentLimits};
-pub use crate::document::{Document, DocumentMediaType, DocumentSource};
+pub use crate::document::{Document, DocumentMediaType, DocumentSource, UploadedFile};
 use crate::error::InferenceError;
 use crate::grounding::JsonPointer;
 
@@ -117,19 +117,22 @@ impl InferenceRequest {
 
     /// The input tokens the reservation assumes: the caller's estimate, or one token per three bytes of every text
     /// the request carries, rounded up. Three bytes per token over-reserves for English text, which keeps the cap
-    /// conservative.
+    /// conservative. A base64 document (a PDF or an image) counts its base64 bytes. A container upload counts its
+    /// uploaded `size_bytes`, which over-reserves for an office file.
     pub fn estimated_input_tokens(&self) -> u64 {
         if let Some(n) = self.input_token_estimate {
             return n;
         }
-        let mut bytes = self.prompt.len() + self.system.as_ref().map_or(0, String::len);
+        let mut bytes = (self.prompt.len() + self.system.as_ref().map_or(0, String::len)) as u64;
         for d in &self.documents {
-            bytes += d.source.wire_len() + d.title.as_ref().map_or(0, String::len);
+            bytes = bytes
+                .saturating_add(d.source.estimate_len())
+                .saturating_add(d.title.as_ref().map_or(0, String::len) as u64);
         }
         if let RequestMode::Structured(schema) = &self.mode {
-            bytes += schema.to_string().len();
+            bytes += schema.to_string().len() as u64;
         }
-        (bytes as u64).div_ceil(3)
+        bytes.div_ceil(3)
     }
 
     pub(crate) fn validate(&self) -> Result<(), InferenceError> {
@@ -149,6 +152,13 @@ impl InferenceRequest {
         Ok(())
     }
 
+    /// Whether any document is a container upload, so the request carries the code execution tool.
+    pub fn has_container_upload(&self) -> bool {
+        self.documents
+            .iter()
+            .any(|d| matches!(d.source, DocumentSource::ContainerUpload { .. }))
+    }
+
     /// Checks the base64 documents against `limits`, the provider's, or refuses them by name when the provider
     /// declares none. Runs before anything is reserved, loaded or sent. `InferenceClient::check` runs it with the
     /// client's provider, so prefer that one: it also checks the mode and the request's shape.
@@ -160,8 +170,10 @@ impl InferenceRequest {
         let mut other = self.prompt.len() + self.system.as_ref().map_or(0, String::len);
         for d in &self.documents {
             other += d.title.as_ref().map_or(0, String::len);
-            if let DocumentSource::Text(t) = &d.source {
-                other += t.len();
+            match &d.source {
+                DocumentSource::Text(t) => other += t.len(),
+                DocumentSource::ContainerUpload { file_id, .. } => other += file_id.len(),
+                DocumentSource::Base64 { .. } => {}
             }
         }
         check_documents(provider, limits, &self.documents, other)

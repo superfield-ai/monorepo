@@ -21,6 +21,7 @@ use crate::batch::{BatchHandle, BatchItemResult, BatchRecord, BatchResults, Item
 use crate::cap::{Ledger, LedgerSnapshot, OutstandingReservation, OverCap, ReservationId};
 use crate::citations::Citation;
 use crate::credential::{ApiKey, CredentialSource};
+use crate::document::{DocumentSource, UploadedFile, CONTAINER_UPLOAD};
 use crate::error::InferenceError;
 use crate::grounding::{check_quotes, GroundingReport};
 use crate::provider::{
@@ -171,6 +172,58 @@ struct Sent {
     attempts: u32,
 }
 
+/// The Files API's published largest file, 500 MB (the claude-api Files API reference, read 21 November 2026).
+pub const FILES_API_MAX_BYTES: u64 = 500_000_000;
+
+/// The `multipart/form-data` body of one file upload: one part named `file` with the file name and media type, and
+/// the bytes unchanged. Written here, so no crate is added. The boundary is random and checked absent from the bytes.
+/// In the file name `"`, CR and LF are percent-encoded, as browsers do. A media type with a control character or a
+/// `"` is refused. Returns the `content-type` header value and the body.
+fn multipart_file(
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> Result<(String, Vec<u8>), InferenceError> {
+    if media_type.is_empty()
+        || media_type
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'"')
+    {
+        return Err(InferenceError::InvalidRequest(
+            "the file's media type is empty or holds a control character or a quote".into(),
+        ));
+    }
+    let name = name
+        .replace('"', "%22")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    let mut boundary;
+    let mut n = 0u32;
+    loop {
+        boundary = format!(
+            "melt-inference-{}",
+            anomaly::trace::random_hex(16).unwrap_or_else(|| format!("{n:032x}"))
+        );
+        let delimiter = format!("--{boundary}");
+        if !bytes
+            .windows(delimiter.len())
+            .any(|w| w == delimiter.as_bytes())
+        {
+            break;
+        }
+        n += 1;
+    }
+    let head = format!(
+        "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{name}\"\r\ncontent-type: {media_type}\r\n\r\n"
+    );
+    let tail = format!("\r\n--{boundary}--\r\n");
+    let mut body = Vec::with_capacity(head.len() + bytes.len() + tail.len());
+    body.extend_from_slice(head.as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(tail.as_bytes());
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -255,6 +308,21 @@ impl InferenceClient {
                 provider: self.provider.name(),
                 mode: req.mode.name(),
             });
+        }
+        for d in &req.documents {
+            let refused = match &d.source {
+                DocumentSource::Base64 { media_type, .. } if media_type.is_image() => {
+                    (!caps.images).then_some(media_type.as_str())
+                }
+                DocumentSource::ContainerUpload { .. } => (!caps.files).then_some(CONTAINER_UPLOAD),
+                _ => None,
+            };
+            if let Some(media_type) = refused {
+                return Err(InferenceError::UnsupportedDocument {
+                    provider: self.provider.name(),
+                    media_type,
+                });
+            }
         }
         req.check_documents(self.provider.name(), caps.base64_documents)?;
         Ok(())
@@ -384,6 +452,102 @@ impl InferenceClient {
             }
         }
         Err(last)
+    }
+
+    /// Upload a file to the Files API unchanged, for a container upload (`Document::container_upload`). It sends
+    /// `POST {files_root}` as `multipart/form-data` with one part named `file` carrying `name`, `media_type` and the
+    /// bytes. A file over `FILES_API_MAX_BYTES` is refused with `FileTooLarge` before anything is loaded or sent.
+    /// Upload is free, so nothing is reserved. The bytes are never logged.
+    pub async fn upload_file(
+        &self,
+        name: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<UploadedFile, InferenceError> {
+        let open = self.open("melt.inference.file.upload", "file.upload");
+        let result = self.upload_inner(name, media_type, bytes, &open).await;
+        self.emit(open, result.as_ref().err());
+        result
+    }
+
+    async fn upload_inner(
+        &self,
+        name: &str,
+        media_type: &str,
+        bytes: &[u8],
+        open: &OpenSpan,
+    ) -> Result<UploadedFile, InferenceError> {
+        if bytes.len() as u64 > FILES_API_MAX_BYTES {
+            return Err(InferenceError::FileTooLarge {
+                bytes: bytes.len() as u64,
+                limit: FILES_API_MAX_BYTES,
+            });
+        }
+        if !self.provider.capabilities().files {
+            return Err(InferenceError::UnsupportedDocument {
+                provider: self.provider.name(),
+                media_type: CONTAINER_UPLOAD,
+            });
+        }
+        let (content_type, body) = multipart_file(name, media_type, bytes)?;
+        let mut headers = self.provider.file_headers();
+        headers.push(("content-type".into(), content_type));
+        let wire = WireRequest {
+            path: self.provider.files_root().to_string(),
+            headers,
+            body,
+        };
+        let key = self.credentials.load()?;
+        let sent = self
+            .send(Method::POST, &wire, &key, &Self::ctx(open))
+            .await?;
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            id: String,
+            size_bytes: u64,
+        }
+        let w: Wire = serde_json::from_slice(&sent.body).map_err(|e| malformed(&e))?;
+        Ok(UploadedFile {
+            id: w.id,
+            size_bytes: w.size_bytes,
+        })
+    }
+
+    /// Delete a file from the Files API: `DELETE {files_root}/{id}`. Any 2xx answer is success. A 404 is
+    /// `FileNotFound`, so a caller cleaning up after a restart can treat it as already done.
+    pub async fn delete_file(&self, id: &str) -> Result<(), InferenceError> {
+        let open = self.open("melt.inference.file.delete", "file.delete");
+        let result = self.delete_inner(id, &open).await;
+        self.emit(open, result.as_ref().err());
+        result
+    }
+
+    async fn delete_inner(&self, id: &str, open: &OpenSpan) -> Result<(), InferenceError> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(InferenceError::InvalidRequest(
+                "a file id is letters, digits, `_` and `-`".into(),
+            ));
+        }
+        let wire = WireRequest {
+            path: format!("{}/{id}", self.provider.files_root()),
+            headers: self.provider.file_headers(),
+            body: Vec::new(),
+        };
+        let key = self.credentials.load()?;
+        match self
+            .send(Method::DELETE, &wire, &key, &Self::ctx(open))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(InferenceError::Rejected { status: 404 }) => {
+                Err(InferenceError::FileNotFound { id: id.to_string() })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// One call. See the module docs for the order of steps.
