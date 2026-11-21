@@ -50,9 +50,13 @@ fn content(body: &Value) -> Vec<Value> {
         .clone()
 }
 
+/// Builds a fresh adapter.
+type Make = Box<dyn Fn() -> Box<dyn Provider>>;
+
 /// Every adapter the tests run: the reference adapter, and the bought rig-core one with its feature.
-fn adapters() -> Vec<(&'static str, Box<dyn Fn() -> Box<dyn Provider>>)> {
-    let mut v: Vec<(&'static str, Box<dyn Fn() -> Box<dyn Provider>>)> = vec![(
+fn adapters() -> Vec<(&'static str, Make)> {
+    #[cfg_attr(not(feature = "bought-adapter"), allow(unused_mut))]
+    let mut v: Vec<(&'static str, Make)> = vec![(
         "reference",
         Box::new(|| Box::new(ReferenceProvider::new()) as Box<dyn Provider>),
     )];
