@@ -680,23 +680,14 @@ impl ThrowawayServer {
             capture: None,
             controllers: Default::default(),
             cgroup_root: None,
+            profile_evidence: None,
         };
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
         let proven = match &opts.integrations.profile_evidence {
             None => None,
             Some(path) => Some(
-                crate::native_foundation::proven_profile_from(path, Some(launcher)).map_err(
-                    |e| {
-                        Refusal::ProfileEvidence(format!(
-                            "{}: {}",
-                            path.display(),
-                            e.iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        ))
-                    },
-                )?,
+                crate::wire_serve::proven_profile_evidence(path, launcher)
+                    .map_err(|e| Refusal::ProfileEvidence(e.to_string()))?,
             ),
         };
         let ns: Arc<dyn HoldLauncher> = Arc::new(crate::wire_serve::launcher_for(&cfg));

@@ -677,7 +677,7 @@ services:
 | Spec parse and mapping, per workload             | Built                         | `an_outside_egress_entry_is_a_dns_host_and_port_and_maps_per_workload` (`native_deploy.rs`)                      |
 | Wildcard and bare IP refused with the reason     | Built                         | `an_outside_egress_entry_with_a_wildcard_or_a_bare_ip_is_refused_with_its_reason`, and the relay's parse test   |
 | Named host reached, other host and port refused  | Built, unit tier, with a defeat run | `an_outside_endpoint_reaches_its_named_host_and_port_and_nothing_else`, `defeat_run_an_outside_relay_that_allows_any_host_reaches_the_other_host` (`relay.rs`) |
-| The real fastenv server and a real outside host  | Not run                       | The relay runs in-process with a fixture resolver that maps both names to loopback listeners. No `fastenv serve` ran a job: the server does not advertise `native-service`, so no native service starts on it. No byte reached an outside host |
+| The real fastenv server and a real outside host  | Not run                       | The relay runs in-process with a fixture resolver that maps both names to loopback listeners. No `fastenv serve` ran a job: a server advertises `native-service` only from the recorded run its operator file names in `profile_evidence` (feature `fastenv-serve-advertises-proven-profiles`), and no run here named one. No byte reached an outside host |
 
 ## Native default gate
 
