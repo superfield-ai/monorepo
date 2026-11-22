@@ -869,9 +869,9 @@ run of that profile that passed. Nothing else makes it advertise the profile.
   passes. A run that does not pass refuses the server by name (`profile-evidence`), so it advertises
   nothing from it. `fastenv-throwaway --integrations` and a consumer's JSON integrations file take the
   same field. `tests/serve_profile_evidence.rs` runs the shipped `fastenv serve` with and without the
-  evidence, with a `fastenv run-enrolled` helper that admits a native-service `create` as `melt deploy
-  plan` does, and the defeat runs (a forged run, a run of another launcher path, a run missing a case,
-  an absent path).
+  evidence, with a `fastenv run-enrolled` helper that admits a native-service `create` as
+  `melt deploy plan` does, and the defeat runs (a forged run, a run of another launcher path, a run
+  missing a case, an absent path).
 - The consumer check. `native_foundation::accept_profiles(advertised, runs, launcher)` refuses each
   advertised profile other than `native-worker` that has no passing run in `runs` (`no-run`), and every
   profile a run cannot prove (`not-provable`). The foundation's own refusal of a server that advertises a
