@@ -861,11 +861,17 @@ run of that profile that passed. Nothing else makes it advertise the profile.
   verdict is `supported`, every case the catalog requires is present and executed, the fastenv-ns receipt
   re-verifies on this boot (`conformance::native::admit`), and the receipt names the launcher the server
   uses. Every other reason is returned by name.
-- The server. `throwaway::Integrations::profile_evidence` names a recorded run (`NativeRun::write_to`).
-  The server checks it with the gate each time it opens and advertises the run's profile only when it
+- The server. Two servers take a recorded run (`NativeRun::write_to`) as evidence: the throwaway server,
+  through `throwaway::Integrations::profile_evidence`, and `fastenv serve`, through the operator file's
+  `profile_evidence` (feature `fastenv-serve-advertises-proven-profiles`). Both check it with the one
+  function `wire_serve::proven_profile_evidence(path, launcher)`, which runs the gate against the
+  server's own launcher, each time the server opens, and advertise the run's profile only when it
   passes. A run that does not pass refuses the server by name (`profile-evidence`), so it advertises
   nothing from it. `fastenv-throwaway --integrations` and a consumer's JSON integrations file take the
-  same field.
+  same field. `tests/serve_profile_evidence.rs` runs the shipped `fastenv serve` with and without the
+  evidence, with a `fastenv run-enrolled` helper that admits a native-service `create` as
+  `melt deploy plan` does, and the defeat runs (a forged run, a run of another launcher path, a run
+  missing a case, an absent path).
 - The consumer check. `native_foundation::accept_profiles(advertised, runs, launcher)` refuses each
   advertised profile other than `native-worker` that has no passing run in `runs` (`no-run`), and every
   profile a run cannot prove (`not-provable`). The foundation's own refusal of a server that advertises a
@@ -1167,7 +1173,16 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
 (`service::bind`, `Server::serve`) on `PATH` (mode 0600). `fastenv serve` binds no version 0 socket by default.
 Without both flags it binds nothing. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
-`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, optional `cgroup_root`, and three integrations.
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, optional `cgroup_root`, optional
+`profile_evidence`, and three integrations. `profile_evidence` is the absolute path of a recorded `Native` run
+(`NativeRun::write_to`, as `tests/native_service_profile.rs` writes it under `FASTENV_PROFILE_EVIDENCE_DIR`; feature
+`fastenv-serve-advertises-proven-profiles`). At every open `server_config` checks it with
+`wire_serve::proven_profile_evidence` against the launcher the file names (`launcher`, else `grant::GRANT_PATH`), and the
+server advertises the run's profile after `native-worker` only when it passes. A run that does not pass refuses the open
+before either socket is bound: `serve` exits 1 and its stderr starts `profile-evidence:`, then names the run's profile, the
+path and each cause (`unreadable`, `receipt`, `launcher-differs`, `case-not-executed`, `not-supported`, `overclaim`,
+`not-provable`). Absent: the server advertises `native-worker` only. A run is evidence only for the launcher and boot it was
+recorded on, so a consumer that builds each environment per run records or names a fresh run per run.
 `cgroup_root` is one plain name (letters, digits, `-`, `_`) for the reserved cgroup root, default `fastenv-wire`. `serve` and
 `watchdog` on one config share it. Recovery at open kills the members of any `inc-` child not in the server's own journal, so
 two servers running at once on one host (parallel tests) each need their own name

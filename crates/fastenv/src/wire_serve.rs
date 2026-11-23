@@ -82,6 +82,14 @@ pub struct OperatorConfig {
     /// host (parallel tests) therefore each need their own name.
     #[serde(default)]
     pub cgroup_root: Option<String>,
+    /// A recorded `Native` run (`conformance::native::NativeRun`, as `NativeRun::write_to` writes it;
+    /// feature `fastenv-serve-advertises-proven-profiles`). The server advertises that run's profile,
+    /// after `native-worker`, only when the run passes the profile-evidence gate
+    /// ([`proven_profile_evidence`]) against this server's own launcher, checked again at every open.
+    /// A run that does not pass refuses the open by name (`profile-evidence`), before either socket is
+    /// bound. Absent: the server advertises `native-worker` only.
+    #[serde(default)]
+    pub profile_evidence: Option<PathBuf>,
 }
 
 /// What one recorded controller's token may do, written by the operator. Every field but `ops` may be left
@@ -323,6 +331,9 @@ impl OperatorConfig {
         if let Some(p) = &self.workspace {
             abs("workspace", p)?;
         }
+        if let Some(p) = &self.profile_evidence {
+            abs("profile_evidence", p)?;
+        }
         for b in &self.host_binds {
             abs("host_binds.source", &b.source)?;
             abs("host_binds.target", &b.target)?;
@@ -509,12 +520,48 @@ impl OperatorConfig {
     }
 }
 
+/// The launcher path this config names: `launcher`, else `grant::GRANT_PATH`.
+pub fn launcher_path(cfg: &OperatorConfig) -> PathBuf {
+    cfg.launcher
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(crate::grant::GRANT_PATH))
+}
+
+/// The profile the recorded run at `path` proves for a server launching with `launcher`: the one check
+/// both `fastenv serve` (`server_config`) and the throwaway server (`crate::throwaway`) make. It reads
+/// the run and gates it with `native_foundation::proven_profile(run, Some(launcher))`. A refusal starts
+/// `profile-evidence:`, then the run's profile when the file parses, then the path, then every
+/// `ProfileRefusal` by its text, which carries its short name (`receipt`, `launcher-differs`,
+/// `case-not-executed`, `not-supported`, `overclaim`, `not-provable`). A file that cannot be read or
+/// parsed has no profile to name: the refusal names the path and `unreadable`.
+pub fn proven_profile_evidence(path: &Path, launcher: &Path) -> Result<String, OpenRefusal> {
+    use crate::native_foundation::{proven_profile, ProfileRefusal};
+    let unreadable = |why: String| {
+        OpenRefusal(format!(
+            "profile-evidence: {}: {}",
+            path.display(),
+            ProfileRefusal::Unreadable { why }
+        ))
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| unreadable(e.to_string()))?;
+    let run: crate::conformance::native::NativeRun =
+        serde_json::from_str(&text).map_err(|e| unreadable(e.to_string()))?;
+    proven_profile(&run, Some(launcher)).map_err(|e| {
+        OpenRefusal(format!(
+            "profile-evidence: {} run {}: {}",
+            run.report.profile,
+            path.display(),
+            e.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    })
+}
+
 /// The production launcher this config describes. Observes the installed launcher's features.
 pub fn launcher_for(cfg: &OperatorConfig) -> NsHold {
-    let path = cfg
-        .launcher
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(crate::grant::GRANT_PATH));
+    let path = launcher_path(cfg);
     let mut h = NsHold::observe(path, cfg.workspace(), cfg.state_dir.join("scratch"));
     // Every operator bind is read-only: nothing here can hand a job a writable host path.
     h.host_binds = cfg
@@ -638,6 +685,12 @@ pub fn server_config(
         &placement.reported,
     );
     c.worker_max = cfg.worker_max.clone();
+    if let Some(path) = &cfg.profile_evidence {
+        let proven = proven_profile_evidence(path, &launcher_path(cfg))?;
+        if !c.profiles.contains(&proven) {
+            c.profiles.push(proven);
+        }
+    }
     if let Some(i) = &cfg.images {
         let authority = RegistryAuthority::new();
         for (principal, repos) in &i.principals {
@@ -813,6 +866,142 @@ mod tests {
 
     fn base() -> String {
         r#"{"state_dir":"/var/lib/fastenv"}"#.to_owned()
+    }
+
+    #[test]
+    fn operator_config_takes_an_absolute_profile_evidence_path() {
+        let c = OperatorConfig::parse(
+            r#"{"state_dir":"/s","profile_evidence":"/opt/fpe/fastenv-native-native-service.native.json"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.profile_evidence,
+            Some(PathBuf::from(
+                "/opt/fpe/fastenv-native-native-service.native.json"
+            ))
+        );
+        let e = OperatorConfig::parse(r#"{"state_dir":"/s","profile_evidence":"run.json"}"#)
+            .unwrap_err();
+        assert!(e.0.contains("profile_evidence"), "{e}");
+        assert!(OperatorConfig::parse(&base())
+            .unwrap()
+            .profile_evidence
+            .is_none());
+    }
+
+    #[test]
+    fn server_config_without_profile_evidence_advertises_only_native_worker() {
+        let c = OperatorConfig::parse(&base()).unwrap();
+        let p = CgroupPlacement {
+            root: "/cg".into(),
+            reported: "/r".into(),
+        };
+        let s = server_config(&c, "boot", &p).unwrap();
+        assert_eq!(s.profiles, vec!["native-worker".to_owned()]);
+    }
+
+    /// A run of `profile` built from the journal fixture under a synthetic `Native` subject, with a
+    /// receipt naming `launcher`: the kind of hand-built record the gate exists to refuse.
+    fn hand_built_run(profile: &str, launcher: &Path) -> crate::conformance::native::NativeRun {
+        use crate::conformance::native::{GrantEvidence, NativeRun, PROVIDER};
+        use crate::conformance::{
+            fixture::JournalFixture, run_profile, EvidenceTier, HostInfo, ProviderKind, Report,
+            Subject,
+        };
+        let r = run_profile(&JournalFixture::new(), profile);
+        let subject = Subject {
+            provider: PROVIDER.to_owned(),
+            kind: ProviderKind::Native,
+            tier_label: "grant".to_owned(),
+            evidence: EvidenceTier::Grant,
+            backend_version: 1,
+            protected: false,
+            host: HostInfo::observe(),
+        };
+        NativeRun {
+            report: Report::assemble(profile, subject, r.capabilities, r.results, r.method),
+            evidence: GrantEvidence {
+                launcher: launcher.to_path_buf(),
+                launcher_sha256: format!("sha256:{}", "0".repeat(64)),
+                features: vec!["barrier".into(), "relay".into(), "pinned-root".into()],
+                probe: "ok".into(),
+                boot_id: "forged".into(),
+                kernel: String::new(),
+                uid: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn server_config_refuses_profile_evidence_that_fails_the_gate_by_name() {
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("fe-serve-fpe-")
+            .tempdir_in(&base)
+            .unwrap();
+        let launcher = PathBuf::from(crate::grant::GRANT_PATH);
+        let write = |name: &str, run: &crate::conformance::native::NativeRun| {
+            let f = tmp.path().join(name);
+            std::fs::write(&f, serde_json::to_string(run).unwrap()).unwrap();
+            f
+        };
+        let cases = [
+            (tmp.path().join("absent.native.json"), None, "unreadable"),
+            (
+                write(
+                    "forged.native.json",
+                    &hand_built_run("native-service", &launcher),
+                ),
+                Some("native-service"),
+                "receipt",
+            ),
+            (
+                write(
+                    "other.native.json",
+                    &hand_built_run("native-agent-proxy", &launcher),
+                ),
+                Some("native-agent-proxy"),
+                "not-provable",
+            ),
+            (
+                write(
+                    "elsewhere.native.json",
+                    &hand_built_run("native-service", Path::new("/bin/true")),
+                ),
+                Some("native-service"),
+                "launcher-differs",
+            ),
+        ];
+        let p = CgroupPlacement {
+            root: "/cg".into(),
+            reported: "/r".into(),
+        };
+        for (path, profile, cause) in cases {
+            let c = OperatorConfig::parse(
+                &serde_json::json!({
+                    "state_dir": "/s",
+                    "launcher": launcher,
+                    "profile_evidence": path,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let e = match server_config(&c, "boot", &p) {
+                Ok(s) => panic!("{cause}: the server opened advertising {:?}", s.profiles),
+                Err(e) => e.0,
+            };
+            assert!(e.starts_with("profile-evidence:"), "{cause}: {e}");
+            assert!(e.contains(&format!("({cause})")), "{cause}: {e}");
+            assert!(e.contains(&path.display().to_string()), "{cause}: {e}");
+            if let Some(profile) = profile {
+                assert!(e.contains(profile), "{cause}: {e}");
+            }
+        }
+        // The shared check says the same thing the server does.
+        let e =
+            proven_profile_evidence(&tmp.path().join("absent.native.json"), &launcher).unwrap_err();
+        assert!(e.0.starts_with("profile-evidence:") && e.0.contains("(unreadable)"));
     }
 
     #[test]
