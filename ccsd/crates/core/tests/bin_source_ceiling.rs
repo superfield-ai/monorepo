@@ -2,7 +2,8 @@
 //! ceiling (`ccsd-bin-ccsd-rs-over-line-ceiling`). The only other check of the
 //! ceiling is ctl's `every_source_file_stays_under_the_navigation_ceiling`, which
 //! covers ctl's eval crate only. `ccsd.rs` keeps its flag parsing in
-//! `src/bin/ccsd/args.rs` and its tests in `src/bin/ccsd/tests.rs`. The test has
+//! `src/bin/ccsd/args.rs`, its start sequence in `src/bin/ccsd/start.rs` and its
+//! tests in `src/bin/ccsd/tests.rs`. The test has
 //! no allowlist: split the file instead of listing it.
 
 use std::path::{Path, PathBuf};
