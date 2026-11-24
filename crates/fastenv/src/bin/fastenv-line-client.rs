@@ -17,51 +17,14 @@
 // A job outlives the connection that prepared it (`fastenv-job-outlives-preparing-connection`), so
 // no line needs a connection kept open.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 {
         eprintln!("usage: fastenv-line-client SOCKET REQUESTS");
         std::process::exit(2);
     }
-    let requests = match std::fs::File::open(&args[2]) {
-        Ok(f) => BufReader::new(f),
-        Err(e) => {
-            eprintln!("fastenv-line-client: {}: {e}", args[2]);
-            std::process::exit(2);
-        }
-    };
-    let stdout = std::io::stdout();
-    for line in requests.lines() {
-        let Ok(line) = line else { break };
-        let reply = exchange(&args[1], &line).unwrap_or_else(|e| {
-            serde_json::json!({"ok": false, "error": {"kind": "transport", "message": e}})
-                .to_string()
-        });
-        let mut out = stdout.lock();
-        if writeln!(out, "{}", reply.trim_end())
-            .and_then(|()| out.flush())
-            .is_err()
-        {
-            break;
-        }
+    if let Err(e) = fastenv::conformance::native::line_client(&args[1], &args[2]) {
+        eprintln!("fastenv-line-client: {}: {e}", args[2]);
+        std::process::exit(2);
     }
-}
-
-fn exchange(socket: &str, line: &str) -> Result<String, String> {
-    let mut s = UnixStream::connect(socket).map_err(|e| format!("connect {socket}: {e}"))?;
-    s.write_all(line.as_bytes())
-        .and_then(|()| s.write_all(b"\n"))
-        .and_then(|()| s.flush())
-        .map_err(|e| format!("send: {e}"))?;
-    let mut reply = String::new();
-    BufReader::new(&s)
-        .read_line(&mut reply)
-        .map_err(|e| format!("read: {e}"))?;
-    if reply.is_empty() {
-        return Err("the server closed before replying".into());
-    }
-    Ok(reply)
 }

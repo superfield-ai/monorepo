@@ -749,7 +749,7 @@ impl World {
     fn prepare<'a, T: DescriptorTransport>(
         &'a self,
         source: &'a LiveRegistrySource<T>,
-    ) -> Preparation<'a, T> {
+    ) -> Preparation<'a, LiveRegistrySource<T>> {
         Preparation::new(&self.cache, source, &self.registry)
     }
 

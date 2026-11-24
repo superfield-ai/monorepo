@@ -28,7 +28,8 @@ mod launcher_rule;
 use fastenv::backend::Backend;
 use fastenv::conformance::fixture::JournalFixture;
 use fastenv::conformance::native::{
-    GrantEvidence, Integrated, NativeHarness, NativeOptions, NativeRun, PROVIDER,
+    native_service_options, GrantEvidence, Integrated, NativeHarness, NativeOptions, NativeRun,
+    PROVIDER,
 };
 use fastenv::conformance::{
     run_profile, EvidenceTier, HostInfo, Outcome, ProviderKind, Report, Subject, Verdict, Workload,
@@ -38,7 +39,6 @@ use fastenv::native_foundation::{
     accept_profiles, proven_profile, proven_profile_from, ProfileRefusal, DEFAULT_PROFILE,
 };
 use fastenv::throwaway::{Integrations, Launcher, Options, ThrowawayServer};
-use fastenv::wire_serve::{HostBind, VolumesConfig};
 
 const SERVICE: &str = "native-service";
 
@@ -76,19 +76,6 @@ fn recorded_dir() -> PathBuf {
     }
 }
 
-/// The host's `/usr` and its merged-usr directories, read-only. A job with an admitted image sees only
-/// the image's tree; these serve a job with none.
-fn host_binds() -> Vec<HostBind> {
-    ["/usr", "/bin", "/lib", "/lib64"]
-        .iter()
-        .filter(|p| Path::new(p).exists())
-        .map(|p| HostBind {
-            source: PathBuf::from(p),
-            target: PathBuf::from(p),
-        })
-        .collect()
-}
-
 fn options(integrations: Integrations) -> NativeOptions {
     NativeOptions {
         server: Options {
@@ -105,13 +92,13 @@ fn options(integrations: Integrations) -> NativeOptions {
 /// The one configuration the profile run uses: every integration, operator volumes, the profile under
 /// trial.
 fn start_full() -> Option<NativeHarness> {
-    let opts = options(Integrations {
-        host_binds: host_binds(),
-        volumes: Some(VolumesConfig {
-            dir: scratch("volumes"),
-        }),
-        ..Integrations::default()
-    });
+    // The options `fastenv record-profile` records with.
+    let opts = native_service_options(
+        launcher(),
+        parent(),
+        scratch("volumes"),
+        PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client")),
+    );
     match NativeHarness::start_integrated(&opts, Integrated::native_service()) {
         Ok(h) => Some(h),
         Err(e) => {

@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 // The command-line verbs over the fork, exec, diff and du mechanisms, the deployment tier and the CI
 // manifest executor are built only with the `redesign-pending` feature (crates/fastenv/docs/architecture.md,
-// "The redesign-pending feature"). The default binary keeps serve, watchdog, issue-watcher-token, probe
-// and lint-manifest.
+// "The redesign-pending feature"). The default binary keeps serve, watchdog, issue-watcher-token, probe,
+// record-profile and lint-manifest.
 #[cfg(feature = "redesign-pending")]
 use fastenv::telemetry::{self, JobTrace, Step, Telemetry};
 #[cfg(feature = "redesign-pending")]
@@ -293,6 +293,25 @@ enum Commands {
         #[arg(long)]
         id: String,
     },
+    /// Record the native-service profile run `fastenv serve` advertises the profile from.
+    ///
+    /// Starts a throwaway server as this user, runs every case the profile requires against it, once,
+    /// and writes the run to `OUT/<provider>-native-service.native.json`: the file the operator file's
+    /// `profile_evidence` names. It needs the installed fastenv-ns, a delegated cgroup v2 subtree and
+    /// the host's /bin/sh and /usr/bin/python3. Record again after a reboot or a launcher reinstall.
+    /// Exit 0 = the run proves the profile; 1 = it was refused, each cause named. Never host root.
+    RecordProfile {
+        /// The directory the run is written to.
+        #[arg(long)]
+        out: PathBuf,
+        /// The fastenv-ns the server that names this run launches with (the operator file's
+        /// `launcher`). Default: the installed grant path.
+        #[arg(long)]
+        launcher: Option<PathBuf>,
+        /// A short directory for the throwaway server's sockets. Default: $HOME/tmp/ft.
+        #[arg(long)]
+        work: Option<PathBuf>,
+    },
     /// Check the fastenv host grant and the layers a job gets.
     ///
     /// Installs the Landlock ruleset and the seccomp filter a job gets, then
@@ -483,7 +502,62 @@ fn init_tracing() {
         .init();
 }
 
+/// `record-profile`: the run is written whatever its verdict, and its path is printed only when it
+/// passes the same gate `serve` applies.
+fn record_profile(out: PathBuf, launcher: Option<PathBuf>, work: Option<PathBuf>) -> Result<()> {
+    use fastenv::conformance::native;
+    let launcher = launcher.unwrap_or_else(|| PathBuf::from(grant::GRANT_PATH));
+    let work = match work {
+        Some(w) => w,
+        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --work")?)
+            .join("tmp/ft"),
+    };
+    let out = std::path::absolute(out).context("--out")?;
+    std::fs::create_dir_all(&work).with_context(|| format!("cannot create {}", work.display()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix("rp-")
+        .tempdir_in(&work)
+        .with_context(|| format!("cannot create a directory in {}", work.display()))?;
+    let volumes = scratch.path().join("volumes");
+    std::fs::create_dir(&volumes)?;
+    // A second principal sends from a process of its own: this binary, under the line client's name.
+    let client = scratch.path().join(native::LINE_CLIENT);
+    std::os::unix::fs::symlink(std::env::current_exe()?, &client)?;
+    let opts = native::native_service_options(
+        fastenv::throwaway::Launcher::Named(launcher.clone()),
+        work,
+        volumes,
+        client,
+    );
+    let (path, run) = native::record_native_service(&opts, &out)?;
+    eprintln!("{}", run.report.summary());
+    if let Err(refusals) = fastenv::native_foundation::proven_profile(&run, Some(&launcher)) {
+        let causes: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+        anyhow::bail!(
+            "profile-evidence: the run at {} does not prove native-service: {}",
+            path.display(),
+            causes.join("; ")
+        );
+    }
+    println!("{}", path.display());
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let called_as = args
+        .first()
+        .and_then(|a| std::path::Path::new(a).file_name());
+    if called_as
+        == Some(std::ffi::OsStr::new(
+            fastenv::conformance::native::LINE_CLIENT,
+        ))
+    {
+        let [_, socket, requests] = args.as_slice() else {
+            anyhow::bail!("usage: fastenv-line-client SOCKET REQUESTS");
+        };
+        return Ok(fastenv::conformance::native::line_client(socket, requests)?);
+    }
     init_tracing();
 
     let cli = Cli::parse();
@@ -673,6 +747,11 @@ fn main() -> Result<()> {
                     .map_err(|_| anyhow::anyhow!("the version 1 server thread panicked"))?;
             }
         }
+        Commands::RecordProfile {
+            out,
+            launcher,
+            work,
+        } => record_profile(out, launcher, work)?,
         Commands::Watchdog { wire_config } => {
             let text = std::fs::read_to_string(&wire_config)
                 .with_context(|| format!("cannot read {}", wire_config.display()))?;
@@ -1106,6 +1185,8 @@ mod tests {
             "lint-manifest",
             // The fastenv host grant probe (redesign-architecture.md section 3).
             "probe",
+            // The native-service profile run `serve` advertises from (docs/service-seam.md).
+            "record-profile",
             // The service seam Platform calls (docs/service-seam.md).
             "serve",
             // The domain watchdog of the version 1 server (docs/service-seam.md).

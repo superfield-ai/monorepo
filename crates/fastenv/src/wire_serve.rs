@@ -4,7 +4,8 @@
 //! Canonical docs: "The production launcher, as implemented" in `crates/fastenv/docs/service-seam.md`.
 //!
 //! The operator writes one JSON file. Each integration is present only when the operator wrote it:
-//! `images` opens the authorized layer cache over the registry descriptor socket, `volumes` opens the
+//! `images` opens the authorized layer cache over the node registry or the registry descriptor
+//! socket, `volumes` opens the
 //! operator's volume registry, `relay` loads the bounded TCP relay table (`relay::Declarations`): every
 //! endpoint a spec may name in `network.egress` or `network.ingress`, and every readiness endpoint. A
 //! bad table is refused at load with the relay's own refusal name. An absent section is an integration
@@ -25,6 +26,7 @@ use crate::launcher::barrier::HoldLauncher;
 use crate::launcher::ns_hold::NsHold;
 use crate::layer_cache::{ExpansionLimits, LayerCache};
 use crate::native_foundation::LiveImageAdmission;
+use crate::node_registry::NodeRegistry;
 use crate::ns::Bind;
 use crate::quota::volume::Volumes;
 use crate::recovery::ProcessProbe;
@@ -258,7 +260,14 @@ pub struct ImagesConfig {
     /// The layer cache root. Expanded trees are pinned and immutable here.
     pub cache_dir: PathBuf,
     /// The authorized registry's descriptor socket. The path is configuration, never guessed.
-    pub registry_socket: PathBuf,
+    /// Exactly one of this and `node_registry` is written.
+    #[serde(default)]
+    pub registry_socket: Option<PathBuf>,
+    /// The node registry a layout is pushed to, as `http://<loopback>[:port]`
+    /// (`crate::node_registry`). An image whose repository starts with that `host[:port]/` is
+    /// pulled from it by digest. Never guessed.
+    #[serde(default)]
+    pub node_registry: Option<String>,
     /// The policy revision callers are authorized under.
     pub policy_revision: u64,
     /// Host controllers and the repositories each may pull. An image outside them is refused.
@@ -357,7 +366,20 @@ impl OperatorConfig {
         }
         if let Some(i) = &self.images {
             abs("images.cache_dir", &i.cache_dir)?;
-            abs("images.registry_socket", &i.registry_socket)?;
+            match (&i.registry_socket, &i.node_registry) {
+                (Some(s), None) => abs("images.registry_socket", s)?,
+                (None, Some(url)) => {
+                    NodeRegistry::at(url).map_err(|e| {
+                        OpenRefusal(format!("operator config: images.node_registry: {e}"))
+                    })?;
+                }
+                _ => {
+                    return refuse(
+                        "operator config: images needs exactly one of node_registry and \
+                         registry_socket",
+                    )
+                }
+            }
             if i.principals.values().any(|r| r.is_empty()) {
                 return refuse(
                     "operator config: images.principals names a principal with no repository",
@@ -701,17 +723,30 @@ pub fn server_config(
         }
         let cache = LayerCache::open(&i.cache_dir)
             .map_err(|e| OpenRefusal(format!("images.cache_dir: {}", e.name())))?;
-        let images: Arc<dyn ImageAdmission> = Arc::new(LiveImageAdmission::new(
-            cache,
-            LiveRegistrySource::new(UnixDescriptorTransport::at(&i.registry_socket)),
-            authority,
-            i.policy_revision,
-            ExpansionLimits {
-                max_bytes: i.max_bytes,
-                max_files: i.max_files,
-                max_time: Duration::from_secs(i.max_secs),
-            },
-        ));
+        let limits = ExpansionLimits {
+            max_bytes: i.max_bytes,
+            max_files: i.max_files,
+            max_time: Duration::from_secs(i.max_secs),
+        };
+        let images: Arc<dyn ImageAdmission> = match (&i.node_registry, &i.registry_socket) {
+            (Some(url), _) => Arc::new(LiveImageAdmission::new(
+                cache,
+                NodeRegistry::at(url)
+                    .map_err(|e| OpenRefusal(format!("images.node_registry: {e}")))?,
+                authority,
+                i.policy_revision,
+                limits,
+            )),
+            (None, Some(socket)) => Arc::new(LiveImageAdmission::new(
+                cache,
+                LiveRegistrySource::new(UnixDescriptorTransport::at(socket)),
+                authority,
+                i.policy_revision,
+                limits,
+            )),
+            // `check` refuses this file above.
+            (None, None) => return refuse("operator config: images names no registry"),
+        };
         c.images = Some(images);
     }
     if let Some(v) = &cfg.volumes {
@@ -1180,6 +1215,35 @@ mod tests {
         .unwrap();
         let h = launcher_for(&c);
         assert!(h.host_binds.iter().all(|b| b.read_only));
+    }
+
+    #[test]
+    fn images_take_exactly_one_of_the_node_registry_and_the_descriptor_socket() {
+        let with = |source: &str| {
+            OperatorConfig::parse(&format!(
+                r#"{{"state_dir":"/s","images":{{"cache_dir":"/c",{source}"policy_revision":1,
+                    "principals":{{"p":["a/b"]}},"max_bytes":1,"max_files":1,"max_secs":1}}}}"#
+            ))
+        };
+        let node = with(r#""node_registry":"http://127.0.0.1:5005","#).unwrap();
+        let images = node.images.unwrap();
+        assert_eq!(
+            images.node_registry.as_deref(),
+            Some("http://127.0.0.1:5005")
+        );
+        assert!(images.registry_socket.is_none());
+        assert!(with(r#""registry_socket":"/r","#).is_ok());
+        for bad in [
+            "",
+            r#""registry_socket":"/r","node_registry":"http://127.0.0.1:5005","#,
+        ] {
+            let e = with(bad).unwrap_err();
+            assert!(e.0.contains("exactly one of node_registry"), "{e}");
+        }
+        let e = with(r#""node_registry":"http://registry.example","#).unwrap_err();
+        assert!(e.0.contains("images.node_registry"), "{e}");
+        let e = with(r#""registry_socket":"r","#).unwrap_err();
+        assert!(e.0.contains("images.registry_socket"), "{e}");
     }
 
     #[test]
