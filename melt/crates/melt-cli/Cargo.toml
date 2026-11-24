@@ -26,6 +26,10 @@ name = "deploy_snapshot_root"
 path = "tests/deploy_snapshot_root.rs"
 required-features = ["root-tier"]
 
+[package.metadata.melt]
+# Named only by ../melt-web-bundle/tests/support/mod.rs, the test signer tests/web_bundle.rs includes.
+unused-ok = ["p256", "tempfile"]
+
 [dependencies]
 base64 = "0.23.1"
 hkdf = "0.13.0"
@@ -41,6 +45,8 @@ melt-runbook = { version = "0.1.0", path = "../melt-runbook" }
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
+# `melt web-bundle verify`. The library holds no private key and makes no CCSD call.
+melt-web-bundle = { version = "0.1.0", path = "../melt-web-bundle" }
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: a melt-worker delete forces this dependency
 # and its uses (src/deploy/backup.rs, new.rs, runbook_run.rs, scheduler_wiring.rs, scheduler_real_recovery.rs,
 # replica_credentials.rs, native_deploy.rs and others) to change.
@@ -84,3 +90,6 @@ ccsd-core = { version = "0.1.0", path = "../../../ccsd/crates/core" }
 tokio = { workspace = true }
 # `tests/deploy_pg_rotation.rs` reads what core issues for the rotated entry over the wire, as the broker does. Tests only.
 ccsd-protocol = { version = "0.1.0", path = "../../../ccsd/crates/protocol" }
+# `tests/web_bundle.rs` signs bundles with an in-memory key and writes its public half as PEM. Tests only.
+p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
+tempfile = { workspace = true }
