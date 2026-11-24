@@ -28,7 +28,7 @@
 //! dispatched to a [`Runtime`] only when one was attached with
 //! [`Daemon::with_runtime`]. Without one each gets
 //! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches one when it is
-//! started with `--store` (`src/bin/ccsd.rs`), and none without. This wire is
+//! started with `--store` (`src/bin/ccsd/start.rs`), and none without. This wire is
 //! a prototype (27 October 2026) and is not a supported deployment.
 //!
 //! `SecretRelease`, `ScramVerifierRelease` and `PasswordHashRelease` are

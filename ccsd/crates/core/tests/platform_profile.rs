@@ -1,7 +1,7 @@
 //! The real `ccsd` binary and its `--profile` flag (plan M6, macOS convenience
 //! mode). This host is Linux. The macOS decisions are proven with a named fake
-//! host in `ccsd_core::platform` and in `ccsd.rs`'s unit tests. A real run on a
-//! Mac is not proven here.
+//! host in `ccsd_core::platform` and in the `ccsd` binary's unit tests
+//! (`src/bin/ccsd/tests.rs`). A real run on a Mac is not proven here.
 
 use std::process::Command;
 

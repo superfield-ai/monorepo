@@ -85,7 +85,7 @@ An attacker controlling core memory can forge later records and steal the audit 
 
 ### The daemon's runtime configuration
 
-Since 6 November 2026 (`ccsd-daemon-attaches-runtime`) the shipped `ccsd` binary attaches a `Runtime` built from its command line, and from nothing else: no file, no environment variable. Code: `ccsd/crates/core/src/bin/ccsd.rs`. Evidence: `ccsd/crates/core/tests/daemon_runtime.rs`, which starts the real `ccsd` and `ccsd-pg-broker` binaries.
+Since 6 November 2026 (`ccsd-daemon-attaches-runtime`) the shipped `ccsd` binary attaches a `Runtime` built from its command line, and from nothing else: no file, no environment variable. Code: `ccsd/crates/core/src/bin/ccsd.rs` (the entry point), `bin/ccsd/args.rs` (the flags) and `bin/ccsd/start.rs` (the start and shutdown sequence). Evidence: `ccsd/crates/core/tests/daemon_runtime.rs`, which starts the real `ccsd` and `ccsd-pg-broker` binaries.
 
 ```text
 ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
@@ -125,7 +125,7 @@ Development-host evidence only, with one UID: the test process is administrator,
 
 ### The daemon's fastenv watcher and renewal
 
-Since 6 November 2026 (feature `ccsd-daemon-renews-from-fastenv`) the daemon reads fastenv, binds sessions through its watcher and renews them. Code: `ccsd/crates/core/src/fastenv_watch.rs`, the `WatcherSessionBind` arm of `daemon.rs`, `bin/ccsd.rs`. Evidence: `ccsd/crates/core/tests/fastenv_renewal.rs` and the unit tests in `fastenv_watch_tests.rs`. Each choice below was decided from canon (runtime chapter 7, ADR 0013), taking the most conservative option, because the owner delegates technical calls.
+Since 6 November 2026 (feature `ccsd-daemon-renews-from-fastenv`) the daemon reads fastenv, binds sessions through its watcher and renews them. Code: `ccsd/crates/core/src/fastenv_watch.rs`, the `WatcherSessionBind` arm of `daemon.rs`, `bin/ccsd/start.rs`. Evidence: `ccsd/crates/core/tests/fastenv_renewal.rs` and the unit tests in `fastenv_watch_tests.rs`. Each choice below was decided from canon (runtime chapter 7, ADR 0013), taking the most conservative option, because the owner delegates technical calls.
 
 1. **Enrollment is one flag and one file.** `ccsd --fastenv FILE`, which needs `--store`. FILE is JSON with `socket`, `peer_uid`, `token_file`, `receipt_key_file`, `domain`, `audience`, `issuer_id` and `key_epoch`, parsed with unknown fields refused. The token and the key are files, never flags, so neither appears in a process listing. Chapter 7 says the receipt key is "enrolled by the operator in fastenv's domain policy", so `domain`, `audience`, `issuer_id` and `key_epoch` are the values the operator enrolled there, and every receipt names them.
 2. **A missing or foreign piece refuses to start by name, before the store opens.** The socket must exist, be a socket, and be served by `peer_uid` as the kernel reports it (`SO_PEERCRED`); a socket served by another UID is foreign. The token and key files must be regular files (a symlink is refused) owned by the daemon's UID with no group or other access, the rule `--store` already follows (ADR 0005); a file another UID owns or can read is foreign. The key must be a P-256 private scalar as 64 hex digits. Every refusal names the field and the path and exits with status 2.
